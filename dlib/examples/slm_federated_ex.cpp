@@ -131,19 +131,30 @@ namespace
 #endif
     }
 
-    /* Each student computes in a thread of its own, so the library runs its parallel loops in
-       the thread that calls them rather than in its shared pool: the students do not wait on
-       one another, and the gradient of an embedding table, which the shared pool would add up
-       in the order its threads finish, adds up in the same order at every run. A value of
-       DLIB_NUM_THREADS set beforehand is kept. Call before the first computation. */
-    void compute_in_calling_threads()
+    // Sets a variable of the environment of the process, unless it is set already.
+    void set_default_env(const char* name, const char* value)
     {
 #ifdef _WIN32
-        if (!std::getenv("DLIB_NUM_THREADS"))
-            _putenv("DLIB_NUM_THREADS=0");
+        if (!std::getenv(name))
+            _putenv((std::string(name) + "=" + value).c_str());
 #else
-        setenv("DLIB_NUM_THREADS", "0", 0);
+        setenv(name, value, 0);
 #endif
+    }
+
+    /* Makes two runs of the program on one machine compute the same numbers. Each student
+       computes in a thread of its own, so the library runs its parallel loops in the thread that
+       calls them rather than in its shared pool: the students do not wait on one another, and
+       the gradient of an embedding table, which the shared pool would add up in the order its
+       threads finish, adds up in the same order at every run. The operations also stay on the
+       processor: a build that can hand some of them to another device chooses it from measured
+       times, which differ from one run to the next, and that device rounds differently. Values
+       of DLIB_NUM_THREADS and DLIB_NPU_ROUTING set beforehand are kept. Call before the first
+       computation. */
+    void make_runs_repeatable()
+    {
+        set_default_env("DLIB_NUM_THREADS", "0");
+        set_default_env("DLIB_NPU_ROUTING", "never");
     }
 
     // ----------------------------------------------------------------------------------------
@@ -764,8 +775,10 @@ namespace
         resizable_tensor in_;
     };
 
-    /* Loads a decoder from a GGUF container into the run-time engine, in floats, after the
-       check the engine requires: a container it cannot run is refused with the reasons. */
+    /* Loads a decoder from a GGUF container into the run-time engine, after the check the
+       engine requires: a container it cannot run is refused with the reasons. The weights stay
+       as the container stores them, quantized or not, and each product reads the weight it
+       needs, so that a student holds about the size of the file. */
     void load_decoder(runtime_transformer& rt, gguf_reader& g)
     {
         const model_spec spec = detect_model(g);
@@ -779,8 +792,19 @@ namespace
         }
         gguf_load_options opt;
         opt.verbose = false;
-        rt.set_quantized_at_rest(false);
+        rt.set_quantized_at_rest(true);
         rt.load(g, spec, opt);
+    }
+
+    /* The type of the weights of a merged container: that of a container of floats (F32
+       keeps the adapted weights exact, F16 and BF16 round them to their own precision), and
+       8 bits for a quantized one. */
+    ggml_type merged_type_of(gguf_reader& g)
+    {
+        const gguf_tensor_info* t = g.find_tensor("blk.0.attn_q.weight");
+        if (t && (t->type == ggml_type::F32 || t->type == ggml_type::F16 || t->type == ggml_type::BF16))
+            return t->type;
+        return ggml_type::Q8_0;
     }
 
     // The most likely token after a context, read by the run-time engine from its last window.
@@ -1599,6 +1623,9 @@ namespace
         }
         c.outer_learning_rate = get_option(parser, "outer-lr", c.outer_learning_rate);
         c.outer_momentum = get_option(parser, "outer-momentum", c.outer_momentum);
+        c.trim_fraction = get_option(parser, "trim", c.trim_fraction);
+        if (!(c.trim_fraction >= 0 && c.trim_fraction < 0.5))
+            throw error("--trim takes a fraction in [0, 0.5)");
         if (c.method != consolidation_method::curvature_consensus)
             return s;
         c.curvature_mix = get_option(parser, "curvature-mix", c.curvature_mix);
@@ -1881,6 +1908,7 @@ int main(int argc, char** argv)
         parser.add_option("stop-at", "Round at which the master stops", 1);
         parser.add_option("outer-lr", "Outer learning rate of outer_momentum and curvature_consensus", 1);
         parser.add_option("outer-momentum", "Outer Nesterov momentum of outer_momentum and curvature_consensus", 1);
+        parser.add_option("trim", "Fraction of the students trimmed at each end of every coordinate (default: 0)", 1);
         parser.add_option("curvature-mix", "Weight of the curvature, curvature_consensus (0 disables it)", 1);
         parser.add_option("consensus", "Exponent of the agreement, curvature_consensus (0 disables it)", 1);
         parser.add_option("spectral", "Spectral clipping level, curvature_consensus (0 disables it)", 1);
@@ -1897,7 +1925,7 @@ int main(int argc, char** argv)
             return 0;
         }
         std::signal(SIGINT, on_interrupt);
-        compute_in_calling_threads();
+        make_runs_repeatable();
         flush_denormals();
 
         const std::string stage = get_option(parser, "stage", "recite");
@@ -2119,6 +2147,7 @@ int main(int argc, char** argv)
             plan.projection = true;
             runtime_transformer master_model;
             load_decoder(master_model, source);
+            const ggml_type merged_type = merged_type_of(source);
             master_model.configure_adapters(plan, 1);
             const parameter_layout layout = master_model.adapter_layout();
             const tensor& p0 = master_model.adapter_parameters();
@@ -2144,7 +2173,7 @@ int main(int argc, char** argv)
                 auto save_gguf = [&](const std::vector<float>& state, const std::string& path)
                 {
                     std::copy(state.begin(), state.end(), master_model.adapter_parameters().host_write_only());
-                    master_model.write_merged_gguf(source, path, ggml_type::F32);
+                    master_model.write_merged_gguf(source, path, merged_type);
                 };
                 federation_result r = federate("adapt/" + method, students, adapt_rounds,
                     settings_for(method, codec, inner_steps, parser), layout, initial,

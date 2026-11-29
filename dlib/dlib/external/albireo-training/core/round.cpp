@@ -1,0 +1,2790 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+
+#include "round.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <iterator>
+#include <limits>
+#include <stdexcept>
+#include <cstring>
+#include <sstream>
+
+#include "../../albireo/host/crypto.h"
+
+namespace albireo
+{
+namespace training
+{
+
+    // ---------------------------------------------------------------------------------------
+
+    namespace
+    {
+        // A refusal of the relay in memory for lack of room.
+        class memory_full : public relay_unavailable
+        {
+        public:
+            explicit memory_full(long long retry_after)
+                : relay_unavailable("the relay holds its quota"), retry_after_(retry_after) {}
+            bool transient() const override { return false; }
+            bool full() const override { return true; }
+            long long retry_after() const override { return retry_after_; }
+            bool answered() const override { return true; }
+        private:
+            long long retry_after_;
+        };
+    }
+
+    void memory_relay::set_quota(long long bytes, long long retry_after)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        quota_ = bytes;
+        retry_after_ = retry_after;
+    }
+
+    long long memory_relay::stored_locked(const std::string& session) const
+    {
+        const std::string prefix = session + "/";
+        long long bytes = 0;
+        for (auto it = boxes_.lower_bound(prefix);
+             it != boxes_.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+            for (const auto& b : it->second)
+                bytes += static_cast<long long>(b.second.size());
+        for (auto it = chunks_.lower_bound(prefix);
+             it != chunks_.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+            bytes += static_cast<long long>(it->second.size());
+        return bytes;
+    }
+
+    void memory_relay::check_room(const std::string& session, long long bytes) const
+    {
+        if (quota_ > 0 && bytes > 0 && stored_locked(session) + bytes > quota_)
+            throw memory_full(retry_after_);
+    }
+
+    long long memory_relay::stored(const std::string& session)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return stored_locked(session);
+    }
+
+    size_t memory_relay::held(const std::string& session, const std::string& box)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const auto it = boxes_.find(session + "/" + box);
+        return it == boxes_.end() ? 0 : it->second.size();
+    }
+
+    relay_space memory_relay::space(const std::string& session)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        relay_space out;
+        if (quota_ <= 0)
+            return out;
+        const long long room = std::max<long long>(0, quota_ - stored_locked(session));
+        out.objects = out.messages = out.members = room;
+        out.member_limit = quota_;
+        out.retry_after = retry_after_;
+        return out;
+    }
+
+    void memory_relay::acknowledge(const std::string& session, const std::string& box, long long through)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const auto it = boxes_.find(session + "/" + box);
+        if (it == boxes_.end())
+            return;
+        auto& v = it->second;
+        v.erase(std::remove_if(v.begin(), v.end(), [through](const std::pair<long long, std::string>& b)
+            { return b.first <= through; }), v.end());
+    }
+
+    long long memory_relay::deposit(const std::string& session, const std::string& box, const std::string& blob)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        check_room(session, static_cast<long long>(blob.size()));
+        const long long position = next_++;
+        boxes_[session + "/" + box].push_back(std::make_pair(position, blob));
+        return position;
+    }
+
+    std::vector<std::pair<long long, std::string>> memory_relay::collect(const std::string& session,
+        const std::string& box, long long after)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        std::vector<std::pair<long long, std::string>> out;
+        auto it = boxes_.find(session + "/" + box);
+        if (it != boxes_.end())
+            for (const auto& b : it->second)
+                if (b.first > after)
+                    out.push_back(b);
+        return out;
+    }
+
+    void memory_relay::put_chunk(const std::string& session, const std::string& object_id, size_t index,
+        const std::string& bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const std::string key = session + "/" + object_id + "/" + std::to_string(index);
+        const auto old = chunks_.find(key);
+        check_room(session, static_cast<long long>(bytes.size()) -
+            (old == chunks_.end() ? 0 : static_cast<long long>(old->second.size())));
+        chunks_[key] = bytes;
+    }
+
+    bool memory_relay::get_chunk(const std::string& session, const std::string& object_id, size_t index,
+        std::string& bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        auto it = chunks_.find(session + "/" + object_id + "/" + std::to_string(index));
+        if (it == chunks_.end())
+            return false;
+        bytes = it->second;
+        return true;
+    }
+
+    void memory_relay::drop_object(const std::string& session, const std::string& object_id)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const std::string prefix = session + "/" + object_id + "/";
+        for (auto it = chunks_.lower_bound(prefix);
+             it != chunks_.end() && it->first.compare(0, prefix.size(), prefix) == 0;)
+            it = chunks_.erase(it);
+    }
+
+    size_t memory_relay::objects(const std::string& session)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const std::string prefix = session + "/";
+        std::set<std::string> ids;
+        for (auto it = chunks_.lower_bound(prefix);
+             it != chunks_.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+        {
+            const size_t end = it->first.find('/', prefix.size());
+            ids.insert(it->first.substr(prefix.size(), end - prefix.size()));
+        }
+        return ids.size();
+    }
+
+    namespace
+    {
+        // A count rounded down to a power of two, 2^49 at most: within the bound of the schemas.
+        long long magnitude(long long n)
+        {
+            if (n <= 0)
+                return 0;
+            if (n >= (1LL << 49))
+                return 1LL << 49;
+            long long p = 1;
+            while (p <= n / 2)
+                p *= 2;
+            return p;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    void relay_outbox::deposit(const std::string& box, const std::string& blob, const std::string& tag)
+    {
+        // The latest deposit of a tag wins: those still held, outside any operation, go.
+        if (!tag.empty())
+            for (size_t k = 0; k < items_.size();)
+            {
+                if (items_[k].k == kind::deposit && items_[k].group == 0 && items_[k].tag == tag)
+                    items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(k));
+                else
+                    ++k;
+            }
+        item i;
+        i.k = kind::deposit;
+        i.name = box;
+        i.bytes = blob;
+        i.tag = tag;
+        i.group = group_;
+        items_.push_back(std::move(i));
+    }
+
+    void relay_outbox::deposit_many(std::vector<std::pair<std::string, std::string>> records)
+    {
+        if (records.empty())
+            return;
+        item i;
+        i.k = kind::batch;
+        i.records = std::move(records);
+        i.group = group_;
+        items_.push_back(std::move(i));
+    }
+
+    void relay_outbox::put_chunk(const std::string& object_id, size_t index, const std::string& bytes)
+    {
+        item i;
+        i.k = kind::chunk;
+        i.name = object_id;
+        i.bytes = bytes;
+        i.index = index;
+        i.group = group_;
+        items_.push_back(std::move(i));
+    }
+
+    void relay_outbox::drop_object(const std::string& object_id)
+    {
+        item i;
+        i.k = kind::drop;
+        i.name = object_id;
+        i.group = group_;
+        items_.push_back(std::move(i));
+    }
+
+    void relay_outbox::acknowledge(const std::string& box, long long through)
+    {
+        // An acknowledgment reaches as far as the latest: those of the same box still held go.
+        for (size_t k = 0; k < items_.size();)
+        {
+            if (items_[k].k == kind::ack && items_[k].name == box)
+            {
+                through = std::max(through, items_[k].through);
+                items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(k));
+            }
+            else
+            {
+                ++k;
+            }
+        }
+        item i;
+        i.k = kind::ack;
+        i.name = box;
+        i.through = through;
+        items_.push_back(std::move(i));
+    }
+
+    long long relay_outbox::begin_group(long long expires)
+    {
+        group_ = next_group_++;
+        if (expires > 0)
+            expires_[group_] = expires;
+        return group_;
+    }
+
+    void relay_outbox::end_group()
+    {
+        group_ = 0;
+    }
+
+    void relay_outbox::take_finished(std::vector<long long>& sent, std::vector<long long>& withdrawn,
+        std::vector<long long>* uncertain)
+    {
+        sent.swap(sent_);
+        withdrawn.swap(withdrawn_);
+        sent_.clear();
+        withdrawn_.clear();
+        if (uncertain)
+            uncertain->swap(uncertain_);
+        uncertain_.clear();
+    }
+
+    void relay_outbox::join(const std::string& key_id)
+    {
+        item i;
+        i.k = kind::join;
+        i.name = key_id;
+        items_.push_back(std::move(i));
+    }
+
+    void relay_outbox::leave(const std::string& key_id)
+    {
+        item i;
+        i.k = kind::leave;
+        i.name = key_id;
+        items_.push_back(std::move(i));
+    }
+
+    long long relay_outbox::pause(long long retry_after)
+    {
+        // Between half and one and a half of the pause given: students refused together come back apart.
+        const long long base = std::max<long long>(1, std::min<long long>(retry_after > 0 ? retry_after : 60, 3600));
+        random_ ^= random_ << 13;
+        random_ ^= random_ >> 7;
+        random_ ^= random_ << 17;
+        const double f = 0.5 + static_cast<double>(random_ % 1000) / 1000.0;
+        return std::max<long long>(1, static_cast<long long>(static_cast<double>(base) * f));
+    }
+
+    void relay_outbox::withdraw(long long group)
+    {
+        // An operation refused in part goes as a whole: its other sendings are dropped, and the objects
+        // of which it already stored chunks are removed next.
+        for (size_t k = 0; k < items_.size();)
+        {
+            if (items_[k].group == group)
+                items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(k));
+            else
+                ++k;
+        }
+        const auto stored = stored_.find(group);
+        if (stored != stored_.end())
+        {
+            for (const std::string& object : stored->second)
+            {
+                item d;
+                d.k = kind::drop;
+                d.name = object;
+                items_.push_front(std::move(d));
+            }
+            stored_.erase(stored);
+        }
+        expires_.erase(group);
+        withdrawn_.push_back(group);
+        if (unanswered_.erase(group))
+            uncertain_.push_back(group);
+        ++groups_refused_;
+    }
+
+    std::vector<std::string> relay_outbox::flush(relay& r, const std::string& session, long long* position_of_all,
+        long long now)
+    {
+        std::vector<std::string> refused;
+        // The operations past their expiry go whole, wherever they stand in the order, before or between
+        // their sendings.
+        if (now > 0 && !expires_.empty())
+        {
+            std::vector<long long> past;
+            for (const auto& e : expires_)
+                if (now >= e.second)
+                    past.push_back(e.first);
+            for (long long g : past)
+            {
+                if (!items_.empty() && items_.front().group == g)
+                    waiting_until_ = 0;
+                refused.push_back("an operation was not sent before its expiry");
+                withdraw(g);
+            }
+        }
+        while (!items_.empty())
+        {
+            const long long group = items_.front().group;
+            // A sending that waits for room is not tried before its pause; the removals and the
+            // acknowledgments held go meanwhile, since they give room back.
+            if (now > 0 && now < waiting_until_)
+            {
+                // The sending that waits is the first that is neither a removal nor an acknowledgment.
+                const auto waiting_one = [this]() {
+                    for (const item& f : items_)
+                        if (f.k != kind::drop && f.k != kind::ack)
+                            return std::to_string(static_cast<int>(f.k)) + "/" + f.name + "/" +
+                                std::to_string(f.index) + "/" + std::to_string(f.group);
+                    return std::string();
+                };
+                const std::string waiting = waiting_one();
+                free_held(r, session, 0, refused);
+                // A sending that went with the object it belonged to waits no more.
+                if (waiting_one() != waiting)
+                    waiting_until_ = 0;
+                if (now < waiting_until_)
+                    return refused;
+                continue;
+            }
+            const item& i = items_.front();
+            size_t taken = 1;
+            // An object counts as stored by its operation before its first chunk is tried: a chunk whose
+            // answer is lost may have reached the relay, which the withdrawal of the operation then cleans.
+            if (group != 0 && i.k == kind::chunk)
+                stored_[group].insert(i.name);
+            try
+            {
+                switch (i.k)
+                {
+                    case kind::deposit:
+                    {
+                        const long long position = r.deposit(session, i.name, i.bytes);
+                        if (position_of_all && i.name == "all")
+                            *position_of_all = position;
+                        break;
+                    }
+                    case kind::batch: r.deposit_many(session, i.records); break;
+                    case kind::chunk: r.put_chunk(session, i.name, i.index, i.bytes); break;
+                    case kind::drop:
+                    {
+                        // Consecutive removals outside any operation leave in one request.
+                        std::vector<std::string> ids(1, i.name);
+                        if (group == 0)
+                            while (taken < items_.size() && ids.size() < 256 && items_[taken].k == kind::drop &&
+                                   items_[taken].group == 0)
+                                ids.push_back(items_[taken++].name);
+                        if (ids.size() == 1)
+                            r.drop_object(session, ids[0]);
+                        else
+                            r.drop_objects(session, ids);
+                        break;
+                    }
+                    case kind::ack: r.acknowledge(session, i.name, i.through); break;
+                    case kind::join: r.join(session, i.name); break;
+                    case kind::leave: r.leave(session, i.name); break;
+                }
+            }
+            catch (const unavailable& ex)
+            {
+                if (ex.transient())
+                {
+                    // A deposit of an operation left without an answer may have reached the relay.
+                    if (group != 0 && i.k == kind::deposit && !ex.answered())
+                        unanswered_.insert(group);
+                    throw;
+                }
+                if (ex.full())
+                {
+                    if (wait_for_room_)
+                    {
+                        // The removals held behind give room back: they go first, and the sending that
+                        // waits is tried again.
+                        if (free_held(r, session, 1, refused))
+                            continue;
+                        throw;
+                    }
+                    if (now > 0)
+                    {
+                        // Kept until the pause the relay gave, the engine reading meanwhile; its
+                        // operation goes at its expiry.
+                        waiting_until_ = now + pause(ex.retry_after());
+                        return refused;
+                    }
+                }
+                refused.push_back(std::string("the relay refused a sending: ") + ex.what());
+                if (group != 0)
+                    withdraw(group);
+                else
+                    items_.pop_front();
+                continue;
+            }
+            waiting_until_ = 0;
+            if (group != 0)
+            {
+                bool more = false;
+                for (size_t k = 1; k < items_.size() && !more; ++k)
+                    more = items_[k].group == group;
+                if (!more)
+                {
+                    stored_.erase(group);
+                    expires_.erase(group);
+                    unanswered_.erase(group);
+                    sent_.push_back(group);
+                }
+            }
+            items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(taken));
+        }
+        return refused;
+    }
+
+    bool relay_outbox::free_held(relay& r, const std::string& session, size_t from, std::vector<std::string>& refused)
+    {
+        bool freed = false;
+        for (size_t at = from; at < items_.size();)
+        {
+            const kind k = items_[at].k;
+            if (k != kind::ack && k != kind::drop)
+            {
+                ++at;
+                continue;
+            }
+            const std::string name = items_[at].name;
+            try
+            {
+                if (k == kind::ack)
+                    r.acknowledge(session, name, items_[at].through);
+                else
+                    r.drop_object(session, name);
+                freed = true;
+            }
+            catch (const unavailable& ex)
+            {
+                if (ex.transient())
+                    throw;
+                // Refused for good: it goes with its reason, and the others are tried.
+                refused.push_back(std::string("the relay refused a sending: ") + ex.what());
+            }
+            if (k == kind::ack)
+            {
+                items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(at));
+                continue;
+            }
+            // The chunks of an object removed are sent no more: they would bring it back.
+            size_t removed_before = 0;
+            for (size_t j = 0; j < items_.size();)
+            {
+                if ((items_[j].k == kind::chunk || items_[j].k == kind::drop) && items_[j].name == name)
+                {
+                    removed_before += j < at ? 1 : 0;
+                    items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(j));
+                }
+                else
+                {
+                    ++j;
+                }
+            }
+            at = at - removed_before;
+        }
+        return freed;
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    namespace
+    {
+        // A seed drawn from the system, so that the outboxes of thousands of students draw their pauses apart.
+        unsigned long long system_seed(unsigned long long mix)
+        {
+            const std::string b = random_bytes(8);
+            unsigned long long v = mix * 0x9E3779B97F4A7C15ULL;
+            for (int i = 0; i < 8; ++i)
+                v ^= static_cast<unsigned long long>(static_cast<unsigned char>(b[i])) << (8 * i);
+            return v ? v : 1;
+        }
+
+        std::string digest_hex(const std::vector<float>& v)
+        {
+            const dlib::uint64 d = dlib::parameter_digest(v);
+            std::string bytes(8, '\0');
+            for (int i = 0; i < 8; ++i)
+                bytes[i] = static_cast<char>((d >> (56 - 8 * i)) & 0xff);
+            return to_hex(bytes);
+        }
+
+        std::string floats_to_bytes(const std::vector<float>& v)
+        {
+            std::string out(v.size() * sizeof(float), '\0');
+            if (!v.empty())
+                std::memcpy(&out[0], v.data(), out.size());
+            return out;
+        }
+
+        template <typename T>
+        std::string serialized(const T& item)
+        {
+            std::ostringstream out;
+            dlib::serialize(item, out);
+            return out.str();
+        }
+
+        template <typename T>
+        void read_serialized(const std::string& bytes, T& item)
+        {
+            std::istringstream in(bytes);
+            dlib::deserialize(item, in);
+            if (in.peek() != std::char_traits<char>::eof())
+                throw schema_error("object longer than what it holds");
+        }
+
+        json number_array(const std::vector<double>& v)
+        {
+            json a = json::array();
+            for (double x : v)
+                a.push_back(x);
+            return a;
+        }
+
+        envelope new_envelope(const std::string& session, const std::string& type, long long epoch, long long seq,
+            const std::string& to, long long now, const json& body)
+        {
+            envelope e;
+            e.session = session;
+            e.type = type;
+            e.epoch = epoch;
+            e.seq = seq;
+            e.to = to;
+            e.time = now;
+            e.body = body;
+            return e;
+        }
+
+        long long clock_now(long long now)
+        {
+            return now > 0 ? now : 1;
+        }
+
+        // A loss as a message carries it: finite, within the bounds of the schema, never -0.
+        double sendable(double v)
+        {
+            if (!std::isfinite(v)) return 1e30;
+            if (v == 0) return 0.0;
+            return std::max(-1e30, std::min(1e30, v));
+        }
+
+        // The index of the lowest loss, the first of equal ones.
+        size_t lowest(const std::vector<double>& losses)
+        {
+            size_t best = 0;
+            for (size_t i = 1; i < losses.size(); ++i)
+                if (losses[i] < losses[best]) best = i;
+            return best;
+        }
+    }
+
+    long long delta_bound(const dlib::parameter_layout& layout)
+    {
+        // Every value of a delta may be kept with its index and its code, each of the variable
+        // length integers of dlib, plus the scales of its groups and the sizes of its blocks.
+        return static_cast<long long>(layout.size()) * 16 + static_cast<long long>(layout.num_blocks()) * 64 + 4096;
+    }
+
+    long long curvature_bound(const dlib::parameter_layout& layout)
+    {
+        long long values = 0;
+        for (const auto& b : layout.blocks())
+            values += b.is_matrix() ? b.rows + b.cols : static_cast<long long>(b.size);
+        return values * 16 + static_cast<long long>(layout.num_blocks()) * 64 + 4096;
+    }
+
+    json stop_conditions::to_json(long long max_rounds) const
+    {
+        json j = json::object();
+        j["max_rounds"] = max_rounds;
+        j["max_days"] = max_days;
+        j["max_local_steps"] = max_local_steps;
+        j["max_tokens"] = max_tokens;
+        j["tokens_per_step"] = tokens_per_step;
+        j["target_loss"] = target_loss;
+        j["plateau_fraction"] = plateau_fraction;
+        j["plateau_rounds"] = plateau_rounds;
+        j["rejected_rounds"] = rejected_rounds;
+        j["divergence_fraction"] = divergence_fraction;
+        j["divergence_rounds"] = divergence_rounds;
+        j["empty_days"] = empty_days;
+        j["quorum_days"] = quorum_days;
+        return j;
+    }
+
+    stop_conditions stop_conditions::from_json(const json& value)
+    {
+        stop_conditions c;
+        strict_object o(value, "stop", 16);
+        if (o.has("max_rounds"))
+            o.integer("max_rounds", 0, 1000000000);
+        c.max_days = o.number("max_days", 0, 3650, c.max_days);
+        c.max_local_steps = o.integer("max_local_steps", 0, 1LL << 50, c.max_local_steps);
+        c.max_tokens = o.integer("max_tokens", 0, 1LL << 60, c.max_tokens);
+        c.tokens_per_step = o.number("tokens_per_step", 0, 1e9, c.tokens_per_step);
+        c.target_loss = o.number("target_loss", 0, 1e6, c.target_loss);
+        c.plateau_fraction = o.number("plateau_fraction", 0, 1, c.plateau_fraction);
+        c.plateau_rounds = o.integer("plateau_rounds", 0, 100000, c.plateau_rounds);
+        c.rejected_rounds = o.integer("rejected_rounds", 0, 100000, c.rejected_rounds);
+        c.divergence_fraction = o.number("divergence_fraction", 0, 1000, c.divergence_fraction);
+        c.divergence_rounds = o.integer("divergence_rounds", 0, 100000, c.divergence_rounds);
+        c.empty_days = o.number("empty_days", 0, 3650, c.empty_days);
+        c.quorum_days = o.number("quorum_days", 0, 3650, c.quorum_days);
+        o.done();
+        return c;
+    }
+
+    namespace
+    {
+        // The bytes of a delta under a codec: the values kept in each block with their codes, the gaps of
+        // their indices on one to three bytes, the scales of their groups.
+        double delta_bytes(const dlib::parameter_layout& layout, const dlib::delta_codec_options& c)
+        {
+            double bytes = 4096;
+            for (const auto& b : layout.blocks())
+            {
+                const double size = static_cast<double>(b.size);
+                const double kept = c.keep_fraction < 1 ? std::max(1.0, std::ceil(c.keep_fraction * size)) : size;
+                bytes += c.bits == 32 ? 4 * kept : c.bits == 8 ? kept : std::ceil(kept / 2);
+                if (c.bits != 32)
+                    bytes += 4 * std::ceil(kept / 32);
+                if (kept < size)
+                {
+                    const double gap = size / kept;
+                    bytes += kept * (gap < 128 ? 1 : gap < 16384 ? 2 : 3);
+                }
+                bytes += 32;
+            }
+            return bytes;
+        }
+    }
+
+    long long expected_delta_bytes(const dlib::parameter_layout& layout, const dlib::delta_codec_options& codec)
+    {
+        return std::min(delta_bound(layout), static_cast<long long>(std::ceil(1.25 * delta_bytes(layout, codec))));
+    }
+
+    long long expected_update_bytes(const dlib::parameter_layout& layout, const session_settings& settings,
+        bool curvature)
+    {
+        // The delta under the codec of the students, then the sealing of each chunk of 8 MiB, which the
+        // relay counts as 4 KiB at least, and the message of the update.
+        const double bytes = delta_bytes(layout, settings.uplink);
+        const auto stored = [](double object) {
+            const double chunks = std::max(1.0, std::ceil(object / (8 << 20)));
+            return std::max(object + 64 * chunks, 4096 * chunks);
+        };
+        double total = stored(bytes) + 2048;
+        if (curvature)
+            total += stored(static_cast<double>(curvature_bound(layout)) / 4);
+        return static_cast<long long>(std::ceil(1.25 * total));
+    }
+
+    session_settings session_settings::from_description(const json& body)
+    {
+        // The body is checked by its schema when the description is opened: what follows reads it.
+        session_settings s;
+        s.min_students = body["quorum"]["min_students"].as_int();
+        s.round_seconds = body["quorum"]["round_seconds"].as_int();
+        s.inner_steps = body["inner_steps"].as_int();
+        if (body.contains("training"))
+        {
+            const json& t = body["training"];
+            s.uplink.keep_fraction = t["uplink"]["keep_fraction"].as_double();
+            s.uplink.bits = static_cast<int>(t["uplink"]["bits"].as_int());
+            s.downlink.keep_fraction = t["downlink"]["keep_fraction"].as_double();
+            s.downlink.bits = static_cast<int>(t["downlink"]["bits"].as_int());
+            s.clip_norm = t["clip_norm"].as_double();
+            s.curvature_every = t["curvature_every"].as_int();
+            s.consolidation.step_multipliers.clear();
+            for (const json& v : t["steps"].elements())
+                s.consolidation.step_multipliers.push_back(v.as_double());
+        }
+        if (body.contains("stop"))
+        {
+            s.stop = stop_conditions::from_json(body["stop"]);
+            s.rounds = body["stop"]["max_rounds"].as_int(s.rounds);
+        }
+        s.check();
+        return s;
+    }
+
+    void session_settings::check() const
+    {
+        const auto fail = [](const std::string& what) { throw std::invalid_argument("session settings: " + what); };
+        const auto& c = consolidation;
+        if (inner_steps < 1 || inner_steps > 1000000) fail("inner_steps out of [1, 1000000]");
+        if (curvature_every < 1) fail("curvature_every below 1");
+        if (round_seconds < 1 || round_seconds > (1LL << 30)) fail("round_seconds out of range");
+        if (rounds < 0 || rounds > 1000000000) fail("rounds out of range");
+        if (min_students < 1 || min_students > 100000) fail("min_students out of [1, 100000]");
+        if (max_cohort < 0) fail("max_cohort below 0");
+        if (round_memory_bytes < (1LL << 20)) fail("round_memory_bytes below 1 MiB");
+        if (!(relay_requests_per_second > 0 && relay_requests_per_second <= 1000))
+            fail("relay_requests_per_second out of (0, 1000]");
+        // The stop conditions within the bounds of their schema.
+        stop_conditions::from_json(stop.to_json(rounds));
+        if (!(clip_norm > 0) || !std::isfinite(clip_norm)) fail("clip_norm must be positive");
+        if (c.step_multipliers.size() > 8) fail("more than 8 step multipliers");
+        if (!(c.trust_ratio >= 0 && c.trust_ratio <= 1000)) fail("trust_ratio out of [0, 1000]");
+        if (!(c.trim_fraction >= 0 && c.trim_fraction < 0.5)) fail("trim_fraction out of [0, 0.5)");
+        double largest = 1;
+        for (double m : c.step_multipliers)
+        {
+            if (!(m > 0) || !std::isfinite(m)) fail("a step multiplier is not positive");
+            largest = std::max(largest, m);
+        }
+        const double rate = c.method == dlib::consolidation_method::average ? 1.0 : c.outer_learning_rate;
+        if (!(rate > 0) || rate * largest > 1000) fail("the largest step exceeds 1000");
+    }
+
+    namespace
+    {
+        // The draw of a member into the cohort of a round: the first 53 bits of the hash of the seed of
+        // the round and of its key, which the master and the member compute alike.
+        long long cohort_rank(const std::string& seed, const std::string& key_id)
+        {
+            const std::string h = sha256_hex(seed + "\n" + key_id);
+            return static_cast<long long>(std::strtoull(h.substr(0, 16).c_str(), nullptr, 16) >> 11);
+        }
+
+        bool same_text(const std::string& a, const std::string& b)
+        {
+            // In a time that does not depend on where the two texts differ.
+            if (a.size() != b.size())
+                return false;
+            unsigned char d = 0;
+            for (size_t i = 0; i < a.size(); ++i)
+                d |= static_cast<unsigned char>(a[i] ^ b[i]);
+            return d == 0;
+        }
+    }
+
+    master_engine::master_engine(relay& r, const std::string& session, const dlib::parameter_layout& layout,
+        const std::vector<float>& initial, const session_settings& settings)
+        : relay_(r), outbox_(true, system_seed(0)), session_(session), layout_(layout), state_(initial), settings_(settings),
+          sign_(key_pair::generate()), agree_(key_pair::generate()), content_key_(random_bytes(32)),
+          consolidator_(layout, settings.consolidation), downlink_(settings.downlink)
+    {
+        DLIB_CASSERT(initial.size() == layout.size());
+        settings_.check();
+    }
+
+    std::string master_engine::description(const session_description& d, const std::string& description_key) const
+    {
+        json body = json::object();
+        body["title"] = d.title;
+        body["objective"] = d.objective;
+        json architecture = json::object();
+        architecture["id"] = d.architecture;
+        architecture["fingerprint"] = d.fingerprint.empty() ? to_hex(sha256(serialized(layout_))) : d.fingerprint;
+        body["architecture"] = architecture;
+        json requirements = json::object();
+        requirements["memory_mb"] = d.memory_mb;
+        requirements["gpu"] = d.gpu;
+        requirements["tokens_per_second"] = d.tokens_per_second;
+        body["requirements"] = requirements;
+        body["rules"] = d.rules.to_json();
+        json quorum = json::object();
+        quorum["min_students"] = settings_.min_students;
+        quorum["round_seconds"] = settings_.round_seconds;
+        body["quorum"] = quorum;
+        body["inner_steps"] = settings_.inner_steps;
+        json training = json::object();
+        const auto codec = [](const dlib::delta_codec_options& c) {
+            json o = json::object();
+            o["keep_fraction"] = c.keep_fraction;
+            o["bits"] = static_cast<long long>(c.bits);
+            return o;
+        };
+        training["uplink"] = codec(settings_.uplink);
+        training["downlink"] = codec(settings_.downlink);
+        training["clip_norm"] = settings_.clip_norm;
+        training["curvature_every"] = settings_.curvature_every;
+        training["steps"] = number_array(settings_.consolidation.step_multipliers);
+        body["training"] = training;
+        body["stop"] = settings_.stop.to_json(settings_.rounds);
+        body["visibility"] = description_key.empty() ? "public" : "organization";
+        json keys = json::object();
+        keys["sign"] = base64_encode(sign_.public_der());
+        keys["agree"] = base64_encode(agree_.public_der());
+        body["keys"] = keys;
+        if (!d.terms.empty())
+            body["terms"] = d.terms;
+        const std::string blob = sign_envelope(new_envelope(session_, "description", epoch_, 1, "*", now_, body),
+            sign_);
+        return seal_description(blob, description_key);
+    }
+
+    void master_engine::refuse(const std::string& why)
+    {
+        refusals_.push_back("round " + std::to_string(round_) + ": " + why);
+    }
+
+    void master_engine::discard(const std::string& student, const envelope& e)
+    {
+        // The objects of an update the round does not take go at once: they count against the
+        // quota of their student on the relay until they are dropped. An identifier that names an
+        // object of the master, which a member knows, stays: no member has the master drop it. The
+        // objects of one such update per student and per round go, so that a member sending
+        // updates to be refused cannot spend the requests of the master on removals.
+        if (e.type != "update")
+            return;
+        const auto last = discarded_.find(student);
+        if (last != discarded_.end() && last->second == round_)
+            return;
+        discarded_[student] = round_;
+        for (const char* member : {"delta", "curvature"})
+        {
+            const std::string id = e.body[member]["object_id"].as_string();
+            if (id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos && !own_object(id))
+                outbox_.drop_object(id);
+        }
+    }
+
+    bool master_engine::own_object(const std::string& object_id) const
+    {
+        if (std::find(directions_.begin(), directions_.end(), object_id) != directions_.end())
+            return true;
+        for (const admission& a : admissions_)
+            if (a.object_id == object_id)
+                return true;
+        return false;
+    }
+
+    std::string master_engine::digest() const
+    {
+        return digest_hex(state_);
+    }
+
+    void master_engine::flush()
+    {
+        for (const std::string& why : outbox_.flush(relay_, session_, &last_position_, now_))
+            refuse(why);
+    }
+
+    void master_engine::flush_quietly()
+    {
+        try
+        {
+            flush();
+        }
+        catch (const unavailable&)
+        {
+            // Held for a later step.
+        }
+    }
+
+    void master_engine::publish(const std::string& type, const json& body)
+    {
+        rekey();
+        const std::string blob = sign_envelope(new_envelope(session_, type, epoch_, ++seq_, "*", now_, body), sign_);
+        outbox_.deposit("all", seal_for_session(blob, session_, epoch_, content_key_));
+    }
+
+    void master_engine::send_to(const std::string& id, const std::string& agree_der, const std::string& type,
+        const json& body)
+    {
+        const std::string blob = sign_envelope(new_envelope(session_, type, epoch_, ++seq_, id, now_, body), sign_);
+        outbox_.deposit("s." + id, seal_for_key(blob, agree_der, session_));
+    }
+
+    void master_engine::post_object(const std::string& kind, const std::string& data, json& manifest, std::string* id)
+    {
+        rekey();
+        const std::string object_id = new_identifier();
+        const sealed_object so = seal_object(data, kind, object_id, object_key_for(content_key_, object_id));
+        for (size_t i = 0; i < so.chunks.size(); ++i)
+            outbox_.put_chunk(object_id, i, so.chunks[i]);
+        manifest = so.manifest.to_json();
+        if (id)
+            *id = object_id;
+    }
+
+    void master_engine::admit(const std::string& student_sign_der, const std::string& student_agree_der)
+    {
+        const std::string id = key_id_of(student_sign_der);
+        if (members_.count(id) || joining_.count(id) || removed_.count(id))
+            return;
+        member m;
+        m.sign_der = student_sign_der;
+        m.agree_der = student_agree_der;
+        joining_[id] = m;
+    }
+
+    bool master_engine::accept(const std::string& key_id_given)
+    {
+        // A copy: the caller may pass the key of a request this function erases.
+        const std::string key_id = key_id_given;
+        for (size_t i = 0; i < pending_.size(); ++i)
+        {
+            if (pending_[i].key_id != key_id)
+                continue;
+            if (members_.size() + joining_.size() >= rules_.max_students)
+                return false;
+            member m;
+            m.sign_der = pending_[i].sign_der;
+            m.agree_der = pending_[i].agree_der;
+            m.seq = pending_seq_[key_id];
+            joining_[key_id] = m;
+            pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
+            pending_seq_.erase(key_id);
+            return true;
+        }
+        return false;
+    }
+
+    bool master_engine::decline(const std::string& key_id_given)
+    {
+        // A copy: the caller may pass the key of a request this function erases.
+        const std::string key_id = key_id_given;
+        for (size_t i = 0; i < pending_.size(); ++i)
+        {
+            if (pending_[i].key_id != key_id)
+                continue;
+            json body = json::object();
+            body["student"] = key_id;
+            body["reason"] = "excluded";
+            send_to(key_id, pending_[i].agree_der, "exclusion", body);
+            outbox_.leave(key_id);
+            removed_.insert(key_id);
+            pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
+            pending_seq_.erase(key_id);
+            flush_quietly();
+            return true;
+        }
+        return false;
+    }
+
+    bool master_engine::exclude(const std::string& key_id_given, const std::string& reason)
+    {
+        // A copy: the caller may pass the key of an entry this function erases.
+        const std::string key_id = key_id_given;
+        const auto j = joining_.find(key_id);
+        if (j != joining_.end())
+        {
+            // Not a member yet: it never held the content key, the epoch stays.
+            json body = json::object();
+            body["student"] = key_id;
+            body["reason"] = reason;
+            send_to(key_id, j->second.agree_der, "exclusion", body);
+            outbox_.leave(key_id);
+            removed_.insert(key_id);
+            joining_.erase(j);
+            flush_quietly();
+            return true;
+        }
+        if (!members_.count(key_id))
+            return false;
+        remove_member(key_id, reason, true);
+        flush_quietly();
+        return true;
+    }
+
+    void master_engine::remove_member(const std::string id, const std::string& reason, bool notify)
+    {
+        // id is a copy: the caller may pass the key of the entry this function erases.
+        const auto it = members_.find(id);
+        if (it == members_.end())
+            return;
+        if (notify)
+        {
+            json body = json::object();
+            body["student"] = id;
+            body["reason"] = reason;
+            send_to(id, it->second.agree_der, "exclusion", body);
+        }
+        members_.erase(it);
+        lowest_loss_.erase(id);
+        removed_.insert(id);
+        outbox_.leave(id);
+        for (admission& a : admissions_)
+            a.waiting.erase(std::remove(a.waiting.begin(), a.waiting.end(), id), a.waiting.end());
+        contributed(std::string());
+        // A new epoch before the next content sent to all, which stays closed to the member that left.
+        rekey_ = true;
+    }
+
+    void master_engine::rekey()
+    {
+        // The members that left since the last content sent to all lead to one new epoch, before that
+        // content: its key goes to each member that stays, in its own box, by batches of the relay, so
+        // that each member reads its own copy alone and a change costs the relay in proportion to the
+        // cohort.
+        if (!rekey_)
+            return;
+        rekey_ = false;
+        const std::string next_key = random_bytes(32);
+        std::vector<std::pair<std::string, std::string>> records;
+        size_t bytes = 0;
+        for (const auto& m : members_)
+        {
+            json key = json::object();
+            key["student"] = m.first;
+            key["key"] = base64_encode(wrap_for(m.second.agree_der, next_key, "content\n" + session_));
+            json keys = json::array();
+            keys.push_back(key);
+            json body = json::object();
+            body["epoch"] = epoch_ + 1;
+            body["keys"] = keys;
+            const std::string blob = sign_envelope(new_envelope(session_, "epoch", epoch_, ++seq_, m.first, now_,
+                body), sign_);
+            records.push_back(std::make_pair("s." + m.first, seal_for_key(blob, m.second.agree_der, session_)));
+            bytes += records.back().second.size() + 40;
+            if (records.size() >= 512 || bytes >= (2u << 20))
+            {
+                outbox_.deposit_many(std::move(records));
+                records.clear();
+                bytes = 0;
+            }
+        }
+        outbox_.deposit_many(std::move(records));
+        content_key_ = next_key;
+        ++epoch_;
+    }
+
+    bool master_engine::choose_cohort()
+    {
+        // As many members as the room the relay leaves them, the memory of a round, the pace at which
+        // this master folds updates and max_cohort allow, a tenth of the room kept.
+        const long long members = static_cast<long long>(members_.size());
+        double target = static_cast<double>(members);
+        if (settings_.max_cohort > 0)
+            target = std::min(target, static_cast<double>(settings_.max_cohort));
+        const double update = static_cast<double>(std::max(update_bytes_,
+            expected_update_bytes(layout_, settings_, true)));
+        target = std::min(target, std::floor(static_cast<double>(settings_.round_memory_bytes) / update));
+        if (fold_seconds_ > 0)
+            target = std::min(target, std::floor(0.8 * static_cast<double>(settings_.round_seconds) / fold_seconds_));
+        const relay_space room = relay_.space(session_);
+        if (room.members >= 0)
+            target = std::min(target, std::floor(0.9 * static_cast<double>(room.members) / update));
+        if (room.member_limit >= 0 && static_cast<double>(room.member_limit) < update)
+            target = 0;
+        const long long count = static_cast<long long>(std::max(0.0, target));
+        if (count < settings_.min_students)
+            return false;
+        selected_.clear();
+        cohort_all_ = count >= members;
+        if (cohort_all_)
+        {
+            for (const auto& m : members_)
+                selected_.insert(m.first);
+            return true;
+        }
+        cohort_seed_ = to_hex(random_bytes(8));
+        std::vector<std::pair<long long, std::string>> ranks;
+        for (const auto& m : members_)
+            ranks.push_back(std::make_pair(cohort_rank(cohort_seed_, m.first), m.first));
+        std::sort(ranks.begin(), ranks.end());
+        // The bound lies just above the rank of the last member drawn: the members below it are drawn,
+        // with any other of the same rank.
+        cohort_below_ = ranks[static_cast<size_t>(count - 1)].first + 1;
+        for (const auto& r : ranks)
+            if (r.first < cohort_below_)
+                selected_.insert(r.second);
+        return true;
+    }
+
+    long long master_engine::poll_seconds() const
+    {
+        // Two requests at each poll of a member, within the rate given for the relay, and four polls in a
+        // round at least, so that no member misses a phase; a cohort of the size the room allows keeps
+        // both bounds for the sessions the relay holds.
+        const double seconds = 2 * static_cast<double>(members_.size()) / settings_.relay_requests_per_second;
+        const long long bound = std::max<long long>(10, std::min<long long>(3600, settings_.round_seconds / 4));
+        return std::max<long long>(std::min<long long>(60, bound),
+            std::min<long long>(bound, static_cast<long long>(std::ceil(seconds))));
+    }
+
+    std::string master_engine::stop_reason(long long now) const
+    {
+        const stop_conditions& c = settings_.stop;
+        // The budgets: rounds decided, local steps and tokens of the updates taken, days.
+        if (round_ >= settings_.rounds)
+            return "objective_reached";
+        const long long local_steps = contributions_ * settings_.inner_steps;
+        if (c.max_local_steps > 0 && local_steps >= c.max_local_steps)
+            return "objective_reached";
+        if (c.max_tokens > 0 && c.tokens_per_step > 0 &&
+            static_cast<double>(local_steps) * c.tokens_per_step >= static_cast<double>(c.max_tokens))
+            return "objective_reached";
+        if (c.max_days > 0 && started_ > 0 && static_cast<double>(now - started_) >= c.max_days * 86400)
+            return "time_limit";
+        if (c.quorum_days > 0 && below_quorum_since_ > 0 &&
+            static_cast<double>(now - below_quorum_since_) >= c.quorum_days * 86400)
+            return "quorum_lost";
+        // No update taken for days, once a round started.
+        if (c.empty_days > 0 && last_taken_at_ > 0 &&
+            static_cast<double>(now - last_taken_at_) >= c.empty_days * 86400)
+            return "no_contributions";
+        // The rounds decided, the latest last; a round in progress has not ended.
+        const size_t done = history_.size() - (phase_ == phase::updates || phase_ == phase::evaluations ? 1 : 0);
+        if (done == 0)
+            return std::string();
+        // Rounds in a row whose every step the students rejected.
+        long long rejected = 0;
+        for (size_t k = done; k > 0 && !history_[k - 1].accepted && history_[k - 1].evaluations > 0; --k)
+            ++rejected;
+        if (c.rejected_rounds > 0 && rejected >= c.rejected_rounds)
+            return "converged";
+        // Most evaluations of the latest round evaluated gave a loss that is not finite.
+        for (size_t k = done; k > 0; --k)
+            if (history_[k - 1].evaluations > 0 || std::isfinite(history_[k - 1].validated) || history_[k - 1].diverging)
+            {
+                if (history_[k - 1].diverging)
+                    return "diverged";
+                break;
+            }
+        // The validated losses, their upper medians.
+        std::vector<double> high;
+        for (size_t k = 0; k < done; ++k)
+            if (std::isfinite(history_[k].validated))
+                high.push_back(history_[k].validated);
+        if (c.target_loss > 0 && !high.empty() && high.back() <= c.target_loss)
+            return "target_reached";
+        const bool evaluated = !settings_.consolidation.step_multipliers.empty();
+        if (c.divergence_rounds > 0)
+        {
+            // The losses at the state of the rounds well above the lowest each student measured, in the
+            // rounds that measured them, rounds in a row.
+            long long above = 0;
+            for (size_t k = done; k > 0; --k)
+            {
+                const double r = history_[k - 1].rise;
+                if (!std::isfinite(r))
+                    continue;
+                if (r <= 1 + c.divergence_fraction)
+                    break;
+                if (++above >= c.divergence_rounds)
+                    return "diverged";
+            }
+        }
+        if (c.plateau_rounds > 0)
+        {
+            if (evaluated)
+            {
+                // The gains each student measured at the steps taken, which compare the same data, over the
+                // last rounds the students evaluated.
+                std::vector<double> gains;
+                for (size_t k = done; k > 0 && static_cast<long long>(gains.size()) < c.plateau_rounds; --k)
+                    if (std::isfinite(history_[k - 1].gain))
+                        gains.push_back(history_[k - 1].gain);
+                if (static_cast<long long>(gains.size()) >= c.plateau_rounds)
+                {
+                    double total = 0;
+                    for (double g : gains)
+                        total += g;
+                    if (total < c.plateau_fraction)
+                        return "converged";
+                }
+            }
+            else if (static_cast<long long>(high.size()) > c.plateau_rounds)
+            {
+                const auto split = high.end() - static_cast<std::ptrdiff_t>(c.plateau_rounds);
+                const double before = *std::min_element(high.begin(), split);
+                const double recent = *std::min_element(split, high.end());
+                if (before - recent < c.plateau_fraction * std::abs(before))
+                    return "converged";
+            }
+        }
+        return std::string();
+    }
+
+    void master_engine::acknowledge_read()
+    {
+        // The messages read leave the relay once none of them waits to be read again: the database keeps
+        // what remains to be read. One acknowledgment goes for 256 positions, or between two rounds.
+        if (inbox_.empty() && after_ > acked_master_ && (after_ - acked_master_ >= 256 || phase_ == phase::train))
+        {
+            outbox_.acknowledge("master", after_);
+            acked_master_ = after_;
+        }
+    }
+
+    void master_engine::contributed(const std::string& id)
+    {
+        // A state of admission goes once every member joining with it has contributed, or has left.
+        for (size_t i = 0; i < admissions_.size();)
+        {
+            std::vector<std::string>& w = admissions_[i].waiting;
+            w.erase(std::remove(w.begin(), w.end(), id), w.end());
+            if (w.empty())
+            {
+                outbox_.drop_object(admissions_[i].object_id);
+                admissions_.erase(admissions_.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+            else
+                ++i;
+        }
+    }
+
+    void master_engine::join_members()
+    {
+        if (joining_.empty() && resyncing_.empty())
+            return;
+        // The key a joining member receives is the one of the epoch the next contents go under.
+        rekey();
+        // The state of this round boundary, posted once for every member that joins on it while the
+        // content key that seals it stays the key of the epoch.
+        const std::string digest = digest_hex(state_);
+        if (admissions_.empty() || admissions_.back().digest != digest || admissions_.back().epoch != epoch_)
+        {
+            // A member still waiting on an older state has fetched it or will never contribute. The
+            // oldest goes before the new one is posted, so that the share of the master on the relay
+            // never has to hold one more than it keeps.
+            while (admissions_.size() >= 4)
+            {
+                outbox_.drop_object(admissions_.front().object_id);
+                admissions_.erase(admissions_.begin());
+            }
+            admission a;
+            a.digest = digest;
+            a.epoch = epoch_;
+            post_object("state", floats_to_bytes(state_), a.manifest, &a.object_id);
+            admissions_.push_back(a);
+        }
+        admission& a = admissions_.back();
+        for (const auto& j : joining_)
+        {
+            json body = json::object();
+            body["student"] = j.first;
+            body["epoch"] = epoch_;
+            body["key"] = base64_encode(wrap_for(j.second.agree_der, content_key_, "content\n" + session_));
+            body["after"] = last_position_;
+            send_to(j.first, j.second.agree_der, "acceptance", body);
+            json state = json::object();
+            state["round"] = round_;
+            state["digest"] = digest;
+            state["object"] = a.manifest;
+            send_to(j.first, j.second.agree_der, "state", state);
+            member m = j.second;
+            m.heard_at = now_;
+            members_[j.first] = m;
+            a.waiting.push_back(j.first);
+        }
+        joining_.clear();
+        // A member that asked for the state again receives it the same way, with the key of the epoch and
+        // the position from which to read the box of all again.
+        for (const std::string& id : resyncing_)
+        {
+            const auto it = members_.find(id);
+            if (it == members_.end())
+                continue;
+            json body = json::object();
+            body["student"] = id;
+            body["epoch"] = epoch_;
+            body["key"] = base64_encode(wrap_for(it->second.agree_der, content_key_, "content\n" + session_));
+            body["after"] = last_position_;
+            send_to(id, it->second.agree_der, "acceptance", body);
+            json state = json::object();
+            state["round"] = round_;
+            state["digest"] = digest;
+            state["object"] = a.manifest;
+            send_to(id, it->second.agree_der, "state", state);
+            it->second.resynced_at = now_;
+            ++it->second.resyncs;
+            if (std::find(a.waiting.begin(), a.waiting.end(), id) == a.waiting.end())
+                a.waiting.push_back(id);
+        }
+        resyncing_.clear();
+        if (a.waiting.empty())
+            contributed(std::string());
+    }
+
+    void master_engine::on_subscription(const std::string& inner)
+    {
+        const std::string der = subscription_key_of(inner);
+        if (der.empty())
+            throw schema_error("message of a key that is no member");
+        const envelope e = open_signed(inner, der);
+        if (e.session != session_ || e.to != sign_.key_id() || e.type != "subscribe")
+            throw schema_error("request of subscription for another session or another recipient");
+        const std::string id = e.from;
+        if (joining_.count(id) || pending_seq_.count(id))
+            return;
+        if (removed_.count(id))
+            throw schema_error("request of subscription of a key removed from the session");
+        // Without the proof of the organization, the request receives no answer.
+        if (!rules_.proof_key.empty() && (!e.body.contains("proof") || !same_text(e.body["proof"].as_string(),
+                membership_proof(rules_.proof_key, session_, sign_.key_id(), id))))
+            throw schema_error("request of subscription without the proof of the organization");
+        subscription_request r;
+        r.key_id = id;
+        r.sign_der = der;
+        r.agree_der = base64_decode(e.body["agree"].as_string());
+        r.memory_mb = e.body["hardware"]["memory_mb"].as_int();
+        r.gpu_mb = e.body["hardware"]["gpu_mb"].as_int();
+        r.tokens_per_second = e.body["hardware"]["tokens_per_second"].as_double();
+        r.documents = e.body["volumes"]["documents"].as_int();
+        r.tokens = e.body["volumes"]["tokens"].as_int();
+        const bool fits = r.memory_mb >= rules_.min_memory_mb && r.tokens_per_second >= rules_.min_tokens_per_second &&
+            (!rules_.gpu || r.gpu_mb > 0);
+        const bool room = members_.size() + joining_.size() < rules_.max_students;
+        if (!fits || !room)
+        {
+            json body = json::object();
+            body["student"] = id;
+            body["reason"] = "excluded";
+            send_to(id, r.agree_der, "exclusion", body);
+            outbox_.leave(id);
+            removed_.insert(id);
+            throw schema_error(fits ? "request of subscription beyond the size of the cohort"
+                                    : "request of subscription below the requirements of the session");
+        }
+        if (rules_.automatic)
+        {
+            member m;
+            m.sign_der = der;
+            m.agree_der = r.agree_der;
+            m.seq = e.seq;
+            joining_[id] = m;
+            return;
+        }
+        if (pending_.size() >= rules_.max_pending)
+            throw schema_error("request of subscription beyond the requests kept");
+        pending_.push_back(r);
+        pending_seq_[id] = e.seq;
+    }
+
+    bool master_engine::read_inbox()
+    {
+        bool moved = false;
+        for (const auto& b : relay_.collect(session_, "master", after_))
+        {
+            after_ = b.first;
+            moved = true;
+            try
+            {
+                const std::string inner = open_for_key(b.second, agree_, session_);
+                const auto m = members_.find(signer_of(inner));
+                if (m == members_.end())
+                {
+                    on_subscription(inner);
+                    continue;
+                }
+                const envelope e = open_signed(inner, m->second.sign_der);
+                if (e.session != session_ || e.to != sign_.key_id())
+                    throw schema_error("message for another session or another recipient");
+                if (e.seq <= m->second.seq)
+                    throw schema_error("message replayed or out of order");
+                m->second.seq = e.seq;
+                m->second.heard_at = now_;
+                if (e.type == "update" || e.type == "evaluation")
+                    inbox_.push_back(std::make_pair(m->first, e));
+                else if (e.type == "unsubscribe")
+                    remove_member(m->first, std::string(), false);
+                else if (e.type == "resync")
+                    resync(m->first);
+                else if (e.type != "report" && e.type != "subscribe")
+                    throw schema_error("unexpected " + e.type);
+            }
+            catch (const std::exception& ex)
+            {
+                refuse(ex.what());
+                if (phase_ == phase::updates || phase_ == phase::evaluations)
+                    ++history_.back().refused;
+            }
+        }
+        return moved;
+    }
+
+    bool master_engine::all_heard() const
+    {
+        // A phase waits for the members it expects that are still there: the cohort of the round, then
+        // those whose update it took. A round whose members all left waits for no one.
+        for (const std::string& id : expected_)
+            if (members_.count(id) && !heard_.count(id))
+                return false;
+        return true;
+    }
+
+    void master_engine::dissolve(const std::string& reason)
+    {
+        if (phase_ == phase::done)
+            return;
+        json body = json::object();
+        body["reason"] = reason;
+        publish("dissolve", body);
+        end_reason_ = reason;
+        phase_ = phase::done;
+        flush_quietly();
+    }
+
+    bool master_engine::step(long long now)
+    {
+        now = clock_now(now);
+        now_ = now;
+        if (started_ == 0)
+            started_ = now;
+        // What earlier steps decided leaves first, and a relay still failing stops this step here;
+        // what this step decides leaves at its end, or at a later step. A relay that refuses for lack of
+        // room stops no reading: the master still takes the updates, drops what it refuses and
+        // acknowledges what it read, which give room back, and starts no round until room comes back.
+        blocked_ = false;
+        try
+        {
+            flush();
+        }
+        catch (const unavailable& e)
+        {
+            if (e.transient() || !e.full())
+                throw;
+            blocked_ = true;
+        }
+        const bool moved = advance(now);
+        acknowledge_read();
+        flush_quietly();
+        return moved;
+    }
+
+    bool master_engine::advance(long long now)
+    {
+        if (lease_at_ == 0)
+            lease_at_ = now;
+        if (phase_ != phase::done && now - lease_at_ >= lease_seconds)
+        {
+            json body = json::object();
+            body["until"] = now + lease_days * 86400;
+            publish("lease", body);
+            lease_at_ = now;
+        }
+        // The quorum, once a round ran.
+        if (phase_ != phase::done && static_cast<long long>(members_.size()) < settings_.min_students &&
+            !history_.empty())
+        {
+            if (below_quorum_since_ == 0)
+                below_quorum_since_ = now;
+        }
+        else
+        {
+            below_quorum_since_ = 0;
+        }
+        switch (phase_)
+        {
+            case phase::train:
+            {
+                const bool moved = read_inbox();
+                // What members sent for a round already decided.
+                for (const auto& item : inbox_)
+                    discard(item.first, item.second);
+                inbox_.clear();
+                // A member silent for the lease of the master is removed; a member that joins is heard.
+                std::vector<std::string> silent;
+                for (const auto& m : members_)
+                    if (now - m.second.heard_at > master_lease_days * 86400)
+                        silent.push_back(m.first);
+                for (const std::string& id : silent)
+                    remove_member(id, "inactive", true);
+                join_members();
+                // The conditions that end the session.
+                const std::string why = stop_reason(now);
+                if (!why.empty())
+                {
+                    end_session(why);
+                    return true;
+                }
+                if (static_cast<long long>(members_.size()) < settings_.min_students || blocked_)
+                    return moved;
+                // A relay without room for the smallest round starts none: the room comes back as the
+                // retention and the members free it. The size of the largest update of the last round
+                // sizes the next cohort, within what the codec of the session gives.
+                if (update_bytes_round_ > 0)
+                    update_bytes_ = std::min(update_bytes_round_, expected_update_bytes(layout_, settings_, true));
+                update_bytes_round_ = 0;
+                if (!choose_cohort())
+                {
+                    if (!waiting_room_)
+                        refuse("the relay leaves no room for the updates of a round: the round waits");
+                    waiting_room_ = true;
+                    return moved;
+                }
+                waiting_room_ = false;
+                floors_.push_back(std::make_pair(round_, last_position_));
+                if (last_taken_at_ == 0)
+                    last_taken_at_ = now;
+                heard_.clear();
+                before_.clear();
+                rises_.clear();
+                consolidator_.clear_contributions();
+                history_.push_back(round_record());
+                history_.back().round = round_;
+                announce_round(now);
+                phase_ = phase::updates;
+                return true;
+            }
+            case phase::updates:
+                return take_updates(now);
+            case phase::evaluations:
+                return take_evaluations(now);
+            case phase::done:
+            {
+                const bool moved = read_inbox();
+                for (const auto& item : inbox_)
+                    discard(item.first, item.second);
+                inbox_.clear();
+                return moved;
+            }
+        }
+        return false;
+    }
+
+    void master_engine::announce_round(long long now)
+    {
+        // The command to train, to the cohort drawn, until the deadline.
+        json body = json::object();
+        body["round"] = round_;
+        body["digest"] = digest_hex(state_);
+        body["inner_steps"] = settings_.inner_steps;
+        deadline_ = now + settings_.round_seconds;
+        body["deadline"] = deadline_;
+        if (!cohort_all_)
+        {
+            json cohort = json::object();
+            cohort["seed"] = cohort_seed_;
+            cohort["below"] = cohort_below_;
+            body["cohort"] = cohort;
+        }
+        body["poll"] = poll_seconds();
+        publish("round", body);
+        expected_ = selected_;
+        for (const std::string& id : resyncing_)
+            expected_.erase(id);
+    }
+
+    void master_engine::end_session(const std::string& reason)
+    {
+        json body = json::object();
+        body["reason"] = reason;
+        publish("close", body);
+        end_reason_ = reason;
+        phase_ = phase::done;
+    }
+
+    void master_engine::resync(const std::string& id)
+    {
+        // A member that no longer holds the state of the session receives it again at the next round
+        // boundary, with the key of the epoch, twice a day at most (it asks once a day at most); it takes
+        // no part in the round in progress meanwhile. A member that asks a fourth time without an update
+        // taken in between cannot follow the session: it is excluded, which a signature of the master
+        // decides.
+        member& m = members_[id];
+        if (resyncing_.count(id) || (m.resynced_at > 0 && now_ - m.resynced_at < lease_seconds / 2))
+            return;
+        if (m.resyncs >= max_resyncs)
+        {
+            remove_member(id, "out_of_sync", true);
+            return;
+        }
+        resyncing_.insert(id);
+        expected_.erase(id);
+    }
+
+    bool master_engine::take_updates(long long now)
+    {
+        bool moved = read_inbox();
+        std::vector<std::pair<std::string, envelope>> items;
+        items.swap(inbox_);
+        for (size_t k = 0; k < items.size(); ++k)
+        {
+            const std::string& id = items[k].first;
+            const envelope& e = items[k].second;
+            moved = true;
+            try
+            {
+                if (!members_.count(id))
+                {
+                    discard(id, e);
+                    continue;   // left since
+                }
+                if (e.type == "evaluation")
+                    continue;   // of an earlier round
+                if (e.type != "update")
+                    throw schema_error("unexpected " + e.type);
+                if (e.body["round"].as_int() != round_ || e.body["digest"].as_string() != digest_hex(state_))
+                    throw schema_error("update of another round or another state");
+                if (heard_.count(id))
+                    throw schema_error("second update of the round");
+                if (!selected_.count(id))
+                    throw schema_error("update of a member outside the cohort of the round");
+                const auto started = std::chrono::steady_clock::now();
+                // An update is read within the size the codec of the session gives, before any chunk.
+                const object_manifest dm = object_manifest::from_json(e.body["delta"],
+                    expected_delta_bytes(layout_, settings_.uplink), "delta");
+                // An object of the master, whose key a member holds, is no update of that member.
+                if (own_object(dm.object_id))
+                    throw schema_error("an update that names an object of the master");
+                std::string key;
+                if (!unwrap_with(agree_, base64_decode(dm.wrapped_key),
+                        "object\n" + session_ + "\n" + dm.object_id, key))
+                    throw schema_error("object whose key this master cannot open");
+                std::vector<std::string> chunks(dm.chunks.size());
+                for (size_t i = 0; i < chunks.size(); ++i)
+                    if (!relay_.get_chunk(session_, dm.object_id, i, chunks[i]))
+                        throw schema_error("chunk missing");
+                dlib::compressed_delta packed;
+                read_serialized(open_object(dm, chunks, key), packed);
+                if (packed.dimension() != layout_.size())
+                    throw schema_error("update of another dimension");
+                dlib::curvature_summary curvature;
+                if (e.body.contains("curvature"))
+                {
+                    const object_manifest cm = object_manifest::from_json(e.body["curvature"],
+                        curvature_bound(layout_), "curvature");
+                    if (own_object(cm.object_id))
+                        throw schema_error("an update that names an object of the master");
+                    std::string ckey;
+                    if (!unwrap_with(agree_, base64_decode(cm.wrapped_key), "object\n" + session_ + "\n" + cm.object_id,
+                            ckey))
+                        throw schema_error("object whose key this master cannot open");
+                    std::vector<std::string> cchunks(cm.chunks.size());
+                    for (size_t i = 0; i < cchunks.size(); ++i)
+                        if (!relay_.get_chunk(session_, cm.object_id, i, cchunks[i]))
+                            throw schema_error("chunk missing");
+                    read_serialized(open_object(cm, cchunks, ckey), curvature);
+                    if (!curvature.matches(layout_))
+                        throw schema_error("curvature of another layout");
+                    outbox_.drop_object(cm.object_id);
+                }
+                // Both objects are read: a failure of the relay before this point reads the update again.
+                outbox_.drop_object(dm.object_id);
+                // Every student weighs alike, whatever it declares.
+                consolidator_.add(packed, 1.0, curvature, round_);
+                heard_[id] = true;
+                contributed(id);
+                members_[id].resyncs = 0;
+                // The pace of this master and the size of the updates, which size the next cohorts.
+                const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                fold_seconds_ = fold_seconds_ > 0 ? 0.8 * fold_seconds_ + 0.2 * took : took;
+                long long stored = dm.size + 64 * static_cast<long long>(dm.chunks.size()) + 2048;
+                if (e.body.contains("curvature"))
+                    stored += e.body["curvature"]["size"].as_int(0) + 64;
+                update_bytes_round_ = std::max(update_bytes_round_, stored);
+                // A student on the documents of its computer sends no loss; one that is not finite arrives
+                // as 1e30.
+                if (e.body.contains("loss"))
+                {
+                    const double loss = e.body["loss"].as_double();
+                    before_.push_back(std::isfinite(loss) ? loss : 1e30);
+                    // Against the lowest this member measured before, which no other member's data
+                    // changes.
+                    if (loss < 1e29)
+                    {
+                        const auto lowest = lowest_loss_.find(id);
+                        if (lowest != lowest_loss_.end() && lowest->second > 0)
+                            rises_.push_back(loss / lowest->second);
+                        if (lowest == lowest_loss_.end() || loss < lowest->second)
+                            lowest_loss_[id] = loss;
+                    }
+                }
+            }
+            catch (const unavailable& ex)
+            {
+                // The relay failed for a while: this update and the next ones are read again later.
+                if (!ex.transient())
+                {
+                    refuse(ex.what());
+                    ++history_.back().refused;
+                    discard(id, e);
+                    continue;
+                }
+                inbox_.insert(inbox_.begin(), items.begin() + static_cast<std::ptrdiff_t>(k), items.end());
+                throw;
+            }
+            catch (const std::exception& ex)
+            {
+                refuse(ex.what());
+                ++history_.back().refused;
+                discard(id, e);
+            }
+        }
+        if (!all_heard() && now < deadline_)
+            return moved;
+        if (heard_.empty())
+        {
+            // No update reached the round by its deadline: the members of its cohort are away, or busy. The
+            // round waits on, its deadline moved and its cohort drawn again among all the members, so that
+            // a day when the members are busy spends no round; the conditions that end the session apply.
+            const std::string why = stop_reason(now);
+            if (!why.empty())
+            {
+                end_session(why);
+                return true;
+            }
+            choose_cohort();
+            ++history_.back().extensions;
+            announce_round(now);
+            return true;
+        }
+
+        round_record& rec = history_.back();
+        rec.updates = heard_.size();
+        contributions_ += static_cast<long long>(heard_.size());
+        last_taken_at_ = now;
+        // The losses the students measured at the state of the round: their median, their rise against the
+        // lowest each student measured, and, in a session that evaluates no step, the validated loss of the
+        // round before, from enough students; most of them not finite tell a session that diverges.
+        std::vector<double> finite;
+        for (double l : before_)
+            if (l < 1e29)
+                finite.push_back(l);
+        std::sort(finite.begin(), finite.end());
+        rec.loss = finite.empty() ? 0 : finite[(finite.size() - 1) / 2];
+        std::sort(rises_.begin(), rises_.end());
+        if (!rises_.empty() && static_cast<long long>(rises_.size()) >= std::min<long long>(3, settings_.min_students))
+            rec.rise = rises_[(rises_.size() - 1) / 2];
+        if (!before_.empty() && 2 * (before_.size() - finite.size()) > before_.size())
+            rec.diverging = true;
+        if (settings_.consolidation.step_multipliers.empty() && !before_.empty() && history_.size() >= 2)
+        {
+            round_record& previous = history_[history_.size() - 2];
+            if (static_cast<long long>(finite.size()) >= std::min<long long>(3, settings_.min_students))
+            {
+                previous.validated = finite[finite.size() / 2];
+                previous.validated_low = finite[(finite.size() - 1) / 2];
+            }
+        }
+        bool consolidated = false;
+        try { consolidated = !heard_.empty() && consolidator_.consolidate(); }
+        catch (const std::exception& ex) { refuse(ex.what()); }
+        if (!consolidated)
+        {
+            decide(false, 0, std::vector<float>(), json());
+            return true;
+        }
+        // The direction every replica applies is the one decoded from what is published.
+        const dlib::delta_encoder before_encoding = downlink_;
+        dlib::compressed_delta packed;
+        try
+        {
+            downlink_.encode(layout_, consolidator_.proposal(), packed);
+            dlib::decode_delta(packed, direction_);
+        }
+        catch (const std::exception& ex)
+        {
+            downlink_ = before_encoding;
+            refuse(ex.what());
+            decide(false, 0, std::vector<float>(), json());
+            return true;
+        }
+        // The oldest direction kept goes before the new one is posted: the share of the master on the
+        // relay never has to hold one more than it keeps.
+        while (directions_.size() >= kept_directions)
+        {
+            outbox_.drop_object(directions_.front());
+            directions_.pop_front();
+        }
+        std::string direction_object;
+        post_object("delta", serialized(packed), direction_manifest_, &direction_object);
+        directions_.push_back(direction_object);
+        direction_posted_ = true;
+        if (settings_.consolidation.step_multipliers.empty())
+        {
+            decide(true, consolidator_.step_size(1.0), direction_, direction_manifest_);
+            return true;
+        }
+        steps_.clear();
+        for (double m : settings_.consolidation.step_multipliers)
+            steps_.push_back(consolidator_.step_size(m));
+        json body = json::object();
+        body["round"] = round_;
+        body["digest"] = digest_hex(state_);
+        body["inner_steps"] = settings_.inner_steps;
+        deadline_ = now + settings_.round_seconds;
+        body["deadline"] = deadline_;
+        body["direction"] = direction_manifest_;
+        body["steps"] = number_array(steps_);
+        body["trust"] = settings_.consolidation.trust_ratio;
+        body["poll"] = poll_seconds();
+        publish("round", body);
+        // The evaluations come from the members whose update the round took.
+        expected_.clear();
+        for (const auto& h : heard_)
+            expected_.insert(h.first);
+        heard_.clear();
+        losses_.clear();
+        votes_.clear();
+        phase_ = phase::evaluations;
+        // The downlink keeps the residual of this direction only if the round takes it.
+        downlink_saved_ = before_encoding;
+        return true;
+    }
+
+    bool master_engine::take_evaluations(long long now)
+    {
+        bool moved = read_inbox();
+        std::vector<std::pair<std::string, envelope>> items;
+        items.swap(inbox_);
+        for (const auto& item : items)
+        {
+            const std::string& id = item.first;
+            const envelope& e = item.second;
+            moved = true;
+            try
+            {
+                if (!members_.count(id))
+                {
+                    discard(id, e);
+                    continue;   // left since
+                }
+                if (e.type != "evaluation" || e.body["round"].as_int() != round_)
+                {
+                    discard(id, e);
+                    throw schema_error("unexpected " + e.type);
+                }
+                if (heard_.count(id))
+                    throw schema_error("second evaluation of the round");
+                if (!expected_.count(id))
+                    throw schema_error("evaluation of a member whose update the round did not take");
+                std::vector<double> l;
+                if (e.body.contains("vote"))
+                {
+                    const long long vote = e.body["vote"].as_int();
+                    if (vote < 0 || vote > static_cast<long long>(steps_.size()))
+                        throw schema_error("vote for a candidate the round does not have");
+                    votes_.push_back(static_cast<size_t>(vote));
+                }
+                else
+                {
+                    for (const json& v : e.body["losses"].elements())
+                        l.push_back(v.as_double());
+                    if (l.size() != steps_.size() + 1)
+                        throw schema_error("evaluation of another number of steps");
+                    losses_.push_back(l);
+                }
+                heard_[id] = true;
+            }
+            catch (const std::exception& ex)
+            {
+                refuse(ex.what());
+                ++history_.back().refused;
+            }
+        }
+        if (!all_heard() && now < deadline_)
+            return moved;
+        history_.back().evaluations = losses_.size() + votes_.size();
+        // Votes and losses decide together once each evaluation is read as a vote: a loss of 0 for
+        // the candidate a student prefers and of 1 for the others.
+        if (!votes_.empty())
+        {
+            for (const auto& l : losses_)
+                votes_.push_back(lowest(l));
+            losses_.clear();
+            for (size_t v : votes_)
+            {
+                std::vector<double> row(steps_.size() + 1, 1.0);
+                row[v] = 0.0;
+                losses_.push_back(row);
+            }
+        }
+        size_t best = 0;
+        if (!losses_.empty())
+            best = dlib::delta_consolidator::choose_multiplier(losses_, std::vector<double>(losses_.size(), 1.0));
+        // When the students sent losses and not votes: the validated loss, the upper and the lower median of
+        // the losses at the state the round reaches, and the median of the gains each student measured at
+        // the step taken, from enough students; most losses at the state of the round not finite tell a
+        // session that diverges.
+        if (votes_.empty() && !losses_.empty())
+        {
+            round_record& rec = history_.back();
+            const long long enough = std::min<long long>(3, settings_.min_students);
+            std::vector<double> at, gains;
+            size_t lost = 0;
+            for (const auto& l : losses_)
+            {
+                if (!(l[0] < 1e29))
+                {
+                    ++lost;
+                    continue;
+                }
+                if (l[best] < 1e29)
+                    at.push_back(l[best]);
+                if (l[0] > 0 && l[best] < 1e29)
+                    gains.push_back(best == 0 ? 0.0 : (l[0] - l[best]) / l[0]);
+            }
+            rec.diverging = rec.diverging || 2 * lost > losses_.size();
+            std::sort(at.begin(), at.end());
+            if (static_cast<long long>(at.size()) >= enough)
+            {
+                rec.validated = at[at.size() / 2];
+                rec.validated_low = at[(at.size() - 1) / 2];
+            }
+            std::sort(gains.begin(), gains.end());
+            // The upper median: a minority of students that claim no gain cannot end the session.
+            if (static_cast<long long>(gains.size()) >= enough)
+                rec.gain = gains[gains.size() / 2];
+        }
+        if (best == 0)
+        {
+            downlink_ = downlink_saved_;
+            decide(false, 0, std::vector<float>(), json());
+        }
+        else
+            decide(true, steps_[best - 1], direction_, json());
+        return true;
+    }
+
+    void master_engine::decide(bool accepted, double step, const std::vector<float>& direction, const json& manifest)
+    {
+        round_record& rec = history_.back();
+        if (accepted)
+        {
+            dlib::apply_consolidated_step(layout_, state_, direction, step, settings_.consolidation.trust_ratio);
+            consolidator_.commit();
+        }
+        else
+            consolidator_.reject();
+        rec.accepted = accepted;
+        rec.step = step;
+        json body = json::object();
+        body["round"] = round_;
+        body["accepted"] = accepted;
+        body["step"] = step;
+        body["trust"] = settings_.consolidation.trust_ratio;
+        body["digest"] = digest_hex(state_);
+        if (accepted && !manifest.is_null())
+            body["direction"] = manifest;
+        publish("decision", body);
+        // A rejected direction is of no use to anyone; an accepted one stays for the members that are
+        // behind, for the last rounds.
+        if (!accepted && direction_posted_)
+        {
+            outbox_.drop_object(directions_.back());
+            directions_.pop_back();
+        }
+        direction_posted_ = false;
+        while (directions_.size() > kept_directions)
+        {
+            outbox_.drop_object(directions_.front());
+            directions_.pop_front();
+        }
+        // The messages to all before the oldest round a member can still follow are of use to no one.
+        const long long oldest = round_ + 1 - static_cast<long long>(kept_directions);
+        long long through = 0;
+        while (!floors_.empty() && floors_.front().first <= oldest)
+        {
+            through = floors_.front().second;
+            floors_.pop_front();
+        }
+        if (through > acked_all_)
+        {
+            outbox_.acknowledge("all", through);
+            acked_all_ = through;
+        }
+        ++round_;
+        phase_ = phase::train;
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    student_engine::student_engine(relay& r, const std::string& session, const std::string& master_sign_der,
+        const std::string& master_agree_der, trainable& model, const session_settings& settings,
+        const student_privacy& privacy, unsigned long seed)
+        : relay_(r), session_(session), master_sign_(master_sign_der), master_agree_(master_agree_der),
+          model_(model), settings_(settings), sign_(key_pair::generate()), agree_(key_pair::generate()),
+          layout_(model.layout()), uplink_(settings.uplink), privacy_(privacy)
+    {
+        settings_.check();
+        outbox_ = relay_outbox(false, system_seed(seed));
+        // The noise of the updates comes from the seed and from the system, so that two students
+        // seeded alike never draw the same noise.
+        rnd_.set_seed(std::to_string(seed) + to_hex(random_bytes(16)));
+        if (privacy_.max_epsilon > 0 && !(privacy_.vote_epsilon > 0 && std::isfinite(privacy_.vote_epsilon)))
+            privacy_.vote_epsilon = 1;
+    }
+
+    double student_engine::epsilon_spent() const
+    {
+        return spent_.epsilon(privacy_.delta);
+    }
+
+    std::string student_engine::digest() const
+    {
+        return digest_hex(state_);
+    }
+
+    void student_engine::flush()
+    {
+        for (const std::string& why : outbox_.flush(relay_, session_, nullptr, now_))
+            refusals_.push_back(why);
+        settle();
+    }
+
+    void student_engine::settle()
+    {
+        // An update stored whole is delivered; one withdrawn returns to the residual of the compression,
+        // so that the work of the round reaches a later one, and its round is evaluated by others only.
+        // An update whose message may have reached the relay, its answer lost, stays out of the residual:
+        // its master may have taken it, and the student still evaluates its round when asked.
+        std::vector<long long> sent, withdrawn, uncertain;
+        outbox_.take_finished(sent, withdrawn, &uncertain);
+        for (long long g : sent)
+            unsent_.erase(g);
+        for (long long g : withdrawn)
+        {
+            const auto it = unsent_.find(g);
+            if (it == unsent_.end())
+                continue;
+            if (std::find(uncertain.begin(), uncertain.end(), g) != uncertain.end())
+            {
+                refusals_.push_back("round " + std::to_string(it->second.first) +
+                    ": the update may have reached the relay; its values stay out of the residual");
+                unsent_.erase(it);
+                continue;
+            }
+            uplink_.reinstate(it->second.second);
+            withdrawn_round_ = it->second.first;
+            refusals_.push_back("round " + std::to_string(it->second.first) +
+                ": the update could not be stored in time; its values return to the residual");
+            unsent_.erase(it);
+        }
+    }
+
+    long long student_engine::poll_after(long long now) const
+    {
+        long long wait = poll_;
+        // A member outside the cohort of a round has nothing to do before its end.
+        if (skipped_round_ == round_ && deadline_ > now)
+            wait = std::max(wait, std::min<long long>(deadline_ - now, 6 * 3600));
+        // An update that waits for room is tried again at the pause the relay gave.
+        const long long until = outbox_.waiting_until();
+        if (until > now)
+            wait = wait > 0 ? std::min(wait, until - now) : until - now;
+        return wait;
+    }
+
+    void student_engine::set_storage(const std::string& state)
+    {
+        if (state == "ok" || state == "low" || state == "full")
+            storage_ = state;
+    }
+
+    void student_engine::flush_quietly()
+    {
+        try
+        {
+            flush();
+        }
+        catch (const unavailable&)
+        {
+            // Held for a later step.
+        }
+    }
+
+    void student_engine::send(const std::string& type, const json& body, const std::string& tag)
+    {
+        const long long epoch = keys_.empty() ? 0 : keys_.rbegin()->first;
+        const std::string blob = sign_envelope(new_envelope(session_, type, epoch, ++seq_, key_id_of(master_sign_),
+            now_, body), sign_);
+        outbox_.deposit("master", seal_for_key(blob, master_agree_, session_), tag);
+    }
+
+    void student_engine::subscribe(const subscription_offer& offer, const std::string& proof_key)
+    {
+        // The membership on the relay is taken at once: a relay that refuses it tells the caller, which
+        // may try again later; the request then follows the sendings of the engine.
+        relay_.join(session_, sign_.key_id());
+        json body = json::object();
+        body["sign"] = base64_encode(sign_.public_der());
+        body["agree"] = base64_encode(agree_.public_der());
+        json hardware = json::object();
+        hardware["memory_mb"] = offer.memory_mb;
+        hardware["gpu_mb"] = offer.gpu_mb;
+        hardware["tokens_per_second"] = offer.tokens_per_second;
+        body["hardware"] = hardware;
+        // The volumes go as their order of magnitude: the master learns no exact count of documents.
+        json volumes = json::object();
+        volumes["documents"] = magnitude(offer.documents);
+        volumes["tokens"] = magnitude(offer.tokens);
+        body["volumes"] = volumes;
+        if (!proof_key.empty())
+            body["proof"] = membership_proof(proof_key, session_, key_id_of(master_sign_), sign_.key_id());
+        send("subscribe", body);
+        flush_quietly();
+    }
+
+    void student_engine::failed_training()
+    {
+        // A student whose training fails for good three rounds in a row leaves the session, so that no
+        // round waits for its update until the deadline.
+        if (++failed_rounds_ >= 3)
+        {
+            refusals_.push_back("round " + std::to_string(round_) + ": the training fails round after round");
+            unsubscribe("abandoned");
+        }
+    }
+
+    void student_engine::unsubscribe(const std::string& reason)
+    {
+        if (stopped_)
+            return;
+        json body = json::object();
+        body["reason"] = reason;
+        send("unsubscribe", body);
+        outbox_.leave(sign_.key_id());
+        stopped_ = true;
+        end_reason_ = reason;
+        flush_quietly();
+    }
+
+    const std::string& student_engine::epoch_key(long long epoch) const
+    {
+        const auto it = keys_.find(epoch);
+        if (it == keys_.end())
+            throw schema_error("no content key for epoch " + std::to_string(epoch));
+        return it->second;
+    }
+
+    std::string student_engine::fetch_object(const object_manifest& m, const std::string& key)
+    {
+        std::vector<std::string> chunks(m.chunks.size());
+        for (size_t i = 0; i < chunks.size(); ++i)
+            if (!relay_.get_chunk(session_, m.object_id, i, chunks[i]))
+                throw schema_error("chunk missing");
+        return open_object(m, chunks, key);
+    }
+
+    json student_engine::seal_object_for_master(const std::string& kind, const std::string& data)
+    {
+        const std::string id = new_identifier();
+        const std::string key = random_bytes(32);
+        sealed_object so = seal_object(data, kind, id, key);
+        so.manifest.wrapped_key = base64_encode(wrap_for(master_agree_, key, "object\n" + session_ + "\n" + id));
+        for (size_t i = 0; i < so.chunks.size(); ++i)
+            outbox_.put_chunk(id, i, so.chunks[i]);
+        return so.manifest.to_json();
+    }
+
+    bool student_engine::read_own_box()
+    {
+        bool moved = false;
+        for (const auto& b : relay_.collect(session_, "s." + sign_.key_id(), after_own_))
+        {
+            const long long previous_position = after_own_, previous_seq = master_seq_own_;
+            after_own_ = b.first;
+            moved = true;
+            try
+            {
+                const envelope e = open_signed(open_for_key(b.second, agree_, session_), master_sign_);
+                if (e.session != session_ || e.to != sign_.key_id())
+                    throw schema_error("message for another session or another student");
+                if (e.seq <= master_seq_own_)
+                    throw schema_error("message replayed or out of order");
+                master_seq_own_ = e.seq;
+                if (e.type == "acceptance")
+                {
+                    if (e.body["student"].as_string() != sign_.key_id())
+                        throw schema_error("acceptance of another student");
+                    std::string key;
+                    if (!unwrap_with(agree_, base64_decode(e.body["key"].as_string()), "content\n" + session_, key))
+                        throw schema_error("content key that this student cannot open");
+                    keys_[e.body["epoch"].as_int()] = key;
+                    heard_at_ = now_;
+                    // What the master sent to all before this member joined is none of its business. A
+                    // member that asked for the state again reads the box of all again from that position,
+                    // the messages sent after this one: what it passed over while it waited follows the
+                    // state it receives.
+                    if (syncing_ && e.body.contains("after"))
+                    {
+                        after_all_ = e.body["after"].as_int();
+                        master_seq_ = e.seq;
+                    }
+                    else if (e.body.contains("after"))
+                        after_all_ = std::max(after_all_, e.body["after"].as_int());
+                }
+                else if (e.type == "epoch")
+                {
+                    if (e.body["epoch"].as_int() != e.epoch + 1)
+                        throw schema_error("key of an epoch that does not follow");
+                    for (const json& k : e.body["keys"].elements())
+                    {
+                        if (k["student"].as_string() != sign_.key_id())
+                            continue;
+                        std::string key;
+                        if (!unwrap_with(agree_, base64_decode(k["key"].as_string()), "content\n" + session_, key))
+                            throw schema_error("content key that this student cannot open");
+                        keys_[e.body["epoch"].as_int()] = key;
+                    }
+                }
+                else if (e.type == "state")
+                    on_state(e);
+                else if (e.type == "exclusion")
+                {
+                    if (e.body["student"].as_string() != sign_.key_id())
+                        throw schema_error("exclusion of another student");
+                    stopped_ = true;
+                    end_reason_ = e.body["reason"].as_string();
+                    return true;
+                }
+                else
+                    throw schema_error("unexpected " + e.type);
+            }
+            catch (const unavailable& ex)
+            {
+                if (ex.transient())
+                {
+                    // Read again at the next step.
+                    after_own_ = previous_position;
+                    master_seq_own_ = previous_seq;
+                    throw;
+                }
+                refusals_.push_back(ex.what());
+            }
+            catch (const std::exception& ex)
+            {
+                refusals_.push_back(ex.what());
+            }
+        }
+        // What this member read of its own box leaves the relay. The engine keeps nothing on disk yet:
+        // once it does, this acknowledgment follows the writing of what the messages brought.
+        if (after_own_ > acked_own_)
+        {
+            outbox_.acknowledge("s." + sign_.key_id(), after_own_);
+            acked_own_ = after_own_;
+        }
+        return moved;
+    }
+
+    void student_engine::on_state(const envelope& e)
+    {
+        // A state at the start of the membership, and one again when this member asked for it: a master
+        // cannot set the model a student evaluates otherwise.
+        if (have_state_ && !syncing_)
+            throw schema_error("a state replaces the model of a student only before its first round or when it asks");
+        if (have_state_ && e.body["round"].as_int() < round_)
+            throw schema_error("a state of a round before the one this student holds");
+        const long long size = static_cast<long long>(layout_.size() * sizeof(float));
+        const object_manifest m = object_manifest::from_json(e.body["object"], size, "object");
+        if (m.size != size)
+            throw schema_error("state of another size");
+        const std::string bytes = fetch_object(m, object_key_for(epoch_key(e.epoch), m.object_id));
+        std::vector<float> s(layout_.size());
+        if (!s.empty())
+            std::memcpy(s.data(), bytes.data(), bytes.size());
+        if (digest_hex(s) != e.body["digest"].as_string())
+            throw schema_error("state that differs from its digest");
+        for (float v : s)
+            if (!std::isfinite(v))
+                throw schema_error("state with a value that is not finite");
+        state_ = s;
+        round_ = e.body["round"].as_int();
+        have_state_ = true;
+        if (syncing_)
+        {
+            // The residual of the compression and the rounds in progress belong to the state left behind.
+            syncing_ = false;
+            stuck_since_ = 0;
+            uplink_ = dlib::delta_encoder(settings_.uplink);
+            unsent_.clear();
+            direction_round_ = trained_round_ = evaluated_round_ = skipped_round_ = withdrawn_round_ = -1;
+            deadline_ = 0;
+            refusals_.push_back("round " + std::to_string(round_) + ": this student holds the state of the session again");
+        }
+    }
+
+    void student_engine::ask_resync(const std::string& why)
+    {
+        // A member that no longer holds the state of the others asks its master for the state of the
+        // session, once a day at most, and takes part in no round until it comes: its update would not
+        // count. It leaves nothing on its own: only its master, by a signed exclusion, or its lease ends
+        // its membership, so that a relay that loses messages costs rounds and never a purge.
+        if (!syncing_)
+            refusals_.push_back("round " + std::to_string(round_) + ": " + why +
+                "; this student asks its master for the state of the session");
+        syncing_ = true;
+        if (resync_at_ > 0 && now_ - resync_at_ < lease_seconds)
+            return;
+        json body = json::object();
+        body["round"] = round_;
+        send("resync", body);
+        resync_at_ = now_;
+    }
+
+    bool student_engine::step(long long now)
+    {
+        now_ = clock_now(now);
+        if (subscribed_at_ == 0)
+            subscribed_at_ = now_;
+        // What earlier steps decided leaves first, after the end of the membership too, and a relay
+        // still failing stops this step here; what this step decides leaves at its end, or later. An
+        // update that waits for room stops nothing: the member keeps reading meanwhile.
+        const size_t before = outbox_.size();
+        flush();
+        const bool sent = outbox_.size() < before;
+        const bool moved = advance();
+        flush_quietly();
+        return moved || sent;
+    }
+
+    bool student_engine::advance()
+    {
+        if (stopped_)
+            return false;
+        // Nothing signed by the master for the length of the lease: the session is over here, whatever the
+        // relay answers.
+        if (!keys_.empty() && now_ - heard_at_ > lease_days * 86400)
+        {
+            stopped_ = true;
+            end_reason_ = "lease_expired";
+            return true;
+        }
+        bool moved = read_own_box();
+        if (stopped_)
+            return moved;
+        if (keys_.empty())
+        {
+            // A request that its master leaves without an answer for the length of the lease is withdrawn:
+            // a request without the proof of the organization receives none.
+            if (now_ - subscribed_at_ > lease_days * 86400)
+            {
+                refusals_.push_back("the master did not answer the request of subscription");
+                unsubscribe("student_left");
+                return true;
+            }
+            return moved;
+        }
+        // A member that waits for the state of the session asks again every day.
+        if (syncing_ && now_ - resync_at_ >= lease_seconds)
+            ask_resync("the state of the session has not come");
+        // The session ends here past the days its description announced, a day of grace given, whatever
+        // its master does.
+        if (settings_.stop.max_days > 0 &&
+            static_cast<double>(now_ - subscribed_at_) > settings_.stop.max_days * 86400 + 86400)
+        {
+            refusals_.push_back("the session runs past the days it announced");
+            unsubscribe("time_limit");
+            return true;
+        }
+        // A report every day keeps the membership alive with the master, rounds stopped included: the
+        // tokens trained, which the master can count from the rounds, and the privacy spent.
+        if (reported_at_ == 0)
+            reported_at_ = now_;
+        else if (now_ - reported_at_ >= lease_seconds)
+        {
+            json body = json::object();
+            body["tokens"] = magnitude(trained_tokens_);
+            body["seconds"] = 0.0;
+            body["pauses"] = 0;
+            const double spent = epsilon_spent();
+            body["epsilon"] = std::isfinite(spent) && spent < 1e6 ? spent : 1e6;
+            body["storage"] = storage_;
+            // The latest report replaces one still waiting: a relay that refuses for lack of room keeps
+            // one report of each member.
+            send("report", body, "report");
+            reported_at_ = now_;
+        }
+        bool stuck = false;   // the master writes in an epoch whose key, or to a state, this member lacks
+        for (const auto& b : relay_.collect(session_, "all", after_all_))
+        {
+            long long epoch = 0;
+            std::string inner;
+            try
+            {
+                inner = open_for_session(b.second, session_, [this](long long ep)
+                    {
+                        auto it = keys_.find(ep);
+                        return it == keys_.end() ? std::string() : it->second;
+                    }, epoch);
+            }
+            catch (const std::exception& ex)
+            {
+                // The key of a later epoch is on its way through the box of this student: the
+                // message is read again once it has come. A message of an epoch before this member
+                // joined is none of its business.
+                if (epoch > keys_.rbegin()->first)
+                {
+                    stuck = true;
+                    break;
+                }
+                after_all_ = b.first;
+                moved = true;
+                if (epoch >= keys_.begin()->first)
+                    refusals_.push_back(ex.what());
+                continue;
+            }
+            envelope e;
+            try
+            {
+                e = open_signed(inner, master_sign_);
+            }
+            catch (const std::exception& ex)
+            {
+                after_all_ = b.first;
+                moved = true;
+                refusals_.push_back(ex.what());
+                continue;
+            }
+            // The state of a member comes through its own box before any round it takes part in: a
+            // round read before it waits for it.
+            if (!have_state_ && e.type != "close" && e.type != "dissolve")
+            {
+                stuck = true;
+                break;
+            }
+            const long long previous_position = after_all_, previous_seq = master_seq_;
+            after_all_ = b.first;
+            moved = true;
+            try
+            {
+                if (e.session != session_ || e.epoch != epoch)
+                    throw schema_error("message of another session or epoch");
+                if (e.seq <= master_seq_)
+                    throw schema_error("message replayed or out of order");
+                master_seq_ = e.seq;
+                heard_at_ = now_;
+                if (e.type == "round")
+                    on_round(e);
+                else if (e.type == "decision")
+                    on_decision(e);
+                else if (e.type == "close" || e.type == "dissolve")
+                {
+                    stopped_ = true;
+                    end_reason_ = e.body["reason"].as_string();
+                    break;
+                }
+            }
+            catch (const unavailable& ex)
+            {
+                if (ex.transient())
+                {
+                    // Read again at the next step.
+                    after_all_ = previous_position;
+                    master_seq_ = previous_seq;
+                    throw;
+                }
+                refusals_.push_back(ex.what());
+            }
+            catch (const std::exception& ex)
+            {
+                refusals_.push_back(ex.what());
+            }
+            // A member that left on a message reads no further.
+            if (stopped_)
+                break;
+        }
+        // A member that its master keeps writing to, but that waits for a key or a state that does not
+        // come, asks for the state of the session after a day, with the key of its epoch.
+        if (!stuck || stopped_)
+            stuck_since_ = 0;
+        else if (stuck_since_ == 0)
+            stuck_since_ = now_;
+        else if (now_ - stuck_since_ > lease_seconds)
+        {
+            ask_resync("the key or the state of this student does not come");
+            stuck_since_ = now_;
+            moved = true;
+        }
+        return moved;
+    }
+
+    void student_engine::on_round(const envelope& e)
+    {
+        // A member that waits for the state of the session takes part in no round.
+        if (!have_state_ || syncing_)
+            return;
+        if (e.body["round"].as_int() > round_)
+        {
+            // The messages of the rounds this member missed left the relay: it no longer holds the
+            // state of the others.
+            ask_resync("a round after rounds this student missed");
+            return;
+        }
+        if (e.body["round"].as_int() != round_)
+            return;
+        if (e.body.contains("poll"))
+            poll_ = e.body["poll"].as_int();
+        if (e.body["digest"].as_string() != digest_hex(state_))
+        {
+            ask_resync("a round on a state this student does not hold");
+            return;
+        }
+        if (!e.body.contains("direction"))
+        {
+            // A round that took no update by its deadline waits on, its deadline moved: a member whose
+            // update the relay could not store in time trains it again.
+            const long long deadline = e.body["deadline"].as_int();
+            if (trained_round_ == round_ && !(withdrawn_round_ == round_ && deadline > deadline_))
+                throw schema_error("second training of the round");
+            // No round beyond those the session announced.
+            if (round_ >= settings_.rounds)
+            {
+                unsubscribe("objective_reached");
+                throw schema_error("round beyond the rounds the session announced");
+            }
+            if (e.body["inner_steps"].as_int() != settings_.inner_steps)
+                throw schema_error("round of another number of local steps than the session");
+            deadline_ = deadline;
+            skipped_round_ = -1;
+            // A round whose cohort leaves this member out: nothing to train or send before its end. A
+            // round read past its deadline is left to the others, since its update would come late.
+            if ((e.body.contains("cohort") && cohort_rank(e.body["cohort"]["seed"].as_string(), sign_.key_id()) >=
+                    e.body["cohort"]["below"].as_int()) || now_ >= deadline_)
+            {
+                skipped_round_ = round_;
+                return;
+            }
+            if (exhausted_)
+                return;
+            // What this round releases must fit the budget: the update and, on local documents,
+            // the vote of its evaluation.
+            if (privacy_.local_data && privacy_.max_epsilon > 0)
+            {
+                dlib::privacy_accountant next = spent_;
+                next.add_gaussian(privacy_.noise_multiplier);
+                if (!settings_.consolidation.step_multipliers.empty())
+                    next.add_pure(privacy_.vote_epsilon);
+                if (next.epsilon(privacy_.delta) > privacy_.max_epsilon)
+                {
+                    // The student contributes no more: it leaves, so that no round waits for it.
+                    exhausted_ = true;
+                    refusals_.push_back("round " + std::to_string(round_) + ": the privacy budget is reached");
+                    unsubscribe("privacy_budget");
+                    return;
+                }
+            }
+            try
+            {
+                model_.set_parameters(state_);
+                const double before = privacy_.local_data ? 0.0 : model_.evaluation_loss();
+                std::vector<float> squares(layout_.size(), 0.0f);
+                const long long steps = settings_.inner_steps;
+                model_.train_steps(steps, settings_.curvature_every, privacy_.local_data ? nullptr : &squares);
+                // Asked before the release is counted: a worker that fails here trains the round again.
+                const double tokens_per_step = model_.tokens_per_step();
+                std::vector<float> local;
+                model_.get_parameters(local);
+                std::vector<float> delta(local.size());
+                for (size_t i = 0; i < local.size(); ++i)
+                    delta[i] = state_[i] - local[i];
+                // Clipped always, noised as the policy asks, before compression: what leaves the
+                // computer, the residual of the compression included, derives from the noisy update.
+                dlib::privatize_delta(delta, settings_.clip_norm,
+                    privacy_.local_data ? privacy_.noise_multiplier : 0.0, rnd_);
+                if (privacy_.local_data)
+                    spent_.add_gaussian(privacy_.noise_multiplier);
+                trained_tokens_ += static_cast<long long>(tokens_per_step) * steps;
+                dlib::compressed_delta packed;
+                uplink_.encode(layout_, delta, packed);
+                json body = json::object();
+                body["round"] = round_;
+                body["digest"] = digest_hex(state_);
+                // The master weighs every student alike: on local documents nothing else is sent.
+                if (!privacy_.local_data)
+                    body["weight"] = tokens_per_step * static_cast<double>(steps);
+                {
+                    // The chunks of the update and its message go as one operation, until the deadline
+                    // of the round: refused for good in part, or not stored in time, the update goes
+                    // whole, its stored chunks removed, so that no object it left holds the share of
+                    // this member on the relay, and its values return to the residual.
+                    struct operation
+                    {
+                        relay_outbox& o;
+                        long long id;
+                        operation(relay_outbox& out, long long expires) : o(out), id(out.begin_group(expires)) {}
+                        ~operation() { o.end_group(); }
+                    } whole(outbox_, std::max(deadline_, now_ + 60));
+                    body["delta"] = seal_object_for_master("delta", serialized(packed));
+                    if (!privacy_.local_data)
+                    {
+                        dlib::curvature_summary curvature;
+                        curvature.build(layout_, squares);
+                        body["loss"] = sendable(before);
+                        body["curvature"] = seal_object_for_master("curvature", serialized(curvature));
+                    }
+                    send("update", body);
+                    unsent_[whole.id] = std::make_pair(round_, packed);
+                }
+                trained_round_ = round_;
+                withdrawn_round_ = -1;
+                model_.set_parameters(state_);
+            }
+            catch (const unavailable& ex)
+            {
+                // A worker that fails for a while computes the round at a later step.
+                if (!ex.transient())
+                    failed_training();
+                throw;
+            }
+            catch (const std::exception&)
+            {
+                failed_training();
+                throw;
+            }
+            failed_rounds_ = 0;
+            return;
+        }
+        if (settings_.consolidation.step_multipliers.empty())
+            throw schema_error("evaluation in a session that evaluates no step");
+        const std::vector<json>& steps = e.body["steps"].elements();
+        if (steps.size() != settings_.consolidation.step_multipliers.size())
+            throw schema_error("evaluation of another number of step lengths than the session");
+        // The direction is kept for the decision, even by a member that does not evaluate it.
+        if (direction_round_ != round_)
+        {
+            const object_manifest m = object_manifest::from_json(e.body["direction"],
+                expected_delta_bytes(layout_, settings_.downlink), "direction");
+            dlib::compressed_delta packed;
+            read_serialized(fetch_object(m, object_key_for(epoch_key(e.epoch), m.object_id)), packed);
+            if (packed.dimension() != layout_.size())
+                throw schema_error("direction of another dimension");
+            dlib::decode_delta(packed, direction_);
+            direction_round_ = round_;
+        }
+        // The others evaluate a round whose cohort left this member out, or whose update it could not store.
+        if (skipped_round_ == round_ || withdrawn_round_ == round_)
+            return;
+        if (trained_round_ != round_)
+            throw schema_error("evaluation of a round this student did not train");
+        if (evaluated_round_ == round_)
+            throw schema_error("second evaluation of the round");
+        std::vector<double> losses;
+        model_.set_parameters(state_);
+        losses.push_back(sendable(model_.evaluation_loss()));
+        for (const json& s : steps)
+        {
+            std::vector<float> candidate = state_;
+            dlib::apply_consolidated_step(layout_, candidate, direction_, s.as_double(), e.body["trust"].as_double());
+            model_.set_parameters(candidate);
+            losses.push_back(sendable(model_.evaluation_loss()));
+        }
+        model_.set_parameters(state_);
+        json body = json::object();
+        body["round"] = round_;
+        if (privacy_.local_data)
+        {
+            // A vote, randomized with the budget: the true preference with probability
+            // e^eps / (e^eps + k), each other candidate with probability 1 / (e^eps + k).
+            size_t vote = lowest(losses);
+            if (privacy_.max_epsilon > 0)
+            {
+                const double k = static_cast<double>(losses.size() - 1);
+                const double keep = std::exp(privacy_.vote_epsilon) / (std::exp(privacy_.vote_epsilon) + k);
+                if (rnd_.get_random_double() >= keep)
+                {
+                    size_t other = static_cast<size_t>(rnd_.get_random_32bit_number() % (losses.size() - 1));
+                    vote = other >= vote ? other + 1 : other;
+                }
+                spent_.add_pure(privacy_.vote_epsilon);
+            }
+            else
+            {
+                spent_.add_pure(std::numeric_limits<double>::infinity());
+            }
+            body["vote"] = static_cast<long long>(vote);
+        }
+        else
+        {
+            body["losses"] = number_array(losses);
+        }
+        {
+            // An evaluation the relay cannot store before the deadline of the evaluations is of no use.
+            const long long expires = std::max(e.body["deadline"].as_int(), now_ + 60);
+            outbox_.begin_group(expires);
+            send("evaluation", body);
+            outbox_.end_group();
+        }
+        evaluated_round_ = round_;
+    }
+
+    void student_engine::on_decision(const envelope& e)
+    {
+        if (!have_state_ || syncing_)
+            return;
+        if (e.body["round"].as_int() > round_)
+        {
+            ask_resync("a decision after rounds this student missed");
+            return;
+        }
+        if (e.body["round"].as_int() != round_)
+            return;
+        // A member that cannot reach the state of the master asks for it.
+        if (e.body["accepted"].as_bool())
+        {
+            if (e.body.contains("direction"))
+            {
+                const object_manifest m = object_manifest::from_json(e.body["direction"],
+                    expected_delta_bytes(layout_, settings_.downlink), "direction");
+                dlib::compressed_delta packed;
+                try
+                {
+                    read_serialized(fetch_object(m, object_key_for(epoch_key(e.epoch), m.object_id)), packed);
+                }
+                catch (const schema_error&)
+                {
+                    ask_resync("the direction of the decision is out of reach");
+                    return;
+                }
+                if (packed.dimension() != layout_.size())
+                    throw schema_error("direction of another dimension");
+                dlib::decode_delta(packed, direction_);
+                direction_round_ = round_;
+            }
+            if (direction_round_ != round_)
+            {
+                ask_resync("a decision without its direction");
+                return;
+            }
+            std::vector<float> next = state_;
+            dlib::apply_consolidated_step(layout_, next, direction_, e.body["step"].as_double(),
+                e.body["trust"].as_double());
+            if (digest_hex(next) != e.body["digest"].as_string())
+            {
+                ask_resync("the state reached differs from the one of the master");
+                return;
+            }
+            state_ = next;
+        }
+        else if (digest_hex(state_) != e.body["digest"].as_string())
+        {
+            ask_resync("the state kept differs from the one of the master");
+            return;
+        }
+        ++round_;
+    }
+
+}
+}

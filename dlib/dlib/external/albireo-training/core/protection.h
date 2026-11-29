@@ -1,0 +1,220 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_PROTECTION_H_
+#define ALBIREO_TRAINING_CORE_PROTECTION_H_
+
+#include <cstdint>
+#include <string>
+#include <vector>
+#include "../../albireo/common/json.h"
+
+/*
+    The protection of the host (section 7 of the specification): the rules that let the
+    component compute only on an idle computer, on mains power and within its thermal limits.
+    The engine is a pure state machine: the service feeds it the readings of its sensors every
+    500 ms and applies what it decides to the job objects and to the worker. Nothing here reads
+    a sensor, so every rule is checked by a test with readings made up for it.
+    A computer may carry the roles of master and student at once: the work of the master, which the
+    service does, is no activity of the user. The rules that hold the student back for good (input
+    of the user, full screen, battery, Albireo, heat and memory at their limits) pause it; the load
+    of other programs and of the work of the master, a processor or a card getting warm and memory
+    getting short lower its intensity, the share of its cap it uses, which the worker applies by
+    pauses between its steps; only a load of other programs above other_cpu_pause on average over the last
+    minute pauses it.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    // What the sensors read at one moment. A reading below 0 is unavailable: its rule falls back
+    // to the next measure it has, or holds nothing back, and unavailable() names it.
+    struct host_readings
+    {
+        double time = 0;                     // seconds of a monotonic clock
+        int weekday = 0;                     // local day, 0 for Monday
+        int minute = 0;                      // local minute of the day, 0 to 1439
+        double idle_seconds = -1;            // since the last input of any open session
+        bool busy_display = false;           // full screen, presentation or busy state in a session
+        bool on_battery = false;
+        double battery_percent = -1;
+        bool battery_saver = false;
+        bool albireo_present = false;
+        double albireo_idle_seconds = -1;    // since the last request Albireo served
+        double other_cpu_share = -1;         // processor time outside the job over the last minute, 0 to 1
+        double other_cpu_recent = -1;        // the same over the last 5 s
+        double host_work_share = -1;         // processor time of the work of the service (the master) over 5 s
+        double host_work_minute = -1;        // the same over the last minute, the window of other_cpu_share
+        double memory_available_share = -1;  // available physical memory over the total
+        double gpu_utilization = -1;         // moving average over one minute, 0 to 1
+        double gpu_margin_celsius = -1000;   // thermal margin of the card; below -999: unavailable
+        double gpu_celsius = -1;             // temperature, used when the margin is unavailable
+        double gpu_slowdown_celsius = -1;    // slowdown threshold of the card
+        bool gpu_thermal_throttle = false;   // a thermal cause of slowdown is active
+        double cpu_celsius = -1;             // hottest ACPI thermal zone
+        double cpu_performance_share = -1;   // effective frequency over nominal frequency, under load
+        double disk_free_bytes = -1;         // free space of the volume of the workspace
+        double disk_total_bytes = -1;
+        bool network_metered = false;
+    };
+
+    struct schedule_window
+    {
+        int weekday_mask = 0x7F;             // bit 0 for Monday
+        int begin_minute = 0;                // local minute of the day
+        int end_minute = 1440;               // excluded; below begin_minute: the window crosses midnight
+    };
+
+    struct resource_settings
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The settings of the Resources tab, with the defaults of the specification.
+        !*/
+        bool enabled = true;
+        double idle_minutes = 5;
+        bool pause_on_busy_display = true;
+        bool battery_above_80 = false;       // computes on battery above 80 % when set
+        double albireo_quiet_seconds = 60;
+        double other_cpu_limit = 0.25;       // load of others and of the master the student keeps its cap under
+        double other_cpu_pause = 0.80;       // load of other programs over a minute that pauses the student
+        double headroom_margin = 0.10;       // share of the processor kept free beyond that load
+        double min_intensity = 0.10;
+        double memory_floor = 0.20;
+        double memory_margin = 0.10;         // above the floor, where the intensity lowers
+        int cpu_cap_percent = 60;            // hard cap of the job object
+        int gpu_cap_percent = 70;
+        double gpu_pause_margin = 5;
+        double gpu_resume_margin = 15;
+        double cpu_max_celsius = 90;
+        double cpu_warm_margin = 8;          // below the maximum, where the intensity lowers
+        double cpu_min_performance = 0.70;
+        double cpu_heat_pause_minutes = 10;
+        double work_minutes = 50;
+        double rest_minutes = 10;
+        double resume_hold_seconds = 60;
+        double keep_worker_seconds = 30;
+        double upload_bytes_per_second = 4e6;
+        double download_bytes_per_second = 16e6;
+        std::vector<schedule_window> schedule;   // empty: every hour
+
+        static resource_settings from_json(const json& value);
+        json to_json() const;
+    };
+
+    struct disk_budget
+    {
+        uint64_t budget = 0;    // bytes the workspace may hold
+        uint64_t reserve = 0;   // free bytes below which the computation pauses
+    };
+
+    /*!
+        ensures
+            - Returns the automatic budget, the smaller of 10 % of the volume and 25 % of its free
+              space at activation, lowered to max_bytes when it is not 0, and the reserve, the
+              larger of 15 % of the volume and 20 GiB.
+    !*/
+    disk_budget automatic_disk_budget(uint64_t volume_bytes, uint64_t free_bytes_at_activation,
+        uint64_t max_bytes = 0);
+
+    /*!
+        ensures
+            - Returns how the storage of a role stands: "full" when what its workspace holds reaches its
+              budget or the free space of its volume is below the reserve, "low" from 90 % of the budget or
+              below 1.25 times the reserve, "ok" otherwise; a free space below 0 is unknown. A student
+              tells its master in its daily report; a master and a student set aside what would go beyond.
+    !*/
+    std::string storage_state(long long used, long long budget, double free_bytes, double reserve_bytes);
+
+    struct protection_decision
+    {
+        bool compute = false;          // the worker may compute
+        bool keep_worker = false;      // paused, the worker stays in memory without computing
+        int cpu_cap_percent = 1;       // hard cap of the job object now
+        double intensity = 0;          // share of the cap the worker uses while it computes, by pauses
+        std::vector<std::string> reduced;      // conditions lowering the intensity
+        int gpu_cap_percent = 0;
+        bool gpu_rest = false;         // the card rests between batches
+        bool transfers = true;         // transfers with the relay may run
+        std::vector<std::string> reasons;      // conditions holding the computation back
+        std::vector<std::string> unavailable;  // sensors that gave no reading
+        double resume_at = 0;          // earliest time of a resumption, when paused
+    };
+
+    class protection_engine
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The rules of section 7. The computation starts once every condition has held
+                for resume_hold_seconds, the first time included. A pause keeps the worker in
+                memory for keep_worker_seconds; a pause that comes from the user or from Albireo
+                releases it at once, with the cap of the job brought to 1 %. A thermal pause of
+                the card ends at gpu_resume_margin, and each recurrence within the hour lowers
+                the cap of the card by 10 points. A thermal pause of the processor lasts
+                cpu_heat_pause_minutes and lowers the cap of the job by 10 points. A computation
+                that ran work_minutes rests rest_minutes.
+                While it computes, the intensity is the smallest of: 1 while other programs and the
+                work of the master use at most other_cpu_limit of the processor, else the share they
+                leave, headroom_margin kept, over the cap; the distance of the processor to its
+                maximum over cpu_warm_margin; the margin of the card between its margins of pause and
+                of resumption; the memory available above its floor over memory_margin; never below
+                min_intensity. It lowers at once and rises by 0.05 a second at most.
+
+                Reasons: "disabled", "user_active", "busy_display", "on_battery",
+                "battery_saver", "albireo_busy", "other_programs", "memory", "gpu_heat",
+                "cpu_heat", "rest", "disk_reserve", "schedule".
+                Reductions: "other_programs", "host_work", "cpu_warm", "gpu_warm", "memory_low".
+        !*/
+    public:
+        explicit protection_engine(const resource_settings& settings = resource_settings(),
+            uint64_t disk_reserve_bytes = 0);
+
+        void set_settings(const resource_settings& settings);
+        void set_disk_reserve(uint64_t bytes) { reserve_ = bytes; }
+        const resource_settings& settings() const { return s_; }
+
+        // Takes the readings of one tick, in increasing time, and returns what to apply.
+        protection_decision update(const host_readings& r);
+
+        bool computing() const { return computing_; }
+
+    private:
+        resource_settings s_;
+        uint64_t reserve_ = 0;
+        bool computing_ = false;
+        bool keep_ = false;
+        double clear_since_ = -1;      // since when every condition holds
+        double paused_at_ = 0;
+        double work_since_ = -1;       // start of the current stretch of computation
+        double rest_until_ = -1;
+        double cpu_heat_until_ = -1;
+        double cpu_slow_since_ = -1;
+        bool gpu_hot_ = false;
+        std::vector<double> gpu_heat_events_;
+        int cpu_cap_ = 60;
+        int gpu_cap_ = 70;
+        double intensity_ = 1;
+        double host_minute_ = -1;      // the work of the master averaged over a minute, without its reading
+        double last_time_ = -1;
+    };
+
+    class rate_limiter
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                A token bucket for the transfers with the relay: one second of rate as burst.
+        !*/
+    public:
+        explicit rate_limiter(double bytes_per_second) : rate_(bytes_per_second) {}
+        void set_rate(double bytes_per_second) { rate_ = bytes_per_second; }
+        // Seconds to wait before sending bytes at time now; the bytes are then accounted for.
+        double delay_for(uint64_t bytes, double now);
+    private:
+        double rate_;
+        double tokens_ = 0;
+        double last_ = -1;
+    };
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_PROTECTION_H_

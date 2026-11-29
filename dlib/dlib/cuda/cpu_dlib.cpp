@@ -9,9 +9,11 @@
 #include "tensor_tools.h"
 #include "../image_transforms/interpolation.h"
 #include "../threads.h"
+#include "../simd.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -4308,5 +4310,196 @@ namespace dlib
     } 
 }
 
+
+
+namespace dlib
+{
+    namespace impl
+    {
+
+    // ------------------------------------------------------------------------------------
+
+        void trimmed_weighted_sums (
+            const float* vals,
+            const float* facs,
+            const float* sent,
+            const float* weights,
+            size_t m,
+            size_t stride,
+            size_t len,
+            double fraction,
+            size_t trim,
+            float* num,
+            float* den,
+            float* mag
+        )
+        {
+            // Up to this trim the lowest and the highest values are taken out one pair at a time,
+            // in passes over whole groups that take no branch depending on the values; above it
+            // two partial selections per coordinate cost less.
+            const size_t passes_up_to = 16;
+            // The coordinates are treated eight at a time, one lane of a vector each. Within a group a
+            // value set aside, or a value its contribution does not carry, reads +infinity in the copy
+            // searched for the lowest and -infinity in the copy searched for the highest, so that
+            // neither search picks it.
+            const size_t lanes = 8;
+            const float inf = std::numeric_limits<float>::infinity();
+            std::vector<float> lows(m * lanes), highs(m * lanes), column(m);
+            std::vector<size_t> order(m);
+            // The lanes of the last group past the range read the padding of the rows, whose values
+            // are finite, and their results are dropped.
+            for (size_t i0 = 0; i0 < len; i0 += lanes)
+            {
+                const size_t n = std::min(lanes, len - i0);
+                // The values each coordinate carries, and as many set aside at each end as the fraction
+                // of their count gives, within trim, more than two of them left.
+                size_t carried[lanes] = {}, cut[lanes] = {};
+                size_t most = 0;
+                for (size_t u = 0; u < m; ++u)
+                {
+                    simd8f x;
+                    x.load(vals + u * stride + i0);
+                    x.store(lows.data() + u * lanes);
+                    x.store(highs.data() + u * lanes);
+                    for (size_t j = 0; j < lanes; ++j)
+                    {
+                        if (sent && !(sent[u * stride + i0 + j] > 0))
+                        {
+                            lows[u * lanes + j] = inf;
+                            highs[u * lanes + j] = -inf;
+                        }
+                        else
+                        {
+                            ++carried[j];
+                        }
+                    }
+                }
+                for (size_t j = 0; j < lanes; ++j)
+                {
+                    const size_t k = carried[j];
+                    cut[j] = k == 0 ? 0 : std::min(std::min(trim, (k - 1) / 2), static_cast<size_t>(
+                        std::floor(fraction * static_cast<double>(k) + 1e-9)));
+                    if (j < n)
+                        most = std::max(most, cut[j]);
+                }
+                // A value ranks below another when it is smaller or, equal, comes from an earlier
+                // contribution. The lowest and the highest of each lane are set aside, cut of each.
+                if (most <= passes_up_to)
+                {
+                    // The lowest is searched upward with a strict comparison and the highest
+                    // downward, so that among equal values the lowest comes from the earliest
+                    // contribution and the highest from the latest. The values are finite and more
+                    // than two remain in each lane that sets one aside at each pass.
+                    float low_at[lanes], high_at[lanes];
+                    for (size_t r = 0; r < most; ++r)
+                    {
+                        simd8f low(inf), low_index(0.0f), high(-inf), high_index(0.0f), v;
+                        for (size_t c = 0; c < m; ++c)
+                        {
+                            v.load(lows.data() + c * lanes);
+                            const simd8f_bool lower = v < low;
+                            low = select(lower, v, low);
+                            low_index = select(lower, simd8f(static_cast<float>(c)), low_index);
+                        }
+                        for (size_t c = m; c-- > 0;)
+                        {
+                            v.load(highs.data() + c * lanes);
+                            const simd8f_bool higher = v > high;
+                            high = select(higher, v, high);
+                            high_index = select(higher, simd8f(static_cast<float>(c)), high_index);
+                        }
+                        low_index.store(low_at);
+                        high_index.store(high_at);
+                        for (size_t j = 0; j < lanes; ++j)
+                        {
+                            if (r >= cut[j])
+                                continue;
+                            const size_t a = static_cast<size_t>(low_at[j]) * lanes + j;
+                            const size_t z = static_cast<size_t>(high_at[j]) * lanes + j;
+                            lows[a] = inf;
+                            highs[a] = -inf;
+                            lows[z] = inf;
+                            highs[z] = -inf;
+                        }
+                    }
+                }
+                else
+                {
+                    const auto less = [&column](size_t a, size_t c) {
+                        return column[a] < column[c] || (column[a] == column[c] && a < c);
+                    };
+                    for (size_t j = 0; j < n; ++j)
+                    {
+                        const size_t t = cut[j];
+                        if (t == 0)
+                            continue;
+                        size_t k = 0;
+                        for (size_t u = 0; u < m; ++u)
+                        {
+                            column[u] = vals[u * stride + i0 + j];
+                            if (!sent || sent[u * stride + i0 + j] > 0)
+                                order[k++] = u;
+                        }
+                        std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(t),
+                            order.begin() + static_cast<std::ptrdiff_t>(k), less);
+                        std::nth_element(order.begin() + static_cast<std::ptrdiff_t>(t),
+                            order.begin() + static_cast<std::ptrdiff_t>(k - t),
+                            order.begin() + static_cast<std::ptrdiff_t>(k), less);
+                        for (size_t r = 0; r < t; ++r)
+                        {
+                            lows[order[r] * lanes + j] = inf;
+                            lows[order[k - 1 - r] * lanes + j] = inf;
+                        }
+                    }
+                }
+                // A value is kept when its copy searched for the lowest is still finite; a value its
+                // contribution does not carry, zero, counts in the weights.
+                float tn[lanes], td[lanes], tm[lanes];
+                for (size_t j = 0; j < lanes; ++j)
+                {
+                    tn[j] = j < n ? num[i0 + j] : 0.0f;
+                    td[j] = j < n ? den[i0 + j] : 0.0f;
+                    tm[j] = j < n && mag ? mag[i0 + j] : 0.0f;
+                }
+                simd8f sn, sd, sm, x, f, k, c;
+                sn.load(tn);
+                sd.load(td);
+                sm.load(tm);
+                const simd8f zero(0.0f), one(1.0f);
+                for (size_t u = 0; u < m; ++u)
+                {
+                    k.load(lows.data() + u * lanes);
+                    x.load(vals + u * stride + i0);
+                    f.load(facs + u * stride + i0);
+                    const simd8f g = simd8f(weights[u]) * f;
+                    simd8f kept = select(k < simd8f(inf), one, zero);
+                    if (sent)
+                    {
+                        c.load(sent + u * stride + i0);
+                        const simd8f carries = select(c > zero, one, zero);
+                        kept = max(kept, one - carries);
+                        x = carries * x;
+                    }
+                    sn += kept * g * x;
+                    sd += kept * g;
+                    sm += kept * g * max(x, zero - x);
+                }
+                sn.store(tn);
+                sd.store(td);
+                sm.store(tm);
+                for (size_t j = 0; j < n; ++j)
+                {
+                    num[i0 + j] = tn[j];
+                    den[i0 + j] = td[j];
+                    if (mag)
+                        mag[i0 + j] = tm[j];
+                }
+            }
+        }
+
+    // ------------------------------------------------------------------------------------
+
+    }
+}
 
 #endif // DLIB_DNN_CPU_cPP_

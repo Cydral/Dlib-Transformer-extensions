@@ -580,6 +580,90 @@ namespace dlib
             - std::runtime_error when the file cannot be opened.
     !*/
 
+    void read_document_corpus(
+        std::istream& in,
+        std::vector<std::string>& documents
+    );
+    /*!
+        ensures
+            - Reads the documents of a corpus from a stream, as load_document_corpus()
+              reads them from a file, for a corpus held in memory or decrypted on the fly.
+    !*/
+
+    void write_corpus_document(
+        std::ostream& out,
+        const std::string& text
+    );
+    /*!
+        ensures
+            - Writes text as one document of the corpus format: the document sentinel on a
+              line of its own, then the lines of text, each ended by '\n' and without the
+              '\r' of a "\r\n" line end.
+            - A line of text equal to a sentinel gets a trailing space, so that it stays a
+              line of the document: read_document_corpus() and load_document_corpus() give
+              back text with these spaces, without the blanks and line ends at its end.
+    !*/
+
+    struct text_quality
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The measures a corpus preparation stage filters documents on: noise from
+                extraction (tables of numbers, encoded data) lowers the share of letters,
+                and boilerplate repeats lines or word sequences.
+
+                characters           - code points of the text, blanks included
+                letters              - code points that are letters, of any script
+                words                - runs of letters
+                lines                - lines holding something else than blanks
+                letter_share         - letters over the code points that are not blanks
+                repeated_line_share  - code points of the lines equal to an earlier line,
+                                       blanks collapsed, over the code points of all lines
+                repeated_ngram_share - sequences of five words, in lower case, equal to an
+                                       earlier one, over all such sequences
+        !*/
+        std::size_t characters = 0;
+        std::size_t letters = 0;
+        std::size_t words = 0;
+        std::size_t lines = 0;
+        double letter_share = 0;
+        double repeated_line_share = 0;
+        double repeated_ngram_share = 0;
+    };
+
+    text_quality measure_text_quality(
+        const std::string& text
+    );
+    /*!
+        requires
+            - text is UTF-8; an invalid sequence counts as one character that is no letter.
+        ensures
+            - Returns the measures of text.
+    !*/
+
+    std::string identify_language(
+        const std::string& text,
+        double* confidence = nullptr
+    );
+    /*!
+        requires
+            - text is UTF-8.
+        ensures
+            - Returns the ISO 639-1 code of the official language of the European Union text
+              is written in: "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "ga",
+              "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "sk", "sl" or "sv".
+            - Returns "" when the text is too short, mixes scripts, uses the letters of
+              another Cyrillic language than Bulgarian, or when no language stands out.
+            - The script decides Greek and Bulgarian. Among the languages written in Latin
+              letters, each frequent function word of a language scores one point, shared
+              among the languages that use it, and each letter proper to one language a
+              quarter of a point; the language with the best score is returned when it scores
+              2 points or more and 60 % or more of the two best scores together.
+            - Reads the first 256 KiB of text.
+            - When confidence is not null, #*confidence is the share of the best score in the
+              two best scores, 0 when "" is returned.
+    !*/
+
     void load_chat_records(
         const std::string& path,
         std::vector<chat_record>& records

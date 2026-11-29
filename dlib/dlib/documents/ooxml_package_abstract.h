@@ -201,6 +201,31 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    std::vector<std::string> read_ooxml_text(
+        const ooxml_package& pkg
+    );
+    /*!
+        ensures
+            - Returns the text of the document in reading order, one element per paragraph,
+              each without the blanks at its ends; empty paragraphs are left out.
+            - A document (ooxml_kind::wordprocessing) gives the paragraphs of its main part,
+              table cells and text boxes included, then those of its footnotes and endnotes.
+              Tabs and line breaks are kept; deleted and moved-away text, field
+              instructions and the fallback copies of alternate content are not. Headers,
+              footers and comments are left out, since they repeat or annotate the text.
+            - A presentation gives, slide by slide in the order of the presentation, the
+              paragraphs of the slide then those of its notes, without the fields (slide
+              numbers, dates).
+            - A workbook gives, sheet by sheet in the order of the workbook, one element per
+              row: its text cells (shared strings, inline strings and the text results of
+              formulas) joined by tabs. Numbers, booleans and errors are left out.
+            - Returns an empty vector for a package of ooxml_kind::unknown.
+        throws
+            - xml_error if a part read is not well-formed.
+    !*/
+
+// ----------------------------------------------------------------------------------------
+
 }
 
 #endif // DLIB_OOXML_PACKAGE_ABSTRACT_H_

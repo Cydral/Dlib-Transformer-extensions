@@ -1,0 +1,137 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_POLICY_H_
+#define ALBIREO_TRAINING_CORE_POLICY_H_
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "../../albireo/common/json.h"
+
+/*
+    What a student lets a session use of its computer. The local policy belongs to the
+    administrator of the computer and never comes from outside it. The rules of a master narrow
+    it with criteria of form taken from closed lists: families of documents, languages, bounds
+    of length, of age, of quality and of volume, and the privacy a session demands. No rule names
+    a word, a pattern, a path, a file or an author, so that no master can make a student look for
+    a content. The effective policy is their intersection; it is frozen with its fingerprint
+    when the student subscribes, and stays so until the student leaves the session.
+*/
+
+namespace albireo
+{
+namespace training
+{
+
+    // The families of documents the collector reads, and the languages a rule may name.
+    const std::vector<std::string>& document_families();       // word, powerpoint, excel, pdf, text,
+                                                                // markdown, html, data, code
+    const std::vector<std::string>& default_document_families(); // the first seven
+    const std::vector<std::string>& rule_languages();           // the 24 official languages of the EU
+
+    struct privacy_rules
+    {
+        double noise_multiplier = 0;    // of the Gaussian noise each student adds, over the clipping norm
+        double max_epsilon = 0;         // budget of a student for the session, 0 for no bound
+        double delta = 1e-6;
+    };
+
+    struct master_rules
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The criteria a master gives with its session, all of form. Empty lists and
+                zero bounds leave the corresponding choice to the local policy.
+        !*/
+        std::vector<std::string> families;
+        std::vector<std::string> languages;
+        long long min_chars = 0, max_chars = 0;   // length of a document in characters
+        long long max_age_days = 0;               // age of its last change
+        long long max_tokens = 0;                 // tokens a student uses at most
+        double min_letter_share = 0;              // share of letters among the characters
+        double max_repetition = 1;                // share of repeated lines
+        bool pseudonymize = false;                // requires the pseudonymization of every text
+        privacy_rules privacy;
+
+        // Throws schema_error on any member outside the schema or value outside its bounds.
+        static master_rules from_json(const json& value, const std::string& path = "rules");
+        json to_json() const;
+    };
+
+    struct local_policy
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The choices of the administrator of the computer: which documents may serve,
+                where, and what a session may never relax.
+        !*/
+        std::vector<std::string> families = default_document_families();
+        std::vector<std::string> included_folders;     // empty for every fixed drive
+        std::vector<std::string> excluded_folders;
+        std::vector<std::string> excluded_extensions;  // without their dot, in lower case
+        long long max_file_mb = 64;
+        bool pseudonymize = true;
+        // The folder where the user puts raw data for the corpus on purpose, empty for none: the walk
+        // of the computer never enters it, and its own pseudonymization prevails over the rules of a
+        // master (section 6).
+        std::string import_folder;
+        bool import_pseudonymize = true;
+        // The fictive values of Pseudalis: the cities of 50,000 inhabitants or more kept with their postal
+        // code (every other place replaced), and the bound of the shift of the dates of a document, in days.
+        bool keep_cities = true;
+        long long date_shift_days = 180;
+        bool public_master_local_documents = false;    // decision D2: off by default
+        bool accept_master_data = true;
+        long long master_data_mb = 4096;
+        double noise_floor = 0;                        // the least noise multiplier
+        double max_epsilon = 0;                        // the largest budget, 0 for no bound (by default:
+                                                       // a session of trust, whose master may require one)
+        // What a public master that the computer lets read its documents gets at least: the trust of a
+        // subscription holds within an organization. 0 for none.
+        double public_noise_floor = 1;
+        double public_max_epsilon = 10;
+        double delta = 1e-6;
+
+        static local_policy from_json(const json& value, const std::string& path = "policy");
+        json to_json() const;
+    };
+
+    struct effective_policy
+    {
+        bool local_documents = true;           // false: the session uses the data of its master only
+        std::vector<std::string> families;
+        std::vector<std::string> languages;    // empty: any language
+        std::vector<std::string> included_folders, excluded_folders, excluded_extensions;
+        long long max_file_mb = 64;
+        long long min_chars = 0, max_chars = 0, max_age_days = 0, max_tokens = 0;
+        double min_letter_share = 0, max_repetition = 1;
+        bool pseudonymize = true;              // of the documents of the computer
+        std::string import_folder;             // empty: none
+        bool import_pseudonymize = true;       // of the documents of the import folder
+        std::vector<std::string> import_families;
+        bool keep_cities = true;               // the fictive values of Pseudalis (local_policy)
+        long long date_shift_days = 180;
+        bool accept_master_data = true;
+        long long master_data_mb = 0;
+        privacy_rules privacy;
+
+        json to_json() const;
+        static effective_policy from_json(const json& value);
+        // SHA-256 of the canonical form of to_json(), in lower case hexadecimal.
+        std::string fingerprint() const;
+    };
+
+    /*!
+        ensures
+            - Returns what a student applies to a session: the families both allow, the criteria
+              of the master, the stricter of the two pseudonymizations, the larger noise, the
+              smaller budget and the smaller delta.
+            - A public master gets no local document unless the local policy allows it.
+    !*/
+    effective_policy intersect(const local_policy& local, const master_rules& rules, bool public_master);
+
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_POLICY_H_

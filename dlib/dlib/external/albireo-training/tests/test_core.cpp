@@ -1,0 +1,714 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+/*
+    Checks the core of Albireo-Training in a scratch folder of its own:
+        test_core <scratch folder>
+    The rules of a master are read against their closed schema: a member the schema does not
+    know, a word to look for, a path, a family or a language outside their lists, a bound out of
+    range refuse them all. The intersection keeps the families both sides allow, gives a public
+    master no local document unless the computer allows it, and keeps the stricter
+    pseudonymization, the larger noise, the smaller budget; its fingerprint follows every change.
+    The keys sign, verify, agree and wrap; a changed byte, another key or another context fails.
+    The messages travel signed and sealed: a body outside its schema is refused when it is signed
+    and when it is read, a message in another form than the canonical one, signed by another key
+    than its sender, sealed for another epoch, session or key is refused, and an object whose
+    chunks are changed, moved, missing or of another size is refused. The journal keeps its
+    intents, its named values, its registry and its messages across a reopening, and a failed
+    transaction leaves nothing. The workspace is created new or empty, refuses a folder marked by
+    another installation, writes within its budget, refuses paths outside its folders, and its
+    purge removes what the registry holds and nothing else: a file it does not know stays and is
+    reported, a folder or a file replaced by a link is refused and what the link leads to stays.
+    The grants of the operator of the relay are signed and read back, a changed byte or another key
+    fails, and the settings of the access to the relay refuse an address in clear off the loopback
+    and a grant out of its form.
+*/
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <functional>
+#include <string>
+
+#include "../../albireo/common/platform.h"
+#include "../../albireo/host/crypto.h"
+#include "../core/feed.h"
+#include "../core/grant.h"
+#include "../core/journal.h"
+#include "../core/keys.h"
+#include "../core/policy.h"
+#include "../core/schema.h"
+#include "../core/wire.h"
+#include "../core/workspace.h"
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
+using namespace albireo;
+using namespace albireo::training;
+
+namespace
+{
+    int failures = 0;
+
+    void check(bool ok, const std::string& what)
+    {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    }
+
+    template <typename F>
+    bool throws(F f)
+    {
+        try { f(); }
+        catch (const std::exception&) { return true; }
+        return false;
+    }
+
+    json parse(const std::string& text)
+    {
+        json v;
+        if (!json::parse(text, v))
+            throw std::runtime_error("test document not valid: " + text);
+        return v;
+    }
+
+    void write_text(const std::string& path, const std::string& text)
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+    }
+
+    std::string read_text(const std::string& path)
+    {
+        std::ifstream in(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+
+    void test_policy()
+    {
+        const json good = parse("{\"families\":[\"word\",\"pdf\"],\"languages\":[\"fr\",\"en\"],\"min_chars\":200,"
+            "\"max_chars\":200000,\"max_age_days\":3650,\"max_tokens\":5000000,\"min_letter_share\":0.6,"
+            "\"max_repetition\":0.3,\"pseudonymize\":true,\"privacy\":{\"noise_multiplier\":0.5,"
+            "\"max_epsilon\":8,\"delta\":1e-06}}");
+        master_rules r;
+        check(!throws([&] { r = master_rules::from_json(good); }), "rules of form are read");
+        check(r.families.size() == 2 && r.languages.size() == 2 && r.max_tokens == 5000000, "their values are kept");
+        check(!throws([&] { master_rules::from_json(r.to_json()); }), "rules written back read again");
+
+        check(throws([] { master_rules::from_json(parse("{\"keywords\":[\"password\"]}")); }),
+            "a word to look for is refused");
+        check(throws([] { master_rules::from_json(parse("{\"path\":\"C:\\\\Users\"}")); }), "a path is refused");
+        check(throws([] { master_rules::from_json(parse("{\"author\":\"someone\"}")); }), "an author is refused");
+        check(throws([] { master_rules::from_json(parse("{\"families\":[\"archive\"]}")); }),
+            "a family outside the list is refused");
+        check(throws([] { master_rules::from_json(parse("{\"families\":[\"word\",\"word\"]}")); }),
+            "a repeated family is refused");
+        check(throws([] { master_rules::from_json(parse("{\"languages\":[\"klingon\"]}")); }),
+            "a language outside the list is refused");
+        check(throws([] { master_rules::from_json(parse("{\"min_chars\":-1}")); }), "a negative bound is refused");
+        check(throws([] { master_rules::from_json(parse("{\"min_chars\":10000,\"max_chars\":10000}")); }) &&
+              throws([] { master_rules::from_json(parse("{\"min_chars\":1000,\"max_chars\":1500}")); }) &&
+              throws([] { master_rules::from_json(parse("{\"max_age_days\":1}")); }),
+            "lengths and ages outside their lists, or a window that one document could fill, are refused");
+        check(throws([] { master_rules::from_json(parse("{\"min_chars\":1.5}")); }), "a fractional count is refused");
+        check(throws([] { master_rules::from_json(parse("{\"min_chars\":500,\"max_chars\":100}")); }),
+            "crossed bounds are refused");
+        check(throws([] { master_rules::from_json(parse("{\"privacy\":{\"noise_multiplier\":1,\"target\":\"x\"}}")); }),
+            "an unknown member of a nested object is refused");
+        check(throws([] { master_rules::from_json(parse("[]")); }), "rules that are no object are refused");
+
+        local_policy local;
+        {
+            // By default the computer bounds no budget and adds no noise: the updates of a student are
+            // exact unless its master or its administrator asks for noise.
+            master_rules none;
+            const effective_policy d = intersect(local, none, false);
+            const effective_policy m = intersect(local, r, false);
+            check(d.privacy.noise_multiplier == 0 && d.privacy.max_epsilon == 0 && m.privacy.noise_multiplier == 0.5 &&
+                  m.privacy.max_epsilon == 8, "no budget by default, the noise and the budget a master requires");
+        }
+        {
+            // The fictive values of Pseudalis follow the computer and are frozen with the policy.
+            local_policy mine;
+            mine.keep_cities = false;
+            mine.date_shift_days = 30;
+            const effective_policy p = intersect(mine, master_rules(), false);
+            const effective_policy back = effective_policy::from_json(p.to_json());
+            bool refused = false;
+            try
+            {
+                json j = mine.to_json();
+                j["date_shift_days"] = 2;
+                local_policy::from_json(j);
+            }
+            catch (const schema_error&)
+            {
+                refused = true;
+            }
+            check(!back.keep_cities && back.date_shift_days == 30 && local_policy::from_json(mine.to_json()).date_shift_days
+                == 30 && refused && p.fingerprint() != intersect(local_policy(), master_rules(), false).fingerprint(),
+                "the settings of the fictive values are frozen with the policy and bounded");
+        }
+        local.families = { "word", "excel", "text" };
+        local.noise_floor = 1.0;
+        local.max_epsilon = 4;
+        local.pseudonymize = false;
+        effective_policy e = intersect(local, r, false);
+        check(e.local_documents && e.families == std::vector<std::string>({ "word" }),
+            "the families both sides allow, in the order of the computer");
+        check(e.pseudonymize, "a master that requires the pseudonymization gets it");
+        check(e.privacy.noise_multiplier == 1.0 && e.privacy.max_epsilon == 4, "the larger noise, the smaller budget");
+        check(!intersect(local, r, true).local_documents, "a public master gets no local document");
+        local.public_master_local_documents = true;
+        check(intersect(local, r, true).local_documents, "unless the computer allows it");
+        {
+            // The import folder of the user: never walked with the computer, and its own
+            // pseudonymization prevails over the rules of the master.
+            local_policy mine;
+            mine.pseudonymize = false;
+            mine.import_folder = "D:\\Data for training";
+            mine.import_pseudonymize = false;
+            master_rules strict;
+            strict.pseudonymize = true;
+            const effective_policy p = intersect(mine, strict, false);
+            const bool excluded = std::find(p.excluded_folders.begin(), p.excluded_folders.end(),
+                mine.import_folder) != p.excluded_folders.end();
+            mine.public_master_local_documents = false;
+            const effective_policy pub = intersect(mine, strict, true);
+            local_policy again;
+            bool read_back = false;
+            try
+            {
+                again = local_policy::from_json(mine.to_json());
+                read_back = again.import_folder == mine.import_folder && !again.import_pseudonymize;
+            }
+            catch (const std::exception&) {}
+            check(p.pseudonymize && p.import_folder == mine.import_folder && !p.import_pseudonymize && excluded &&
+                  pub.import_folder.empty() && read_back,
+                "the import folder keeps its own pseudonymization, apart from the walk of the computer");
+        }
+        {
+            // Then with noise and a budget by default, which the computer may lift.
+            local_policy open;
+            open.public_master_local_documents = true;
+            master_rules none;
+            const effective_policy p = intersect(open, none, true), o = intersect(open, none, false);
+            open.public_noise_floor = 0;
+            open.public_max_epsilon = 0;
+            const effective_policy lifted = intersect(open, none, true);
+            check(p.local_documents && p.privacy.noise_multiplier == 1 && p.privacy.max_epsilon == 10 &&
+                  o.privacy.noise_multiplier == 0 && o.privacy.max_epsilon == 0 &&
+                  lifted.privacy.noise_multiplier == 0 && lifted.privacy.max_epsilon == 0,
+                "a public master reading local documents gets noise and a budget unless the computer lifts them");
+        }
+        master_rules other;
+        other.families = { "pdf" };
+        check(!intersect(local, other, false).local_documents, "no common family, no local document");
+
+        const std::string f1 = e.fingerprint();
+        effective_policy e2 = e;
+        check(e2.fingerprint() == f1 && f1.size() == 64, "the fingerprint is the same for the same policy");
+        e2.max_tokens += 1;
+        check(e2.fingerprint() != f1, "and changes with any value");
+        effective_policy back;
+        check(!throws([&] { back = effective_policy::from_json(e.to_json()); }) && back.fingerprint() == f1,
+            "the frozen policy reads back to the same fingerprint");
+        check(throws([] { local_policy::from_json(parse("{\"included_folders\":[\"\"]}")); }),
+            "an empty folder name is refused");
+        check(throws([] { local_policy::from_json(parse("{\"excluded_extensions\":[\".PST\"]}")); }),
+            "an extension with a dot or capitals is refused");
+    }
+
+    void test_schema()
+    {
+        check(!throws([] { parse_canonical("{\"a\":1,\"b\":[true,null]}", 100); }), "a canonical document is read");
+        check(throws([] { parse_canonical("{\"a\": 1}", 100); }), "a space refuses it");
+        check(throws([] { parse_canonical("{\"a\":1,\"a\":2}", 100); }), "a repeated member refuses it");
+        check(throws([] { parse_canonical("{\"a\":1.50}", 100); }), "another writing of a number refuses it");
+        check(throws([] { parse_canonical(std::string(200, ' '), 100); }), "a document above its size is refused");
+        check(throws([] { parse_canonical("[[[[[[[[[[1]]]]]]]]]]", 100, 4); }), "a document too deep is refused");
+        check(!clean_text("a\x01" "b", true) && !clean_text("\xc3\x28", true) && clean_text("\xc3\xa9t\xc3\xa9", false),
+            "control characters and invalid UTF-8 are refused, accents kept");
+    }
+
+    void test_keys()
+    {
+        const key_pair a = key_pair::generate();
+        const key_pair b = key_pair::generate();
+        const std::string data = "the round 12";
+        const std::string sig = a.sign(data);
+        check(verify(a.public_der(), data, sig), "a signature verifies");
+        check(!verify(a.public_der(), "the round 13", sig), "not for other data");
+        check(!verify(b.public_der(), data, sig), "nor with another key");
+        std::string bad = sig;
+        bad[bad.size() / 2] ^= 1;
+        check(!verify(a.public_der(), data, bad), "nor when a byte changes");
+        check(!verify("not a key", data, sig), "and a malformed key verifies nothing");
+
+        const key_pair a2 = key_pair::from_private_pem(a.private_pem());
+        check(a2.key_id() == a.key_id() && a.key_id().size() == 32,
+            "a key read back from its PEM keeps its identifier");
+        check(throws([] {
+                  // A PEM armour around four letters, written in parts so that no scanner of secrets takes it.
+                  key_pair::from_private_pem(std::string("-----BEGIN ") + "PRIVATE KEY-----\nAAAA\n-----END " +
+                      "PRIVATE KEY-----\n");
+              }),
+            "a malformed PEM is refused");
+        check(a.agree(b.public_der()) == b.agree(a.public_der()) && a.agree(b.public_der()).size() == 32,
+            "the agreement is the same on both sides");
+
+        const std::string secret = random_bytes(32);
+        const std::string wrapped = wrap_for(b.public_der(), secret, "session 1");
+        std::string out;
+        check(unwrap_with(b, wrapped, "session 1", out) && out == secret, "a wrapped secret opens for its recipient");
+        check(!unwrap_with(a, wrapped, "session 1", out) && out.empty(), "not for another key");
+        check(!unwrap_with(b, wrapped, "session 2", out), "nor in another context");
+        std::string damaged = wrapped;
+        damaged[damaged.size() - 3] ^= 0x40;
+        check(!unwrap_with(b, damaged, "session 1", out), "nor when a byte changes");
+
+        const std::string key = random_bytes(32), nonce = random_bytes(12);
+        const std::string sealed = aead_seal(key, nonce, "aad", "plain text");
+        check(aead_open(key, nonce, "aad", sealed, out) && out == "plain text", "AES-256-GCM opens what it sealed");
+        check(!aead_open(key, nonce, "other", sealed, out), "not with other associated data");
+        check(hkdf_sha256("k", "s", "i", 32) == hkdf_sha256("k", "s", "i", 32) &&
+            hkdf_sha256("k", "s", "i", 32) != hkdf_sha256("k", "s", "j", 32), "HKDF is a function of its inputs");
+        const organization_keys o1 = derive_organization_keys(std::string(32, 'x'));
+        const organization_keys o2 = derive_organization_keys(std::string(32, 'x'));
+        check(o1.lookup_id == o2.lookup_id && o1.proof_key == o2.proof_key && o1.proof_key != o1.description_key &&
+            o1.lookup_id.size() == 32, "an organization key derives the same three values, each its own");
+        check(from_hex(to_hex("\x01\xab")) == "\x01\xab" && throws([] { from_hex("0g"); }), "hexadecimal both ways");
+    }
+
+    envelope make(const std::string& session, const std::string& type, long long seq, const json& body)
+    {
+        envelope e;
+        e.session = session;
+        e.type = type;
+        e.epoch = 1;
+        e.seq = seq;
+        e.to = "*";
+        e.time = 1764200000;
+        e.body = body;
+        return e;
+    }
+
+    void test_wire()
+    {
+        const key_pair master = key_pair::generate();
+        const key_pair student = key_pair::generate();
+        const key_pair intruder = key_pair::generate();
+        const std::string session = new_identifier();
+
+        const std::string object_id = new_identifier();
+        const std::string content_key = random_bytes(32);
+        const std::string data = random_bytes(3 * 1000 + 17);
+        const sealed_object so = seal_object(data, "delta", object_id, object_key_for(content_key, object_id), 1000);
+        check(so.chunks.size() == 4 && so.manifest.size == 3017, "an object is cut into its chunks");
+        check(open_object(so.manifest, so.chunks, object_key_for(content_key, object_id)) == data,
+            "and opens back to its bytes");
+        {
+            std::vector<std::string> c = so.chunks;
+            c[1][5] ^= 1;
+            check(throws([&] { open_object(so.manifest, c, object_key_for(content_key, object_id)); }),
+                "a changed chunk is refused");
+            c = so.chunks;
+            std::swap(c[0], c[1]);
+            object_manifest m = so.manifest;
+            std::swap(m.chunks[0], m.chunks[1]);
+            check(throws([&] { open_object(m, c, object_key_for(content_key, object_id)); }),
+                "chunks moved with their hashes are refused");
+            c = so.chunks;
+            c.pop_back();
+            check(throws([&] { open_object(so.manifest, c, object_key_for(content_key, object_id)); }),
+                "a missing chunk is refused");
+            m = so.manifest;
+            m.size -= 1;
+            check(throws([&] { open_object(m, so.chunks, object_key_for(content_key, object_id)); }),
+                "a manifest of another size is refused");
+            check(throws([&] { open_object(so.manifest, so.chunks, object_key_for(random_bytes(32), object_id)); }),
+                "another key opens nothing");
+        }
+        check(throws([&] { object_manifest::from_json(so.manifest.to_json(), 100, "m"); }),
+            "a manifest above the size a receiver accepts is refused");
+        {
+            json j = so.manifest.to_json();
+            j["chunks"].elements().push_back(json(so.manifest.chunks[0]));
+            check(throws([&] { object_manifest::from_json(j, 1 << 20, "m"); }),
+                "a manifest with a chunk too many is refused");
+        }
+
+        json round = json::object();
+        round["round"] = 3;
+        round["digest"] = "0123456789abcdef";
+        round["direction"] = so.manifest.to_json();
+        json steps = json::array();
+        steps.push_back(0.5);
+        steps.push_back(1);
+        steps.push_back(2);
+        round["steps"] = steps;
+        round["trust"] = 0;
+        round["inner_steps"] = 25;
+        round["deadline"] = 1764203600;
+        const std::string blob = sign_envelope(make(session, "round", 7, round), master);
+        check(signer_of(blob) == master.key_id(), "the sender of a blob is known before its check");
+        envelope e;
+        check(!throws([&] { e = open_signed(blob, master.public_der()); }), "a signed message opens");
+        check(e.type == "round" && e.seq == 7 && e.body["round"].as_int() == 3, "with its envelope and its body");
+        check(throws([&] { open_signed(blob, intruder.public_der()); }), "not with another key");
+        {
+            std::string b = blob;
+            b[20] = b[20] == '1' ? '2' : '1';
+            check(throws([&] { open_signed(b, master.public_der()); }), "nor when a byte changes");
+        }
+        {
+            json body = round;
+            body["search"] = "salary";
+            check(throws([&] { sign_envelope(make(session, "round", 8, body), master); }),
+                "a body with a member outside its schema is not even signed");
+        }
+        {
+            json body = json::object();
+            body["round"] = 1;
+            body["losses"] = json::array();
+            body["losses"].push_back(1.25);
+            body["losses"].push_back(1.5);
+            check(!throws([&] { open_signed(sign_envelope(make(session, "evaluation", 1, body), student),
+                student.public_der()); }), "the evaluation of a student travels");
+            body["command"] = "delete";
+            check(throws([&] { sign_envelope(make(session, "evaluation", 2, body), student); }),
+                "a command in a message is refused");
+        }
+        check(throws([&] { sign_envelope(make(session, "execute", 1, json::object()), master); }),
+            "an unknown type of message is refused");
+
+        // Sealed for the session, the content key of its epoch.
+        long long epoch = -1;
+        const std::string sealed = seal_for_session(blob, session, 1, content_key);
+        auto keys = [&](long long ep) { return ep == 1 ? content_key : std::string(); };
+        std::string opened;
+        check(!throws([&] { opened = open_for_session(sealed, session, keys, epoch); }) && opened == blob && epoch == 1,
+            "a message sealed for its session opens with the key of its epoch");
+        check(throws([&] { open_for_session(sealed, new_identifier(), keys, epoch); }), "not in another session");
+        check(throws([&] { open_for_session(sealed, session, [](long long) { return random_bytes(32); }, epoch); }),
+            "nor with another key");
+        const std::string for_master = seal_for_key(blob, master.public_der(), session);
+        check(!throws([&] { opened = open_for_key(for_master, master, session); }) && opened == blob,
+            "a message sealed for one key opens with it");
+        check(throws([&] { open_for_key(for_master, student, session); }), "and with no other");
+
+        // A description of a session, its rules included.
+        json d = json::object();
+        d["title"] = "Fondation sur des notes techniques";
+        d["objective"] = "foundation";
+        d["architecture"] = json::object();
+        d["architecture"]["id"] = "cygnus-s";
+        d["architecture"]["fingerprint"] = to_hex(random_bytes(32));
+        d["requirements"] = json::object();
+        d["requirements"]["memory_mb"] = 8192;
+        d["requirements"]["gpu"] = false;
+        d["requirements"]["tokens_per_second"] = 500;
+        d["rules"] = parse("{\"families\":[\"word\"],\"languages\":[\"fr\"]}");
+        d["quorum"] = json::object();
+        d["quorum"]["min_students"] = 3;
+        d["quorum"]["round_seconds"] = 3600;
+        d["inner_steps"] = 100;
+        d["visibility"] = "organization";
+        d["keys"] = json::object();
+        d["keys"]["sign"] = base64_encode(master.public_der());
+        d["keys"]["agree"] = base64_encode(master.public_der());
+        d["terms"] = "Line one\nLine two";
+        check(!throws([&] { open_signed(sign_envelope(make(session, "description", 1, d), master),
+            master.public_der()); }), "a description of a session travels");
+        d["rules"]["keywords"] = json::array();
+        check(throws([&] { sign_envelope(make(session, "description", 2, d), master); }),
+            "rules with a word to look for refuse the description");
+    }
+
+    void test_journal(const std::string& work)
+    {
+        const std::string path = join_path(work, "state/training.db");
+        long long first = 0, file = 0;
+        {
+            journal j(path);
+            first = j.begin("subscribe", "s1", parse("{\"step\":1}"));
+            const long long second = j.begin("purge", "s1", json::object());
+            j.finish(second);
+            j.put("role", "student");
+            j.put("policy.s1", "{}");
+            j.put("policy.s2", "{}");
+            file = j.enter_file("s1", "models/s1/state.dat", "models/s1/state.dat.part-1", 100);
+            j.complete_file(file, 90, "abc");
+            j.enqueue("s1", "unsubscribe", std::string("\x00\x01\x02", 3));
+            check(throws([&] { j.enter_file("s1", "models/s1/state.dat", "x", 1); }), "a path is entered once");
+            check(throws([&] { j.transaction([&] { j.put("role", "master"); throw std::runtime_error("stop"); }); }),
+                "a failed transaction throws");
+            std::string role;
+            check(j.get("role", role) && role == "student", "and leaves nothing of its changes");
+        }
+        journal j(path);
+        const std::vector<intent> p = j.pending();
+        check(p.size() == 1 && p[0].id == first && p[0].payload["step"].as_int() == 1,
+            "an unfinished intent outlives the reopening, a finished one does not");
+        std::string v;
+        check(j.get("role", v) && v == "student", "named values outlive it");
+        j.erase_prefix("policy.");
+        check(!j.get("policy.s1", v) && !j.get("policy.s2", v) && j.get("role", v), "values erased by their prefix");
+        file_entry e;
+        check(j.find_file("models/s1/state.dat", e) && e.complete && e.size == 90 && j.registered_bytes() == 100,
+            "the registry keeps its files and counts their reservation");
+        const std::vector<outgoing> o = j.outbox();
+        check(o.size() == 1 && o[0].blob == std::string("\x00\x01\x02", 3), "the outbox keeps its messages as bytes");
+        j.acknowledge(o[0].id);
+        check(j.outbox().empty(), "an acknowledged message leaves it");
+    }
+
+    void test_workspace(const std::string& work)
+    {
+        const std::string root = join_path(work, "ws");
+        const std::string install = to_hex(random_bytes(16));
+        check(!throws([&] { workspace::create(root, install); }), "a workspace is created in a new folder");
+        check(throws([&] { workspace::create(root, install); }), "not again over it");
+        make_dirs(join_path(work, "busy"));
+        write_text(join_path(work, "busy/file.txt"), "x");
+        check(throws([&] { workspace::create(join_path(work, "busy"), install); }), "nor in a folder that holds files");
+        journal j(join_path(work, "ws-state/training.db"));
+        check(throws([&] { workspace w(root, to_hex(random_bytes(16)), j, 1 << 20); }),
+            "a workspace marked by another installation is refused");
+        workspace w(root, install, j, 4096);
+        const std::string s1 = new_identifier(), s2 = new_identifier();
+        check(!throws([&] { w.write_file(s1, "models/" + s1 + "/state.dat", std::string(1000, 'a')); }),
+            "a file is written in its session folder");
+        check(w.read_file("models/" + s1 + "/state.dat", 1 << 20) == std::string(1000, 'a'), "and read back");
+        check(throws([&] { w.write_file(s1, "models/" + s1 + "/state.dat", "b"); }), "a file is written once");
+        check(throws([&] { w.write_file(s1, "models/" + s1 + "/big.dat", std::string(4000, 'b')); }),
+            "the budget refuses what it cannot hold");
+        for (const std::string& bad : { std::string("../escape.dat"), std::string("/etc/passwd"),
+                 std::string("windows/system.dat"), std::string("models/.hidden"), std::string("models//x"),
+                 std::string("models/a/../b"), std::string("models") })
+            check(throws([&] { w.write_file(s1, bad, "x"); }), "the path " + bad + " is refused");
+        w.write_file(s1, "corpus/" + s1 + "/part-1.txt", "corpus");
+        w.write_file(s2, "models/" + s2 + "/state.dat", "other session");
+
+        // A file of the session the registry does not know, and a file outside the workspace.
+        write_text(join_path(root, "models/" + s1 + "/foreign.txt"), "foreign");
+        const std::string outside = join_path(work, "outside");
+        make_dirs(outside);
+        write_text(join_path(outside, "state.dat"), "outside");
+        // An entry left being written, as a power loss leaves it.
+        j.enter_file(s1, "traces/" + s1 + "/t.bin", "traces/" + s1 + "/t.bin.part-0000", 10);
+        make_dirs(join_path(root, "traces/" + s1));
+        write_text(join_path(root, "traces/" + s1 + "/t.bin.part-0000"), "partial");
+
+#if !defined(_WIN32)
+        // A session whose folder is replaced by a link to the outside: nothing outside is removed.
+        w.write_file(s2, "traces/" + s2 + "/x.bin", "x");
+        remove_tree(join_path(root, "traces/" + s2));
+        check(::symlink(outside.c_str(), join_path(root, "traces/" + s2).c_str()) == 0,
+            "a folder is replaced by a link");
+        j.enter_file(s2, "traces/" + s2 + "/state.dat", "traces/" + s2 + "/state.dat.part-1", 1);
+        // A registered file replaced by a link to a file outside.
+        w.write_file(s2, "tokens/" + s2 + "/w.bin", "w");
+        ::unlink(join_path(root, "tokens/" + s2 + "/w.bin").c_str());
+        check(::symlink(join_path(outside, "state.dat").c_str(),
+                  join_path(root, "tokens/" + s2 + "/w.bin").c_str()) == 0,
+            "a file is replaced by a link");
+#endif
+
+        const purge_report r1 = w.purge(s1);
+        check(r1.removed == 3 && r1.refused.empty(),
+            "the purge removes the files of the registry, partial ones included");
+        check(r1.foreign == std::vector<std::string>({ "models/" + s1 + "/foreign.txt" }),
+            "and reports the file it does not know");
+        check(file_exists(join_path(root, "models/" + s1 + "/foreign.txt")), "which stays");
+        check(j.files(s1).empty() && !dir_exists(join_path(root, "corpus/" + s1)) &&
+            dir_exists(join_path(root, "models/" + s1)), "the empty folders go, the one with a foreign file stays");
+        check(file_exists(join_path(root, "models/" + s2 + "/state.dat")), "the other session is untouched");
+#if !defined(_WIN32)
+        const purge_report r2 = w.purge(s2);
+        check(r2.refused.size() == 3 && r2.removed == 1 && j.files(s2).size() == 3,
+            "the three entries reached through links are refused and stay in the registry");
+        check(read_text(join_path(outside, "state.dat")) == "outside", "and what the links lead to stays");
+        check(!file_exists(join_path(root, "models/" + s2 + "/state.dat")), "the regular files of the session go");
+#endif
+        check(file_exists(join_path(root, ".albireo-training")), "the marker stays");
+
+        // A forged entry that climbs out of the workspace is refused, and what it names stays.
+        const std::string victim = join_path(work, "victim.txt");
+        write_text(victim, "precious");
+        const std::string s3 = new_identifier();
+        const long long forged = j.enter_file(s3, "models/" + s3 + "/../../../victim.txt", "models/" + s3 + "/v.part-1",
+            8);
+        j.complete_file(forged, 8, "00");
+        const purge_report r3 = w.purge(s3);
+        check(r3.refused.size() == 1 && read_text(victim) == "precious", "a forged entry leading outside is refused");
+        // A file already under the final name stays, without entry, and the writing fails.
+        make_dirs(join_path(root, "models/" + s3));
+        write_text(join_path(root, "models/" + s3 + "/taken.bin"), "theirs");
+        check(throws([&] { w.write_file(s3, "models/" + s3 + "/taken.bin", "ours"); }),
+            "a final name in use refuses the writing");
+        file_entry taken;
+        check(!j.find_file("models/" + s3 + "/taken.bin", taken) &&
+              read_text(join_path(root, "models/" + s3 + "/taken.bin")) == "theirs", "and keeps no entry for it");
+        check(throws([&] { w.write_file(s3, "models/" + s1 + "/x.bin", "x"); }) &&
+              throws([&] { w.write_file(s3, "models/x.bin", "x"); }), "a file goes into the folder of its session");
+        // Prefixes compare bytes.
+        j.put("politique.\xC3\xA9t\xC3\xA9.a", "1");
+        j.put("politique.\xC3\xA9t\xC3\xA9.b", "2");
+        j.put("politique.ete.c", "3");
+        j.erase_prefix("politique.\xC3\xA9t\xC3\xA9.");
+        std::string kept;
+        check(!j.get("politique.\xC3\xA9t\xC3\xA9.a", kept) && !j.get("politique.\xC3\xA9t\xC3\xA9.b", kept) &&
+              j.get("politique.ete.c", kept), "a prefix beyond ASCII erases its names and no other");
+    }
+
+    void test_feed(const std::string& work)
+    {
+        const key_pair publisher = key_pair::generate(), other = key_pair::generate();
+        auto feed_text = [](const std::string& version, const std::string& file, const std::string& extra) {
+            return "{\"channels\":{\"stable\":{" + extra + "\"installer\":{\"file\":\"" + file +
+                   "\",\"sha256\":\"" + std::string(64, 'a') + "\",\"size\":12},\"integration\":1,"
+                   "\"notes\":{\"en\":\"Fixes\",\"fr\":\"Corrections\"},\"version\":\"" + version +
+                   "\"}},\"product\":\"albireo-training\"}";
+        };
+        const std::string body = feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"min_albireo\":\"1.0.30\",");
+        std::string err;
+        const std::string sig = sign_data(body, publisher.private_pem(), err);
+        feed_entry e;
+        check(read_feed(body, sig, publisher.public_pem(), e, err) && e.version == "0.2.0" && e.size == 12 &&
+              e.notes["fr"].as_string() == "Corrections", "a signed feed is read");
+        std::string changed = body;
+        changed[changed.find("0.2.0")] = '9';
+        check(!read_feed(changed, sig, publisher.public_pem(), e, err), "a changed feed is refused");
+        check(!read_feed(body, sig, other.public_pem(), e, err), "a feed signed by another key is refused");
+        check(!read_feed(body, sig, "", e, err), "without key of the component, every feed is refused");
+        for (const std::string& bad : {
+                 feed_text("0.2.0", "..\\\\setup.exe", ""), feed_text("0.2.0", "albireo-training-setup-0.3.0.exe", ""),
+                 feed_text("0.2", "albireo-training-setup-0.2.exe", "\"url\":\"https://x\","),
+                 feed_text("0.2.x", "albireo-training-setup-0.2.x.exe", "")})
+            check(!read_feed(bad, sign_data(bad, publisher.private_pem(), err), publisher.public_pem(), e, err),
+                "a feed outside its schema is refused even signed: " + err);
+        read_feed(body, sig, publisher.public_pem(), e, err);
+        check(judge_update(e, "0.1.0", "1.0.31", 1) == update_verdict::newer, "a newer version applies");
+        check(judge_update(e, "0.2.0", "1.0.31", 1) == update_verdict::up_to_date, "the same version does not");
+        check(judge_update(e, "0.1.0", "1.0.29", 1) == update_verdict::waits_for_albireo &&
+              judge_update(e, "0.1.0", "", 1) == update_verdict::waits_for_albireo &&
+              judge_update(e, "0.1.0", "1.0.31", 2) == update_verdict::waits_for_albireo,
+            "an update that needs a newer Albireo waits for it");
+        const std::string installer = join_path(work, "albireo-training-setup-0.2.0.exe");
+        write_text(installer, "hello world!");
+        e.sha256 = sha256_hex("hello world!");
+        check(installer_matches(installer, e), "the installer matches its size and its hash");
+        write_text(installer, "hello world?");
+        check(!installer_matches(installer, e), "a changed installer does not");
+    }
+
+    void test_grant()
+    {
+        const key_pair authority = key_pair::generate(), other = key_pair::generate();
+        relay_grant g;
+        g.relay = "cydral-technology.eu";
+        g.installation = to_hex(random_bytes(16));
+        g.kinds = {"organization"};
+        g.sessions = 2;
+        g.issued = 1800000000;
+        g.expires = g.issued + 86400;
+        g.id = to_hex(random_bytes(16));
+        g.name = "Example";
+        const std::string text = issue_grant(g, authority.private_pem());
+        const relay_grant back = read_grant(text);
+        check(back.installation == g.installation && back.kinds == g.kinds && back.sessions == 2 &&
+            back.expires == g.expires && back.id == g.id && back.name == "Example" &&
+            text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.") ==
+            std::string::npos, "a grant is signed and read back, in base64url");
+        check(grant_signed_by(text, authority.public_pem()) && !grant_signed_by(text, other.public_pem()),
+            "its signature names its key");
+        std::string changed = text;
+        changed[5] = changed[5] == 'A' ? 'B' : 'A';
+        check(!grant_signed_by(changed, authority.public_pem()), "a changed byte breaks its signature");
+        check(grant_problem(text, g.installation, "cydral-technology.eu", g.issued + 10).empty() &&
+            grant_problem(text, g.installation, "relay.example", g.issued + 10) == "relay" &&
+            grant_problem(text, to_hex(random_bytes(16)), "cydral-technology.eu", g.issued + 10) == "installation" &&
+            grant_problem(text, g.installation, "cydral-technology.eu", g.expires + 1) == "expired" &&
+            grant_problem(text, g.installation, "cydral-technology.eu", g.issued - 3600) == "not_yet" &&
+            grant_problem("abc", g.installation, "cydral-technology.eu", g.issued) == "form",
+            "what keeps a grant from creating a session is named");
+        relay_grant bad = g;
+        bad.kinds = {"secret"};
+        bool refused = false;
+        try
+        {
+            issue_grant(bad, authority.private_pem());
+        }
+        catch (const schema_error&)
+        {
+            refused = true;
+        }
+        check(refused, "a grant outside its schema is never signed");
+
+        relay_settings r;
+        check(r.relay_name() == "cydral-technology.eu", "the relay of the website by default");
+        json j = json::object();
+        j["url"] = "http://127.0.0.1:8099/api/training/v1/";
+        j["grant"] = text;
+        const relay_settings local = relay_settings::from_json(j);
+        check(local.relay_name() == "127.0.0.1" && local.grant == text, "a relay on the loopback for the tests");
+        size_t refusals = 0;
+        for (const char* url : {"http://relay.example/api/", "ftp://relay.example/", "https://user@relay.example/",
+                                "relay.example/api"})
+        {
+            json k = json::object();
+            k["url"] = url;
+            try
+            {
+                relay_settings::from_json(k);
+            }
+            catch (const schema_error&)
+            {
+                ++refusals;
+            }
+        }
+        json k = json::object();
+        k["grant"] = "not a grant";
+        try
+        {
+            relay_settings::from_json(k);
+        }
+        catch (const schema_error&)
+        {
+            ++refusals;
+        }
+        check(refusals == 5,
+            "an address in clear off the loopback, another scheme, a user or a grant out of form is refused");
+    }
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
+        std::printf("usage: test_core <scratch folder>\n");
+        return 2;
+    }
+    const std::string work = join_path(argv[1], "test_core-" + random_hex(8));
+    make_dirs(work);
+    try
+    {
+        test_policy();
+        test_schema();
+        test_keys();
+        test_wire();
+        test_journal(work);
+        test_workspace(work);
+        test_feed(work);
+        test_grant();
+    }
+    catch (const std::exception& e)
+    {
+        check(false, std::string("unexpected exception: ") + e.what());
+    }
+    remove_tree(work);
+    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}

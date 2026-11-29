@@ -207,6 +207,26 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    std::vector<std::string> read_html_text(
+        const std::string& html
+    );
+    /*!
+        ensures
+            - Returns the text an HTML page shows, in document order, one element per
+              block (paragraph, heading, list item, table row...), each without the blanks
+              at its ends; empty blocks are left out.
+            - Runs of blanks become one space, except inside pre elements; br gives a line
+              break and the cells of a table row are joined by tabs.
+            - The contents of head, script, style, noscript, template, svg, math, iframe,
+              object, select, canvas, audio and video are left out. A head left open ends
+              where the body starts.
+            - Character references are decoded: the five predefined ones, the numeric ones,
+              and the named ones of HTML 4 for Latin-1, typography and the euro sign.
+            - The page is read with the tolerance of html_tokenize(): nothing throws.
+    !*/
+
+// ----------------------------------------------------------------------------------------
+
 }
 
 #endif // DLIB_XML_SCANNER_ABSTRACT_H_

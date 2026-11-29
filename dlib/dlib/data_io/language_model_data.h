@@ -11,6 +11,11 @@
 #include <string>
 #include <vector>
 #include <stdexcept>
+#include <algorithm>
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
+#include "../privacy/unicode_text.h"
 #include "../matrix.h"
 #include "../serialize.h"
 
@@ -1072,13 +1077,36 @@ namespace dlib
 
     /* Documents of a plain corpus file, for the knowledge-alignment stage. Anything
        before the first sentinel is ignored, which lets a file carry a header comment. */
-    inline void load_document_corpus(
-        const std::string& path,
+    // ---------------------------------------------------------------------------------
+    // Corpus writing and filters
+    // ---------------------------------------------------------------------------------
+
+    inline void write_corpus_document(
+        std::ostream& out,
+        const std::string& text)
+    {
+        static const char* const sentinels[] = {
+            corpus_document_sentinel, corpus_record_sentinel, corpus_system_sentinel,
+            corpus_user_sentinel, corpus_assistant_sentinel};
+        out << corpus_document_sentinel << '\n';
+        std::size_t begin = 0;
+        while (begin < text.size())
+        {
+            std::size_t end = text.find('\n', begin);
+            if (end == std::string::npos) end = text.size();
+            std::string line = text.substr(begin, end - begin);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            for (const char* s : sentinels)
+                if (line == s) line += ' ';
+            out << line << '\n';
+            begin = end + 1;
+        }
+    }
+
+    inline void read_document_corpus(
+        std::istream& in,
         std::vector<std::string>& documents)
     {
-        std::ifstream in(path, std::ios::binary);
-        if (!in) throw std::runtime_error("load_document_corpus: cannot open " + path);
-
         documents.clear();
         std::string line, current;
         bool open = false;
@@ -1105,6 +1133,386 @@ namespace dlib
             impl::trim_trailing_blanks(current);
             if (!current.empty()) documents.push_back(current);
         }
+    }
+
+    struct text_quality
+    {
+        std::size_t characters = 0;
+        std::size_t letters = 0;
+        std::size_t words = 0;
+        std::size_t lines = 0;
+        double letter_share = 0;
+        double repeated_line_share = 0;
+        double repeated_ngram_share = 0;
+    };
+
+    namespace impl
+    {
+        inline char32_t lower_letter(char32_t c)
+        {
+            if (c == 0x218 || c == 0x21A) return c + 1;
+            return privacy_impl::to_lower(c);
+        }
+
+        inline std::uint64_t fnv1a(const std::string& s)
+        {
+            std::uint64_t h = 1469598103934665603ull;
+            for (unsigned char ch : s) h = (h ^ ch) * 1099511628211ull;
+            return h;
+        }
+    }
+
+    inline text_quality measure_text_quality(
+        const std::string& text)
+    {
+        text_quality q;
+        std::size_t non_blank = 0, line_chars = 0, repeated_chars = 0;
+        std::unordered_set<std::string> lines_seen;
+        std::string line, word;
+        std::vector<std::uint64_t> words;
+        auto end_word = [&]() {
+            if (word.empty()) return;
+            ++q.words;
+            words.push_back(impl::fnv1a(word));
+            word.clear();
+        };
+        auto end_line = [&]() {
+            std::string key;
+            std::size_t length = 0;
+            bool blank = false;
+            std::size_t i = 0;
+            while (i < line.size())
+            {
+                const std::size_t start = i;
+                const char32_t c = privacy_impl::utf8_next(line, i);
+                if (privacy_impl::is_space(c))
+                {
+                    blank = true;
+                    continue;
+                }
+                if (blank && !key.empty())
+                {
+                    key += ' ';
+                    ++length;
+                }
+                blank = false;
+                key.append(line, start, i - start);
+                ++length;
+            }
+            line.clear();
+            if (key.empty()) return;
+            ++q.lines;
+            line_chars += length;
+            if (!lines_seen.insert(key).second) repeated_chars += length;
+        };
+        std::size_t i = 0;
+        while (i < text.size())
+        {
+            const std::size_t start = i;
+            const char32_t c = privacy_impl::utf8_next(text, i);
+            ++q.characters;
+            if (c == '\n')
+            {
+                end_word();
+                end_line();
+                continue;
+            }
+            line.append(text, start, i - start);
+            if (privacy_impl::is_space(c))
+            {
+                end_word();
+                continue;
+            }
+            ++non_blank;
+            if (privacy_impl::is_letter(c))
+            {
+                ++q.letters;
+                privacy_impl::utf8_append(word, impl::lower_letter(c));
+            }
+            else
+            {
+                end_word();
+            }
+        }
+        end_word();
+        end_line();
+        q.letter_share = non_blank ? static_cast<double>(q.letters) / non_blank : 0;
+        q.repeated_line_share = line_chars ? static_cast<double>(repeated_chars) / line_chars : 0;
+        if (words.size() >= 5)
+        {
+            std::unordered_set<std::uint64_t> grams;
+            std::size_t total = 0, repeated = 0;
+            for (std::size_t k = 0; k + 5 <= words.size(); ++k)
+            {
+                std::uint64_t h = 1469598103934665603ull;
+                for (std::size_t j = k; j < k + 5; ++j) h = (h ^ words[j]) * 1099511628211ull;
+                ++total;
+                if (!grams.insert(h).second) ++repeated;
+            }
+            q.repeated_ngram_share = static_cast<double>(repeated) / total;
+        }
+        return q;
+    }
+
+    namespace impl
+    {
+        struct language_tables
+        {
+            std::vector<std::string> codes;
+            std::unordered_map<std::string, std::vector<int>> words;   // languages listing a word
+            std::unordered_map<char32_t, int> letters;                  // letters proper to a language
+            int greek = -1, cyrillic = -1;
+        };
+
+        inline const language_tables& european_languages()
+        {
+            static const char* const words[][2] = {
+                {"bg", "\xD0\xB8 \xD0\xBD\xD0\xB0 \xD0\xB7\xD0\xB0 \xD0\xB4\xD0\xB0 \xD1\x81\xD0\xB5 "
+                       "\xD0\xB2 \xD0\xBE\xD1\x82 \xD1\x81 \xD0\xB5 \xD0\xBD\xD0\xB5 \xD1\x87\xD0\xB5 "
+                       "\xD1\x81\xD0\xB0 \xD0\xBF\xD0\xBE \xD0\xBA\xD0\xB0\xD1\x82\xD0\xBE \xD0\xB4\xD0\xBE "
+                       "\xD1\x82\xD0\xBE\xD0\xB9 \xD1\x82\xD1\x8F \xD0\xBD\xD0\xBE \xD1\x89\xD0\xB5 "
+                       "\xD1\x82\xD0\xBE\xD0\xB2\xD0\xB0 \xD1\x81\xD1\x8A\xD1\x81 \xD0\xBF\xD1\x80\xD0\xB8 "
+                       "\xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xBA\xD0\xBE\xD0\xB9\xD1\x82\xD0\xBE "
+                       "\xD0\xBA\xD0\xBE\xD0\xB8\xD1\x82\xD0\xBE \xD0\xBA\xD0\xBE\xD0\xB5\xD1\x82\xD0\xBE "
+                       "\xD0\xB1\xD0\xB5\xD1\x88\xD0\xB5 \xD0\xB8\xD0\xBC\xD0\xB0 "
+                       "\xD0\xB1\xD1\x8A\xD0\xB4\xD0\xB5 \xD0\xB2\xD0\xB5\xD1\x87\xD0\xB5 "
+                       "\xD1\x82\xD0\xB5\xD0\xB7\xD0\xB8 \xD0\xBA\xD0\xBE\xD1\x8F\xD1\x82\xD0\xBE"},
+                {"cs", "a v se na je \xC5\xBE"
+                       "e s z do o to k i jako by ale pro jsou jsem byl byla bylo jeho jej\xC3\xAD nebo tak "
+                       "kter\xC3\xA9 kter\xC3\xBD kter\xC3\xA1 tak\xC3\xA9 u\xC5\xBE p\xC5\x99i od po jen "
+                       "v\xC5\xA1"
+                       "ak je\xC5\xA1t\xC4\x9B mezi podle toho t\xC3\xADm"},
+                {"da", "og i at det er en til p\xC3\xA5 som de med af for ikke der den et har var han hun "
+                       "om vi kan fra sig men eller skal v\xC3\xA6re blev ogs\xC3\xA5 efter denne dette ved "
+                       "n\xC3\xA5r hvor deres"},
+                {"de", "der die das und ist nicht zu den von mit sich des auf f\xC3\xBCr im dem ein eine "
+                       "einer eines auch es an werden wird aus er sie wir bei oder nach sind wurde noch "
+                       "\xC3\xBC"
+                       "ber durch kann haben hat als wie zum zur dass"},
+                {"el", "\xCE\xBA\xCE\xB1\xCE\xB9 \xCF\x84\xCE\xBF \xCF\x84\xCE\xB7\xCF\x82 "
+                       "\xCF\x84\xCE\xB7\xCE\xBD \xCF\x84\xCE\xBF\xCF\x85 \xCF\x84\xCE\xB1 "
+                       "\xCF\x84\xCF\x89\xCE\xBD \xCE\xB7 \xCE\xBF \xCE\xBF\xCE\xB9 \xCF\x83\xCE\xB5 "
+                       "\xCE\xBD\xCE\xB1 \xCE\xBC\xCE\xB5 \xCE\xB3\xCE\xB9\xCE\xB1 \xCE\xB1\xCF\x80\xCF\x8C "
+                       "\xCF\x80\xCE\xBF\xCF\x85 \xCF\x83\xCF\x84\xCE\xBF \xCF\x83\xCF\x84\xCE\xB7\xCE\xBD "
+                       "\xCE\xB5\xCE\xAF\xCE\xBD\xCE\xB1\xCE\xB9 \xCE\xB8\xCE\xB1 \xCE\xB4\xCE\xB5\xCE\xBD "
+                       "\xCF\x89\xCF\x82 \xCF\x83\xCF\x84\xCE\xB7 \xCF\x83\xCF\x84\xCE\xB9\xCF\x82 "
+                       "\xCF\x83\xCF\x84\xCE\xBF\xCE\xBD \xCF\x84\xCE\xB9\xCF\x82 "
+                       "\xCF\x84\xCE\xBF\xCF\x85\xCF\x82 \xCE\xAD\xCE\xBD\xCE\xB1 \xCE\xBC\xCE\xB9\xCE\xB1"},
+                {"en", "the and of to is in that it for was with as on be by this are from at or which have "
+                       "an not has were been their they will would there can also but its these we you he "
+                       "she"},
+                {"es", "el la los las de del y en que es un una por con para se no su sus al lo como "
+                       "m\xC3\xA1s pero este esta son fue ha han entre tambi\xC3\xA9n sobre sin hay muy "
+                       "cuando desde ya"},
+                {"et", "ja on ei see et oli kui ka ta mis aga nagu v\xC3\xB5i siis ning kes oma seda selle "
+                       "mida need nad olid olla ole veel k\xC3\xB5ik \xC3\xBCle p\xC3\xA4rast juba sest "
+                       "v\xC3\xA4ga ainult peab kas tema meie teie kuid vaid"},
+                {"fi", "ja on ei se ett\xC3\xA4 oli joka mutta kun tai kuin my\xC3\xB6s ovat h\xC3\xA4n "
+                       "niin sen ole jos mit\xC3\xA4 voi vain t\xC3\xA4m\xC3\xA4 n\xC3\xA4m\xC3\xA4 olla "
+                       "sek\xC3\xA4 sit\xC3\xA4 siit\xC3\xA4 jo jotka mukaan kanssa koska vaan "
+                       "heid\xC3\xA4n olivat t\xC3\xA4ss\xC3\xA4 siin\xC3\xA4 ne eli"},
+                {"fr", "le la les de des du et est une un en que qui dans pour pas sur au aux avec ce ces "
+                       "il elle sont par plus ne se son sa ses nous vous ont \xC3\xAAtre mais ou cette "
+                       "\xC3\xA9t\xC3\xA9 leur"},
+                {"ga", "agus an na ar le is go a i do ag s\xC3\xA9 s\xC3\xAD n\xC3\xADl t\xC3\xA1 "
+                       "bh\xC3\xAD \xC3\xB3 seo sin ach n\xC3\xB3 mar faoi chun leis as ina at\xC3\xA1 aige "
+                       "aici iad sinn siad gach nach n\xC3\xAD c\xC3\xA9 freisin d\xC3\xA1 \xC3\xB3n"},
+                {"hr", "i je u na za da se su koji s sa od ne to bi kao ili iz pri do o k jo\xC5\xA1 bio "
+                       "bila bilo te mo\xC5\xBE"
+                       "e me\xC4\x91u ve\xC4\x87 jer \xC5\xA1to kako ali a sve ih nije biti prema"},
+                {"hu", "a az \xC3\xA9s hogy nem is egy van meg de csak ez el mint m\xC3\xA1r volt "
+                       "m\xC3\xA9g ki azt ha vagy kell lesz nagyon ami amely sem ut\xC3\xA1n "
+                       "k\xC3\xB6z\xC3\xB6tt pedig minden szerint \xC3\xADgy mert illetve valamint ezt "
+                       "nincs lehet"},
+                {"it", "il lo la i gli le di del della dei delle e \xC3\xA8 che un una per in con non si da "
+                       "al alla sono come anche pi\xC3\xB9 ma nel nella questo questa essere ha hanno degli "
+                       "sul"},
+                {"lt", "ir yra kad su \xC4\xAF i\xC5\xA1 ne tai o bet kaip buvo jo jos u\xC5\xBE nuo per "
+                       "apie d\xC4\x97l tik taip ar jau kuris kuri kurie savo n\xC4\x97ra gali b\xC5\xABti "
+                       "bei tarp po prie iki labai jie mes j\xC5\xABs"},
+                {"lv", "un ir ka uz no ar par kas bet k\xC4\x81 ar\xC4\xAB vai tas t\xC4\x81 to pie "
+                       "l\xC4\xAB"
+                       "dz p\xC4\x93"
+                       "c bija b\xC5\xABt var vi\xC5\x86\xC5\xA1 vi\xC5\x86"
+                       "a vi\xC5\x86i m\xC4\x93s j\xC5\xABs \xC4\xBCoti tikai v\xC4\x93l kur kad "
+                       "kur\xC5\xA1 kura starp savu sava tiek tika"},
+                {"mt", "il ta u li fl g\xC4\xA7"
+                       "al ma minn f b x mill tal dan din dawn kien kienet huwa hija jew i\xC5\xBC"
+                       "da wkoll b\xC4\xA7"
+                       "ala fuq kull biex sa aktar anke hemm hekk g\xC4\xA7"
+                       "ax meta ukoll lil mal bl sabiex"},
+                {"nl", "de het een en van in is dat op te zijn voor met die niet aan er om ook als bij door "
+                       "maar naar worden wordt werd kan deze dit zich nog uit hebben heeft wat was zal"},
+                {"pl", "i w na z si\xC4\x99 nie do to \xC5\xBC"
+                       "e jest o jak ale po co od za przez dla jego jej s\xC4\x85 by\xC4\x87 tak czy tylko "
+                       "ju\xC5\xBC mo\xC5\xBC"
+                       "e oraz kt\xC3\xB3ry kt\xC3\xB3ra kt\xC3\xB3re ich tak\xC5\xBC"
+                       "e przy by\xC5\x82 by\xC5\x82"
+                       "a by\xC5\x82o gdy ze"},
+                {"pt", "o a os as de do da dos das e em que \xC3\xA9 um uma para com n\xC3\xA3o no na nos "
+                       "nas por se mais ao aos como mas foi ser s\xC3\xA3o \xC3\xA0 tamb\xC3\xA9m pelo pela "
+                       "seu sua ou isso este est\xC3\xA1"},
+                {"ro", "\xC8\x99i \xC5\x9Fi \xC3\xAEn de la cu pe un o a al ale care c\xC4\x83 este sunt "
+                       "din pentru nu se mai ca sau fost prin dup\xC4\x83 acest aceast\xC4\x83 aceasta lui "
+                       "ei au va fi dar iar despre \xC3\xAEntre"},
+                {"sk", "a v sa na je \xC5\xBE"
+                       "e s z do o to k i ako by ale pre s\xC3\xBA som bol bola bolo jeho jej alebo tak "
+                       "ktor\xC3\xA9 ktor\xC3\xBD ktor\xC3\xA1 tie\xC5\xBE u\xC5\xBE pri od po len v\xC5\xA1"
+                       "ak e\xC5\xA1te medzi pod\xC4\xBE"
+                       "a toho t\xC3\xBDm aj sme nie"},
+                {"sl", "in je v na za da se so ki z s pa tudi ne to bi od po kot ali iz pri do o k \xC5\xA1"
+                       "e bil bila bilo ter lahko med \xC5\xBE"
+                       "e saj ker ve\xC4\x8D kar jih tega sem"},
+                {"sv", "och i att det som en p\xC3\xA5 \xC3\xA4r av f\xC3\xB6r med till den har de inte om "
+                       "ett var jag men s\xC3\xA5 kan fr\xC3\xA5n ska eller efter n\xC3\xA4r vid sig "
+                       "ocks\xC3\xA5 under mot hade blev finns mycket detta denna alla"},
+            };
+            static const struct { const char* code; char32_t letters[8]; } hints[] = {
+                {"cs", {0x159, 0x16F, 0x11B}},
+                {"de", {0xDF}},
+                {"da", {0xE6, 0xF8}},
+                {"es", {0xF1}},
+                {"hr", {0x111}},
+                {"hu", {0x151, 0x171}},
+                {"lt", {0x117, 0x12F, 0x173}},
+                {"lv", {0x101, 0x113, 0x12B, 0x137, 0x13C, 0x146, 0x123}},
+                {"mt", {0x127, 0x121, 0x10B}},
+                {"pl", {0x105, 0x119, 0x142, 0x144, 0x15B, 0x17A}},
+                {"pt", {0xE3, 0xF5}},
+                {"ro", {0x219, 0x21B, 0x15F, 0x163, 0x103}},
+                {"sk", {0x13E, 0x13A, 0x155}},
+            };
+            static const language_tables tables = [] {
+                language_tables t;
+                for (const auto& entry : words)
+                {
+                    const int index = static_cast<int>(t.codes.size());
+                    t.codes.push_back(entry[0]);
+                    if (t.codes.back() == "el") t.greek = index;
+                    if (t.codes.back() == "bg") t.cyrillic = index;
+                    std::istringstream list(entry[1]);
+                    std::string w;
+                    while (list >> w) t.words[w].push_back(index);
+                }
+                for (const auto& h : hints)
+                {
+                    int index = -1;
+                    for (std::size_t k = 0; k < t.codes.size(); ++k)
+                        if (t.codes[k] == h.code) index = static_cast<int>(k);
+                    for (char32_t c : h.letters)
+                        if (c && index >= 0) t.letters[c] = index;
+                }
+                return t;
+            }();
+            return tables;
+        }
+    }
+
+    inline std::string identify_language(
+        const std::string& text,
+        double* confidence = nullptr)
+    {
+        const impl::language_tables& t = impl::european_languages();
+        const int n = static_cast<int>(t.codes.size());
+        if (confidence) *confidence = 0;
+        const std::size_t limit = std::min<std::size_t>(text.size(), 256u << 10);
+        std::size_t latin = 0, greek = 0, cyrillic = 0, foreign_cyrillic = 0;
+        std::vector<std::string> words;
+        std::vector<int> hint_count(n, 0);
+        std::string word;
+        std::size_t i = 0;
+        while (i < limit)
+        {
+            const char32_t c = impl::lower_letter(privacy_impl::utf8_next(text, i));
+            if (!privacy_impl::is_letter(c))
+            {
+                if (!word.empty()) words.push_back(word);
+                word.clear();
+                continue;
+            }
+            if ((c >= 0x370 && c <= 0x3FF) || (c >= 0x1F00 && c <= 0x1FFF)) ++greek;
+            else if (c >= 0x400 && c <= 0x52F)
+            {
+                ++cyrillic;
+                switch (c)
+                {
+                    case 0x44B: case 0x44D: case 0x451: case 0x456: case 0x457: case 0x454: case 0x491:
+                    case 0x458: case 0x459: case 0x45A: case 0x45B: case 0x452: case 0x45F: case 0x45E:
+                    case 0x453: case 0x45C: case 0x455:
+                        ++foreign_cyrillic;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            else if (c < 0x250 || (c >= 0x1E00 && c <= 0x1EFF)) ++latin;
+            const auto h = t.letters.find(c);
+            if (h != t.letters.end()) ++hint_count[h->second];
+            privacy_impl::utf8_append(word, c);
+        }
+        if (!word.empty()) words.push_back(word);
+        const std::size_t letters = latin + greek + cyrillic;
+        if (letters < 20) return "";
+
+        std::vector<char> candidate(n, 0);
+        if (2 * greek > letters)
+        {
+            candidate[t.greek] = 1;
+        }
+        else if (2 * cyrillic > letters)
+        {
+            if (100 * foreign_cyrillic > cyrillic) return "";
+            candidate[t.cyrillic] = 1;
+        }
+        else
+        {
+            if (2 * latin <= letters) return "";
+            for (int k = 0; k < n; ++k) candidate[k] = (k != t.greek && k != t.cyrillic);
+        }
+
+        std::vector<double> score(n, 0);
+        for (const auto& w : words)
+        {
+            const auto it = t.words.find(w);
+            if (it == t.words.end()) continue;
+            int shared = 0;
+            for (int k : it->second) shared += candidate[k];
+            if (!shared) continue;
+            for (int k : it->second)
+                if (candidate[k]) score[k] += 1.0 / shared;
+        }
+        for (int k = 0; k < n; ++k)
+            if (candidate[k]) score[k] += 0.25 * hint_count[k];
+
+        int best = -1;
+        double second = 0;
+        for (int k = 0; k < n; ++k)
+        {
+            if (!candidate[k]) continue;
+            if (best < 0 || score[k] > score[best])
+            {
+                if (best >= 0) second = std::max(second, score[best]);
+                best = k;
+            }
+            else
+            {
+                second = std::max(second, score[k]);
+            }
+        }
+        if (best < 0 || score[best] < 2) return "";
+        const double sure = score[best] / (score[best] + second);
+        if (sure < 0.6) return "";
+        if (confidence) *confidence = sure;
+        return t.codes[best];
+    }
+
+    inline void load_document_corpus(
+        const std::string& path,
+        std::vector<std::string>& documents)
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("load_document_corpus: cannot open " + path);
+        read_document_corpus(in, documents);
     }
 
     /* Records of a supervised corpus file, for the task-alignment stage. A record whose

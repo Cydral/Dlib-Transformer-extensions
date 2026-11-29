@@ -1,0 +1,95 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_INVENTORY_H_
+#define ALBIREO_TRAINING_CORE_INVENTORY_H_
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+#include "policy.h"
+
+/*
+    The inventory of the documents (section 6, step 1): a walk of the allowed locations on the
+    attributes of the files alone, without opening any of them. Links, junctions and mount
+    points are never followed, hidden and system folders are never entered, and a file that is
+    hidden, system, encrypted, on demand or a link is set aside with its reason.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    // What the walk knows of a file without opening it.
+    struct file_facts
+    {
+        std::string path;          // UTF-8, as the walk reached it
+        uint64_t size = 0;
+        int64_t modified = 0;      // seconds since 1970, UTC
+        bool hidden = false;
+        bool system = false;
+        bool encrypted = false;
+        bool on_demand = false;    // offline, or recalled on open or on data access
+        bool link = false;         // symbolic link or other reparse point
+    };
+
+    // The family of the extension of path ("word", "pdf", "code"...), or "" when it has none.
+    std::string family_of(const std::string& path);
+
+    // The extension of path, without its dot and in lower case.
+    std::string extension_of(const std::string& path);
+
+    // Whether the extension names a vault, a key, a certificate or a mailbox, which no setting admits.
+    bool sensitive_extension(const std::string& extension);
+
+    /*!
+        ensures
+            - Returns "" when the policy admits the file, else the reason: "link", "on_demand",
+              "hidden", "system", "encrypted", "sensitive", "extension", "type" (no family),
+              "family", "empty", "too_large" or "too_old".
+            - now is the current time in seconds since 1970.
+    !*/
+    std::string admit_file(const file_facts& f, const effective_policy& policy, int64_t now);
+
+    struct inventory_scope
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                Where a walk goes. roots are the folders walked, the included folders of the
+                policy or the fixed drives; excluded holds the folders the component never
+                enters (the system, the programs, the profiles of the other accounts, AppData,
+                the recycle bin, the folders of Albireo, of Pseudalis and of the workspace) and
+                the excluded folders of the policy. On Windows the paths compare without case.
+        !*/
+        std::vector<std::string> roots;
+        std::vector<std::string> excluded;
+        size_t max_depth = 64;
+        size_t max_files = 2000000;
+    };
+
+    struct inventory_counts
+    {
+        size_t folders = 0;
+        size_t files = 0;
+        size_t admitted = 0;
+        size_t refused_folders = 0;   // excluded, hidden, system or links
+    };
+
+    /*!
+        ensures
+            - Walks the roots of scope depth first, in the order of the names, and calls visit
+              for every regular file reached with its facts and the reason admit_file() gives.
+            - Never opens a file, never follows a link and never enters an excluded, hidden or
+              system folder or one beyond max_depth; stops after max_files files or when visit
+              returns false.
+            - Returns the counts of the walk.
+    !*/
+    inventory_counts walk_inventory(const inventory_scope& scope, const effective_policy& policy, int64_t now,
+        const std::function<bool(const file_facts&, const std::string& reason)>& visit);
+
+    // Whether path is folder or lies inside it (case folded on Windows, separators unified).
+    bool path_within(const std::string& path, const std::string& folder);
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_INVENTORY_H_

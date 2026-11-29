@@ -383,6 +383,88 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    class privacy_accountant
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The privacy a replica spends on what it releases, counted in Renyi
+                differential privacy over a fixed grid of orders from 1.25 to 512 and
+                converted to (epsilon, delta) on demand. Composition adds the spending of
+                every release order by order, which bounds the whole session far tighter
+                than adding epsilons.
+
+                A Gaussian mechanism of noise multiplier z, a noise of standard deviation
+                z times the sensitivity of what is released (the clipping norm of a
+                privatized delta), spends alpha/(2 z^2) at order alpha. A mechanism that is
+                epsilon-differentially private, such as randomized response, spends the
+                smaller of epsilon and alpha epsilon^2/2. A release without noise makes
+                the spending unbounded.
+        !*/
+    public:
+        privacy_accountant ();
+        /*!
+            ensures
+                - #epsilon(delta) == 0 for every delta, #unbounded() == false,
+                  #releases() == 0
+        !*/
+
+        void clear ();
+        /*!
+            ensures
+                - #*this is in its initial state.
+        !*/
+
+        void add_gaussian (
+            double noise_multiplier,
+            size_t count = 1
+        );
+        /*!
+            requires
+                - noise_multiplier >= 0
+            ensures
+                - counts count releases of a Gaussian mechanism of this noise multiplier;
+                  a multiplier of 0 makes #unbounded() true.
+        !*/
+
+        void add_pure (
+            double epsilon,
+            size_t count = 1
+        );
+        /*!
+            requires
+                - epsilon >= 0
+            ensures
+                - counts count releases of an epsilon-differentially private mechanism;
+                  an infinite epsilon makes #unbounded() true.
+        !*/
+
+        double epsilon (
+            double delta
+        ) const;
+        /*!
+            requires
+                - 0 < delta < 1
+            ensures
+                - returns the smallest epsilon such that everything counted so far is
+                  (epsilon, delta)-differentially private by the conversion of each order,
+                  rdp(alpha) + log(1/delta)/(alpha - 1): 0 before any release, infinity
+                  when unbounded().
+        !*/
+
+        bool unbounded () const;
+        size_t releases () const;
+    };
+
+    void serialize (const privacy_accountant& item, std::ostream& out);
+    void deserialize (privacy_accountant& item, std::istream& in);
+    /*!
+        provides serialization support, so that a replica keeps its spending across
+        restarts. deserialize() refuses another grid of orders and negative or
+        non-finite spending.
+    !*/
+
+// ----------------------------------------------------------------------------------------
+
     struct delta_codec_options
     {
         /*!
@@ -498,6 +580,21 @@ namespace dlib
                   or, for quantized values, larger than half the largest float; the encoder
                   is then left as it was.
         !*/
+
+        void reinstate (
+            const compressed_delta& packed
+        );
+        /*!
+            requires
+                - packed was produced by encode() of this encoder, at any earlier time
+                - packed.dimension() == residual().size()
+            ensures
+                - Adds the decoded values of packed to the residual: an update whose
+                  transmission failed leaves the encoder as if it had never been sent, and
+                  the next encode() carries it with its own delta. The residual stays the
+                  sum of the deltas given minus the updates delivered, whatever the order of
+                  the encodings and of the losses.
+        !*/
     };
 
     void serialize (const delta_encoder& item, std::ostream& out);
@@ -557,6 +654,22 @@ namespace dlib
                 - writes the estimate of every value of the block, divided by its mean
                   over the block, so that the values average to one; a block whose
                   statistic is zero everywhere reads as ones.
+        !*/
+
+        void expand_normalized (
+            size_t index,
+            size_t begin,
+            size_t end,
+            float* dst
+        ) const;
+        /*!
+            requires
+                - index < num_blocks()
+                - begin <= end <= the number of values of block index
+                - dst has room for end - begin values
+            ensures
+                - writes the values begin to end-1 of what the expansion of the whole block
+                  writes, bit for bit, in a time that grows with end - begin only.
         !*/
     };
 
@@ -625,13 +738,19 @@ namespace dlib
                 step_multipliers    - multiples of the outer learning rate that the replicas
                                       evaluate on held-out data before a step is chosen;
                                       empty when the step is applied without evaluation
+                trim_fraction       - fraction of the replicas carrying a value at a coordinate
+                                      whose lowest values, and as many whose highest values,
+                                      are set aside there before the mean, in [0, 0.5); 0
+                                      disables the trimming
 
                 The defaults are those of curvature_consensus as measured by the example
                 slm_federated_ex: no outer momentum, a step of one, curvature and consensus
                 at one half, the step chosen among half, one and twice the direction. The
                 outer momentum and the spectral clipping are left at zero there, where they
                 cost held-out loss with few replicas and few rounds; the literature measures
-                their benefit with many replicas and long runs (DiLoCo, IsoLoCo).
+                their benefit with many replicas and long runs (DiLoCo, IsoLoCo). The
+                trimming is left at zero too: with the replicas of that example, three, any
+                trimming would keep the median value of each coordinate and lose the mean.
         !*/
 
         consolidation_method method = consolidation_method::curvature_consensus;
@@ -647,10 +766,15 @@ namespace dlib
         double staleness_decay = 0.5;
         long max_staleness = 1;
         std::vector<double> step_multipliers = {0.5, 1.0, 2.0};
+        double trim_fraction = 0;
     };
 
     void serialize (const consolidation_options& item, std::ostream& out);
     void deserialize (consolidation_options& item, std::istream& in);
+    /*!
+        provides serialization support. deserialize() refuses values out of their ranges, and
+        reads the options a version without trim_fraction wrote as options that trim nothing.
+    !*/
 
     void apply_consolidated_step (
         const parameter_layout& layout,
@@ -695,7 +819,18 @@ namespace dlib
                      replica and by the normalized curvature the replica measured there,
                      mixed with uniform weights by curvature_mix and capped at
                      curvature_ceiling: a replica whose loss is sharp along a coordinate
-                     speaks for it with more weight, as in Fisher merging;
+                     speaks for it with more weight, as in Fisher merging. With a
+                     trim_fraction t, the integer part of t times the number of updates
+                     that carry a value at the coordinate, within 1e-9 so that a fraction
+                     written in decimal counts as written (0.3 of 10 updates trims 3), and
+                     below half of them, gives how many of the lowest values of the
+                     coordinate, and how many of the highest, one vote each, are left out of
+                     the mean, which becomes the coordinate-wise trimmed mean of Yin et al.
+                     (2018); an update added compressed carries the values it kept, a dense
+                     one all of them, and a value an update does not carry counts as zero in
+                     the mean, as without trimming, so that a coordinate a few sparse updates
+                     carry keeps their values; the weights of the replicas then count relative
+                     to their median, within 2^-40 and 2^40 of it;
                   4. each coordinate is shrunk by the agreement of the replicas raised to
                      consensus_power, the agreement being the ratio of the magnitude of the
                      weighted sum to the weighted sum of magnitudes, one when they all move
@@ -711,13 +846,24 @@ namespace dlib
                 the current state is better, and the round is committed or rejected.
 
                 With average and outer_momentum, stages 1 and 6 apply (6 for
-                outer_momentum only) to the plain weighted mean.
+                outer_momentum only) to the plain weighted mean, trimmed as in stage 3 when
+                trim_fraction is positive.
 
                 Stage 2 and the medians of choose_multiplier() tolerate a minority of faulty
                 or hostile replicas when there are three of them or more. With average, with
                 outer_momentum, or with fewer than three replicas, one replica can move the
                 direction as far as the range of a float allows, or make consolidate() return
-                false, and so keep every round from being committed.
+                false, and so keep every round from being committed. With every method, the
+                trimming keeps each coordinate of the mean within the range of the values the
+                other replicas give it, as long as the faulty or hostile replicas are no more
+                numerous than the values set aside at each end.
+
+                The trimming reads the updates side by side, a range of coordinates at a time:
+                its memory grows with the number of updates times that range. Its time grows
+                with the dimension times the number of updates times the number of values set
+                aside at each end while that number is sixteen or less, eight coordinates being
+                treated at once in vector registers, and with the dimension times the number of
+                updates above it.
 
                 The momentum persists across rounds and is serialized with the layout,
                 the options and the round counter, so a master can stop and resume.

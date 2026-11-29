@@ -607,6 +607,79 @@ namespace dlib
                         " values where the network holds " + std::to_string(writer.position()));
     }
 
+    namespace impl
+    {
+        /* Each parameter tensor with the gradient its layer holds, in the order of
+           visit_learnable_parameters(): a layer, then the networks it holds (its modules, its
+           transition network, its gate and its experts, its encoder), each the same way. */
+        template <typename net_type, typename F>
+        void visit_parameter_pairs (net_type& net, F& f);
+
+        template <typename layer_type, typename F>
+        auto pairs_of_modules (layer_type& l, F& f, int) -> decltype(l.get_h_net(), l.get_l_net(), void())
+        {
+            visit_parameter_pairs(l.get_h_net(), f);
+            visit_parameter_pairs(l.get_l_net(), f);
+        }
+        template <typename layer_type, typename F>
+        void pairs_of_modules (layer_type&, F&, long) {}
+
+        template <typename layer_type, typename F>
+        auto pairs_of_transition_net (layer_type& l, F& f, int) -> decltype(l.get_transition_net(), void())
+        {
+            visit_parameter_pairs(l.get_transition_net(), f);
+        }
+        template <typename layer_type, typename F>
+        void pairs_of_transition_net (layer_type&, F&, long) {}
+
+        template <typename layer_type, typename F>
+        auto pairs_of_experts (layer_type& l, F& f, int) -> decltype(l.get_gate(), l.get_experts(), void())
+        {
+            visit_parameter_pairs(l.get_gate(), f);
+            for (auto& expert : l.get_experts())
+                visit_parameter_pairs(expert, f);
+        }
+        template <typename layer_type, typename F>
+        void pairs_of_experts (layer_type&, F&, long) {}
+
+        template <typename layer_type, typename F>
+        auto pairs_of_encoder (layer_type& l, F& f, int) -> decltype(l.get_encoder(), void())
+        {
+            visit_parameter_pairs(l.get_encoder(), f);
+        }
+        template <typename layer_type, typename F>
+        void pairs_of_encoder (layer_type&, F&, long) {}
+
+        template <typename F>
+        class parameter_pair_visitor
+        {
+        public:
+            explicit parameter_pair_visitor (F& f) : f_(f) {}
+
+            template <typename T, typename U, typename E>
+            void operator() (add_layer<T,U,E>& l)
+            {
+                f_(l.layer_details().get_layer_params(), l.get_parameter_gradient());
+                pairs_of_modules(l.layer_details(), f_, 0);
+                pairs_of_transition_net(l.layer_details(), f_, 0);
+                pairs_of_experts(l.layer_details(), f_, 0);
+                pairs_of_encoder(l.layer_details(), f_, 0);
+            }
+
+            template <typename T>
+            void operator() (T&) {}
+
+        private:
+            F& f_;
+        };
+
+        template <typename net_type, typename F>
+        void visit_parameter_pairs (net_type& net, F& f)
+        {
+            visit_layers(net, parameter_pair_visitor<F>(f));
+        }
+    }
+
     template <typename net_type>
     void accumulate_squared_gradients (
         net_type& net,
@@ -614,31 +687,31 @@ namespace dlib
         float weight = 1
     )
     {
-        /* The gradients are those of the computational layers of net itself, matched with
-           the parameter tensors of the same layers; a network that holds networks of its own
-           keeps gradients this traversal does not reach. */
-        std::vector<tensor*> params, grads;
-        visit_layer_parameters(net, [&params](size_t, tensor& t) { params.push_back(&t); });
-        visit_layer_parameter_gradients(net, [&grads](size_t, tensor& t) { grads.push_back(&t); });
+        /* The gradients are those the layers hold after the last backward pass, the layers of
+           the networks a layer holds included, matched with their parameter tensors in the
+           order of the parameter vector. */
+        std::vector<std::pair<tensor*, tensor*>> pairs;
+        auto collect = [&pairs](tensor& p, tensor& g) { pairs.push_back(std::make_pair(&p, &g)); };
+        impl::visit_parameter_pairs(net, collect);
         size_t learnable = 0;
         visit_learnable_parameters(net, [&learnable](tensor& t) { learnable += t.size(); });
         size_t total = 0;
-        for (const tensor* p : params)
-            total += p->size();
-        if (total != learnable || params.size() != grads.size())
+        for (const auto& p : pairs)
+            total += p.first->size();
+        if (total != learnable)
             throw error("accumulate_squared_gradients: the network holds parameters out of reach of its "
                         "layer gradients");
         if (accumulator.size() != total)
             accumulator.assign(total, 0.0f);
         size_t at = 0;
-        for (size_t i = 0; i < params.size(); ++i)
+        for (const auto& p : pairs)
         {
-            const size_t n = params[i]->size();
+            const size_t n = p.first->size();
             if (n == 0)
                 continue;
-            if (grads[i]->size() == n)
+            if (p.second->size() == n)
             {
-                const float* g = grads[i]->host();
+                const float* g = p.second->host();
                 float* a = accumulator.data() + at;
                 for (size_t j = 0; j < n; ++j)
                     a[j] += weight * g[j] * g[j];

@@ -1,0 +1,9 @@
+# The relay answers through index.php alone: no other file of this folder is served or listed, and
+# index.php refuses itself the methods other than GET, POST, PUT and DELETE.
+Options -Indexes
+<FilesMatch ".">
+    Require all denied
+</FilesMatch>
+<Files "index.php">
+    Require all granted
+</Files>

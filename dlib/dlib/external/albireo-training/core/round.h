@@ -1,0 +1,828 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_ROUND_H_
+#define ALBIREO_TRAINING_CORE_ROUND_H_
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <dlib/dnn.h>
+
+#include "keys.h"
+#include "policy.h"
+#include "wire.h"
+
+/*
+    The federated round between a master and its students, as two machines of states that a
+    driver advances: step() does what the messages already received allow and returns. The
+    service calls it between two polls of the relay, the simulations of the tests in a loop.
+
+    A student enters a session by a "subscribe" to the box of the master: its public keys, its
+    hardware, its volumes and, in a session of an organization, the proof that it holds the key of
+    the organization (membership_proof()). The master checks the signature with the key the request
+    gives, the proof and the requirements of its description, then accepts the request at once or
+    when accept() is called. Every member accepted between two rounds receives, in its own box and
+    before the next round, the content key of the epoch, the position of the box of all from which
+    to read, and the state of the model at that round: a member joins at a round boundary, from the
+    state the others hold. When a member leaves or is excluded, the others receive the content key
+    of a new epoch in their own boxes, and what the master sends to all afterwards stays closed to
+    the one that left.
+
+    The master renews the lease of its members once a day (lease_seconds), rounds stopped included;
+    a member that hears nothing signed by its master for lease_days stops with the reason
+    lease_expired, as it stops when the master closes the session at its last round (close) or
+    dissolves it before (dissolve). The service then purges what the session produced.
+
+    A round, from the master:
+        1. "round": the digest of the state, the number of local steps;
+        2. each student checks the digest against its own state, trains, and sends an "update":
+           its update compressed with error feedback and its summary of curvature, two objects
+           sealed for the master alone;
+        3. the master consolidates the updates (delta_consolidator), compresses the direction
+           and publishes it in a second "round" with the step lengths to evaluate, or decides at
+           once when the method evaluates nothing;
+        4. each student measures its loss at the state of the round and at each step length,
+           and sends an "evaluation": its losses when it trains on the data of the master, a vote
+           for one candidate when it trains on the documents of its computer;
+        5. the master chooses the step (choose_multiplier()) or rejects the round, applies it,
+           and publishes the "decision" with the digest of the state reached, which every
+           student reaches too by applying the same step to the same direction.
+    The master weighs every student alike, whatever the student declares, and reads every value
+    it receives within bounds derived from the layout of the model: a contribution outside them
+    is left out of the round.
+    A student answers no query of its master on its data: it takes one state, at the start of
+    the session; it trains once per round, with the number of local steps of the session, and
+    evaluates once per round it trained, the step lengths of the session only. On the documents
+    of its computer it sends neither loss nor curvature: its update, clipped and noised as its
+    policy asks, and its vote, randomized when a budget bounds the session, are all the master
+    receives, and every release is counted against that budget (student_privacy). A student keeps
+    the residual of its compression whatever the decision, as error feedback does, while the
+    master restores the residual of its direction when a round is rejected, the direction it
+    published being then discarded by every member.
+*/
+
+namespace albireo
+{
+namespace training
+{
+
+    class unavailable : public std::runtime_error
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                A failure of what an engine depends on outside it, the relay or the worker that
+                computes the trainable of a student: an engine that meets one whose transient() is
+                true while it reads a message reads that message again at its next step, instead
+                of losing it.
+        !*/
+    public:
+        explicit unavailable(const std::string& what) : std::runtime_error(what) {}
+        // Whether a later attempt may succeed: the network, the relay or the worker failed.
+        virtual bool transient() const { return true; }
+        // Whether the relay refused for lack of room: a later attempt succeeds once bytes are erased.
+        virtual bool full() const { return false; }
+        // Seconds the relay asked to wait before a new attempt, 0 when it gave none.
+        virtual long long retry_after() const { return 0; }
+        // Whether the relay answered with a refusal, which tells that it did not take the request; false
+        // when no answer came, the request perhaps taken.
+        virtual bool answered() const { return false; }
+    };
+
+    // A failure of the relay.
+    class relay_unavailable : public unavailable
+    {
+    public:
+        explicit relay_unavailable(const std::string& what) : unavailable(what) {}
+    };
+
+    struct relay_space
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The room a participant has left in a session, as the relay tells it: below 0, the
+                relay says nothing and sets no bound.
+        !*/
+        long long objects = -1;        // bytes of objects the caller may still store
+        long long messages = -1;       // bytes of messages the caller may still deposit
+        long long members = -1;        // bytes of objects the members together may still store
+        long long member_limit = -1;   // the share of one member
+        long long retry_after = 0;     // seconds the relay suggests before writing again once full
+    };
+
+    class relay
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The relay of the exchanges, as the engines see it: boxes of blobs per session
+                ("all" for the members, "master" for the master, "s.<key id>" for one student),
+                each blob with its position, and the chunks of the objects.
+        !*/
+    public:
+        virtual ~relay() {}
+        virtual long long deposit(const std::string& session, const std::string& box, const std::string& blob) = 0;
+        virtual std::vector<std::pair<long long, std::string>> collect(const std::string& session,
+            const std::string& box, long long after) = 0;
+        virtual void put_chunk(const std::string& session, const std::string& object_id, size_t index,
+            const std::string& bytes) = 0;
+        virtual bool get_chunk(const std::string& session, const std::string& object_id, size_t index,
+            std::string& bytes) = 0;
+        virtual void drop_object(const std::string& session, const std::string& object_id) = 0;
+        // The membership of a key of subscription, which the relay of the website requires to read
+        // the box of all and to write in the box of the master; the master removes a member with
+        // leave(). A relay without rights of its own ignores them.
+        virtual void join(const std::string& session, const std::string& key_id) { (void)session; (void)key_id; }
+        virtual void leave(const std::string& session, const std::string& key_id) { (void)session; (void)key_id; }
+        // The room the caller has left in the session; a relay without quotas tells nothing.
+        virtual relay_space space(const std::string& session) { (void)session; return relay_space(); }
+        // Removes the messages of a box up to a position, once read: the owner of the session those
+        // of the boxes of the master, of all and of a student, a member those of its own box.
+        virtual void acknowledge(const std::string& session, const std::string& box, long long through)
+        {
+            (void)session; (void)box; (void)through;
+        }
+        // Deposits several messages of the owner in one request, at consecutive positions; records
+        // holds (box, blob) pairs for the box of all and the boxes of the students.
+        virtual void deposit_many(const std::string& session,
+            const std::vector<std::pair<std::string, std::string>>& records)
+        {
+            for (const auto& r : records)
+                deposit(session, r.first, r.second);
+        }
+        // Drops several objects; one that is gone already, or that the caller may not drop, is passed over.
+        virtual void drop_objects(const std::string& session, const std::vector<std::string>& object_ids)
+        {
+            for (const std::string& id : object_ids)
+                drop_object(session, id);
+        }
+    };
+
+    // A relay in memory, safe to share between threads, with a quota of storage per session when it is set.
+    class memory_relay : public relay
+    {
+    public:
+        // Bounds what each session stores, messages and chunks together (0: no bound); a write beyond
+        // it is refused for lack of room, with the pause given.
+        void set_quota(long long bytes, long long retry_after = 60);
+        relay_space space(const std::string& session) override;
+        void acknowledge(const std::string& session, const std::string& box, long long through) override;
+        // The bytes a session stores.
+        long long stored(const std::string& session);
+        // The messages a box holds.
+        size_t held(const std::string& session, const std::string& box);
+        long long deposit(const std::string& session, const std::string& box, const std::string& blob) override;
+        std::vector<std::pair<long long, std::string>> collect(const std::string& session, const std::string& box,
+            long long after) override;
+        void put_chunk(const std::string& session, const std::string& object_id, size_t index,
+            const std::string& bytes) override;
+        bool get_chunk(const std::string& session, const std::string& object_id, size_t index,
+            std::string& bytes) override;
+        void drop_object(const std::string& session, const std::string& object_id) override;
+        // The objects of a session that hold chunks.
+        size_t objects(const std::string& session);
+
+    private:
+        long long stored_locked(const std::string& session) const;
+        void check_room(const std::string& session, long long bytes) const;
+
+        std::mutex m_;
+        std::map<std::string, std::vector<std::pair<long long, std::string>>> boxes_;
+        std::map<std::string, std::string> chunks_;
+        long long next_ = 1;
+        long long quota_ = 0, retry_after_ = 60;
+    };
+
+    class relay_outbox
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                What an engine sends to the relay, in the order it decided it: deposits, chunks of
+                objects, removals of objects, acknowledgments of the messages read, memberships taken
+                or given up. flush() hands them to the relay one after the other and stops at the
+                first transient failure, keeping the rest for a later call, so that an operation made
+                of several sendings is never cut in two: each one leaves the relay in the order of the
+                decisions and exactly once. Consecutive removals leave in one request. A sending the
+                relay refuses for good is dropped with its reason.
+                A sending refused for lack of room waits: the outbox of a master, whose sendings keep
+                its members in step, sends first the removals and acknowledgments held behind it,
+                which give room back, and throws; the outbox of a student keeps it, sends only the
+                removals and acknowledgments held behind it before the pause the relay gave (drawn
+                between half and one and a half of it from a seed of its own, so that thousands of
+                students do not come back together), and lets its engine go on reading. An operation
+                given an expiry goes whole once it passes, wherever it stands in the order, its
+                stored chunks removed, and take_finished() reports it, so that its engine reinstates
+                what it held; one whose deposit may have reached the relay, its answer lost, is
+                reported apart, since its recipient may have read it.
+        !*/
+    public:
+        explicit relay_outbox(bool wait_for_room = false, unsigned long long seed = 1)
+            : wait_for_room_(wait_for_room), random_(seed ? seed : 1) {}
+
+        // tag: a deposit replaces the deposits of the same tag still held (the latest report wins).
+        void deposit(const std::string& box, const std::string& blob, const std::string& tag = std::string());
+        // Several deposits in one request, for the box of all and the boxes of the students.
+        void deposit_many(std::vector<std::pair<std::string, std::string>> records);
+        void put_chunk(const std::string& object_id, size_t index, const std::string& bytes);
+        void drop_object(const std::string& object_id);
+        // The messages of box up to through go once read; replaces an acknowledgment of box still held.
+        void acknowledge(const std::string& box, long long through);
+        void join(const std::string& key_id);
+        void leave(const std::string& key_id);
+
+        /*!
+            ensures
+                - The sendings given between begin_group() and end_group() form one operation, whose
+                  number begin_group() returns: when the relay refuses one of them for good, or when
+                  expires (a time in seconds, 0 for none) passes before the operation is sent, the
+                  others are dropped, the objects of which the operation already stored chunks are
+                  removed, and groups_refused() counts one more.
+        !*/
+        long long begin_group(long long expires = 0);
+        void end_group();
+        unsigned long groups_refused() const { return groups_refused_; }
+        // The operations sent whole and those withdrawn since the last call; uncertain, when given, receives
+        // the operations withdrawn after a deposit of theirs failed without an answer.
+        void take_finished(std::vector<long long>& sent, std::vector<long long>& withdrawn,
+            std::vector<long long>* uncertain = nullptr);
+
+        /*!
+            ensures
+                - Hands the sendings held to r for session, in order, and returns the reasons of
+                  those the relay refused for good; the position of the last deposit in the box
+                  of all goes to *position_of_all when it is given. now, in seconds, paces the
+                  sendings that wait for room and expires the operations; 0 leaves both aside.
+                - Throws the transient failure that stops it, and, for an outbox that waits for
+                  room, the refusal for lack of room; what remains is held for the next call.
+        !*/
+        std::vector<std::string> flush(relay& r, const std::string& session, long long* position_of_all = nullptr,
+            long long now = 0);
+
+        size_t size() const { return items_.size(); }
+        bool empty() const { return items_.empty(); }
+        // Until when the first sending waits for room, 0 when it does not.
+        long long waiting_until() const { return waiting_until_; }
+
+    private:
+        enum class kind { deposit, batch, chunk, drop, ack, join, leave };
+        struct item
+        {
+            kind k;
+            std::string name;      // the box, the object or the key
+            std::string bytes;
+            std::string tag;
+            std::vector<std::pair<std::string, std::string>> records;
+            size_t index = 0;      // of a chunk
+            long long through = 0; // the position up to which an acknowledgment goes
+            long long group = 0;   // the operation it belongs to, 0 for none
+        };
+
+        // Sends the removals and acknowledgments held from the position from on, the chunks of the
+        // objects removed taken out; true when one was sent. A transient failure stops it; one refused
+        // for good goes, its reason added to refused.
+        bool free_held(relay& r, const std::string& session, size_t from, std::vector<std::string>& refused);
+        // Drops the operation of the first sending, its stored objects removed next.
+        void withdraw(long long group);
+        long long pause(long long retry_after);
+
+        std::deque<item> items_;
+        bool wait_for_room_ = false;
+        long long group_ = 0, next_group_ = 1;
+        std::map<long long, std::set<std::string>> stored_;   // objects of the operations under way
+        std::map<long long, long long> expires_;               // of the operations under way
+        std::vector<long long> sent_, withdrawn_, uncertain_;
+        std::set<long long> unanswered_;                       // operations a deposit of which got no answer
+        unsigned long groups_refused_ = 0;
+        long long waiting_until_ = 0;
+        unsigned long long random_;
+    };
+
+    class trainable
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                What a student trains, whatever its architecture: its parameters as one vector
+                described by a layout, a step of its own optimizer, and its loss on the data it
+                compares states with.
+        !*/
+    public:
+        virtual ~trainable() {}
+        virtual dlib::parameter_layout layout() = 0;
+        virtual void get_parameters(std::vector<float>& out) = 0;
+        virtual void set_parameters(const std::vector<float>& in) = 0;
+        // One step; adds the squares of the gradients to squares when it is given.
+        virtual double train_step(std::vector<float>* squares) = 0;
+        // count steps, the squares of the gradients added to squares, when it is given, at the steps
+        // whose index is a multiple of curvature_every; returns the loss of the last step. A
+        // trainable computed elsewhere answers it in one exchange.
+        virtual double train_steps(long long count, long long curvature_every, std::vector<float>* squares)
+        {
+            double loss = 0;
+            for (long long s = 0; s < count; ++s)
+                loss = train_step(squares && s % curvature_every == 0 ? squares : nullptr);
+            return loss;
+        }
+        virtual double evaluation_loss() = 0;
+        virtual double tokens_per_step() = 0;
+    };
+
+    struct stop_conditions
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                When a master closes its session, besides the number of rounds of session_settings,
+                which is its first budget. The master evaluates them after each decision; each one
+                holds by default as below, and 0 turns off one that has a bound. The description of the
+                session publishes them, so that a student knows how long it commits, and a student
+                stops by itself past the rounds or the days announced, one day of grace given.
+                The validated loss of a round is the median of the losses the students measured on
+                their reserved data at the state the round reached, recorded from three evaluations at
+                least (min_students below three), its upper median for the target, so that a
+                minority of false losses cannot end the session. The plateau reads the gain each
+                student measured between the state of a round and the state it took, and the
+                divergence the loss each student measured at the state of a round against the lowest
+                it measured before, which the changing cohorts leave comparable. Students on the documents of their
+                computers send a vote alone, and their sessions converge by the rounds rejected.
+                A round that takes no update by its deadline waits on, its cohort drawn again: the
+                rounds count those that took updates, and a busy day spends none of them.
+        !*/
+        // Budgets: days since the first step of the master, local steps of the updates taken, tokens of
+        // those steps (tokens_per_step tokens each, which max_tokens needs).
+        double max_days = 0;
+        long long max_local_steps = 0;
+        long long max_tokens = 0;
+        double tokens_per_step = 0;
+        // Objective: a validated loss at or below the target ends the session (target_reached).
+        double target_loss = 0;
+        // Convergence: the steps of the last plateau_rounds rounds that the students evaluated gain less
+        // than plateau_fraction of the loss together, in the median of the gains each student measured
+        // (a session that evaluates no step: the best validated loss gains less than that fraction of
+        // itself over those rounds), or rejected_rounds rounds in a row reject every step the students
+        // evaluated (converged).
+        double plateau_fraction = 0.002;
+        long long plateau_rounds = 8;
+        long long rejected_rounds = 5;
+        // Health: most losses at the state of a round not finite, or the losses the students measured at
+        // the state of the rounds above the lowest each of them measured before by divergence_fraction,
+        // in their lower median, for divergence_rounds rounds in a row (diverged); no update taken for
+        // empty_days days once a round started (no_contributions); fewer members than the quorum for
+        // quorum_days days once a round ran (quorum_lost).
+        double divergence_fraction = 0.25;
+        long long divergence_rounds = 3;
+        double empty_days = 7;
+        double quorum_days = 7;
+
+        json to_json(long long max_rounds) const;
+        static stop_conditions from_json(const json& value);
+    };
+
+    struct session_settings
+    {
+        /*
+            The consolidation trims a tenth of the updates at each end of every coordinate, and the
+            codecs give the volumes of the specification: a student sends a sixty-fourth of the values
+            of its update on 4 bits, the master a sixteenth of those of its direction.
+        */
+        session_settings()
+        {
+            consolidation.trim_fraction = 0.1;
+            uplink.keep_fraction = 1.0 / 64;
+            uplink.bits = 4;
+            downlink.keep_fraction = 1.0 / 16;
+            downlink.bits = 4;
+        }
+
+        dlib::consolidation_options consolidation;
+        dlib::delta_codec_options uplink;      // what the students send
+        dlib::delta_codec_options downlink;    // what the master publishes
+        long long inner_steps = 20;
+        long long curvature_every = 1;
+        long long round_seconds = 3600;
+        long long rounds = 10;
+        long long min_students = 1;            // members a round waits for before it starts
+        double clip_norm = 10;                 // bound of the Euclidean norm of an update
+        // The master alone reads the three that follow: the members a round draws at most (0: no
+        // bound), the memory the updates of a round may take, and the requests per second the polls
+        // of the cohort may cost the relay, from which it publishes the pause between two polls.
+        long long max_cohort = 0;
+        long long round_memory_bytes = 2LL << 30;
+        double relay_requests_per_second = 4;
+        stop_conditions stop;
+
+        // Throws std::invalid_argument when a value would put a message out of its schema.
+        void check() const;
+
+        // The settings a student takes from the body of a description its schema checked: what the master
+        // publishes of its settings, the others left at their defaults.
+        static session_settings from_description(const json& body);
+    };
+
+    struct subscription_rules
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                How a master takes the requests of subscription: the proof key of its organization
+                (32 bytes; empty for a public session, whose requests carry no proof), whether it
+                accepts at once every request that meets the rules or keeps them for accept() and
+                decline(), the bounds of its cohort and of the requests it keeps, and the
+                requirements of its description.
+        !*/
+        std::string proof_key;
+        bool automatic = true;
+        size_t max_students = 1000;
+        size_t max_pending = 1000;
+        long long min_memory_mb = 0;
+        bool gpu = false;
+        double min_tokens_per_second = 0;
+    };
+
+    struct subscription_request
+    {
+        std::string key_id;                    // of the signing key of the subscription
+        std::string sign_der, agree_der;
+        long long memory_mb = 0, gpu_mb = 0;
+        double tokens_per_second = 0;
+        long long documents = 0, tokens = 0;   // what the student expects to use
+    };
+
+    struct subscription_offer
+    {
+        long long memory_mb = 0, gpu_mb = 0;
+        double tokens_per_second = 0;          // measured on the computer
+        long long documents = 0, tokens = 0;   // sent rounded down to a power of two
+    };
+
+    struct session_description
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                What a master publishes of its session, besides its keys: the students read it
+                before they subscribe.
+        !*/
+        std::string title = "Albireo-Training";
+        std::string objective = "foundation";  // foundation, fine_tuning, distillation_set, distillation
+        std::string architecture = "cygnus-m";
+        std::string fingerprint;               // of the architecture, 32 bytes in hexadecimal
+        long long memory_mb = 0;
+        bool gpu = false;
+        double tokens_per_second = 0;
+        master_rules rules;
+        std::string terms;
+    };
+
+    struct student_privacy
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                What a student releases of its data, from its effective policy. On the
+                documents of its computer (local_data), every update is clipped to the clipping
+                norm of the session and receives a Gaussian noise of noise_multiplier times that
+                norm, the vote of an evaluation is randomized with vote_epsilon when max_epsilon
+                bounds the session, and the student stops contributing before its spending, in
+                (epsilon, delta), would exceed max_epsilon (0: no bound). On the data of its
+                master, updates are clipped and the losses and the curvature are sent as well:
+                they tell nothing of the computer.
+        !*/
+        bool local_data = true;
+        double noise_multiplier = 0;
+        double vote_epsilon = 1;
+        double max_epsilon = 0;
+        double delta = 1e-6;
+    };
+
+    struct round_record
+    {
+        long long round = 0;
+        bool accepted = false;
+        double step = 0;
+        double loss = 0;            // median loss the students measured at the state of the round
+        size_t updates = 0;
+        size_t evaluations = 0;
+        size_t refused = 0;         // contributions left out
+        size_t extensions = 0;      // times the deadline moved for want of an update
+        // The validated loss, when measured: the upper and the lower median of the losses at the state
+        // the round reached.
+        double validated = std::numeric_limits<double>::quiet_NaN();
+        double validated_low = std::numeric_limits<double>::quiet_NaN();
+        // The median of the relative gains the students measured at the step taken, 0 for a round
+        // rejected, when the students evaluated losses.
+        double gain = std::numeric_limits<double>::quiet_NaN();
+        // The lower median of the ratios of the loss each student measured at the state of the round to
+        // the lowest it measured before, when enough students sent losses.
+        double rise = std::numeric_limits<double>::quiet_NaN();
+        bool diverging = false;     // most losses at the state of the round were not finite
+    };
+
+    class master_engine
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The master of a session. Each round draws its cohort: every member, or as many as
+                the room the relay leaves to the members, the pace at which this master folds
+                updates, its memory for a round and max_cohort allow, drawn by a public hash of a
+                seed of the round and of each key, so that a student knows alone whether it takes
+                part and the cohort of a round fits the relay whole. A round waits for the members of
+                its cohort, then for the evaluations of those whose update it took, and publishes
+                the pause between two polls that keeps the polls of the members within the rate
+                given for the relay. The messages it read leave the relay (acknowledge()), and so do
+                the messages to all older than the oldest round a member can still follow. The
+                members that leave between two contents sent to all lead to one new epoch, whose
+                key goes to each member that stays in its own box, by batches. A round that takes no
+                update by its deadline waits on, its deadline moved and its cohort drawn again. A
+                member that asks for the state of the session again receives it at the next round
+                boundary, as a member that joins. A relay that refuses for lack of room stops no
+                reading, and no round starts until room comes back.
+        !*/
+    public:
+        // Sends nothing before its first step: the session may be created on the relay in between.
+        master_engine(relay& r, const std::string& session, const dlib::parameter_layout& layout,
+            const std::vector<float>& initial, const session_settings& settings);
+
+        std::string sign_public() const { return sign_.public_der(); }
+        std::string agree_public() const { return agree_.public_der(); }
+        std::string key_id() const { return sign_.key_id(); }
+
+        // The description of the session, signed, sealed under description_key for an organization.
+        std::string description(const session_description& d, const std::string& description_key) const;
+
+        // How the requests of subscription are taken; by default at once, without proof.
+        void set_subscription_rules(const subscription_rules& rules) { rules_ = rules; }
+
+        // Accepts a student without a request: it joins at the next round boundary.
+        void admit(const std::string& student_sign_der, const std::string& student_agree_der);
+
+        // The requests kept for a decision, and the decision on one of them.
+        const std::vector<subscription_request>& pending() const { return pending_; }
+        bool accept(const std::string& key_id);
+        bool decline(const std::string& key_id);
+
+        // Removes a member: it receives an exclusion with the reason, the others a new epoch.
+        bool exclude(const std::string& key_id, const std::string& reason = "excluded");
+        size_t members() const { return members_.size(); }
+
+        // Ends the session before its last round: every member stops and purges what it produced.
+        void dissolve(const std::string& reason = "master_stopped");
+
+        // Advances the session as far as the messages received allow; false when nothing moved.
+        bool step(long long now);
+
+        bool finished() const { return phase_ == phase::done; }
+        // Why the session ended: a reason of close, or the reason given to dissolve().
+        const std::string& end_reason() const { return end_reason_; }
+        // The sendings decided and not yet taken by the relay: the service keeps stepping, after the
+        // end of the session too, until none remains.
+        size_t queued() const { return outbox_.size(); }
+        const std::vector<float>& state() const { return state_; }
+        // The digest of the state, as the rounds publish it.
+        std::string digest() const;
+        const std::vector<round_record>& history() const { return history_; }
+        // The messages refused so far, with their reasons, for the tests and the journal.
+        const std::vector<std::string>& refusals() const { return refusals_; }
+
+    private:
+        enum class phase { train, updates, evaluations, done };
+
+        struct member
+        {
+            std::string sign_der, agree_der;
+            long long seq = 0;                 // of the last message read from it
+            long long heard_at = 0;            // when it joined or last sent a message
+            long long resynced_at = 0;         // when it last received the state of the session again
+            int resyncs = 0;                   // states sent again since its last update taken
+        };
+
+        struct admission
+        {
+            std::string object_id;             // of the state the members joining with it fetch
+            std::string digest;                // of that state
+            long long epoch = 0;               // whose content key seals it
+            json manifest;
+            std::vector<std::string> waiting;  // members that have not contributed since
+        };
+
+        void flush();
+        void flush_quietly();
+        bool advance(long long now);
+        void rekey();
+        bool choose_cohort();
+        void announce_round(long long now);
+        void end_session(const std::string& reason);
+        void resync(const std::string& id);
+        long long poll_seconds() const;
+        void acknowledge_read();
+        std::string stop_reason(long long now) const;
+        void publish(const std::string& type, const json& body);
+        void send_to(const std::string& id, const std::string& agree_der, const std::string& type, const json& body);
+        void post_object(const std::string& kind, const std::string& data, json& manifest, std::string* id = nullptr);
+        void decide(bool accepted, double step, const std::vector<float>& direction, const json& manifest);
+        bool read_inbox();
+        void on_subscription(const std::string& inner);
+        void join_members();
+        void remove_member(const std::string id, const std::string& reason, bool notify);
+        void contributed(const std::string& id);
+        bool all_heard() const;
+        bool take_updates(long long now);
+        bool take_evaluations(long long now);
+        void refuse(const std::string& why);
+        void discard(const std::string& student, const envelope& e);
+        bool own_object(const std::string& object_id) const;
+
+        relay& relay_;
+        relay_outbox outbox_;
+        std::string session_;
+        dlib::parameter_layout layout_;
+        std::vector<float> state_;
+        session_settings settings_;
+        key_pair sign_, agree_;
+        std::string content_key_;
+        long long epoch_ = 1, seq_ = 0;
+        std::map<std::string, member> members_;   // by the key_id() of their signing key
+        std::map<std::string, member> joining_;   // accepted, joining at the next round boundary
+        std::set<std::string> resyncing_;         // members receiving the state at the next round boundary
+        std::set<std::string> removed_;           // keys excluded, declined or gone, never taken again
+        subscription_rules rules_;
+        std::vector<subscription_request> pending_;
+        std::map<std::string, long long> pending_seq_;   // the sequence number of each request kept
+        std::vector<std::pair<std::string, envelope>> inbox_;
+        std::vector<admission> admissions_;
+        long long last_position_ = 0;             // of the last message in the box of all
+        long long lease_at_ = 0;                  // when the master last renewed the lease of its members
+        dlib::delta_consolidator consolidator_;
+        dlib::delta_encoder downlink_, downlink_saved_;
+        phase phase_ = phase::train;
+        long long round_ = 0, deadline_ = 0, after_ = 0, now_ = 1;
+        std::map<std::string, bool> heard_;
+        std::vector<std::vector<double>> losses_;
+        std::vector<size_t> votes_;
+        std::vector<double> before_, rises_;
+        std::map<std::string, double> lowest_loss_;   // by member, the lowest loss it measured at a state
+        std::vector<float> direction_;
+        json direction_manifest_;
+        std::deque<std::string> directions_;      // the objects of the last directions published
+        std::map<std::string, long long> discarded_;   // the last round whose refused objects a student had
+        bool direction_posted_ = false;           // whether the round in progress posted one
+        bool rekey_ = false;                      // a member left since the key of the epoch went out
+        bool cohort_all_ = true;                  // the round in progress draws every member
+        std::string cohort_seed_;
+        long long cohort_below_ = 0;
+        std::set<std::string> selected_;          // the cohort of the round in progress
+        std::set<std::string> expected_;          // the members the phase in progress waits for
+        bool waiting_room_ = false;               // a round waits for room on the relay
+        double fold_seconds_ = 0;                 // seconds this master takes to fold one update
+        long long update_bytes_ = 0, update_bytes_round_ = 0;   // the largest update of the last round
+        long long acked_master_ = 0, acked_all_ = 0;
+        std::deque<std::pair<long long, long long>> floors_;    // round, last position to all before it
+        long long started_ = 0;                   // the first step of this master
+        long long contributions_ = 0;             // updates taken over the session
+        long long below_quorum_since_ = 0;        // since when the members are fewer than the quorum
+        long long last_taken_at_ = 0;             // when a round last took an update, or the first started
+        bool blocked_ = false;                    // the first sending waits for room on the relay
+        std::string end_reason_;
+        std::vector<double> steps_;
+        std::vector<round_record> history_;
+        std::vector<std::string> refusals_;
+    };
+
+    class student_engine
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                A member of a session: it trains each round its cohort draws it into, once, before the
+                deadline, evaluates the steps of the rounds it trained, applies each decision and
+                reports to its master every day. A member that no longer holds the state of the
+                others asks its master for it and takes part in no round until it comes. It leaves on
+                nothing the relay alone can cause: only a signature of its master (close,
+                dissolution, exclusion), its lease, its budget, its own failures or the bounds its
+                session announced end its membership.
+        !*/
+    public:
+        student_engine(relay& r, const std::string& session, const std::string& master_sign_der,
+            const std::string& master_agree_der, trainable& model, const session_settings& settings,
+            const student_privacy& privacy, unsigned long seed);
+
+        std::string sign_public() const { return sign_.public_der(); }
+        std::string agree_public() const { return agree_.public_der(); }
+        std::string key_id() const { return sign_.key_id(); }
+
+        // Joins the session on the relay, at once and throwing the failure of the relay, and asks the
+        // master for a subscription, with the proof of membership when a proof key is given (a session
+        // of an organization).
+        void subscribe(const subscription_offer& offer, const std::string& proof_key);
+        // Leaves the session: the master receives the reason, the relay forgets the membership.
+        void unsubscribe(const std::string& reason);
+
+        bool step(long long now);
+        // Seconds before the next step has something to do: the pause of the relay when an update waits
+        // for room, the deadline of the training of a round this student does not take part in, six hours
+        // at most, or the pause between two polls that the master published (0 when it published none).
+        long long poll_after(long long now) const;
+        // How the storage of the computer stands, which the daily report tells the master: "ok", "low"
+        // or "full".
+        void set_storage(const std::string& state);
+
+        long long round() const { return round_; }
+        bool accepted() const { return !keys_.empty(); }
+        // The sendings decided and not yet taken by the relay, as for the master.
+        size_t queued() const { return outbox_.size(); }
+        // Whether the student left, or the master declined or excluded it, and why.
+        bool stopped() const { return stopped_; }
+        const std::string& end_reason() const { return end_reason_; }
+        const std::vector<float>& state() const { return state_; }
+        std::string digest() const;
+        const std::vector<std::string>& refusals() const { return refusals_; }
+        // The privacy spent so far, infinite once a release without noise left the computer.
+        double epsilon_spent() const;
+        // Whether the student stopped contributing at the bound of its budget.
+        bool exhausted() const { return exhausted_; }
+
+    private:
+        void flush();
+        void flush_quietly();
+        void settle();
+        bool advance();
+        void send(const std::string& type, const json& body, const std::string& tag = std::string());
+        std::string fetch_object(const object_manifest& m, const std::string& key);
+        const std::string& epoch_key(long long epoch) const;
+        json seal_object_for_master(const std::string& kind, const std::string& data);
+        bool read_own_box();
+        void on_state(const envelope& e);
+        void ask_resync(const std::string& why);
+        void on_round(const envelope& e);
+        void failed_training();
+        void on_decision(const envelope& e);
+
+        relay& relay_;
+        relay_outbox outbox_;
+        std::string session_;
+        std::string master_sign_, master_agree_;
+        trainable& model_;
+        session_settings settings_;
+        key_pair sign_, agree_;
+        std::map<long long, std::string> keys_;   // content keys by epoch
+        long long seq_ = 0, master_seq_ = 0, master_seq_own_ = 0, after_all_ = 0, after_own_ = 0;
+        bool stopped_ = false;
+        std::string end_reason_;
+        long long heard_at_ = 0;                  // when the master last signed a message to all
+        long long reported_at_ = 0;               // when this member last reported to its master
+        long long trained_tokens_ = 0;
+        long long round_ = 0;
+        std::vector<float> state_;
+        bool have_state_ = false;
+        dlib::parameter_layout layout_;
+        dlib::delta_encoder uplink_;
+        std::vector<float> direction_;
+        long long direction_round_ = -1;
+        long long trained_round_ = -1, evaluated_round_ = -1;
+        long long now_ = 1;
+        student_privacy privacy_;
+        dlib::privacy_accountant spent_;
+        bool exhausted_ = false;
+        int failed_rounds_ = 0;                   // trainings in a row that failed for good
+        long long stuck_since_ = 0;               // since when the master writes what this member cannot read
+        long long skipped_round_ = -1;            // a round whose cohort leaves this member out
+        long long withdrawn_round_ = -1;          // a round whose update could not be stored in time
+        long long deadline_ = 0;                  // of the round in progress
+        long long poll_ = 0;                      // the pause between two polls the master published
+        long long acked_own_ = 0;
+        long long subscribed_at_ = 0;             // the first step of this member
+        bool syncing_ = false;                    // this member waits for the state of the session again
+        long long resync_at_ = 0;                 // when it last asked its master for that state
+        std::map<long long, std::pair<long long, dlib::compressed_delta>> unsent_;   // operation: round, update
+        std::string storage_ = "ok";
+        dlib::rand rnd_;
+        std::vector<std::string> refusals_;
+    };
+
+    // The lease of the members: renewed every day, lost after 14 days without a signed message.
+    const long long lease_seconds = 86400;
+    const long long lease_days = 14;
+    // A member that sends nothing for 7 days is removed by its master.
+    const long long master_lease_days = 7;
+    // The directions a master keeps on the relay, those of its last rounds: a member further behind
+    // asks its master for the state of the session, which it receives at the next round boundary, once
+    // a day at most; a member that asks a fourth time without an update taken in between is excluded
+    // (out_of_sync).
+    const size_t kept_directions = 8;
+    const int max_resyncs = 3;
+
+    // The largest objects a layout can give: a compressed delta and a summary of curvature.
+    long long delta_bound(const dlib::parameter_layout& layout);
+    long long curvature_bound(const dlib::parameter_layout& layout);
+    // The bytes a delta takes under a codec, with a quarter of margin, which bounds what a master reads of
+    // an update; and the bytes an update of a student stores on the relay with the codec of the session,
+    // its curvature and its message included, as the relay counts them, with a quarter of margin.
+    long long expected_delta_bytes(const dlib::parameter_layout& layout, const dlib::delta_codec_options& codec);
+    long long expected_update_bytes(const dlib::parameter_layout& layout, const session_settings& settings,
+        bool curvature);
+
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_ROUND_H_

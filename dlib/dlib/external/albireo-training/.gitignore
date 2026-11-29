@@ -1,0 +1,17 @@
+# Keys, credentials and data that no commit takes (tools/check_secrets.py refuses them too): keys of an
+# operator, of a feed or of an installation, tokens, the settings of the relay, which live on the hosting
+# alone, and databases.
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+*.pass
+*.env
+*.sqlite
+*.db
+training-relay.php*
+.env.*
+!.env.example
+*.ppk
+*.p8

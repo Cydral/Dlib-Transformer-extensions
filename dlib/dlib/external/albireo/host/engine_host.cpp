@@ -340,6 +340,8 @@ namespace albireo
             std::lock_guard<std::mutex> lock(flight_m_);
             auto it = in_flight_.find(model);
             if (it != in_flight_.end() && --it->second <= 0) in_flight_.erase(it);
+            // The idleness counts from the end of the last request.
+            last_submit_ = std::chrono::steady_clock::now();
         }
         flight_cv_.notify_all();
     }
@@ -373,6 +375,8 @@ namespace albireo
             }
             ++in_flight_[model];
             ++submitted_;
+            last_submit_ = std::chrono::steady_clock::now();
+            any_submit_ = true;
         }
         sink_holder* h = new sink_holder{ std::move(sink), this, model };
         char err[2048] = { 0 };
@@ -394,6 +398,16 @@ namespace albireo
         active = 0;
         for (const auto& kv : in_flight_) active += kv.second;
         return submitted_;
+    }
+
+    double engine_host::seconds_since_last_request() const
+    {
+        std::lock_guard<std::mutex> lock(flight_m_);
+        if (!any_submit_) return -1;
+        // A request in flight leaves no idleness at all.
+        for (const auto& kv : in_flight_)
+            if (kv.second > 0) return 0;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - last_submit_).count();
     }
 
     void engine_host::cancel(uint64_t id)

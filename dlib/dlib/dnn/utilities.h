@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <utility>
@@ -222,19 +223,29 @@ namespace dlib
         }
 
         /* Reads the tag a serialize() of the classes below starts with, bounded likewise. */
-        inline void check_version (std::istream& in, const std::string& expected)
+        inline std::string read_version (std::istream& in, const std::string& name)
         {
             unsigned long size = 0;
             deserialize(size, in);
             if (size > 64)
-                throw serialization_error("Unexpected version found while deserializing dlib::" + expected + ".");
+                throw serialization_error("Unexpected version found while deserializing dlib::" + name + ".");
             std::string version(size, '\0');
             if (size != 0)
                 in.read(&version[0], static_cast<std::streamsize>(size));
-            if (!in || version != expected)
+            if (!in)
+                throw serialization_error("Unexpected version found while deserializing dlib::" + name + ".");
+            return version;
+        }
+
+        inline void check_version (std::istream& in, const std::string& expected)
+        {
+            const std::string version = read_version(in, expected);
+            if (version != expected)
                 throw serialization_error("Unexpected version '" + version +
                                           "' found while deserializing dlib::" + expected + ".");
         }
+
+        class delta_reader;
     }
 
     /* Reads what serialize() wrote for a vector, refusing a declared length larger than
@@ -519,6 +530,126 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    class privacy_accountant
+    {
+    public:
+        privacy_accountant ()
+        {
+            static const double orders[] = {1.25, 1.5, 1.75, 2, 2.25, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 10, 12,
+                                            14, 16, 20, 24, 28, 32, 48, 64, 128, 256, 512};
+            orders_.assign(std::begin(orders), std::end(orders));
+            rdp_.assign(orders_.size(), 0.0);
+        }
+
+        void clear ()
+        {
+            std::fill(rdp_.begin(), rdp_.end(), 0.0);
+            unbounded_ = false;
+            releases_ = 0;
+        }
+
+        void add_gaussian (
+            double noise_multiplier,
+            size_t count = 1
+        )
+        {
+            DLIB_CASSERT(noise_multiplier >= 0);
+            releases_ += count;
+            if (noise_multiplier == 0)
+            {
+                if (count) unbounded_ = true;
+                return;
+            }
+            for (size_t i = 0; i < orders_.size(); ++i)
+                rdp_[i] += count * orders_[i] / (2 * noise_multiplier * noise_multiplier);
+        }
+
+        void add_pure (
+            double epsilon,
+            size_t count = 1
+        )
+        {
+            DLIB_CASSERT(epsilon >= 0);
+            releases_ += count;
+            if (!std::isfinite(epsilon))
+            {
+                if (count) unbounded_ = true;
+                return;
+            }
+            for (size_t i = 0; i < orders_.size(); ++i)
+                rdp_[i] += count * std::min(epsilon, orders_[i] * epsilon * epsilon / 2);
+        }
+
+        double epsilon (
+            double delta
+        ) const
+        {
+            DLIB_CASSERT(0 < delta && delta < 1);
+            if (unbounded_) return std::numeric_limits<double>::infinity();
+            double best = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < orders_.size(); ++i)
+                best = std::min(best, rdp_[i] + std::log(1 / delta) / (orders_[i] - 1));
+            return releases_ ? best : 0.0;
+        }
+
+        bool unbounded () const { return unbounded_; }
+        size_t releases () const { return releases_; }
+
+        friend void serialize (const privacy_accountant& item, std::ostream& out)
+        {
+            serialize("privacy_accountant", out);
+            serialize(item.orders_, out);
+            serialize(item.rdp_, out);
+            serialize(item.unbounded_, out);
+            serialize(static_cast<uint64>(item.releases_), out);
+        }
+
+        friend void deserialize (privacy_accountant& item, std::istream& in)
+        {
+            std::string version;
+            deserialize(version, in);
+            if (version != "privacy_accountant")
+                throw serialization_error("Unexpected version found while deserializing dlib::privacy_accountant.");
+            privacy_accountant fresh;
+            // The two vectors are read with the size this version knows, so that a damaged stream
+            // never makes the reader allocate what its size field claims.
+            const auto read_values = [&in, &fresh](std::vector<double>& values)
+            {
+                unsigned long size = 0;
+                deserialize(size, in);
+                if (size != fresh.orders_.size())
+                    throw serialization_error("privacy_accountant: the orders differ from those of this version");
+                values.resize(size);
+                for (double& v : values)
+                    deserialize(v, in);
+            };
+            std::vector<double> orders, rdp;
+            bool unbounded = false;
+            uint64 releases = 0;
+            read_values(orders);
+            read_values(rdp);
+            deserialize(unbounded, in);
+            deserialize(releases, in);
+            if (orders != fresh.orders_)
+                throw serialization_error("privacy_accountant: the orders differ from those of this version");
+            for (double v : rdp)
+                if (!(v >= 0) || !std::isfinite(v))
+                    throw serialization_error("privacy_accountant: a spent value is negative or not finite");
+            item.orders_ = orders;
+            item.rdp_ = rdp;
+            item.unbounded_ = unbounded;
+            item.releases_ = static_cast<size_t>(releases);
+        }
+
+    private:
+        std::vector<double> orders_;
+        std::vector<double> rdp_;
+        bool unbounded_ = false;
+        size_t releases_ = 0;
+    };
+
+// ----------------------------------------------------------------------------------------
+
     struct delta_codec_options
     {
         double keep_fraction = 1.0;
@@ -586,7 +717,7 @@ namespace dlib
 
     private:
         friend class delta_encoder;
-        friend void decode_delta (const compressed_delta& in, std::vector<float>& out);
+        friend class impl::delta_reader;
 
         static size_t chunk () { return 32; }
 
@@ -657,84 +788,180 @@ namespace dlib
     void serialize (const compressed_delta& item, std::ostream& out);
     void deserialize (compressed_delta& item, std::istream& in);
 
+    namespace impl
+    {
+        /* The weighted sums of one range of a trimmed mean, defined in cuda/cpu_dlib.cpp, which the
+           compiler of the host builds with the vector instructions of dlib/simd.h: no header that
+           nvcc reads depends on them.
+           requires
+               - vals and facs hold m rows of stride floats each: the values of the contributions
+                 over the range and their factors; a row holds at least len values plus the padding
+                 up to the next multiple of 8, all finite;
+               - sent is null, every value carried, or holds m rows of stride floats laid out the
+                 same way, above 0 where a contribution carries its value;
+               - weights holds the m weights, 0 <= fraction < 0.5, trim < m / 2, and mag is null or
+                 holds len floats.
+           ensures
+               - At each coordinate i < len, among the k values the contributions carry there, the
+                 t lowest and the t highest are set aside, t = min(trim, (k - 1) / 2,
+                 floor(fraction * k)), a value ranking below an equal one of a later row; the others
+                 add weights[u] * facs * value to num[i], weights[u] * facs to den[i] and
+                 weights[u] * facs * |value| to mag[i], a value a contribution does not carry
+                 counting as zero. */
+        void trimmed_weighted_sums (
+            const float* vals,
+            const float* facs,
+            const float* sent,
+            const float* weights,
+            size_t m,
+            size_t stride,
+            size_t len,
+            double fraction,
+            size_t trim,
+            float* num,
+            float* den,
+            float* mag
+        );
+
+        /* Decodes a compressed delta in the order of its coordinates, a range at a time, so
+           that a consumer reading several deltas side by side holds a range of each and never
+           a whole one. */
+        class delta_reader
+        {
+        public:
+            explicit delta_reader (
+                const compressed_delta& in
+            ) : in_(&in)
+            {
+                advance();
+            }
+
+            size_t position () const { return position_; }
+
+            // Writes the values of the next count coordinates to dst, zero where none is kept, and,
+            // when kept is given, 1 to kept where a value is kept and 0 elsewhere.
+            void read (
+                size_t count,
+                float* dst,
+                float* kept = nullptr
+            )
+            {
+                DLIB_CASSERT(count <= in_->dimension() - position_, "delta_reader: read beyond the dimension");
+                const size_t end = position_ + count;
+                std::fill(dst, dst + count, 0.0f);
+                if (kept)
+                    std::fill(kept, kept + count, 0.0f);
+                while (has_next_ && next_at_ < end)
+                {
+                    dst[next_at_ - position_] = next_value_;
+                    if (kept)
+                        kept[next_at_ - position_] = 1.0f;
+                    advance();
+                }
+                position_ = end;
+            }
+
+        private:
+            // Moves to the next kept value of the stream, block after block.
+            void advance ()
+            {
+                const compressed_delta& in = *in_;
+                while (block_ < in.sizes_.size())
+                {
+                    const size_t n = static_cast<size_t>(in.sizes_[block_]);
+                    const size_t k = static_cast<size_t>(in.kept_[block_]);
+                    if (kept_ < k)
+                    {
+                        if (k == n)
+                        {
+                            index_ = kept_;
+                        }
+                        else
+                        {
+                            /* LEB128 gap to the previous kept index; the first gap counts from 0. */
+                            uint64 gap = 0;
+                            int shift = 0;
+                            while (true)
+                            {
+                                if (ipos_ >= in.indices_.size() || shift > 56)
+                                    throw serialization_error("compressed_delta: truncated index stream");
+                                const unsigned char c = in.indices_[ipos_++];
+                                gap |= static_cast<uint64>(c & 0x7f) << shift;
+                                shift += 7;
+                                if ((c & 0x80) == 0) break;
+                            }
+                            if (gap >= n)
+                                throw serialization_error("compressed_delta: index beyond its block");
+                            const uint64 next = (kept_ == 0 ? 0 : static_cast<uint64>(index_) + 1) + gap;
+                            if (next >= n)
+                                throw serialization_error("compressed_delta: index beyond its block");
+                            index_ = static_cast<size_t>(next);
+                        }
+                        float value = 0;
+                        if (in.bits_ == 32)
+                        {
+                            std::memcpy(&value, &in.codes_[cpos_], sizeof(float));
+                            cpos_ += 4;
+                        }
+                        else
+                        {
+                            const float scale = in.scales_[spos_ + kept_ / compressed_delta::chunk()];
+                            int code = 0;
+                            if (in.bits_ == 8)
+                            {
+                                code = static_cast<int>(static_cast<signed char>(in.codes_[cpos_++]));
+                            }
+                            else
+                            {
+                                const unsigned char c = in.codes_[cpos_];
+                                code = (low_nibble_ ? (c & 0x0f) : (c >> 4)) - 8;
+                                if (!low_nibble_) ++cpos_;
+                                low_nibble_ = !low_nibble_;
+                            }
+                            value = scale * code;
+                        }
+                        if (base_ + index_ >= in.dimension())
+                            throw serialization_error("compressed_delta: index beyond the dimension");
+                        next_at_ = base_ + index_;
+                        next_value_ = value;
+                        has_next_ = true;
+                        ++kept_;
+                        return;
+                    }
+                    if (in.bits_ != 32)
+                        spos_ += (k + compressed_delta::chunk() - 1) / compressed_delta::chunk();
+                    if (in.bits_ == 4 && !low_nibble_)
+                    {
+                        // A block with an odd count leaves the high nibble of its last byte unused.
+                        ++cpos_;
+                        low_nibble_ = true;
+                    }
+                    base_ += n;
+                    ++block_;
+                    kept_ = 0;
+                }
+                has_next_ = false;
+            }
+
+            const compressed_delta* in_;
+            size_t position_ = 0;
+            size_t block_ = 0, kept_ = 0, index_ = 0, base_ = 0;
+            size_t ipos_ = 0, spos_ = 0, cpos_ = 0;
+            bool low_nibble_ = true;
+            bool has_next_ = false;
+            size_t next_at_ = 0;
+            float next_value_ = 0;
+        };
+    }
+
     inline void decode_delta (
         const compressed_delta& in,
         std::vector<float>& out
     )
     {
         out.assign(in.dimension(), 0.0f);
-        size_t ipos = 0, spos = 0, cpos = 0, base = 0;
-        bool low_nibble = true;
-        for (size_t b = 0; b < in.sizes_.size(); ++b)
-        {
-            const size_t n = static_cast<size_t>(in.sizes_[b]);
-            const size_t k = static_cast<size_t>(in.kept_[b]);
-            const bool dense = k == n;
-            size_t index = 0;
-            for (size_t j = 0; j < k; ++j)
-            {
-                if (dense)
-                {
-                    index = j;
-                }
-                else
-                {
-                    /* LEB128 gap to the previous kept index; the first gap counts from 0. */
-                    uint64 gap = 0;
-                    int shift = 0;
-                    while (true)
-                    {
-                        if (ipos >= in.indices_.size() || shift > 56)
-                            throw serialization_error("compressed_delta: truncated index stream");
-                        const unsigned char c = in.indices_[ipos++];
-                        gap |= static_cast<uint64>(c & 0x7f) << shift;
-                        shift += 7;
-                        if ((c & 0x80) == 0) break;
-                    }
-                    if (gap >= n)
-                        throw serialization_error("compressed_delta: index beyond its block");
-                    const uint64 next = (j == 0 ? 0 : static_cast<uint64>(index) + 1) + gap;
-                    if (next >= n)
-                        throw serialization_error("compressed_delta: index beyond its block");
-                    index = static_cast<size_t>(next);
-                }
-                float value = 0;
-                if (in.bits_ == 32)
-                {
-                    std::memcpy(&value, &in.codes_[cpos], sizeof(float));
-                    cpos += 4;
-                }
-                else
-                {
-                    const float scale = in.scales_[spos + j / compressed_delta::chunk()];
-                    int code = 0;
-                    if (in.bits_ == 8)
-                    {
-                        code = static_cast<int>(static_cast<signed char>(in.codes_[cpos++]));
-                    }
-                    else
-                    {
-                        const unsigned char c = in.codes_[cpos];
-                        code = (low_nibble ? (c & 0x0f) : (c >> 4)) - 8;
-                        if (!low_nibble) ++cpos;
-                        low_nibble = !low_nibble;
-                    }
-                    value = scale * code;
-                }
-                if (base + index >= out.size())
-                    throw serialization_error("compressed_delta: index beyond the dimension");
-                out[base + index] = value;
-            }
-            if (in.bits_ != 32)
-                spos += (k + compressed_delta::chunk() - 1) / compressed_delta::chunk();
-            if (in.bits_ == 4 && !low_nibble)
-            {
-                // A block with an odd count leaves the high nibble of its last byte unused.
-                ++cpos;
-                low_nibble = true;
-            }
-            base += n;
-        }
+        impl::delta_reader reader(in);
+        reader.read(out.size(), out.data());
     }
 
     class delta_encoder
@@ -874,6 +1101,18 @@ namespace dlib
             }
         }
 
+        void reinstate (
+            const compressed_delta& packed
+        )
+        {
+            DLIB_CASSERT(packed.dimension() == residual_.size(),
+                "delta_encoder: the update to reinstate does not match the residual");
+            std::vector<float> values;
+            decode_delta(packed, values);
+            for (size_t i = 0; i < values.size(); ++i)
+                residual_[i] += values[i];
+        }
+
         friend void serialize (const delta_encoder& item, std::ostream& out)
         {
             serialize("delta_encoder", out);
@@ -940,6 +1179,7 @@ namespace dlib
                     col_.push_back(std::vector<float>());
                 }
             }
+            index_sums();
         }
 
         void clear ()
@@ -948,6 +1188,8 @@ namespace dlib
             cols_.clear();
             row_.clear();
             col_.clear();
+            sum_row_.clear();
+            sum_col_.clear();
         }
 
         bool matches (const parameter_layout& layout) const
@@ -978,6 +1220,18 @@ namespace dlib
         ) const
         {
             DLIB_CASSERT(index < rows_.size());
+            expand_normalized(index, 0, static_cast<size_t>(rows_[index]) * static_cast<size_t>(cols_[index]), dst);
+        }
+
+        void expand_normalized (
+            size_t index,
+            size_t begin,
+            size_t end,
+            float* dst
+        ) const
+        {
+            DLIB_CASSERT(index < rows_.size());
+            DLIB_CASSERT(begin <= end && end <= static_cast<size_t>(rows_[index]) * static_cast<size_t>(cols_[index]));
             /* Computed in double precision and bounded, so that statistics too small or too
                large for a float, and the products of their factors, stay finite. */
             const double bound = 1e6;
@@ -985,30 +1239,30 @@ namespace dlib
             const std::vector<float>& c = col_[index];
             if (c.empty())
             {
-                double mean = 0;
-                for (float x : r) mean += x;
-                mean /= std::max<size_t>(1, r.size());
-                for (size_t i = 0; i < r.size(); ++i)
-                    dst[i] = mean > 0 ? static_cast<float>(std::min(bound, r[i] / mean)) : 1.0f;
+                const double mean = sum_row_[index] / std::max<size_t>(1, r.size());
+                for (size_t i = begin; i < end; ++i)
+                    dst[i - begin] = mean > 0 ? static_cast<float>(std::min(bound, r[i] / mean)) : 1.0f;
                 return;
             }
-            double sr = 0, sc = 0;
-            for (float x : r) sr += x;
-            for (float x : c) sc += x;
-            const long nr = rows_[index], nc = cols_[index];
+            const double sr = sum_row_[index], sc = sum_col_[index];
+            const size_t nr = static_cast<size_t>(rows_[index]), nc = static_cast<size_t>(cols_[index]);
             if (!(sr > 0 && sc > 0))
             {
-                std::fill(dst, dst + static_cast<size_t>(nr) * nc, 1.0f);
+                std::fill(dst, dst + (end - begin), 1.0f);
                 return;
             }
             // r_i c_j / S divided by its mean over the block, S r_i c_j m n / (sr sc S).
             const double ki = static_cast<double>(nr) / sr, kj = static_cast<double>(nc) / sc;
-            for (long i = 0; i < nr; ++i)
+            size_t at = begin;
+            while (at < end)
             {
-                const double ri = r[static_cast<size_t>(i)] * ki;
-                float* row = dst + static_cast<size_t>(i) * nc;
-                for (long j = 0; j < nc; ++j)
-                    row[j] = static_cast<float>(std::min(bound, ri * (c[static_cast<size_t>(j)] * kj)));
+                const size_t i = at / nc, j0 = at % nc;
+                const size_t j1 = std::min(nc, j0 + (end - at));
+                const double ri = r[i] * ki;
+                float* out = dst + (at - begin);
+                for (size_t j = j0; j < j1; ++j)
+                    out[j - j0] = static_cast<float>(std::min(bound, ri * (c[j] * kj)));
+                at += j1 - j0;
             }
         }
 
@@ -1024,38 +1278,55 @@ namespace dlib
         friend void deserialize (curvature_summary& item, std::istream& in)
         {
             impl::check_version(in, "curvature_summary");
-            deserialize_bounded(item.rows_, in);
-            deserialize_bounded(item.cols_, in);
-            const size_t n = item.rows_.size();
-            if (item.cols_.size() != n)
+            // Read into a fresh summary, so that a stream refused halfway leaves item as it was.
+            curvature_summary s;
+            deserialize_bounded(s.rows_, in);
+            deserialize_bounded(s.cols_, in);
+            const size_t n = s.rows_.size();
+            if (s.cols_.size() != n)
                 throw serialization_error("curvature_summary: tables of different lengths");
             for (size_t i = 0; i < n; ++i)
-                if (item.rows_[i] <= 0 || item.cols_[i] <= 0 ||
-                    static_cast<uint64>(item.rows_[i]) > (uint64(1) << 40) / static_cast<uint64>(item.cols_[i]))
+                if (s.rows_[i] <= 0 || s.cols_[i] <= 0 ||
+                    static_cast<uint64>(s.rows_[i]) > (uint64(1) << 40) / static_cast<uint64>(s.cols_[i]))
                     throw serialization_error("curvature_summary: invalid block shape");
-            deserialize_bounded(item.row_, in);
-            deserialize_bounded(item.col_, in);
-            if (item.row_.size() != n || item.col_.size() != n)
+            deserialize_bounded(s.row_, in);
+            deserialize_bounded(s.col_, in);
+            if (s.row_.size() != n || s.col_.size() != n)
                 throw serialization_error("curvature_summary: tables of different lengths");
             for (size_t i = 0; i < n; ++i)
             {
-                const bool matrix = item.rows_[i] > 1 && item.cols_[i] > 1;
-                const size_t r = static_cast<size_t>(item.rows_[i]), c = static_cast<size_t>(item.cols_[i]);
-                if (matrix ? (item.row_[i].size() != r || item.col_[i].size() != c)
-                           : (item.row_[i].size() != r * c || !item.col_[i].empty()))
+                const bool matrix = s.rows_[i] > 1 && s.cols_[i] > 1;
+                const size_t r = static_cast<size_t>(s.rows_[i]), c = static_cast<size_t>(s.cols_[i]);
+                if (matrix ? (s.row_[i].size() != r || s.col_[i].size() != c)
+                           : (s.row_[i].size() != r * c || !s.col_[i].empty()))
                     throw serialization_error("curvature_summary: a table does not match its block");
-                for (float x : item.row_[i])
+                for (float x : s.row_[i])
                     if (!(x >= 0 && x < std::numeric_limits<float>::infinity()))
                         throw serialization_error("curvature_summary: invalid value");
-                for (float x : item.col_[i])
+                for (float x : s.col_[i])
                     if (!(x >= 0 && x < std::numeric_limits<float>::infinity()))
                         throw serialization_error("curvature_summary: invalid value");
             }
+            s.index_sums();
+            item = std::move(s);
         }
 
     private:
+        // The sums of the row and column tables of each block, which every expansion divides by.
+        void index_sums ()
+        {
+            sum_row_.assign(row_.size(), 0.0);
+            sum_col_.assign(col_.size(), 0.0);
+            for (size_t i = 0; i < row_.size(); ++i)
+            {
+                for (float x : row_[i]) sum_row_[i] += x;
+                for (float x : col_[i]) sum_col_[i] += x;
+            }
+        }
+
         std::vector<long> rows_, cols_;
         std::vector<std::vector<float>> row_, col_;
+        std::vector<double> sum_row_, sum_col_;
     };
 
     void serialize (const curvature_summary& item, std::ostream& out);
@@ -1104,11 +1375,12 @@ namespace dlib
         double staleness_decay = 0.5;
         long max_staleness = 1;
         std::vector<double> step_multipliers = {0.5, 1.0, 2.0};
+        double trim_fraction = 0;
     };
 
     inline void serialize (const consolidation_options& item, std::ostream& out)
     {
-        serialize("consolidation_options", out);
+        serialize("consolidation_options_2", out);
         serialize(static_cast<int>(item.method), out);
         serialize(item.outer_learning_rate, out);
         serialize(item.outer_momentum, out);
@@ -1122,11 +1394,16 @@ namespace dlib
         serialize(item.staleness_decay, out);
         serialize(item.max_staleness, out);
         serialize(item.step_multipliers, out);
+        serialize(item.trim_fraction, out);
     }
 
     inline void deserialize (consolidation_options& item, std::istream& in)
     {
-        impl::check_version(in, "consolidation_options");
+        // The first version, without trim_fraction, reads as a consolidation that trims nothing.
+        const std::string version = impl::read_version(in, "consolidation_options");
+        if (version != "consolidation_options" && version != "consolidation_options_2")
+            throw serialization_error("Unexpected version '" + version +
+                                      "' found while deserializing dlib::consolidation_options.");
         int method = 0;
         deserialize(method, in);
         if (method < 0 || method > 2)
@@ -1144,6 +1421,9 @@ namespace dlib
         deserialize(item.staleness_decay, in);
         deserialize(item.max_staleness, in);
         deserialize_bounded(item.step_multipliers, in);
+        item.trim_fraction = 0;
+        if (version == "consolidation_options_2")
+            deserialize(item.trim_fraction, in);
         const consolidation_options& o = item;
         bool valid = o.outer_learning_rate > 0 && o.outer_learning_rate <= 1e6 && o.outer_momentum >= 0 &&
             o.outer_momentum < 1 && o.curvature_mix >= 0 && o.curvature_mix <= 1 && o.curvature_ceiling >= 1 &&
@@ -1151,7 +1431,7 @@ namespace dlib
             o.spectral_clip >= 0 && o.spectral_clip <= 1e6 && o.spectral_rank > 0 && o.spectral_rank <= 4096 &&
             o.norm_bound >= 0 && o.norm_bound <= 1e6 && o.trust_ratio >= 0 && o.trust_ratio <= 1e6 &&
             o.staleness_decay >= 0 && o.staleness_decay <= 1 && o.max_staleness >= 0 && o.max_staleness <= 1000000 &&
-            o.step_multipliers.size() <= 64;
+            o.step_multipliers.size() <= 64 && o.trim_fraction >= 0 && o.trim_fraction < 0.5;
         for (double m : o.step_multipliers)
             valid = valid && m > 0 && m <= 1e6;
         if (!valid)
@@ -1223,6 +1503,7 @@ namespace dlib
             DLIB_CASSERT(options.consensus_power >= 0 && options.spectral_clip >= 0 && options.norm_bound >= 0);
             DLIB_CASSERT(options.spectral_rank > 0 && options.trust_ratio >= 0 && options.max_staleness >= 0);
             DLIB_CASSERT(options.staleness_decay >= 0 && options.staleness_decay <= 1);
+            DLIB_CASSERT(options.trim_fraction >= 0 && options.trim_fraction < 0.5);
             for (double m : options.step_multipliers)
                 DLIB_CASSERT(m > 0, "delta_consolidator: step multipliers must be positive");
             layout_ = layout;
@@ -1310,6 +1591,7 @@ namespace dlib
             if (used.empty())
                 return false;
             // Relative weights, which a float holds whatever the scale of the ones given.
+            const std::vector<double> given = w;
             for (double& x : w)
                 x /= heaviest;
 
@@ -1361,7 +1643,29 @@ namespace dlib
             /* The normalized curvature is capped: a replica concentrating its whole measure on
                a few coordinates would otherwise own them. */
             const float ceiling = static_cast<float>(options_.curvature_ceiling);
-            for (size_t u = 0; u < used.size(); ++u)
+            /* Trimmed mean: at each coordinate the lowest and the highest values, as many of each
+               as the trim fraction of the replicas that carry a value there, one vote each, are set
+               aside; trim bounds that count, which a coordinate every replica carries reaches. */
+            const size_t trim = std::min((used.size() - 1) / 2, static_cast<size_t>(
+                std::floor(options_.trim_fraction * static_cast<double>(used.size()) + 1e-9)));
+            if (trim > 0)
+            {
+                /* With trimming the weights are taken relative to their median and kept within
+                   [2^-40, 2^40]: a replica that declares a huge weight neither rounds the weights
+                   of the others to zero in a float nor weighs, where its value is kept, more than
+                   2^40 times the median, and every coordinate stays within the values kept. The
+                   ratios come from the weights given, which the division by the heaviest could
+                   have taken below the range of a double. */
+                std::vector<double> sorted = given;
+                std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2),
+                    sorted.end());
+                const double median = sorted[sorted.size() / 2];
+                std::vector<double> relative(given.size());
+                for (size_t u = 0; u < given.size(); ++u)
+                    relative[u] = std::min(std::ldexp(1.0, 40), std::max(std::ldexp(1.0, -40), given[u] / median));
+                accumulate_trimmed(used, relative, clip, alpha, ceiling, trim, num, den, mag);
+            }
+            for (size_t u = 0; u < used.size() && trim == 0; ++u)
             {
                 const contribution& c = contributions_[used[u]];
                 const std::vector<float>& d = values(c, scratch);
@@ -1586,6 +1890,82 @@ namespace dlib
                 return c.dense;
             decode_delta(c.packed, scratch);
             return scratch;
+        }
+
+        /* The sums of the third stage when values are set aside at each end of every coordinate,
+           among the values the contributions carry there: a packed contribution carries the values
+           it kept, a dense one all of them, so that the coordinates a few sparse contributions
+           carry keep their values. The contributions are read side by side, a range of coordinates
+           of each at a time, so that the memory needed grows with their number times the range and
+           never with their number times the dimension. The kept values are summed in the order of
+           the contributions, as the untrimmed sums are. */
+        void accumulate_trimmed (
+            const std::vector<size_t>& used,
+            const std::vector<double>& w,
+            const std::vector<std::vector<float>>& clip,
+            float alpha,
+            float ceiling,
+            size_t trim,
+            std::vector<float>& num,
+            std::vector<float>& den,
+            std::vector<float>& mag
+        ) const
+        {
+            const size_t m = used.size();
+            const size_t span = 4096;
+            // A row holds a range of one contribution. Rows a little longer than a range keep the
+            // values of one coordinate in different cache sets and give the last group of eight
+            // coordinates its lanes, which read the finite padding.
+            const size_t stride = span + 16;
+            const size_t none = std::numeric_limits<size_t>::max();
+            std::vector<impl::delta_reader> readers;
+            std::vector<size_t> reader_of(m, none);
+            for (size_t u = 0; u < m; ++u)
+            {
+                if (!contributions_[used[u]].is_packed)
+                    continue;
+                reader_of[u] = readers.size();
+                readers.emplace_back(contributions_[used[u]].packed);
+            }
+            std::vector<float> vals(m * stride), facs(m * stride), sent(m * stride, 1.0f), wf(m);
+            for (size_t u = 0; u < m; ++u)
+                wf[u] = static_cast<float>(w[u]);
+            for (size_t b = 0; b < layout_.num_blocks(); ++b)
+            {
+                const parameter_block& blk = layout_.block(b);
+                for (size_t lo = 0; lo < blk.size; lo += span)
+                {
+                    const size_t len = std::min(span, blk.size - lo);
+                    for (size_t u = 0; u < m; ++u)
+                    {
+                        const contribution& c = contributions_[used[u]];
+                        float* x = vals.data() + u * stride;
+                        float* f = facs.data() + u * stride;
+                        if (reader_of[u] != none)
+                            readers[reader_of[u]].read(len, x, sent.data() + u * stride);
+                        else
+                            std::copy(c.dense.begin() + static_cast<std::ptrdiff_t>(blk.offset + lo),
+                                      c.dense.begin() + static_cast<std::ptrdiff_t>(blk.offset + lo + len), x);
+                        const float scale = clip[u][b];
+                        for (size_t i = 0; i < len; ++i)
+                            x[i] = scale * x[i];
+                        if (alpha > 0 && !c.curvature.empty())
+                        {
+                            c.curvature.expand_normalized(b, lo, lo + len, f);
+                            for (size_t i = 0; i < len; ++i)
+                                f[i] = (1 - alpha) + alpha * (f[i] <= ceiling ? f[i] : ceiling);
+                        }
+                        else
+                        {
+                            std::fill(f, f + len, 1.0f);
+                        }
+                    }
+                    const size_t at = blk.offset + lo;
+                    impl::trimmed_weighted_sums(vals.data(), facs.data(), sent.data(), wf.data(), m, stride, len,
+                        options_.trim_fraction, trim, num.data() + at, den.data() + at,
+                        mag.empty() ? nullptr : mag.data() + at);
+                }
+            }
         }
 
         void finish_round ()

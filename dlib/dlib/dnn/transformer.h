@@ -2465,6 +2465,7 @@ namespace dlib
                 experts.clear();
                 experts.reserve(other.experts.size());
                 for (const auto& expert : other.experts) experts.push_back(expert);
+                experts_allocated_ = false;
             }
             return *this;
         }
@@ -2597,6 +2598,19 @@ namespace dlib
             for (long e = 0; e < n_experts; ++e)
                 cached_assignments_[e] = expert_assignments[e];
 
+            /* Every expert holds its parameters from the first pass on, routed or not, so that
+               the parameters of the layer keep one layout whatever the routing of the first
+               batches, which a federation of replicas exchanging parameter vectors needs. */
+            if (!experts_allocated_ && num_samples > 0) {
+                resizable_tensor first;
+                first.set_size(1, k, nr, nc);
+                std::copy(expert_input.host(), expert_input.host() + sample_size, first.host());
+                for (long e = 0; e < n_experts; ++e)
+                    if (count_parameters(experts[e]) == 0)
+                        experts[e].forward(first);
+                experts_allocated_ = true;
+            }
+
             // Batched expert processing
             alias_tensor sample_alias(1, k, nr, nc);
 
@@ -2683,7 +2697,11 @@ namespace dlib
             // Phase 1: batched backward through each active expert
             for (long e = 0; e < n_experts; ++e) {
                 const auto& assignments = cached_assignments_[e];
-                if (assignments.empty()) continue;
+                if (assignments.empty()) {
+                    // An expert the batch did not route has a gradient of zero for this batch.
+                    visit_layer_parameter_gradients(experts[e], [](tensor& g) { if (g.size()) g = 0; });
+                    continue;
+                }
                 const long batch_count = static_cast<long>(assignments.size());
 
                 // Gather weighted gradient
@@ -2834,10 +2852,10 @@ namespace dlib
         size_t internal_parameters() const
         {
             size_t total = count_parameters(gate_net);
-            // Find any expert whose parameters have been allocated. After a single forward
-            // pass with top_k < n_experts, only the routed experts have allocated params,
-            // so experts[0] is not always representative. All experts share the same
-            // architecture, so any initialized one gives the correct per-expert count.
+            // Find any expert whose parameters have been allocated. The first forward pass
+            // allocates every expert, but before it, or in a layer whose experts were saved
+            // before that allocation existed, some experts may hold none. All experts share
+            // the same architecture, so any initialized one gives the per-expert count.
             if (!experts.empty())
             {
                 size_t per_expert = 0;
@@ -2954,6 +2972,7 @@ namespace dlib
             item.cached_batch_size_ = 0;
             item.cached_expert_inputs_.clear();
             item.cached_expert_outputs_.clear();
+            item.experts_allocated_ = false;
         }
 
         friend std::ostream& operator<<(
@@ -3092,6 +3111,8 @@ namespace dlib
         std::vector<std::vector<subnet_solver>> expert_solvers_;
         std::vector<subnet_solver> gate_solvers_;
         bool solvers_initialized_;
+        // Whether every expert holds its parameters; checked again after a copy or a read.
+        bool experts_allocated_ = false;
         double solver_weight_decay_ = 0.004;
         double solver_beta1_ = 0.9;
         double solver_beta2_ = 0.999;

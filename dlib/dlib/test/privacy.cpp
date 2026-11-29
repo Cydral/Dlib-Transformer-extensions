@@ -569,6 +569,143 @@ namespace
         return text;
     }
 
+    string package_of(const std::vector<pair<string, string>>& parts)
+    {
+        zip_archive_writer w;
+        for (const auto& p : parts) w.add(p.first, p.second);
+        return w.finish();
+    }
+
+    void test_document_text()
+    {
+        const string types_head =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>";
+        const string rels_head =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
+        const string rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+        auto relationship = [&](const string& id, const string& type, const string& target) {
+            return "<Relationship Id=\"" + id + "\" Type=\"" + rel + type + "\" Target=\"" + target + "\"/>";
+        };
+        const string ml = "application/vnd.openxmlformats-officedocument.";
+
+        // A document: tabs, breaks, a table, a text box with its fallback copy, tracked changes,
+        // a field, a footnote, properties holding tab stops, and a header left out.
+        const string w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+                         "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"";
+        const string docx = package_of({
+            {"[Content_Types].xml", types_head + "<Override PartName=\"/word/document.xml\" ContentType=\"" + ml +
+                "wordprocessingml.document.main+xml\"/></Types>"},
+            {"_rels/.rels", rels_head + relationship("rId1", "officeDocument", "word/document.xml") +
+                "</Relationships>"},
+            {"word/_rels/document.xml.rels", rels_head + relationship("rId2", "footnotes", "footnotes.xml") +
+                relationship("rId3", "header", "header1.xml") + "</Relationships>"},
+            {"word/document.xml", "<w:document " + w + "><w:body>"
+                "<w:p><w:pPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs></w:pPr>"
+                "<w:r><w:t xml:space=\"preserve\">Name:</w:t></w:r><w:r><w:tab/><w:t>value &amp; more</w:t></w:r>"
+                "<w:r><w:br/><w:t>next line</w:t></w:r></w:p>"
+                "<w:p><w:r><w:t>Kept </w:t></w:r><w:del><w:r><w:delText>removed </w:delText></w:r></w:del>"
+                "<w:ins><w:r><w:t>inserted</w:t></w:r></w:ins>"
+                "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>"
+                "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>"
+                "<w:tbl><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>cell one</w:t></w:r></w:p></w:tc>"
+                "<w:tc><w:p><w:r><w:t>cell two</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                "<w:p><w:r><w:t>Before box </w:t></w:r><w:r><mc:AlternateContent><mc:Choice Requires=\"wps\">"
+                "<w:drawing><w:txbxContent><w:p><w:r><w:t>In the box</w:t></w:r></w:p></w:txbxContent></w:drawing>"
+                "</mc:Choice><mc:Fallback><w:pict><w:txbxContent><w:p><w:r><w:t>In the box</w:t></w:r></w:p>"
+                "</w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r>"
+                "<w:r><w:t>after box</w:t></w:r></w:p>"
+                "<w:p><w:r><w:t>   </w:t></w:r></w:p><w:p/>"
+                "<w:sectPr><w:pgSz/></w:sectPr></w:body></w:document>"},
+            {"word/footnotes.xml", "<w:footnotes " + w + "><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r>"
+                "<w:separator/></w:r></w:p></w:footnote><w:footnote w:id=\"1\"><w:p><w:r><w:t>A footnote.</w:t>"
+                "</w:r></w:p></w:footnote></w:footnotes>"},
+            {"word/header1.xml", "<w:hdr " + w + "><w:p><w:r><w:t>Header text</w:t></w:r></w:p></w:hdr>"}});
+        const std::vector<string> doc_text = read_ooxml_text(ooxml_package(docx));
+        const std::vector<string> doc_expected = {
+            "Name:\tvalue & more\nnext line", "Kept inserted", "cell one", "cell two", "In the box",
+            "Before box after box", "A footnote."};
+        DLIB_TEST_MSG(doc_text == doc_expected, doc_text.size());
+
+        // A presentation: the slides in the order of the list, not of the relationships, then their
+        // notes without the slide number field.
+        const string a = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                         "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" "
+                         "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+        auto slide = [&](const string& root, const string& paragraphs) {
+            return "<p:" + root + " " + a + "><p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/><a:lstStyle/>" +
+                   paragraphs + "</p:txBody></p:sp></p:spTree></p:cSld></p:" + root + ">";
+        };
+        const string pptx = package_of({
+            {"[Content_Types].xml", types_head + "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"" + ml +
+                "presentationml.presentation.main+xml\"/></Types>"},
+            {"_rels/.rels", rels_head + relationship("rId1", "officeDocument", "ppt/presentation.xml") +
+                "</Relationships>"},
+            {"ppt/_rels/presentation.xml.rels", rels_head + relationship("rId7", "slide", "slides/slide1.xml") +
+                relationship("rId8", "slide", "slides/slide2.xml") +
+                relationship("rId9", "slideMaster", "slideMasters/slideMaster1.xml") + "</Relationships>"},
+            {"ppt/presentation.xml", "<p:presentation " + a + "><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId8\"/>"
+                "<p:sldId id=\"257\" r:id=\"rId7\"/></p:sldIdLst></p:presentation>"},
+            {"ppt/slides/_rels/slide2.xml.rels", rels_head + relationship("rId1", "notesSlide",
+                "../notesSlides/notesSlide1.xml") + "</Relationships>"},
+            {"ppt/slides/slide2.xml", slide("sld", "<a:p><a:pPr><a:tabLst><a:tab pos=\"0\"/></a:tabLst></a:pPr>"
+                "<a:r><a:rPr lang=\"en-US\"/><a:t>Opening slide</a:t></a:r><a:br/><a:r><a:t>second line</a:t></a:r>"
+                "<a:endParaRPr/></a:p>")},
+            {"ppt/slides/slide1.xml", slide("sld", "<a:p><a:r><a:t>Closing slide</a:t></a:r></a:p>"
+                "<a:p><a:fld id=\"{1}\" type=\"slidenum\"><a:t>2</a:t></a:fld></a:p>")},
+            {"ppt/notesSlides/notesSlide1.xml", slide("notes", "<a:p><a:r><a:t>Speaker notes</a:t></a:r>"
+                "<a:fld id=\"{2}\" type=\"slidenum\"><a:t>1</a:t></a:fld></a:p>")}});
+        const std::vector<string> slides_text = read_ooxml_text(ooxml_package(pptx));
+        const std::vector<string> slides_expected = {"Opening slide\nsecond line", "Speaker notes", "Closing slide"};
+        DLIB_TEST_MSG(slides_text == slides_expected, slides_text.size());
+
+        // A workbook: shared strings with a phonetic run, inline strings, formula texts, numbers
+        // left out, sheets in the order of the workbook.
+        const string s = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+                         "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+        const string xlsx = package_of({
+            {"[Content_Types].xml", types_head + "<Override PartName=\"/xl/workbook.xml\" ContentType=\"" + ml +
+                "spreadsheetml.sheet.main+xml\"/></Types>"},
+            {"_rels/.rels", rels_head + relationship("rId1", "officeDocument", "xl/workbook.xml") +
+                "</Relationships>"},
+            {"xl/_rels/workbook.xml.rels", rels_head + relationship("rId1", "worksheet", "worksheets/sheet1.xml") +
+                relationship("rId2", "worksheet", "worksheets/sheet2.xml") +
+                relationship("rId3", "sharedStrings", "sharedStrings.xml") + "</Relationships>"},
+            {"xl/workbook.xml", "<workbook " + s + "><sheets><sheet name=\"Second\" sheetId=\"2\" r:id=\"rId2\"/>"
+                "<sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"},
+            {"xl/sharedStrings.xml", "<sst " + s + "><si><t>Product</t></si><si><r><t>Unit </t></r><r><t>price</t>"
+                "</r><rPh><t>phonetic</t></rPh></si><si><t>Widget</t></si></sst>"},
+            {"xl/worksheets/sheet1.xml", "<worksheet " + s + "><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v>"
+                "</c><c r=\"B1\" t=\"s\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c>"
+                "<c r=\"B2\"><v>12.5</v></c><c r=\"C2\" t=\"s\"><v>99</v></c></row><row r=\"3\"><c r=\"A3\"><v>7</v>"
+                "</c></row></sheetData></worksheet>"},
+            {"xl/worksheets/sheet2.xml", "<worksheet " + s + "><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\">"
+                "<is><t>Notes</t></is></c><c r=\"B1\" t=\"str\"><f>CONCAT(A1,\"!\")</f><v>Notes!</v></c>"
+                "<c r=\"C1\" t=\"b\"><v>1</v></c></row></sheetData></worksheet>"}});
+        const std::vector<string> cells_text = read_ooxml_text(ooxml_package(xlsx));
+        const std::vector<string> cells_expected = {"Notes\tNotes!", "Product\tUnit price", "Widget"};
+        DLIB_TEST_MSG(cells_text == cells_expected, cells_text.size());
+
+        // HTML: hidden elements, entities, blocks, cells, a pre element and an unclosed head.
+        const string html =
+            "<!DOCTYPE html><html><head><title>Title</title><style>p { color: red }</style>"
+            "<body><h1>Caf&eacute; &amp; th&#233;</h1><p>First   paragraph<br>with a break"
+            "<p>Second <b>bold</b> paragraph&nbsp;here</p><script>var x = \"<p>no</p>\";</script>"
+            "<table><tr><td>a</td><td>b</td></tr><tr><th>c</th><td></td><td>d</td></tr></table>"
+            "<pre>  keep\n  layout</pre><ul><li>one<li>two</ul><noscript>hidden</noscript>"
+            "&unknown; &lt;tag&gt;</body></html>";
+        const std::vector<string> page_text = read_html_text(html);
+        const std::vector<string> page_expected = {
+            "Caf\xC3\xA9 & th\xC3\xA9", "First paragraph\nwith a break", "Second bold paragraph\xC2\xA0here",
+            "a\tb", "c\t\td", "keep\n  layout", "one", "two", "&unknown; <tag>"};
+        DLIB_TEST_MSG(page_text == page_expected, page_text.size());
+        for (size_t i = 0; i < page_text.size() && i < page_expected.size(); ++i)
+            if (page_text[i] != page_expected[i]) dlog << LINFO << "html [" << page_text[i] << "]";
+    }
+
     void test_office_document()
     {
         zip_archive_writer w;
@@ -5639,6 +5776,8 @@ namespace
             test_detector();
             print_spinner();
             test_text_documents();
+            print_spinner();
+            test_document_text();
             print_spinner();
             test_office_document();
             test_field_instructions();

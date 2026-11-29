@@ -404,6 +404,308 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    namespace ooxml_text_impl
+    {
+        inline bool ends_with(const std::string& s, const char* suffix)
+        {
+            const std::size_t n = std::char_traits<char>::length(suffix);
+            return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+        }
+
+        inline std::string raw_value(const std::string& xml, const xml_attribute& a)
+        {
+            return xml_unescape(xml.substr(a.value_begin, a.value_end - a.value_begin));
+        }
+
+        // The value of the namespaced attribute whose local name is local ("r:id" for "id").
+        inline std::string prefixed_attribute(const std::string& xml, const xml_token& t, const char* local)
+        {
+            for (const auto& a : t.attributes)
+                if (!xml_prefix(a.name).empty() && xml_local_name(a.name) == local)
+                    return raw_value(xml, a);
+            return "";
+        }
+
+        inline std::string plain_attribute(const std::string& xml, const xml_token& t, const char* name)
+        {
+            for (const auto& a : t.attributes)
+                if (a.name == name) return raw_value(xml, a);
+            return "";
+        }
+
+        inline std::string character_data(const std::string& xml, const xml_token& t)
+        {
+            const std::string raw = xml.substr(t.content_begin, t.content_end - t.content_begin);
+            return t.kind == xml_token::cdata ? raw : xml_unescape(raw);
+        }
+
+        inline void push_trimmed(std::vector<std::string>& out, const std::string& s)
+        {
+            const char* blanks = " \t\r\n";
+            const std::size_t b = s.find_first_not_of(blanks);
+            if (b == std::string::npos) return;
+            out.push_back(s.substr(b, s.find_last_not_of(blanks) - b + 1));
+        }
+
+        // The internal parts that source designates through relationships whose type ends with
+        // type_suffix, in the order of the relationships.
+        inline std::vector<std::string> related_parts(const ooxml_package& pkg, const std::string& source,
+            const char* type_suffix)
+        {
+            std::vector<std::string> out;
+            for (const auto& r : pkg.relationships(source))
+            {
+                if (r.external || !ends_with(r.type, type_suffix)) continue;
+                const std::string name = pkg.target_part(source, r.target);
+                if (pkg.has_part(name)) out.push_back(name);
+            }
+            return out;
+        }
+
+        // The parts listed by the elements named list_item of source (sldId, sheet) through their
+        // relationship identifier, in document order, keeping the relationships of type_suffix.
+        inline std::vector<std::string> listed_parts(const ooxml_package& pkg, const std::string& source,
+            const char* list_item, const char* type_suffix)
+        {
+            std::map<std::string, std::string> by_id;
+            for (const auto& r : pkg.relationships(source))
+                if (!r.external && ends_with(r.type, type_suffix))
+                    by_id[r.id] = pkg.target_part(source, r.target);
+            std::vector<std::string> out;
+            std::set<std::string> seen;
+            const std::string& xml = pkg.part(source);
+            for (const auto& t : xml_tokenize(xml))
+            {
+                if ((t.kind != xml_token::start_tag && t.kind != xml_token::empty_tag) ||
+                    xml_local_name(t.name) != list_item)
+                    continue;
+                const auto it = by_id.find(prefixed_attribute(xml, t, "id"));
+                if (it != by_id.end() && pkg.has_part(it->second) && seen.insert(it->second).second)
+                    out.push_back(it->second);
+            }
+            return out;
+        }
+
+        /*
+            Paragraphs of a WordprocessingML (word) or DrawingML part: a p element holds the text
+            of the t elements it contains, nested paragraphs (text boxes) coming out on their own.
+            Properties, deleted and moved-away text, field instructions, the fallback copies of
+            alternate content and, in DrawingML, fields (slide numbers, dates) are skipped whole.
+        */
+        inline void read_paragraphs(const std::string& xml, bool word, std::vector<std::string>& out)
+        {
+            static const std::set<std::string> word_skipped = {
+                "pPr", "rPr", "sectPr", "tblPr", "trPr", "tcPr", "tblGrid", "del", "moveFrom", "delText",
+                "instrText", "delInstrText", "Fallback"};
+            static const std::set<std::string> drawing_skipped = {
+                "pPr", "rPr", "endParaRPr", "bodyPr", "lstStyle", "fld", "Fallback"};
+            const std::set<std::string>& skipped = word ? word_skipped : drawing_skipped;
+            std::vector<std::string> open;
+            std::size_t skip_depth = 0;
+            int in_text = 0;
+            for (const auto& t : xml_tokenize(xml))
+            {
+                if (t.kind == xml_token::start_tag)
+                {
+                    const std::string local = xml_local_name(t.name);
+                    if (skip_depth || skipped.count(local)) { ++skip_depth; continue; }
+                    if (local == "p") open.emplace_back();
+                    else if (local == "t") ++in_text;
+                }
+                else if (t.kind == xml_token::end_tag)
+                {
+                    if (skip_depth) { --skip_depth; continue; }
+                    const std::string local = xml_local_name(t.name);
+                    if (local == "p" && !open.empty())
+                    {
+                        push_trimmed(out, open.back());
+                        open.pop_back();
+                    }
+                    else if (local == "t" && in_text > 0) --in_text;
+                }
+                else if (t.kind == xml_token::empty_tag)
+                {
+                    if (skip_depth || open.empty()) continue;
+                    const std::string local = xml_local_name(t.name);
+                    if (local == "br" || local == "cr") open.back() += '\n';
+                    else if (word && local == "tab") open.back() += '\t';
+                    else if (word && local == "noBreakHyphen") open.back() += '-';
+                }
+                else if ((t.kind == xml_token::text || t.kind == xml_token::cdata) && in_text && !skip_depth &&
+                         !open.empty())
+                {
+                    open.back() += character_data(xml, t);
+                }
+            }
+            for (const auto& p : open) push_trimmed(out, p);
+        }
+
+        // The shared strings of a workbook: each si item is the text of its t elements, phonetic
+        // runs (rPh) excepted.
+        inline std::vector<std::string> shared_strings(const std::string& xml)
+        {
+            std::vector<std::string> items;
+            std::size_t skip_depth = 0;
+            bool in_item = false;
+            int in_text = 0;
+            for (const auto& t : xml_tokenize(xml))
+            {
+                const bool tag = t.kind == xml_token::start_tag || t.kind == xml_token::end_tag ||
+                                 t.kind == xml_token::empty_tag;
+                const std::string local = tag ? xml_local_name(t.name) : std::string();
+                if (t.kind == xml_token::start_tag)
+                {
+                    if (skip_depth || local == "rPh") { ++skip_depth; continue; }
+                    if (local == "si") { items.emplace_back(); in_item = true; }
+                    else if (local == "t") ++in_text;
+                }
+                else if (t.kind == xml_token::end_tag)
+                {
+                    if (skip_depth) { --skip_depth; continue; }
+                    if (local == "si") in_item = false;
+                    else if (local == "t" && in_text > 0) --in_text;
+                }
+                else if (t.kind == xml_token::empty_tag)
+                {
+                    if (local == "si" && !skip_depth) items.emplace_back();
+                }
+                else if ((t.kind == xml_token::text || t.kind == xml_token::cdata) && in_item && in_text &&
+                         !skip_depth)
+                {
+                    items.back() += character_data(xml, t);
+                }
+            }
+            return items;
+        }
+
+        // The rows of a worksheet, each the text cells of the row joined by tabs: shared strings,
+        // inline strings and the text results of formulas. Numbers, booleans and errors are left out.
+        inline void read_sheet(const std::string& xml, const std::vector<std::string>& shared,
+            std::vector<std::string>& out)
+        {
+            std::vector<std::string> cells;
+            std::string type, value, inline_text;
+            bool in_cell = false, in_value = false, in_inline = false;
+            int in_text = 0;
+            std::size_t skip_depth = 0;
+            for (const auto& t : xml_tokenize(xml))
+            {
+                const bool tag = t.kind == xml_token::start_tag || t.kind == xml_token::end_tag ||
+                                 t.kind == xml_token::empty_tag;
+                const std::string local = tag ? xml_local_name(t.name) : std::string();
+                if (t.kind == xml_token::start_tag)
+                {
+                    if (skip_depth || local == "rPh") { ++skip_depth; continue; }
+                    if (local == "row") cells.clear();
+                    else if (local == "c")
+                    {
+                        in_cell = true;
+                        type = plain_attribute(xml, t, "t");
+                        value.clear();
+                        inline_text.clear();
+                    }
+                    else if (local == "v" && in_cell) in_value = true;
+                    else if (local == "is" && in_cell) in_inline = true;
+                    else if (local == "t" && in_inline) ++in_text;
+                }
+                else if (t.kind == xml_token::end_tag)
+                {
+                    if (skip_depth) { --skip_depth; continue; }
+                    if (local == "v") in_value = false;
+                    else if (local == "is") in_inline = false;
+                    else if (local == "t" && in_text > 0) --in_text;
+                    else if (local == "c" && in_cell)
+                    {
+                        in_cell = false;
+                        std::string text;
+                        if (type == "s")
+                        {
+                            std::size_t index = 0;
+                            bool digits = !value.empty() && value.size() < 10;
+                            for (char ch : value)
+                            {
+                                if (ch < '0' || ch > '9') { digits = false; break; }
+                                index = index * 10 + static_cast<std::size_t>(ch - '0');
+                            }
+                            if (digits && index < shared.size()) text = shared[index];
+                        }
+                        else if (type == "inlineStr") text = inline_text;
+                        else if (type == "str") text = value;
+                        std::vector<std::string> trimmed;
+                        push_trimmed(trimmed, text);
+                        if (!trimmed.empty()) cells.push_back(trimmed[0]);
+                    }
+                    else if (local == "row")
+                    {
+                        std::string row;
+                        for (std::size_t i = 0; i < cells.size(); ++i)
+                        {
+                            if (i) row += '\t';
+                            row += cells[i];
+                        }
+                        push_trimmed(out, row);
+                        cells.clear();
+                    }
+                }
+                else if (t.kind == xml_token::text || t.kind == xml_token::cdata)
+                {
+                    if (skip_depth) continue;
+                    if (in_value) value += character_data(xml, t);
+                    else if (in_inline && in_text) inline_text += character_data(xml, t);
+                }
+            }
+        }
+    }
+
+    inline std::vector<std::string> read_ooxml_text(
+        const ooxml_package& pkg
+    )
+    {
+        using namespace ooxml_text_impl;
+        std::vector<std::string> out;
+        const std::string main = pkg.main_part();
+        if (main.empty() || !pkg.has_part(main)) return out;
+        switch (pkg.kind())
+        {
+            case ooxml_kind::wordprocessing:
+            {
+                read_paragraphs(pkg.part(main), true, out);
+                for (const char* type : {"/footnotes", "/endnotes"})
+                    for (const auto& part : related_parts(pkg, main, type))
+                        read_paragraphs(pkg.part(part), true, out);
+                break;
+            }
+            case ooxml_kind::presentation:
+            {
+                std::vector<std::string> slides = listed_parts(pkg, main, "sldId", "/slide");
+                if (slides.empty()) slides = related_parts(pkg, main, "/slide");
+                for (const auto& slide : slides)
+                {
+                    read_paragraphs(pkg.part(slide), false, out);
+                    for (const auto& notes : related_parts(pkg, slide, "/notesSlide"))
+                        read_paragraphs(pkg.part(notes), false, out);
+                }
+                break;
+            }
+            case ooxml_kind::spreadsheet:
+            {
+                std::vector<std::string> shared;
+                for (const auto& part : related_parts(pkg, main, "/sharedStrings"))
+                    shared = shared_strings(pkg.part(part));
+                std::vector<std::string> sheets = listed_parts(pkg, main, "sheet", "/worksheet");
+                if (sheets.empty()) sheets = related_parts(pkg, main, "/worksheet");
+                for (const auto& sheet : sheets)
+                    read_sheet(pkg.part(sheet), shared, out);
+                break;
+            }
+            default:
+                break;
+        }
+        return out;
+    }
+
+// ----------------------------------------------------------------------------------------
+
 }
 
 #endif // DLIB_OOXML_PACKAGE_H_

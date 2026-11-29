@@ -4,6 +4,7 @@
 #define ALBIREO_HOST_ENGINE_HOST_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <map>
@@ -127,6 +128,8 @@ namespace albireo
                   created, and gives in active the number of those still in progress.
         !*/
         unsigned long long activity(long& active) const;
+        // Seconds since the last request of the engine ended, 0 while one runs, -1 before the first one.
+        double seconds_since_last_request() const;
 
     private:
         static void ALBIREO_ENGINE_CALL on_event(void* user, int kind, const char* data, size_t size);
@@ -154,6 +157,8 @@ namespace albireo
         bool stopping_ = false;
         // The requests accepted since the creation of this object, under flight_m_.
         unsigned long long submitted_ = 0;
+        std::chrono::steady_clock::time_point last_submit_;
+        bool any_submit_ = false;
     };
 
 }

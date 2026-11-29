@@ -81,6 +81,7 @@ add_executable(${target_name} main.cpp tester.cpp
    kcentroid.cpp
    kernel_matrix.cpp
    kmeans.cpp
+   language_model_data.cpp
    learning_to_track.cpp
    least_squares.cpp
    linear_manifold_regularizer.cpp

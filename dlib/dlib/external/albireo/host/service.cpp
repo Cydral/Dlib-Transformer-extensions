@@ -2378,6 +2378,15 @@ namespace albireo
         m["commit_available"] = static_cast<unsigned long long>(mem.commit_available);
         host["memory"] = m;
         s["host"] = host;
+        // The activity of the engine, which Albireo-Training reads to leave the computer to Albireo.
+        {
+            long active = 0;
+            json activity = json::object();
+            activity["requests"] = engine_.activity(active);
+            activity["active"] = active;
+            activity["idle_seconds"] = engine_.seconds_since_last_request();
+            s["activity"] = activity;
+        }
 
         json e = json::object();
         e["running"] = engine_.running();

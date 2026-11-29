@@ -1,0 +1,358 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#include "protection.h"
+
+#include <algorithm>
+#include "schema.h"
+
+namespace albireo
+{
+namespace training
+{
+    namespace
+    {
+        bool in_schedule(const std::vector<schedule_window>& windows, int weekday, int minute)
+        {
+            if (windows.empty()) return true;
+            for (const auto& w : windows)
+            {
+                const bool today = (w.weekday_mask >> weekday) & 1;
+                const bool yesterday = (w.weekday_mask >> ((weekday + 6) % 7)) & 1;
+                if (w.begin_minute <= w.end_minute)
+                {
+                    if (today && minute >= w.begin_minute && minute < w.end_minute) return true;
+                }
+                else
+                {
+                    // A window across midnight belongs to the day it starts.
+                    if (today && minute >= w.begin_minute) return true;
+                    if (yesterday && minute < w.end_minute) return true;
+                }
+            }
+            return false;
+        }
+
+        void add(std::vector<std::string>& list, const char* code)
+        {
+            if (std::find(list.begin(), list.end(), code) == list.end()) list.push_back(code);
+        }
+    }
+
+    resource_settings resource_settings::from_json(const json& value)
+    {
+        resource_settings s;
+        strict_object o(value, "resources");
+        s.enabled = o.boolean("enabled", s.enabled);
+        s.idle_minutes = o.number("idle_minutes", 1, 240, s.idle_minutes);
+        s.pause_on_busy_display = o.boolean("pause_on_busy_display", s.pause_on_busy_display);
+        s.battery_above_80 = o.boolean("battery_above_80", s.battery_above_80);
+        s.albireo_quiet_seconds = o.number("albireo_quiet_seconds", 10, 3600, s.albireo_quiet_seconds);
+        s.other_cpu_limit = o.number("other_cpu_limit", 0.05, 1, s.other_cpu_limit);
+        s.other_cpu_pause = o.number("other_cpu_pause", 0.3, 1, s.other_cpu_pause);
+        s.headroom_margin = o.number("headroom_margin", 0, 0.5, s.headroom_margin);
+        s.min_intensity = o.number("min_intensity", 0.05, 1, s.min_intensity);
+        s.memory_floor = o.number("memory_floor", 0.05, 0.9, s.memory_floor);
+        s.memory_margin = o.number("memory_margin", 0.01, 0.5, s.memory_margin);
+        s.cpu_cap_percent = static_cast<int>(o.integer("cpu_cap_percent", 10, 100, s.cpu_cap_percent));
+        s.gpu_cap_percent = static_cast<int>(o.integer("gpu_cap_percent", 10, 100, s.gpu_cap_percent));
+        s.gpu_pause_margin = o.number("gpu_pause_margin", 1, 40, s.gpu_pause_margin);
+        s.gpu_resume_margin = o.number("gpu_resume_margin", 2, 60, s.gpu_resume_margin);
+        s.cpu_max_celsius = o.number("cpu_max_celsius", 50, 110, s.cpu_max_celsius);
+        s.cpu_warm_margin = o.number("cpu_warm_margin", 1, 40, s.cpu_warm_margin);
+        s.cpu_min_performance = o.number("cpu_min_performance", 0.1, 1, s.cpu_min_performance);
+        s.cpu_heat_pause_minutes = o.number("cpu_heat_pause_minutes", 1, 120, s.cpu_heat_pause_minutes);
+        s.work_minutes = o.number("work_minutes", 5, 1440, s.work_minutes);
+        s.rest_minutes = o.number("rest_minutes", 0, 240, s.rest_minutes);
+        s.resume_hold_seconds = o.number("resume_hold_seconds", 0, 3600, s.resume_hold_seconds);
+        s.keep_worker_seconds = o.number("keep_worker_seconds", 0, 600, s.keep_worker_seconds);
+        s.upload_bytes_per_second = o.number("upload_bytes_per_second", 1e4, 1e10, s.upload_bytes_per_second);
+        s.download_bytes_per_second = o.number("download_bytes_per_second", 1e4, 1e10,
+            s.download_bytes_per_second);
+        if (o.has("schedule"))
+        {
+            const json& list = o.array("schedule", 28);
+            for (size_t i = 0; i < list.size(); ++i)
+            {
+                strict_object w(list[i], "resources.schedule[" + std::to_string(i) + "]");
+                schedule_window win;
+                win.weekday_mask = static_cast<int>(w.integer("weekdays", 1, 0x7F));
+                win.begin_minute = static_cast<int>(w.integer("begin", 0, 1439));
+                win.end_minute = static_cast<int>(w.integer("end", 0, 1440));
+                w.done();
+                if (win.begin_minute == win.end_minute)
+                    throw schema_error("resources.schedule[" + std::to_string(i) + "]: the window is empty");
+                s.schedule.push_back(win);
+            }
+        }
+        o.done();
+        if (s.gpu_resume_margin <= s.gpu_pause_margin)
+            throw schema_error("resources: the margin of resumption must exceed the margin of pause");
+        return s;
+    }
+
+    json resource_settings::to_json() const
+    {
+        json j = json::object();
+        j["enabled"] = enabled;
+        j["idle_minutes"] = idle_minutes;
+        j["pause_on_busy_display"] = pause_on_busy_display;
+        j["battery_above_80"] = battery_above_80;
+        j["albireo_quiet_seconds"] = albireo_quiet_seconds;
+        j["other_cpu_limit"] = other_cpu_limit;
+        j["other_cpu_pause"] = other_cpu_pause;
+        j["headroom_margin"] = headroom_margin;
+        j["min_intensity"] = min_intensity;
+        j["memory_floor"] = memory_floor;
+        j["memory_margin"] = memory_margin;
+        j["cpu_cap_percent"] = static_cast<long long>(cpu_cap_percent);
+        j["gpu_cap_percent"] = static_cast<long long>(gpu_cap_percent);
+        j["gpu_pause_margin"] = gpu_pause_margin;
+        j["gpu_resume_margin"] = gpu_resume_margin;
+        j["cpu_max_celsius"] = cpu_max_celsius;
+        j["cpu_warm_margin"] = cpu_warm_margin;
+        j["cpu_min_performance"] = cpu_min_performance;
+        j["cpu_heat_pause_minutes"] = cpu_heat_pause_minutes;
+        j["work_minutes"] = work_minutes;
+        j["rest_minutes"] = rest_minutes;
+        j["resume_hold_seconds"] = resume_hold_seconds;
+        j["keep_worker_seconds"] = keep_worker_seconds;
+        j["upload_bytes_per_second"] = upload_bytes_per_second;
+        j["download_bytes_per_second"] = download_bytes_per_second;
+        json windows = json::array();
+        for (const auto& w : schedule)
+        {
+            json o = json::object();
+            o["weekdays"] = static_cast<long long>(w.weekday_mask);
+            o["begin"] = static_cast<long long>(w.begin_minute);
+            o["end"] = static_cast<long long>(w.end_minute);
+            windows.push_back(o);
+        }
+        j["schedule"] = windows;
+        return j;
+    }
+
+    disk_budget automatic_disk_budget(uint64_t volume_bytes, uint64_t free_bytes, uint64_t max_bytes)
+    {
+        disk_budget b;
+        b.budget = std::min(volume_bytes / 10, free_bytes / 4);
+        if (max_bytes) b.budget = std::min(b.budget, max_bytes);
+        b.reserve = std::max<uint64_t>(volume_bytes / 100 * 15, 20ull << 30);
+        return b;
+    }
+
+    std::string storage_state(long long used, long long budget, double free_bytes, double reserve_bytes)
+    {
+        if ((budget > 0 && used >= budget) || (free_bytes >= 0 && free_bytes < reserve_bytes))
+            return "full";
+        if ((budget > 0 && static_cast<double>(used) >= 0.9 * static_cast<double>(budget)) ||
+            (free_bytes >= 0 && free_bytes < 1.25 * reserve_bytes))
+            return "low";
+        return "ok";
+    }
+
+    protection_engine::protection_engine(const resource_settings& settings, uint64_t reserve) :
+        reserve_(reserve)
+    {
+        set_settings(settings);
+    }
+
+    void protection_engine::set_settings(const resource_settings& settings)
+    {
+        s_ = settings;
+        cpu_cap_ = s_.cpu_cap_percent;
+        gpu_cap_ = s_.gpu_cap_percent;
+    }
+
+    protection_decision protection_engine::update(const host_readings& r)
+    {
+        protection_decision d;
+        std::vector<std::string>& why = d.reasons;
+        const double now = r.time;
+
+        if (!s_.enabled) add(why, "disabled");
+
+        // The user: any input within the idle delay holds the computation back.
+        bool user = false;
+        if (r.idle_seconds < 0) add(d.unavailable, "input");
+        else if (r.idle_seconds < s_.idle_minutes * 60) user = true;
+        if (user) add(why, "user_active");
+        if (s_.pause_on_busy_display && r.busy_display) add(why, "busy_display");
+
+        // Power.
+        if (r.on_battery)
+        {
+            const bool allowed = s_.battery_above_80 && r.battery_percent >= 80;
+            if (!allowed) add(why, "on_battery");
+        }
+        if (r.battery_saver) add(why, "battery_saver");
+
+        // Albireo answers someone.
+        bool albireo = false;
+        if (r.albireo_present)
+        {
+            if (r.albireo_idle_seconds < 0) add(d.unavailable, "albireo");
+            else if (r.albireo_idle_seconds < s_.albireo_quiet_seconds) albireo = true;
+        }
+        if (albireo) add(why, "albireo_busy");
+
+        // The work of the master on this computer, averaged over a minute, is no load of other programs:
+        // only a load of others held for a minute pauses the student.
+        const double dt = last_time_ >= 0 ? std::max(0.0, now - last_time_) : 0.0;
+        last_time_ = now;
+        const double host = std::max(0.0, r.host_work_share);
+        host_minute_ = host_minute_ < 0 ? host : host_minute_ + (host - host_minute_) * std::min(1.0, dt / 60);
+        const double host_minute = r.host_work_minute >= 0 ? r.host_work_minute : host_minute_;
+        if (r.other_cpu_share < 0) add(d.unavailable, "processor_load");
+        else if (r.other_cpu_share - host_minute > s_.other_cpu_pause) add(why, "other_programs");
+
+        if (r.memory_available_share < 0) add(d.unavailable, "memory");
+        else if (r.memory_available_share < s_.memory_floor) add(why, "memory");
+
+        // The card: its thermal margin, else its temperature against its slowdown threshold.
+        double margin = r.gpu_margin_celsius;
+        if (margin < -999 && r.gpu_celsius >= 0 && r.gpu_slowdown_celsius > 0)
+            margin = r.gpu_slowdown_celsius - r.gpu_celsius;
+        if (margin < -999 && !r.gpu_thermal_throttle)
+        {
+            add(d.unavailable, "gpu_temperature");
+        }
+        else
+        {
+            const bool hot = r.gpu_thermal_throttle || (margin > -999 && margin < s_.gpu_pause_margin);
+            if (hot && !gpu_hot_)
+            {
+                gpu_hot_ = true;
+                gpu_heat_events_.erase(std::remove_if(gpu_heat_events_.begin(), gpu_heat_events_.end(),
+                    [&](double t) { return now - t > 3600; }), gpu_heat_events_.end());
+                if (!gpu_heat_events_.empty()) gpu_cap_ = std::max(10, gpu_cap_ - 10);
+                gpu_heat_events_.push_back(now);
+            }
+            else if (gpu_hot_ && !r.gpu_thermal_throttle && margin >= s_.gpu_resume_margin)
+            {
+                gpu_hot_ = false;
+            }
+        }
+        if (gpu_hot_) add(why, "gpu_heat");
+
+        // The processor: its hottest zone, else its effective frequency under load for a minute.
+        if (r.cpu_celsius < 0 && r.cpu_performance_share < 0) add(d.unavailable, "cpu_temperature");
+        bool cpu_hot = r.cpu_celsius >= s_.cpu_max_celsius;
+        if (computing_ && r.cpu_celsius < 0 && r.cpu_performance_share >= 0 &&
+            r.cpu_performance_share < s_.cpu_min_performance)
+        {
+            if (cpu_slow_since_ < 0) cpu_slow_since_ = now;
+            if (now - cpu_slow_since_ >= 60) cpu_hot = true;
+        }
+        else
+        {
+            cpu_slow_since_ = -1;
+        }
+        if (cpu_hot && now >= cpu_heat_until_)
+        {
+            cpu_heat_until_ = now + s_.cpu_heat_pause_minutes * 60;
+            cpu_cap_ = std::max(10, cpu_cap_ - 10);
+            cpu_slow_since_ = -1;
+        }
+        if (now < cpu_heat_until_) add(why, "cpu_heat");
+
+        // Rest after a long stretch of computation.
+        if (computing_ && work_since_ >= 0 && now - work_since_ >= s_.work_minutes * 60)
+            rest_until_ = now + s_.rest_minutes * 60;
+        if (now < rest_until_) add(why, "rest");
+
+        if (r.disk_free_bytes >= 0 && reserve_ && r.disk_free_bytes < static_cast<double>(reserve_))
+            add(why, "disk_reserve");
+        if (r.disk_free_bytes < 0) add(d.unavailable, "disk");
+
+        if (!in_schedule(s_.schedule, r.weekday, r.minute)) add(why, "schedule");
+
+        d.transfers = !r.network_metered;
+        d.gpu_cap_percent = gpu_cap_;
+        d.gpu_rest = r.gpu_utilization >= 0 && r.gpu_utilization * 100 > gpu_cap_;
+
+        if (why.empty())
+        {
+            if (clear_since_ < 0) clear_since_ = now;
+            if (!computing_ && now - clear_since_ >= s_.resume_hold_seconds)
+            {
+                computing_ = true;
+                keep_ = false;
+                work_since_ = now;
+            }
+            if (!computing_) d.resume_at = clear_since_ + s_.resume_hold_seconds;
+        }
+        else
+        {
+            clear_since_ = -1;
+            const bool from_user = user || albireo;
+            if (computing_)
+            {
+                computing_ = false;
+                paused_at_ = now;
+                keep_ = !from_user && s_.keep_worker_seconds > 0;
+                work_since_ = -1;
+            }
+            else if (keep_ && (from_user || now - paused_at_ >= s_.keep_worker_seconds))
+            {
+                keep_ = false;
+            }
+            double resume = now + s_.resume_hold_seconds;
+            if (now < rest_until_) resume = std::max(resume, rest_until_ + s_.resume_hold_seconds);
+            if (now < cpu_heat_until_) resume = std::max(resume, cpu_heat_until_ + s_.resume_hold_seconds);
+            d.resume_at = resume;
+        }
+
+        d.compute = computing_;
+        d.keep_worker = !computing_ && keep_;
+        // The cap of the job: its setting while computing, 1 % once paused, so that the step in
+        // progress ends without weighing on the user, Albireo or the cause of the pause.
+        d.cpu_cap_percent = computing_ ? cpu_cap_ : 1;
+
+        // The intensity: what the other programs, the work of the master, the heat and the memory leave.
+        double target = 1;
+        const auto lower = [&](double factor, const char* code) {
+            if (factor < 0.999)
+            {
+                target = std::min(target, factor);
+                add(d.reduced, code);
+            }
+        };
+        const double recent = r.other_cpu_recent >= 0 ? r.other_cpu_recent : r.other_cpu_share;
+        if (recent >= 0)
+        {
+            const double foreign = std::max(0.0, recent - host);
+            if (foreign + host > s_.other_cpu_limit)
+            {
+                const double left = (1 - s_.headroom_margin - foreign - host) / (cpu_cap_ / 100.0);
+                if (left < 0.999)
+                    lower(left, host > foreign ? "host_work" : "other_programs");
+            }
+        }
+        if (r.cpu_celsius >= 0 && r.cpu_celsius > s_.cpu_max_celsius - s_.cpu_warm_margin)
+            lower((s_.cpu_max_celsius - r.cpu_celsius) / s_.cpu_warm_margin, "cpu_warm");
+        if (!gpu_hot_ && margin > -999 && margin < s_.gpu_resume_margin)
+            lower((margin - s_.gpu_pause_margin) / (s_.gpu_resume_margin - s_.gpu_pause_margin), "gpu_warm");
+        if (r.memory_available_share >= 0 && r.memory_available_share < s_.memory_floor + s_.memory_margin)
+            lower((r.memory_available_share - s_.memory_floor) / s_.memory_margin, "memory_low");
+        target = std::max(s_.min_intensity, std::min(1.0, target));
+        // Down at once, up by 0.05 a second, so that a load that comes back finds the student slow.
+        intensity_ = target < intensity_ ? target : std::min(target, intensity_ + 0.05 * dt);
+        d.intensity = computing_ ? intensity_ : 0.0;
+        return d;
+    }
+
+    double rate_limiter::delay_for(uint64_t bytes, double now)
+    {
+        if (rate_ <= 0) return 0;
+        if (last_ < 0)
+        {
+            last_ = now;
+            tokens_ = rate_;
+        }
+        tokens_ = std::min(rate_, tokens_ + (now - last_) * rate_);
+        last_ = now;
+        tokens_ -= static_cast<double>(bytes);
+        return tokens_ >= 0 ? 0 : -tokens_ / rate_;
+    }
+}
+}

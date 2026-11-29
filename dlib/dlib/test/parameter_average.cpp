@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 // License: Boost Software License   See LICENSE.txt for the full license.
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -216,13 +217,72 @@ namespace
         DLIB_TEST(total > 0);
         DLIB_TEST(err <= 1e-6 * total);
 
-        // A network holding networks of its own keeps gradients out of reach.
+        // A network holding networks of its own counts the gradients of their layers too.
         net_type nested;
         set_up(nested);
-        refused = false;
-        try { accumulate_squared_gradients(nested, squares); }
-        catch (const dlib::error&) { refused = true; }
-        DLIB_TEST(refused);
+        std::vector<float> nested_values;
+        get_parameter_vector(nested, nested_values);
+        resizable_tensor nx;
+        nested.to_tensor(xs.begin(), xs.end(), nx);
+        // The halting loss reads its last logit as the halting decision: four classes of five logits.
+        std::vector<matrix<unsigned long, 0, 1>> nys(xs.size(), matrix<unsigned long, 0, 1>(5));
+        for (auto& y : nys)
+            for (long t = 0; t < y.size(); ++t)
+                y(t) = static_cast<unsigned long>(rnd.get_integer_in_range(0, 4));
+        nested.compute_parameter_gradients(nx, nys.begin());
+        std::vector<float> nested_squares;
+        accumulate_squared_gradients(nested, nested_squares);
+        DLIB_TEST(nested_squares.size() == nested_values.size());
+        size_t top_level = 0, nonzero = 0;
+        visit_layer_parameters(nested, [&top_level](size_t, tensor& t) { top_level += t.size(); });
+        for (float q : nested_squares)
+            nonzero += q > 0 ? 1 : 0;
+        DLIB_TEST_MSG(nonzero > top_level, nonzero << " " << top_level);
+
+        // The experts of a mixture hold their parameters from the first pass on, whatever the
+        // routing, so that the layout stays the same as batches route to other experts.
+        using moe_net = gqa_moe_transformer_config<16, 1, 2, 1, 8, 3, 1>::network_type<true>;
+        moe_net moe;
+        {
+            std::vector<matrix<int, 0, 1>> one(1, matrix<int, 0, 1>(4));
+            one[0] = 1;
+            resizable_tensor in;
+            moe.to_tensor(one.begin(), one.end(), in);
+            moe.forward(in);
+        }
+        const parameter_layout moe_layout = get_parameter_layout(moe);
+        std::vector<float> moe_values;
+        get_parameter_vector(moe, moe_values);
+        DLIB_TEST(moe_values.size() == moe_layout.size() && moe_values.size() == count_parameters(moe));
+        std::vector<matrix<int, 0, 1>> mx(6, matrix<int, 0, 1>(4));
+        std::vector<matrix<unsigned long, 0, 1>> my(6, matrix<unsigned long, 0, 1>(4));
+        for (size_t i = 0; i < mx.size(); ++i)
+            for (long t = 0; t < 4; ++t)
+            {
+                mx[i](t) = rnd.get_integer_in_range(0, 16);
+                my[i](t) = static_cast<unsigned long>(rnd.get_integer_in_range(0, 16));
+            }
+        resizable_tensor min;
+        moe.to_tensor(mx.begin(), mx.end(), min);
+        moe.compute_parameter_gradients(min, my.begin());
+        DLIB_TEST(get_parameter_layout(moe).fingerprint() == moe_layout.fingerprint());
+        std::vector<float> moe_squares;
+        accumulate_squared_gradients(moe, moe_squares);
+        DLIB_TEST(moe_squares.size() == moe_values.size());
+        double moe_total = 0;
+        bool moe_finite = true;
+        for (float q : moe_squares)
+        {
+            moe_finite = moe_finite && std::isfinite(q) && q >= 0;
+            moe_total += q;
+        }
+        DLIB_TEST(moe_finite && moe_total > 0);
+        std::vector<float> moe_after;
+        get_parameter_vector(moe, moe_after);
+        set_parameter_vector(moe, moe_values);
+        std::vector<float> moe_back;
+        get_parameter_vector(moe, moe_back);
+        DLIB_TEST(moe_back == moe_values && moe_after != moe_values);
 
         // Splitting a block keeps the offsets and the size.
         parameter_layout split = layout;
@@ -301,6 +361,30 @@ namespace
                 for (size_t i = 0; i < next.size(); ++i) carried += std::abs(next[i]);
                 DLIB_TEST(keep == 1.0 && bits == 32 ? carried == 0 : carried > 0);
             }
+
+        // An update whose transmission failed goes back to the residual: the next encoding carries
+        // it with its own delta, so that what is delivered stays what was given.
+        for (int bits : { 8, 4 })
+        {
+            delta_codec_options options;
+            options.bits = bits;
+            options.keep_fraction = 0.25;
+            delta_encoder encoder(options);
+            compressed_delta lost, sent;
+            encoder.encode(layout, delta, lost);
+            std::vector<float> second(delta.size());
+            for (float& x : second) x = static_cast<float>(rnd.get_random_gaussian());
+            encoder.encode(layout, second, sent);
+            // Reinstated after a later encoding: the order of the losses does not matter.
+            encoder.reinstate(lost);
+            std::vector<float> delivered;
+            decode_delta(sent, delivered);
+            double gap = 0;
+            for (size_t i = 0; i < delta.size(); ++i)
+                gap = std::max(gap, static_cast<double>(std::abs(delivered[i] + encoder.residual()[i] -
+                    (delta[i] + second[i]))));
+            DLIB_TEST(gap < 1e-5);
+        }
 
         // A payload whose tables disagree, or whose positions leave their block, is refused.
         delta_codec_options sparse;
@@ -517,6 +601,459 @@ namespace
         DLIB_TEST(std::abs(std::sqrt(dn) - 1.0) < 1e-4);
     }
 
+    // The trimmed mean written plainly, coordinate by coordinate, to check the consolidator against. When
+    // carried is given, a contribution carries its value at a coordinate where it holds 1, the trim there is
+    // the integer part of fraction times the values carried, below half of them, and a value not carried
+    // counts as zero in the weights.
+    std::vector<float> trimmed_reference (
+        const parameter_layout& layout,
+        const std::vector<std::vector<float>>& deltas,
+        const std::vector<double>& weights,
+        const std::vector<curvature_summary>& curvatures,
+        float alpha,
+        float ceiling,
+        float gamma,
+        size_t trim,
+        const std::vector<std::vector<float>>* carried = nullptr,
+        double fraction = 0
+    )
+    {
+        const size_t m = deltas.size(), n = layout.size();
+        double heaviest = 0;
+        for (double w : weights) heaviest = std::max(heaviest, w);
+        std::vector<std::vector<float>> f(m, std::vector<float>(n, 1.0f));
+        for (size_t u = 0; u < m; ++u)
+        {
+            if (!(alpha > 0) || curvatures[u].empty())
+                continue;
+            for (size_t b = 0; b < layout.num_blocks(); ++b)
+            {
+                const parameter_block& blk = layout.block(b);
+                std::vector<float> e(blk.size);
+                curvatures[u].expand_normalized(b, e.data());
+                for (size_t i = 0; i < blk.size; ++i)
+                    f[u][blk.offset + i] = (1 - alpha) + alpha * (e[i] <= ceiling ? e[i] : ceiling);
+            }
+        }
+        std::vector<float> out(n, 0.0f);
+        for (size_t i = 0; i < n; ++i)
+        {
+            std::vector<std::pair<float, size_t>> sorted;
+            std::vector<bool> keep(m, false);
+            for (size_t u = 0; u < m; ++u)
+            {
+                if (carried && !((*carried)[u][i] > 0))
+                    keep[u] = true;
+                else
+                    sorted.push_back(std::make_pair(deltas[u][i], u));
+            }
+            std::sort(sorted.begin(), sorted.end());
+            const size_t k = sorted.size();
+            const size_t t = !carried ? trim : k == 0 ? 0 : std::min((k - 1) / 2,
+                static_cast<size_t>(std::floor(fraction * static_cast<double>(k) + 1e-9)));
+            for (size_t r = t; r + t < k; ++r)
+                keep[sorted[r].second] = true;
+            float num = 0, den = 0, mag = 0;
+            for (size_t u = 0; u < m; ++u)
+            {
+                if (!keep[u])
+                    continue;
+                const float wk = static_cast<float>(weights[u] / heaviest);
+                num += wk * f[u][i] * deltas[u][i];
+                den += wk * f[u][i];
+                mag += wk * f[u][i] * std::abs(deltas[u][i]);
+            }
+            float v = den > 0 ? num / den : 0.0f;
+            if (gamma > 0)
+                v = mag > 0 ? v * std::pow(std::abs(num) / mag, gamma) : 0.0f;
+            out[i] = v;
+        }
+        return out;
+    }
+
+    void test_trimmed_mean ()
+    {
+        // A matrix block larger than the range the consolidator reads at a time, a vector, a small matrix.
+        parameter_layout layout;
+        layout.add_block(70, 100);
+        layout.add_block(1, 37);
+        layout.add_block(3, 5);
+        dlib::rand rnd(11);
+        const size_t m = 7;
+        std::vector<std::vector<float>> deltas(m, std::vector<float>(layout.size()));
+        std::vector<double> weights(m);
+        std::vector<curvature_summary> curvatures(m);
+        for (size_t u = 0; u < m; ++u)
+        {
+            for (float& x : deltas[u]) x = static_cast<float>(rnd.get_random_gaussian());
+            weights[u] = 1 + u;
+            std::vector<float> diagonal(layout.size());
+            for (float& x : diagonal) x = static_cast<float>(rnd.get_random_double() * 4);
+            curvatures[u].build(layout, diagonal);
+        }
+        // Equal values at some coordinates, which the order of the replicas tells apart.
+        for (size_t u = 0; u < m; ++u)
+            deltas[u][5] = deltas[u][6000] = 0.5f;
+
+        // The expansion of a range is the range of the expansion, bit for bit.
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+        {
+            const parameter_block& blk = layout.block(b);
+            std::vector<float> whole(blk.size), part(blk.size);
+            curvatures[2].expand_normalized(b, whole.data());
+            const size_t cuts[][2] = { {0, blk.size}, {blk.size / 3, blk.size - 1}, {blk.size - 1, blk.size},
+                                       {blk.size / 2, blk.size / 2} };
+            for (const auto& cut : cuts)
+            {
+                curvatures[2].expand_normalized(b, cut[0], cut[1], part.data());
+                DLIB_TEST(std::equal(part.begin(), part.begin() + (cut[1] - cut[0]), whole.begin() + cut[0]));
+            }
+        }
+
+        // Plain average: two of the seven replicas trimmed at each end.
+        consolidation_options options;
+        options.method = consolidation_method::average;
+        options.trim_fraction = 0.3;
+        delta_consolidator average(layout, options);
+        for (size_t u = 0; u < m; ++u)
+            average.add(deltas[u], weights[u], curvatures[u]);
+        DLIB_TEST(average.consolidate());
+        std::vector<float> expected = trimmed_reference(layout, deltas, weights, curvatures, 0, 1, 0, 2);
+        double gap = 0;
+        for (size_t i = 0; i < expected.size(); ++i)
+            gap = std::max(gap, (double)std::abs(average.proposal()[i] - expected[i]));
+        DLIB_TEST_MSG(gap < 1e-6, gap);
+
+        // The whole procedure: curvature and consensus on the trimmed values.
+        options = consolidation_options();
+        options.norm_bound = 0;
+        options.trim_fraction = 0.3;
+        delta_consolidator full(layout, options);
+        for (size_t u = 0; u < m; ++u)
+            full.add(deltas[u], weights[u], curvatures[u]);
+        DLIB_TEST(full.consolidate());
+        expected = trimmed_reference(layout, deltas, weights, curvatures, 0.5f, 10.0f, 0.5f, 2);
+        gap = 0;
+        for (size_t i = 0; i < expected.size(); ++i)
+            gap = std::max(gap, (double)std::abs(full.proposal()[i] - expected[i]));
+        DLIB_TEST_MSG(gap < 1e-6, gap);
+
+        // Compressed contributions that keep every value give what their decoded values give, bit for bit;
+        // those that keep a part of them carry those values alone, the trimming taken among them.
+        for (const double keep : { 1.0, 0.4 })
+        {
+            delta_codec_options codec;
+            codec.keep_fraction = keep;
+            codec.bits = 4;
+            delta_consolidator packed(layout, options), dense(layout, options);
+            std::vector<std::vector<float>> decoded_all(m), carried(m);
+            for (size_t u = 0; u < m; ++u)
+            {
+                delta_encoder enc(codec);
+                compressed_delta c;
+                enc.encode(layout, deltas[u], c);
+                std::vector<float> decoded;
+                decode_delta(c, decoded);
+                // The reader gives the decoded values, and which it kept, whatever the lengths it reads.
+                impl::delta_reader reader(c);
+                std::vector<float> read(decoded.size()), kept(decoded.size());
+                for (size_t at = 0, len = 1; at < read.size(); at += len, len = len * 3 + 1)
+                    reader.read(std::min(len, read.size() - at), read.data() + at, kept.data() + at);
+                DLIB_TEST(read == decoded && reader.position() == decoded.size());
+                size_t count = 0;
+                for (float x : kept)
+                    count += x > 0 ? 1 : 0;
+                DLIB_TEST(keep < 1 ? count < decoded.size() : count == decoded.size());
+                packed.add(c, weights[u], curvatures[u]);
+                dense.add(decoded, weights[u], curvatures[u]);
+                decoded_all[u] = decoded;
+                carried[u] = kept;
+            }
+            DLIB_TEST(packed.consolidate() && dense.consolidate());
+            if (keep == 1.0)
+            {
+                DLIB_TEST(packed.proposal() == dense.proposal());
+            }
+            else
+            {
+                const std::vector<float> want = trimmed_reference(layout, decoded_all, weights, curvatures, 0.5f,
+                    10.0f, 0.5f, 0, &carried, options.trim_fraction);
+                double worst = 0;
+                for (size_t i = 0; i < want.size(); ++i)
+                    worst = std::max(worst, (double)std::abs(packed.proposal()[i] - want[i]));
+                DLIB_TEST_MSG(worst < 1e-5, worst);
+            }
+        }
+
+        // Too few replicas for the fraction: nothing is trimmed, the result is the untrimmed one.
+        options.trim_fraction = 0.2;
+        consolidation_options untrimmed = options;
+        untrimmed.trim_fraction = 0;
+        delta_consolidator four(layout, options), plain(layout, untrimmed);
+        for (size_t u = 0; u < 4; ++u)
+        {
+            four.add(deltas[u], weights[u], curvatures[u]);
+            plain.add(deltas[u], weights[u], curvatures[u]);
+        }
+        DLIB_TEST(four.consolidate() && plain.consolidate());
+        DLIB_TEST(four.proposal() == plain.proposal());
+
+        // Two hostile replicas among ten, trimmed at each end, leave every coordinate within the honest values.
+        for (int method = 0; method < 3; ++method)
+        {
+            consolidation_options o;
+            o.method = static_cast<consolidation_method>(method);
+            o.outer_momentum = 0;
+            o.trim_fraction = 0.2;
+            delta_consolidator robust(layout, o);
+            std::vector<float> low(layout.size(), std::numeric_limits<float>::infinity());
+            std::vector<float> high(layout.size(), -std::numeric_limits<float>::infinity());
+            for (size_t u = 0; u < 8; ++u)
+            {
+                std::vector<float> d(layout.size());
+                for (size_t i = 0; i < d.size(); ++i)
+                {
+                    d[i] = static_cast<float>(rnd.get_random_double() * 2 - 1);
+                    low[i] = std::min(low[i], d[i]);
+                    high[i] = std::max(high[i], d[i]);
+                }
+                robust.add(d, 1.0);
+            }
+            std::vector<float> hostile(layout.size(), 1e30f);
+            robust.add(hostile, 1e6);
+            for (float& x : hostile) x = -x;
+            robust.add(hostile, 1e6);
+            DLIB_TEST(robust.consolidate());
+            bool inside = true;
+            for (size_t i = 0; i < layout.size(); ++i)
+            {
+                // The consensus shrinks the mean toward zero, which stays within the honest range here.
+                const float v = robust.proposal()[i];
+                inside = inside && v >= std::min(low[i], 0.0f) - 1e-6f && v <= std::max(high[i], 0.0f) + 1e-6f;
+            }
+            DLIB_TEST_MSG(inside, method);
+        }
+
+        // Hostile replicas that declare huge weights, set aside at every coordinate, leave the mean of
+        // the honest values whatever weight they declare.
+        for (double hostile_weight : {1.0, 1e30, 1e300})
+        {
+            parameter_layout small;
+            small.add_block(1, 8);
+            consolidation_options o;
+            o.method = consolidation_method::average;
+            o.trim_fraction = 0.2;
+            delta_consolidator heavy(small, o);
+            for (int u = 0; u < 6; ++u)
+                heavy.add(std::vector<float>(8, 0.5f + 0.1f * u), 1.0);
+            std::vector<float> big(8, 1e30f);
+            heavy.add(big, hostile_weight);
+            heavy.add(big, hostile_weight);
+            for (float& x : big) x = -x;
+            heavy.add(big, hostile_weight);
+            heavy.add(big, hostile_weight);
+            DLIB_TEST(heavy.consolidate());
+            bool honest = true;
+            for (float v : heavy.proposal())
+                honest = honest && std::abs(v - 0.75f) < 1e-5f;
+            DLIB_TEST_MSG(honest, hostile_weight << " " << heavy.proposal()[0]);
+        }
+
+        // Larger groups: the values set aside are found in passes for four of twenty at each end, and by
+        // selection for eighteen of forty.
+        const size_t group_sizes[] = { 20, 40 };
+        const double group_fractions[] = { 0.2, 0.45 };
+        for (int k = 0; k < 2; ++k)
+        {
+            const size_t mm = group_sizes[k];
+            std::vector<std::vector<float>> many(mm, std::vector<float>(layout.size()));
+            std::vector<double> many_weights(mm);
+            for (size_t u = 0; u < mm; ++u)
+            {
+                for (float& x : many[u]) x = static_cast<float>(rnd.get_random_gaussian());
+                many_weights[u] = 1 + u % 5;
+            }
+            consolidation_options o;
+            o.method = consolidation_method::average;
+            o.trim_fraction = group_fractions[k];
+            delta_consolidator group(layout, o);
+            for (size_t u = 0; u < mm; ++u)
+                group.add(many[u], many_weights[u]);
+            DLIB_TEST(group.consolidate());
+            const size_t trim = static_cast<size_t>(std::floor(group_fractions[k] * mm + 1e-9));
+            const std::vector<float> want = trimmed_reference(layout, many, many_weights,
+                std::vector<curvature_summary>(mm), 0, 1, 0, trim);
+            gap = 0;
+            for (size_t i = 0; i < want.size(); ++i)
+                gap = std::max(gap, (double)std::abs(group.proposal()[i] - want[i]));
+            DLIB_TEST_MSG(gap < 1e-6, mm << " " << gap);
+        }
+
+        // Sparse updates: each of twenty replicas keeps a tenth of its values. The values set aside at a
+        // coordinate are taken among those the replicas carry there, a value a replica does not carry
+        // counting as zero in the mean, so that a coordinate one or two replicas carry keeps their values.
+        {
+            const size_t ms = 20;
+            delta_codec_options sparse;
+            sparse.keep_fraction = 0.1;
+            sparse.bits = 32;
+            std::vector<compressed_delta> packed(ms);
+            std::vector<std::vector<float>> carried(ms);
+            std::vector<double> sparse_weights(ms);
+            for (size_t u = 0; u < ms; ++u)
+            {
+                std::vector<float> d(layout.size());
+                for (float& x : d) x = static_cast<float>(rnd.get_random_gaussian());
+                // A few coordinates every replica moves, among which two outliers.
+                for (size_t i = 0; i < 4; ++i)
+                    d[i] = 30 + static_cast<float>(u);
+                delta_encoder enc(sparse);
+                enc.encode(layout, d, packed[u]);
+                decode_delta(packed[u], carried[u]);
+                sparse_weights[u] = 1 + u % 3;
+            }
+            const double fractions[] = { 0.1, 0.2 };
+            for (double fraction : fractions)
+            {
+                consolidation_options o;
+                o.method = consolidation_method::average;
+                o.trim_fraction = fraction;
+                delta_consolidator group(layout, o);
+                for (size_t u = 0; u < ms; ++u)
+                    group.add(packed[u], sparse_weights[u]);
+                DLIB_TEST(group.consolidate());
+                double worst = 0;
+                size_t lone = 0, lone_kept = 0, trimmed = 0;
+                for (size_t i = 0; i < layout.size(); ++i)
+                {
+                    std::vector<std::pair<float, size_t>> c;
+                    double absent = 0;
+                    for (size_t u = 0; u < ms; ++u)
+                    {
+                        if (carried[u][i] != 0)
+                            c.push_back(std::make_pair(carried[u][i], u));
+                        else
+                            absent += sparse_weights[u];
+                    }
+                    std::sort(c.begin(), c.end());
+                    const size_t k = c.size();
+                    const size_t t = k == 0 ? 0 : std::min((k - 1) / 2,
+                        static_cast<size_t>(std::floor(fraction * static_cast<double>(k) + 1e-9)));
+                    double num = 0, den = absent;
+                    for (size_t r = t; r + t < k; ++r)
+                    {
+                        num += sparse_weights[c[r].second] * c[r].first;
+                        den += sparse_weights[c[r].second];
+                    }
+                    const double want = den > 0 ? num / den : 0;
+                    worst = std::max(worst, std::abs(group.proposal()[i] - want));
+                    if (k == 1)
+                    {
+                        ++lone;
+                        lone_kept += group.proposal()[i] != 0 ? 1 : 0;
+                    }
+                    trimmed += t > 0 ? 1 : 0;
+                }
+                DLIB_TEST_MSG(worst < 1e-5, fraction << " " << worst);
+                DLIB_TEST(lone > 0 && lone_kept == lone && trimmed >= 4);
+                // A coordinate every replica moves sets aside its two lowest and its two highest values for
+                // a tenth: the weighted mean of 32 to 47 remains.
+                if (fraction == 0.1)
+                    DLIB_TEST(std::abs(group.proposal()[0] - 39.6) < 0.1);
+            }
+        }
+
+        // The options keep the fraction, and the first version of the stream reads as no trimming.
+        options.trim_fraction = 0.25;
+        std::ostringstream sout;
+        serialize(options, sout);
+        std::istringstream sin(sout.str());
+        consolidation_options back;
+        deserialize(back, sin);
+        DLIB_TEST(back.trim_fraction == 0.25 && back.step_multipliers == options.step_multipliers);
+        std::ostringstream old;
+        serialize(std::string("consolidation_options"), old);
+        serialize(static_cast<int>(options.method), old);
+        serialize(options.outer_learning_rate, old);
+        serialize(options.outer_momentum, old);
+        serialize(options.curvature_mix, old);
+        serialize(options.curvature_ceiling, old);
+        serialize(options.consensus_power, old);
+        serialize(options.spectral_clip, old);
+        serialize(options.spectral_rank, old);
+        serialize(options.norm_bound, old);
+        serialize(options.trust_ratio, old);
+        serialize(options.staleness_decay, old);
+        serialize(options.max_staleness, old);
+        serialize(options.step_multipliers, old);
+        std::istringstream oin(old.str());
+        deserialize(back, oin);
+        DLIB_TEST(back.trim_fraction == 0 && back.norm_bound == options.norm_bound);
+        options.trim_fraction = 0.5;
+        std::ostringstream wrong;
+        serialize(options, wrong);
+        std::istringstream win(wrong.str());
+        bool refused = false;
+        try { deserialize(back, win); }
+        catch (const serialization_error&) { refused = true; }
+        DLIB_TEST(refused);
+    }
+
+    // The spending of a replica that releases noisy updates and randomized votes.
+    void test_privacy_accountant ()
+    {
+        privacy_accountant a;
+        DLIB_TEST(a.epsilon(1e-5) == 0 && a.releases() == 0 && !a.unbounded());
+
+        // One Gaussian release of multiplier 1: about 5.3 at delta 1e-5 by the conversion of RDP.
+        a.add_gaussian(1.0);
+        DLIB_TEST_MSG(a.epsilon(1e-5) > 5.25 && a.epsilon(1e-5) < 5.35, a.epsilon(1e-5));
+
+        // Ten releases of multiplier 2 spend 1.25 alpha: 8.84 at delta 1e-5, against 10 times the epsilon
+        // of a single release by plain addition.
+        a.clear();
+        a.add_gaussian(2.0, 10);
+        const double ten = a.epsilon(1e-5);
+        DLIB_TEST_MSG(std::abs(ten - 8.84) < 0.01, ten);
+        privacy_accountant one;
+        one.add_gaussian(2.0);
+        DLIB_TEST(ten < 10 * one.epsilon(1e-5));
+        DLIB_TEST(a.epsilon(1e-3) < a.epsilon(1e-5));
+
+        // A pure mechanism of epsilon 1 converts to slightly above 1.
+        privacy_accountant p;
+        p.add_pure(1.0);
+        DLIB_TEST(p.epsilon(1e-5) >= 1.0 && p.epsilon(1e-5) < 1.05);
+
+        // A release without noise is unbounded, and serialization keeps the spending.
+        privacy_accountant u = a;
+        u.add_gaussian(0.0);
+        DLIB_TEST(u.unbounded() && std::isinf(u.epsilon(1e-5)));
+        std::ostringstream sout;
+        serialize(a, sout);
+        privacy_accountant back;
+        std::istringstream sin(sout.str());
+        deserialize(back, sin);
+        DLIB_TEST(back.epsilon(1e-5) == ten && back.releases() == 10);
+        // Another object, or spending read on another grid of orders, is refused.
+        std::ostringstream other;
+        serialize(std::string("privacy_accountant_v0"), other);
+        std::istringstream bad(other.str());
+        bool refused = false;
+        try { deserialize(back, bad); } catch (const serialization_error&) { refused = true; }
+        DLIB_TEST(refused && back.epsilon(1e-5) == ten);
+        std::ostringstream grid;
+        serialize(std::string("privacy_accountant"), grid);
+        serialize(std::vector<double>{2, 4}, grid);
+        serialize(std::vector<double>{0.5, 1.0}, grid);
+        serialize(false, grid);
+        serialize(uint64(2), grid);
+        std::istringstream bad_grid(grid.str());
+        refused = false;
+        try { deserialize(back, bad_grid); } catch (const serialization_error&) { refused = true; }
+        DLIB_TEST(refused && back.epsilon(1e-5) == ten);
+    }
+
 
     // Payloads and statistics that come from another host, forged or degenerate.
     void test_untrusted_inputs ()
@@ -643,6 +1180,8 @@ namespace
             test_weighted_median();
             test_delta_codec();
             test_consolidator();
+            test_trimmed_mean();
+            test_privacy_accountant();
             test_untrusted_inputs();
         }
     } a;

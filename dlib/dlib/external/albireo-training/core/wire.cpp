@@ -1,0 +1,682 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+
+#include "wire.h"
+
+#include <algorithm>
+
+#include "../../albireo/host/crypto.h"
+#include "../common/version.h"
+#include "policy.h"
+
+namespace albireo
+{
+namespace training
+{
+
+    namespace
+    {
+        void put_u32(std::string& out, uint32_t v)
+        {
+            for (int s = 24; s >= 0; s -= 8)
+                out += static_cast<char>((v >> s) & 0xff);
+        }
+
+        void put_u16(std::string& out, uint32_t v)
+        {
+            out += static_cast<char>((v >> 8) & 0xff);
+            out += static_cast<char>(v & 0xff);
+        }
+
+        uint32_t get_u32(const std::string& in, size_t at)
+        {
+            uint32_t v = 0;
+            for (size_t i = 0; i < 4; ++i)
+                v = (v << 8) | static_cast<unsigned char>(in[at + i]);
+            return v;
+        }
+
+        uint32_t get_u16(const std::string& in, size_t at)
+        {
+            return (static_cast<uint32_t>(static_cast<unsigned char>(in[at])) << 8) |
+                static_cast<unsigned char>(in[at + 1]);
+        }
+
+        const long long max_object_bytes = 2LL * 1024 * 1024 * 1024;
+
+        // A key or a wrapped secret in base64, of at most max_bytes bytes once decoded.
+        std::string base64_member(strict_object& o, const char* name, size_t max_bytes)
+        {
+            const std::string text = o.token(name, (max_bytes + 2) / 3 * 4, "+/=");
+            const std::string raw = base64_decode(text);
+            if (raw.empty() || raw.size() > max_bytes || base64_encode(raw) != text)
+                throw schema_error(o.path() + "." + name + ": base64 expected");
+            return raw;
+        }
+
+        void numbers_member(strict_object& o, const char* name, size_t max_count, double lo, double hi)
+        {
+            const json& a = o.array(name, max_count);
+            for (const json& v : a.elements())
+                if (!v.is_number() || !(v.as_double() >= lo && v.as_double() <= hi))
+                    throw schema_error(o.path() + "." + name + ": numbers within their bounds expected");
+        }
+
+        void manifest_member(strict_object& o, const char* name)
+        {
+            object_manifest::from_json(o.raw(name), max_object_bytes, o.path() + "." + name);
+        }
+
+        const std::vector<std::string>& objectives()
+        {
+            static const std::vector<std::string> v = { "foundation", "fine_tuning", "distillation_set",
+                "distillation" };
+            return v;
+        }
+
+        const std::vector<std::string>& end_reasons()
+        {
+            static const std::vector<std::string> v = { "objective_reached", "master_stopped", "role_changed",
+                "uninstalled", "abandoned", "student_left", "policy_changed", "lease_expired", "excluded",
+                "harmful_updates", "inactive", "privacy_budget", "out_of_sync", "target_reached", "converged",
+                "diverged", "quorum_lost", "no_contributions", "time_limit" };
+            return v;
+        }
+
+        const std::vector<std::string>& generation_profiles()
+        {
+            static const std::vector<std::string> v = { "none", "cybersecurity", "medicine", "law", "finance" };
+            return v;
+        }
+
+        const std::vector<std::string>& object_kinds()
+        {
+            static const std::vector<std::string> v = { "state", "delta", "curvature", "traces", "corpus" };
+            return v;
+        }
+
+        const long long big = 1000000000000000LL;
+
+        void check_description(strict_object& b)
+        {
+            b.text("title", 120);
+            b.choice("objective", objectives());
+            {
+                strict_object a = b.object("architecture", 4);
+                a.token("id", 64);
+                a.hex("fingerprint", 32);
+                a.done();
+            }
+            if (b.has("teacher"))
+                b.token("teacher", 128);
+            {
+                strict_object r = b.object("requirements", 8);
+                r.integer("memory_mb", 0, 1 << 24);
+                r.boolean("gpu");
+                r.number("tokens_per_second", 0, 1e9);
+                r.done();
+            }
+            master_rules::from_json(b.raw("rules"), "body.rules");
+            {
+                strict_object q = b.object("quorum", 4);
+                q.integer("min_students", 1, 100000);
+                q.integer("round_seconds", 60, 30LL * 86400);
+                q.done();
+            }
+            b.integer("inner_steps", 1, 1000000);
+            // What a student needs of the settings of the session (session_settings of round.h): the codecs,
+            // the clipping norm, the pace of the curvature and the step lengths the students evaluate.
+            if (b.has("training"))
+            {
+                strict_object t = b.object("training", 8);
+                for (const char* name : { "uplink", "downlink" })
+                {
+                    strict_object c = t.object(name, 4);
+                    c.number("keep_fraction", 1e-9, 1);
+                    const long long bits = c.integer("bits", 4, 32);
+                    if (bits != 4 && bits != 8 && bits != 32)
+                        throw schema_error(std::string("body.training.") + name + ".bits: 4, 8 or 32 expected");
+                    c.done();
+                }
+                t.number("clip_norm", 0, 1e9);
+                t.integer("curvature_every", 1, 1000000);
+                numbers_member(t, "steps", 8, 0, 1000);
+                t.done();
+            }
+            // The conditions that end the session (stop_conditions of round.h).
+            if (b.has("stop"))
+            {
+                strict_object c = b.object("stop", 16);
+                c.integer("max_rounds", 0, 1000000000, 0);
+                c.number("max_days", 0, 3650, 0);
+                c.integer("max_local_steps", 0, 1LL << 50, 0);
+                c.integer("max_tokens", 0, 1LL << 60, 0);
+                c.number("tokens_per_step", 0, 1e9, 0);
+                c.number("target_loss", 0, 1e6, 0);
+                c.number("plateau_fraction", 0, 1, 0);
+                c.integer("plateau_rounds", 0, 100000, 0);
+                c.integer("rejected_rounds", 0, 100000, 0);
+                c.number("divergence_fraction", 0, 1000, 0);
+                c.integer("divergence_rounds", 0, 100000, 0);
+                c.number("empty_days", 0, 3650, 0);
+                c.number("quorum_days", 0, 3650, 0);
+                c.done();
+            }
+            b.choice("visibility", { "public", "organization" });
+            {
+                strict_object k = b.object("keys", 4);
+                base64_member(k, "sign", 256);
+                base64_member(k, "agree", 256);
+                k.done();
+            }
+            if (b.has("generation"))
+            {
+                strict_object g = b.object("generation", 4);
+                g.choice("profile", generation_profiles());
+                g.text("instructions", 1000, std::string());
+                g.done();
+            }
+            if (b.has("terms"))
+            {
+                const json& t = b.raw("terms");
+                if (!t.is_string() || t.as_string().size() > 4096 || !clean_text(t.as_string(), true))
+                    throw schema_error("body.terms: text of at most 4096 bytes expected");
+            }
+        }
+    }
+
+    bool known_message_type(const std::string& type, sender_role& role)
+    {
+        static const std::vector<std::string> master = { "description", "acceptance", "exclusion", "epoch", "round",
+            "decision", "state", "lease", "close", "dissolve" };
+        static const std::vector<std::string> student = { "subscribe", "update", "evaluation", "report",
+            "unsubscribe", "resync" };
+        for (const std::string& t : master)
+            if (t == type) { role = sender_role::master; return true; }
+        for (const std::string& t : student)
+            if (t == type) { role = sender_role::student; return true; }
+        return false;
+    }
+
+    void check_body(const std::string& type, const json& body)
+    {
+        strict_object b(body, "body", 32);
+        if (type == "description")
+            check_description(b);
+        else if (type == "acceptance")
+        {
+            // The content key of the epoch, and the position of the box of all from which to read.
+            b.hex("student", 16);
+            b.integer("epoch", 0, 1000000000);
+            base64_member(b, "key", 512);
+            if (b.has("after"))
+                b.integer("after", 0, 1LL << 62);
+        }
+        else if (type == "exclusion")
+        {
+            b.hex("student", 16);
+            b.choice("reason", end_reasons());
+        }
+        else if (type == "epoch")
+        {
+            // The content key of the next epoch, in the box of the member it is for.
+            b.integer("epoch", 0, 1000000000);
+            const json& keys = b.array("keys", 1);
+            for (size_t i = 0; i < keys.size(); ++i)
+            {
+                strict_object k(keys[i], "body.keys[" + std::to_string(i) + "]", 4);
+                k.hex("student", 16);
+                base64_member(k, "key", 512);
+                k.done();
+            }
+        }
+        else if (type == "round")
+        {
+            // Without a direction, the command to train; with one, the step lengths to evaluate.
+            b.integer("round", 0, 1000000000);
+            b.hex("digest", 8);
+            b.integer("inner_steps", 1, 1000000);
+            b.integer("deadline", 0, 1LL << 40);
+            if (b.has("direction"))
+            {
+                manifest_member(b, "direction");
+                numbers_member(b, "steps", 8, 0, 1000);
+                b.number("trust", 0, 1000);
+            }
+            // The cohort of the round, when it draws part of the members: the seed of the draw and the
+            // bound of the ranks drawn (53 bits); the pause between two polls of a member.
+            if (b.has("cohort"))
+            {
+                strict_object c = b.object("cohort", 4);
+                c.hex("seed", 8);
+                c.integer("below", 0, 1LL << 53);
+                c.done();
+            }
+            if (b.has("poll"))
+                b.integer("poll", 10, 86400);
+        }
+        else if (type == "decision")
+        {
+            // The step applied, 0 when the round is rejected, and the digest of the state reached.
+            b.integer("round", 0, 1000000000);
+            b.boolean("accepted");
+            b.number("step", 0, 1000);
+            b.number("trust", 0, 1000);
+            b.hex("digest", 8);
+            if (b.has("direction"))
+                manifest_member(b, "direction");
+        }
+        else if (type == "state")
+        {
+            b.integer("round", 0, 1000000000);
+            b.hex("digest", 8);
+            manifest_member(b, "object");
+        }
+        else if (type == "lease")
+        {
+            b.integer("until", 0, 1LL << 40);
+        }
+        else if (type == "close" || type == "dissolve" || type == "unsubscribe")
+        {
+            b.choice("reason", end_reasons());
+        }
+        else if (type == "subscribe")
+        {
+            base64_member(b, "sign", 256);
+            base64_member(b, "agree", 256);
+            {
+                strict_object h = b.object("hardware", 8);
+                h.integer("memory_mb", 0, 1 << 24);
+                h.integer("gpu_mb", 0, 1 << 24);
+                h.number("tokens_per_second", 0, 1e9);
+                h.done();
+            }
+            {
+                strict_object v = b.object("volumes", 4);
+                v.integer("documents", 0, big);
+                v.integer("tokens", 0, big);
+                v.done();
+            }
+            if (b.has("proof"))
+                b.hex("proof", 32);
+        }
+        else if (type == "update")
+        {
+            b.integer("round", 0, 1000000000);
+            b.hex("digest", 8);
+            // A student on the documents of its computer sends neither weight, loss nor curvature.
+            if (b.has("weight"))
+                b.number("weight", 0, 1e15);
+            if (b.has("loss"))
+                b.number("loss", 0, 1e30);
+            manifest_member(b, "delta");
+            if (b.has("curvature"))
+                manifest_member(b, "curvature");
+        }
+        else if (type == "evaluation")
+        {
+            // The losses of the candidates on the data of the master, or a vote for one of them.
+            b.integer("round", 0, 1000000000);
+            if (b.has("vote"))
+                b.integer("vote", 0, 8);
+            else
+                numbers_member(b, "losses", 9, 0, 1e30);
+        }
+        else if (type == "report")
+        {
+            b.integer("tokens", 0, big);
+            b.number("seconds", 0, 1e12);
+            b.integer("pauses", 0, big);
+            b.number("epsilon", 0, 1e6);
+            if (b.has("storage"))
+                b.choice("storage", std::vector<std::string>{"ok", "low", "full"});
+        }
+        else if (type == "resync")
+        {
+            b.integer("round", 0, 1000000000);
+        }
+        else
+            throw schema_error("unknown type of message: " + type);
+        b.done();
+    }
+
+    namespace
+    {
+        json envelope_json(const envelope& e)
+        {
+            json o = json::object();
+            o["v"] = ALBIREO_TRAINING_PROTOCOL;
+            o["session"] = e.session;
+            o["type"] = e.type;
+            o["epoch"] = e.epoch;
+            o["seq"] = e.seq;
+            o["from"] = e.from;
+            o["to"] = e.to;
+            o["time"] = e.time;
+            o["body"] = e.body;
+            return o;
+        }
+
+        envelope read_envelope(const json& value)
+        {
+            strict_object o(value, "", 16);
+            if (o.integer("v", 0, 1000) != ALBIREO_TRAINING_PROTOCOL)
+                throw schema_error("v: version of the protocol not supported");
+            envelope e;
+            e.session = o.hex("session", 16);
+            sender_role role;
+            e.type = o.token("type", 32, "_");
+            if (!known_message_type(e.type, role))
+                throw schema_error("type: unknown type of message");
+            e.epoch = o.integer("epoch", 0, 1000000000);
+            e.seq = o.integer("seq", 1, 1LL << 50);
+            e.from = o.hex("from", 16);
+            e.to = o.has("to") && value["to"].as_string() == "*" ? o.text("to", 1) : o.hex("to", 16);
+            e.time = o.integer("time", 0, 1LL << 40);
+            e.body = o.raw("body");
+            o.done();
+            check_body(e.type, e.body);
+            return e;
+        }
+    }
+
+    std::string sign_envelope(const envelope& e, const key_pair& signer)
+    {
+        check_body(e.type, e.body);
+        envelope copy = e;
+        copy.from = signer.key_id();
+        const std::string text = envelope_json(copy).dump();
+        if (text.size() > max_message_bytes)
+            throw schema_error("message of more than " + std::to_string(max_message_bytes) + " bytes");
+        // The envelope as it is read back must be the one signed.
+        read_envelope(parse_canonical(text, max_message_bytes, 12, 1 << 20));
+        const std::string sig = signer.sign(text);
+        std::string out = "ATS1";
+        put_u32(out, static_cast<uint32_t>(text.size()));
+        out += text;
+        put_u16(out, static_cast<uint32_t>(sig.size()));
+        out += sig;
+        return out;
+    }
+
+    namespace
+    {
+        bool split_signed(const std::string& blob, std::string& text, std::string& sig)
+        {
+            if (blob.size() < 10 || blob.compare(0, 4, "ATS1") != 0)
+                return false;
+            const size_t n = get_u32(blob, 4);
+            if (n > max_message_bytes || blob.size() < 8 + n + 2)
+                return false;
+            const size_t s = get_u16(blob, 8 + n);
+            if (s == 0 || blob.size() != 8 + n + 2 + s)
+                return false;
+            text = blob.substr(8, n);
+            sig = blob.substr(8 + n + 2, s);
+            return true;
+        }
+    }
+
+    std::string signer_of(const std::string& signed_blob)
+    {
+        std::string text, sig;
+        if (!split_signed(signed_blob, text, sig))
+            return std::string();
+        json v;
+        if (!json::parse(text, v, nullptr, 12, 1 << 20))
+            return std::string();
+        const std::string from = v["from"].as_string();
+        return from.size() == 32 ? from : std::string();
+    }
+
+    envelope open_signed(const std::string& signed_blob, const std::string& signer_public_der)
+    {
+        std::string text, sig;
+        if (!split_signed(signed_blob, text, sig))
+            throw schema_error("malformed signed message");
+        if (!verify(signer_public_der, text, sig))
+            throw schema_error("signature not valid");
+        envelope e = read_envelope(parse_canonical(text, max_message_bytes, 12, 1 << 20));
+        if (e.from != key_id_of(signer_public_der))
+            throw schema_error("message signed by another key than its sender");
+        return e;
+    }
+
+    namespace
+    {
+        // The public key that a member of the body names, read before any check of the signature,
+        // when it is the key the envelope names as its sender; empty otherwise.
+        std::string self_named_key(const std::string& signed_blob, const std::string& type,
+            const std::function<const json&(const json&)>& member)
+        {
+            std::string text, sig;
+            if (!split_signed(signed_blob, text, sig))
+                return std::string();
+            json v;
+            if (!json::parse(text, v, nullptr, 12, 1 << 20) || v["type"].as_string() != type)
+                return std::string();
+            const json& k = member(v["body"]);
+            if (!k.is_string() || k.as_string().size() > 400)
+                return std::string();
+            const std::string der = base64_decode(k.as_string());
+            if (der.empty() || der.size() > 256 || key_id_of(der) != v["from"].as_string())
+                return std::string();
+            return der;
+        }
+    }
+
+    std::string subscription_key_of(const std::string& signed_blob)
+    {
+        return self_named_key(signed_blob, "subscribe", [](const json& body) -> const json& { return body["sign"]; });
+    }
+
+    std::string membership_proof(const std::string& proof_key, const std::string& session,
+        const std::string& master_key_id, const std::string& student_key_id)
+    {
+        if (proof_key.size() != 32)
+            throw crypto_error("a proof key holds 32 bytes");
+        return to_hex(hmac_sha256(proof_key, "albireo-training membership\n" + session + "\n" + master_key_id + "\n" +
+            student_key_id));
+    }
+
+    std::string seal_description(const std::string& signed_blob, const std::string& description_key)
+    {
+        if (description_key.empty())
+            return signed_blob;
+        if (description_key.size() != 32)
+            throw crypto_error("a description key holds 32 bytes");
+        const std::string nonce = random_bytes(12);
+        return "ATD1" + nonce + aead_seal(description_key, nonce, "ATD1", signed_blob);
+    }
+
+    envelope open_description(const std::string& stored, const std::string& description_key,
+        const std::string& session)
+    {
+        if (stored.size() > max_message_bytes + 512)
+            throw schema_error("description of more than its bound");
+        std::string blob = stored;
+        if (!description_key.empty())
+        {
+            if (stored.size() < 4 + 12 + 16 || stored.compare(0, 4, "ATD1") != 0 ||
+                !aead_open(description_key, stored.substr(4, 12), "ATD1", stored.substr(16), blob))
+                throw schema_error("description that the key of the organization does not open");
+        }
+        const std::string der = self_named_key(blob, "description",
+            [](const json& body) -> const json& { return body["keys"]["sign"]; });
+        if (der.empty())
+            throw schema_error("description without the key that signs it");
+        envelope e = open_signed(blob, der);
+        if (e.type != "description")
+            throw schema_error("not a description");
+        if (e.session != session)
+            throw schema_error("description of another session");
+        return e;
+    }
+
+    std::string seal_for_session(const std::string& signed_blob, const std::string& session, long long epoch,
+        const std::string& content_key)
+    {
+        const std::string nonce = random_bytes(12);
+        std::string out = "ATE1";
+        put_u32(out, static_cast<uint32_t>(epoch));
+        out += nonce;
+        out += aead_seal(content_key, nonce, "ATE1\n" + session + "\n" + std::to_string(epoch), signed_blob);
+        return out;
+    }
+
+    std::string open_for_session(const std::string& sealed, const std::string& session,
+        const std::function<std::string(long long)>& key_of_epoch, long long& epoch)
+    {
+        if (sealed.size() < 4 + 4 + 12 + 16 || sealed.compare(0, 4, "ATE1") != 0 ||
+            sealed.size() > max_message_bytes + 512)
+            throw schema_error("malformed sealed message");
+        epoch = get_u32(sealed, 4);
+        const std::string key = key_of_epoch(epoch);
+        std::string plain;
+        if (key.size() != 32 || !aead_open(key, sealed.substr(8, 12), "ATE1\n" + session + "\n" +
+                std::to_string(epoch), sealed.substr(20), plain))
+            throw schema_error("sealed message that the keys of the session do not open");
+        return plain;
+    }
+
+    std::string seal_for_key(const std::string& signed_blob, const std::string& recipient_public_der,
+        const std::string& session)
+    {
+        return "ATK1" + wrap_for(recipient_public_der, signed_blob, "message\n" + session);
+    }
+
+    std::string open_for_key(const std::string& sealed, const key_pair& recipient, const std::string& session)
+    {
+        std::string plain;
+        if (sealed.size() < 4 || sealed.compare(0, 4, "ATK1") != 0 || sealed.size() > max_message_bytes + 1024 ||
+            !unwrap_with(recipient, sealed.substr(4), "message\n" + session, plain))
+            throw schema_error("sealed message that this key does not open");
+        return plain;
+    }
+
+    json object_manifest::to_json() const
+    {
+        json o = json::object();
+        o["object_id"] = object_id;
+        o["kind"] = kind;
+        o["size"] = size;
+        o["chunk_size"] = chunk_size;
+        json c = json::array();
+        for (const std::string& h : chunks)
+            c.push_back(h);
+        o["chunks"] = c;
+        if (!wrapped_key.empty())
+            o["key"] = wrapped_key;
+        return o;
+    }
+
+    object_manifest object_manifest::from_json(const json& value, long long max_size, const std::string& path)
+    {
+        strict_object o(value, path, 8);
+        object_manifest m;
+        m.object_id = o.hex("object_id", 16);
+        m.kind = o.choice("kind", object_kinds());
+        m.size = o.integer("size", 0, max_size);
+        m.chunk_size = o.integer("chunk_size", 1, static_cast<long long>(max_chunk_bytes));
+        const long long count = m.size == 0 ? 1 : (m.size + m.chunk_size - 1) / m.chunk_size;
+        if (count > 1000000)
+            throw schema_error(path + ": too many chunks");
+        const json& c = o.array("chunks", static_cast<size_t>(count));
+        if (static_cast<long long>(c.size()) != count)
+            throw schema_error(path + ".chunks: " + std::to_string(count) + " chunks expected");
+        for (size_t i = 0; i < c.size(); ++i)
+        {
+            const std::string& h = c[i].as_string();
+            bool ok = c[i].is_string() && h.size() == 64;
+            for (char ch : h)
+                ok = ok && ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+            if (!ok)
+                throw schema_error(path + ".chunks[" + std::to_string(i) + "]: SHA-256 expected");
+            m.chunks.push_back(h);
+        }
+        if (o.has("key"))
+            m.wrapped_key = o.token("key", 1024, "+/=");
+        o.done();
+        return m;
+    }
+
+    std::string object_key_for(const std::string& content_key, const std::string& object_id)
+    {
+        return hkdf_sha256(content_key, from_hex(object_id), "albireo-training object", 32);
+    }
+
+    namespace
+    {
+        std::string chunk_nonce(size_t i)
+        {
+            std::string n(8, '\0');
+            put_u32(n, static_cast<uint32_t>(i));
+            return n;
+        }
+
+        std::string chunk_aad(const std::string& id, size_t i, size_t count, long long size)
+        {
+            return "ATO1\n" + id + "\n" + std::to_string(i) + "\n" + std::to_string(count) + "\n" +
+                std::to_string(size);
+        }
+    }
+
+    sealed_object seal_object(const std::string& data, const std::string& kind, const std::string& object_id,
+        const std::string& key, size_t chunk_size)
+    {
+        if (chunk_size == 0 || chunk_size > max_chunk_bytes)
+            throw schema_error("chunk size out of its bounds");
+        sealed_object s;
+        s.manifest.object_id = object_id;
+        s.manifest.kind = kind;
+        s.manifest.size = static_cast<long long>(data.size());
+        s.manifest.chunk_size = static_cast<long long>(chunk_size);
+        const size_t count = data.empty() ? 1 : (data.size() + chunk_size - 1) / chunk_size;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const std::string part = data.substr(i * chunk_size, chunk_size);
+            const std::string sealed = aead_seal(key, chunk_nonce(i),
+                chunk_aad(object_id, i, count, s.manifest.size), part);
+            s.manifest.chunks.push_back(to_hex(sha256(sealed)));
+            s.chunks.push_back(sealed);
+        }
+        return s;
+    }
+
+    std::string open_object(const object_manifest& m, const std::vector<std::string>& chunks, const std::string& key)
+    {
+        if (chunks.size() != m.chunks.size())
+            throw schema_error("object: chunks missing");
+        // Nothing is reserved beyond what the chunks received can hold.
+        size_t received = 0;
+        for (const auto& c : chunks)
+            received += c.size();
+        if (received > static_cast<size_t>(m.size) + 16 * chunks.size())
+            throw schema_error("object: chunks larger than the size of the manifest");
+        std::string out;
+        out.reserve(std::min(received, static_cast<size_t>(m.size)));
+        for (size_t i = 0; i < chunks.size(); ++i)
+        {
+            if (chunks[i].size() > static_cast<size_t>(m.chunk_size) + 16 || to_hex(sha256(chunks[i])) != m.chunks[i])
+                throw schema_error("object: chunk " + std::to_string(i) + " differs from its manifest");
+            std::string part;
+            if (!aead_open(key, chunk_nonce(i), chunk_aad(m.object_id, i, chunks.size(), m.size), chunks[i], part))
+                throw schema_error("object: chunk " + std::to_string(i) + " that the key does not open");
+            const bool last = i + 1 == chunks.size();
+            if ((!last && static_cast<long long>(part.size()) != m.chunk_size) ||
+                static_cast<long long>(out.size() + part.size()) > m.size)
+                throw schema_error("object: chunk " + std::to_string(i) + " of an unexpected size");
+            out += part;
+        }
+        if (static_cast<long long>(out.size()) != m.size)
+            throw schema_error("object: size differs from its manifest");
+        return out;
+    }
+
+    std::string new_identifier()
+    {
+        return to_hex(random_bytes(16));
+    }
+
+}
+}

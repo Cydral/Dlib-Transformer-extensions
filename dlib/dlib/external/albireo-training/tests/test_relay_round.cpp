@@ -1,0 +1,259 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+/*
+    Checks a federated session through the relay of the website (relay/api/training/v1) running on a
+    server of PHP and MySQL:
+        test_relay_round <address of the relay>      e.g. http://127.0.0.1:8099/api/training/v1/
+    A master and three students, each an installation of its own with its token, meet in a session of
+    an organization that the lookup identifier of the organization finds and the public directory
+    does not list. The master names its session and publishes its description sealed with the key of
+    the organization; each student finds the session by the lookup identifier, opens the description,
+    subscribes with the proof of the organization and runs in a thread of its own, speaking to the
+    relay over HTTP only. An installation without the key of admission of the organization cannot join
+    the session on the relay. The session
+    trains a small form of Cygnus for five rounds; one student leaves after the second, and the relay
+    then refuses it the box of all. The two others end with the state of the master to the last bit,
+    an installation that is no member reads nothing, and once the master closes the session the relay
+    takes nothing more.
+*/
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <dlib/dnn.h>
+#include "../../albireo/host/crypto.h"
+#include "../core/http_relay.h"
+#include "../core/keys.h"
+#include "../core/round.h"
+#include "../core/wire.h"
+#include "small_student.h"
+
+using namespace albireo;
+using namespace albireo::training;
+using namespace test_support;
+
+namespace
+{
+    int failures = 0;
+
+    void check(bool ok, const std::string& what)
+    {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    }
+
+    long long seconds()
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
+        std::printf("usage: test_relay_round <address of the relay>\n");
+        return 2;
+    }
+    const std::string base = argv[1];
+    try
+    {
+        http_relay master_relay(base, to_hex(random_bytes(32)));
+        check(master_relay.register_installation().size() == 32, "the master registers its installation");
+        const organization_keys org = derive_organization_keys(random_bytes(32));
+
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 6;
+        settings.rounds = 5;
+        settings.round_seconds = std::getenv("TEST_RELAY_SHORT") ? 120 : 600;
+        settings.min_students = 2;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        // The master names its session, so that its description names it too, then creates it.
+        const std::string session = new_identifier();
+        master_engine master(master_relay, session, seed_model.layout(), initial, settings);
+        subscription_rules rules;
+        rules.proof_key = org.proof_key;
+        master.set_subscription_rules(rules);
+        session_description d;
+        d.title = "Session of the relay test";
+        check(master_relay.create_session("organization", org.lookup_id, master.description(d, org.description_key),
+            session, org.join_key) == session, "the master creates the session it names");
+        bool taken = false;
+        try
+        {
+            master_relay.create_session("organization", org.lookup_id, "another description", session, org.join_key);
+        }
+        catch (const relay_failure& f) { taken = f.status() == 409; }
+        check(taken, "a name already taken is refused");
+        bool listed = false;
+        for (const auto& entry : master_relay.directory())
+            listed = listed || entry.session == session;
+        check(!listed, "the public directory does not list the session of the organization");
+
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<http_relay>> relays;
+        std::vector<std::unique_ptr<student_engine>> students;
+        bool described = true, outsider_refused = false;
+        for (int k = 0; k < 5; ++k)
+        {
+            // Each student finds the session by the lookup identifier and reads the keys of the master.
+            relays.emplace_back(new http_relay(base, to_hex(random_bytes(32))));
+            relays.back()->register_installation();
+            std::string stored;
+            for (const auto& entry : relays.back()->directory(org.lookup_id))
+                if (entry.session == session)
+                    stored = entry.description;
+            const envelope desc = open_description(stored, org.description_key, session);
+            described = described && desc.session == session;
+            models.emplace_back(new cygnus_student(texts[k % 3], 11 + k));
+            students.emplace_back(new student_engine(*relays.back(), session,
+                base64_decode(desc.body["keys"]["sign"].as_string()),
+                base64_decode(desc.body["keys"]["agree"].as_string()),
+                *models.back(), settings, privacy, 5 + k));
+            // The fourth holds the keys of another organization: the relay does not let it join. The fifth
+            // joins, and its master excludes it during the session.
+            const organization_keys keys = k != 3 ? org : derive_organization_keys(random_bytes(32));
+            relays.back()->set_join_key(session, keys.join_key);
+            try
+            {
+                students.back()->subscribe(offer, keys.proof_key);
+            }
+            catch (const relay_failure& f)
+            {
+                if (k != 3)
+                    std::printf("     student %d: %s (%d %s)\n", k, f.what(), f.status(), f.code().c_str());
+                outsider_refused = outsider_refused || (k == 3 && f.status() == 403);
+            }
+        }
+        check(described, "every student finds the session and opens its description with the key of the organization");
+        check(outsider_refused, "an installation without the key of admission of the organization cannot join");
+
+        http_relay outsider(base, to_hex(random_bytes(32)));
+        outsider.register_installation();
+        bool refused = false;
+        try { outsider.collect(session, "all", 0); }
+        catch (const relay_failure& f) { refused = f.status() == 403; }
+        check(refused, "an installation that is no member reads nothing");
+
+        std::atomic<bool> done(false);
+        std::atomic<int> errors(0);
+        std::atomic<bool> leave(false), left(false);
+        std::vector<std::thread> threads;
+        // The fourth never joined: it does not run.
+        for (size_t k = 0; k < 5; ++k)
+        {
+            if (k == 3)
+                continue;
+            student_engine* engine = students[k].get();
+            const bool leaver = k == 1;
+            threads.emplace_back([engine, leaver, &done, &errors, &leave, &left] {
+                while (!done)
+                {
+                    try
+                    {
+                        if (leaver && leave && !left)
+                        {
+                            engine->unsubscribe("student_left");
+                            left = true;
+                        }
+                        if (!engine->step(seconds()))
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    catch (const std::exception&)
+                    {
+                        ++errors;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    }
+                }
+            });
+        }
+        const auto start = std::chrono::steady_clock::now();
+        bool excluded = false;
+        while (!master.finished() && std::chrono::steady_clock::now() - start < std::chrono::minutes(10))
+        {
+            try
+            {
+                if (master.history().size() >= 3)
+                    leave = true;
+                if (!excluded && master.history().size() >= 2)
+                    excluded = master.exclude(students[4]->key_id(), "harmful_updates");
+                if (!master.step(seconds()))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            catch (const std::exception& e)
+            {
+                std::printf("     master: %s\n", e.what());
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+        // The students take the last decision before they stop.
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        done = true;
+        for (auto& t : threads)
+            t.join();
+
+        for (size_t k = 0; k < 5; ++k)
+        {
+            if (k == 3)
+                continue;
+            std::printf("     student %zu: accepted %d, round %lld, stopped %d, %zu refusal(s)\n", k,
+                students[k]->accepted() ? 1 : 0, students[k]->round(), students[k]->stopped() ? 1 : 0,
+                students[k]->refusals().size());
+            for (size_t i = 0; i < students[k]->refusals().size() && i < 4; ++i)
+                std::printf("       %s\n", students[k]->refusals()[i].c_str());
+        }
+        for (size_t i = 0; i < master.refusals().size() && i < 6; ++i)
+            std::printf("     master refused: %s\n", master.refusals()[i].c_str());
+        size_t accepted = 0;
+        for (const round_record& r : master.history())
+        {
+            std::printf("     round %lld  loss %.4f  %s  step %.2f  updates %zu  evaluations %zu\n", r.round, r.loss,
+                r.accepted ? "accepted" : "rejected", r.step, r.updates, r.evaluations);
+            accepted += r.accepted ? 1 : 0;
+        }
+        check(master.finished() && accepted >= 3, "the session runs its rounds through the relay");
+        check(master.history().back().loss < master.history().front().loss, "the loss goes down");
+        check(!students[3]->accepted() && master.refusals().empty(), "the master never heard of the outsider");
+        check(students[0]->state() == master.state() && students[2]->state() == master.state(),
+            "the students that stay end with the state of the master, to the last bit");
+        check(left && students[1]->stopped() && master.members() == 2 && master.history().back().updates == 2,
+            "the student that leaves is no member any more");
+        refused = false;
+        try { relays[1]->collect(session, "all", 0); }
+        catch (const relay_failure& f) { refused = f.status() == 403; }
+        check(refused, "the relay refuses the box of all to the student that left");
+        check(excluded && students[4]->stopped() && students[4]->end_reason() == "harmful_updates",
+            "the student its master excludes reads its exclusion through the relay and stops");
+        refused = false;
+        try { relays[4]->collect(session, "all", 0); }
+        catch (const relay_failure& f) { refused = f.status() == 403; }
+        check(refused, "the relay refuses the box of all to the student excluded");
+        check(errors == 0, "no request of a student failed");
+
+        master_relay.close(session);
+        refused = false;
+        try { relays[0]->deposit(session, "master", "late"); }
+        catch (const relay_failure& f) { refused = f.status() == 410; }
+        check(refused && master_relay.describe(session).state == "closed", "a closed session takes nothing more");
+    }
+    catch (const std::exception& e)
+    {
+        check(false, std::string("unexpected exception: ") + e.what());
+    }
+    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}

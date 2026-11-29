@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <cctype>
+#include <set>
 #include <utility>
 #include <vector>
 #include "../error.h"
@@ -667,6 +669,217 @@ namespace dlib
         };
         std::vector<edit> edits_;
     };
+
+// ----------------------------------------------------------------------------------------
+
+    namespace html_text_impl
+    {
+        // The named character references of HTML 4 for Latin-1, in code point order from 160.
+        inline const char* const* latin1_entities()
+        {
+            static const char* const names[96] = {
+                "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
+                "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para",
+                "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest", "Agrave",
+                "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc",
+                "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc",
+                "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN",
+                "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave",
+                "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde", "ograve",
+                "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc", "uuml",
+                "yacute", "thorn", "yuml"};
+            return names;
+        }
+
+        inline unsigned long named_entity(const std::string& name)
+        {
+            static const std::map<std::string, unsigned long> table = [] {
+                std::map<std::string, unsigned long> m;
+                const char* const* latin1 = latin1_entities();
+                for (unsigned long i = 0; i < 96; ++i) m[latin1[i]] = 160 + i;
+                const std::pair<const char*, unsigned long> more[] = {
+                    {"OElig", 338}, {"oelig", 339}, {"Scaron", 352}, {"scaron", 353}, {"Yuml", 376},
+                    {"fnof", 402}, {"circ", 710}, {"tilde", 732}, {"ensp", 8194}, {"emsp", 8195},
+                    {"thinsp", 8201}, {"zwnj", 8204}, {"zwj", 8205}, {"lrm", 8206}, {"rlm", 8207},
+                    {"ndash", 8211}, {"mdash", 8212}, {"lsquo", 8216}, {"rsquo", 8217}, {"sbquo", 8218},
+                    {"ldquo", 8220}, {"rdquo", 8221}, {"bdquo", 8222}, {"dagger", 8224}, {"Dagger", 8225},
+                    {"bull", 8226}, {"hellip", 8230}, {"permil", 8240}, {"prime", 8242}, {"Prime", 8243},
+                    {"lsaquo", 8249}, {"rsaquo", 8250}, {"euro", 8364}, {"trade", 8482}, {"apos", 39}};
+                for (const auto& e : more) m[e.first] = e.second;
+                return m;
+            }();
+            const auto it = table.find(name);
+            return it == table.end() ? 0 : it->second;
+        }
+
+        inline void append_utf8(std::string& out, unsigned long cp)
+        {
+            if (cp < 0x80) out += static_cast<char>(cp);
+            else if (cp < 0x800)
+            {
+                out += static_cast<char>(0xC0 | (cp >> 6));
+                out += static_cast<char>(0x80 | (cp & 0x3F));
+            }
+            else
+            {
+                out += static_cast<char>(0xE0 | (cp >> 12));
+                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                out += static_cast<char>(0x80 | (cp & 0x3F));
+            }
+        }
+
+        // Decodes the named references of the table, then the predefined and numeric ones.
+        inline std::string html_unescape(const std::string& raw)
+        {
+            if (raw.find('&') == std::string::npos) return raw;
+            std::string out;
+            out.reserve(raw.size());
+            std::size_t i = 0;
+            while (i < raw.size())
+            {
+                if (raw[i] == '&')
+                {
+                    std::size_t j = i + 1;
+                    while (j < raw.size() && j - i <= 8 && std::isalnum(static_cast<unsigned char>(raw[j]))) ++j;
+                    if (j < raw.size() && raw[j] == ';' && j > i + 1)
+                    {
+                        const unsigned long cp = named_entity(raw.substr(i + 1, j - i - 1));
+                        if (cp)
+                        {
+                            append_utf8(out, cp);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                out += raw[i++];
+            }
+            return xml_unescape(out);
+        }
+
+        inline bool block_element(const std::string& name)
+        {
+            static const std::set<std::string> blocks = {
+                "address", "article", "aside", "blockquote", "body", "caption", "dd", "details", "dialog", "div",
+                "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+                "h6", "header", "hr", "html", "li", "main", "nav", "ol", "p", "pre", "section", "summary",
+                "table", "tbody", "tfoot", "thead", "tr", "ul"};
+            return blocks.count(name) != 0;
+        }
+
+        inline bool hidden_element(const std::string& name)
+        {
+            static const std::set<std::string> hidden = {
+                "head", "script", "style", "noscript", "template", "svg", "math", "iframe", "object", "select",
+                "canvas", "audio", "video"};
+            return hidden.count(name) != 0;
+        }
+
+        inline std::string lower_ascii(std::string s)
+        {
+            for (char& c : s)
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            return s;
+        }
+    }
+
+    inline std::vector<std::string> read_html_text(
+        const std::string& html
+    )
+    {
+        using namespace html_text_impl;
+        std::vector<std::string> out;
+        std::string current;
+        bool pending_space = false;
+        std::string hidden;            // the element whose content is hidden, "" when none
+        std::size_t hidden_depth = 0;  // nesting of that element
+        std::size_t pre_depth = 0;
+
+        auto flush = [&]() {
+            const char* blanks = " \t\r\n\f";
+            const std::size_t b = current.find_first_not_of(blanks);
+            if (b != std::string::npos)
+                out.push_back(current.substr(b, current.find_last_not_of(blanks) - b + 1));
+            current.clear();
+            pending_space = false;
+        };
+        auto add_text = [&](const std::string& text) {
+            if (pre_depth)
+            {
+                current += text;
+                return;
+            }
+            for (char c : text)
+            {
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')
+                {
+                    pending_space = true;
+                    continue;
+                }
+                if (pending_space && !current.empty() && current.back() != '\n' && current.back() != '\t')
+                    current += ' ';
+                pending_space = false;
+                current += c;
+            }
+        };
+
+        for (const auto& t : html_tokenize(html))
+        {
+            if (t.kind == xml_token::start_tag || t.kind == xml_token::end_tag || t.kind == xml_token::empty_tag)
+            {
+                const std::string name = lower_ascii(t.name);
+                if (!hidden.empty())
+                {
+                    if (name == hidden && t.kind == xml_token::start_tag) ++hidden_depth;
+                    else if (name == hidden && t.kind == xml_token::end_tag && --hidden_depth == 0) hidden.clear();
+                    else if (hidden == "head" && name == "body" && t.kind == xml_token::start_tag)
+                    {
+                        hidden.clear();
+                        hidden_depth = 0;
+                    }
+                    if (!hidden.empty() || name == "head") continue;
+                }
+                if (t.kind == xml_token::start_tag && hidden_element(name))
+                {
+                    hidden = name;
+                    hidden_depth = 1;
+                    continue;
+                }
+                if (name == "br")
+                {
+                    current += '\n';
+                    pending_space = false;
+                }
+                else if (name == "td" || name == "th")
+                {
+                    if (t.kind == xml_token::start_tag && !current.empty())
+                    {
+                        current += '\t';
+                        pending_space = false;
+                    }
+                }
+                else if (block_element(name))
+                {
+                    flush();
+                    if (name == "pre")
+                    {
+                        if (t.kind == xml_token::start_tag) ++pre_depth;
+                        else if (t.kind == xml_token::end_tag && pre_depth) --pre_depth;
+                    }
+                }
+            }
+            else if (t.kind == xml_token::text && hidden.empty())
+            {
+                add_text(html_unescape(html.substr(t.content_begin, t.content_end - t.content_begin)));
+            }
+            else if (t.kind == xml_token::cdata && hidden.empty())
+            {
+                add_text(html.substr(t.content_begin, t.content_end - t.content_begin));
+            }
+        }
+        flush();
+        return out;
+    }
 
 // ----------------------------------------------------------------------------------------
 

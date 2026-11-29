@@ -1,0 +1,192 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_CORPUS_H_
+#define ALBIREO_TRAINING_CORE_CORPUS_H_
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+#include "inventory.h"
+#include "journal.h"
+#include "policy.h"
+#include "workspace.h"
+
+/*
+    The corpus of a student (section 6, steps 2 to 7): the text of each admitted document is
+    read, its secrets removed, checked against the criteria of the frozen policy, pseudonymized
+    when the policy asks for it, and written in the corpus format of dlib (<<<doc>>>) as a file of
+    the workspace sealed under the data key of the session. Each document considered gets an
+    entry of the journal, sealed under the key of the journal and named by a keyed hash of its
+    path, so that a document changed, set aside or removed is followed from one inventory to the
+    next and the purge erases everything.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    struct extraction
+    {
+        std::string format;   // "docx", "pptx", "xlsx", "pdf", "html", "txt"
+        std::string text;     // one paragraph or one line of the document per line
+        std::string reason;   // "" when read; "format", "protected", "unreadable" or "empty"
+    };
+
+    /*!
+        ensures
+            - Reads the text of a document of family from its content: Office packages through
+              read_ooxml_text(), PDF through read_pdf_text() and layout_pdf_text() with the words
+              cut at the end of a line joined again, HTML through read_html_text(), and text,
+              Markdown, data and code in UTF-8, UTF-16 or Windows-1252.
+            - The content decides the reader: a content that does not match the family gives the
+              reason "format"; a password protected or encrypted document gives "protected".
+            - Never throws.
+    !*/
+    extraction extract_text(const std::string& bytes, const std::string& family);
+
+    struct text_verdict
+    {
+        std::string reason;          // "" kept; "length", "letters", "repetition" or "language"
+        std::string language;        // ISO 639-1 code, "" when undetermined
+        size_t secrets = 0;          // secrets removed from the text
+        long long characters = 0;
+        double letter_share = 0;
+        double repetition = 0;       // the larger of the repeated lines and word sequences
+    };
+
+    /*!
+        ensures
+            - Removes from text the secrets find_secrets() reports, then checks the text against
+              the length, the share of letters, the repetition and the languages of policy.
+    !*/
+    text_verdict filter_text(std::string& text, const effective_policy& policy);
+
+    // The fingerprint of a text for the detection of duplicates: SHA-256 of its words in lower case.
+    std::string text_fingerprint(const std::string& text);
+
+    /*!
+        ensures
+            - seal_corpus_document() returns "ATC1", a random nonce and the AES-256-GCM seal of the
+              document written in the corpus format, with "ATC1\n" + session + "\n" + id as
+              associated data.
+            - open_corpus_document() returns false when sealed was not sealed so.
+    !*/
+    std::string seal_corpus_document(const std::string& data_key, const std::string& session,
+        const std::string& id, const std::string& text);
+    bool open_corpus_document(const std::string& data_key, const std::string& session, const std::string& id,
+        const std::string& sealed, std::string& text);
+
+    struct document_entry
+    {
+        std::string path;
+        uint64_t size = 0;
+        int64_t modified = 0;
+        std::string decision;       // "used" or "excluded"
+        std::string reason;         // the reason of an exclusion
+        std::string origin;         // "computer", or "import" for the import folder of the user
+        std::string language;
+        std::string fingerprint;
+        long long characters = 0;
+        size_t secrets = 0;
+        std::string writer;         // what pseudonymized the text (the corpus of Pseudalis), "" for none
+        json to_json() const;
+        static document_entry from_json(const json& value);
+    };
+
+    class corpus_builder
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The corpus of one session on this computer. update() takes one inventory: a
+                document new or changed since the last one is read and decided, one unchanged
+                keeps its decision, and one gone or no longer admitted leaves the corpus. A
+                document keeps its decision while its size and date stay the same, so that an
+                inventory reads only what changed. The corpus holds at most its share of the
+                workspace, so that the models and the exchanges keep their room: a document beyond
+                it, or beyond the budget of the workspace, is set aside with the reason "budget"
+                and read again at the next inventory, as one set aside while Pseudalis was away.
+                A document that another writer pseudonymized is read again too: the fictive values
+                of a corpus of Pseudalis made again differ from those of the former one.
+        !*/
+    public:
+        // Reads the content of an admitted file: the collector in production.
+        using reader = std::function<extraction(const file_facts&)>;
+        /*
+            Pseudonymizes the text of a document in place, the document named by the keyed hash of its
+            path (document_id()), and gives in writer what wrote it; false when Pseudalis is absent,
+            busy or fails.
+        */
+        using pseudonymizer = std::function<bool(std::string& text, const std::string& document,
+            std::string& writer)>;
+        // Whether the pseudonymizer works now: a document to pseudonymize waits unread while it does not.
+        using readiness = std::function<bool()>;
+
+        struct counts
+        {
+            size_t used = 0;          // in the corpus after the inventory
+            size_t added = 0;         // read and kept by this inventory
+            size_t excluded = 0;      // considered and set aside by this inventory
+            size_t unchanged = 0;
+            size_t removed = 0;       // left the corpus
+            std::map<std::string, size_t> reasons;
+        };
+
+        // Visits the files of an inventory: walk_inventory() in process, a collector in production.
+        using visitor = std::function<bool(const file_facts&, const std::string& reason)>;
+        using walker = std::function<void(const visitor&)>;
+
+        corpus_builder(journal& j, workspace& ws, const std::string& session, const std::string& data_key,
+            const std::string& journal_key, const effective_policy& policy);
+
+        /*!
+            ensures
+                - Takes one inventory (see above). writer names the current writer of the
+                  pseudonymized texts, "" for any: a document of the corpus whose text another
+                  writer pseudonymized is read again. While ready answers false, a document to
+                  pseudonymize is set aside unread (pseudonymization), and read at a later
+                  inventory.
+        !*/
+        counts update(const walker& walk, int64_t now, const reader& read, const pseudonymizer& pseudo,
+            const std::string& writer = std::string(), const readiness& ready = readiness());
+        counts update(const inventory_scope& scope, int64_t now, const reader& read, const pseudonymizer& pseudo,
+            const std::string& writer = std::string(), const readiness& ready = readiness());
+
+        const effective_policy& policy() const { return policy_; }
+        // The bytes of the workspace the corpus may hold, 0 for the budget of the workspace alone.
+        void set_share(long long bytes) { share_ = bytes; }
+        long long share() const { return share_; }
+
+        // The entries of the documents the session considered, unsealed.
+        std::vector<document_entry> entries();
+
+        // The workspace paths of the documents of the corpus.
+        std::vector<std::string> corpus_files();
+
+        std::string document_id(const std::string& path) const;
+        std::string corpus_path(const std::string& id) const;
+
+    private:
+        std::string seal_entry(const std::string& id, const document_entry& e) const;
+        bool open_entry(const std::string& id, const std::string& sealed, document_entry& e) const;
+        void record(const std::string& id, const document_entry& e, int64_t now);
+        void drop(const std::string& id, bool in_corpus);
+
+        journal& j_;
+        workspace& ws_;
+        std::string session_;
+        std::string data_key_;
+        std::string entry_key_;
+        std::string id_key_;
+        effective_policy policy_;
+        long long share_ = 0;
+    };
+
+    // The documents of a sealed corpus file, as read_document_corpus() gives them.
+    std::vector<std::string> corpus_documents(const std::string& data_key, const std::string& session,
+        const std::string& id, const std::string& sealed);
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_CORPUS_H_

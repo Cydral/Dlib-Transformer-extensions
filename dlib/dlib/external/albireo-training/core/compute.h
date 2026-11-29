@@ -1,0 +1,199 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_COMPUTE_H_
+#define ALBIREO_TRAINING_CORE_COMPUTE_H_
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+#include <dlib/uintn.h>
+
+#include "channel.h"
+#include "model.h"
+
+/*
+    The training of a session split between the service, which holds the keys and talks with the
+    relay, and the worker, which computes without network: the student engine of the service
+    trains a remote_trainable, whose calls become requests on the pipe of the worker, and the
+    worker answers them with a compute_session.
+
+    A request is a frame of canonical JSON with a type and an identifier, followed by the data
+    frames it announces ("frames"); its answer is a frame "done" or "failed" with the same
+    identifier, followed by the data frames it announces. A data frame holds at most
+    data_frame_bytes bytes of a text, of a tokenizer or of a vector of floats in the order of
+    memory, both ends running on the same computer.
+
+        tokenizer   "kind": "bytes", each byte of the text a token, for the architectures of 256
+                    tokens, or "bpe" with the frames of a dlib::bpe_tokenizer that the master of
+                    the session serialized; a new tokenizer forgets the documents kept;
+        text        the frames of a document of the corpus, pseudonymized already: the worker
+                    tokenizes it and keeps its tokens, and the answer gives the tokens kept;
+        load        the architecture and the training options: the worker builds the trainable on
+                    the documents kept, then forgets them; the answer gives the shapes of the
+                    blocks of the layout and the tokens of a step;
+        set         the parameters ("count" floats);
+        get         the parameters, in the frames of the answer;
+        train       "steps" steps, the squares of the gradients added at the steps whose index is
+                    a multiple of "curvature_every" when "squares" is true; the answer gives the
+                    loss of the last step and, with "squares", the squares in its frames;
+        evaluate    the held-out loss;
+        unload      forgets the trainable, the documents and the tokenizer.
+    A loss that is not finite is left out of its answer. A step, a load or an evaluation starts
+    only while the service lets the worker compute ("run", "pause"), and {"type":"cancel","id":n}
+    makes the worker answer the request n "failed" before its next step.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    // A failure of the worker: transient() when it ended, its pipe broke or the request was cancelled,
+    // so that the engine reads its message again once a worker computes anew.
+    class worker_failure : public unavailable
+    {
+    public:
+        explicit worker_failure(const std::string& what) : unavailable(what) {}
+    };
+
+    // The data frames that hold n bytes, and the bytes cut into them.
+    size_t frames_for(size_t n);
+    std::vector<std::string> split_data(const char* data, size_t n);
+
+    class worker_client
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The service end of the requests of a session. request() writes a request through
+                the sender given, which writes all its frames on the pipe of the worker in one
+                go, under the lock the writers of that pipe share, and waits for the answer that
+                the reader of the pipe hands over with deliver(). One request is in progress at
+                a time; the object is safe to share between the thread that asks and the one
+                that reads.
+        !*/
+    public:
+        using sender = std::function<bool(const std::vector<std::string>& frames)>;
+        explicit worker_client(sender send);
+
+        // Hands over an answer and its data frames; false when no request waits for it.
+        bool deliver(const json& answer, std::vector<std::string> data);
+
+        // Fails the request in progress and every later one until reset(): the worker ended or
+        // the session stops. The request in progress gets a cancellation through the sender, so
+        // that a worker still running stops it: the caller holds no lock that the sender takes.
+        void abandon(const std::string& why);
+        void reset();
+
+        // Sends {"type":"cancel"} for the request in progress, if any.
+        void cancel();
+
+        /*!
+            ensures
+                - Sends head, given its type and its other members, with an identifier and the
+                  number of data frames, then data; waits for the answer and returns it, its data
+                  frames moved into answer_data when it is given.
+                - Throws worker_failure on an answer "failed", when the frames cannot be written
+                  and once abandoned.
+        !*/
+        json request(json head, const std::vector<std::string>& data = std::vector<std::string>(),
+            std::vector<std::string>* answer_data = nullptr);
+
+    private:
+        sender send_;
+        std::mutex m_;
+        std::condition_variable cv_;
+        long long next_id_ = 1;
+        long long waiting_ = 0;
+        bool answered_ = false;
+        json answer_;
+        std::vector<std::string> answer_data_;
+        std::string abandoned_;                // why, until reset()
+        std::string last_abandon_;
+        unsigned long abandons_ = 0;           // abandon() calls so far
+    };
+
+    // The tokenizer of the session ("bytes" or "bpe"), then each document of the corpus; send_text()
+    // returns the tokens the worker keeps.
+    void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized);
+    long long send_text(worker_client& client, const std::string& text);
+
+    class remote_trainable : public trainable
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                A trainable that the worker computes: the constructor has it built on the
+                documents sent so far. The object remembers a digest of 128 bits of the parameters
+                the worker holds once it sent or read them, which spares a second copy of the
+                model, and does not send the same ones again. Every call throws worker_failure
+                when the worker fails or the client is abandoned.
+        !*/
+    public:
+        remote_trainable(worker_client& client, const std::string& architecture_id, const training_options& options);
+
+        dlib::parameter_layout layout() override { return layout_; }
+        void get_parameters(std::vector<float>& out) override;
+        void set_parameters(const std::vector<float>& in) override;
+        double train_step(std::vector<float>* squares) override;
+        double train_steps(long long count, long long curvature_every, std::vector<float>* squares) override;
+        double evaluation_loss() override;
+        double tokens_per_step() override { return tokens_per_step_; }
+
+    private:
+        std::vector<float> read_vector(const json& answer, std::vector<std::string>& data) const;
+
+        worker_client& client_;
+        dlib::parameter_layout layout_;
+        double tokens_per_step_ = 0;
+        std::pair<dlib::uint64, dlib::uint64> held_;   // the digest of the parameters the worker holds
+        dlib::uint64 seed_ = 0;                        // of that digest, drawn by the object
+        bool known_ = false;
+    };
+
+    class compute_session
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The worker end of the requests of a session. handle() computes one request and
+                returns the frames of its answer; may_compute() is called before each load, step
+                and evaluation, waits while the service holds the worker paused, and returns
+                false when the request is to be abandoned.
+        !*/
+    public:
+        compute_session();
+        ~compute_session();
+
+        // The data frames a request announces; throws schema_error for a request out of the
+        // protocol, after which the worker ends.
+        static size_t announced_frames(const json& request);
+
+        // Throws schema_error for a request out of the protocol.
+        std::vector<std::string> handle(const json& request, const std::vector<std::string>& data,
+            const std::function<bool()>& may_compute);
+
+        /*!
+            ensures
+                - Returns the answer "failed" to a request received while another one is computed,
+                  which its client may send again once the worker is free: a request abandoned by
+                  its client goes on until its next pause.
+                - Throws schema_error for a request without a valid identifier.
+        !*/
+        static std::vector<std::string> busy(const json& request);
+
+        // The steps trained so far, readable from another thread.
+        unsigned long long steps() const { return steps_; }
+
+    private:
+        struct state;
+        std::unique_ptr<state> s_;
+        std::atomic<unsigned long long> steps_;
+    };
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_COMPUTE_H_

@@ -1519,6 +1519,45 @@ namespace
             DLIB_TEST_MSG(std::abs(num - grad[i]) <= 0.02 * std::abs(grad[i]) + 1e-3, num << " " << grad[i]);
         }
 
+        /* Weights kept at rest, which each product reads when it needs them, give the loss and
+           the gradients of the weights held in single precision: exactly for a container of
+           floats, and for a container of 8-bit blocks those of its weights dequantized once. */
+        {
+            auto gradients_of = [&](gguf_reader& source, bool at_rest, double& value)
+            {
+                runtime_transformer r;
+                r.set_quantized_at_rest(at_rest);
+                r.load(source, detect_model(source), opt);
+                DLIB_TEST(r.quantized_at_rest() == at_rest);
+                DLIB_TEST(r.configure_adapters(plan, 3) == 14);
+                std::copy(base.begin(), base.end(), r.adapter_parameters().host());
+                long s = 0;
+                r.zero_adapter_gradients();
+                value = r.accumulate_adapter_gradients(tokens, targets, s);
+                DLIB_TEST(s == 6);
+                return std::vector<float>(r.adapter_gradients().begin(), r.adapter_gradients().end());
+            };
+            double resident_loss = 0, rest_loss = 0;
+            const std::vector<float> resident_grad = gradients_of(g, false, resident_loss);
+            const std::vector<float> rest_grad = gradients_of(g, true, rest_loss);
+            DLIB_TEST(resident_loss == loss && rest_loss == loss);
+            DLIB_TEST(resident_grad == grad && rest_grad == grad);
+
+            gguf_writer wq;
+            export_gguf_weights(net, spec, wq, ggml_type::Q8_0);
+            std::ostringstream qout;
+            wq.write(qout);
+            const std::string qbytes = qout.str();
+            gguf_reader gq(qbytes.data(), qbytes.size());
+            DLIB_TEST(gq.find_tensor("blk.0.attn_q.weight")->type == ggml_type::Q8_0);
+            double q_resident_loss = 0, q_rest_loss = 0;
+            const std::vector<float> q_resident = gradients_of(gq, false, q_resident_loss);
+            const std::vector<float> q_rest = gradients_of(gq, true, q_rest_loss);
+            DLIB_TEST(q_rest_loss == q_resident_loss && q_rest == q_resident);
+            // The 8-bit weights move the loss a little, and only a little.
+            DLIB_TEST_MSG(std::abs(q_rest_loss - loss) < 0.05 * loss, q_rest_loss << " " << loss);
+        }
+
         // The merged container and the merge in place compute the adapted model.
         const tensor& adapted = rt.forward_prefill(tokens);
         const std::vector<float> with(adapted.begin(), adapted.end());

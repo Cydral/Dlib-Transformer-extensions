@@ -1424,6 +1424,9 @@ namespace dlib
                 The layer itself has no direct trainable parameters (get_layer_params()
                 returns an empty tensor); use internal_parameters() for the total count
                 or active_parameters() for the inference-time count (top-k experts + gate).
+                Every expert holds its parameters from the first forward pass on, routed
+                or not, so that get_parameter_vector() gives one layout from then on; after
+                a backward pass, the experts the batch did not route hold gradients of zero.
 
                 IMPORTANT: Both GATE_NET and EXPERT_NET definitions must use
                 tag10<input_tensor> as their base layer instead of raw input_tensor.
@@ -1535,7 +1538,8 @@ namespace dlib
         /*!
             ensures
                 - If experts vector is empty:
-                    * Creates n_experts_ instances of EXPERT_NET
+                    * Creates n_experts_ instances of EXPERT_NET, whose parameters the first
+                      forward pass allocates
                     * Initializes expert_usage vector with zeros
                     * Sets solvers_initialized_ = false
                 - Called automatically by Dlib during first forward pass
@@ -1556,6 +1560,10 @@ namespace dlib
                     * Applies numerically stable softmax
                     * Selects top-k experts with capacity overflow handling
                     * Renormalizes selected weights to sum to 1
+                - On the first forward pass of a non-empty batch (after construction,
+                  copy or deserialization), every expert without parameters runs once on
+                  the first sample: all n_experts experts hold their parameters from then
+                  on, so memory grows with n_experts and not with top_k
                 - Gathers samples per expert, runs batched expert forward
                 - Scatters weighted expert outputs: output[n] += w * expert(x[n])
                 - #output has same dimensions as sub.get_output()

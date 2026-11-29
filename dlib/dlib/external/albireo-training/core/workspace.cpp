@@ -1,0 +1,757 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+
+#include "workspace.h"
+
+#include <algorithm>
+#include <set>
+
+#include "../../albireo/common/platform.h"
+#include "../../albireo/host/crypto.h"
+#include "keys.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace albireo
+{
+namespace training
+{
+
+    const std::vector<std::string>& workspace_folders()
+    {
+        static const std::vector<std::string> v = { "corpus", "tokens", "models", "traces", "exchange", "logs" };
+        return v;
+    }
+
+    namespace
+    {
+        const char* const marker_name = ".albireo-training";
+
+        std::vector<std::string> split(const std::string& path)
+        {
+            std::vector<std::string> out;
+            size_t start = 0;
+            for (;;)
+            {
+                const size_t slash = path.find('/', start);
+                out.push_back(path.substr(start, slash == std::string::npos ? std::string::npos : slash - start));
+                if (slash == std::string::npos)
+                    return out;
+                start = slash + 1;
+            }
+        }
+
+        bool valid_name(const std::string& n)
+        {
+            if (n.empty() || n.size() > 128 || n[0] == '.')
+                return false;
+            for (char c : n)
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                        c == '-' || c == '_'))
+                    return false;
+            return true;
+        }
+
+        bool valid_session(const std::string& s)
+        {
+            if (s.size() != 32)
+                return false;
+            for (char c : s)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                    return false;
+            return true;
+        }
+    }
+
+    bool valid_relative_path(const std::string& path)
+    {
+        const std::vector<std::string> parts = split(path);
+        if (parts.size() < 2 || parts.size() > 8)
+            return false;
+        const std::vector<std::string>& top = workspace_folders();
+        if (std::find(top.begin(), top.end(), parts[0]) == top.end())
+            return false;
+        for (const std::string& p : parts)
+            if (!valid_name(p))
+                return false;
+        return true;
+    }
+
+#if defined(_WIN32)
+
+    // ---------------------------------------------------------------------------------------
+    // Windows: every name is opened with FILE_FLAG_OPEN_REPARSE_POINT, refused when it is a
+    // reparse point, and the final path of what was opened must lie under the workspace.
+    // ---------------------------------------------------------------------------------------
+
+    namespace
+    {
+        struct handle
+        {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            handle() {}
+            explicit handle(HANDLE v) : h(v) {}
+            ~handle() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+            handle(const handle&) = delete;
+            handle& operator=(const handle&) = delete;
+            bool ok() const { return h != INVALID_HANDLE_VALUE; }
+        };
+
+        std::wstring final_of(HANDLE h)
+        {
+            wchar_t buf[4096];
+            const DWORD n = GetFinalPathNameByHandleW(h, buf, 4096, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (n == 0 || n >= 4096)
+                return std::wstring();
+            return std::wstring(buf, n);
+        }
+
+        bool is_reparse(HANDLE h, bool& directory)
+        {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(h, &info))
+                return true;
+            directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            return (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        }
+
+        HANDLE open_dir(const std::wstring& path)
+        {
+            return CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        }
+
+        // The full path of the folders of parts but the last, each checked; create makes the missing ones.
+        bool walk(const std::wstring& root, const std::wstring& root_final, const std::vector<std::string>& parts,
+            bool create, std::vector<std::unique_ptr<handle>>& held, std::wstring& dir)
+        {
+            dir = root;
+            for (size_t i = 0; i + 1 < parts.size(); ++i)
+            {
+                dir += L"\\" + widen(parts[i]);
+                std::unique_ptr<handle> h(new handle(open_dir(dir)));
+                if (!h->ok() && create && GetLastError() == ERROR_FILE_NOT_FOUND)
+                {
+                    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+                        return false;
+                    h.reset(new handle(open_dir(dir)));
+                }
+                bool directory = false;
+                if (!h->ok() || is_reparse(h->h, directory) || !directory)
+                    return false;
+                const std::wstring f = final_of(h->h);
+                if (f.size() <= root_final.size() || f.compare(0, root_final.size(), root_final) != 0 ||
+                    f[root_final.size()] != L'\\')
+                    return false;
+                held.push_back(std::move(h));
+            }
+            return true;
+        }
+
+        enum class removal { removed, missing, refused };
+
+        removal remove_by_handle(const std::wstring& path, const std::wstring& root_final, bool folder)
+        {
+            handle h(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | (folder ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr));
+            if (!h.ok())
+            {
+                const DWORD e = GetLastError();
+                return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? removal::missing : removal::refused;
+            }
+            bool directory = false;
+            if (is_reparse(h.h, directory) || directory != folder)
+                return removal::refused;
+            const std::wstring f = final_of(h.h);
+            if (f.size() <= root_final.size() || f.compare(0, root_final.size(), root_final) != 0 ||
+                f[root_final.size()] != L'\\')
+                return removal::refused;
+            FILE_DISPOSITION_INFO d;
+            d.DeleteFile = TRUE;
+            return SetFileInformationByHandle(h.h, FileDispositionInfo, &d, sizeof(d)) ? removal::removed
+                : removal::refused;
+        }
+
+        std::vector<std::string> names_in(const std::wstring& dir)
+        {
+            std::vector<std::string> out;
+            WIN32_FIND_DATAW fd;
+            HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            if (f == INVALID_HANDLE_VALUE)
+                return out;
+            do
+            {
+                const std::wstring n = fd.cFileName;
+                if (n != L"." && n != L"..")
+                    out.push_back(narrow(n));
+            } while (FindNextFileW(f, &fd));
+            FindClose(f);
+            return out;
+        }
+
+        // dir and the folders under it, parents before children, links and junctions not entered.
+        void folders_under(const std::wstring& dir, std::vector<std::wstring>& out, size_t depth = 0)
+        {
+            const DWORD a = GetFileAttributesW(dir.c_str());
+            if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT))
+                return;
+            out.push_back(dir);
+            if (depth >= 8)
+                return;
+            for (const std::string& n : names_in(dir))
+                folders_under(dir + L"\\" + widen(n), out, depth + 1);
+        }
+
+        std::wstring root_final_of(long long root_handle)
+        {
+            return final_of(reinterpret_cast<HANDLE>(root_handle));
+        }
+    }
+
+    void workspace::create(const std::string& root, const std::string& installation_id)
+    {
+        const std::wstring w = widen(root);
+        if (!CreateDirectoryW(w.c_str(), nullptr))
+        {
+            if (GetLastError() != ERROR_ALREADY_EXISTS)
+                throw workspace_error("the workspace cannot be created: " + root);
+            handle h(open_dir(w));
+            bool directory = false;
+            if (!h.ok() || is_reparse(h.h, directory) || !directory || !names_in(w).empty())
+                throw workspace_error("the workspace must be a new or empty folder: " + root);
+        }
+        handle f(CreateFileW((w + L"\\" + widen(marker_name)).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        const std::string text = installation_id + "\n";
+        DWORD written = 0;
+        if (!f.ok() || !WriteFile(f.h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
+            written != text.size() || !FlushFileBuffers(f.h))
+            throw workspace_error("the marker of the workspace cannot be written");
+    }
+
+    workspace::workspace(const std::string& root, const std::string& installation_id, journal& j, long long budget)
+        : root_(root), j_(j), budget_(budget)
+    {
+        HANDLE h = open_dir(widen(root));
+        bool directory = false;
+        if (h == INVALID_HANDLE_VALUE || is_reparse(h, directory) || !directory)
+        {
+            if (h != INVALID_HANDLE_VALUE)
+                CloseHandle(h);
+            throw workspace_error("no workspace at " + root);
+        }
+        root_handle_ = reinterpret_cast<long long>(h);
+        handle m(CreateFileW((widen(root) + L"\\" + widen(marker_name)).c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        char buf[128];
+        DWORD n = 0;
+        if (!m.ok() || !ReadFile(m.h, buf, sizeof(buf), &n, nullptr) ||
+            std::string(buf, n) != installation_id + "\n")
+        {
+            CloseHandle(h);
+            throw workspace_error("the folder " + root + " is no workspace of this installation");
+        }
+    }
+
+    workspace::~workspace()
+    {
+        if (root_handle_ != -1)
+            CloseHandle(reinterpret_cast<HANDLE>(root_handle_));
+    }
+
+    void workspace::write_file(const std::string& session, const std::string& path, const std::string& data)
+    {
+        if (!valid_relative_path(path) || !valid_session(session) || split(path).size() < 3 ||
+            split(path)[1] != session)
+            throw workspace_error("invalid path in the workspace: " + path);
+        if (j_.registered_bytes() + static_cast<long long>(data.size()) > budget_)
+            throw workspace_error("the budget of the workspace cannot hold " + path);
+        const std::vector<std::string> parts = split(path);
+        const std::string temp = path + ".part-" + to_hex(random_bytes(4));
+        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()));
+        const std::wstring root_final = root_final_of(root_handle_);
+        std::vector<std::unique_ptr<handle>> held;
+        std::wstring dir;
+        if (!walk(widen(root_), root_final, parts, true, held, dir))
+            throw workspace_error("the folders of " + path + " cannot be made within the workspace");
+        const std::wstring tw = dir + L"\\" + widen(split(temp).back());
+        const std::wstring fw = dir + L"\\" + widen(parts.back());
+        {
+            handle f(CreateFileW(tw.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            size_t done = 0;
+            while (f.ok() && done < data.size())
+            {
+                DWORD w = 0;
+                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - done, 1 << 24));
+                if (!WriteFile(f.h, data.data() + done, chunk, &w, nullptr) || w == 0)
+                    break;
+                done += w;
+            }
+            if (!f.ok() || done != data.size() || !FlushFileBuffers(f.h))
+                throw workspace_error("the file " + path + " cannot be written");
+        }
+        // Without MOVEFILE_REPLACE_EXISTING the final name is never replaced; on a failure the entry
+        // goes, so that no purge removes a file this workspace did not write.
+        if (!MoveFileExW(tw.c_str(), fw.c_str(), MOVEFILE_WRITE_THROUGH))
+        {
+            DeleteFileW(tw.c_str());
+            j_.forget_file(id);
+            throw workspace_error("the file " + path + " cannot take its name");
+        }
+        j_.complete_file(id, static_cast<long long>(data.size()), sha256_hex(data));
+    }
+
+    std::string workspace::read_file(const std::string& path, long long max_bytes)
+    {
+        file_entry e;
+        if (!valid_relative_path(path) || !j_.find_file(path, e) || !e.complete || e.size > max_bytes)
+            throw workspace_error("no complete file " + path + " in the registry");
+        const std::wstring root_final = root_final_of(root_handle_);
+        std::vector<std::unique_ptr<handle>> held;
+        std::wstring dir;
+        const std::vector<std::string> parts = split(path);
+        if (!walk(widen(root_), root_final, parts, false, held, dir))
+            throw workspace_error("the file " + path + " cannot be reached within the workspace");
+        handle f(CreateFileW((dir + L"\\" + widen(parts.back())).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        bool directory = false;
+        if (!f.ok() || is_reparse(f.h, directory) || directory)
+            throw workspace_error("the file " + path + " cannot be opened");
+        std::string data(static_cast<size_t>(e.size), '\0');
+        size_t done = 0;
+        while (done < data.size())
+        {
+            DWORD r = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size() - done, 1 << 24));
+            if (!ReadFile(f.h, &data[done], chunk, &r, nullptr) || r == 0)
+                break;
+            done += r;
+        }
+        if (done != data.size() || sha256_hex(data) != e.sha256)
+            throw workspace_error("the file " + path + " differs from its entry");
+        return data;
+    }
+
+    namespace
+    {
+        removal remove_relative(const std::string& root, const std::wstring& root_final, const std::string& path)
+        {
+            const std::vector<std::string> parts = split(path);
+            std::vector<std::unique_ptr<handle>> held;
+            std::wstring dir;
+            if (!walk(widen(root), root_final, parts, false, held, dir))
+            {
+                // A missing folder on the way means a missing file; anything else is refused.
+                const DWORD e = GetLastError();
+                return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? removal::missing : removal::refused;
+            }
+            return remove_by_handle(dir + L"\\" + widen(parts.back()), root_final, false);
+        }
+    }
+
+    void workspace::remove_file(const std::string& path)
+    {
+        file_entry e;
+        if (!j_.find_file(path, e))
+            throw workspace_error("no file " + path + " in the registry");
+        if (!valid_relative_path(e.path) || !valid_relative_path(e.temp))
+            throw workspace_error("the entry of " + path + " leads outside the workspace");
+        const std::wstring root_final = root_final_of(root_handle_);
+        const removal a = remove_relative(root_, root_final, e.temp);
+        const removal b = e.complete ? remove_relative(root_, root_final, e.path) : removal::missing;
+        if (a == removal::refused || b == removal::refused)
+            throw workspace_error("the file " + path + " leads outside the workspace");
+        j_.forget_file(e.id);
+    }
+
+    purge_report workspace::purge(const std::string& session)
+    {
+        purge_report r;
+        const std::wstring root_final = root_final_of(root_handle_);
+        for (const file_entry& e : j_.files(session))
+        {
+            // An entry the registry holds against its rules is refused, and an entry never completed
+            // loses its temporary name only: the final name may be a file this workspace did not
+            // write, which foreign_files() then reports.
+            if (!valid_relative_path(e.path) || !valid_relative_path(e.temp))
+            {
+                r.refused.push_back(e.path);
+                continue;
+            }
+            const removal a = remove_relative(root_, root_final, e.temp);
+            const removal b = e.complete ? remove_relative(root_, root_final, e.path) : removal::missing;
+            if (a == removal::refused || b == removal::refused)
+            {
+                r.refused.push_back(e.path);
+                continue;
+            }
+            if (b == removal::removed || a == removal::removed)
+                ++r.removed;
+            else
+                ++r.missing;
+            j_.forget_file(e.id);
+        }
+        r.foreign = foreign_files(session);
+        // The folders of the session, from the deepest, each removed only when empty.
+        for (const std::string& top : workspace_folders())
+        {
+            std::vector<std::wstring> folders;
+            folders_under(widen(root_) + L"\\" + widen(top) + L"\\" + widen(session), folders);
+            for (auto it = folders.rbegin(); it != folders.rend(); ++it)
+                if (names_in(*it).empty() && remove_by_handle(*it, root_final, true) == removal::removed)
+                    ++r.folders_removed;
+        }
+        return r;
+    }
+
+    std::vector<std::string> workspace::foreign_files(const std::string& session)
+    {
+        std::set<std::string> known;
+        for (const file_entry& e : j_.files(session))
+        {
+            known.insert(e.path);
+            known.insert(e.temp);
+        }
+        std::vector<std::string> out;
+        for (const std::string& top : workspace_folders())
+        {
+            std::vector<std::string> stack(1, top + "/" + session);
+            while (!stack.empty())
+            {
+                const std::string rel = stack.back();
+                stack.pop_back();
+                std::wstring dir = widen(root_);
+                for (const std::string& part : split(rel))
+                    dir += L"\\" + widen(part);
+                for (const std::string& n : names_in(dir))
+                {
+                    const std::string p = rel + "/" + n;
+                    const DWORD a = GetFileAttributesW((dir + L"\\" + widen(n)).c_str());
+                    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) &&
+                        !(a & FILE_ATTRIBUTE_REPARSE_POINT) && split(p).size() < 8)
+                        stack.push_back(p);
+                    else if (!known.count(p))
+                        out.push_back(p);
+                }
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+#else
+
+    // ---------------------------------------------------------------------------------------
+    // POSIX: every folder is opened within the one before it with O_NOFOLLOW, from a
+    // descriptor of the root, and every file is reached through the descriptor of its folder.
+    // ---------------------------------------------------------------------------------------
+
+    namespace
+    {
+        struct fd_holder
+        {
+            int fd = -1;
+            explicit fd_holder(int v = -1) : fd(v) {}
+            ~fd_holder() { if (fd >= 0) ::close(fd); }
+            fd_holder(const fd_holder&) = delete;
+            fd_holder& operator=(const fd_holder&) = delete;
+            void reset(int v) { if (fd >= 0) ::close(fd); fd = v; }
+            int release() { const int v = fd; fd = -1; return v; }
+        };
+
+        // A descriptor of the folder of the last name of parts, -1 with errno when it cannot be reached.
+        int walk(int root, const std::vector<std::string>& parts, bool create)
+        {
+            fd_holder dir(::dup(root));
+            if (dir.fd < 0)
+                return -1;
+            for (size_t i = 0; i + 1 < parts.size(); ++i)
+            {
+                int next = ::openat(dir.fd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (next < 0 && errno == ENOENT && create)
+                {
+                    if (::mkdirat(dir.fd, parts[i].c_str(), 0700) != 0 && errno != EEXIST)
+                        return -1;
+                    next = ::openat(dir.fd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                }
+                if (next < 0)
+                    return -1;
+                dir.reset(next);
+            }
+            return dir.release();
+        }
+
+        enum class removal { removed, missing, refused };
+
+        removal remove_relative(int root, const std::string& path)
+        {
+            const std::vector<std::string> parts = split(path);
+            errno = 0;
+            fd_holder dir(walk(root, parts, false));
+            if (dir.fd < 0)
+                return errno == ENOENT ? removal::missing : removal::refused;
+            struct stat st;
+            if (::fstatat(dir.fd, parts.back().c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
+                return errno == ENOENT ? removal::missing : removal::refused;
+            if (!S_ISREG(st.st_mode))
+                return removal::refused;
+            return ::unlinkat(dir.fd, parts.back().c_str(), 0) == 0 ? removal::removed : removal::refused;
+        }
+
+        std::vector<std::string> names_in(int root, const std::string& rel)
+        {
+            std::vector<std::string> out;
+            std::vector<std::string> parts = split(rel);
+            parts.push_back("x");
+            fd_holder dir(walk(root, parts, false));
+            if (dir.fd < 0)
+                return out;
+            DIR* d = ::fdopendir(dir.release());
+            if (!d)
+                return out;
+            while (struct dirent* e = ::readdir(d))
+            {
+                const std::string n = e->d_name;
+                if (n != "." && n != "..")
+                    out.push_back(n);
+            }
+            ::closedir(d);
+            std::sort(out.begin(), out.end());
+            return out;
+        }
+
+        bool write_all(int fd, const std::string& data)
+        {
+            size_t done = 0;
+            while (done < data.size())
+            {
+                const ssize_t n = ::write(fd, data.data() + done, data.size() - done);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0)
+                    return false;
+                done += static_cast<size_t>(n);
+            }
+            return true;
+        }
+    }
+
+    void workspace::create(const std::string& root, const std::string& installation_id)
+    {
+        if (::mkdir(root.c_str(), 0700) != 0)
+        {
+            if (errno != EEXIST)
+                throw workspace_error("the workspace cannot be created: " + root);
+            fd_holder d(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (d.fd < 0 || !list_dir(root).empty())
+                throw workspace_error("the workspace must be a new or empty folder: " + root);
+        }
+        fd_holder d(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (d.fd < 0)
+            throw workspace_error("the workspace cannot be opened: " + root);
+        fd_holder m(::openat(d.fd, marker_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (m.fd < 0 || !write_all(m.fd, installation_id + "\n") || ::fsync(m.fd) != 0 || ::fsync(d.fd) != 0)
+            throw workspace_error("the marker of the workspace cannot be written");
+    }
+
+    workspace::workspace(const std::string& root, const std::string& installation_id, journal& j, long long budget)
+        : root_(root), j_(j), budget_(budget)
+    {
+        fd_holder d(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (d.fd < 0)
+            throw workspace_error("no workspace at " + root);
+        fd_holder m(::openat(d.fd, marker_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        char buf[128];
+        const ssize_t n = m.fd < 0 ? -1 : ::read(m.fd, buf, sizeof(buf));
+        if (n <= 0 || std::string(buf, static_cast<size_t>(n)) != installation_id + "\n")
+            throw workspace_error("the folder " + root + " is no workspace of this installation");
+        root_handle_ = d.release();
+    }
+
+    workspace::~workspace()
+    {
+        if (root_handle_ >= 0)
+            ::close(static_cast<int>(root_handle_));
+    }
+
+    void workspace::write_file(const std::string& session, const std::string& path, const std::string& data)
+    {
+        if (!valid_relative_path(path) || !valid_session(session) || split(path).size() < 3 ||
+            split(path)[1] != session)
+            throw workspace_error("invalid path in the workspace: " + path);
+        if (j_.registered_bytes() + static_cast<long long>(data.size()) > budget_)
+            throw workspace_error("the budget of the workspace cannot hold " + path);
+        const std::vector<std::string> parts = split(path);
+        const std::string temp = path + ".part-" + to_hex(random_bytes(4));
+        const std::string temp_name = split(temp).back();
+        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()));
+        fd_holder dir(walk(static_cast<int>(root_handle_), parts, true));
+        if (dir.fd < 0)
+            throw workspace_error("the folders of " + path + " cannot be made within the workspace");
+        {
+            fd_holder f(::openat(dir.fd, temp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0600));
+            if (f.fd < 0 || !write_all(f.fd, data) || ::fsync(f.fd) != 0)
+                throw workspace_error("the file " + path + " cannot be written");
+        }
+        // A link and then the removal of the temporary name: the final name is never replaced.
+        if (::linkat(dir.fd, temp_name.c_str(), dir.fd, parts.back().c_str(), 0) != 0)
+        {
+            ::unlinkat(dir.fd, temp_name.c_str(), 0);
+            j_.forget_file(id);
+            throw workspace_error("the file " + path + " cannot take its name");
+        }
+        ::unlinkat(dir.fd, temp_name.c_str(), 0);
+        ::fsync(dir.fd);
+        j_.complete_file(id, static_cast<long long>(data.size()), sha256_hex(data));
+    }
+
+    std::string workspace::read_file(const std::string& path, long long max_bytes)
+    {
+        file_entry e;
+        if (!valid_relative_path(path) || !j_.find_file(path, e) || !e.complete || e.size > max_bytes)
+            throw workspace_error("no complete file " + path + " in the registry");
+        const std::vector<std::string> parts = split(path);
+        fd_holder dir(walk(static_cast<int>(root_handle_), parts, false));
+        fd_holder f(dir.fd < 0 ? -1 : ::openat(dir.fd, parts.back().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        struct stat st;
+        if (f.fd < 0 || ::fstat(f.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != e.size)
+            throw workspace_error("the file " + path + " cannot be opened");
+        std::string data(static_cast<size_t>(e.size), '\0');
+        size_t done = 0;
+        while (done < data.size())
+        {
+            const ssize_t n = ::read(f.fd, &data[done], data.size() - done);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            done += static_cast<size_t>(n);
+        }
+        if (done != data.size() || sha256_hex(data) != e.sha256)
+            throw workspace_error("the file " + path + " differs from its entry");
+        return data;
+    }
+
+    void workspace::remove_file(const std::string& path)
+    {
+        file_entry e;
+        if (!j_.find_file(path, e))
+            throw workspace_error("no file " + path + " in the registry");
+        if (!valid_relative_path(e.path) || !valid_relative_path(e.temp))
+            throw workspace_error("the entry of " + path + " leads outside the workspace");
+        const removal a = remove_relative(static_cast<int>(root_handle_), e.temp);
+        const removal b = e.complete ? remove_relative(static_cast<int>(root_handle_), e.path) : removal::missing;
+        if (a == removal::refused || b == removal::refused)
+            throw workspace_error("the file " + path + " leads outside the workspace");
+        j_.forget_file(e.id);
+    }
+
+    purge_report workspace::purge(const std::string& session)
+    {
+        purge_report r;
+        const int root = static_cast<int>(root_handle_);
+        for (const file_entry& e : j_.files(session))
+        {
+            if (!valid_relative_path(e.path) || !valid_relative_path(e.temp))
+            {
+                r.refused.push_back(e.path);
+                continue;
+            }
+            const removal a = remove_relative(root, e.temp);
+            const removal b = e.complete ? remove_relative(root, e.path) : removal::missing;
+            if (a == removal::refused || b == removal::refused)
+            {
+                r.refused.push_back(e.path);
+                continue;
+            }
+            if (a == removal::removed || b == removal::removed)
+                ++r.removed;
+            else
+                ++r.missing;
+            j_.forget_file(e.id);
+        }
+        r.foreign = foreign_files(session);
+        // The folders of the session, from the deepest, each removed only when empty.
+        for (const std::string& top : workspace_folders())
+        {
+            fd_holder t(::openat(root, top.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (t.fd < 0)
+                continue;
+            std::vector<std::string> stack(1, session);
+            std::vector<std::string> order;
+            while (!stack.empty())
+            {
+                const std::string rel = stack.back();
+                stack.pop_back();
+                order.push_back(rel);
+                for (const std::string& n : names_in(root, top + "/" + rel))
+                {
+                    struct stat st;
+                    std::vector<std::string> parts = split(top + "/" + rel + "/" + n);
+                    fd_holder parent(walk(root, parts, false));
+                    if (parent.fd >= 0 && ::fstatat(parent.fd, n.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                        S_ISDIR(st.st_mode))
+                        stack.push_back(rel + "/" + n);
+                }
+            }
+            for (auto it = order.rbegin(); it != order.rend(); ++it)
+            {
+                std::vector<std::string> parts = split(top + "/" + *it);
+                fd_holder parent(walk(root, parts, false));
+                if (parent.fd >= 0 && ::unlinkat(parent.fd, parts.back().c_str(), AT_REMOVEDIR) == 0)
+                    ++r.folders_removed;
+            }
+        }
+        return r;
+    }
+
+    std::vector<std::string> workspace::foreign_files(const std::string& session)
+    {
+        std::set<std::string> known;
+        for (const file_entry& e : j_.files(session))
+        {
+            known.insert(e.path);
+            known.insert(e.temp);
+        }
+        std::vector<std::string> out;
+        const int root = static_cast<int>(root_handle_);
+        for (const std::string& top : workspace_folders())
+        {
+            std::vector<std::string> stack(1, top + "/" + session);
+            while (!stack.empty())
+            {
+                const std::string rel = stack.back();
+                stack.pop_back();
+                for (const std::string& n : names_in(root, rel))
+                {
+                    const std::string p = rel + "/" + n;
+                    std::vector<std::string> parts = split(p);
+                    fd_holder parent(walk(root, parts, false));
+                    struct stat st;
+                    if (parent.fd >= 0 && ::fstatat(parent.fd, n.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                        S_ISDIR(st.st_mode))
+                        stack.push_back(p);
+                    else if (!known.count(p))
+                        out.push_back(p);
+                }
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+#endif
+
+}
+}

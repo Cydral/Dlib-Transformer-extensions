@@ -1,0 +1,4 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+1 24 "@TRAINING_SOURCE_DIR@/windows/setup.manifest"
+PAYLOAD RCDATA "@TRAINING_PAYLOAD@"

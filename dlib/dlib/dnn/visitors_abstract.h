@@ -457,9 +457,11 @@ namespace dlib
               set to zeros of that size when it has another size.
             - Averaged over steps, the accumulator estimates the diagonal of the empirical
               Fisher information that curvature_summary condenses.
+            - The networks a layer holds (the modules of hrm_, the gate and the experts of
+              moe_, an encoder) count with their gradients, in the order of their parameters;
+              moe_ sets to zero the gradients of the experts a batch does not route.
         throws
-            - dlib::error when net holds networks of its own (the modules of hrm_, experts,
-              encoders), whose gradients its layers do not expose.
+            - dlib::error when a parameter tensor of net is reached by no gradient.
     !*/
 
 // ----------------------------------------------------------------------------------------

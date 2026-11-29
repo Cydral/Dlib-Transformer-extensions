@@ -1,0 +1,903 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+/*
+    Checks the protection of the host and the constitution of a corpus, in a scratch folder:
+        test_collect <scratch folder>
+    The protection engine gets made-up readings, one test per rule: inactivity, busy display,
+    battery, Albireo, other programs, memory, the temperature of the card and of the processor,
+    the rest after a long computation, the disk reserve and the schedule, with the hold before a
+    resumption and the release of the worker. The inventory walks a tree of files without opening
+    any, refuses links, hidden and excluded folders, sensitive and unknown types, and gives each
+    file its reason. The extraction reads Office packages, PDF, HTML and text by their content and
+    refuses what does not match its family. The filters remove secrets and apply the criteria of a
+    policy. The corpus builder keeps what an inventory admits, follows changes, duplicates and
+    deletions, seals each document and each entry, and leaves nothing after a purge. The collector
+    program walks and reads the same tree through its pipes as the core does in process, and a
+    collector that lies (a file outside the scope, a text of another size, an answer of another
+    type) breaks its client, which reads nothing more from it.
+        test_collect <scratch folder> [<collector program>]
+*/
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <functional>
+#include <string>
+#include <dlib/data_io/language_model_data.h>
+#include <dlib/documents/pdf_text.h>
+#include <dlib/zip/zip_archive.h>
+#include "../../albireo/common/platform.h"
+#include "../core/collector.h"
+#include "../core/corpus.h"
+#include "../core/inventory.h"
+#include "../core/keys.h"
+#include "../core/protection.h"
+#include "../core/schema.h"
+#include "../core/wire.h"
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#endif
+
+using namespace albireo;
+using namespace albireo::training;
+
+namespace
+{
+    int failures = 0;
+
+    void check(bool ok, const std::string& what)
+    {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    }
+
+    template <typename F>
+    bool throws(F f)
+    {
+        try { f(); }
+        catch (...) { return true; }
+        return false;
+    }
+
+    bool has(const std::vector<std::string>& list, const std::string& v)
+    {
+        return std::find(list.begin(), list.end(), v) != list.end();
+    }
+
+    void write_bytes(const std::string& path, const std::string& data)
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << data;
+    }
+
+    // Readings of an idle computer on mains power, at time t.
+    host_readings calm(double t)
+    {
+        host_readings r;
+        r.time = t;
+        r.weekday = 2;
+        r.minute = 600;
+        r.idle_seconds = 3600 + t;
+        r.other_cpu_share = 0.02;
+        r.memory_available_share = 0.6;
+        r.gpu_utilization = 0.5;
+        r.gpu_margin_celsius = 30;
+        r.cpu_celsius = 60;
+        r.disk_free_bytes = 500e9;
+        r.disk_total_bytes = 1000e9;
+        return r;
+    }
+
+    // Brings an engine to computation: the conditions hold for the hold delay.
+    double start(protection_engine& e, double t)
+    {
+        for (; !e.computing() && t < 1000; t += 0.5) e.update(calm(t));
+        return t;
+    }
+
+    void test_protection()
+    {
+        resource_settings s;
+        protection_engine e(s, 100ull << 30);
+
+        // Inactivity: no start before five minutes without input, then the hold of a minute.
+        host_readings r = calm(0);
+        r.idle_seconds = 10;
+        protection_decision d = e.update(r);
+        check(!d.compute && has(d.reasons, "user_active") && d.cpu_cap_percent == 1, "input within 5 min holds back");
+        r = calm(1);
+        r.idle_seconds = 300;
+        d = e.update(r);
+        check(!d.compute && d.reasons.empty() && d.resume_at == 61, "idle for 5 min: the hold of 60 s starts");
+        r = calm(60.5);
+        r.idle_seconds = 359.5;
+        check(!e.update(r).compute, "not before the hold ends");
+        r = calm(61);
+        r.idle_seconds = 360;
+        d = e.update(r);
+        check(d.compute && d.cpu_cap_percent == 60, "computation starts, capped at 60 %");
+        r = calm(61.5);
+        r.idle_seconds = 0.2;
+        d = e.update(r);
+        check(!d.compute && !d.keep_worker && d.cpu_cap_percent == 1 && has(d.reasons, "user_active"),
+            "an input brings the cap to 1 % at the next tick and releases the worker");
+
+        // Busy display: the worker stays 30 s in memory, then is released.
+        protection_engine b(s);
+        double t = start(b, 0);
+        r = calm(t);
+        r.busy_display = true;
+        d = b.update(r);
+        check(!d.compute && d.keep_worker && d.cpu_cap_percent == 1 && has(d.reasons, "busy_display"),
+            "full screen pauses and keeps the worker");
+        r.time = t + 29;
+        check(b.update(r).keep_worker, "for 30 s");
+        r.time = t + 30.5;
+        check(!b.update(r).keep_worker, "then releases it");
+        r = calm(t + 31);
+        d = b.update(r);
+        check(!d.compute && d.resume_at == t + 91, "a resumption waits 60 s of calm");
+
+        // Battery and the option above 80 %.
+        protection_engine p(s);
+        r = calm(0);
+        r.on_battery = true;
+        r.battery_percent = 95;
+        check(has(p.update(r).reasons, "on_battery"), "on battery: pause");
+        resource_settings s80 = s;
+        s80.battery_above_80 = true;
+        protection_engine p80(s80);
+        check(!has(p80.update(r).reasons, "on_battery"), "the option allows a battery above 80 %");
+        r.battery_percent = 70;
+        check(has(p80.update(r).reasons, "on_battery"), "not below");
+        r = calm(1);
+        r.battery_saver = true;
+        check(has(p.update(r).reasons, "battery_saver"), "the battery saver pauses");
+
+        // Albireo answering: immediate stop without keeping the worker.
+        protection_engine a(s);
+        t = start(a, 0);
+        r = calm(t);
+        r.albireo_present = true;
+        r.albireo_idle_seconds = 5;
+        d = a.update(r);
+        check(!d.compute && !d.keep_worker && has(d.reasons, "albireo_busy"), "Albireo busy stops at once");
+        r.albireo_idle_seconds = 61;
+        check(!has(a.update(r).reasons, "albireo_busy"), "Albireo quiet for 60 s no longer holds back");
+
+        // Other programs: their load lowers the intensity to what they leave, a tenth kept; held above 80 %
+        // over a minute, it pauses. Memory below 20 % pauses.
+        protection_engine o(s);
+        t = start(o, 0);
+        r = calm(t);
+        r.other_cpu_share = 0.4;
+        r.other_cpu_recent = 0.5;
+        d = o.update(r);
+        check(d.compute && d.reasons.empty() && has(d.reduced, "other_programs") &&
+              std::abs(d.intensity - 0.4 / 0.6) < 1e-9, "other programs at 50 % lower the intensity, pausing nothing");
+        r = calm(t + 0.5);
+        r.other_cpu_share = 0.3;
+        r.other_cpu_recent = 0.2;
+        d = o.update(r);
+        check(d.compute && std::abs(d.intensity - (0.4 / 0.6 + 0.025)) < 1e-9,
+            "the intensity rises by 0.05 a second at most");
+        r = calm(t + 1);
+        r.other_cpu_share = 0.85;
+        r.other_cpu_recent = 0.9;
+        check(has(o.update(r).reasons, "other_programs"), "a load of other programs above 80 % over a minute pauses");
+        r = calm(t + 1.5);
+        r.memory_available_share = 0.15;
+        check(has(o.update(r).reasons, "memory"), "memory below 20 % pauses");
+
+        // The work of the master on the same computer lowers the intensity of the student and pauses nothing,
+        // whatever the load it adds to the minute.
+        protection_engine h(s);
+        t = start(h, 0);
+        r = calm(t);
+        r.host_work_share = 0.6;
+        r.host_work_minute = 0.6;
+        r.other_cpu_recent = 0.65;
+        r.other_cpu_share = 0.9;
+        d = h.update(r);
+        check(d.compute && d.reasons.empty() && has(d.reduced, "host_work") &&
+              std::abs(d.intensity - (1 - 0.1 - 0.05 - 0.6) / 0.6) < 1e-9,
+            "the work of the master lowers the intensity of the student and pauses nothing");
+
+        // Heat and memory near their limits lower the intensity before their pauses.
+        protection_engine m(s);
+        t = start(m, 0);
+        r = calm(t);
+        r.cpu_celsius = 86;
+        d = m.update(r);
+        check(d.compute && has(d.reduced, "cpu_warm") && std::abs(d.intensity - 0.5) < 1e-9,
+            "a processor 4 degrees from its maximum halves the intensity");
+        r = calm(t + 0.5);
+        r.memory_available_share = 0.22;
+        r.gpu_margin_celsius = 10;
+        d = m.update(r);
+        check(d.compute && has(d.reduced, "memory_low") && has(d.reduced, "gpu_warm") &&
+              std::abs(d.intensity - 0.2) < 1e-9, "memory short and a warm card lower the intensity, the smallest wins");
+        r = calm(t + 1);
+        r.memory_available_share = 0.205;
+        d = m.update(r);
+        check(d.compute && std::abs(d.intensity - 0.1) < 1e-9, "never below the least intensity");
+        check(!m.update([&] { host_readings x = calm(t + 1.5); x.idle_seconds = 1; return x; }()).intensity,
+            "a paused worker has no intensity");
+
+        // The card: pause below 5 degrees of margin, resumption at 15, the cap lowered on recurrence.
+        protection_engine g(s);
+        t = start(g, 0);
+        r = calm(t);
+        r.gpu_margin_celsius = 4;
+        d = g.update(r);
+        check(!d.compute && has(d.reasons, "gpu_heat") && d.gpu_cap_percent == 70,
+            "card at 4 degrees of margin: pause");
+        r.time = t + 10;
+        r.gpu_margin_celsius = 10;
+        check(has(g.update(r).reasons, "gpu_heat"), "still paused at 10 degrees");
+        r.time = t + 20;
+        r.gpu_margin_celsius = 16;
+        check(!has(g.update(r).reasons, "gpu_heat"), "resumption allowed at 15 degrees");
+        t = start(g, t + 20.5);
+        r = calm(t);
+        r.gpu_thermal_throttle = true;
+        d = g.update(r);
+        check(has(d.reasons, "gpu_heat") && d.gpu_cap_percent == 60,
+            "a recurrence within the hour lowers the card to 60 %");
+        protection_engine gt(s);
+        r = calm(0);
+        r.gpu_margin_celsius = -1000;
+        r.gpu_celsius = 85;
+        r.gpu_slowdown_celsius = 88;
+        check(has(gt.update(r).reasons, "gpu_heat"), "without margin, temperature against slowdown threshold");
+        r = calm(1);
+        r.gpu_margin_celsius = -1000;
+        check(has(gt.update(r).unavailable, "gpu_temperature"), "a card without sensor is reported");
+        check(d.gpu_rest == false, "an average below the cap needs no rest");
+        r = calm(2);
+        r.gpu_utilization = 0.8;
+        check(gt.update(r).gpu_rest, "an average above 70 % rests between batches");
+
+        // The processor: 90 degrees pause 10 minutes and lower the cap by 10 points.
+        protection_engine c(s);
+        t = start(c, 0);
+        r = calm(t);
+        r.cpu_celsius = 91;
+        d = c.update(r);
+        check(!d.compute && has(d.reasons, "cpu_heat"), "processor at 91 degrees: pause");
+        r = calm(t + 599);
+        check(has(c.update(r).reasons, "cpu_heat"), "for ten minutes");
+        r = calm(t + 601);
+        d = c.update(r);
+        check(!has(d.reasons, "cpu_heat"), "then the condition clears");
+        t = start(c, t + 601);
+        check(c.update(calm(t)).cpu_cap_percent == 50, "and the cap of the job is 50 %");
+        protection_engine f(s);
+        t = start(f, 0);
+        for (double u = t; u < t + 62; u += 0.5)
+        {
+            r = calm(u);
+            r.cpu_celsius = -1;
+            r.cpu_performance_share = 0.6;
+            d = f.update(r);
+        }
+        check(has(d.reasons, "cpu_heat"), "a frequency under 70 % for a minute counts as heat");
+
+        // The rest after 50 minutes of computation.
+        protection_engine w(s);
+        t = start(w, 0);
+        d = w.update(calm(t + 50 * 60 - 1));
+        check(d.compute, "computing for 50 minutes");
+        d = w.update(calm(t + 50 * 60));
+        check(!d.compute && has(d.reasons, "rest"), "then rests");
+        check(has(w.update(calm(t + 59 * 60)).reasons, "rest"), "for 10 minutes");
+        check(!has(w.update(calm(t + 60 * 60 + 1)).reasons, "rest"), "and no longer");
+
+        // The disk reserve and the schedule.
+        protection_engine k(s, 100ull << 30);
+        r = calm(0);
+        r.disk_free_bytes = 50e9;
+        check(has(k.update(r).reasons, "disk_reserve"), "free space below the reserve pauses");
+        resource_settings night = s;
+        schedule_window win;
+        win.weekday_mask = 1;          // Monday
+        win.begin_minute = 22 * 60;
+        win.end_minute = 6 * 60;
+        night.schedule.push_back(win);
+        protection_engine n(night);
+        r = calm(0);
+        r.weekday = 0;
+        r.minute = 23 * 60;
+        check(!has(n.update(r).reasons, "schedule"), "Monday 23:00 is in the window");
+        r.weekday = 1;
+        r.minute = 3 * 60;
+        check(!has(n.update(r).reasons, "schedule"), "Tuesday 03:00 too, the window crossing midnight");
+        r.minute = 12 * 60;
+        check(has(n.update(r).reasons, "schedule"), "Tuesday noon is not");
+
+        // Disabled, unavailable sensors, budget, settings and rates.
+        resource_settings off = s;
+        off.enabled = false;
+        protection_engine z(off);
+        r = calm(0);
+        r.idle_seconds = -1;
+        r.memory_available_share = -1;
+        d = z.update(r);
+        check(has(d.reasons, "disabled") && has(d.unavailable, "input") && has(d.unavailable, "memory"),
+            "disabled, and the sensors without reading are named");
+        const disk_budget db = automatic_disk_budget(1000ull << 30, 400ull << 30);
+        check(db.budget == 100ull << 30 && db.reserve == 150ull << 30, "budget of 10 % and reserve of 15 %");
+        const disk_budget small = automatic_disk_budget(100ull << 30, 40ull << 30, 5ull << 30);
+        check(small.budget == 5ull << 30 && small.reserve == 20ull << 30, "budget capped, reserve of 20 GiB at least");
+        const resource_settings back = resource_settings::from_json(night.to_json());
+        check(back.to_json().dump() == night.to_json().dump(), "the settings go through JSON");
+        json extra = night.to_json();
+        extra["exclude_words"] = "secret";
+        check(throws([&] { resource_settings::from_json(extra); }), "an unknown member is refused");
+        check(storage_state(50, 100, 500e9, 150e9) == "ok" && storage_state(95, 100, 500e9, 150e9) == "low" &&
+              storage_state(100, 100, 500e9, 150e9) == "full" && storage_state(10, 100, 170e9, 150e9) == "low" &&
+              storage_state(10, 100, 140e9, 150e9) == "full" && storage_state(10, 0, -1, 150e9) == "ok",
+            "the storage of a role is ok, low or full, against its budget and the reserve of its volume");
+        rate_limiter up(4e6);
+        check(up.delay_for(4000000, 0) == 0, "a second of rate passes at once");
+        check(std::abs(up.delay_for(4000000, 0) - 1.0) < 1e-9, "the next second waits");
+    }
+
+    std::string package(const std::vector<std::pair<std::string, std::string>>& parts)
+    {
+        dlib::zip_archive_writer w;
+        for (const auto& p : parts) w.add(p.first, p.second);
+        return w.finish();
+    }
+
+    std::string docx_of(const std::string& paragraph)
+    {
+        const std::string rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+        return package({
+            {"[Content_Types].xml",
+             "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+             "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+             "<Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" "
+             "ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+             "</Types>"},
+            {"_rels/.rels", "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/"
+             "2006/relationships\"><Relationship Id=\"rId1\" Type=\"" + rel + "officeDocument\" "
+             "Target=\"word/document.xml\"/></Relationships>"},
+            {"word/document.xml",
+             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+             "<w:body><w:p><w:r><w:t>" + paragraph + "</w:t></w:r></w:p></w:body></w:document>"}});
+    }
+
+    std::string pdf_of(const std::vector<std::string>& lines)
+    {
+        dlib::pdf_text_document source;
+        source.pages.resize(1);
+        std::vector<std::vector<dlib::pdf_text_segment>> pages(1);
+        for (size_t i = 0; i < lines.size(); ++i)
+        {
+            dlib::pdf_text_segment s;
+            s.text = lines[i];
+            s.x = 72;
+            s.y = 700 - 16.0 * static_cast<double>(i);
+            s.font_size = 11;
+            s.width = 5.5 * static_cast<double>(lines[i].size());
+            s.line = i;
+            pages[0].push_back(s);
+        }
+        return dlib::write_pdf_text(source, pages);
+    }
+
+    const char* const english =
+        "The annual report of the committee presents the results of the study, and it describes how the "
+        "work was organized during the year with the help of the teams that took part in it.";
+    const char* const french =
+        "Le rapport annuel du comit\xC3\xA9 pr\xC3\xA9sente les r\xC3\xA9sultats de l'\xC3\xA9tude et il d\xC3\xA9"
+        "crit comment le travail a \xC3\xA9t\xC3\xA9 organis\xC3\xA9 pendant l'ann\xC3\xA9"
+        "e avec les \xC3\xA9quipes.";
+
+    void test_extraction()
+    {
+        extraction x = extract_text(docx_of(english), "word");
+        check(x.reason.empty() && x.format == "docx" && x.text == english, "a Word document is read");
+        check(extract_text(docx_of(english), "pdf").reason == "format",
+            "a package under the extension of a PDF is refused");
+        x = extract_text(pdf_of({"The annual report presents a thor-", "ough review of the results.", "Page 2"}),
+            "pdf");
+        check(x.reason.empty() && x.text == "The annual report presents a thorough review of the results.\nPage 2",
+            "a PDF is read, the word cut at the end of a line joined");
+        x = extract_text("<html><head><title>t</title></head><body><p>One &amp; two</p><script>x()</script>"
+                         "<p>Three</p></body></html>", "html");
+        check(x.reason.empty() && x.text == "One & two\nThree", "an HTML page gives its text");
+        const std::string utf16 = std::string("\xFF\xFE", 2) + std::string("H\0i\0\r\0\n\0!\0", 10);
+        x = extract_text(utf16, "text");
+        check(x.reason.empty() && x.text == "Hi\n!", "text in UTF-16 is decoded, line ends unified");
+        check(extract_text(std::string("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8) + std::string(600, '\0'),
+            "word").reason == "protected", "a protected or legacy Office file is set aside");
+        check(extract_text(std::string("PK\x03\x04", 4) + std::string(100, 'x'), "word").reason != "",
+            "a damaged package is set aside");
+        check(extract_text("   \n\n", "text").reason == "empty", "an empty text is set aside");
+        // A package whose part inflates far beyond what its size allows is refused before inflating.
+        {
+            dlib::zip_archive_writer w;
+            const std::string zeros(40u << 20, '0');
+            const std::string doc = docx_of(english);
+            dlib::zip_archive_reader r(doc);
+            for (const auto& e : r.entries())
+                w.add(e.name, r.read(e.name));
+            w.add("word/media/padding.bin", zeros);
+            const std::string bomb = w.finish();
+            check(bomb.size() < (1u << 20) && extract_text(bomb, "word").reason == "unreadable",
+                "a package that inflates beyond its bound is refused");
+        }
+        check(extract_text("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF", "pdf").reason != "",
+            "a PDF without pages is set aside");
+    }
+
+    effective_policy default_policy()
+    {
+        return intersect(local_policy(), master_rules(), false);
+    }
+
+    void test_filters()
+    {
+        effective_policy policy = default_policy();
+        const std::string key = std::string("sk_") + "live_4eC39HqLyjWDarjtT1zdp7dc";
+        std::string text = std::string(english) + "\nThe payment key is " + key + " for the tests.";
+        text_verdict v = filter_text(text, policy);
+        check(v.reason.empty() && v.secrets == 1 && text.find(key) == std::string::npos && v.language == "en",
+            "a secret is removed and the text kept");
+        policy.languages = {"fr", "de"};
+        text = english;
+        check(filter_text(text, policy).reason == "language", "a language outside the rules is set aside");
+        text = french;
+        v = filter_text(text, policy);
+        check(v.reason.empty() && v.language == "fr", "a language of the rules is kept");
+        policy = default_policy();
+        policy.min_chars = 1000;
+        text = english;
+        check(filter_text(text, policy).reason == "length", "a text shorter than the minimum is set aside");
+        policy = default_policy();
+        policy.min_letter_share = 0.6;
+        text = "12.5\t13.7\t14.2\n15.0\t16.1\t17.9\nTotal\t84.4\n";
+        check(filter_text(text, policy).reason == "letters", "a table of numbers is set aside");
+        policy = default_policy();
+        policy.max_repetition = 0.3;
+        text.clear();
+        for (int i = 0; i < 10; ++i) text += "Confidential, do not distribute this page outside the company.\n";
+        check(filter_text(text, policy).reason == "repetition", "a repeated text is set aside");
+        check(text_fingerprint("The  Report, 2026!") == text_fingerprint("the report 2026"),
+            "the fingerprint ignores case, blanks and punctuation");
+    }
+
+    void test_inventory(const std::string& work)
+    {
+        const std::string root = join_path(work, "docs");
+        make_dirs(join_path(root, "sub"));
+        make_dirs(join_path(root, ".git"));
+        make_dirs(join_path(root, "excluded"));
+        write_bytes(join_path(root, "a.docx"), docx_of(english));
+        write_bytes(join_path(root, "b.pdf"),
+            pdf_of({"The annual report presents a thor-", "ough review of the results."}));
+        write_bytes(join_path(root, "c.txt"), english);
+        write_bytes(join_path(root, "d.csv"), "a,b\n1,2\n");
+        write_bytes(join_path(root, "e.kdbx"), "vault");
+        write_bytes(join_path(root, ".hidden.txt"), english);
+        write_bytes(join_path(root, "f.zip"), "PK");
+        write_bytes(join_path(root, "g.txt"), "");
+        write_bytes(join_path(root, "big.pdf"), std::string(2 << 20, 'x'));
+        write_bytes(join_path(root, "old.md"), english);
+        write_bytes(join_path(root, "sub/inner.md"), french);
+        write_bytes(join_path(root, ".git/config"), "[core]");
+        write_bytes(join_path(root, "excluded/x.txt"), english);
+#if !defined(_WIN32)
+        struct timeval times[2] = {{0, 0}, {0, 0}};
+        times[0].tv_sec = times[1].tv_sec = 1000000000;
+        utimes(join_path(root, "old.md").c_str(), times);
+        check(symlink(join_path(root, "c.txt").c_str(), join_path(root, "link.txt").c_str()) == 0, "a link is made");
+        check(symlink(join_path(root, "sub").c_str(), join_path(root, "linkdir").c_str()) == 0, "a folder link too");
+#endif
+        effective_policy policy = default_policy();
+        policy.max_file_mb = 1;
+        policy.max_age_days = 3650;
+        inventory_scope scope;
+        scope.roots = {root};
+        scope.excluded = {join_path(root, "excluded")};
+        std::map<std::string, std::string> reasons;
+        std::vector<std::string> order;
+        const inventory_counts counts = walk_inventory(scope, policy, now_unix(),
+            [&](const file_facts& f, const std::string& why) {
+                const std::string name = f.path.substr(root.size() + 1);
+                reasons[name] = why;
+                order.push_back(name);
+                return true;
+            });
+        check(reasons["a.docx"].empty() && reasons["b.pdf"].empty() && reasons["c.txt"].empty() &&
+              reasons["sub/inner.md"].empty(), "the documents of the default families are admitted");
+        check(reasons["d.csv"] == "family", "data is a family left out by default");
+        check(reasons["e.kdbx"] == "sensitive", "a vault is sensitive");
+        check(reasons[".hidden.txt"] == "hidden", "a hidden file is set aside");
+        check(reasons["f.zip"] == "type", "an archive has no family");
+        check(reasons["g.txt"] == "empty", "an empty file is set aside");
+        check(reasons["big.pdf"] == "too_large", "a file above the size threshold is set aside");
+        check(reasons["old.md"] == "too_old", "a file older than the rules allow is set aside");
+        check(!reasons.count(".git/config") && !reasons.count("excluded/x.txt"),
+            "hidden and excluded folders are not entered");
+#if !defined(_WIN32)
+        check(reasons["link.txt"] == "link" && reasons["linkdir"] == "link" && !reasons.count("linkdir/inner.md"),
+            "links are reported and never followed");
+#endif
+        check(counts.admitted == 4 && counts.refused_folders == 2, "the counts of the walk");
+        check(std::is_sorted(order.begin(), order.end()), "the walk goes in the order of the names");
+        check(path_within(join_path(root, "sub/x"), root) && !path_within(root + "x", root),
+            "a folder holds its children, not its namesakes");
+        check(family_of("A.DOCX") == "word" && family_of("x.tar.gz").empty() && extension_of("noext").empty(),
+            "families by extension");
+    }
+
+    void test_corpus(const std::string& work)
+    {
+        const std::string root = join_path(work, "docs");
+        const std::string wsroot = join_path(work, "ws");
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(wsroot, install);
+        journal j(join_path(work, "state/training.db"));
+        workspace ws(wsroot, install, j, 64 << 20);
+        const std::string session = new_identifier();
+        const std::string data_key = random_bytes(32), journal_key = random_bytes(32);
+        effective_policy policy = default_policy();
+        policy.max_file_mb = 1;
+        policy.max_age_days = 3650;
+        policy.pseudonymize = false;
+        inventory_scope scope;
+        scope.roots = {root};
+        scope.excluded = {join_path(root, "excluded")};
+        size_t reads = 0;
+        const corpus_builder::reader read = [&](const file_facts& f) {
+            ++reads;
+            std::string bytes;
+            read_file(f.path, bytes);
+            return extract_text(bytes, family_of(f.path));
+        };
+        corpus_builder c(j, ws, session, data_key, journal_key, policy);
+        corpus_builder::counts n = c.update(scope, now_unix(), read, nullptr);
+        // a.docx and c.txt say the same: the second is a duplicate; old.md is too old.
+        check(n.added == 3 && n.used == 3 && n.reasons["duplicate"] == 1 && n.reasons["too_old"] == 1,
+            "the first inventory builds the corpus");
+        check(reads == 4, "only admitted documents are read");
+        bool sealed = true;
+        for (const auto& path : c.corpus_files())
+        {
+            const std::string bytes = ws.read_file(path, 1 << 24);
+            sealed = sealed && bytes.find("annual") == std::string::npos && bytes.find("rapport") == std::string::npos;
+            const std::string id = path.substr(path.find_last_of('/') + 1);
+            const std::vector<std::string> docs = corpus_documents(data_key, session, id, bytes);
+            sealed = sealed && docs.size() == 1 && !docs[0].empty();
+            check(corpus_documents(random_bytes(32), session, id, bytes).empty(), "another key opens nothing");
+        }
+        check(sealed, "each document is sealed in the corpus format");
+        bool entries_sealed = true;
+        for (const auto& r : j.documents(session))
+            entries_sealed = entries_sealed && r.entry.find("docs") == std::string::npos;
+        check(entries_sealed, "the journal holds no path in clear");
+
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(n.unchanged > 0 && n.added == 0 && n.removed == 0 && reads == 0 && n.used == 3,
+            "an inventory without change reads nothing");
+
+        // A change, a deletion and a new duplicate.
+        write_bytes(join_path(root, "c.txt"), std::string(english) + " It was extended.");
+        std::remove(join_path(root, "sub/inner.md").c_str());
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(n.added == 1 && n.removed == 1 && n.used == 3 && reads == 1,
+            "a changed document is read again and a deleted one leaves the corpus");
+
+        // The pseudonymization the policy requires: without Pseudalis nothing is kept in clear.
+        effective_policy strict = policy;
+        strict.pseudonymize = true;
+        const std::string s2 = new_identifier();
+        corpus_builder p(j, ws, s2, data_key, journal_key, strict);
+        n = p.update(scope, now_unix(), read, nullptr);
+        check(n.used == 0 && n.reasons["pseudonymization"] == 3, "without Pseudalis the documents are set aside");
+        n = p.update(scope, now_unix(), read, [](std::string&, const std::string&, std::string&) { return true; });
+        check(n.added == 3 && n.used == 3, "the documents set aside while Pseudalis was away enter at its return");
+        const std::string s3 = new_identifier();
+        corpus_builder q(j, ws, s3, data_key, journal_key, strict);
+        n = q.update(scope, now_unix(), read, [](std::string& text, const std::string&, std::string& writer) {
+            const size_t at = text.find("committee");
+            if (at != std::string::npos) text.replace(at, 9, "board");
+            writer = "first";
+            return true;
+        }, "first");
+        bool replaced = n.used == 3;
+        for (const auto& path : q.corpus_files())
+        {
+            const std::string id = path.substr(path.find_last_of('/') + 1);
+            for (const auto& d : corpus_documents(data_key, s3, id, ws.read_file(path, 1 << 24)))
+                replaced = replaced && d.find("committee") == std::string::npos;
+        }
+        check(replaced, "with Pseudalis the corpus holds the substitutes");
+        // Another writer (a corpus of Pseudalis made again) reads again what the former one wrote.
+        size_t rewritten = 0;
+        n = q.update(scope, now_unix(), read, [&](std::string&, const std::string&, std::string& writer) {
+            ++rewritten;
+            writer = "second";
+            return true;
+        }, "first");
+        const bool kept = n.added == 0 && n.used == 3 && rewritten == 0;
+        n = q.update(scope, now_unix(), read, [&](std::string&, const std::string&, std::string& writer) {
+            ++rewritten;
+            writer = "second";
+            return true;
+        }, "second");
+        bool second = true;
+        for (const auto& e : q.entries())
+            if (e.decision == "used") second = second && e.writer == "second";
+        check(kept && n.added == 3 && rewritten == 3 && second,
+            "the documents another writer pseudonymized are read again, the others kept");
+
+        // The import folder of the user, outside the walk of the computer, with its own pseudonymization:
+        // the master asks for it, the folder does not, and its document keeps its words.
+        const std::string imports = join_path(work, "import");
+        make_dirs(imports);
+        write_bytes(join_path(imports, "notes.txt"), std::string(english) + " The committee kept its notes apart.");
+        effective_policy mixed = strict;
+        mixed.import_folder = imports;
+        mixed.import_pseudonymize = false;
+        mixed.import_families = document_families();
+        mixed.excluded_folders.push_back(imports);
+        const std::string s4 = new_identifier();
+        corpus_builder m(j, ws, s4, data_key, journal_key, mixed);
+        inventory_scope both = scope;
+        both.excluded.push_back(imports);
+        n = m.update(both, now_unix(), read, [](std::string& text, const std::string&, std::string&) {
+            for (size_t at = text.find("committee"); at != std::string::npos; at = text.find("committee"))
+                text.replace(at, 9, "board");
+            return true;
+        });
+        size_t from_import = 0, kept_words = 0, substituted = 0;
+        for (const auto& e : m.entries())
+            from_import += e.origin == "import" && e.decision == "used" ? 1 : 0;
+        for (const auto& path : m.corpus_files())
+        {
+            const std::string id = path.substr(path.find_last_of('/') + 1);
+            for (const auto& d : corpus_documents(data_key, s4, id, ws.read_file(path, 1 << 24)))
+            {
+                kept_words += d.find("kept its notes apart") != std::string::npos &&
+                    d.find("committee") != std::string::npos ? 1 : 0;
+                substituted += d.find("committee") == std::string::npos ? 1 : 0;
+            }
+        }
+        check(n.used == 4 && from_import == 1 && kept_words == 1 && substituted == 3,
+            "the import folder follows its own pseudonymization, the documents of the computer that of the master");
+
+        // The share of the workspace: a corpus that would exceed it sets its documents aside, read again once
+        // the share has room.
+        const std::string s5 = new_identifier();
+        corpus_builder bounded(j, ws, s5, data_key, journal_key, policy);
+        bounded.set_share(1);
+        n = bounded.update(scope, now_unix(), read, nullptr);
+        const bool held = n.used == 0 && n.reasons["budget"] == 3;
+        bounded.set_share(0);
+        n = bounded.update(scope, now_unix(), read, nullptr);
+        check(held && n.used == 3 && n.added == 3, "a corpus beyond its share sets its documents aside until room comes");
+
+        // The windows of the worker: tokens, causal windows, 2 % held out.
+        std::vector<std::vector<int>> tokens;
+        for (const auto& path : c.corpus_files())
+        {
+            const std::string id = path.substr(path.find_last_of('/') + 1);
+            for (const auto& d : corpus_documents(data_key, session, id, ws.read_file(path, 1 << 24)))
+            {
+                std::vector<int> t;
+                for (int k = 0; k < 40; ++k)
+                    for (unsigned char ch : d) t.push_back(ch);
+                tokens.push_back(t);
+            }
+        }
+        std::vector<dlib::matrix<int, 0, 1>> x, xt, xv;
+        std::vector<dlib::matrix<unsigned long, 0, 1>> y, yt, yv;
+        dlib::build_causal_lm_dataset(tokens, 32, 32, 0, 1000000, true, x, y);
+        dlib::split_training_dataset(x, y, 0.02, 7, xt, yt, xv, yv);
+        check(x.size() > 100 && xv.size() == x.size() * 2 / 100 && xt.size() + xv.size() == x.size(),
+            "the corpus gives causal windows with 2 % held out");
+
+        // The purge leaves no file and no entry.
+        for (const auto& s : {session, s2, s3, s4, s5})
+        {
+            ws.purge(s);
+            j.erase_documents(s);
+        }
+        check(ws.used() == 0 && j.documents(session).empty() && ws.foreign_files(session).empty(),
+            "the purge erases the corpus and its journal");
+    }
+
+#if !defined(_WIN32)
+    // Starts a program with its standard input and output on pipes.
+    pid_t spawn(const std::string& program, int& to_child, int& from_child)
+    {
+        int in[2], out[2];
+        if (pipe(in) != 0 || pipe(out) != 0)
+            return -1;
+        const pid_t pid = fork();
+        if (pid == 0)
+        {
+            dup2(in[0], 0);
+            dup2(out[1], 1);
+            close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+            execl(program.c_str(), program.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        close(in[0]);
+        close(out[1]);
+        to_child = in[1];
+        from_child = out[0];
+        return pid;
+    }
+
+    void test_collector(const std::string& work, const std::string& program)
+    {
+        const std::string root = join_path(work, "docs");
+        effective_policy policy = default_policy();
+        policy.max_file_mb = 1;
+        policy.max_age_days = 3650;
+        inventory_scope scope;
+        scope.roots = {root};
+        scope.excluded = {join_path(root, "excluded")};
+        const int64_t now = now_unix();
+
+        std::map<std::string, std::string> local;
+        walk_inventory(scope, policy, now, [&](const file_facts& f, const std::string& why) {
+            local[f.path] = why;
+            return true;
+        });
+
+        int to = -1, from = -1;
+        const pid_t pid = spawn(program, to, from);
+        check(pid > 0, "the collector program starts");
+        channel ch = fd_channel(from, to);
+        collector_client client(ch);
+        std::map<std::string, std::string> remote;
+        const inventory_counts c = client.inventory(scope, policy, now,
+            [&](const file_facts& f, const std::string& why) {
+                remote[f.path] = why;
+                return true;
+            });
+        check(remote == local && c.admitted == 4, "the collector walks the tree as the core does");
+        file_facts doc;
+        doc.path = join_path(root, "a.docx");
+        const extraction x = client.read(doc, 1 << 20);
+        check(x.reason.empty() && x.format == "docx" && x.text == english, "and reads a document through its pipes");
+        doc.path = join_path(root, "link.txt");
+        check(client.read(doc, 1 << 20).reason == "link", "a link is not followed at reading either");
+        doc.path = join_path(root, "big.pdf");
+        check(client.read(doc, 1 << 20).reason == "too_large", "nor a file above the bound read");
+
+        // The corpus of a session built through the collector.
+        const std::string wsroot = join_path(work, "ws-collector");
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(wsroot, install);
+        journal j(join_path(work, "state-collector/training.db"));
+        workspace ws(wsroot, install, j, 64 << 20);
+        effective_policy open_policy = policy;
+        open_policy.pseudonymize = false;
+        corpus_builder cb(j, ws, new_identifier(), random_bytes(32), random_bytes(32), open_policy);
+        const corpus_builder::counts n = cb.update(
+            [&](const corpus_builder::visitor& visit) { client.inventory(scope, open_policy, now, visit); }, now,
+            [&](const file_facts& f) { return client.read(f, 1 << 20); }, nullptr);
+        check(n.added == 3 && n.used == 3, "a corpus is built through the collector");
+        if (n.added != 3 || n.used != 3)
+            for (const auto& r : n.reasons) std::printf("     %s: %zu\n", r.first.c_str(), r.second);
+        client.quit();
+        int status = 0;
+        waitpid(pid, &status, 0);
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the collector ends on its request");
+        close(to);
+        close(from);
+
+        // A collector that lies breaks its client.
+        auto lying = [&](const std::function<void(channel&)>& script) {
+            int sv[2];
+            socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+            std::thread t([&] {
+                channel peer = fd_channel(sv[1], sv[1]);
+                std::string request;
+                peer.receive(request);
+                script(peer);
+                shutdown(sv[1], SHUT_RDWR);
+            });
+            channel mine = fd_channel(sv[0], sv[0]);
+            collector_client liar(mine);
+            bool broke = false;
+            try
+            {
+                file_facts f;
+                f.path = join_path(root, "a.docx");
+                liar.inventory(scope, policy, now, [](const file_facts&, const std::string&) { return true; });
+                liar.read(f, 1 << 20);
+            }
+            catch (const std::exception&)
+            {
+                broke = liar.broken();
+            }
+            t.join();
+            close(sv[0]);
+            close(sv[1]);
+            return broke;
+        };
+        check(lying([&](channel& peer) {
+            file_facts f;
+            f.path = "/etc/passwd";
+            json m = json::object();
+            m["type"] = "file";
+            m["path"] = f.path;
+            m["size"] = 10;
+            m["modified"] = 0;
+            for (const char* k : {"hidden", "system", "encrypted", "on_demand", "link"}) m[k] = false;
+            m["reason"] = "";
+            peer.send(m.dump());
+        }), "a file outside the scope breaks the client");
+        check(lying([&](channel& peer) {
+            json m = json::object();
+            m["type"] = "text";
+            peer.send(m.dump());
+        }), "an answer of another type breaks it");
+        check(lying([&](channel& peer) {
+            json end = json::object();
+            end["type"] = "end";
+            for (const char* k : {"folders", "files", "admitted", "refused_folders"}) end[k] = 0;
+            peer.send(end.dump());
+            std::string request;
+            peer.receive(request);
+            json head = json::object();
+            head["type"] = "text";
+            head["reason"] = "";
+            head["format"] = "docx";
+            head["bytes"] = 10;
+            peer.send(head.dump());
+            peer.send(std::string(20, 'x'));
+        }), "a text longer than announced breaks it");
+    }
+#endif
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
+        std::printf("usage: test_collect <scratch folder>\n");
+        return 2;
+    }
+    const std::string work = join_path(argv[1], "test_collect-" + random_hex(8));
+    make_dirs(work);
+    try
+    {
+        test_protection();
+        test_extraction();
+        test_filters();
+        test_inventory(work);
+#if !defined(_WIN32)
+        std::string program = argc > 2 ? argv[2] : join_path(parent_path(executable_path()),
+            "albireo-training-collector");
+        if (file_exists(program))
+            test_collector(work, program);
+        else
+            check(false, "the collector program is missing: " + program);
+#endif
+        test_corpus(work);
+    }
+    catch (const std::exception& e)
+    {
+        check(false, std::string("unexpected exception: ") + e.what());
+    }
+    remove_tree(work);
+    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}
