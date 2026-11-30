@@ -189,11 +189,12 @@ namespace
                            "I ruoli partono una volta attivato il componente.",
                            "Los roles empiezan una vez activado el componente."}},
             {"title", {"Title", "Titre", "Titel", "Titolo", "T\xC3\xADtulo"}},
-            {"rounds", {"Rounds", "Tours", "Runden", "Turni", "Rondas"}},
-            {"round_minutes", {"Minutes per round", "Minutes par tour", "Minuten pro Runde", "Minuti per turno",
-                               "Minutos por ronda"}},
-            {"min_students", {"Students per round", "\xC3\x89l\xC3\xA8ves par tour", "Sch\xC3\xBCler pro Runde",
-                              "Studenti per turno", "Alumnos por ronda"}},
+            {"rounds", {"Iterations", "It\xC3\xA9rations", "Iterationen", "Iterazioni", "Iteraciones"}},
+            {"round_minutes", {"Minutes per iteration", "Minutes par it\xC3\xA9ration", "Minuten pro Iteration",
+                               "Minuti per iterazione", "Minutos por iteraci\xC3\xB3n"}},
+            {"min_students", {"Students per iteration", "\xC3\x89l\xC3\xA8ves par it\xC3\xA9ration",
+                              "Sch\xC3\xBCler pro Iteration", "Studenti per iterazione",
+                              "Alumnos por iteraci\xC3\xB3n"}},
             {"organization_key", {"Key of the organization", "Cl\xC3\xA9 de l'organisation",
                                   "Schl\xC3\xBCssel der Organisation", "Chiave dell'organizzazione",
                                   "Clave de la organizaci\xC3\xB3n"}},
@@ -253,6 +254,139 @@ namespace
                                 "La politica \xC3\xA8 cambiata dalla lettura: controllate i campi e salvate di nuovo.",
                                 "La pol\xC3\xADtica cambi\xC3\xB3 desde su lectura: revise los campos y guarde de "
                                 "nuevo."}},
+            {"architecture", {"Architecture (cygnus-test, -s, -m)",
+                              "Architecture (cygnus-test, -s, -m)",
+                              "Architektur (cygnus-test, -s, -m)",
+                              "Architettura (cygnus-test, -s, -m)",
+                              "Arquitectura (cygnus-test, -s, -m)"}},
+            {"visibility", {"Visibility (organization, public)",
+                            "Visibilit\xC3\xA9 (organization, public)",
+                            "Sichtbarkeit (organization, public)",
+                            "Visibilit\xC3\xA0 (organization, public)",
+                            "Visibilidad (organization, public)"}},
+            {"objective", {"Objective (foundation, distillation)",
+                           "Objectif (foundation, distillation)",
+                           "Ziel (foundation, distillation)",
+                           "Obiettivo (foundation, distillation)",
+                           "Objetivo (foundation, distillation)"}},
+            {"data_folder", {"Folder of the data of the master",
+                             "Dossier des donn\xC3\xA9" "es du ma\xC3\xAEtre",
+                             "Datenordner des Masters",
+                             "Cartella dei dati del master",
+                             "Carpeta de los datos del maestro"}},
+            {"teachers", {"Teachers (model:weight; ...)",
+                          "Enseignants (mod\xC3\xA8le:poids ; ...)",
+                          "Lehrer (Modell:Gewicht; ...)",
+                          "Insegnanti (modello:peso; ...)",
+                          "Profesores (modelo:peso; ...)"}},
+            {"dialogues", {"Dialogues to generate",
+                           "Dialogues \xC3\xA0 g\xC3\xA9n\xC3\xA9rer",
+                           "Zu erzeugende Dialoge",
+                           "Dialoghi da generare",
+                           "Di\xC3\xA1logos que generar"}},
+            {"languages", {"Languages (fr;en;de;es;it)",
+                           "Langues (fr;en;de;es;it)",
+                           "Sprachen (fr;en;de;es;it)",
+                           "Lingue (fr;en;de;es;it)",
+                           "Idiomas (fr;en;de;es;it)"}},
+            {"teachers_list", {"Models of Albireo",
+                               "Mod\xC3\xA8les d'Albireo",
+                               "Modelle von Albireo",
+                               "Modelli di Albireo",
+                               "Modelos de Albireo"}},
+            {"generate", {"Generate the dialogues",
+                          "G\xC3\xA9n\xC3\xA9rer les dialogues",
+                          "Dialoge erzeugen",
+                          "Genera i dialoghi",
+                          "Generar los di\xC3\xA1logos"}},
+            {"stop_generation", {"Stop the generation",
+                                 "Arr\xC3\xAAter la g\xC3\xA9n\xC3\xA9ration",
+                                 "Erzeugung anhalten",
+                                 "Ferma la generazione",
+                                 "Detener la generaci\xC3\xB3n"}},
+            {"clear_generation", {"Erase the dialogues",
+                                  "Effacer les dialogues",
+                                  "Dialoge l\xC3\xB6schen",
+                                  "Cancella i dialoghi",
+                                  "Borrar los di\xC3\xA1logos"}},
+            {"albireo_models", {"Generative models of Albireo, to name as teachers by their identifier:",
+                                "Mod\xC3\xA8les g\xC3\xA9n\xC3\xA9ratifs d'Albireo, \xC3\xA0 nommer comme "
+                                "enseignants par leur identifiant :",
+                                "Generative Modelle von Albireo, als Lehrer mit ihrer Kennung anzugeben:",
+                                "Modelli generativi di Albireo, da indicare come insegnanti con il loro "
+                                "identificativo:",
+                                "Modelos generativos de Albireo, que se indican como profesores por su "
+                                "identificador:"}},
+            {"general_note", {"During the generation, Albireo serves each teacher it does not serve yet as its "
+                              "general model, then takes back its own.",
+                              "Pendant la g\xC3\xA9n\xC3\xA9ration, Albireo sert comme mod\xC3\xA8le "
+                              "g\xC3\xA9n\xC3\xA9ral chaque enseignant qu'il ne sert pas d\xC3\xA9j\xC3\xA0, puis "
+                              "reprend le sien.",
+                              "W\xC3\xA4hrend der Erzeugung verwendet Albireo jeden Lehrer, den es noch nicht "
+                              "bereitstellt, als allgemeines Modell und danach wieder sein eigenes.",
+                              "Durante la generazione, Albireo usa come modello generale ogni insegnante che non "
+                              "serve gi\xC3\xA0, poi riprende il proprio.",
+                              "Durante la generaci\xC3\xB3n, Albireo usa como modelo general cada profesor que "
+                              "a\xC3\xBAn no sirve y luego recupera el suyo."}},
+            {"no_teacher", {"Name one teacher at least, by its identifier among the models of Albireo.",
+                            "Nommez au moins un enseignant, par son identifiant parmi les mod\xC3\xA8les d'Albireo.",
+                            "Geben Sie mindestens einen Lehrer mit seiner Kennung unter den Modellen von Albireo an.",
+                            "Indicate almeno un insegnante con il suo identificativo tra i modelli di Albireo.",
+                            "Indique al menos un profesor por su identificador entre los modelos de Albireo."}},
+            {"bad_choice", {"Check the fields: visibility is organization or public, objective foundation or "
+                            "distillation, and the weights of the teachers are numbers.",
+                            "V\xC3\xA9rifiez les champs : la visibilit\xC3\xA9 vaut organization ou public, "
+                            "l'objectif foundation ou distillation, et les poids des enseignants sont des nombres.",
+                            "Pr\xC3\xBC" "fen Sie die Felder: Sichtbarkeit organization oder public, Ziel foundation "
+                            "oder distillation, Gewichte der Lehrer als Zahlen.",
+                            "Controllate i campi: visibilit\xC3\xA0 organization o public, obiettivo foundation o "
+                            "distillation, pesi degli insegnanti numerici.",
+                            "Revise los campos: visibilidad organization o public, objetivo foundation o "
+                            "distillation, y los pesos de los profesores son n\xC3\xBAmeros."}},
+            {"generation", {"Dialogues of the distillation",
+                            "Dialogues de la distillation",
+                            "Dialoge der Destillation",
+                            "Dialoghi della distillazione",
+                            "Di\xC3\xA1logos de la destilaci\xC3\xB3n"}},
+            {"held", {"held", "gard\xC3\xA9s", "gespeichert", "conservati", "guardados"}},
+            {"generated_count", {"generated", "g\xC3\xA9n\xC3\xA9r\xC3\xA9s", "erzeugt", "generati", "generados"}},
+            {"teacher_rank", {"teacher", "enseignant", "Lehrer", "insegnante", "profesor"}},
+            {"of", {"of", "sur", "von", "su", "de"}},
+            {"kept", {"kept", "gard\xC3\xA9s", "behalten", "conservati", "guardados"}},
+            {"questions", {"questions", "questions", "Fragen", "domande", "preguntas"}},
+            {"refused", {"refused", "refus\xC3\xA9s", "abgelehnt", "rifiutati", "rechazados"}},
+            {"error_label", {"error", "erreur", "Fehler", "errore", "error"}},
+            {"step_preparing", {"preparing",
+                                "pr\xC3\xA9paration",
+                                "Vorbereitung",
+                                "preparazione",
+                                "preparaci\xC3\xB3n"}},
+            {"step_reading", {"reading the documents",
+                              "lecture des documents",
+                              "Lesen der Dokumente",
+                              "lettura dei documenti",
+                              "lectura de los documentos"}},
+            {"step_downloading", {"downloading",
+                                  "t\xC3\xA9l\xC3\xA9" "chargement",
+                                  "Herunterladen",
+                                  "download",
+                                  "descarga"}},
+            {"step_loading", {"loading", "chargement", "Laden", "caricamento", "carga"}},
+            {"step_generating", {"generating",
+                                 "g\xC3\xA9n\xC3\xA9ration",
+                                 "Erzeugung",
+                                 "generazione",
+                                 "generaci\xC3\xB3n"}},
+            {"step_done", {"done", "termin\xC3\xA9" "e", "beendet", "terminata", "terminada"}},
+            {"step_stopped", {"stopped", "arr\xC3\xAAt\xC3\xA9" "e", "angehalten", "fermata", "detenida"}},
+            {"step_failed", {"failed", "en \xC3\xA9" "chec", "fehlgeschlagen", "non riuscita", "fallida"}},
+            {"installed", {"installed", "install\xC3\xA9", "installiert", "installato", "instalado"}},
+            {"to_download", {"to download",
+                             "\xC3\xA0 t\xC3\xA9l\xC3\xA9" "charger",
+                             "herunterzuladen",
+                             "da scaricare",
+                             "por descargar"}},
+            {"served", {"served", "servi", "bereitgestellt", "servito", "servido"}},
             {"frozen", {"The subscription keeps the policy it joined with until it ends.",
                         "L'abonnement garde la politique de son adh\xC3\xA9sion jusqu'\xC3\xA0 sa fin.",
                         "Das Abonnement beh\xC3\xA4lt die Richtlinie seines Beitritts bis zu seinem Ende.",
@@ -343,13 +477,17 @@ namespace
         {tab_data, "max_file_mb", "64"}, {tab_data, "pseudonymize", "yes"}, {tab_data, "import_pseudonymize", "yes"},
         {tab_master, "title", "Albireo-Training"}, {tab_master, "rounds", "40"},
         {tab_master, "round_minutes", "60"}, {tab_master, "min_students", "2"},
+        {tab_master, "architecture", "cygnus-s"}, {tab_master, "visibility", "organization"},
+        {tab_master, "objective", "foundation"}, {tab_master, "data_folder", ""},
+        {tab_master, "teachers", ""}, {tab_master, "dialogues", "500"}, {tab_master, "languages", "fr;en"},
         {tab_student, "organization_key", ""},
         {tab_settings, "relay_url", "https://cydral-technology.eu/api/training/v1/"}, {tab_settings, "grant", ""},
     };
     std::vector<action> actions = {
         {tab_data, "save_policy"},
         {tab_master, "create"}, {tab_master, "accept"}, {tab_master, "show_key"}, {tab_master, "dissolve"},
-        {tab_master, "export"}, {tab_master, "purge"},
+        {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "teachers_list"}, {tab_master, "generate"},
+        {tab_master, "stop_generation"}, {tab_master, "clear_generation"},
         {tab_student, "join"}, {tab_student, "leave"}, {tab_student, "inventory"},
         {tab_settings, "save"},
     };
@@ -361,6 +499,36 @@ namespace
         wchar_t b[64];
         swprintf(b, 64, L"%.1f %S", v, unit);
         return b;
+    }
+
+    // The dialogues of the distillation of this computer and the generation under way or ended, without its teachers.
+    std::wstring distillation_text(const json& d)
+    {
+        if (!d.is_object())
+            return std::wstring();
+        std::wstring t = L"\r\n\r\n" + tr("generation") + L": " + std::to_wstring(d["held"].as_int(0)) + L" " +
+            tr("held") + L", " + std::to_wstring(d["generated"].as_int(0)) + L" " + tr("generated_count") + L"\r\n";
+        if (!d.contains("step"))
+            return t;
+        const std::string step = d["step"].as_string();
+        static const std::vector<std::string> steps = {"preparing", "reading", "downloading", "loading", "generating",
+                                                       "done", "stopped", "failed"};
+        t += L"  " + (std::find(steps.begin(), steps.end(), step) != steps.end() ? tr("step_" + step) : widen(step));
+        if (d["teacher"].as_int(0) > 0)
+            t += L", " + tr("teacher_rank") + L" " + std::to_wstring(d["teacher"].as_int()) + L" " + tr("of") + L" " +
+                 std::to_wstring(d["teachers"].as_int());
+        if (step == "downloading" && d.contains("download_percent"))
+            t += L", " + std::to_wstring(d["download_percent"].as_int(0)) + L" %";
+        t += L"\r\n";
+        const json& c = d["counts"];
+        if (c.is_object())
+            t += L"  " + tr("kept") + L" " + std::to_wstring(c["kept"].as_int(0)) + L" " + tr("of") + L" " +
+                 std::to_wstring(d["target"].as_int(0)) + L", " + tr("questions") + L" " +
+                 std::to_wstring(c["questions"].as_int(0)) + L", " + tr("refused") + L" " +
+                 widen(c["rejected"].dump()) + L"\r\n";
+        if (d.contains("error"))
+            t += L"  " + tr("error_label") + L": " + widen(d["error"].as_string()) + L"\r\n";
+        return t;
     }
 
     std::wstring tab_text(int tab, const json& s)
@@ -402,19 +570,24 @@ namespace
         {
             const json& roles = s["roles"];
             if (!roles.is_object())
-                return tr("roles_off");
+                return tr("roles_off") + (tab == tab_master ? distillation_text(s["distillation"]) : std::wstring());
+            // A field of the status, a round of the session named an iteration, as the labels and the website say.
             const auto line = [](const json& o, const char* name) {
-                return o.contains(name) ? widen(std::string(name) + ": " +
+                std::string label = name;
+                const size_t round = label.find("round");
+                if (round != std::string::npos)
+                    label.replace(round, 5, "iteration");
+                return o.contains(name) ? widen(label + ": " +
                     (o[name].is_string() ? o[name].as_string() : o[name].dump())) + L"\r\n" : std::wstring();
             };
             if (tab == tab_master)
             {
                 if (!roles.contains("master"))
-                    return tr("no_master");
+                    return tr("no_master") + distillation_text(s["distillation"]);
                 const json& m = roles["master"];
-                for (const char* name : {"title", "session", "kind", "architecture", "created", "create_error", "ended",
-                                         "end_reason", "rounds", "rounds_planned", "members", "queued", "orders",
-                                         "digest", "last_error"})
+                for (const char* name : {"title", "session", "kind", "architecture", "objective", "data_shares",
+                                         "data_bytes", "created", "create_error", "ended", "end_reason", "rounds",
+                                         "rounds_planned", "members", "queued", "orders", "digest", "last_error"})
                     t += line(m, name);
                 const json& pending = m["pending"];
                 if (pending.size() > 0)
@@ -424,7 +597,7 @@ namespace
                         t += L"  " + widen(q["key"].as_string()) + L"  memory " +
                              std::to_wstring(q["memory_mb"].as_int()) + L" MB\r\n";
                 }
-                t += L"\r\nrounds:\r\n";
+                t += L"\r\niterations:\r\n";
                 for (const json& r : m["last_rounds"].elements())
                 {
                     wchar_t b[200];
@@ -434,6 +607,7 @@ namespace
                             std::to_wstring(r["validated"].as_double()).c_str() : L"-");
                     t += b;
                 }
+                t += distillation_text(s["distillation"]);
             }
             else if (tab == tab_student)
             {
@@ -460,7 +634,7 @@ namespace
                 if (roles.contains("master"))
                 {
                     const json& m = roles["master"];
-                    t += L"Master: round " + std::to_wstring(m["rounds"].as_int()) + L" of " +
+                    t += L"Master: iteration " + std::to_wstring(m["rounds"].as_int()) + L" of " +
                          std::to_wstring(m["rounds_planned"].as_int()) + L", " +
                          std::to_wstring(m["members"].as_int()) + L" members, " +
                          std::to_wstring(m["queued"].as_int()) + L" sendings waiting\r\n";
@@ -468,7 +642,7 @@ namespace
                 if (roles.contains("student"))
                 {
                     const json& st = roles["student"];
-                    t += L"Student: round " + std::to_wstring(st["round"].as_int()) +
+                    t += L"Student: iteration " + std::to_wstring(st["round"].as_int()) +
                          (st.contains("local_loss") ? L", loss " + std::to_wstring(st["local_loss"].as_double()) :
                           std::wstring()) + L", " + std::to_wstring(st["corpus_documents"].as_int()) +
                          L" documents\r\n";
@@ -689,6 +863,65 @@ namespace
         CloseHandle(info.hProcess);
     }
 
+    // The items of a list typed in a field, separated by semicolons, without their spaces around.
+    std::vector<std::wstring> typed_list(const std::wstring& w)
+    {
+        std::vector<std::wstring> items;
+        size_t start = 0;
+        while (start <= w.size())
+        {
+            const size_t end = w.find(L';', start);
+            std::wstring item = w.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
+            while (!item.empty() && item.front() == L' ') item.erase(item.begin());
+            while (!item.empty() && item.back() == L' ') item.pop_back();
+            if (!item.empty())
+                items.push_back(item);
+            if (end == std::wstring::npos)
+                break;
+            start = end + 1;
+        }
+        return items;
+    }
+
+    // A choice typed in a field: its text without spaces around, in lower case.
+    std::string typed_choice(const char* label)
+    {
+        std::wstring w = field_text(label);
+        while (!w.empty() && w.front() == L' ') w.erase(w.begin());
+        while (!w.empty() && w.back() == L' ') w.pop_back();
+        for (wchar_t& c : w) c = static_cast<wchar_t>(std::towlower(c));
+        return narrow(w);
+    }
+
+    // The generative models of Albireo, which an administrator reads without elevation, to name the teachers.
+    void show_teachers()
+    {
+        json request = json::object(), reply;
+        request["type"] = "distillation_models";
+        if (!ask_service(request, reply))
+        {
+            MessageBoxW(window, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+            return;
+        }
+        if (reply.contains("error"))
+        {
+            MessageBoxW(window, widen(reply["error"].as_string()).c_str(), L"Albireo-Training", MB_ICONERROR);
+            return;
+        }
+        std::wstring list = tr("albireo_models") + L"\r\n";
+        for (const json& m : reply["models"].elements())
+        {
+            wchar_t size[64];
+            swprintf(size, 64, L"%.1f GB", m["size"].as_double(0) / 1e9);
+            list += L"\r\n" + widen(m["id"].as_string()) + L"   (" + widen(m["publisher"].as_string()) + L", " +
+                widen(m["license"].as_string()) + L", " + size + L", " + tr(m["installed"].as_bool(false) ?
+                "installed" : "to_download") + (m["served"].as_bool(false) ? L", " + tr("served") : std::wstring()) +
+                L")";
+        }
+        list += L"\r\n\r\n" + tr("general_note");
+        MessageBoxW(window, list.c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+    }
+
     void on_action(const std::string& label)
     {
         json requests = json::array();
@@ -756,9 +989,20 @@ namespace
         {
             json m = json::object();
             const std::string title = narrow(field_text("title"));
+            const std::string architecture = typed_choice("architecture"), visibility = typed_choice("visibility"),
+                objective = typed_choice("objective"), folder = narrow(field_text("data_folder"));
+            if ((visibility != "organization" && visibility != "public") ||
+                (objective != "foundation" && objective != "distillation"))
+            {
+                MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
             m["title"] = title.empty() ? std::string("Albireo-Training") : title;
-            m["architecture"] = "cygnus-test";
-            m["visibility"] = "organization";
+            m["architecture"] = architecture.empty() ? std::string("cygnus-s") : architecture;
+            m["visibility"] = visibility;
+            m["objective"] = objective;
+            if (!folder.empty())
+                m["data_folder"] = folder;
             m["rounds"] = std::max<long long>(1, field_number("rounds", 40));
             m["round_seconds"] = std::max<long long>(60, 60 * field_number("round_minutes", 60));
             m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
@@ -780,6 +1024,62 @@ namespace
                     requests.push_back(a);
                 }
         }
+        else if (label == "teachers_list")
+        {
+            show_teachers();
+            return;
+        }
+        else if (label == "generate")
+        {
+            // The teachers as model or model:weight, separated by semicolons; the length of the answers and of the
+            // passages after the window of the architecture.
+            json teachers = json::array();
+            for (const std::wstring& item : typed_list(field_text("teachers")))
+            {
+                json teacher = json::object();
+                const size_t colon = item.rfind(L':');
+                teacher["model"] = narrow(item.substr(0, colon));
+                if (colon != std::wstring::npos)
+                {
+                    const std::wstring w = item.substr(colon + 1);
+                    wchar_t* end = nullptr;
+                    const double weight = std::wcstod(w.c_str(), &end);
+                    if (w.empty() || !end || *end != L'\0' || !(weight > 0))
+                    {
+                        MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
+                        return;
+                    }
+                    teacher["weight"] = weight;
+                }
+                teachers.push_back(teacher);
+            }
+            const std::string architecture = typed_choice("architecture");
+            if (teachers.size() == 0)
+            {
+                MessageBoxW(window, tr("no_teacher").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            json settings = json::object(), languages = json::array();
+            settings["dialogues"] = std::max<long long>(1, std::min<long long>(200000, field_number("dialogues", 500)));
+            for (std::wstring language : typed_list(field_text("languages")))
+            {
+                for (wchar_t& c : language) c = static_cast<wchar_t>(std::towlower(c));
+                languages.push_back(narrow(language));
+            }
+            if (languages.size() > 0)
+                settings["languages"] = languages;
+            settings["max_answer_tokens"] = architecture == "cygnus-m" ? 640 : architecture == "cygnus-test" ? 64 : 192;
+            settings["passage_chars"] = architecture == "cygnus-m" ? 1500 : architecture == "cygnus-test" ? 200 : 500;
+            q["type"] = "distillation_start";
+            q["settings"] = settings;
+            q["teachers"] = teachers;
+            const std::string folder = narrow(field_text("data_folder"));
+            if (!folder.empty())
+                q["data_folder"] = folder;
+            requests.push_back(q);
+        }
+        else if (label == "stop_generation") { q["type"] = "distillation_stop"; requests.push_back(q); }
+        else if (label == "clear_generation") { q["type"] = "distillation_clear"; requests.push_back(q); }
         else if (label == "show_key") { q["type"] = "master_key"; requests.push_back(q); }
         else if (label == "dissolve") { q["type"] = "master_dissolve"; requests.push_back(q); }
         else if (label == "purge") { q["type"] = "master_purge"; requests.push_back(q); }
@@ -818,6 +1118,49 @@ namespace
         }
         if (requests.size() > 0)
             elevated(requests);
+    }
+
+    // The fields and the buttons of each tab under its text, in as many rows as the width needs: the text leaves the
+    // room the shown tab takes.
+    void layout(int w, int hh)
+    {
+        MoveWindow(tabs, 8, 8, w - 16, hh - 56, TRUE);
+        RECT r = {8, 8, w - 8, hh - 48};
+        TabCtrl_AdjustRect(tabs, FALSE, &r);
+        const int width = std::max(1, static_cast<int>(r.right - r.left));
+        const int per_row = std::max(1, width / 180), buttons_per_row = std::max(1, width / 160);
+        std::map<int, int> field_count, button_count;
+        for (const field& f : fields)
+            ++field_count[f.tab];
+        for (const action& a : actions)
+            ++button_count[a.tab];
+        const auto rows = [](int n, int per) { return (n + per - 1) / per; };
+        const auto form = [&](int tab) {
+            const int n = field_count[tab], b = button_count[tab];
+            return rows(n, per_row) * 44 + rows(b, buttons_per_row) * 30 + (n + b > 0 ? 6 : 0);
+        };
+        MoveWindow(text, r.left, r.top, width, std::max(40, static_cast<int>(r.bottom - r.top) -
+            form(TabCtrl_GetCurSel(tabs))), TRUE);
+        std::map<int, int> placed;
+        for (field& f : fields)
+        {
+            const int k = placed[f.tab]++;
+            const int cell = width / std::max(1, std::min(field_count[f.tab], per_row));
+            const int top = r.bottom - form(f.tab) + 4 + (k / per_row) * 44;
+            const int x = r.left + (k % per_row) * cell;
+            MoveWindow(f.caption, x, top, cell - 8, 16, TRUE);
+            MoveWindow(f.edit, x, top + 16, cell - 8, 22, TRUE);
+        }
+        std::map<int, int> pressed;
+        for (action& a : actions)
+        {
+            const int k = pressed[a.tab]++;
+            const int top = r.bottom - rows(button_count[a.tab], buttons_per_row) * 30 + (k / buttons_per_row) * 30;
+            MoveWindow(a.button, r.left + (k % buttons_per_row) * 160, top, 154, 26, TRUE);
+        }
+        MoveWindow(enable_button, 8, hh - 40, 120, 30, TRUE);
+        MoveWindow(disable_button, 136, hh - 40, 120, 30, TRUE);
+        MoveWindow(selftest_button, 264, hh - 40, 200, 30, TRUE);
     }
 
     LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -876,40 +1219,17 @@ namespace
                 return 0;
             }
             case WM_SIZE:
-            {
-                const int w = LOWORD(lp), hh = HIWORD(lp);
-                MoveWindow(tabs, 8, 8, w - 16, hh - 56, TRUE);
-                RECT r = {8, 8, w - 8, hh - 48};
-                TabCtrl_AdjustRect(tabs, FALSE, &r);
-                // The fields and the buttons of a tab of the roles under its text: one row of fields, one of buttons.
-                const int form = 76;
-                MoveWindow(text, r.left, r.top, r.right - r.left, r.bottom - r.top - form, TRUE);
-                std::map<int, int> placed;
-                for (field& f : fields)
-                {
-                    const int k = placed[f.tab]++;
-                    const int count = static_cast<int>(std::count_if(fields.begin(), fields.end(),
-                        [&](const field& g) { return g.tab == f.tab; }));
-                    const int width = (r.right - r.left) / std::max(1, count);
-                    const int x = r.left + k * width;
-                    MoveWindow(f.caption, x, r.bottom - form + 4, width - 8, 16, TRUE);
-                    MoveWindow(f.edit, x, r.bottom - form + 20, width - 8, 22, TRUE);
-                }
-                std::map<int, int> buttons;
-                for (action& a : actions)
-                {
-                    const int k = buttons[a.tab]++;
-                    MoveWindow(a.button, r.left + k * 128, r.bottom - 30, 122, 26, TRUE);
-                }
-                MoveWindow(enable_button, 8, hh - 40, 120, 30, TRUE);
-                MoveWindow(disable_button, 136, hh - 40, 120, 30, TRUE);
-                MoveWindow(selftest_button, 264, hh - 40, 200, 30, TRUE);
+                layout(LOWORD(lp), HIWORD(lp));
                 return 0;
-            }
             case WM_NOTIFY:
                 if (reinterpret_cast<NMHDR*>(lp)->code == TCN_SELCHANGE)
                 {
                     show_tab_controls(TabCtrl_GetCurSel(tabs));
+                    {
+                        RECT c = {};
+                        GetClientRect(h, &c);
+                        layout(c.right, c.bottom);
+                    }
                     if (TabCtrl_GetCurSel(tabs) == tab_data)
                         policy_filled = false;
                     shown.clear();
@@ -947,7 +1267,7 @@ namespace
             wc.lpszClassName = L"AlbireoTrainingWindow";
             RegisterClassW(&wc);
             window = CreateWindowExW(0, wc.lpszClassName, L"Albireo-Training", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                CW_USEDEFAULT, 860, 600, nullptr, nullptr, instance, nullptr);
+                CW_USEDEFAULT, 980, 700, nullptr, nullptr, instance, nullptr);
         }
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
@@ -1027,7 +1347,8 @@ namespace
             {"policy", "save_policy"}, {"master_create", "create"}, {"master_accept", "accept"},
             {"master_key", "show_key"}, {"master_dissolve", "dissolve"}, {"master_export", "export"},
             {"master_purge", "purge"}, {"student_join", "join"}, {"student_leave", "leave"},
-            {"inventory", "inventory"}, {"relay", "save"},
+            {"inventory", "inventory"}, {"relay", "save"}, {"distillation_start", "generate"},
+            {"distillation_stop", "stop_generation"}, {"distillation_clear", "clear_generation"},
         };
         const auto it = labels.find(type);
         return it == labels.end() ? nullptr : it->second;
@@ -1092,6 +1413,13 @@ namespace
             }
             else if (type == "master_export")
                 shown_values["folder"] = q["folder"].as_string();
+            else if (type == "distillation_start")
+            {
+                shown_values["teachers"] = q["teachers"];
+                shown_values["settings"] = q["settings"];
+                if (q.contains("data_folder"))
+                    shown_values["data_folder"] = q["data_folder"];
+            }
             else if (type == "master_accept")
                 shown_values["key"] = q["key"].as_string();
             for (const auto& kv : shown_values.items())

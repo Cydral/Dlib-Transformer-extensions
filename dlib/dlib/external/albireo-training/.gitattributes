@@ -1,0 +1,2 @@
+# The public key of the update feed keeps its LF ends of line in every checkout.
+resources/*.pem -text

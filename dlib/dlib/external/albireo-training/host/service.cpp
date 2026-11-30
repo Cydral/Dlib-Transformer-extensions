@@ -20,22 +20,34 @@
                                           "master_accept", "master_decline", "master_exclude",
                                           "master_dissolve", "master_export", "master_purge",
                                           "master_key", "student_join", "student_leave",
-                                          "inventory") or purges before an uninstallation
+                                          "inventory"), generates the dialogues of a distillation
+                                          ("distillation_start", "distillation_stop",
+                                          "distillation_clear") or purges before an uninstallation
                                           ("uninstall"); the status shows the folders of the
-                                          policy to the accounts of administrators alone.
+                                          policy to the accounts of administrators alone, who
+                                          also read the generative models of Albireo
+                                          ("distillation_models").
     The roles live in training_host (core/training_host.h): the session of the master and the
     subscription of the student, kept across restarts by their checkpoints, their secrets sealed by
     DPAPI for LocalSystem in the folder state. The worker computes the model of the student, and
     starts only while a subscription runs; the collector of the console session takes the inventory
     of the documents of its account for the corpus of the subscription, every six hours at most and
-    while the computer computes, pseudonymized by Pseudalis as the policy of the session asks. The
-    export of the model is written as the client of the window, in a folder that is no link. The
-    uninstallation ends both roles, gives their ends a minute to reach the relay, then purges here
-    the checkpoints, the workspace, the corpora of Pseudalis, the journal and the folder of the
-    state before it answers; a component turned off contacts no relay and purges at once. A stop of
-    the service ends the requests to the relay in progress (http_cancel_all()) and those of the
-    worker before the roles stop, and a stop of the roles ends the collector of an inventory under
-    way, whose documents keep their decisions.
+    while the computer computes, pseudonymized by Pseudalis as the policy of the session asks. A
+    master that brings its data has the collector read the folder its administrator chose
+    (master_data()), under the local policy and pseudonymized for a public session, in an area of
+    the workspace emptied before and after, and at the start of the service; a stop or an
+    uninstallation of the roles ends that reading and waits for it. The export of the model is
+    written as the client of the window, in a folder that is no link. The uninstallation ends both
+    roles, gives their ends a minute to reach the relay, then purges here the checkpoints, the
+    workspace, the corpora of Pseudalis, the journal and the folder of the state before it answers;
+    a component turned off contacts no relay and purges at once. The dialogues of a distillation are
+    written by the generative models of the Albireo of this computer, through its local interface, on
+    a thread of their own that a stop of the service or the uninstallation ends first; the store keeps
+    them sealed in an area of the workspace, without the name of a teacher (core/distillation.h).
+    A stop of the service ends the
+    requests to the relay in progress (http_cancel_all()) and those of the worker before the roles
+    stop, and a stop of the roles ends the collector of an inventory under way, whose documents keep
+    their decisions.
     A session open without a fresh report of its agent counts as active: the computer computes
     only while every open session reports its idleness, and a logon, an unlock or a connection to
     a session counts as an input.
@@ -79,12 +91,14 @@ int main()
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/log.h"
 #include "../../albireo/common/platform.h"
+#include "../../albireo/host/certificates.h"
 #include "../../albireo/host/http_fetch.h"
 #include "../../albireo/windows/service_client.h"
 #include "../common/version.h"
 #include "../core/channel.h"
 #include "../core/collector.h"
 #include "../core/compute.h"
+#include "../core/distillation.h"
 #include "../core/grant.h"
 #include "../core/journal.h"
 #include "../core/model.h"
@@ -322,6 +336,14 @@ namespace
         void stop_host();
         void roles_loop(std::atomic<bool>& stop);
         void corpus_inventory(std::shared_ptr<training_host> host);
+        // Starts the collector of the console session, confined, and gives the profile of its account.
+        bool start_collector(win::job& j, win::confined_process& p, std::string& profile, std::string& error);
+        // The documents of a folder of this computer for a session of its master (host_services).
+        std::vector<std::string> master_data(const std::string& folder, bool public_session);
+        // Ends the reading of the data of a master under way and waits for it, a minute at most; stop_master_data()
+        // also refuses every reading until the roles start again.
+        void end_master_data();
+        void stop_master_data();
         static json roles_status(training_host& host);
         json role_request(const std::string& type, const json& request, HANDLE pipe);
         bool send_control(const json& m);
@@ -379,10 +401,52 @@ namespace
         // volume of a document holds back then fails at once.
         std::mutex collector_m_;
         win::job* collector_job_ = nullptr;
+        win::job* master_job_ = nullptr;               // the collector reading the data of a master
+        std::mutex master_data_m_;                     // one reading of the data of a master at a time
+        std::atomic<int> master_data_calls_{0};        // readings under way, which a stop of the roles waits for
+        std::atomic<bool> master_data_stop_{false};    // the roles stop or uninstall: no reading runs or starts
         void end_collector();
         std::thread corpus_thread_;
         std::atomic<bool> corpus_running_{false}, corpus_requested_{false};
         std::atomic<bool> corpus_stop_{false};
+
+        /*
+            The generation of the dialogues of a distillation (core/distillation.h), on a thread of its own: the
+            window chooses its teachers among the generative models of Albireo, which this thread asks through the
+            local interface of Albireo. Their identifiers stay in the thread, out of the state the window reads,
+            of the log and of every file; the errors name a teacher by its rank. A teacher that Albireo does not
+            serve yet is downloaded, then taken as the general model of Albireo for the time of its share: the file
+            albireo-restore.json names the model that function had, and the digest of the teacher, so that the
+            prober of Albireo gives that function back after a generation cut short.
+        */
+        struct distillation_job
+        {
+            distillation_settings settings;
+            std::vector<std::pair<std::string, double>> teachers;   // model, weight
+            std::string data_folder;        // its passages always pseudonymized: a public session may take them
+        };
+        json distillation_models();
+        json distillation_start(const json& request);
+        void distillation_run(const distillation_job& job);
+        // Asks the generation to stop and waits for its end, seconds at most; false when it runs still.
+        bool distillation_end(int seconds);
+        void distillation_show(const std::string& step, const json& values);
+        // The counts of the store, after a writing or an erasure.
+        void distillation_count(dialogue_store& store);
+        // Gives Albireo back the general model a generation took for a teacher, when the record names one; the prober
+        // leaves a record to the generation under way and waits ten minutes between two requests, where a generation
+        // and the uninstallation ask at once. restore_locked() is called under albireo_model_m_; both return false
+        // when the record remains.
+        bool restore_albireo_model(service_client& albireo, bool from_prober = false);
+        bool restore_locked(service_client& albireo, bool throttled = false);
+        std::string albireo_restore_file() const { return join_path(folder_, "albireo-restore.json"); }
+        double restore_logged_ = -1e9;         // the last error of a restore in the log, under albireo_model_m_
+        double restore_tried_ = -1e9;          // the last request for the former model after the teacher left
+        std::mutex distillation_m_;
+        std::thread distillation_thread_;
+        std::atomic<bool> distillation_stop_{false}, distillation_running_{false};
+        json distillation_ = json::object();   // what the window shows of the generation, guarded by distillation_m_
+        std::mutex albireo_model_m_;           // the general model of Albireo: taken and given back one at a time
     };
 
     void training_service::readings_of_sessions(host_readings& r)
@@ -455,6 +519,9 @@ namespace
                 albireo_idle_ = idle;
                 albireo_checked_ = now();
             }
+            // A generation cut short by a stop of the service left the general model of Albireo to a teacher.
+            if (answered && !distillation_running_ && file_exists(albireo_restore_file()))
+                restore_albireo_model(albireo, true);
             WaitForSingleObject(stop_event, 5000);
         }
     }
@@ -465,6 +532,672 @@ namespace
         const double t = now();
         r.albireo_present = albireo_present_;
         r.albireo_idle_seconds = albireo_present_ && albireo_idle_ >= 0 ? albireo_idle_ + (t - albireo_checked_) : -1;
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // The generation of the dialogues of a distillation.
+
+    namespace
+    {
+        // An identifier of a model of Albireo, as its routes take it.
+        bool model_identifier(const std::string& id)
+        {
+            if (id.empty() || id.size() > 128)
+                return false;
+            for (char c : id)
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                      c == '-' || c == '_'))
+                    return false;
+            return true;
+        }
+
+        // The entry of a model in the overview of Albireo, nullptr when it is not a generative model there.
+        const json* model_entry(const json& overview, const std::string& id)
+        {
+            for (const json& m : overview["models"].elements())
+                if (m["id"].as_string() == id)
+                    return &m;
+            return nullptr;
+        }
+
+        bool served_by(const json& models, const std::string& id)
+        {
+            for (const json& m : models["data"].elements())
+                if (m["id"].as_string() == id)
+                    return true;
+            return false;
+        }
+
+        // What Albireo answered to a failed request without its text, which may name a model: its code, or that it
+        // refused, or the failure of the transport (out is not an object when no answer came).
+        std::string albireo_refusal(const json& out, const std::string& transport)
+        {
+            std::string code = out["error"]["code"].as_string();
+            if (code.empty())
+                code = out["code"].as_string();
+            const bool readable = !code.empty() && code.size() <= 64 &&
+                code.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos;
+            if (readable)
+                return "Albireo refused (" + code + ")";
+            if (out.is_object())
+                return "Albireo refused the request";
+            return "Albireo did not answer (" + transport.substr(0, 64) + ")";
+        }
+    }
+
+    json training_service::distillation_models()
+    {
+        // The generative models of Albireo the window offers as teachers: what the web application of Albireo
+        // shows to every user of this computer.
+        service_client albireo;
+        json overview, served, reply = json::object();
+        std::string error;
+        if (!albireo.get("/albireo/v1/models", overview, error, 15))
+            throw std::runtime_error("Albireo does not answer (" + error + ")");
+        albireo.get("/v1/models", served, error, 15);
+        json list = json::array();
+        for (const json& m : overview["models"].elements())
+        {
+            json e = json::object();
+            e["id"] = m["id"];
+            e["name"] = m["name"];
+            e["publisher"] = m["publisher"];
+            e["license"] = m["license"];
+            e["installed"] = m["installed"].as_bool(false);
+            e["size"] = m["total_size"];
+            e["served"] = served_by(served, m["id"].as_string());
+            list.push_back(e);
+        }
+        reply["models"] = list;
+        reply["general"] = overview["selected"]["general"];
+        return reply;
+    }
+
+    json training_service::distillation_start(const json& request)
+    {
+        strict_object o(request, "request", 6);
+        o.choice("type", {"distillation_start"});
+        distillation_job job;
+        job.settings = distillation_settings::from_json(o.raw("settings"));
+        const json& teachers = o.raw("teachers");
+        if (!teachers.is_array() || teachers.size() == 0 || teachers.size() > 8)
+            throw schema_error("request.teachers: one to eight teachers are expected");
+        for (const json& t : teachers.elements())
+        {
+            strict_object to(t, "request.teachers", 2);
+            const std::string model = to.token("model", 128, "-_.");
+            const double weight = to.number("weight", 0.01, 100, 1);
+            to.done();
+            if (!model_identifier(model))
+                throw schema_error("request.teachers: the identifier of a model of Albireo is expected");
+            for (const auto& other : job.teachers)
+                if (other.first == model)
+                    throw schema_error("request.teachers: a model is given twice");
+            job.teachers.push_back({model, weight});
+        }
+        if (o.has("data_folder"))
+        {
+            job.data_folder = o.text("data_folder", 1024, std::string());
+            if (job.data_folder.find('\0') != std::string::npos)
+                throw schema_error("request.data_folder: a folder is expected");
+        }
+        o.done();
+        {
+            // A component turned off computes nothing for its roles, and generates nothing either.
+            std::lock_guard<std::mutex> lock(m_);
+            if (!settings_.enabled)
+                throw std::runtime_error("the component is off: turn it on to generate dialogues");
+        }
+        // The flags of a stop or an uninstallation are read under the lock that their end of the generation takes:
+        // a start either comes before that end, which waits for it, or sees them.
+        std::lock_guard<std::mutex> lock(distillation_m_);
+        if (uninstalling_ || service_stops_)
+            throw std::runtime_error("the component stops");
+        if (!ws_ || !journal_)
+            throw std::runtime_error("the workspace of the component is not open");
+        if (distillation_running_)
+            throw std::runtime_error("a generation of dialogues is under way");
+        if (distillation_thread_.joinable())
+            distillation_thread_.join();
+        distillation_stop_ = false;
+        distillation_running_ = true;
+        json held = distillation_["held"], generated = distillation_["generated"];
+        distillation_ = json::object();
+        distillation_["step"] = "preparing";
+        distillation_["teachers"] = static_cast<long long>(job.teachers.size());
+        distillation_["target"] = job.settings.dialogues;
+        distillation_["held"] = held;
+        distillation_["generated"] = generated;
+        try
+        {
+            distillation_thread_ = std::thread([this, job] { distillation_run(job); });
+        }
+        catch (...)
+        {
+            distillation_running_ = false;
+            throw;
+        }
+        log_info("distillation: a generation of " + std::to_string(job.settings.dialogues) + " dialogues starts with " +
+            std::to_string(job.teachers.size()) + " teachers");
+        json reply = json::object();
+        reply["ok"] = true;
+        return reply;
+    }
+
+    bool training_service::distillation_end(int seconds)
+    {
+        distillation_stop_ = true;
+        for (int k = 0; k < 10 * seconds && distillation_running_; ++k)
+            Sleep(100);
+        std::lock_guard<std::mutex> lock(distillation_m_);
+        if (distillation_running_)
+            return false;
+        if (distillation_thread_.joinable())
+            distillation_thread_.join();
+        return true;
+    }
+
+    void training_service::distillation_show(const std::string& step, const json& values)
+    {
+        std::lock_guard<std::mutex> lock(distillation_m_);
+        distillation_["step"] = step;
+        if (values.is_object())
+            for (const auto& kv : values.items())
+                distillation_[kv.first] = kv.second;
+    }
+
+    void training_service::distillation_count(dialogue_store& store)
+    {
+        const long long held = store.count(), generated = store.generated();
+        std::lock_guard<std::mutex> lock(distillation_m_);
+        distillation_["held"] = held;
+        distillation_["generated"] = generated;
+    }
+
+    bool training_service::restore_albireo_model(service_client& albireo, bool from_prober)
+    {
+        std::lock_guard<std::mutex> lock(albireo_model_m_);
+        if (from_prober && distillation_running_)
+            return false;
+        return restore_locked(albireo, from_prober);
+    }
+
+    bool training_service::restore_locked(service_client& albireo, bool throttled)
+    {
+        std::string sealed;
+        if (!read_file(albireo_restore_file(), sealed, 1 << 16))
+            return true;
+        json r;
+        try
+        {
+            r = json::parse_or_null(dpapi_open(sealed));
+        }
+        catch (const std::exception&)
+        {
+            remove_file(albireo_restore_file());
+            log_error("distillation: a record of the general model of Albireo that this service did not seal was "
+                "removed");
+            return true;
+        }
+        json overview, out;
+        std::string error;
+        if (!albireo.get("/albireo/v1/models", overview, error, 30))
+            return false;     // Albireo does not answer: the prober tries again
+        const std::string general = overview["selected"]["general"].as_string();
+        const std::string previous = r["previous"].as_string();
+        const bool former = model_identifier(previous);
+        const bool released = r["released"].as_bool(false);
+        // The teacher still serves the general function, which the generation gave it.
+        const bool ours = model_identifier(general) && to_hex(sha256(general)) == r["teacher"].as_string();
+        json body = json::object();
+        body["role"] = "general";
+        const auto activate_former = [&] {
+            out = json();
+            return former &&
+                albireo.send("POST", "/albireo/v1/models/" + previous + "/activate", body, out, error, 900);
+        };
+        // A refusal that lasts: the former model removed, being removed or of another kind.
+        const auto lasting = [&] {
+            const std::string code = out["code"].as_string();
+            return code == "not_installed" || code == "being_deleted" || code == "unknown_role" ||
+                code == "needs_embedding_model" || code == "embedding_model_only";
+        };
+        const auto later = [&](const std::string& what) {
+            if (now() - restore_logged_ > 3600)
+            {
+                log_error("distillation: " + what + " (" + albireo_refusal(out, error) + "); the prober tries again");
+                restore_logged_ = now();
+            }
+            return false;
+        };
+        bool restored = false, lost = false;
+        if (released)
+        {
+            /*
+                The teacher left every function already, and the former model waits for Albireo to take it: the
+                prober asks again once in ten minutes at most, a generation and the uninstallation at once, while
+                the general function stays the one Albireo gave when the teacher left; a model chosen since keeps
+                it.
+            */
+            if (!r.contains("released_general"))
+            {
+                /*
+                    A record that says nothing of it, which an earlier version of this program wrote or which a
+                    request that failed left: what Albireo serves now becomes the reference, written before the
+                    former model is asked for, so that a model the user chooses afterwards keeps the function.
+                */
+                r["released_general"] = general;
+                if (!write_file_atomic(albireo_restore_file(), dpapi_seal(r.dump())))
+                {
+                    log_error("distillation: the record of the general model of Albireo cannot be written: choose "
+                        "the general model again in Albireo");
+                    remove_file(albireo_restore_file());
+                    return false;
+                }
+            }
+            else if (general != r["released_general"].as_string())
+            {
+                log_info("distillation: the general model of Albireo was chosen again since the teacher left it");
+                remove_file(albireo_restore_file());
+                return true;
+            }
+            if (throttled && now() - restore_tried_ < 600)
+                return false;
+            restore_tried_ = now();
+            restored = activate_former();
+            if (!restored && (!out.is_object() || !lasting()))
+                return later("Albireo did not take back its former general model yet");
+            lost = !restored;
+        }
+        // The function changed hands since (the administrator of Albireo chose another model): nothing to give back.
+        else if (ours)
+        {
+            restored = activate_former();
+            // Without an answer of Albireo, the prober tries again later.
+            if (!restored && former && !out.is_object())
+                return later("Albireo did not take back its general model");
+            if (!restored)
+            {
+                /*
+                    Without a former model, or with one that Albireo no longer takes, the teacher leaves every
+                    function to the default models of Albireo, which then unloads it, unless the user had chosen it
+                    for a function of its own, which it keeps once the general function is settled. A former model
+                    that failed to load beside the teacher, or another refusal, is asked again once the teacher has
+                    left and freed its memory; when it fails again for a passing reason, the record says that the
+                    teacher left and what Albireo serves since, and the prober asks for the former model again,
+                    the functions of the user left to the models of Albireo until it comes back.
+                */
+                const bool lasts = !former || lasting();
+                // The functions the user had chosen the teacher for, which the release gives to the models that
+                // come with Albireo.
+                std::vector<std::string> own_roles;
+                for (const auto& kv : overview["selected"].items())
+                    if (kv.first != "general" && kv.second.as_string() == general)
+                        own_roles.push_back(kv.first);
+                out = json();
+                if (!albireo.send("POST", "/albireo/v1/models/" + general + "/deactivate", json::object(), out, error,
+                        120))
+                    return later("Albireo did not release the teacher");
+                if (!lasts)
+                {
+                    restored = activate_former();
+                    if (!restored && (!out.is_object() || !lasting()))
+                    {
+                        /*
+                            The former model waits: the record says that the teacher left and what Albireo serves
+                            since, so that a model the user chooses meanwhile keeps the function. Without an answer
+                            of Albireo the record says nothing of it, and the next request takes what Albireo serves
+                            then as that model. The functions the user had chosen the teacher for stay with the
+                            models of Albireo while the general function waits: giving them back here would load
+                            the teacher again, and the memory it took is what the former model waits for.
+                        */
+                        json now_served;
+                        std::string served_error;
+                        const bool told = albireo.get("/albireo/v1/models", now_served, served_error, 30);
+                        r["released"] = true;
+                        if (told)
+                            r["released_general"] = now_served["selected"]["general"].as_string();
+                        restore_tried_ = now();
+                        if (!write_file_atomic(albireo_restore_file(), dpapi_seal(r.dump())))
+                        {
+                            log_error("distillation: the record of the general model of Albireo cannot be written: "
+                                "choose the general model again in Albireo");
+                            remove_file(albireo_restore_file());
+                            return false;
+                        }
+                        return later("Albireo did not take back its former general model yet");
+                    }
+                }
+                /*
+                    The general function is settled, so the functions of the user go back to the teacher, which
+                    Albireo loads again for them.
+                */
+                for (const std::string& role : own_roles)
+                {
+                    json role_body = json::object(), role_out;
+                    std::string role_error;
+                    role_body["role"] = role;
+                    if (!albireo.send("POST", "/albireo/v1/models/" + general + "/activate", role_body, role_out,
+                            role_error, 300))
+                        log_error("distillation: Albireo did not take back the model of the " + role + " function (" +
+                            albireo_refusal(role_out, role_error) + "): choose it again in Albireo");
+                }
+                lost = !restored && !previous.empty();
+            }
+        }
+        if (restored)
+            log_info("distillation: Albireo took back its general model");
+        else if (lost)
+            log_error("distillation: Albireo could not take back its former general model (" +
+                albireo_refusal(out, error) + "); the function goes to its default model");
+        remove_file(albireo_restore_file());
+        return true;
+    }
+
+    void training_service::distillation_run(const distillation_job& job)
+    {
+        struct running
+        {
+            std::atomic<bool>& flag;
+            ~running() { flag = false; }
+        } ends{distillation_running_};
+        const size_t n = job.teachers.size();
+        // The errors name a teacher by its rank and carry the codes of Albireo, never its texts; as a second barrier,
+        // the identifiers, names and publishers of the teachers (names[k], filled once the overview is read) and the
+        // addresses leave every error here, in one pass, the longest name first, case ignored.
+        std::vector<std::vector<std::string>> names(n);
+        for (size_t k = 0; k < n; ++k)
+            names[k].push_back(job.teachers[k].first);
+        const auto lower = [](std::string s) {
+            for (char& c : s)
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            return s;
+        };
+        const auto anonymous = [&](const std::string& s) {
+            const std::string lowered = lower(s);
+            std::string out;
+            for (size_t i = 0; i < s.size();)
+            {
+                size_t best = 0, rank = 0;
+                for (size_t k = 0; k < n; ++k)
+                    for (const std::string& name : names[k])
+                        if (name.size() >= 3 && name.size() > best && lowered.compare(i, name.size(), lower(name)) == 0)
+                        {
+                            best = name.size();
+                            rank = k;
+                        }
+                if (best > 0)
+                {
+                    out += "teacher " + std::to_string(rank + 1);
+                    i += best;
+                }
+                else if (lowered.compare(i, 7, "http://") == 0 || lowered.compare(i, 8, "https://") == 0)
+                {
+                    const size_t end = s.find_first_of(" \t\r\n)\"'", i);
+                    out += "<address>";
+                    i = end == std::string::npos ? s.size() : end;
+                }
+                else
+                {
+                    out += s[i++];
+                }
+            }
+            return out;
+        };
+        const auto stopped = [this] {
+            return distillation_stop_.load() || uninstalling_.load() || service_stops_.load();
+        };
+        distillation_counts counts;
+        std::string failure;
+        service_client albireo;
+        std::unique_ptr<dialogue_store> store;
+        const auto show = [&](const std::string& step, size_t k) {
+            json v = json::object();
+            v["teacher"] = static_cast<long long>(k);
+            v["counts"] = counts.to_json();
+            distillation_show(step, v);
+        };
+        try
+        {
+            json overview;
+            std::string error;
+            if (!albireo.get("/albireo/v1/models", overview, error, 30))
+                throw std::runtime_error(albireo_refusal(overview, error));
+            // The names the dialogues may not hold: those of the teachers, of their models and of their publishers.
+            std::vector<std::string> forbidden;
+            for (size_t k = 0; k < n; ++k)
+            {
+                const json* entry = model_entry(overview, job.teachers[k].first);
+                if (!entry)
+                    throw std::runtime_error("the teacher " + std::to_string(k + 1) + " is no generative model of "
+                        "Albireo");
+                names[k].push_back((*entry)["name"].as_string());
+                names[k].push_back((*entry)["publisher"].as_string());
+                forbidden.push_back(job.teachers[k].first);
+                forbidden.push_back((*entry)["name"].as_string());
+                forbidden.push_back((*entry)["publisher"].as_string());
+            }
+            // A general model of Albireo that an earlier generation cut short did not give back goes back first.
+            {
+                std::lock_guard<std::mutex> lock(albireo_model_m_);
+                if (!restore_locked(albireo))
+                    throw std::runtime_error("Albireo has not taken back the general model an earlier generation "
+                        "replaced");
+            }
+            std::vector<std::string> documents;
+            if (!job.data_folder.empty())
+            {
+                // Pseudonymized whatever the visibility of the session to come: its dialogues may go to a public one.
+                show("reading", 0);
+                documents = master_data(job.data_folder, true);
+                if (documents.empty())
+                    throw std::runtime_error("the folder of the data of the master gives no document");
+            }
+            std::random_device device;
+            distillation_plan plan(job.settings, documents, forbidden_names(forbidden),
+                (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()));
+            documents.clear();
+            store.reset(new dialogue_store(*ws_, *journal_, dpapi_seal, dpapi_open));
+            for (const std::string& language : job.settings.languages)
+                store->ensure_canonical(language);
+            distillation_count(*store);
+            std::vector<double> weights;
+            for (const auto& t : job.teachers)
+                weights.push_back(t.second);
+            const std::vector<long long> shares = teacher_shares(weights, job.settings.dialogues);
+            for (size_t k = 0; k < n && !stopped(); ++k)
+            {
+                if (shares[k] <= 0)
+                    continue;
+                const std::string& model = job.teachers[k].first;
+                // Albireo downloads a teacher of its catalog that it does not hold.
+                const json* entry = model_entry(overview, model);
+                if (!entry || !(*entry)["installed"].as_bool(false))
+                {
+                    show("downloading", k + 1);
+                    json out;
+                    if (!albireo.send("POST", "/albireo/v1/models/" + model + "/download", json::object(), out, error,
+                            60))
+                        throw std::runtime_error("the download of the teacher " + std::to_string(k + 1) + ": " +
+                            albireo_refusal(out, error));
+                    int silent = 0;
+                    for (;;)
+                    {
+                        for (int w = 0; w < 50 && !stopped(); ++w)
+                            Sleep(100);
+                        if (stopped())
+                            break;
+                        if (!albireo.get("/albireo/v1/models", overview, error, 30))
+                        {
+                            if (++silent > 24)
+                                throw std::runtime_error("Albireo stopped answering during a download");
+                            continue;
+                        }
+                        silent = 0;
+                        entry = model_entry(overview, model);
+                        if (entry && (*entry)["installed"].as_bool(false))
+                            break;
+                        for (const json& d : overview["downloads"].elements())
+                            if (d["id"].as_string() == model)
+                            {
+                                const std::string state = d["state"].as_string();
+                                if (state == "error" || state == "cancelled")
+                                    throw std::runtime_error("the download of the teacher " + std::to_string(k + 1) +
+                                        " ended: " + (state == "error" ? albireo_refusal(d, std::string()) : state));
+                                // A percentage, never the sizes, which would tell the model.
+                                const double total = d["total"].as_double(0);
+                                json v = json::object();
+                                v["download_percent"] = total > 0 ? static_cast<long long>(100 *
+                                    d["received"].as_double(0) / total) : 0ll;
+                                distillation_show("downloading", v);
+                            }
+                    }
+                    if (stopped())
+                        break;
+                }
+                // A teacher Albireo does not serve yet becomes its general model for the time of its share.
+                {
+                    json served;
+                    if (!albireo.get("/v1/models", served, error, 30))
+                        throw std::runtime_error(albireo_refusal(served, error));
+                    if (!served_by(served, model))
+                    {
+                        show("loading", k + 1);
+                        std::lock_guard<std::mutex> lock(albireo_model_m_);
+                        // A record a former teacher left goes first: the model the function had is never lost.
+                        if (!restore_locked(albireo))
+                            throw std::runtime_error("Albireo has not taken back the general model a teacher "
+                                "replaced");
+                        if (!albireo.get("/albireo/v1/models", overview, error, 30))
+                            throw std::runtime_error(albireo_refusal(overview, error));
+                        // The record goes sealed: the model the function had, and the digest of the teacher.
+                        json record = json::object();
+                        record["previous"] = overview["selected"]["general"];
+                        record["teacher"] = to_hex(sha256(model));
+                        if (!write_file_atomic(albireo_restore_file(), dpapi_seal(record.dump())))
+                            throw std::runtime_error("the record of the general model of Albireo cannot be written");
+                        json body = json::object(), out;
+                        body["role"] = "general";
+                        if (!albireo.send("POST", "/albireo/v1/models/" + model + "/activate", body, out, error, 900))
+                            throw std::runtime_error("Albireo did not load the teacher " + std::to_string(k + 1) +
+                                ": " + albireo_refusal(out, error));
+                        if (!albireo.get("/v1/models", served, error, 30) || !served_by(served, model))
+                            throw std::runtime_error("Albireo does not serve the teacher " + std::to_string(k + 1));
+                    }
+                }
+                show("generating", k + 1);
+                std::vector<std::string> batch;
+                const auto flush = [&] {
+                    if (batch.empty())
+                        return;
+                    store->add(batch);
+                    batch.clear();
+                    distillation_count(*store);
+                };
+                const teacher_function ask = [&](const std::string& instructions, const std::string& question,
+                                                 long long max_tokens, double temperature, unsigned long seed) {
+                    json body = json::object(), messages = json::array();
+                    if (!instructions.empty())
+                    {
+                        json m = json::object();
+                        m["role"] = "system";
+                        m["content"] = instructions;
+                        messages.push_back(m);
+                    }
+                    json u = json::object();
+                    u["role"] = "user";
+                    u["content"] = question;
+                    messages.push_back(u);
+                    body["model"] = model;
+                    body["messages"] = messages;
+                    body["max_tokens"] = max_tokens;
+                    body["temperature"] = temperature;
+                    body["top_p"] = 0.9;
+                    body["seed"] = static_cast<long long>(seed & 0x7fffffff);
+                    body["stream"] = false;
+                    // No reasoning, which would take the tokens of the answer; the requests of the people of this
+                    // computer go first.
+                    body["think"] = false;
+                    body["priority"] = "background";
+                    teacher_answer a;
+                    std::string why;
+                    for (int attempt = 0; attempt < 10 && !stopped(); ++attempt)
+                    {
+                        json out;
+                        if (albireo.send("POST", "/v1/chat/completions", body, out, why, 900))
+                        {
+                            for (const json& c : out["choices"].elements())
+                            {
+                                a.text = c["message"]["content"].as_string();
+                                a.finish = c["finish_reason"].as_string();
+                                break;
+                            }
+                            a.ok = true;
+                            return a;
+                        }
+                        const std::string code = out["error"]["code"].as_string();
+                        if (code == "context_length_exceeded")
+                        {
+                            // A question too long for the teacher: refused as an answer cut short.
+                            a.ok = true;
+                            a.finish = "length";
+                            return a;
+                        }
+                        if (code == "model_not_found")
+                        {
+                            a.error = "Albireo no longer serves the teacher (its general model changed meanwhile)";
+                            return a;
+                        }
+                        why = albireo_refusal(out, why);
+                        for (int w = 0; w < 60 && !stopped(); ++w)
+                            Sleep(100);
+                    }
+                    a.error = stopped() ? std::string("stopped") : "no answer after ten requests: " + why;
+                    return a;
+                };
+                plan.generate(shares[k], ask, stopped, [&](const std::string& d) {
+                    batch.push_back(d);
+                    if (batch.size() >= 25)
+                        flush();
+                    show("generating", k + 1);
+                }, counts);
+                flush();
+                // The general model of Albireo goes back to the model it was, before the next teacher.
+                {
+                    std::lock_guard<std::mutex> lock(albireo_model_m_);
+                    if (!restore_locked(albireo))
+                        throw std::runtime_error("Albireo has not taken back the general model teacher " +
+                            std::to_string(k + 1) + " replaced");
+                }
+                if (!counts.error.empty() && !stopped())
+                    throw std::runtime_error("teacher " + std::to_string(k + 1) + ": " + counts.error);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            failure = anonymous(e.what());
+        }
+        try
+        {
+            restore_albireo_model(albireo);
+            if (store)
+                distillation_count(*store);
+        }
+        catch (const std::exception& e)
+        {
+            if (failure.empty())
+                failure = anonymous(e.what());
+        }
+        counts.error = anonymous(counts.error);
+        json v = json::object();
+        v["counts"] = counts.to_json();
+        if (!failure.empty())
+            v["error"] = failure;
+        const std::string end = !failure.empty() ? "failed" : stopped() ? "stopped" : "done";
+        distillation_show(end, v);
+        log_info("distillation: " + end + ", " + std::to_string(counts.kept) + " dialogues kept for " +
+            std::to_string(counts.questions) + " questions" + (failure.empty() ? std::string() : ": " + failure));
     }
 
     void training_service::read_worker(channel* ch)
@@ -771,6 +1504,21 @@ namespace
         };
         hs.worker = client_.get();
         hs.generation = &generation_;
+        hs.master_documents = [this](const std::string& folder, bool public_session) {
+            return master_data(folder, public_session);
+        };
+        // The dialogues a generation wrote, split between the shares, and those written beforehand, which every
+        // share carries.
+        const auto store_documents = [this](bool canonical) {
+            if (distillation_running_)
+                throw std::runtime_error("the generation of the dialogues is under way: wait for its end or stop it");
+            if (!ws_ || !journal_)
+                throw std::runtime_error("the workspace of the component is not open");
+            dialogue_store store(*ws_, *journal_, dpapi_seal, dpapi_open);
+            return canonical ? store.canonical_documents() : store.generated_documents();
+        };
+        hs.generated_documents = [store_documents] { return store_documents(false); };
+        hs.common_documents = [store_documents] { return store_documents(true); };
         hs.purge = [this](const std::string& area) {
             const purge_report r = ws_->purge(area);
             journal_->erase_documents(area);
@@ -790,6 +1538,7 @@ namespace
     {
         if (host() || !ws_)
             return;
+        master_data_stop_ = false;
         try
         {
             std::shared_ptr<training_host> h = make_host();
@@ -811,9 +1560,28 @@ namespace
             collector_job_->terminate(1);
     }
 
+    void training_service::end_master_data()
+    {
+        // The collector of the reading ends; the reading, which sees the flag, stops at its next document.
+        {
+            std::lock_guard<std::mutex> lock(collector_m_);
+            if (master_job_)
+                master_job_->terminate(1);
+        }
+        for (int k = 0; k < 600 && master_data_calls_ > 0; ++k)
+            Sleep(100);
+    }
+
+    void training_service::stop_master_data()
+    {
+        master_data_stop_ = true;
+        end_master_data();
+    }
+
     void training_service::stop_host()
     {
         corpus_stop_ = true;
+        stop_master_data();
         end_collector();
         if (corpus_thread_.joinable())
             corpus_thread_.join();
@@ -852,8 +1620,10 @@ namespace
         {
             if (uninstalling_)
             {
-                // The uninstallation ends the roles itself, once the inventory under way has ended.
+                // The uninstallation ends the roles itself, once the inventory and the reading of the data of a
+                // master under way have ended; uninstall_purge() refuses the readings meanwhile.
                 corpus_stop_ = true;
+                end_master_data();
                 end_collector();
                 if (corpus_thread_.joinable())
                     corpus_thread_.join();
@@ -936,6 +1706,17 @@ namespace
         } released{uninstall_busy_};
         roles_parked_ = false;
         uninstalling_ = true;
+        master_data_stop_ = true;
+        // The generation of dialogues writes in the workspace too: it ends first, its question in progress answered,
+        // and Albireo takes back the general model a teacher took; its record goes in any case.
+        const bool generation_ended = distillation_end(300);
+        bool albireo_restored = true;
+        if (generation_ended)
+        {
+            service_client albireo;
+            albireo_restored = restore_albireo_model(albireo);
+            remove_file(albireo_restore_file());
+        }
         for (int k = 0; k < 300 && !roles_parked_; ++k)
             Sleep(100);
         bool abandoned = false;
@@ -961,21 +1742,35 @@ namespace
             abandoned = true;
             corpus_stop_ = true;
             end_collector();
+            {
+                std::lock_guard<std::mutex> lock(collector_m_);
+                if (master_job_)
+                    master_job_->terminate(1);
+            }
             for (int k = 0; k < 1200 && !roles_parked_; ++k)
                 Sleep(100);
             // The worker stays abandoned through the purge, or until the roles go on.
             restore_requests(false);
         }
+        // A reading of the data of a master holds the workspace and the journal as well.
+        for (int k = 0; k < 600 && master_data_calls_ > 0; ++k)
+            Sleep(100);
         json report = json::object();
-        if (!roles_parked_)
+        // A teacher that Albireo still serves as its general model, which the installer tells the user about.
+        if (!albireo_restored)
+            report["albireo_general_not_restored"] = true;
+        if (!roles_parked_ || master_data_calls_ > 0 || !generation_ended)
         {
-            // The loop still holds the workspace and the journal: nothing is purged, the roles go on with a worker
-            // that takes requests again, and the installer says so and keeps the service for another attempt.
+            // The loop or the generation of dialogues still holds the workspace and the journal: nothing is purged,
+            // the roles go on with a worker that takes requests again, and the installer says so and keeps the
+            // service for another attempt.
             if (abandoned)
                 restore_requests(true);
             uninstalling_ = false;
-            log_error("uninstall: the roles did not stop; the data of the component stays");
-            report["error"] = "the roles did not stop: the data of the component stays in " + folder_;
+            master_data_stop_ = false;
+            const std::string what = generation_ended ? "the roles" : "the generation of dialogues";
+            log_error("uninstall: " + what + " did not stop; the data of the component stays");
+            report["error"] = what + " did not stop: the data of the component stays in " + folder_;
             return report;
         }
         std::shared_ptr<training_host> h;
@@ -1109,30 +1904,15 @@ namespace
             corpus_running_ = false;
             return;
         }
-        const DWORD console = WTSGetActiveConsoleSessionId();
-        HANDLE token = console != 0xFFFFFFFF ? win::collector_token(console, error) : nullptr;
         std::string profile;
-        HANDLE user = nullptr;
-        if (console != 0xFFFFFFFF && WTSQueryUserToken(console, &user))
-        {
-            wchar_t raw[MAX_PATH] = {};
-            DWORD size = MAX_PATH;
-            if (GetUserProfileDirectoryW(user, raw, &size))
-                profile = narrow(raw);
-            CloseHandle(user);
-        }
         win::job j;
         win::confined_process p;
-        if (!token || profile.empty() || !j.limit(512ull << 20, 1, error) ||
-            !win::start_confined(token, widen(program("albireo-training-collector.exe")), L"", L"winsta0\\default", j,
-                p, error))
+        if (!start_collector(j, p, profile, error))
         {
-            log_error("inventory: " + (token ? error : std::string("no console session with a profile")));
-            if (token) CloseHandle(token);
+            log_error("inventory: " + error);
             corpus_running_ = false;
             return;
         }
-        CloseHandle(token);
         // The job is known while the collector runs, and forgotten on every way out of this function.
         struct known_job
         {
@@ -1225,6 +2005,172 @@ namespace
         j.terminate(1);
         p.close();
         corpus_running_ = false;
+    }
+
+    bool training_service::start_collector(win::job& j, win::confined_process& p, std::string& profile,
+        std::string& error)
+    {
+        const DWORD console = WTSGetActiveConsoleSessionId();
+        HANDLE token = console != 0xFFFFFFFF ? win::collector_token(console, error) : nullptr;
+        HANDLE user = nullptr;
+        if (console != 0xFFFFFFFF && WTSQueryUserToken(console, &user))
+        {
+            wchar_t raw[MAX_PATH] = {};
+            DWORD size = MAX_PATH;
+            if (GetUserProfileDirectoryW(user, raw, &size))
+                profile = narrow(raw);
+            CloseHandle(user);
+        }
+        if (!token || profile.empty() || !j.limit(512ull << 20, 1, error) ||
+            !win::start_confined(token, widen(program("albireo-training-collector.exe")), L"", L"winsta0\\default", j,
+                p, error))
+        {
+            if (!token || profile.empty())
+                error = "no console session with a profile";
+            if (token) CloseHandle(token);
+            return false;
+        }
+        CloseHandle(token);
+        return true;
+    }
+
+    std::vector<std::string> training_service::master_data(const std::string& folder, bool public_session)
+    {
+        // The documents of the folder the administrator of the master chose, read by the collector of the console
+        // session as an inventory reads them, under the local policy of this computer and pseudonymized as it asks,
+        // and always for a public session, in an area of the workspace of their own that the reading empties
+        // again: the session holds them, split into shares sealed for the students that receive them. A stop or
+        // an uninstallation of the roles ends the reading and waits for it.
+        std::unique_lock<std::mutex> one(master_data_m_, std::try_to_lock);
+        if (!one.owns_lock())
+            throw std::runtime_error("the data of a master is being read already");
+        struct reading
+        {
+            std::atomic<int>& calls;
+            explicit reading(std::atomic<int>& c) : calls(c) { ++calls; }
+            ~reading() { --calls; }
+        } under_way(master_data_calls_);
+        if (master_data_stop_ || uninstalling_ || service_stops_ || !ws_ || !journal_ || !pseudalis_)
+            throw std::runtime_error("the roles stop: the data of the master is not read");
+        effective_policy policy;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            policy = intersect(settings_.policy, master_rules(), false);
+        }
+        policy.included_folders = {folder};
+        policy.import_folder.clear();
+        policy.import_families.clear();
+        policy.pseudonymize = policy.pseudonymize || public_session;
+        // One area for every reading, emptied before and after it: a reading cut short leaves nothing for long.
+        const std::string area = "master-data";
+        const auto purge = [&] {
+            try
+            {
+                ws_->purge(area);
+                journal_->erase_documents(area);
+                forget_corpus(*journal_, *pseudalis_, area);
+            }
+            catch (const std::exception& e)
+            {
+                log_error("master data: " + std::string(e.what()));
+            }
+        };
+        purge();
+        std::string error, profile;
+        win::job j;
+        win::confined_process p;
+        if (!start_collector(j, p, profile, error))
+            throw std::runtime_error("the data of the master cannot be read: " + error);
+        // The job is known while the collector reads, so that a stop of the roles ends it.
+        struct known_job
+        {
+            training_service& s;
+            known_job(training_service& owner, win::job& job) : s(owner)
+            {
+                std::lock_guard<std::mutex> lock(s.collector_m_);
+                s.master_job_ = &job;
+                if (s.master_data_stop_)
+                    job.terminate(1);
+            }
+            ~known_job()
+            {
+                std::lock_guard<std::mutex> lock(s.collector_m_);
+                s.master_job_ = nullptr;
+            }
+        } known(*this, j);
+        std::string data_key = random_bytes(32), journal_key = random_bytes(32);
+        std::vector<std::string> documents;
+        const auto finish = [&] {
+            WaitForSingleObject(p.process, 5000);
+            j.terminate(1);
+            p.close();
+            purge();
+            wipe_secret(data_key);
+            wipe_secret(journal_key);
+        };
+        try
+        {
+            channel ch = handle_channel(p.from_child, p.to_child, 1u << 20);
+            collector_client collector(ch);
+            inventory_scope scope;
+            scope.roots = {folder};
+            scope.excluded = policy.excluded_folders;
+            for (const char* sub : {"AppData", "OneDrive"})
+                scope.excluded.push_back(join_path(profile, sub));
+            scope.excluded.push_back(folder_);
+            scope.excluded.push_back(ws_->root());
+            fictive_pseudonymizer pseudo(*pseudalis_, *journal_, area,
+                fictive_settings_for(policy, computer_language()));
+            const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
+            corpus_builder builder(*journal_, *ws_, area, data_key, journal_key, policy);
+            // The sealed documents within what a session carries, and a little more for their seals.
+            builder.set_share(max_master_data_bytes + (max_master_data_bytes >> 4));
+            corpus_builder::counts counts = builder.update(
+                [&](const corpus_builder::visitor& visit) {
+                    collector.inventory(scope, policy, now_unix(), [&](const file_facts& f, const std::string& why) {
+                        if (master_data_stop_)
+                            throw inventory_stopped("the roles stop");
+                        return visit(f, why);
+                    });
+                },
+                now_unix(),
+                [&](const file_facts& f) {
+                    if (master_data_stop_)
+                        throw inventory_stopped("the roles stop");
+                    return collector.read(f, max_bytes);
+                },
+                pseudo.function(), pseudo.writer(), pseudo.readiness());
+            collector.quit();
+            // A set of documents in part is refused: those waiting for Pseudalis, or beyond what a session carries.
+            if (counts.reasons["pseudonymization"] > 0)
+                throw std::runtime_error(std::to_string(counts.reasons["pseudonymization"]) + " documents wait for "
+                    "their fictive values: Pseudalis does not answer");
+            if (counts.reasons["budget"] > 0)
+                throw std::runtime_error("the folder holds more than the " +
+                    std::to_string(max_master_data_bytes >> 20) + " MiB a session carries, or than the workspace "
+                    "holds (" + std::to_string(counts.reasons["budget"]) + " documents left out)");
+            long long bytes = 0;
+            for (const std::string& path : builder.corpus_files())
+            {
+                const std::string id = path.substr(path.find_last_of('/') + 1);
+                for (std::string& text : corpus_documents(data_key, area, id, ws_->read_file(path, 1LL << 30)))
+                {
+                    bytes += static_cast<long long>(text.size());
+                    if (bytes > max_master_data_bytes)
+                        throw std::runtime_error("the folder holds more than the " +
+                            std::to_string(max_master_data_bytes >> 20) + " MiB a session carries");
+                    documents.push_back(std::move(text));
+                }
+            }
+            log_info("master data: " + std::to_string(counts.used) + " documents of " + folder);
+        }
+        catch (...)
+        {
+            finish();
+            throw;
+        }
+        finish();
+        return documents;
     }
 
     json training_service::roles_status(training_host& host)
@@ -1423,8 +2369,14 @@ namespace
             try
             {
                 open_workspace(workspace);
-                // The deletions of corpora of Pseudalis left pending by an earlier run go first.
+                // The deletions of corpora of Pseudalis left pending by an earlier run go first, and what a reading
+                // of the data of a master cut short left behind.
                 replay_corpus_deletions(*journal_, *pseudalis_);
+                ws_->purge("master-data");
+                journal_->erase_documents("master-data");
+                forget_corpus(*journal_, *pseudalis_, "master-data");
+                dialogue_store store(*ws_, *journal_, dpapi_seal, dpapi_open);
+                distillation_count(store);
             }
             catch (const std::exception& e)
             {
@@ -1517,6 +2469,10 @@ namespace
             s["resources"] = applied.to_json();
             s["inventory_running"] = corpus_running_.load();
             {
+                std::lock_guard<std::mutex> lock(distillation_m_);
+                s["distillation"] = distillation_;
+            }
+            {
                 std::lock_guard<std::mutex> lock(m_);
                 s["roles"] = roles_;
                 s["relay"] = relay_status_;
@@ -1530,6 +2486,14 @@ namespace
         service_stops_ = true;
         http_cancel_all("the service stops");
         client_->abandon("the service stops");
+        // A generation ends at its next question; one that Albireo holds longer is left to the end of the process,
+        // and the prober of the next start gives Albireo its general model back.
+        if (!distillation_end(60))
+        {
+            std::lock_guard<std::mutex> lock(distillation_m_);
+            if (distillation_thread_.joinable())
+                distillation_thread_.detach();
+        }
         roles.join();
         stop_worker(true);
         agents.detach();
@@ -1755,6 +2719,16 @@ namespace
                 s["policy"] = policy_seen_by_accounts(s["policy"]);
             return s;
         }
+        if (type == "distillation_models")
+        {
+            // What the web application of Albireo shows to every user: an administrator reads it without elevation.
+            if (!rights.administrator_account)
+                throw schema_error("this request needs the account of an administrator");
+            strict_object o(request, "request", 1);
+            o.choice("type", {"distillation_models"});
+            o.done();
+            return distillation_models();
+        }
         if (!rights.elevated)
             throw schema_error("this request needs the rights of an administrator");
         json reply = json::object();
@@ -1829,6 +2803,37 @@ namespace
                 type != "student_leave" && type != "inventory")
                 throw schema_error("unknown request " + type);
             reply = role_request(type, request, pipe);
+        }
+        else if (type == "distillation_start")
+        {
+            reply = distillation_start(request);
+        }
+        else if (type == "distillation_stop")
+        {
+            strict_object o(request, "request", 1);
+            o.choice("type", {"distillation_stop"});
+            o.done();
+            distillation_stop_ = true;
+            reply["ok"] = true;
+        }
+        else if (type == "distillation_clear")
+        {
+            // The dialogues a generation wrote, erased while none runs: a session created keeps its shares.
+            strict_object o(request, "request", 1);
+            o.choice("type", {"distillation_clear"});
+            o.done();
+            std::lock_guard<std::mutex> lock(distillation_m_);
+            if (distillation_running_)
+                throw std::runtime_error("a generation of dialogues is under way: stop it first");
+            if (!ws_ || !journal_)
+                throw std::runtime_error("the workspace of the component is not open");
+            dialogue_store store(*ws_, *journal_, dpapi_seal, dpapi_open);
+            store.clear();
+            distillation_ = json::object();
+            distillation_["held"] = 0ll;
+            distillation_["generated"] = 0ll;
+            log_info("distillation: the dialogues were erased");
+            reply["ok"] = true;
         }
         else if (type == "selftest")
         {

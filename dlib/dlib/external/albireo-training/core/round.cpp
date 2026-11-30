@@ -7,11 +7,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <iterator>
 #include <limits>
+#include <queue>
 #include <stdexcept>
 #include <cstring>
 #include <sstream>
+#include <tuple>
 
 #include "../../albireo/host/crypto.h"
 
@@ -838,7 +841,34 @@ namespace training
         requirements["gpu"] = d.gpu;
         requirements["tokens_per_second"] = d.tokens_per_second;
         body["requirements"] = requirements;
-        body["rules"] = d.rules.to_json();
+        // The rules say whether the session brings data, and the data says how much a share holds at most.
+        master_rules rules = d.rules;
+        rules.master_data = !data_.empty();
+        body["rules"] = rules.to_json();
+        if (!data_.empty())
+        {
+            // The size of a share as its object holds it: its documents and the lengths that frame them.
+            long long largest = 0;
+            for (const data_share& share : data_)
+            {
+                long long bytes = 0;
+                for (const std::string& document : share.documents)
+                    bytes += 8 + static_cast<long long>(document.size());
+                largest = std::max(largest, bytes);
+            }
+            json data = json::object();
+            data["shares"] = static_cast<long long>(data_.size());
+            data["largest_mb"] = (largest + (1LL << 20) - 1) >> 20;
+            body["data"] = data;
+        }
+        if (!tokenizer_.empty())
+        {
+            // The tokenizer each member receives beside the state, named by its SHA-256.
+            json tokenizer = json::object();
+            tokenizer["digest"] = tokenizer_digest_;
+            tokenizer["bytes"] = static_cast<long long>(tokenizer_.size());
+            body["tokenizer"] = tokenizer;
+        }
         json quorum = json::object();
         quorum["min_students"] = settings_.min_students;
         quorum["round_seconds"] = settings_.round_seconds;
@@ -903,7 +933,148 @@ namespace training
         for (const admission& a : admissions_)
             if (a.object_id == object_id)
                 return true;
+        for (const data_share& d : data_)
+            if (d.object_id == object_id || (!d.former_id.empty() && d.former_id == object_id))
+                return true;
         return false;
+    }
+
+    std::string pack_documents(const std::vector<std::string>& documents)
+    {
+        size_t total = 0;
+        for (const std::string& d : documents)
+            total += 8 + d.size();
+        std::string out;
+        out.reserve(total);
+        for (const std::string& d : documents)
+        {
+            unsigned long long n = d.size();
+            for (int i = 0; i < 8; ++i)
+                out.push_back(static_cast<char>((n >> (8 * i)) & 0xff));
+            out += d;
+        }
+        return out;
+    }
+
+    std::vector<std::string> unpack_documents(const std::string& bytes, size_t max_documents)
+    {
+        std::vector<std::string> documents;
+        size_t at = 0;
+        while (at < bytes.size())
+        {
+            if (bytes.size() - at < 8 || documents.size() >= max_documents)
+                throw schema_error("documents out of their form");
+            unsigned long long n = 0;
+            for (int i = 0; i < 8; ++i)
+                n |= static_cast<unsigned long long>(static_cast<unsigned char>(bytes[at + i])) << (8 * i);
+            at += 8;
+            if (n > bytes.size() - at)
+                throw schema_error("a document longer than the bytes that hold it");
+            documents.push_back(bytes.substr(at, static_cast<size_t>(n)));
+            at += static_cast<size_t>(n);
+        }
+        return documents;
+    }
+
+    std::vector<std::vector<std::string>> split_documents(std::vector<std::string> documents, size_t shares)
+    {
+        shares = std::max<size_t>(1, std::min(shares, documents.size()));
+        std::vector<std::vector<std::string>> out(documents.empty() ? 0 : shares);
+        std::vector<size_t> order(documents.size());
+        for (size_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        // The largest first, ties in the order given, so that the same documents always give the same shares.
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return documents[a].size() > documents[b].size();
+        });
+        // The share with the fewest bytes, then the fewest documents, then the lowest index, so that empty
+        // documents leave no share empty: a heap of the shares by that order.
+        typedef std::tuple<long long, size_t, size_t> load;
+        std::priority_queue<load, std::vector<load>, std::greater<load>> shares_by_load;
+        for (size_t k = 0; k < out.size(); ++k)
+            shares_by_load.push(load(0, 0, k));
+        for (size_t i : order)
+        {
+            load least = shares_by_load.top();
+            shares_by_load.pop();
+            out[std::get<2>(least)].push_back(std::move(documents[i]));
+            std::get<0>(least) += static_cast<long long>(out[std::get<2>(least)].back().size());
+            ++std::get<1>(least);
+            shares_by_load.push(least);
+        }
+        return out;
+    }
+
+    void master_engine::set_data(std::vector<std::vector<std::string>> shares)
+    {
+        if (started_ != 0 || !data_.empty())
+            throw std::logic_error("master_engine: the data is given once, before the first step");
+        for (const auto& share : shares)
+            if (share.empty())
+                throw std::invalid_argument("master_engine: a share of data without documents");
+        for (auto& share : shares)
+        {
+            data_share d;
+            d.documents = std::move(share);
+            d.digest = sha256_hex(pack_documents(d.documents));
+            data_.push_back(std::move(d));
+        }
+    }
+
+    void master_engine::set_tokenizer(std::string serialized)
+    {
+        if (started_ != 0 || !tokenizer_.empty())
+            throw std::logic_error("master_engine: the tokenizer is given once, before the first step");
+        if (serialized.empty() || static_cast<long long>(serialized.size()) > max_session_tokenizer_bytes)
+            throw std::invalid_argument("master_engine: a tokenizer of a size out of bounds");
+        tokenizer_digest_ = sha256_hex(serialized);
+        tokenizer_ = std::move(serialized);
+    }
+
+    void master_engine::assign_share(member& m)
+    {
+        // The share the fewest members hold, those joining included, the lowest first: the shares of the
+        // members that went are given again before any other is held twice.
+        if (data_.empty() || m.share >= 0)
+            return;
+        std::vector<long long> held(data_.size(), 0);
+        for (const auto* group : {&members_, &joining_})
+            for (const auto& g : *group)
+                if (g.second.share >= 0 && g.second.share < static_cast<long long>(data_.size()))
+                    ++held[static_cast<size_t>(g.second.share)];
+        m.share = static_cast<long long>(std::min_element(held.begin(), held.end()) - held.begin());
+    }
+
+    void master_engine::send_data(const std::string& id, member& m)
+    {
+        if (data_.empty())
+            return;
+        assign_share(m);
+        data_share& d = data_[static_cast<size_t>(m.share)];
+        if (d.object_id.empty() || now_ - d.posted_at > data_refresh_seconds)
+        {
+            // The share goes on the relay under a key of its own, which each member that receives it receives
+            // wrapped with its own key of agreement. A member that needs it a week after it went receives it
+            // again under a new key, before the retention of the relay removes it; the former object stays
+            // for the members that still fetch it, and the one before leaves.
+            if (!d.former_id.empty())
+                outbox_.drop_object(d.former_id);
+            d.former_id = d.object_id;
+            d.object_id = new_identifier();
+            d.key = random_bytes(32);
+            d.posted_at = now_;
+            const sealed_object so = seal_object(pack_documents(d.documents), "corpus", d.object_id, d.key);
+            for (size_t i = 0; i < so.chunks.size(); ++i)
+                outbox_.put_chunk(d.object_id, i, so.chunks[i]);
+            d.manifest = so.manifest.to_json();
+        }
+        json body = json::object();
+        body["student"] = id;
+        body["share"] = m.share;
+        body["digest"] = d.digest;
+        body["object"] = d.manifest;
+        body["key"] = base64_encode(wrap_for(m.agree_der, d.key, "data\n" + session_ + "\n" + d.object_id));
+        send_to(id, m.agree_der, "data", body);
     }
 
     std::string master_engine::digest() const
@@ -966,6 +1137,7 @@ namespace training
         member m;
         m.sign_der = student_sign_der;
         m.agree_der = student_agree_der;
+        assign_share(m);
         joining_[id] = m;
     }
 
@@ -983,6 +1155,7 @@ namespace training
             m.sign_der = pending_[i].sign_der;
             m.agree_der = pending_[i].agree_der;
             m.seq = pending_seq_[key_id];
+            assign_share(m);
             joining_[key_id] = m;
             pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
             pending_seq_.erase(key_id);
@@ -1300,12 +1473,17 @@ namespace training
             while (admissions_.size() >= 4)
             {
                 outbox_.drop_object(admissions_.front().object_id);
+                if (!admissions_.front().tokenizer_object_id.empty())
+                    outbox_.drop_object(admissions_.front().tokenizer_object_id);
                 admissions_.erase(admissions_.begin());
             }
             admission a;
             a.digest = digest;
             a.epoch = epoch_;
             post_object("state", floats_to_bytes(state_), a.manifest, &a.object_id);
+            // The tokenizer of the session goes beside the state, under the same key of the epoch.
+            if (!tokenizer_.empty())
+                post_object("tokenizer", tokenizer_, a.tokenizer_manifest, &a.tokenizer_object_id);
             admissions_.push_back(a);
         }
         admission& a = admissions_.back();
@@ -1321,9 +1499,15 @@ namespace training
             state["round"] = round_;
             state["digest"] = digest;
             state["object"] = a.manifest;
+            if (!tokenizer_.empty())
+            {
+                state["tokenizer"] = a.tokenizer_manifest;
+                state["tokenizer_digest"] = tokenizer_digest_;
+            }
             send_to(j.first, j.second.agree_der, "state", state);
             member m = j.second;
             m.heard_at = now_;
+            send_data(j.first, m);
             members_[j.first] = m;
             a.waiting.push_back(j.first);
         }
@@ -1345,7 +1529,14 @@ namespace training
             state["round"] = round_;
             state["digest"] = digest;
             state["object"] = a.manifest;
+            if (!tokenizer_.empty())
+            {
+                state["tokenizer"] = a.tokenizer_manifest;
+                state["tokenizer_digest"] = tokenizer_digest_;
+            }
             send_to(id, it->second.agree_der, "state", state);
+            // A member that asks for the state again may have lost its share of the data too.
+            send_data(id, it->second);
             it->second.resynced_at = now_;
             ++it->second.resyncs;
             if (std::find(a.waiting.begin(), a.waiting.end(), id) == a.waiting.end())
@@ -1402,6 +1593,7 @@ namespace training
             m.sign_der = der;
             m.agree_der = r.agree_der;
             m.seq = e.seq;
+            assign_share(m);
             joining_[id] = m;
             return;
         }
@@ -2101,9 +2293,16 @@ namespace training
     student_engine::student_engine(relay& r, const std::string& session, const std::string& master_sign_der,
         const std::string& master_agree_der, trainable& model, const session_settings& settings,
         const student_privacy& privacy, unsigned long seed)
+        : student_engine(r, session, master_sign_der, master_agree_der, model, model.layout(), settings, privacy, seed)
+    {
+    }
+
+    student_engine::student_engine(relay& r, const std::string& session, const std::string& master_sign_der,
+        const std::string& master_agree_der, trainable& model, const dlib::parameter_layout& layout,
+        const session_settings& settings, const student_privacy& privacy, unsigned long seed)
         : relay_(r), session_(session), master_sign_(master_sign_der), master_agree_(master_agree_der),
           model_(model), settings_(settings), sign_(key_pair::generate()), agree_(key_pair::generate()),
-          layout_(model.layout()), uplink_(settings.uplink), privacy_(privacy)
+          layout_(layout), uplink_(settings.uplink), privacy_(privacy)
     {
         settings_.check();
         outbox_ = relay_outbox(false, system_seed(seed));
@@ -2352,6 +2551,8 @@ namespace training
                 }
                 else if (e.type == "state")
                     on_state(e);
+                else if (e.type == "data")
+                    on_data(e);
                 else if (e.type == "exclusion")
                 {
                     if (e.body["student"].as_string() != sign_.key_id())
@@ -2410,6 +2611,34 @@ namespace training
         for (float v : s)
             if (!std::isfinite(v))
                 throw schema_error("state with a value that is not finite");
+        // The tokenizer of the session comes beside the state, the one its description publishes: it is taken
+        // before the state, so that a state never goes without it.
+        if (e.body.contains("tokenizer") || !expected_tokenizer_.empty())
+        {
+            const std::string digest = e.body["tokenizer_digest"].as_string();
+            if (!e.body.contains("tokenizer") || digest.empty())
+                throw schema_error("a state without the tokenizer of the session");
+            // A tokenizer that the description does not name is not even fetched.
+            if (expected_tokenizer_.empty())
+                throw schema_error("a tokenizer that the description of the session does not name");
+            if (digest != expected_tokenizer_)
+                throw schema_error("a tokenizer other than the one the description of the session gives");
+            if (!tokenizer_ || digest != tokenizer_digest_)
+            {
+                const object_manifest t = object_manifest::from_json(e.body["tokenizer"],
+                    max_session_tokenizer_bytes, "tokenizer");
+                if (t.kind != "tokenizer")
+                    throw schema_error("a tokenizer of another kind of object");
+                std::string bytes = fetch_object(t, object_key_for(epoch_key(e.epoch), t.object_id));
+                if (sha256_hex(bytes) != digest)
+                    throw schema_error("a tokenizer that differs from its digest");
+                tokenizer_ = std::make_shared<const std::string>(std::move(bytes));
+                tokenizer_digest_ = digest;
+                ++tokenizer_rev_;
+                if (tokenizer_receiver_)
+                    tokenizer_receiver_(tokenizer_);
+            }
+        }
         state_ = s;
         ++state_rev_;
         round_ = e.body["round"].as_int();
@@ -2427,6 +2656,46 @@ namespace training
             refusals_.push_back("round " + std::to_string(round_) +
                 ": this student holds the state of the session again");
         }
+    }
+
+    void student_engine::on_data(const envelope& e)
+    {
+        if (e.body["student"].as_string() != sign_.key_id())
+            throw schema_error("data of another student");
+        if (data_limit_ <= 0)
+        {
+            refusals_.push_back("the policy of this computer refuses the data of the master");
+            return;
+        }
+        // The share this student holds already, sent again with the state or under a new key: nothing to fetch.
+        const std::string digest = e.body["digest"].as_string();
+        if (data_ && digest == data_digest_)
+            return;
+        // The documents of the share, within the bound of the policy and the lengths that frame them.
+        const object_manifest m = object_manifest::from_json(e.body["object"], data_limit_, "object");
+        if (m.kind != "corpus")
+            throw schema_error("data of another kind of object than a corpus");
+        std::string key;
+        struct wiped
+        {
+            std::string& secret;
+            ~wiped() { std::fill(secret.begin(), secret.end(), '\0'); }
+        } wipe_key{key};
+        if (!unwrap_with(agree_, base64_decode(e.body["key"].as_string()), "data\n" + session_ + "\n" + m.object_id,
+                key))
+            throw schema_error("data whose key this student cannot open");
+        const std::string packed = fetch_object(m, key);
+        if (sha256_hex(packed) != digest)
+            throw schema_error("a share of data that differs from its digest");
+        std::vector<std::string> documents = unpack_documents(packed);
+        if (documents.empty())
+            throw schema_error("a share of data without documents");
+        data_ = std::make_shared<const std::vector<std::string>>(std::move(documents));
+        data_digest_ = digest;
+        ++data_revision_;
+        ++data_rev_;
+        if (data_receiver_)
+            data_receiver_(data_);
     }
 
     void student_engine::ask_resync(const std::string& why)
@@ -2643,6 +2912,12 @@ namespace training
         if (e.body["digest"].as_string() != digest_hex(state_))
         {
             ask_resync("a round on a state this student does not hold");
+            return;
+        }
+        // A session on the data of its master: a member without its share asks for it with the state.
+        if (expects_data_ && !data_)
+        {
+            ask_resync("a round without the share of the data of the master");
             return;
         }
         if (!e.body.contains("direction"))

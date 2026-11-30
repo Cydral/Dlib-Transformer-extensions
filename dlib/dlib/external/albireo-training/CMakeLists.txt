@@ -129,8 +129,9 @@ endif()
 target_link_libraries(training_round PUBLIC training_core dlib::dlib)
 target_compile_options(training_round PRIVATE ${TRAINING_WARNINGS})
 
-# The corpus of a student: the readers of documents of dlib, its filters and its sealed files.
-add_library(training_collect STATIC core/corpus.cpp)
+# The corpus of a student: the readers of documents of dlib, its filters and its sealed files; the dialogues
+# that the generative models of Albireo write for the distillation of a master.
+add_library(training_collect STATIC core/corpus.cpp core/distillation.cpp)
 target_link_libraries(training_collect PUBLIC training_core dlib::dlib)
 target_compile_options(training_collect PRIVATE ${TRAINING_WARNINGS})
 
@@ -138,6 +139,63 @@ target_compile_options(training_collect PRIVATE ${TRAINING_WARNINGS})
 # installer on Windows, whose payload is a ZIP of the four programs held as a resource.
 add_library(training_programs STATIC core/channel.cpp core/collector.cpp core/probe.cpp core/feed.cpp)
 target_link_libraries(training_programs PUBLIC training_collect)
+
+# The public key of the update feed, which tools/publish_training.py --create-key writes once, beside the
+# private key that the publisher keeps outside the repository (README.md, Publishing a version): without
+# it, the programs install no update.
+set(ALBIREO_TRAINING_FEED_PUBLIC_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/resources/feed-public-key.pem" CACHE
+   FILEPATH "Public key (PEM) of the update feed")
+set(ALBIREO_TRAINING_FEED_PUBLIC_KEY_TEXT "")
+set(feed_key_digest "none")
+if (EXISTS "${ALBIREO_TRAINING_FEED_PUBLIC_KEY_FILE}")
+   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ALBIREO_TRAINING_FEED_PUBLIC_KEY_FILE}")
+   file(STRINGS "${ALBIREO_TRAINING_FEED_PUBLIC_KEY_FILE}" feed_key_lines)
+   # One public key of P-256 alone, in PEM: one armour of a public key around the base64 of its 91 bytes, which begin
+   # with the identifiers of P-256. A private key, two keys or anything else stops the configuration, since the
+   # programs and their installer carry the key to every computer.
+   set(feed_key_body "")
+   set(feed_key_pem "")
+   set(feed_key_armours 0)
+   foreach (line ${feed_key_lines})
+      if (line STREQUAL "-----BEGIN PUBLIC KEY-----" OR line STREQUAL "-----END PUBLIC KEY-----")
+         math(EXPR feed_key_armours "${feed_key_armours} + 1")
+      elseif (line MATCHES "^[A-Za-z0-9+/=]+$")
+         string(APPEND feed_key_body "${line}")
+      else()
+         set(feed_key_armours 99)
+      endif()
+      string(APPEND ALBIREO_TRAINING_FEED_PUBLIC_KEY_TEXT "${line}\\n")
+      string(APPEND feed_key_pem "${line}\n")
+   endforeach()
+   list(LENGTH feed_key_lines feed_key_count)
+   if (feed_key_count GREATER 2)
+      list(GET feed_key_lines 0 feed_key_first)
+      list(GET feed_key_lines -1 feed_key_last)
+   endif()
+   string(LENGTH "${feed_key_body}" feed_key_length)
+   if (NOT feed_key_armours EQUAL 2 OR NOT feed_key_first STREQUAL "-----BEGIN PUBLIC KEY-----" OR
+       NOT feed_key_last STREQUAL "-----END PUBLIC KEY-----" OR NOT feed_key_length EQUAL 124 OR
+       NOT feed_key_body MATCHES "^MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE")
+      message(FATAL_ERROR "${ALBIREO_TRAINING_FEED_PUBLIC_KEY_FILE} is not one public key of P-256 in PEM alone")
+   endif()
+   # The digest of the key as the programs embed it, its lines ended by LF whatever the checkout wrote.
+   string(SHA256 feed_key_digest "${feed_key_pem}")
+   message(STATUS "Update feed: public key read from ${ALBIREO_TRAINING_FEED_PUBLIC_KEY_FILE}")
+else()
+   message(STATUS "Update feed: no public key at ${ALBIREO_TRAINING_FEED_PUBLIC_KEY_FILE}, the programs install "
+      "no update")
+endif()
+configure_file(cmake/feed_public_key.h.in ${CMAKE_BINARY_DIR}/generated/training_feed_public_key.h @ONLY)
+# The SHA-256 of the key the programs embed, beside them, which tools/publish_training.py compares with the public
+# key of the sources before it publishes an installer.
+file(WRITE ${CMAKE_BINARY_DIR}/bin/albireo-training-feed-key.sha256 "${feed_key_digest}\n")
+target_include_directories(training_programs PRIVATE ${CMAKE_BINARY_DIR}/generated)
+
+# The signatures of the update feed, made by the publisher (tools/publish_training.py): the program of
+# Albireo, which the component uses with a key pair of its own (decision D8).
+add_executable(albireo-sign ${TRAINING_ALBIREO_DIR}/tools/albireo_sign.cpp)
+target_link_libraries(albireo-sign PRIVATE training_albireo_shared)
+target_compile_options(albireo-sign PRIVATE ${TRAINING_WARNINGS})
 
 # The relay of the website as the engines reach it, through the downloads of Albireo.
 add_library(training_net STATIC core/http_relay.cpp core/pseudonymize.cpp core/checkpoint_store.cpp
@@ -167,6 +225,20 @@ if (WIN32)
    target_link_libraries(albireo-training-service PRIVATE training_net training_programs training_windows
       dlib::httplib crypt32)
    set(TRAINING_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+   # The version resource of the programs without a window, which Windows shows in their properties.
+   set(TRAINING_DESCRIPTION_service "Albireo-Training service")
+   set(TRAINING_DESCRIPTION_worker "Albireo-Training worker")
+   set(TRAINING_DESCRIPTION_collector "Albireo-Training collector")
+   foreach (program service worker collector)
+      set(TRAINING_PROGRAM albireo-training-${program})
+      set(TRAINING_DESCRIPTION ${TRAINING_DESCRIPTION_${program}})
+      if ("${TRAINING_DESCRIPTION}" STREQUAL "")
+         message(FATAL_ERROR "the program ${program} has no TRAINING_DESCRIPTION_${program}: Windows would show no "
+            "description of it")
+      endif()
+      configure_file(windows/program.rc.in ${CMAKE_BINARY_DIR}/payload/${program}.rc @ONLY)
+      target_sources(albireo-training-${program} PRIVATE ${CMAKE_BINARY_DIR}/payload/${program}.rc)
+   endforeach()
    configure_file(windows/tray.rc.in ${CMAKE_BINARY_DIR}/payload/tray.rc @ONLY)
    add_executable(albireo-training WIN32 windows/tray.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
    target_link_libraries(albireo-training PRIVATE training_programs comctl32 shell32)
@@ -242,6 +314,10 @@ if (ALBIREO_TRAINING_TESTS)
    add_executable(test_resume tests/test_resume.cpp)
    target_link_libraries(test_resume PRIVATE training_round)
    target_compile_options(test_resume PRIVATE ${TRAINING_WARNINGS})
+
+   add_executable(test_distillation tests/test_distillation.cpp)
+   target_link_libraries(test_distillation PRIVATE training_collect)
+   target_compile_options(test_distillation PRIVATE ${TRAINING_WARNINGS})
 
    add_executable(test_checkpoint tests/test_checkpoint.cpp)
    target_link_libraries(test_checkpoint PRIVATE training_net)

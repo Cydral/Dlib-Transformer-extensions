@@ -5,13 +5,14 @@
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
 #include "schema.h"
+#include "training_feed_public_key.h"
 
 namespace albireo
 {
 namespace training
 {
-    // Set by the publisher from the output of "albireo-sign keygen" before the first release.
-    const char* const training_feed_public_key_pem = "";
+    // resources/feed-public-key.pem, which tools/publish_training.py --create-key writes once.
+    const char* const training_feed_public_key_pem = ALBIREO_TRAINING_FEED_PUBLIC_KEY;
 
     namespace
     {
@@ -32,6 +33,16 @@ namespace training
                 else return false;
             }
             return digit && parts >= 2 && parts <= 4;
+        }
+
+        // A date of the calendar, "2026-12-01".
+        bool date_text(const std::string& d)
+        {
+            if (d.size() != 10 || d[4] != '-' || d[7] != '-') return false;
+            for (size_t i : {0, 1, 2, 3, 5, 6, 8, 9})
+                if (d[i] < '0' || d[i] > '9') return false;
+            const int month = (d[5] - '0') * 10 + (d[6] - '0'), day = (d[8] - '0') * 10 + (d[9] - '0');
+            return month >= 1 && month <= 12 && day >= 1 && day <= 31;
         }
     }
 
@@ -65,6 +76,9 @@ namespace training
             feed_entry e;
             e.notes = json::object();
             e.version = stable.text("version", 32);
+            // The day of the publication, which the website shows beside the version.
+            const bool dated = stable.has("date");
+            e.date = dated ? stable.text("date", 10) : std::string();
             {
                 strict_object installer = stable.object("installer", 4);
                 e.file = installer.token("file", 128, "-_.");
@@ -87,6 +101,8 @@ namespace training
             o.done();
             if (!version_text(e.version) || (!e.min_albireo.empty() && !version_text(e.min_albireo)))
                 throw schema_error("feed: a version is not of the form 1.2.3");
+            if (dated && !date_text(e.date))
+                throw schema_error("feed: the date is not of the form 2026-12-01");
             if (e.file != "albireo-training-setup-" + e.version + ".exe")
                 throw schema_error("feed: the installer is not named after its version");
             out = e;

@@ -94,7 +94,9 @@ namespace training
         }
 
         const std::string record_magic = "albireo-training checkpoint";
-        const int record_version = 2;
+        // Version 3 adds the data of the master, version 4 the tokenizer of the session; a record of version 2 or
+        // 3, written before, is read without them.
+        const int record_version = 4;
 
         // The values of a record, written and read in the same order.
         // Unqualified, so that the serializations a class of dlib declares as its friends are found.
@@ -280,10 +282,15 @@ namespace training
             put(out, role);
         }
 
-        void check_record(std::istream& in, const std::string& role)
+        // Returns the version of the record.
+        int check_record(std::istream& in, const std::string& role)
         {
-            if (get<std::string>(in) != record_magic || get<int>(in) != record_version || get<std::string>(in) != role)
+            if (get<std::string>(in) != record_magic)
                 throw schema_error("checkpoint: a record of another kind, version or role");
+            const int version = get<int>(in);
+            if (version < 2 || version > record_version || get<std::string>(in) != role)
+                throw schema_error("checkpoint: a record of another kind, version or role");
+            return version;
         }
 
         void end_record(std::istream& in)
@@ -440,6 +447,7 @@ namespace training
                 put(out, m.second.heard_at);
                 put(out, m.second.resynced_at);
                 put(out, m.second.resyncs);
+                put(out, m.second.share);
             }
         }
         put(out, resyncing_);
@@ -541,6 +549,31 @@ namespace training
         put(out, tag_);
         put(out, std::vector<unsigned long long>{state_rev_, consolidator_rev_, downlink_rev_, saved_downlink_rev_,
             direction_rev_});
+        // The shares of the data, whose documents never change, each in a part of its own; their keys in the record.
+        put(out, static_cast<long long>(data_.size()));
+        for (size_t k = 0; k < data_.size(); ++k)
+        {
+            put(out, write_part(store, parts, tag_, "data-" + std::to_string(k), 1,
+                [this, k] { return pack_documents(data_[k].documents); }));
+            put(out, data_[k].object_id);
+            std::string key = data_[k].key;
+            put(out, key);
+            wipe_secret(key);
+            put_json(out, data_[k].manifest);
+            put(out, data_[k].posted_at);
+            put(out, data_[k].former_id);
+            put(out, data_[k].digest);
+        }
+        // The tokenizer of the session in a part of its own, and its objects beside the states of the admissions.
+        put(out, !tokenizer_.empty());
+        if (!tokenizer_.empty())
+            put(out, write_part(store, parts, tag_, "tokenizer", 1, [this] { return tokenizer_; }));
+        put(out, static_cast<long long>(admissions_.size()));
+        for (const admission& a : admissions_)
+        {
+            put(out, a.tokenizer_object_id);
+            put_json(out, a.tokenizer_manifest);
+        }
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -554,7 +587,7 @@ namespace training
     {
         std::unique_ptr<master_engine> e(new master_engine(r, restore_tag()));
         read_record(store, [&](std::istream& in) {
-            check_record(in, "master");
+            const int version = check_record(in, "master");
             e->session_ = get<std::string>(in);
             read_into(in, e->layout_);
             e->settings_ = get_settings(in);
@@ -581,6 +614,8 @@ namespace training
                     m.heard_at = get<long long>(in);
                     m.resynced_at = get<long long>(in);
                     m.resyncs = get<int>(in);
+                    if (version >= 3)
+                        m.share = get<long long>(in);
                     (*group)[id] = m;
                 }
             }
@@ -694,6 +729,44 @@ namespace training
             e->downlink_rev_ = revisions[2];
             e->saved_downlink_rev_ = revisions[3];
             e->direction_rev_ = revisions[4];
+            const long long shares = version >= 3 ? get<long long>(in) : 0;
+            if (shares < 0 || shares > 100000)
+                throw schema_error("checkpoint: shares of data out of bounds");
+            for (long long k = 0; k < shares; ++k)
+            {
+                data_share d;
+                d.documents = unpack_documents(store.get_part(get<std::string>(in)));
+                d.object_id = get<std::string>(in);
+                d.key = get<std::string>(in);
+                d.manifest = get_json(in);
+                d.posted_at = get<long long>(in);
+                d.former_id = get<std::string>(in);
+                d.digest = get<std::string>(in);
+                e->data_.push_back(std::move(d));
+            }
+            // The share of each member names one of the shares, or none.
+            for (const auto* group : {&e->members_, &e->joining_})
+                for (const auto& g : *group)
+                    if (g.second.share < -1 || g.second.share >= shares)
+                        throw schema_error("checkpoint: a member with a share out of bounds");
+            if (version >= 4)
+            {
+                if (get<bool>(in))
+                {
+                    e->tokenizer_ = store.get_part(get<std::string>(in));
+                    if (e->tokenizer_.empty() ||
+                        static_cast<long long>(e->tokenizer_.size()) > max_session_tokenizer_bytes)
+                        throw schema_error("checkpoint: a tokenizer out of bounds");
+                    e->tokenizer_digest_ = sha256_hex(e->tokenizer_);
+                }
+                if (get<long long>(in) != static_cast<long long>(e->admissions_.size()))
+                    throw schema_error("checkpoint: the tokenizers of the admissions out of their form");
+                for (admission& a : e->admissions_)
+                {
+                    a.tokenizer_object_id = get<std::string>(in);
+                    a.tokenizer_manifest = get_json(in);
+                }
+            }
             e->outbox_.load(in, store);
             end_record(in);
         });
@@ -798,6 +871,17 @@ namespace training
         put(out, local_round_);
         put(out, tag_);
         put(out, std::vector<unsigned long long>{state_rev_, uplink_rev_, direction_rev_});
+        put(out, write_part(store, parts, tag_, "data", data_rev_, [this] {
+            return data_ ? pack_documents(*data_) : pack_documents(std::vector<std::string>());
+        }));
+        put(out, data_revision_);
+        put(out, data_rev_);
+        put(out, data_digest_);
+        put(out, static_cast<bool>(tokenizer_));
+        if (tokenizer_)
+            put(out, write_part(store, parts, tag_, "tokenizer", tokenizer_rev_, [this] { return *tokenizer_; }));
+        put(out, tokenizer_digest_);
+        put(out, tokenizer_rev_);
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -811,7 +895,7 @@ namespace training
     {
         std::unique_ptr<student_engine> e(new student_engine(r, model, restore_tag()));
         read_record(store, [&](std::istream& in) {
-            check_record(in, "student");
+            const int version = check_record(in, "student");
             e->session_ = get<std::string>(in);
             e->master_sign_ = get<std::string>(in);
             e->master_agree_ = get<std::string>(in);
@@ -887,6 +971,29 @@ namespace training
             e->state_rev_ = revisions[0];
             e->uplink_rev_ = revisions[1];
             e->direction_rev_ = revisions[2];
+            if (version >= 3)
+            {
+                std::vector<std::string> documents = unpack_documents(store.get_part(get<std::string>(in)));
+                if (!documents.empty())
+                    e->data_ = std::make_shared<const std::vector<std::string>>(std::move(documents));
+                e->data_revision_ = get<unsigned long long>(in);
+                e->data_rev_ = get<unsigned long long>(in);
+                e->data_digest_ = get<std::string>(in);
+            }
+            if (version >= 4)
+            {
+                if (get<bool>(in))
+                {
+                    std::string bytes = store.get_part(get<std::string>(in));
+                    if (bytes.empty() || static_cast<long long>(bytes.size()) > max_session_tokenizer_bytes)
+                        throw schema_error("checkpoint: a tokenizer out of bounds");
+                    e->tokenizer_ = std::make_shared<const std::string>(std::move(bytes));
+                }
+                e->tokenizer_digest_ = get<std::string>(in);
+                e->tokenizer_rev_ = get<unsigned long long>(in);
+                if (e->tokenizer_ && sha256_hex(*e->tokenizer_) != e->tokenizer_digest_)
+                    throw schema_error("checkpoint: a tokenizer that differs from its digest");
+            }
             e->outbox_.load(in, store);
             end_record(in);
         });

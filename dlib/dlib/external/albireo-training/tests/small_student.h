@@ -33,13 +33,22 @@ namespace test_support
     {
     public:
         cygnus_student(const std::string& text, unsigned long seed)
-            : text_(text), rnd_(seed), solvers_(small_net::num_computational_layers, adamw(0.0f, 0.9f, 0.99f))
+            : rnd_(seed), solvers_(small_net::num_computational_layers, adamw(0.0f, 0.9f, 0.99f))
         {
             std::vector<matrix<int, 0, 1>> x(1, matrix<int, 0, 1>(window));
             x[0] = 0;
             resizable_tensor in;
             net_.to_tensor(x.begin(), x.end(), in);
             net_.forward(in);
+            set_text(text);
+        }
+
+        // The text the student trains on from now on, as a share of the data of a master brings it.
+        void set_text(const std::string& text)
+        {
+            text_ = text;
+            ex_.clear();
+            ey_.clear();
             for (long s = 0; s + window + 1 <= static_cast<long>(text_.size()); s += window)
             {
                 ex_.emplace_back();
@@ -47,6 +56,7 @@ namespace test_support
                 make(s, ex_.back(), ey_.back());
             }
         }
+        const std::string& text() const { return text_; }
 
         parameter_layout layout() override { return get_parameter_layout(net_); }
         void get_parameters(std::vector<float>& out) override { get_parameter_vector(net_, out); }

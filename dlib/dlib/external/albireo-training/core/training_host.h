@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -140,6 +141,14 @@ namespace training
         // Removes what an area of the workspace holds besides a checkpoint, and for the session of a student
         // the corpus of Pseudalis: its files of the workspace and its documents.
         std::function<void(const std::string& area)> purge;
+        // The documents of a folder of the master computer, as texts read and pseudonymized as the local policy
+        // asks, and always for a public session, for a session that brings the data of its master; empty when
+        // this computer offers none.
+        std::function<std::vector<std::string>(const std::string& folder, bool public_session)> master_documents;
+        // The dialogues the generation of this computer wrote for the session of its master (dialogue.h), split
+        // between the shares, and the dialogues written beforehand (identity and policy of the models), which every
+        // share carries; common_documents may stay empty.
+        std::function<std::vector<std::string>()> generated_documents, common_documents;
         // The workspace and its journal, which keep the parts of the checkpoints.
         workspace* ws = nullptr;
         journal* j = nullptr;
@@ -164,6 +173,15 @@ namespace training
         long long min_students = 1;
         bool automatic = true;                     // accepts at once every request that meets the rules
         unsigned long seed = 1;
+        // A folder of documents of this computer: the session brings them, split into shares that its students
+        // train on, and the students read none of their own. Empty for a session on the documents of its
+        // students; a public session needs one while the secure aggregation of the updates is missing.
+        std::string data_folder;
+        long long data_shares = 0;                 // 0: as many as min_students, within the documents
+        // "foundation", or "distillation": the session then brings the dialogues that the generation of this
+        // computer wrote with the generative models of Albireo (generated_documents of the services), beside
+        // the documents of data_folder if one is given.
+        std::string objective = "foundation";
         // Throws schema_error on a value out of its bounds.
         static master_request from_json(const json& value);
     };
@@ -235,9 +253,11 @@ namespace training
             const corpus_builder::pseudonymizer& pseudo, const std::string& writer = std::string(),
             const corpus_builder::readiness& ready = corpus_builder::readiness(),
             corpus_builder::counts* counts = nullptr);
-        // The policy the inventory of the subscription applies; false when there is no subscription.
+        // The policy the inventory of the subscription applies; false when there is no subscription, or one that
+        // reads no document of this computer (a session on the data of its master).
         bool corpus_policy(effective_policy& policy, std::string& session);
-        // Seconds since the last inventory of the subscription, -1 when it has none or none was taken.
+        // Seconds since the last inventory of the subscription, -1 when it has none or none was taken, 0 for a
+        // subscription that reads no document of this computer.
         long long corpus_age();
 
         // Done by the service every few seconds: purges the subscriptions that ended, creates on the relay a
@@ -275,6 +295,7 @@ namespace training
         // Creates on the relay the session the record names, outside the lock, then starts its runner.
         void publish_master();
         void start_student(bool resume);
+        dlib::parameter_layout layout_of(const std::string& architecture);
         // Purges the subscription whose end the record holds, outside the lock; false when there is none to purge.
         bool finish_student();
         void close_master();
@@ -288,6 +309,7 @@ namespace training
         std::unique_ptr<master_engine> pending_master_;   // restored, its session not yet on the relay
         std::unique_ptr<master_runner> master_runner_;
         std::unique_ptr<student_runner> student_runner_;
+        std::map<std::string, dlib::parameter_layout> layouts_;   // by architecture, under m_
         // The corpus of the subscription, whose inventories and feeds take turns under a lock of its own: the
         // host never waits for it under m_.
         std::shared_ptr<student_corpus> corpus_;

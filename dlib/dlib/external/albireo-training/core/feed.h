@@ -12,14 +12,16 @@
     feed.json.sig, ECDSA P-256 over the exact bytes of the feed, in base64, published in
     files/albireo-training/dist/ and signed with the key of the component, which differs from the
     key of Albireo (decision D8):
-        {"product": "albireo-training",
-         "channels": {"stable": {"version": "0.2.0",
+        {"product": "albireo-training", "expires": 1796083200,
+         "channels": {"stable": {"version": "0.2.0", "date": "2026-12-01",
                                  "installer": {"file": "albireo-training-setup-0.2.0.exe",
                                                "size": 1234567, "sha256": "<64 hex>"},
                                  "min_albireo": "1.0.30", "integration": 1,
                                  "notes": {"en": "...", "fr": "..."}}}}
     A feed is read only once its signature verifies; the installer it names is a plain file name of
-    the folder of the feed, checked against its size and its SHA-256 right before it starts.
+    the folder of the feed, checked against its size and its SHA-256 right before it starts. The
+    feed is written and signed by tools/publish_training.py; the website shows its version, its
+    date, its notes and the minimal version of Albireo on its pages.
 */
 
 namespace albireo
@@ -33,6 +35,7 @@ namespace training
     struct feed_entry
     {
         std::string version;
+        std::string date;          // "" when the feed gives no day of publication
         std::string file;
         uint64_t size = 0;
         std::string sha256;

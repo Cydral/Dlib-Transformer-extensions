@@ -34,7 +34,9 @@
                     tokens, or "bpe" with the frames of a dlib::bpe_tokenizer that the master of
                     the session serialized; a new tokenizer forgets the documents kept;
         text        the frames of a document of the corpus, pseudonymized already: the worker
-                    tokenizes it and keeps its tokens, and the answer gives the tokens kept;
+                    tokenizes it and keeps its tokens, and the answer gives the tokens kept; a
+                    dialogue (dialogue.h) takes, with a tokenizer "bpe", the special tokens of the
+                    template of the Cygnus models around its turns, and keeps its bytes otherwise;
         load        the architecture and the training options: the worker builds the trainable on
                     the documents kept, then forgets them; the answer gives the shapes of the
                     blocks of the layout and the tokens of a step;

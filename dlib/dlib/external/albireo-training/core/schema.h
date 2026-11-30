@@ -108,6 +108,11 @@ namespace training
     // Whether text is valid UTF-8 holding no control character other than the tab and line ends.
     bool clean_text(const std::string& text, bool allow_line_ends);
 
+    // The tokenizer of a session carries at most this many bytes, as dlib::serialize() writes a dlib::bpe_tokenizer:
+    // far more than the merges of the largest vocabulary of the architectures take, and few enough that a forged one
+    // costs little to refuse. The schema of a message, the worker and the session of a round read this one bound.
+    const long long max_session_tokenizer_bytes = 8LL << 20;
+
 }
 }
 

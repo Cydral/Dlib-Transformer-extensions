@@ -25,6 +25,7 @@
 #include <string>
 
 #include <dlib/dnn.h>
+#include <dlib/tokenizer/bpe_tokenizer.h>
 
 #include "../../albireo/host/crypto.h"
 #include "../core/keys.h"
@@ -241,7 +242,8 @@ namespace
               read.uplink.bits == 8 && read.uplink.keep_fraction == 1 && read.downlink.bits == 8 &&
               read.clip_norm == settings.clip_norm && read.curvature_every == settings.curvature_every &&
               read.consolidation.step_multipliers == settings.consolidation.step_multipliers &&
-              read.stop.empty_days == settings.stop.empty_days && read.stop.plateau_rounds == settings.stop.plateau_rounds,
+              read.stop.empty_days == settings.stop.empty_days &&
+              read.stop.plateau_rounds == settings.stop.plateau_rounds,
             "a student reads the settings of the session from its description");
 
         student_privacy privacy;
@@ -585,6 +587,202 @@ namespace
             std::to_string(master.history().empty() ? 0 : master.history()[0].updates) + ")");
     }
 
+    // A relay that keeps a copy of everything written to it, to look for a text in clear.
+    class watching_relay : public memory_relay
+    {
+    public:
+        long long deposit(const std::string& session, const std::string& box, const std::string& blob) override
+        {
+            written += blob;
+            return memory_relay::deposit(session, box, blob);
+        }
+        void put_chunk(const std::string& session, const std::string& object_id, size_t index,
+            const std::string& bytes) override
+        {
+            written += bytes;
+            memory_relay::put_chunk(session, object_id, index, bytes);
+        }
+        std::string written;
+    };
+
+    // A public session on the data of its master: each student receives a share of its own, sealed for it, trains
+    // on it alone, and the session reaches its last round; the relay holds none of the texts in clear.
+    void master_data_session()
+    {
+        watching_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 4;
+        settings.min_students = 2;
+        settings.round_seconds = 600;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        // The documents of the master: the three texts, the first twice as long, in two shares of close sizes.
+        std::vector<std::string> documents = {std::string(texts[0]) + " " + texts[0], texts[1], texts[2]};
+        const std::vector<std::vector<std::string>> shares = split_documents(documents, 2);
+        check(shares.size() == 2 && shares[0].size() == 1 && shares[1].size() == 2 &&
+              split_documents(documents, 5).size() == 3 && split_documents(std::vector<std::string>(), 2).empty(),
+            "the documents of the master go to shares of close sizes, none empty");
+        master.set_data(shares);
+        bool twice = false;
+        try { master.set_data(shares); }
+        catch (const std::logic_error&) { twice = true; }
+        session_description d;
+        d.title = "Session on the data of its master";
+        const envelope desc = open_description(master.description(d, std::string()), std::string(), session);
+        check(twice && desc.body["rules"]["master_data"].as_bool(false) && desc.body["data"]["shares"].as_int() == 2 &&
+              desc.body["data"]["largest_mb"].as_int() == 1,
+            "the description tells that the session brings its data, and the size of its largest share");
+
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        std::vector<std::string> received(3);
+        for (int k = 0; k < 3; ++k)
+        {
+            // A model without a text of its own: the share of its master gives it one. The third student takes
+            // no data of a master.
+            models.emplace_back(new cygnus_student(std::string(), 11 + k));
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models.back(), seed_model.layout(), settings, privacy, 5 + k));
+            cygnus_student& m = *models.back();
+            students.back()->set_data_limit(k < 2 ? 1 << 20 : 0);
+            students.back()->set_expects_data(true);
+            students.back()->set_data_receiver([&m, &received, k](student_engine::documents_ptr share) {
+                std::string text;
+                for (const std::string& document : *share)
+                    text += document + "\n";
+                m.set_text(text);
+                received[k] = text;
+            });
+            students.back()->subscribe(offer, std::string());
+        }
+        long long now = 1000;
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& s : students)
+                moved = s->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        const std::vector<round_record>& h = master.history();
+        bool both = h.size() == 4;
+        for (const round_record& r : h)
+            both = both && r.updates == 2;
+        check(master.finished() && both && h.back().loss < h.front().loss,
+            "the session runs its rounds on the shares, two updates in each, the loss going down");
+        check(!received[0].empty() && !received[1].empty() && received[0] != received[1] && received[2].empty() &&
+              (received[0] == shares[0][0] + "\n" || received[1] == shares[0][0] + "\n"),
+            "each student receives a share of its own, and the one that takes no data of a master none");
+        check(students[0]->state() == master.state() && students[1]->state() == master.state() &&
+              students[0]->data() && students[0]->data_revision() == 1,
+            "the students end with the state of the master and keep their share");
+        check(relay.written.find("darling buds") == std::string::npos &&
+              relay.written.find("marriage of true minds") == std::string::npos,
+            "the relay holds none of the texts of the master in clear");
+        // The checkpoints keep the shares: a master and a student restored hold what they held.
+        memory_checkpoint_store master_store, student_store;
+        master.checkpoint(master_store);
+        students[0]->checkpoint(student_store);
+        const std::unique_ptr<master_engine> master_again = master_engine::restore(relay, master_store);
+        const std::unique_ptr<student_engine> student_again = student_engine::restore(relay, *models[0],
+            student_store);
+        check(master_again->data_shares() == 2 && student_again->data() &&
+              *student_again->data() == *students[0]->data() && student_again->data_revision() == 1,
+            "a master and a student restored from their checkpoints keep the shares of the data");
+    }
+
+    // The tokenizer of a session: the master gives it beside the state, the description names it, a student that
+    // expects another one refuses the state, and the checkpoints keep it.
+    void session_tokenizer()
+    {
+        watching_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.inner_steps = 4;
+        settings.rounds = 2;
+        settings.min_students = 1;
+        settings.round_seconds = 600;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        dlib::bpe_tokenizer bpe;
+        bpe.train(std::string(texts[0]) + "\n" + texts[1] + "\n" + texts[2], 320, 0, false);
+        std::ostringstream out;
+        serialize(bpe, out);
+        const std::string serialized = out.str();
+        master.set_tokenizer(serialized);
+        bool twice = false;
+        try { master.set_tokenizer(serialized); }
+        catch (const std::logic_error&) { twice = true; }
+        session_description d;
+        d.title = "Session with a tokenizer";
+        const envelope desc = open_description(master.description(d, std::string()), std::string(), session);
+        const std::string digest = desc.body["tokenizer"]["digest"].as_string();
+        check(twice && digest == sha256_hex(serialized) && desc.body["tokenizer"]["bytes"].as_int() ==
+              static_cast<long long>(serialized.size()) && master.tokenizer_digest() == digest,
+            "the description names the tokenizer of the session by its SHA-256 and its size");
+
+        student_privacy privacy;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        std::vector<int> received(2, 0);
+        for (int k = 0; k < 2; ++k)
+        {
+            models.emplace_back(new cygnus_student(texts[k], 21 + k));
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models.back(), seed_model.layout(), settings, privacy, 7 + k));
+            // The second student expects another tokenizer than the one its master gives.
+            students.back()->set_expected_tokenizer(k == 0 ? digest : std::string(64, '0'));
+            students.back()->set_tokenizer_receiver([&received, k](student_engine::tokenizer_ptr) { ++received[k]; });
+            students.back()->subscribe(offer, std::string());
+        }
+        long long now = 1000;
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& s : students)
+                moved = s->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        bool refused = false;
+        for (const std::string& r : students[1]->refusals())
+            refused = refused || r.find("tokenizer other than") != std::string::npos;
+        check(master.finished() && students[0]->tokenizer() && *students[0]->tokenizer() == serialized &&
+              received[0] == 1 && students[0]->state() == master.state(),
+            "a student receives the tokenizer beside the state, once, and ends with the state of the master");
+        check(!students[1]->tokenizer() && received[1] == 0 && refused,
+            "a student that expects another tokenizer refuses the state that brings this one");
+        check(relay.written.find(serialized.substr(0, 64)) == std::string::npos,
+            "the relay holds the tokenizer sealed");
+        memory_checkpoint_store master_store, student_store;
+        master.checkpoint(master_store);
+        students[0]->checkpoint(student_store);
+        const std::unique_ptr<master_engine> master_again = master_engine::restore(relay, master_store);
+        const std::unique_ptr<student_engine> student_again = student_engine::restore(relay, *models[0],
+            student_store);
+        check(master_again->tokenizer_digest() == digest && student_again->tokenizer() &&
+              *student_again->tokenizer() == serialized,
+            "a master and a student restored from their checkpoints keep the tokenizer of the session");
+    }
+
     void flaky_network()
     {
         flaky_relay relay;
@@ -879,6 +1077,8 @@ int main()
         silent_cohort(true);
         silent_cohort(true, 1);
         bounded_extension();
+        master_data_session();
+        session_tokenizer();
         flaky_network();
     }
     catch (const std::exception& e)

@@ -52,6 +52,8 @@ namespace training
         double min_letter_share = 0;              // share of letters among the characters
         double max_repetition = 1;                // share of repeated lines
         bool pseudonymize = false;                // requires the pseudonymization of every text
+        // The students train on the shares of the documents of the master, and read none of their own.
+        bool master_data = false;
         privacy_rules privacy;
 
         // Throws schema_error on any member outside the schema or value outside its bounds.
@@ -99,7 +101,8 @@ namespace training
 
     struct effective_policy
     {
-        bool local_documents = true;           // false: the session uses the data of its master only
+        bool local_documents = true;           // false: the computer gives the session none of its documents
+        bool master_data = false;              // the session brings the data of its master (master_rules)
         std::vector<std::string> families;
         std::vector<std::string> languages;    // empty: any language
         std::vector<std::string> included_folders, excluded_folders, excluded_extensions;
@@ -127,7 +130,8 @@ namespace training
             - Returns what a student applies to a session: the families both allow, the criteria
               of the master, the stricter of the two pseudonymizations, the larger noise, the
               smaller budget and the smaller delta.
-            - A public master gets no local document unless the local policy allows it.
+            - A public master gets no local document unless the local policy allows it, and a
+              session that brings the data of its master gets none.
     !*/
     effective_policy intersect(const local_policy& local, const master_rules& rules, bool public_master);
 

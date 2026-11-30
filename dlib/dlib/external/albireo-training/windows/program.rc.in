@@ -1,0 +1,37 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+// The version resource of @TRAINING_PROGRAM@.exe (generated from windows/program.rc.in for the service, the
+// worker and the collector), with the version of common/version.h.
+
+#include <winver.h>
+#include "@TRAINING_SOURCE_DIR@/common/version.h"
+
+LANGUAGE 0, 0
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION ALBIREO_TRAINING_VERSION_MAJOR, ALBIREO_TRAINING_VERSION_MINOR, ALBIREO_TRAINING_VERSION_PATCH, 0
+PRODUCTVERSION ALBIREO_TRAINING_VERSION_MAJOR, ALBIREO_TRAINING_VERSION_MINOR, ALBIREO_TRAINING_VERSION_PATCH, 0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "@TRAINING_DESCRIPTION@"
+            VALUE "FileVersion", ALBIREO_TRAINING_VERSION
+            VALUE "InternalName", "@TRAINING_PROGRAM@"
+            VALUE "LegalCopyright", ALBIREO_TRAINING_COPYRIGHT
+            VALUE "OriginalFilename", "@TRAINING_PROGRAM@.exe"
+            VALUE "ProductName", ALBIREO_TRAINING_PRODUCT_NAME
+            VALUE "ProductVersion", ALBIREO_TRAINING_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

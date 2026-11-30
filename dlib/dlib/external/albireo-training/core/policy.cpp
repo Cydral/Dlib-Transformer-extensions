@@ -129,6 +129,7 @@ namespace training
         r.min_letter_share = o.number("min_letter_share", 0, 1, 0);
         r.max_repetition = o.number("max_repetition", 0, 1, 1);
         r.pseudonymize = o.boolean("pseudonymize", false);
+        r.master_data = o.boolean("master_data", false);
         if (o.has("privacy"))
             r.privacy = read_privacy(o.object("privacy", 8));
         o.done();
@@ -149,6 +150,9 @@ namespace training
         o["min_letter_share"] = min_letter_share;
         o["max_repetition"] = max_repetition;
         o["pseudonymize"] = pseudonymize;
+        // Only when set, so that a session without the data of its master keeps the rules of release R2.
+        if (master_data)
+            o["master_data"] = true;
         o["privacy"] = write_privacy(privacy);
         return o;
     }
@@ -217,6 +221,7 @@ namespace training
     {
         json o = json::object();
         o["local_documents"] = local_documents;
+        o["master_data"] = master_data;
         o["families"] = string_array(families);
         o["languages"] = string_array(languages);
         o["included_folders"] = string_array(included_folders);
@@ -246,6 +251,7 @@ namespace training
         strict_object o(value, "effective", 32);
         effective_policy e;
         e.local_documents = o.boolean("local_documents");
+        e.master_data = o.boolean("master_data", false);
         e.families = o.choices("families", document_families());
         e.languages = o.choices("languages", rule_languages());
         e.included_folders = folder_list(o.array("included_folders", 256), "effective.included_folders");
@@ -286,7 +292,8 @@ namespace training
     effective_policy intersect(const local_policy& local, const master_rules& rules, bool public_master)
     {
         effective_policy e;
-        e.local_documents = !public_master || local.public_master_local_documents;
+        e.master_data = rules.master_data;
+        e.local_documents = !rules.master_data && (!public_master || local.public_master_local_documents);
         if (e.local_documents)
         {
             e.families = rules.families.empty() ? local.families : common(local.families, rules.families);

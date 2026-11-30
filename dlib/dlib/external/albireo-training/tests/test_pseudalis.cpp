@@ -457,7 +457,8 @@ namespace
         write_bytes(join_path(root, "b.txt"), std::string(body) + " The minutes were taken by Jean Dupont.");
         std::string longer;
         for (int k = 0; k < 300; ++k)
-            longer += "Paragraph " + std::to_string(k) + ": Jean Dupont reviewed the figures of the year. " + body + "\n";
+            longer += "Paragraph " + std::to_string(k) + ": Jean Dupont reviewed the figures of the year. " + body +
+                "\n";
         write_bytes(join_path(root, "c.txt"), longer);
 
         const std::string wsroot = join_path(work, "ws");

@@ -124,6 +124,16 @@ namespace training
         floor.max_epsilon = session_.privacy.max_epsilon;
         floor.delta = session_.privacy.delta;
         e->restrict_privacy(floor);
+        e->set_data_limit(session_.data_limit);
+        e->set_expects_data(session_.master_data);
+        e->set_data_receiver(session_.data_receiver);
+        e->set_expected_tokenizer(session_.tokenizer_digest);
+        e->set_tokenizer_receiver(session_.tokenizer_receiver);
+        // The share of the data of the master and the tokenizer the checkpoint holds feed the worker again.
+        if (session_.data_receiver && e->data())
+            session_.data_receiver(e->data());
+        if (session_.tokenizer_receiver && e->tokenizer())
+            session_.tokenizer_receiver(e->tokenizer());
         std::lock_guard<std::mutex> lock(m_);
         engine_ = std::move(e);
         read_engine();
@@ -252,12 +262,24 @@ namespace training
                 }
                 if (!engine_)
                 {
-                    // The engine takes the layout of the model, which the worker builds first, and its keys
-                    // reach the store before its subscription reaches the relay.
-                    model_.ensure();
-                    std::unique_ptr<student_engine> e(new student_engine(relay_, session_.session,
-                        session_.master_sign_der, session_.master_agree_der, model_, session_.settings,
-                        session_.privacy, session_.seed));
+                    // The engine takes the layout of the model, which the worker builds first, or the layout given,
+                    // and its keys reach the store before its subscription reaches the relay.
+                    std::unique_ptr<student_engine> e;
+                    if (session_.layout.size() > 0)
+                        e.reset(new student_engine(relay_, session_.session, session_.master_sign_der,
+                            session_.master_agree_der, model_, session_.layout, session_.settings, session_.privacy,
+                            session_.seed));
+                    else
+                    {
+                        model_.ensure();
+                        e.reset(new student_engine(relay_, session_.session, session_.master_sign_der,
+                            session_.master_agree_der, model_, session_.settings, session_.privacy, session_.seed));
+                    }
+                    e->set_data_limit(session_.data_limit);
+                    e->set_expects_data(session_.master_data);
+                    e->set_data_receiver(session_.data_receiver);
+                    e->set_expected_tokenizer(session_.tokenizer_digest);
+                    e->set_tokenizer_receiver(session_.tokenizer_receiver);
                     if (session_.store)
                     {
                         e->set_checkpoint_store(session_.store);

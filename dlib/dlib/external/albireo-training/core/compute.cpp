@@ -13,6 +13,7 @@
 #include <dlib/general_hash/murmur_hash3.h>
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
+#include "dialogue.h"
 #include "schema.h"
 
 namespace albireo
@@ -21,8 +22,7 @@ namespace training
 {
     namespace
     {
-        // Bounds of what a request may announce.
-        const long long max_tokenizer_bytes = 64ll << 20;
+        // Bounds of what a request may announce; the tokenizer has max_session_tokenizer_bytes of schema.h.
         const long long max_text_bytes = 256ll << 20;
         const long long max_parameters = 1ll << 30;
         const long long max_steps = 1000000;
@@ -406,6 +406,8 @@ namespace training
     {
         std::string kind;
         dlib::bpe_tokenizer bpe;
+        // The special tokens of the turns of a dialogue: <question>, <answer>, <text> and </text>.
+        int question = -1, answer = -1, text_open = -1, text_close = -1;
         std::vector<std::vector<int>> documents;
         long long tokens = 0;
         std::unique_ptr<trainable> model;
@@ -429,7 +431,7 @@ namespace training
         if (type == "tokenizer" && request["kind"].as_string() == "bpe")
         {
             const long long n = request["bytes"].as_int(-1);
-            if (n < 1 || n > max_tokenizer_bytes)
+            if (n < 1 || n > max_session_tokenizer_bytes)
                 throw schema_error("request.bytes: a tokenizer of a size out of bounds");
             expected = static_cast<long long>(frames_for(static_cast<size_t>(n)));
         }
@@ -502,8 +504,8 @@ namespace training
             long long n = 0;
             if (kind == "bpe")
             {
-                n = r.integer("bytes", 1, max_tokenizer_bytes);
-                r.integer("frames", 1, max_tokenizer_bytes);
+                n = r.integer("bytes", 1, max_session_tokenizer_bytes);
+                r.integer("frames", 1, max_session_tokenizer_bytes);
             }
             r.done();
             s_.reset(new state());
@@ -526,6 +528,28 @@ namespace training
                 catch (const std::exception& e)
                 {
                     return failed(std::string("the tokenizer cannot be read: ") + e.what());
+                }
+                // A tokenizer holds the 256 bytes, its merges and its marks, and no more tokens than the largest
+                // architecture of this worker reads: one forged with more merges than its size claims would only
+                // slow its encoding.
+                long largest = 0;
+                for (const architecture& arch : architectures())
+                    largest = std::max(largest, arch.vocabulary);
+                if (s->bpe.get_vocab_size() > static_cast<size_t>(largest))
+                    return failed("a tokenizer of more tokens than the architectures of this worker read");
+                if (s->bpe.get_vocab_size() != 256 + s->bpe.get_merges().size() + s->bpe.get_specials_size())
+                    return failed("a tokenizer whose size differs from the tokens it holds");
+                // The marks of the dialogues, which the tokenizers of the library all hold.
+                try
+                {
+                    s->question = s->bpe.get_special_token_id("<question>");
+                    s->answer = s->bpe.get_special_token_id("<answer>");
+                    s->text_open = s->bpe.get_special_token_id("<text>");
+                    s->text_close = s->bpe.get_special_token_id("</text>");
+                }
+                catch (const std::exception&)
+                {
+                    return failed("the tokenizer holds no marks of the dialogues");
                 }
                 answer["vocabulary"] = static_cast<long long>(s->bpe.get_vocab_size());
             }
@@ -559,7 +583,24 @@ namespace training
             }
             else
             {
-                tokens = s->bpe.encode(text);
+                // A dialogue in the template of the Cygnus models: each turn behind its role, its text between
+                // the marks of a text; any other document as it reads.
+                std::vector<dialogue_turn> turns;
+                if (decode_dialogue(text, turns))
+                {
+                    for (const dialogue_turn& turn : turns)
+                    {
+                        tokens.push_back(turn.role == "question" ? s->question : s->answer);
+                        tokens.push_back(s->text_open);
+                        const std::vector<int> part = s->bpe.encode(turn.text);
+                        tokens.insert(tokens.end(), part.begin(), part.end());
+                        tokens.push_back(s->text_close);
+                    }
+                }
+                else
+                {
+                    tokens = s->bpe.encode(text);
+                }
             }
             s->tokens += static_cast<long long>(tokens.size());
             if (!tokens.empty())

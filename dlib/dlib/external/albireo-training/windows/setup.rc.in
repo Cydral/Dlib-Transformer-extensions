@@ -1,4 +1,42 @@
 // Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 // License: Boost Software License   See LICENSE.txt for the full license.
+// Resources of albireo-training-setup.exe (generated from windows/setup.rc.in): the payload is the
+// archive of the programs made by the build.
+// The version resource gives the version of common/version.h, which tools/publish_training.py
+// checks against the version it publishes.
+
+#include <winver.h>
+#include "@TRAINING_SOURCE_DIR@/common/version.h"
+
+LANGUAGE 0, 0
+
 1 24 "@TRAINING_SOURCE_DIR@/windows/setup.manifest"
 PAYLOAD RCDATA "@TRAINING_PAYLOAD@"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION ALBIREO_TRAINING_VERSION_MAJOR, ALBIREO_TRAINING_VERSION_MINOR, ALBIREO_TRAINING_VERSION_PATCH, 0
+PRODUCTVERSION ALBIREO_TRAINING_VERSION_MAJOR, ALBIREO_TRAINING_VERSION_MINOR, ALBIREO_TRAINING_VERSION_PATCH, 0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Albireo-Training setup"
+            VALUE "FileVersion", ALBIREO_TRAINING_VERSION
+            VALUE "InternalName", "albireo-training-setup"
+            VALUE "LegalCopyright", ALBIREO_TRAINING_COPYRIGHT
+            VALUE "OriginalFilename", "albireo-training-setup.exe"
+            VALUE "ProductName", ALBIREO_TRAINING_PRODUCT_NAME
+            VALUE "ProductVersion", ALBIREO_TRAINING_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

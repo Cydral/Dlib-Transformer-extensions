@@ -1125,7 +1125,8 @@ namespace
             now += 10;
         }
         // Another session member fills the relay.
-        relay.put_chunk(session, "filler", 0, std::string(static_cast<size_t>(400000 - relay.stored(session) - 10), 'f'));
+        relay.put_chunk(session, "filler", 0,
+            std::string(static_cast<size_t>(400000 - relay.stored(session) - 10), 'f'));
         // The member waits, polling at the pause of the master (60 s) or until the pause the relay gave, drawn
         // between 60 and 180 s, when that comes first.
         long long paused = 0;

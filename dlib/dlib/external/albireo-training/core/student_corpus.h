@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "compute.h"
 #include "corpus.h"
@@ -17,9 +18,10 @@
 /*
     The data of the subscription of a student: the policy the computer applies to the session (its
     local policy intersected with the rules of the master), the corpus of the session built from the
-    documents of the computer, and what the worker receives of it. The keys of the corpus (its data
-    key and the key of its journal) derive from a secret of the computer and the name of the session,
-    so that nothing more is kept for them; the purge of the session erases the files they sealed.
+    documents of the computer, or the share of the data of the master for a session that brings it,
+    and what the worker receives of it. The keys of the corpus (its data key and the key of its
+    journal) derive from a secret of the computer and the name of the session, so that nothing more
+    is kept for them; the purge of the session erases the files they sealed.
 */
 
 namespace albireo
@@ -39,7 +41,11 @@ namespace training
                 cancel(), which takes no lock, ends the inventory under way at its next document,
                 nothing more read or pseudonymized, and refuses every later inventory and feed, so
                 that the purge of the session follows; wait_idle() returns once no inventory holds
-                the lock.
+                the lock. For a session that brings the data of its master (policy().master_data),
+                the computer gives no document: update() reads nothing, and feed() gives the share
+                set_master_data() received, transient until it comes. An architecture of more than
+                256 tokens takes the tokenizer of the session that set_tokenizer() received, the
+                feed transient until it comes.
         !*/
     public:
         // secret: 32 bytes of the computer; rules: the rules the description of the session gives.
@@ -51,9 +57,14 @@ namespace training
             const std::string& writer = std::string(), const corpus_builder::readiness& ready =
             corpus_builder::readiness());
 
-        // Throws worker_failure: transient while the corpus is empty, for good for an architecture whose
-        // tokenizer the session does not carry (anything but 256 tokens in this version).
+        // Throws worker_failure, transient while the corpus is empty or the tokenizer of the session has not come.
         void feed(worker_client& client, const std::string& architecture);
+
+        // The share of the data of the master, which the engine received; the revision grows.
+        void set_master_data(std::shared_ptr<const std::vector<std::string>> documents);
+        // The tokenizer of the session (a dlib::bpe_tokenizer serialized), which the engine received with the
+        // state; the revision grows.
+        void set_tokenizer(std::shared_ptr<const std::string> serialized);
 
         void cancel() { cancelled_ = true; }
         bool cancelled() const { return cancelled_; }
@@ -74,6 +85,8 @@ namespace training
         std::mutex m_;
         std::atomic<bool> cancelled_{false};
         std::atomic<unsigned long> revision_{0};
+        std::shared_ptr<const std::vector<std::string>> master_data_;   // under m_
+        std::shared_ptr<const std::string> tokenizer_;                   // under m_
     };
 }
 }

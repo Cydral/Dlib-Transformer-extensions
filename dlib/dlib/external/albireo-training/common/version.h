@@ -12,7 +12,14 @@
 
 #define ALBIREO_TRAINING_PRODUCT_NAME "Albireo-Training"
 #define ALBIREO_TRAINING_COPYRIGHT "Copyright (C) 2026 Cydral Technology, France"
-#define ALBIREO_TRAINING_WEBSITE_URL "https://www.cydral-technology.eu"
+/*
+    What the component needs of Albireo, which its update feed announces with each version: the
+    first version of Albireo whose local interface serves the models a distillation asks for
+    (their downloads, their activation in a role and the requests of low priority), and the
+    level of that interface. tools/publish_training.py writes them in the feed.
+*/
+#define ALBIREO_TRAINING_MIN_ALBIREO "1.0.29"
+#define ALBIREO_TRAINING_INTEGRATION 1
 
 /*
     The relay of the exchanges between the masters and their students, on the website: every

@@ -91,7 +91,8 @@ namespace training
 
         const std::vector<std::string>& object_kinds()
         {
-            static const std::vector<std::string> v = { "state", "delta", "curvature", "traces", "corpus" };
+            static const std::vector<std::string> v = { "state", "delta", "curvature", "traces", "corpus",
+                "tokenizer" };
             return v;
         }
 
@@ -107,8 +108,6 @@ namespace training
                 a.hex("fingerprint", 32);
                 a.done();
             }
-            if (b.has("teacher"))
-                b.token("teacher", 128);
             {
                 strict_object r = b.object("requirements", 8);
                 r.integer("memory_mb", 0, 1 << 24);
@@ -117,6 +116,23 @@ namespace training
                 r.done();
             }
             master_rules::from_json(b.raw("rules"), "body.rules");
+            // The data the master brings: the number of its shares and the size of the largest, so that a
+            // computer whose policy takes less declines the session before it subscribes.
+            if (b.has("data"))
+            {
+                strict_object d = b.object("data", 4);
+                d.integer("shares", 1, 100000);
+                d.integer("largest_mb", 0, 1 << 24);
+                d.done();
+            }
+            // The tokenizer of the session, which each member receives beside the state: its SHA-256 and size.
+            if (b.has("tokenizer"))
+            {
+                strict_object k = b.object("tokenizer", 4);
+                k.hex("digest", 32);
+                k.integer("bytes", 1, max_session_tokenizer_bytes);
+                k.done();
+            }
             {
                 strict_object q = b.object("quorum", 4);
                 q.integer("min_students", 1, 100000);
@@ -188,7 +204,7 @@ namespace training
     bool known_message_type(const std::string& type, sender_role& role)
     {
         static const std::vector<std::string> master = { "description", "acceptance", "exclusion", "epoch", "round",
-            "decision", "state", "lease", "close", "dissolve" };
+            "decision", "state", "data", "lease", "close", "dissolve" };
         static const std::vector<std::string> student = { "subscribe", "update", "evaluation", "report",
             "unsubscribe", "resync" };
         for (const std::string& t : master)
@@ -271,6 +287,21 @@ namespace training
             b.integer("round", 0, 1000000000);
             b.hex("digest", 8);
             manifest_member(b, "object");
+            // The tokenizer of the session beside the state, and its SHA-256.
+            if (b.has("tokenizer"))
+            {
+                manifest_member(b, "tokenizer");
+                b.hex("tokenizer_digest", 32);
+            }
+        }
+        else if (type == "data")
+        {
+            // The share of the data of the master a member receives, and its key wrapped for that member.
+            b.hex("student", 16);
+            b.integer("share", 0, 100000);
+            b.hex("digest", 32);
+            manifest_member(b, "object");
+            base64_member(b, "key", 512);
         }
         else if (type == "lease")
         {

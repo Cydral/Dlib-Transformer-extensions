@@ -146,8 +146,9 @@ namespace
             {
                 refused = true;
             }
-            check(!back.keep_cities && back.date_shift_days == 30 && local_policy::from_json(mine.to_json()).date_shift_days
-                == 30 && refused && p.fingerprint() != intersect(local_policy(), master_rules(), false).fingerprint(),
+            check(!back.keep_cities && back.date_shift_days == 30 &&
+                local_policy::from_json(mine.to_json()).date_shift_days == 30 && refused &&
+                p.fingerprint() != intersect(local_policy(), master_rules(), false).fingerprint(),
                 "the settings of the fictive values are frozen with the policy and bounded");
         }
         local.families = { "word", "excel", "text" };
@@ -583,10 +584,35 @@ namespace
         check(!read_feed(changed, sig, publisher.public_pem(), e, err), "a changed feed is refused");
         check(!read_feed(body, sig, other.public_pem(), e, err), "a feed signed by another key is refused");
         check(!read_feed(body, sig, "", e, err), "without key of the component, every feed is refused");
+        check(e.date.empty(), "a feed without a date reads none");
+        // A feed as tools/make_feed.py writes it: indented, its texts in UTF-8, with the time it holds until.
+        auto written = [](long long expires) {
+            return "{\n  \"product\": \"albireo-training\",\n  \"expires\": " + std::to_string(expires) + ",\n"
+                   "  \"channels\": {\n    \"stable\": {\n      \"version\": \"0.2.0\",\n"
+                   "      \"date\": \"2026-12-01\",\n"
+                   "      \"installer\": {\n        \"file\": \"albireo-training-setup-0.2.0.exe\",\n"
+                   "        \"size\": 12,\n        \"sha256\": \"" + std::string(64, 'b') + "\"\n      },\n"
+                   "      \"min_albireo\": \"1.0.29\",\n      \"integration\": 1,\n      \"notes\": {\n"
+                   "        \"en\": \"First version\",\n        \"fr\": \"Premi\xC3\xA8re version\",\n"
+                   "        \"de\": \"Erste Version\",\n        \"it\": \"Prima versione\",\n"
+                   "        \"es\": \"Primera versi\xC3\xB3n\"\n      }\n    }\n  }\n}\n";
+        };
+        const std::string published = written(now_unix() + 86400), expired = written(now_unix() - 1);
+        check(read_feed(published, sign_data(published, publisher.private_pem(), err), publisher.public_pem(), e,
+                  err) && e.min_albireo == "1.0.29" && e.date == "2026-12-01" &&
+              e.notes["es"].as_string() == "Primera versi\xC3\xB3n", "a feed as its publisher writes it is read");
+        check(!read_feed(expired, sign_data(expired, publisher.private_pem(), err), publisher.public_pem(), e, err) &&
+              err.find("expired") != std::string::npos, "a feed past the time it holds until is refused");
+        const std::string dated = feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"date\":\"2026-12-01\",");
+        check(read_feed(dated, sign_data(dated, publisher.private_pem(), err), publisher.public_pem(), e, err) &&
+              e.date == "2026-12-01", "the day of the publication is read");
         for (const std::string& bad : {
                  feed_text("0.2.0", "..\\\\setup.exe", ""), feed_text("0.2.0", "albireo-training-setup-0.3.0.exe", ""),
                  feed_text("0.2", "albireo-training-setup-0.2.exe", "\"url\":\"https://x\","),
-                 feed_text("0.2.x", "albireo-training-setup-0.2.x.exe", "")})
+                 feed_text("0.2.x", "albireo-training-setup-0.2.x.exe", ""),
+                 feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"date\":\"2026-13-01\","),
+                 feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"date\":\"2026-1-01\","),
+                 feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"date\":\"\",")})
             check(!read_feed(bad, sign_data(bad, publisher.private_pem(), err), publisher.public_pem(), e, err),
                 "a feed outside its schema is refused even signed: " + err);
         read_feed(body, sig, publisher.public_pem(), e, err);

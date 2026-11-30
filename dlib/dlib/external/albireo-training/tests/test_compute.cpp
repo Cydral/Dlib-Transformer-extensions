@@ -23,16 +23,21 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
+#include <sstream>
+#include <dlib/tokenizer/bpe_tokenizer.h>
 
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "../core/channel.h"
+#include "../core/dialogue.h"
 #include "../core/compute.h"
+#include "../core/model.h"
 #include "../core/keys.h"
 #include "../core/round.h"
 #include "../core/schema.h"
@@ -91,7 +96,47 @@ namespace
         try { send_tokenizer(c, "bpe", "not a tokenizer"); }
         catch (const worker_failure& e) { unreadable = !e.transient(); }
         check(before_tokenizer && unreadable, "a text before the tokenizer and a tokenizer it cannot read are refused");
+        // A tokenizer whose size claims other tokens than its merges make is refused for good: one forged with more
+        // merges than it claims would only slow the encoding.
+        {
+            dlib::bpe_tokenizer bpe;
+            bpe.train(text, 400, 0, false);
+            std::ostringstream real, head;
+            serialize(bpe, real);
+            dlib::serialize("bpe_tokenizer_", head);
+            dlib::serialize(bpe.get_vocab_size(), head);
+            const std::string merges = real.str().substr(head.str().size());
+            bool refused = true;
+            for (const size_t claimed : {size_t(0), bpe.get_vocab_size() - 1})
+            {
+                std::ostringstream forged;
+                dlib::serialize("bpe_tokenizer_", forged);
+                dlib::serialize(claimed, forged);
+                bool failed = false;
+                try { send_tokenizer(c, "bpe", forged.str() + merges); }
+                catch (const worker_failure& e) { failed = !e.transient(); }
+                refused = refused && failed;
+            }
+            check(refused, "a tokenizer whose size differs from the tokens it holds is refused");
+        }
 
+        // A dialogue takes, with the tokenizer of a session, the marks of the template of the Cygnus models around
+        // its turns: its role, then the text between <text> and </text>.
+        {
+            dlib::bpe_tokenizer bpe;
+            bpe.train(text, 300, 0, false);
+            std::ostringstream out;
+            serialize(bpe, out);
+            send_tokenizer(c, "bpe", out.str());
+            const std::vector<dialogue_turn> turns = {{"question", "Shall I compare thee?"},
+                {"answer", "Thou art more lovely."}};
+            const long long tokens = send_text(c, encode_dialogue(turns));
+            // Three marks a turn: its role, <text> and </text>.
+            const long long expected = 6 + static_cast<long long>(bpe.encode(turns[0].text).size() +
+                bpe.encode(turns[1].text).size());
+            check(tokens == expected, "a dialogue takes the marks of the template of the Cygnus models around its "
+                "turns (" + std::to_string(tokens) + " tokens, " + std::to_string(expected) + " expected)");
+        }
         send_tokenizer(c, "bytes", "");
         check(send_text(c, text) == static_cast<long long>(text.size()), "the worker keeps a token per byte of a text");
         training_options o;
@@ -234,6 +279,55 @@ namespace
         catch (const worker_failure& e) { later = e.transient(); }
         check(lost && later && w.wait() == -1,
             "a worker killed during a request fails it and the next as transient failures");
+    }
+
+    // The tokenizer a master trains at the vocabulary of the dense form of Cygnus, on dialogues of a distillation
+    // and a text: the worker loads that form with it and trains one step, whose loss and held-out loss are finite.
+    void tokenizer_of_a_session(const std::string& program)
+    {
+        worker_process w(program);
+        worker_client& c = w.client();
+        w.command("run");
+        // Words drawn in a varied order, so that the tokenizer cannot fold the text into a few tokens.
+        const char* const words[] = {"summer", "day", "lovely", "temperate", "rough", "winds", "shake", "darling",
+            "buds", "May", "lease", "short", "date", "eye", "heaven", "shines", "gold", "complexion", "dimmed",
+            "fair", "declines", "chance", "nature", "course", "untrimmed", "eternal", "fade", "possession", "death",
+            "brag", "wanderest", "shade", "lines", "time", "growest", "men", "breathe", "eyes", "see", "lives",
+            "gives", "life", "thee", "compare", "art", "more", "and", "the", "of", "to"};
+        std::mt19937 draw(5);
+        std::string text;
+        while (text.size() < (24u << 10))
+        {
+            text += words[draw() % (sizeof(words) / sizeof(words[0]))];
+            text += draw() % 9 == 0 ? ".\n" : " ";
+        }
+        std::vector<std::string> documents;
+        for (int k = 0; k < 24; ++k)
+            documents.push_back(encode_dialogue({{"question", "What does the poem say, part " + std::to_string(k) +
+                "?"}, {"answer", text.substr(static_cast<size_t>(k) * 97, 600)}}));
+        documents.push_back(text);
+        std::string all;
+        for (const std::string& d : documents)
+            all += plain_text(d) + "\n";
+        const architecture* dense = find_architecture("cygnus-s");
+        dlib::bpe_tokenizer bpe;
+        bpe.train(all, static_cast<size_t>(dense->vocabulary), 0, false);
+        std::ostringstream out;
+        serialize(bpe, out);
+        send_tokenizer(c, "bpe", out.str());
+        long long tokens = 0;
+        for (const std::string& d : documents)
+            tokens = send_text(c, d);
+        training_options o;
+        o.batch = 1;
+        o.learning_rate = 1e-3;
+        remote_trainable remote(c, "cygnus-s", o);
+        const double loss = remote.train_step(nullptr);
+        const double held = remote.evaluation_loss();
+        check(tokens > 2 * dense->window && std::isfinite(loss) && loss > 0 && std::isfinite(held) && held > 0 &&
+              remote.layout().size() == parameter_count("cygnus-s"),
+            "the worker trains the dense form of Cygnus with the tokenizer of a session on dialogues (" +
+            std::to_string(tokens) + " tokens, loss " + std::to_string(loss) + ")");
     }
 
     void session(const std::string& program)
@@ -507,6 +601,7 @@ int main(int argc, char** argv)
     try
     {
         one_worker(program);
+        tokenizer_of_a_session(program);
         session(program);
         reload_between_requests(program);
         runners(program);

@@ -30,6 +30,9 @@ namespace training
         std::lock_guard<std::mutex> lock(m_);
         if (cancelled_)
             throw std::runtime_error("the subscription ended: no inventory");
+        // A session that gives the computer no document to read takes no inventory.
+        if (!builder_->policy().local_documents)
+            return corpus_builder::counts();
         // Once cancelled, the walk or the reading stops at once, nothing more read or pseudonymized: the purge
         // erases what the inventory decided.
         const corpus_builder::walker cancellable_walk = [&](const corpus_builder::visitor& visit) {
@@ -59,7 +62,23 @@ namespace training
     size_t student_corpus::documents()
     {
         std::lock_guard<std::mutex> lock(m_);
+        if (builder_->policy().master_data)
+            return master_data_ ? master_data_->size() : 0;
         return builder_->corpus_files().size();
+    }
+
+    void student_corpus::set_master_data(std::shared_ptr<const std::vector<std::string>> documents)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        master_data_ = std::move(documents);
+        ++revision_;
+    }
+
+    void student_corpus::set_tokenizer(std::shared_ptr<const std::string> serialized)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        tokenizer_ = std::move(serialized);
+        ++revision_;
     }
 
     void student_corpus::feed(worker_client& client, const std::string& architecture)
@@ -67,15 +86,42 @@ namespace training
         const struct architecture* a = find_architecture(architecture);
         if (!a)
             throw worker_failure("the component does not hold the architecture " + architecture);
+        // The tokens of the architecture: its bytes, or the tokenizer of the session, which comes from the master
+        // with the state.
+        std::string kind = "bytes";
+        std::shared_ptr<const std::string> tokenizer;
         if (a->vocabulary != 256)
         {
-            // The tokenizer of a larger vocabulary comes from the master, which this version does not carry.
-            struct refusal : worker_failure
             {
-                explicit refusal(const std::string& w) : worker_failure(w) {}
-                bool transient() const override { return false; }
-            };
-            throw refusal("the session needs the tokenizer of its master, which this version does not carry");
+                std::lock_guard<std::mutex> lock(m_);
+                tokenizer = tokenizer_;
+            }
+            if (!tokenizer || tokenizer->empty())
+                throw worker_failure("the tokenizer of the session has not come yet");
+            kind = "bpe";
+        }
+        const std::string serialized = tokenizer ? *tokenizer : std::string();
+        // The share of the data of the master, which never changes once received: a new one changes the revision,
+        // which feeds the worker again.
+        if (builder_->policy().master_data)
+        {
+            std::shared_ptr<const std::vector<std::string>> share;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (cancelled_)
+                    throw worker_failure("the subscription ended");
+                share = master_data_;
+            }
+            if (!share || share->empty())
+                throw worker_failure("the share of the data of the master has not come yet");
+            send_tokenizer(client, kind, serialized);
+            for (const std::string& text : *share)
+            {
+                if (cancelled_)
+                    throw worker_failure("the subscription ended");
+                send_text(client, text);
+            }
+            return;
         }
         // The list of the documents under the lock, then each document read under it in turn: the requests to the
         // worker, which may wait while it is paused, hold no lock, and an inventory meanwhile changes the revision,
@@ -89,7 +135,7 @@ namespace training
         }
         if (files.empty())
             throw worker_failure("the corpus of the session holds no document yet");
-        send_tokenizer(client, "bytes", std::string());
+        send_tokenizer(client, kind, serialized);
         for (const std::string& path : files)
         {
             std::vector<std::string> texts;

@@ -629,6 +629,34 @@ namespace training
         // Ends the session before its last round: every member stops and purges what it produced.
         void dissolve(const std::string& reason = "master_stopped");
 
+        /*!
+            requires
+                - Called before the first step; each share holds documents, as UTF-8 texts.
+            ensures
+                - Gives the data of the master to its members: each member admitted receives the
+                  share the fewest members hold, after its acceptance and its state, as an object
+                  sealed under a key of that share, which the member alone receives, wrapped with
+                  its key of agreement; it receives it again with the state when it asks for the
+                  state. The object goes on the relay with the first member that receives it, and
+                  again under a new key for a member that needs it a week later, within the
+                  retention of the relay. The shares go into the checkpoint.
+        !*/
+        void set_data(std::vector<std::vector<std::string>> shares);
+        size_t data_shares() const { return data_.size(); }
+
+        /*!
+            requires
+                - Called before the first step; serialized holds the tokenizer of the session, a
+                  dlib::bpe_tokenizer as dlib::serialize() writes it, of max_session_tokenizer_bytes at most.
+            ensures
+                - Each member receives the tokenizer with the state of the session, at its admission and
+                  whenever it asks for the state, as an object sealed under the key of the epoch, posted
+                  beside the state. tokenizer_digest() gives its SHA-256, which the description of the
+                  session publishes. The tokenizer goes into the checkpoint.
+        !*/
+        void set_tokenizer(std::string serialized);
+        const std::string& tokenizer_digest() const { return tokenizer_digest_; }
+
         // Advances the session as far as the messages received allow; false when nothing moved.
         bool step(long long now);
 
@@ -674,6 +702,17 @@ namespace training
             long long heard_at = 0;            // when it joined or last sent a message
             long long resynced_at = 0;         // when it last received the state of the session again
             int resyncs = 0;                   // states sent again since its last update taken
+            long long share = -1;              // its share of the data of the master, given at its admission
+        };
+
+        struct data_share
+        {
+            std::vector<std::string> documents;
+            std::string object_id, key;        // once posted on the relay
+            json manifest;
+            long long posted_at = 0;
+            std::string former_id;             // the object it replaced, kept until the next one
+            std::string digest;                // SHA-256 of its packed documents, in hexadecimal
         };
 
         struct admission
@@ -683,6 +722,8 @@ namespace training
             long long epoch = 0;               // whose content key seals it
             json manifest;
             std::vector<std::string> waiting;  // members that have not contributed since
+            std::string tokenizer_object_id;   // of the tokenizer posted beside the state, if the session has one
+            json tokenizer_manifest;
         };
 
         void flush();
@@ -699,6 +740,8 @@ namespace training
         void publish(const std::string& type, const json& body);
         void send_to(const std::string& id, const std::string& agree_der, const std::string& type, const json& body);
         void post_object(const std::string& kind, const std::string& data, json& manifest, std::string* id = nullptr);
+        void assign_share(member& m);
+        void send_data(const std::string& id, member& m);
         void decide(bool accepted, double step, const std::vector<float>& direction, const json& manifest);
         bool read_inbox();
         void on_subscription(const std::string& inner);
@@ -776,6 +819,8 @@ namespace training
         std::string tag_;
         unsigned long long state_rev_ = 1, downlink_rev_ = 1, saved_downlink_rev_ = 1, consolidator_rev_ = 1,
             direction_rev_ = 1;
+        std::vector<data_share> data_;         // the data of the master, by share
+        std::string tokenizer_, tokenizer_digest_;   // the tokenizer of the session and its SHA-256
     };
 
     class student_engine
@@ -794,6 +839,11 @@ namespace training
         student_engine(relay& r, const std::string& session, const std::string& master_sign_der,
             const std::string& master_agree_der, trainable& model, const session_settings& settings,
             const student_privacy& privacy, unsigned long seed);
+        // The same, the layout of the architecture given: the student subscribes before the model is built, as
+        // one that waits for the share of the data of its master does.
+        student_engine(relay& r, const std::string& session, const std::string& master_sign_der,
+            const std::string& master_agree_der, trainable& model, const dlib::parameter_layout& layout,
+            const session_settings& settings, const student_privacy& privacy, unsigned long seed);
 
         std::string sign_public() const { return sign_.public_der(); }
         std::string agree_public() const { return agree_.public_der(); }
@@ -841,6 +891,33 @@ namespace training
         void restrict_privacy(const privacy_rules& floor);
         const student_privacy& privacy() const { return privacy_; }
 
+        // The share of the data of its master, null until it comes, shared with its receiver and never changed;
+        // data_revision() grows when one comes.
+        typedef std::shared_ptr<const std::vector<std::string>> documents_ptr;
+        documents_ptr data() const { return data_; }
+        unsigned long long data_revision() const { return data_revision_; }
+        // The bytes of documents a share may hold for this student (accept_master_data and master_data_mb of its
+        // policy), 0 to refuse the data of its master; the receiver gets a share when it comes, and the share the
+        // checkpoint holds when the runner restores the engine.
+        void set_data_limit(long long bytes) { data_limit_ = bytes; }
+        // The session brings the data of its master (its description says so): a round that finds this
+        // student without its share asks the master for the state and the share again.
+        void set_expects_data(bool expects) { expects_data_ = expects; }
+        void set_data_receiver(std::function<void(documents_ptr)> receiver) { data_receiver_ = std::move(receiver); }
+
+        // The tokenizer of the session, null until it comes with the state, shared with its receiver and never
+        // changed in place; the receiver gets it when it comes, and the one the checkpoint holds when the runner
+        // restores the engine.
+        typedef std::shared_ptr<const std::string> tokenizer_ptr;
+        tokenizer_ptr tokenizer() const { return tokenizer_; }
+        // The SHA-256 of the tokenizer the description of the session publishes: a state without that tokenizer,
+        // or with another one, is refused. Empty for a session of byte tokens.
+        void set_expected_tokenizer(const std::string& digest) { expected_tokenizer_ = digest; }
+        void set_tokenizer_receiver(std::function<void(tokenizer_ptr)> receiver)
+        {
+            tokenizer_receiver_ = std::move(receiver);
+        }
+
         // As for the master: the checkpoint of the engine, kept before anything it decided leaves.
         void checkpoint(checkpoint_store& store);
         void set_checkpoint_store(checkpoint_store* store) { store_ = store; }
@@ -862,6 +939,7 @@ namespace training
         bool read_own_box();
         void on_state(const envelope& e);
         void ask_resync(const std::string& why);
+        void on_data(const envelope& e);
         void on_round(const envelope& e);
         void failed_training();
         void on_decision(const envelope& e);
@@ -914,7 +992,35 @@ namespace training
         double local_loss_ = std::numeric_limits<double>::quiet_NaN();
         long long local_round_ = -1;
         bool subscribed_ = false;
+        documents_ptr data_;                      // the share of the data of the master
+        std::string data_digest_;                 // SHA-256 of its packed documents, in hexadecimal
+        unsigned long long data_revision_ = 0, data_rev_ = 1;
+        long long data_limit_ = 0;
+        bool expects_data_ = false;
+        std::function<void(documents_ptr)> data_receiver_;
+        tokenizer_ptr tokenizer_;                 // the tokenizer of the session
+        std::string tokenizer_digest_, expected_tokenizer_;
+        unsigned long long tokenizer_rev_ = 1;
+        std::function<void(tokenizer_ptr)> tokenizer_receiver_;
     };
+
+    // The documents of a share of the data of a master, each behind its length on eight bytes; unpack_documents()
+    // throws schema_error on bytes out of that form or holding more than max_documents.
+    std::string pack_documents(const std::vector<std::string>& documents);
+    std::vector<std::string> unpack_documents(const std::string& bytes, size_t max_documents = 10000000);
+
+    // The data a session of a master carries at most, its shares together: each share then fits in one object
+    // of the relay, which bounds an object at 2 GiB and counts them against the installation of the master.
+    const long long max_master_data_bytes = 1LL << 30;
+
+    // Splits documents into shares of close sizes, the largest documents first, each to the share that holds the
+    // fewest bytes: as many shares as asked (one when 0 is asked), fewer when there are fewer documents, none
+    // empty, and none without documents.
+    std::vector<std::vector<std::string>> split_documents(std::vector<std::string> documents, size_t shares);
+
+    // A share of the data of a master that a member needs a week after its object went goes again on the
+    // relay under a new key, within the retention of its objects (14 days by default).
+    const long long data_refresh_seconds = 7 * 86400;
 
     // The lease of the members: renewed every day, lost after 14 days without a signed message.
     const long long lease_seconds = 86400;

@@ -9,10 +9,12 @@
 #include <stdexcept>
 #include <thread>
 #include <dlib/serialize.h>
+#include <dlib/tokenizer/bpe_tokenizer.h>
 
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/certificates.h"
 #include "../../albireo/host/crypto.h"
+#include "dialogue.h"
 #include "keys.h"
 #include "model.h"
 #include "schema.h"
@@ -22,6 +24,32 @@ namespace albireo
 {
 namespace training
 {
+    namespace
+    {
+        // The tokenizer of a session: a dlib::bpe_tokenizer that the master trains on the texts of its data, the
+        // marks of the dialogues set aside, on 64 MiB of them at most, serialized as the worker reads it.
+        std::string train_session_tokenizer(const std::vector<std::string>& common,
+            const std::vector<std::string>& documents, long vocabulary)
+        {
+            // The text of the dialogues written beforehand, then of the documents, read in place up to 64 MiB.
+            const size_t most = 64u << 20;
+            std::string text;
+            for (const std::vector<std::string>* part : {&common, &documents})
+                for (const std::string& d : *part)
+                {
+                    if (text.size() >= most)
+                        break;
+                    text += plain_text(d);
+                    text += '\n';
+                }
+            dlib::bpe_tokenizer t;
+            t.train(text, static_cast<size_t>(vocabulary), most, false);
+            std::ostringstream out;
+            serialize(t, out);   // found by argument-dependent lookup: a friend of the tokenizer
+            return out.str();
+        }
+    }
+
     // ---------------------------------------------------------------------------------------
 
     std::string registering_relay::ensure_registered()
@@ -99,7 +127,7 @@ namespace training
     master_request master_request::from_json(const json& value)
     {
         master_request r;
-        strict_object o(value, "master", 16);
+        strict_object o(value, "master", 17);
         r.title = o.text("title", 200, r.title);
         if (o.has("architecture"))
             r.architecture = o.token("architecture", 32, "-");
@@ -112,6 +140,14 @@ namespace training
         r.min_students = o.integer("min_students", 1, 100000, r.min_students);
         r.automatic = o.boolean("automatic", r.automatic);
         r.seed = static_cast<unsigned long>(o.integer("seed", 0, 4294967295LL, static_cast<long long>(r.seed)));
+        if (o.has("data_folder"))
+        {
+            r.data_folder = o.text("data_folder", 1024, std::string());
+            if (r.data_folder.empty() || r.data_folder.find('\0') != std::string::npos)
+                throw schema_error("master.data_folder: a folder is expected");
+        }
+        r.data_shares = o.integer("data_shares", 0, 100000, r.data_shares);
+        r.objective = o.choice("objective", {"foundation", "distillation"}, r.objective);
         o.done();
         return r;
     }
@@ -377,6 +413,7 @@ namespace training
             wipe_secret(org);
             session_description d;
             d.title = m["title"].as_string();
+            d.objective = m["objective"].str("foundation");
             d.architecture = m["architecture"].as_string();
             description = pending_master_->description(d, keys.description_key);
             kind = m["kind"].as_string();
@@ -437,6 +474,80 @@ namespace training
     json training_host::create_session(const master_request& req)
     {
         std::string session, org_hex;
+        // While the updates of the students are not aggregated in secret, a public session trains on the data of
+        // its master alone: the documents of a folder, or the dialogues of a distillation.
+        const bool generated = req.objective == "distillation";
+        if (req.visibility != "organization" && req.data_folder.empty() && !generated)
+            throw std::runtime_error("a public session brings the data of its master: choose the folder of its data, "
+                "or a distillation on dialogues");
+        const struct architecture* arch = find_architecture(req.architecture);
+        if (!arch)
+            throw std::runtime_error("this component does not hold the architecture " + req.architecture);
+        // An architecture of more than 256 tokens learns with the tokenizer of the session, which the master trains
+        // on its data.
+        const bool needs_tokenizer = arch->vocabulary != 256;
+        // The data of the master, read before anything is decided, outside the lock: an inventory and a tokenizer
+        // take their time, so that the cheap checks go first.
+        std::vector<std::vector<std::string>> shares;
+        std::string tokenizer;
+        long long data_bytes = 0;
+        if (!req.data_folder.empty() || generated || needs_tokenizer)
+        {
+            session_settings checked;
+            checked.inner_steps = req.inner_steps;
+            checked.rounds = req.rounds;
+            checked.round_seconds = req.round_seconds;
+            checked.min_students = req.min_students;
+            checked.check();
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                check_running();
+                if (record_.contains("master"))
+                    throw std::runtime_error("this computer holds a session of a master already");
+            }
+            std::vector<std::string> documents, common;
+            if (!req.data_folder.empty())
+            {
+                if (!services_.master_documents)
+                    throw std::runtime_error("the data of a master is not available on this computer");
+                documents = services_.master_documents(req.data_folder, req.visibility != "organization");
+                if (documents.empty())
+                    throw std::runtime_error("the folder of the data of the master gives no document");
+            }
+            if (generated)
+            {
+                if (!services_.generated_documents)
+                    throw std::runtime_error("the generation of dialogues is not available on this computer");
+                std::vector<std::string> dialogues = services_.generated_documents();
+                if (services_.common_documents)
+                    common = services_.common_documents();
+                if (dialogues.empty())
+                    throw std::runtime_error("the generation of this computer wrote no dialogue: generate them first");
+                documents.insert(documents.end(), std::make_move_iterator(dialogues.begin()),
+                    std::make_move_iterator(dialogues.end()));
+            }
+            if (needs_tokenizer)
+            {
+                if (documents.empty())
+                    throw std::runtime_error("the architecture " + req.architecture + " learns with the tokenizer "
+                        "of the session, which its master trains on its data: choose the folder of its data, or a "
+                        "distillation on dialogues");
+                tokenizer = train_session_tokenizer(common, documents, arch->vocabulary);
+            }
+            if (!documents.empty())
+                shares = split_documents(std::move(documents),
+                    static_cast<size_t>(req.data_shares > 0 ? req.data_shares : req.min_students));
+            // The dialogues written beforehand go in every share, so that each student learns the identity and the
+            // policy of the model.
+            for (std::vector<std::string>& share : shares)
+                share.insert(share.end(), common.begin(), common.end());
+            for (const std::vector<std::string>& share : shares)
+                for (const std::string& d : share)
+                    data_bytes += static_cast<long long>(d.size());
+            if (data_bytes > max_master_data_bytes)
+                throw std::runtime_error("the data of the master holds " + std::to_string(data_bytes >> 20) +
+                    " MiB, beyond the " + std::to_string(max_master_data_bytes >> 20) + " MiB a session carries");
+        }
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
             check_running();
@@ -451,7 +562,9 @@ namespace training
             services_.initial_model(req.architecture, req.seed, layout, initial);
             // The checkpoint holds the state, the direction, the consolidator and the downlinks of the session,
             // and a new one is written before the former goes: the workspace holds both, with room to spare.
-            const long long need = 2LL * 6 * 4 * static_cast<long long>(layout.size()) + (64LL << 20);
+            // The shares go into parts of the checkpoint, and their objects wait in its outbox until they leave.
+            const long long need = 2LL * 6 * 4 * static_cast<long long>(layout.size()) + 2 * data_bytes +
+                (64LL << 20);
             if (services_.ws->budget() - services_.ws->used() < need)
                 throw std::runtime_error("the workspace leaves " +
                     std::to_string((services_.ws->budget() - services_.ws->used()) >> 20) + " MiB; the checkpoints "
@@ -473,6 +586,11 @@ namespace training
             rules.proof_key = keys.proof_key;
             rules.automatic = req.automatic;
             engine->set_subscription_rules(rules);
+            const long long share_count = static_cast<long long>(shares.size());
+            if (!shares.empty())
+                engine->set_data(std::move(shares));
+            if (!tokenizer.empty())
+                engine->set_tokenizer(std::move(tokenizer));
             // The keys reach the disk first, then the record of the host, then the relay.
             std::unique_ptr<workspace_checkpoint_store> store = store_for("master", session);
             store->erase();
@@ -486,9 +604,12 @@ namespace training
             m["organization_key"] = org_hex;
             m["title"] = req.title;
             m["architecture"] = req.architecture;
+            m["objective"] = req.objective;
             m["created"] = false;
             m["grant"] = req.grant;
             m["rounds"] = req.rounds;
+            m["data_shares"] = share_count;
+            m["data_bytes"] = data_bytes;
             record_["master"] = m;
             save_record();
             master_store_ = std::move(store);
@@ -658,6 +779,22 @@ namespace training
 
     // ---------------------------------------------------------------------------------------
 
+    dlib::parameter_layout training_host::layout_of(const std::string& architecture)
+    {
+        // The layout of an architecture, built once by the model of a master: a student on the data of its master
+        // subscribes before any corpus feeds the worker.
+        const auto known = layouts_.find(architecture);
+        if (known != layouts_.end())
+            return known->second;
+        if (!services_.initial_model)
+            throw std::runtime_error("the models of the architectures are not available here");
+        dlib::parameter_layout layout;
+        std::vector<float> unused;
+        services_.initial_model(architecture, 1, layout, unused);
+        layouts_[architecture] = layout;
+        return layout;
+    }
+
     void training_host::start_student(bool resume)
     {
         const json& s = record_["student"];
@@ -698,17 +835,45 @@ namespace training
         ss.retry_seconds = services_.retry_seconds;
         // The documents of the computer: the update clipped, with the noise, the budget and the delta of the
         // intersection of the local policy and of the rules of the master, which the master can only restrict.
-        const privacy_rules& privacy = corpus->policy().privacy;
+        const effective_policy& effective = corpus->policy();
+        const privacy_rules& privacy = effective.privacy;
         ss.privacy.local_data = true;
         ss.privacy.noise_multiplier = privacy.noise_multiplier;
         ss.privacy.max_epsilon = privacy.max_epsilon;
         ss.privacy.delta = privacy.delta;
+        if (effective.master_data)
+        {
+            // The share of the data of the master, which the master already holds: the updates go without noise,
+            // with their losses and their curvature. The engine subscribes on the layout of the architecture, and
+            // the corpus receives the share when it comes.
+            ss.privacy.local_data = false;
+            ss.master_data = true;
+            // The share within the policy of this computer, the size the description announced, which the join
+            // checked against the room of the workspace, and what a session carries.
+            ss.data_limit = effective.accept_master_data ? effective.master_data_mb << 20 : 0;
+            const long long announced = s["description"]["data"]["largest_mb"].as_int(0) << 20;
+            if (announced > 0)
+                ss.data_limit = std::min(ss.data_limit, announced);
+            ss.data_limit = std::min(ss.data_limit, max_master_data_bytes + (max_master_data_bytes >> 4));
+            ss.data_receiver = [corpus](student_engine::documents_ptr share) { corpus->set_master_data(share); };
+            ss.layout = layout_of(s["architecture"].as_string());
+        }
+        // The tokenizer of the session, which an architecture of more than 256 tokens learns with: it comes with
+        // the state, the engine subscribes on the layout of the architecture, and the corpus receives it.
+        const std::string tokenizer_digest = s["description"]["tokenizer"]["digest"].as_string();
+        if (!tokenizer_digest.empty())
+        {
+            ss.tokenizer_digest = tokenizer_digest;
+            ss.tokenizer_receiver = [corpus](student_engine::tokenizer_ptr t) { corpus->set_tokenizer(t); };
+            ss.layout = layout_of(s["architecture"].as_string());
+        }
         ss.store = store.get();
         ss.corpus_revision = [corpus] { return corpus->revision(); };
         const auto feed = services_.feed;
         const std::string architecture = ss.architecture;
         std::function<void(worker_client&)> give;
-        if (feed)
+        // The hook of the tests feeds the documents of the computer; the share of a master goes through the corpus.
+        if (feed && !effective.master_data)
             give = [feed, session](worker_client& client) { feed(client, session); };
         else
             give = [corpus, architecture](worker_client& client) { corpus->feed(client, architecture); };
@@ -794,6 +959,38 @@ namespace training
             throw std::runtime_error("this component does not hold the architecture " + architecture);
         // The settings of the session are read now, so that a description out of its schema is refused here.
         session_settings::from_description(desc.body);
+        // An architecture of more than 256 tokens needs the tokenizer of the session, which its description names.
+        if (find_architecture(architecture)->vocabulary != 256 && !desc.body["tokenizer"].contains("digest"))
+            throw std::runtime_error("this session of " + architecture + " gives no tokenizer");
+        // The data the session trains on: the documents of this computer, or a share of the data of its master,
+        // as the policy of this computer allows; the subscription keeps that policy for its life.
+        local_policy local;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            local = services_.policy;
+        }
+        {
+            const effective_policy e = intersect(local, master_rules::from_json(desc.body["rules"]), !organization);
+            if (e.master_data)
+            {
+                if (e.master_data_mb <= 0)
+                    throw std::runtime_error("the policy of this computer takes no data of a master");
+                const long long largest_mb = desc.body["data"]["largest_mb"].as_int(0);
+                if (largest_mb > e.master_data_mb)
+                    throw std::runtime_error("a share of this session holds " + std::to_string(largest_mb) +
+                        " MB, beyond the " + std::to_string(e.master_data_mb) + " MB of data of a master the policy "
+                        "of this computer takes");
+                // The share goes into the checkpoint of the subscription, within the budget of the workspace, where
+                // a share received again is written before the former one goes.
+                const long long room = services_.ws ? services_.ws->budget() - services_.ws->used() : -1;
+                if (room >= 0 && 2 * (largest_mb << 20) > room)
+                    throw std::runtime_error("the workspace leaves " + std::to_string(room >> 20) + " MiB; a share "
+                        "of this session holds " + std::to_string(largest_mb) + " MB");
+            }
+            else if (!e.local_documents)
+                throw std::runtime_error("this session brings no data of its master, and the policy of this computer "
+                    "gives it none of its documents");
+        }
         json s = json::object();
         s["session"] = found->session;
         s["organization_key"] = req.organization_key;
@@ -811,7 +1008,7 @@ namespace training
         check_running();
         if (record_.contains("student"))
             throw std::runtime_error("this computer is subscribed to a session already");
-        s["policy"] = services_.policy.to_json();
+        s["policy"] = local.to_json();
         record_["student"] = s;
         save_record();
         try
@@ -1013,15 +1210,21 @@ namespace training
             corpus = corpus_;
             session = record_["student"]["session"].as_string();
         }
-        // The policy of a corpus is fixed: reading it waits for no inventory.
+        // The policy of a corpus is fixed: reading it waits for no inventory. A session that reads no document of
+        // this computer takes no inventory.
         policy = corpus->policy();
-        return true;
+        return policy.local_documents;
     }
 
     long long training_host::corpus_age()
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
-        if (!corpus_ || corpus_at_ == 0)
+        if (!corpus_)
+            return -1;
+        // A session that reads no document of this computer needs no inventory.
+        if (!corpus_->policy().local_documents)
+            return 0;
+        if (corpus_at_ == 0)
             return -1;
         return services_.clock() - corpus_at_;
     }
@@ -1136,6 +1339,10 @@ namespace training
             if (m.contains("create_error"))
                 o["create_error"] = m["create_error"].as_string();
             o["rounds_planned"] = m["rounds"].as_int(0);
+            o["data_shares"] = m["data_shares"].as_int(0);
+            // The bytes of the shares, the dialogues written beforehand counted in each of them.
+            o["data_bytes"] = m["data_bytes"].as_int(0);
+            o["objective"] = m["objective"].str("foundation");
             if (master_runner_)
             {
                 const master_runner::status s = master_runner_->snapshot();
@@ -1183,6 +1390,12 @@ namespace training
             o["architecture"] = s["architecture"].as_string();
             o["corpus_documents"] = s["corpus_documents"].as_int(-1);
             o["corpus_at"] = s["corpus_at"].as_int(0);
+            // A session on the data of its master: the documents of its share, once it came.
+            if (corpus_ && corpus_->policy().master_data)
+            {
+                o["master_data"] = true;
+                o["corpus_documents"] = static_cast<long long>(corpus_->documents());
+            }
             o["leaving"] = s.contains("leaving");
             if (s.contains("ended"))
                 o["ending"] = s["ended"].as_string();

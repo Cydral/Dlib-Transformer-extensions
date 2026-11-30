@@ -96,6 +96,18 @@ namespace training
         // The revision of the corpus, which grows when an inventory changes it: the worker then receives it
         // again (worker_trainable). Empty for a corpus that never changes.
         std::function<unsigned long()> corpus_revision;
+        // The session brings the data of its master; the bytes of the share the student takes, 0 to refuse it;
+        // and what receives the share when it comes, and again when the engine is restored with it.
+        bool master_data = false;
+        long long data_limit = 0;
+        std::function<void(student_engine::documents_ptr)> data_receiver;
+        // The SHA-256 of the tokenizer the description of the session gives, empty for byte tokens, and who
+        // receives the tokenizer once it comes with the state.
+        std::string tokenizer_digest;
+        std::function<void(student_engine::tokenizer_ptr)> tokenizer_receiver;
+        // The layout of the architecture, given for a student that subscribes before its corpus exists (the share
+        // of the data of its master); empty to take the layout of the model the worker builds on the corpus.
+        dlib::parameter_layout layout;
     };
 
     class student_runner

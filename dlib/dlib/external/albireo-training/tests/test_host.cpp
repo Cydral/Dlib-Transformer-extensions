@@ -16,7 +16,9 @@
     and a student joined twice is refused. A third student that joins without documents, so that
     nothing of its subscription leaves the computer, then leaves, its host going down before the
     request is applied: the host started again ends the subscription at once, purges it, and the master
-    never hears of it. In a second session of the master, the third student subscribes with its
+    never hears of it. A public session on the data of its master splits them between two students,
+    and a distillation brings the dialogues of its master, refused without them. In a second session of
+    the master, the third student subscribes with its
     documents; its checkpoint, unreadable for a while at a restart, is read again and the subscription
     goes on; altered while its host is down, it ends the subscription at the next start, which purges
     it. The third student subscribes again, then uninstalls: its unsubscription reaches the relay and
@@ -34,6 +36,7 @@
 #include "../../albireo/common/platform.h"
 #include "../core/checkpoint_store.h"
 #include "../core/corpus.h"
+#include "../core/dialogue.h"
 #include "../core/inventory.h"
 #include "../core/journal.h"
 #include "../core/keys.h"
@@ -81,6 +84,8 @@ namespace
         std::atomic<unsigned long> generation{1};
         std::unique_ptr<training_host> host;
         std::vector<std::string> purged;
+        std::vector<std::string> generated;     // the dialogues the generation of this computer wrote
+        std::vector<std::string> common;        // the dialogues written beforehand, in every share
 
         computer(const std::string& root, const std::string& name, const std::string& worker_program,
             const std::string& relay, const std::string& text_)
@@ -163,6 +168,19 @@ namespace
                 s.policy.included_folders = {join_path(folder, "documents")};
                 s.policy.pseudonymize = false;
             }
+            // The data of a master: the texts of the files of its folder, as the collector would read them.
+            s.master_documents = [](const std::string& folder, bool) {
+                std::vector<std::string> documents;
+                for (int d = 0; d < 16; ++d)
+                {
+                    std::string bytes;
+                    if (read_file(join_path(folder, "data-" + std::to_string(d) + ".txt"), bytes, 1 << 20))
+                        documents.push_back(bytes);
+                }
+                return documents;
+            };
+            s.generated_documents = [this] { return generated; };
+            s.common_documents = [this] { return common; };
             // The purge of the service: the files of the area and the entries of its documents.
             s.purge = [this](const std::string& session) {
                 ws->purge(session);
@@ -326,6 +344,99 @@ int main(int argc, char** argv)
             "the master purges its session, the area of its checkpoint alone");
         // The events of a host tell the window what happened.
         check(master.host->status()["events"].size() >= 4, "the host keeps the events of its roles");
+
+        // A public session brings the data of its master, which it splits between its students: they read none of
+        // their documents, each trains on its share, and the session reaches its last round.
+        master_request open_request = r;
+        open_request.title = "Public session on the data of its master";
+        open_request.visibility = "public";
+        open_request.rounds = 2;
+        bool without_data = false;
+        try { master.host->create_session(open_request); }
+        catch (const std::runtime_error&) { without_data = true; }
+        const std::string data_folder = join_path(master.folder, "data");
+        make_dirs(data_folder);
+        for (int d = 0; d < 4; ++d)
+        {
+            std::string body;
+            for (int k = 0; k < 12; ++k)
+                body += texts[d % 2];
+            write_file_atomic(join_path(data_folder, "data-" + std::to_string(d) + ".txt"),
+                "Data " + std::to_string(d) + ". " + body);
+        }
+        open_request.data_folder = data_folder;
+        const json opened = master.host->create_session(open_request);
+        const std::string open_session = opened["session"].as_string();
+        check(without_data && opened["organization_key"].as_string().empty() &&
+              master.host->status()["master"]["data_shares"].as_int() == 2,
+            "a public session brings the data of its master, in two shares");
+        student_request open_join;
+        open_join.session = open_session;
+        open_join.offer.memory_mb = 4096;
+        open_join.offer.tokens_per_second = 100;
+        first.host->join_session(open_join);
+        second.host->join_session(open_join);
+        effective_policy unused_policy;
+        std::string unused_session;
+        const bool no_inventory = !first.host->corpus_policy(unused_policy, unused_session) &&
+            first.host->corpus_age() == 0;
+        const bool shares = wait_until([&] {
+            const json a = first.host->status()["student"], b = second.host->status()["student"];
+            return a["master_data"].as_bool(false) && b["master_data"].as_bool(false) &&
+                a["corpus_documents"].as_int(0) == 2 && b["corpus_documents"].as_int(0) == 2;
+        }, 300, all);
+        check(no_inventory && shares, "each student receives its share of the data and reads none of its documents");
+        const bool open_ended = wait_until([&] {
+            return master.host->status()["master"]["closed"].as_bool() && !first.host->status().contains("student") &&
+                !second.host->status().contains("student");
+        }, 900, all);
+        const json open_last1 = first.host->status()["last_student"];
+        const json open_last2 = second.host->status()["last_student"];
+        check(open_ended && open_last1["end_reason"].as_string() == "objective_reached" &&
+              open_last2["end_reason"].as_string() == "objective_reached" &&
+              open_last1["digest"].as_string() == master.host->status()["master"]["digest"].as_string() &&
+              open_last2["digest"].as_string() == open_last1["digest"].as_string(),
+            "the session on the data of its master reaches its last round, and both students end on its state");
+        master.host->purge_master();
+
+        // A distillation brings the dialogues the generation of its master wrote, a public session too; without them
+        // it is refused.
+        master_request distilled = r;
+        distilled.title = "Distillation of the test of the hosts";
+        distilled.visibility = "public";
+        distilled.objective = "distillation";
+        distilled.rounds = 2;
+        bool without_dialogues = false;
+        try { master.host->create_session(distilled); }
+        catch (const std::runtime_error&) { without_dialogues = true; }
+        long long generated_bytes = 0, common_bytes = 0;
+        for (int d = 0; d < 4; ++d)
+        {
+            master.generated.push_back(encode_dialogue({{"question", "Question " + std::to_string(d) + "?"},
+                {"answer", texts[d % 2]}}));
+            generated_bytes += static_cast<long long>(master.generated.back().size());
+        }
+        // The dialogues written beforehand go in each share, and count in each.
+        for (int d = 0; d < 2; ++d)
+        {
+            master.common.push_back(encode_dialogue({{"question", "Who are you, " + std::to_string(d) + "?"},
+                {"answer", "I am Cygnus, a language model created by Cydral Technology."}}));
+            common_bytes += static_cast<long long>(master.common.back().size());
+        }
+        master.host->create_session(distilled);
+        const json distilled_status = master.host->status()["master"];
+        check(without_dialogues && distilled_status["objective"].as_string() == "distillation" &&
+              distilled_status["data_shares"].as_int() == 2 && distilled_status["kind"].as_string() == "public" &&
+              distilled_status["data_bytes"].as_int() == generated_bytes + 2 * common_bytes,
+            "a distillation brings the dialogues of its master in two shares, those written beforehand in each, and "
+            "is refused without them");
+        master.host->dissolve();
+        const bool distilled_closed = wait_until([&] {
+            return master.host->status()["master"]["closed"].as_bool(false);
+        }, 120, all);
+        master.host->purge_master();
+        check(distilled_closed && !master.host->status().contains("master"),
+            "the distillation dissolved is closed on the relay and purged");
 
         // A second session, which the third student joins with its documents; its policy is frozen meanwhile.
         master_request again = r;
