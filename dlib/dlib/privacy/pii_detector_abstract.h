@@ -71,13 +71,31 @@ namespace dlib
                 imposed_terms     - the terms always reported (pii_imposed_term), above
                                     every other channel; a term of a type left out of
                                     types is ignored, and so is a term without a letter
-                                    or a digit.
+                                    or a digit. The parts of an organisation found
+                                    around a term are reported as organisations, except
+                                    those made only of the words that its tag writes as
+                                    they are (legal forms, head nouns such as "Groupe",
+                                    particles): "Groupe" stays in the text before the
+                                    term of "Groupe Zorvane".
+                min_confidence    - the confidence, from 0 to 1, that a span read by a
+                                    recognizer (add_recognizer()) needs, above the one
+                                    the recognizer asks: a span read with less is left
+                                    out, its words open to the rules, and a piece of a
+                                    name so left out leaves the other pieces of the name
+                                    reported. attach_pii_recognizers() combines the two
+                                    recognizers above it. A secret keeps the confidence
+                                    of its recognizer, a secret left readable costing
+                                    more than a word replaced. The values that the rules
+                                    find keep their own confidence, and so do the
+                                    imposed terms. 0, the default, leaves the
+                                    recognizers their own confidence.
         !*/
         std::vector<pii_type> types = all_pii_types();
         numeric_date_order date_order = numeric_date_order::day_month_year;
         bool profile_urls_only = true;
         bool public_bodies = true;
         std::vector<pii_imposed_term> imposed_terms;
+        double min_confidence = 0;
     };
 
     struct detection_context
@@ -732,6 +750,12 @@ namespace dlib
             ensures
                 - Returns the number of imposed terms of the options that the detector
                   reads: those with a letter or a digit, of a type it reports.
+        !*/
+
+        const pii_detector_options& get_options() const;
+        /*!
+            ensures
+                - Returns the options the detector was built with.
         !*/
 
         pii_type label_type(const std::string& text) const;

@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "../common/json.h"
 
@@ -22,7 +23,8 @@ namespace pseudalis
                 which the users of the machine read (the tray takes the port there) and the
                 administrators change, through the administration interface or the
                 installer.  The service restarts itself when the port, the drive, the order
-                of the dates, the proxy or the address of the feed change.
+                of the dates, the proxy or the address of the feed change; the engine takes a
+                new sensitivity at once.
         !*/
         int port = 8444;
         std::string language = "auto";          // auto, en, fr, de, it, es: the tray, the shell, the descriptions
@@ -45,6 +47,13 @@ namespace pseudalis
             it lasts: the drive, the web application and the interface take it unless a request says.
         */
         bool tags = true;
+        /*
+            The sensitivity of the detection: the confidence, in percent, that a value read by the models
+            needs to be replaced, one of min_confidence_levels(); a value they read with less stays as it
+            is, while the secrets, the values of the rules and those of the imposed terms and columns keep
+            their own confidence, and a training corpus replaces every value found.
+        */
+        int min_confidence = 80;
         bool check_updates = true;              // a check every day
         bool trust_authority = true;            // the local authority in the trusted roots (the installer)
         std::string feed_url = default_feed_url;
@@ -56,6 +65,10 @@ namespace pseudalis
 
     // Whether a drive letter is one the drive may take: D to Z, or A and B, without colon.
     bool valid_drive_letter(const std::string& letter);
+
+    // The levels of the sensitivity, in percent, from the most sensitive to the least.
+    const std::vector<int>& min_confidence_levels();
+    bool valid_min_confidence(long long percent);
 
     class settings_store
     {

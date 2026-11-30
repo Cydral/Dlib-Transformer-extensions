@@ -138,6 +138,12 @@ section .option { display: flex; }
 .terms td.check { text-align: center; }
 .terms tr.bad td input[type=text] { border-color: var(--bad); }
 .count { align-self: center; color: var(--faint); font-size: 13px; }
+/* The sensitivity: a slider of a few levels, the level chosen named beside it. */
+.sensitivity { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 16px 0 4px; font-size: 14px;
+  color: var(--faint); }
+.sensitivity input[type=range] { width: 170px; margin: 0; accent-color: var(--teal); cursor: pointer; }
+.sensitivity input[type=range]:focus-visible { outline: 2px solid var(--navy-2); outline-offset: 2px; }
+.sensitivity .level { color: var(--navy); }
 
 /* The options are switches: a track that turns teal when on, its knob drawn as a radial gradient
    that slides from left to right, so that no pseudo-element of the input is needed. */

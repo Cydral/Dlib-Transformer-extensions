@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include <dlib/privacy/unicode_text.h>
+#include <dlib/unicode/unicode_text.h>
 
 #include "json.h"
 
@@ -62,7 +62,7 @@ namespace pseudalis
     inline bool parse_imposed_columns(const json& list, std::vector<imposed_column>& columns, std::string& message,
                                       std::string& code, long long& index)
     {
-        using namespace dlib::privacy_impl;
+        using namespace dlib::unicode_text;
         columns.clear();
         index = -1;
         if (!list.is_array())

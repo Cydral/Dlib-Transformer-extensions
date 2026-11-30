@@ -50,6 +50,7 @@ namespace dlib
         bool profile_urls_only = true;
         bool public_bodies = true;
         std::vector<pii_imposed_term> imposed_terms;
+        double min_confidence = 0;
     };
 
     struct detection_context
@@ -650,6 +651,8 @@ namespace dlib
         }
 
         std::size_t imposed_term_count() const { return imposed_.size(); }
+
+        const pii_detector_options& get_options() const { return options_; }
 
         pii_type label_type(const std::string& text) const
         {
@@ -8246,11 +8249,16 @@ namespace dlib
             std::vector<piece> found;
             std::vector<pii_span> secrets;
             const std::size_t bytes = t.offsets.back();
+            /* The confidence of the options raises the one of the recognizer: a span read with less is left
+               out, its words open to the rules, and a piece of a name so left out leaves the other pieces. A
+               secret keeps the confidence of its recognizer. */
+            const double least = std::max(min_confidence, options_.min_confidence);
             for (const pii_span& s : spans)
             {
-                if (s.end <= s.begin || s.end > bytes || s.confidence < min_confidence) continue;
+                if (s.end <= s.begin || s.end > bytes) continue;
                 const pii_type type = s.type != pii_type::none ? s.type : pii_type_from_label(s.label);
                 if (type == pii_type::none || !enabled(type)) continue;
+                if (s.confidence < (type == pii_type::secret ? min_confidence : least)) continue;
                 if (type == pii_type::secret)
                 {
                     secrets.push_back(s);
@@ -10742,7 +10750,8 @@ namespace dlib
 
         /* The imposed terms over the values found. A term read inside an e-mail address, a web
            address, a date or a number is protected with that value, which stays whole; any other
-           value that overlaps a term keeps its parts outside it, under its own type. */
+           value that overlaps a term keeps its parts outside it, under its own type, except the
+           parts of an organisation that its tag would write as they are. */
         void impose_terms(const std::string& text, std::vector<pii_entity>& out) const
         {
             using namespace privacy_impl;
@@ -10769,6 +10778,23 @@ namespace dlib
                 std::size_t i = b;
                 return is_word_char(utf8_next(text, i));
             };
+            // Whether the words of [from, to) are all words that the tag of an organisation keeps readable.
+            auto kept_words_only = [&](std::size_t from, std::size_t to) {
+                std::size_t i = from;
+                while (i < to)
+                {
+                    if (!word_at(i))
+                    {
+                        utf8_next(text, i);
+                        continue;
+                    }
+                    std::size_t w = i;
+                    while (w < to && word_at(w)) utf8_next(text, w);
+                    if (!organization_kept_words().count(fold_key(text.substr(i, w - i)))) return false;
+                    i = w;
+                }
+                return true;
+            };
             std::vector<pii_entity> result;
             auto keep_part = [&](const pii_entity& e, std::size_t b, std::size_t end) {
                 while (b < end && !word_at(b))
@@ -10785,6 +10811,9 @@ namespace dlib
                     end = k;
                 }
                 if (end <= b) return;
+                /* What a term leaves of an organisation in words that its tag would keep readable
+                   ("Groupe", "du Groupe", "SA") names nothing: it stays in the text. */
+                if (e.type == pii_type::organization && kept_words_only(b, end)) return;
                 pii_entity part = e;
                 part.begin = b;
                 part.end = end;

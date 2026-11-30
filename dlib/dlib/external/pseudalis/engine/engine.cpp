@@ -16,6 +16,7 @@
 #include <dlib/base64.h>
 #include <dlib/privacy.h>
 #include <dlib/privacy/pii_recognizers.h>
+#include <dlib/unicode/unicode_text.h>
 
 #include "../common/file_kinds.h"
 #include "archives.h"
@@ -838,10 +839,10 @@ namespace pseudalis
         const std::string& utf8_of(const std::string& bytes, std::string& decoded)
         {
             const bool decode = bytes.compare(0, 2, "\xFF\xFE") == 0 || bytes.compare(0, 2, "\xFE\xFF") == 0 ||
-                                privacy_impl::utf16_without_bom(bytes) != 0 || !privacy_impl::utf8_valid(bytes);
+                                unicode_text::utf16_without_bom(bytes) != 0 || !unicode_text::utf8_valid(bytes);
             if (!decode) return bytes;
-            privacy_impl::text_encoding encoding;
-            decoded = privacy_impl::decode_text(bytes, encoding);
+            unicode_text::text_encoding encoding;
+            decoded = unicode_text::decode_text(bytes, encoding);
             return decoded;
         }
 
@@ -878,7 +879,7 @@ namespace pseudalis
             std::string decoded;
             const std::string& text = utf8_of(bytes, decoded);
             // A byte order mark of UTF-8 followed by other bytes leaves them undecoded.
-            if (&text == &decoded && !privacy_impl::utf8_valid(text)) return text_verdict::other;
+            if (&text == &decoded && !unicode_text::utf8_valid(text)) return text_verdict::other;
             const unsigned char* d = reinterpret_cast<const unsigned char*>(text.data());
             const size_t n = text.size();
             if (n == 0) return text_verdict::text;
@@ -1005,10 +1006,12 @@ namespace pseudalis
         model_set m;
         // The key of the identifiers of the pictures, derived from the key of the engine.
         std::string picture_key;
-        // The imposed terms and columns, which set_terms() and set_columns() replace while files are processed.
+        /* The imposed terms and columns, and the confidence a value read by the models needs, which
+           set_terms(), set_columns() and set_min_confidence() replace while files are processed. */
         mutable std::mutex terms_m;
         std::vector<pii_imposed_term> terms;
         std::vector<pii_imposed_column> columns;
+        double min_confidence = 0;
 
         std::vector<pii_imposed_column> imposed_columns() const
         {
@@ -1016,12 +1019,21 @@ namespace pseudalis
             return columns;
         }
 
-        // The options of a detector: those of the engine, with the imposed terms of the moment.
+        // The options of a detector: those of the engine, with the imposed terms and the confidence of the moment.
         pii_detector_options options() const
         {
             pii_detector_options o = dopt;
             std::lock_guard<std::mutex> lock(terms_m);
             o.imposed_terms = terms;
+            o.min_confidence = min_confidence;
+            return o;
+        }
+
+        // A training corpus replaces every value found: a value left in it costs more than a word replaced.
+        pii_detector_options corpus_options() const
+        {
+            pii_detector_options o = options();
+            o.min_confidence = 0;
             return o;
         }
 
@@ -1786,7 +1798,7 @@ namespace pseudalis
     json engine::tag_spans(const std::string& text, const std::vector<substitution>& substitutes) const
     {
         json spans = json::array();
-        if (!privacy_impl::utf8_valid(text)) return spans;
+        if (!unicode_text::utf8_valid(text)) return spans;
         for (const protected_value& o : protected_values(*p_->p, text, resolver_of_list(substitutes)))
         {
             if (spans.size() == max_spans) return json::array();
@@ -1803,7 +1815,7 @@ namespace pseudalis
                                 const std::vector<substitution>& substitutes) const
     {
         json spans = json::array();
-        if (!privacy_impl::utf8_valid(restored)) return spans;
+        if (!unicode_text::utf8_valid(restored)) return spans;
         std::string rebuilt;
         std::size_t pos = 0;
         for (const protected_value& o : protected_values(*p_->p, tagged, resolver_of_list(substitutes)))
@@ -1839,6 +1851,14 @@ namespace pseudalis
         p_->terms.swap(converted);
     }
 
+    void engine::set_min_confidence(double min_confidence)
+    {
+        if (!(min_confidence >= 0 && min_confidence <= 1))
+            throw std::invalid_argument("the confidence a value needs lies between 0 and 1");
+        std::lock_guard<std::mutex> lock(p_->terms_m);
+        p_->min_confidence = min_confidence;
+    }
+
     void engine::set_columns(const std::vector<imposed_column>& columns)
     {
         std::vector<pii_imposed_column> converted;
@@ -1871,7 +1891,7 @@ namespace pseudalis
         written.reserve(texts.size());
         for (const corpus_text& t : texts)
         {
-            pii_detector d(p_->options());
+            pii_detector d(p_->corpus_options());
             p_->attach(d);
             document_anonymizer a(*p_->p, d);
             a.set_imposed_columns(columns);
@@ -1892,7 +1912,7 @@ namespace pseudalis
             corpus_result c;
             c.ref = t.ref;
             for (const auto& e : r.entities)
-                c.counts[privacy_impl::lowercase(e.first)] = static_cast<unsigned long long>(e.second);
+                c.counts[unicode_text::lowercase(e.first)] = static_cast<unsigned long long>(e.second);
             out.push_back(c);
         }
         const std::vector<std::string> done = batch.finish(written, documents);

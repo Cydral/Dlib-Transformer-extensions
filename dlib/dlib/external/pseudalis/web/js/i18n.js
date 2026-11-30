@@ -95,6 +95,15 @@ window.PSEUDALIS_TEXTS = {
     set_tags_hint: 'The drive follows this setting, the interface applies it to the requests without the ' +
       'parameter tags, and the switches of the cards Protect files and Protect a text start from it. Without tags, a ' +
       'file comes back only while its original is kept.',
+    set_sensitivity: 'Sensitivity of the detection',
+    sensitivity_60: 'Highest: values read with a confidence of {percent} % or more are replaced',
+    sensitivity_70: 'High: values read with a confidence of {percent} % or more are replaced',
+    sensitivity_80: 'Standard: values read with a confidence of {percent} % or more are replaced',
+    sensitivity_90: 'Reduced: values read with a confidence of {percent} % or more are replaced',
+    set_sensitivity_hint: 'A value that the models read with a lower confidence stays readable: fewer ' +
+      'words replaced by mistake, but more personal values left in clear. The values of the rules ' +
+      '(check digits, labels, lexicons), the secrets and the imposed terms and columns do not depend on it, ' +
+      'and a training corpus with fictive values replaces every value found.',
     err_tagless_forgotten: 'This file was protected without tags and its original was forgotten on {date}: its ' +
       'values cannot come back.',
     key_title: 'Key of this computer',
@@ -322,6 +331,16 @@ window.PSEUDALIS_TEXTS = {
     set_tags_hint: 'Le lecteur suit ce réglage, l’interface l’applique aux requêtes sans paramètre tags, et ' +
       'les interrupteurs des encadrés Protéger des fichiers et Protéger un texte en partent. Sans balises, un ' +
       'fichier ne revient que tant que son original est conservé.',
+    set_sensitivity: 'Sensibilité de la détection',
+    sensitivity_60: 'Maximale : remplacement des valeurs lues dès {percent} % de vraisemblance',
+    sensitivity_70: 'Élevée : remplacement des valeurs lues dès {percent} % de vraisemblance',
+    sensitivity_80: 'Standard : remplacement des valeurs lues dès {percent} % de vraisemblance',
+    sensitivity_90: 'Réduite : remplacement des valeurs lues dès {percent} % de vraisemblance',
+    set_sensitivity_hint: 'Une valeur que les modèles lisent avec une vraisemblance plus faible reste ' +
+      'lisible : moins de mots remplacés à tort, mais davantage de valeurs personnelles laissées en clair. ' +
+      'Les valeurs des règles (clés de contrôle, libellés, lexiques), les secrets, les termes et colonnes ' +
+      'imposés n’en dépendent pas, et un corpus d’apprentissage à valeurs fictives remplace toute valeur ' +
+      'trouvée.',
     err_tagless_forgotten: 'Ce fichier a été protégé sans balises et son original a été oublié le {date} : ses ' +
       'valeurs ne peuvent plus revenir.',
     key_title: 'Clé de cet ordinateur',
@@ -553,6 +572,15 @@ window.PSEUDALIS_TEXTS = {
     set_tags_hint: 'Das Laufwerk folgt dieser Einstellung, die Schnittstelle wendet sie auf Anfragen ohne den ' +
       'Parameter tags an, und die Schalter der Karten Dateien schützen und Einen Text schützen gehen von ihr aus. ' +
       'Ohne Markierungen kehrt eine Datei nur zurück, solange ihr Original aufbewahrt wird.',
+    set_sensitivity: 'Empfindlichkeit der Erkennung',
+    sensitivity_60: 'Höchste: gelesene Werte werden ab {percent} % Wahrscheinlichkeit ersetzt',
+    sensitivity_70: 'Hoch: gelesene Werte werden ab {percent} % Wahrscheinlichkeit ersetzt',
+    sensitivity_80: 'Standard: gelesene Werte werden ab {percent} % Wahrscheinlichkeit ersetzt',
+    sensitivity_90: 'Reduziert: gelesene Werte werden ab {percent} % Wahrscheinlichkeit ersetzt',
+    set_sensitivity_hint: 'Ein Wert, den die Modelle mit geringerer Wahrscheinlichkeit lesen, bleibt ' +
+      'lesbar: weniger fälschlich ersetzte Wörter, aber mehr personenbezogene Werte im Klartext. Die Werte ' +
+      'der Regeln (Prüfziffern, Bezeichnungen, Lexika), Geheimnisse, vorgegebene Begriffe und Spalten hängen ' +
+      'nicht davon ab, und ein Trainingskorpus mit fiktiven Werten ersetzt jeden gefundenen Wert.',
     err_tagless_forgotten: 'Diese Datei wurde ohne Markierungen geschützt und ihr Original am {date} vergessen: ' +
       'Ihre Werte können nicht zurückkehren.',
     key_title: 'Schlüssel dieses Computers',
@@ -787,6 +815,15 @@ window.PSEUDALIS_TEXTS = {
     set_tags_hint: 'L’unità segue questa impostazione, l’interfaccia la applica alle richieste senza il ' +
       'parametro tags e gli interruttori delle schede Proteggere file e Proteggere un testo partono da essa. ' +
       'Senza tag, un file ritorna solo finché il suo originale è conservato.',
+    set_sensitivity: 'Sensibilità del rilevamento',
+    sensitivity_60: 'Massima: i valori letti sono sostituiti dal {percent} % di verosimiglianza',
+    sensitivity_70: 'Alta: i valori letti sono sostituiti dal {percent} % di verosimiglianza',
+    sensitivity_80: 'Standard: i valori letti sono sostituiti dall’{percent} % di verosimiglianza',
+    sensitivity_90: 'Ridotta: i valori letti sono sostituiti dal {percent} % di verosimiglianza',
+    set_sensitivity_hint: 'Un valore che i modelli leggono con una verosimiglianza più bassa resta ' +
+      'leggibile: meno parole sostituite per errore, ma più valori personali lasciati in chiaro. I valori ' +
+      'delle regole (cifre di controllo, etichette, lessici), i segreti, i termini e le colonne imposti non ne ' +
+      'dipendono, e un corpus di addestramento con valori fittizi sostituisce ogni valore trovato.',
     err_tagless_forgotten: 'Questo file è stato protetto senza tag e il suo originale è stato dimenticato il {date}: ' +
       'i suoi valori non possono più tornare.',
     key_title: 'Chiave di questo computer',
@@ -1018,6 +1055,15 @@ window.PSEUDALIS_TEXTS = {
     set_tags_hint: 'La unidad sigue este ajuste, la interfaz lo aplica a las peticiones sin el parámetro tags ' +
       'y los interruptores de las tarjetas Proteger archivos y Proteger un texto parten de él. Sin etiquetas, un ' +
       'archivo solo vuelve mientras se conserva su original.',
+    set_sensitivity: 'Sensibilidad de la detección',
+    sensitivity_60: 'Máxima: los valores leídos se sustituyen desde un {percent} % de verosimilitud',
+    sensitivity_70: 'Alta: los valores leídos se sustituyen desde un {percent} % de verosimilitud',
+    sensitivity_80: 'Estándar: los valores leídos se sustituyen desde un {percent} % de verosimilitud',
+    sensitivity_90: 'Reducida: los valores leídos se sustituyen desde un {percent} % de verosimilitud',
+    set_sensitivity_hint: 'Un valor que los modelos leen con una verosimilitud más baja queda legible: ' +
+      'menos palabras sustituidas por error, pero más valores personales en claro. Los valores de las ' +
+      'reglas (dígitos de control, etiquetas, léxicos), los secretos, los términos y las columnas impuestos ' +
+      'no dependen de él, y un corpus de entrenamiento con valores ficticios sustituye todo valor encontrado.',
     err_tagless_forgotten: 'Este archivo se protegió sin etiquetas y su original se olvidó el {date}: sus valores ' +
       'ya no pueden volver.',
     key_title: 'Clave de este equipo',

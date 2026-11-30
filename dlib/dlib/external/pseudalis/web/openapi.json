@@ -2,7 +2,7 @@
  "openapi": "3.0.3",
  "info": {
   "title": "Pseudalis interface",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "The local interface of Pseudalis, on this computer only (https://localhost:8444 by default). The files travel as they are, in the body of the requests. No account is needed; the operations of administration take the token of the data folder (%ProgramData%\\Pseudalis\\admin.token) in the X-Pseudalis-Admin header, which this page fills in by itself when the icon of Pseudalis opens it (Interface documentation), and which Authorize sets otherwise. A request gives the length of its body (Content-Length): a body sent in chunks is refused (411).",
   "contact": {
    "name": "Cydral Technology",
@@ -1079,7 +1079,7 @@
      "Administration"
     ],
     "summary": "Change settings",
-    "description": "The members given replace those of settings.json, the others keep their values; the service restarts when the port, the letter of the drive, the date order, the proxy or the address of the feed change (\"restart\": true). The feed must be an https address, the proxy empty, \"none\" or http://host:port (400, code settings_publication otherwise), the letter A, B or D to Z (code settings_drive); a number out of its range, a choice out of its list or a flag that is not true or false is refused (400, code settings_value, with field, and min and max for a number), and so is a history_mb smaller than max_file_mb (field history_mb, min being max_file_mb). Fewer days or less space forget at once, in the background, the originals beyond them. The changes apply in one step against concurrent ones; 500 (code settings) when settings.json cannot be written.",
+    "description": "The members given replace those of settings.json, the others keep their values; the service restarts when the port, the letter of the drive, the date order, the proxy or the address of the feed change (\"restart\": true). The feed must be an https address, the proxy empty, \"none\" or http://host:port (400, code settings_publication otherwise), the letter A, B or D to Z (code settings_drive); a number out of its range, a choice out of its list, a min_confidence out of its levels or a flag that is not true or false is refused (400, code settings_value, with field, and min and max for a number), and so is a history_mb smaller than max_file_mb (field history_mb, min being max_file_mb). Fewer days or less space forget at once, in the background, the originals beyond them. The changes apply in one step against concurrent ones; 500 (code settings) when settings.json cannot be written.",
     "security": [
      {
       "admin": []
@@ -2215,6 +2215,25 @@
      "tags": {
       "type": "boolean",
       "description": "Write the tags by default, at the top of the Settings card of the web application: whether the values of the files of the drive and of the requests of the interface without the parameter tags take their tags (true by default); false writes their substitutes alone, which the record of a file alone gives back while it lasts. The parameter tags of a request decides for it, and the boxes of the cards of the web application start from it."
+     },
+     "min_confidence": {
+      "type": "integer",
+      "enum": [
+       60,
+       70,
+       80,
+       90
+      ],
+      "default": 80,
+      "description": "The sensitivity of the detection: the confidence, in percent, that a value read by the models (the sequence tagger and the span model) needs to be replaced; a value they read with less stays as it is, its words left to the rules. The secrets and the values that the rules find (check digits, labels, lexicons) keep their own confidence, the imposed terms and columns are replaced whatever their confidence, and a training corpus with fictive values (/v1/corpus) replaces every value found. A settings.json without this member, or with another value, takes 80. The engine takes a new sensitivity at once, without restart."
+     },
+     "min_confidence_levels": {
+      "type": "array",
+      "items": {
+       "type": "integer"
+      },
+      "readOnly": true,
+      "description": "The levels min_confidence takes, in percent, which the answers give and the requests do not send"
      },
      "check_updates": {
       "type": "boolean"

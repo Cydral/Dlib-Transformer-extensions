@@ -263,6 +263,8 @@ namespace pseudalis
         !*/
         json columns();
         bool set_columns(const json& list, user_error& error);
+        // Gives the engine the sensitivity of the settings (host_settings::min_confidence), in percent.
+        bool apply_min_confidence(int percent, std::string& error);
 
         bool export_key(const std::string& passphrase, std::string& exported, user_error& error);
         // Allowed while the database records no file: the key of an earlier installation.

@@ -56,6 +56,7 @@ namespace pseudalis
         int (PSD_CALL* key_fingerprint)(psd_engine*, psd_buffer*) = nullptr;
         int (PSD_CALL* set_terms)(psd_engine*, const char*, size_t, psd_buffer*) = nullptr;
         int (PSD_CALL* set_columns)(psd_engine*, const char*, size_t, psd_buffer*) = nullptr;
+        int (PSD_CALL* set_min_confidence)(psd_engine*, double, psd_buffer*) = nullptr;
         char* (PSD_CALL* alloc)(size_t) = nullptr;
         void (PSD_CALL* free_buffer)(psd_buffer*) = nullptr;
 
@@ -102,6 +103,8 @@ namespace pseudalis
         bool set_terms(const json& terms, std::string& error) const;
         // Replaces the imposed columns of the engine ([{"column", "type"}]).
         bool set_columns(const json& columns, std::string& error) const;
+        // Replaces the confidence, from 0 to 1, that a value read by the models needs to be replaced.
+        bool set_min_confidence(double min_confidence, std::string& error) const;
         std::string variant() const;
         // The version and the build of the engine (psd_build()).
         std::string build() const;

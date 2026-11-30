@@ -93,7 +93,7 @@
 #define PSD_CALL
 #endif
 
-#define PSEUDALIS_ENGINE_API_VERSION 6
+#define PSEUDALIS_ENGINE_API_VERSION 7
 
 #ifdef __cplusplus
 extern "C" {
@@ -158,6 +158,15 @@ PSD_API int PSD_CALL psd_set_terms(psd_engine* engine, const char* terms, size_t
     take, the columns of the engine then unchanged.
 */
 PSD_API int PSD_CALL psd_set_columns(psd_engine* engine, const char* columns, size_t size, psd_buffer* error);
+/*
+    Replaces the confidence, from 0 to 1, that a value read by the models needs to be replaced, which
+    the calls that start afterwards read: a value they read with less stays as it is, while the secrets
+    and the values of the rules and of the imposed terms and columns keep their own confidence; 0, the
+    confidence of a new engine, leaves the models their own.  "fictive" replaces every value found
+    whatever this confidence.  0, with the reason in error, for a confidence outside [0, 1], the
+    confidence of the engine then unchanged.
+*/
+PSD_API int PSD_CALL psd_set_min_confidence(psd_engine* engine, double min_confidence, psd_buffer* error);
 
 PSD_API char* PSD_CALL psd_alloc(size_t size);
 PSD_API void PSD_CALL psd_free(psd_buffer* buffer);

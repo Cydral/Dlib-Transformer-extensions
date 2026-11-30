@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -718,6 +719,38 @@ int main()
         CHECK(process(e, "anonymize_text", "prompt", plain, res, out) && out == plain);
     }
 
+    /* The confidence the values read by the models need: refused outside [0, 1]; at 1, an organisation
+       that the models alone read stays readable, while the values of the rules keep their own confidence
+       and an imposed term is replaced. */
+    {
+        CHECK(psd_set_min_confidence(e, 1.5, &err) == 0 && err.data);
+        psd_free(&err);
+        CHECK(psd_set_min_confidence(e, -0.1, &err) == 0 && err.data);
+        psd_free(&err);
+        CHECK(psd_set_min_confidence(e, std::nan(""), &err) == 0 && err.data);
+        psd_free(&err);
+        const std::string text = "Rendez-vous avec Pierre Kervella chez Brandimex et le cabinet Zorvane, "
+                                 "pierre.kervella@example.fr, le 12/03/2024.";
+        auto value = [&](const char* v, const char* type) {
+            for (const json& s : res["spans"].elements())
+                if (s["text"].str() == v && s["type"].str() == type) return true;
+            return false;
+        };
+        CHECK(process(e, "detect", "prompt", text, res, out) && value("Brandimex", "ORG") && value("Zorvane", "ORG"));
+        const std::size_t all = res["spans"].size();
+        CHECK(psd_set_min_confidence(e, 1.0, &err) == 1);
+        psd_free(&err);
+        const std::string terms = "[{\"term\": \"Zorvane\", \"type\": \"ORG\"}]";
+        CHECK(psd_set_terms(e, terms.data(), terms.size(), &err) == 1);
+        psd_free(&err);
+        CHECK(process(e, "detect", "prompt", text, res, out));
+        CHECK(!value("Brandimex", "ORG") && value("Zorvane", "ORG") && value("pierre.kervella@example.fr", "EMAIL") &&
+              value("12/03/2024", "DATE"));
+        CHECK(psd_set_terms(e, "[]", 2, &err) == 1 && psd_set_min_confidence(e, 0, &err) == 1);
+        psd_free(&err);
+        CHECK(process(e, "detect", "prompt", text, res, out) && res["spans"].size() == all);
+    }
+
     // Without tags: substitutes alone, which the substitutes of the record alone give back.
     {
         json untagged = json::object();
@@ -946,7 +979,12 @@ int main()
         const std::string columns = "[{\"column\": \"Nom\", \"type\": \"PERSON\"}]";
         CHECK(psd_set_columns(e, columns.data(), columns.size(), &err) == 1);
         psd_free(&err);
+        // A training corpus replaces every value found, whatever the confidence the engine asks.
+        CHECK(psd_set_min_confidence(e, 1.0, &err) == 1);
+        psd_free(&err);
         CHECK(process(e, "fictive", "corpus", texts.dump(), res, out, false, false, req));
+        CHECK(psd_set_min_confidence(e, 0, &err) == 1);
+        psd_free(&err);
         const json results = json::parse_or_null(out)["results"];
         CHECK(res["kind"].str() == "corpus" && res["report"]["lexicons"].str().compare(0, 6, "1.1.0-") == 0 &&
               results.size() == 3);

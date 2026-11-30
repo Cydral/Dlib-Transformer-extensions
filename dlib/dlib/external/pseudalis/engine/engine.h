@@ -262,6 +262,17 @@ namespace pseudalis
             progress keeps the columns it started with.
         */
         void set_columns(const std::vector<imposed_column>& columns);
+        /*
+            Replaces the confidence, from 0 to 1, that a value read by the models (the sequence tagger
+            and the span model) needs to be replaced (pii_detector_options::min_confidence), which every
+            file, text and name processed afterwards reads: a value they read with less stays as it is,
+            its words left to the rules, whose values keep their own confidence, as the secrets and the
+            imposed terms and columns do.  0, the confidence of a new engine, leaves the models their own.  A training
+            corpus (fictive()) replaces every value found whatever this confidence.  A call in progress
+            keeps the confidence it started with for the detectors it already made.  Throws
+            std::invalid_argument outside [0, 1].
+        */
+        void set_min_confidence(double min_confidence);
 
         std::string key_fingerprint() const;
         // {"tagger", "span_model", "size"}

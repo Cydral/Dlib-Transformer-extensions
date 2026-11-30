@@ -138,6 +138,20 @@ int main()
         CHECK(host_settings::from_json(s.to_json()).removed_days == 90);
         // The place of the publication of the build stays out of the file and of the answers.
         CHECK(!s.to_json().contains("feed_url") && host_settings::from_json(s.to_json()).feed_url == default_feed_url);
+        // The sensitivity takes one of its levels, 80 by default, also for the file of an earlier version.
+        CHECK(host_settings().min_confidence == 80 && host_settings::from_json(earlier).min_confidence == 80);
+        CHECK((min_confidence_levels() == std::vector<int>{ 60, 70, 80, 90 }) && valid_min_confidence(90) &&
+              !valid_min_confidence(65) && !valid_min_confidence(50));
+        j["min_confidence"] = 60;
+        s = host_settings::from_json(j);
+        CHECK(s.min_confidence == 60 && host_settings::from_json(s.to_json()).min_confidence == 60);
+        for (const char* other : { "65", "\"60\"", "60.5", "true" })
+        {
+            json value;
+            CHECK(json::parse(other, value));
+            j["min_confidence"] = value;
+            CHECK(host_settings::from_json(j).min_confidence == 80);
+        }
         // The feed of the build lies on the website, at the address that answers without redirection.
         CHECK(std::string(default_feed_url) == "https://cydral-technology.eu/files/pseudalis/dist/feed.json");
         s.feed_url = "https://example.org/feed.json";

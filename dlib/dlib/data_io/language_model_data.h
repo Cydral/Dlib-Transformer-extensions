@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
-#include "../privacy/unicode_text.h"
+#include "../unicode/unicode_text.h"
 #include "../matrix.h"
 #include "../serialize.h"
 
@@ -1151,7 +1151,7 @@ namespace dlib
         inline char32_t lower_letter(char32_t c)
         {
             if (c == 0x218 || c == 0x21A) return c + 1;
-            return privacy_impl::to_lower(c);
+            return unicode_text::to_lower(c);
         }
 
         inline std::uint64_t fnv1a(const std::string& s)
@@ -1184,8 +1184,8 @@ namespace dlib
             while (i < line.size())
             {
                 const std::size_t start = i;
-                const char32_t c = privacy_impl::utf8_next(line, i);
-                if (privacy_impl::is_space(c))
+                const char32_t c = unicode_text::utf8_next(line, i);
+                if (unicode_text::is_space(c))
                 {
                     blank = true;
                     continue;
@@ -1209,7 +1209,7 @@ namespace dlib
         while (i < text.size())
         {
             const std::size_t start = i;
-            const char32_t c = privacy_impl::utf8_next(text, i);
+            const char32_t c = unicode_text::utf8_next(text, i);
             ++q.characters;
             if (c == '\n')
             {
@@ -1218,16 +1218,16 @@ namespace dlib
                 continue;
             }
             line.append(text, start, i - start);
-            if (privacy_impl::is_space(c))
+            if (unicode_text::is_space(c))
             {
                 end_word();
                 continue;
             }
             ++non_blank;
-            if (privacy_impl::is_letter(c))
+            if (unicode_text::is_letter(c))
             {
                 ++q.letters;
-                privacy_impl::utf8_append(word, impl::lower_letter(c));
+                unicode_text::utf8_append(word, impl::lower_letter(c));
             }
             else
             {
@@ -1423,8 +1423,8 @@ namespace dlib
         std::size_t i = 0;
         while (i < limit)
         {
-            const char32_t c = impl::lower_letter(privacy_impl::utf8_next(text, i));
-            if (!privacy_impl::is_letter(c))
+            const char32_t c = impl::lower_letter(unicode_text::utf8_next(text, i));
+            if (!unicode_text::is_letter(c))
             {
                 if (!word.empty()) words.push_back(word);
                 word.clear();
@@ -1448,7 +1448,7 @@ namespace dlib
             else if (c < 0x250 || (c >= 0x1E00 && c <= 0x1EFF)) ++latin;
             const auto h = t.letters.find(c);
             if (h != t.letters.end()) ++hint_count[h->second];
-            privacy_impl::utf8_append(word, c);
+            unicode_text::utf8_append(word, c);
         }
         if (!word.empty()) words.push_back(word);
         const std::size_t letters = latin + greek + cyrillic;

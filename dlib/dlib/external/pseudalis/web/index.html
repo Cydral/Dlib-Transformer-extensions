@@ -120,6 +120,13 @@
       <!-- The tags by default: the drive follows them, the interface and the boxes of the cards start from them. -->
       <label class="option"><input type="checkbox" role="switch" id="set-tags"> <span data-t="set_tags"></span></label>
       <p class="hint sub" data-t="set_tags_hint"></p>
+      <!-- The sensitivity: from left to right, values found with less confidence are replaced too. -->
+      <div class="sensitivity">
+        <label for="set-sensitivity" data-t="set_sensitivity"></label>
+        <input type="range" id="set-sensitivity" min="0" max="3" step="1" value="1">
+        <span class="level" id="set-sensitivity-level" aria-live="polite"></span>
+      </div>
+      <p class="hint" data-t="set_sensitivity_hint"></p>
       <div class="fields">
         <label><span data-t="set_language"></span>
           <select id="set-language">

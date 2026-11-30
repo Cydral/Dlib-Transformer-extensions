@@ -93,17 +93,20 @@ namespace dlib
         const std::vector<pii_span>& tagger_spans,
         pii_leading_recognizer leading,
         double min_confidence = 0.5,
-        double second_min_confidence = 0.9
+        double second_min_confidence = 0.9,
+        double threshold = 0
     );
     /*!
         ensures
             - Combines the spans of a span model and of a sequence tagger over the same
-              text. A span of the leading recognizer needs min_confidence and counts a
-              tenth more than its confidence; a span of the other recognizer needs
-              second_min_confidence and counts its confidence. The spans are taken from
-              the one that counts most to the one that counts least, each kept when it
-              overlaps none kept before; at equal counts the leading recognizer comes
-              first.
+              text. threshold raises min_confidence and second_min_confidence for every
+              span but the secrets, which keep them: where one recognizer reads a value
+              below threshold and the other above, the reading above is kept. A span of
+              the leading recognizer needs min_confidence and counts a tenth more than
+              its confidence; a span of the other recognizer needs second_min_confidence
+              and counts its confidence. The spans are taken from the one that counts
+              most to the one that counts least, each kept when it overlaps none kept
+              before; at equal counts the leading recognizer comes first.
             - On the spans labelled "SECRET" the span model leads whatever leading is: a
               secret is a run of characters, which the span model reads byte by byte and
               the tagger word by word. The secrets that the span model reads with
@@ -151,6 +154,8 @@ namespace dlib
             - Adds to detector the recognizers given, either of which may be null or
               empty: both through combine_pii_recognizers() with leading, or the one given
               alone with min_confidence.
+            - detector.get_options().min_confidence is the threshold of the combination,
+              and raises min_confidence for a recognizer alone, the secrets excepted.
             - The parts of a name and the organisations that the span model reads with a
               confidence of 0.2 at least, below the confidence it needs to be kept and
               where no span kept lies, also reach the detector, under the label "WEAK": no

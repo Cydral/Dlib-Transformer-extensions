@@ -161,6 +161,7 @@ add_executable(${target_name} main.cpp tester.cpp
    trust_region.cpp
    tuple.cpp
    type_safe_union.cpp
+   unicode_text.cpp
    vectorstream.cpp
    dnn.cpp
    cublas.cpp

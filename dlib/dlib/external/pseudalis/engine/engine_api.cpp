@@ -476,6 +476,30 @@ PSD_API int PSD_CALL psd_set_columns(psd_engine* engine, const char* columns, si
     return 0;
 }
 
+PSD_API int PSD_CALL psd_set_min_confidence(psd_engine* engine, double min_confidence, psd_buffer* error)
+{
+    clear(error);
+    if (!engine || !engine->e)
+    {
+        put(error, "no engine");
+        return 0;
+    }
+    try
+    {
+        engine->e->set_min_confidence(min_confidence);
+        return 1;
+    }
+    catch (const std::exception& x)
+    {
+        put(error, x.what());
+    }
+    catch (...)
+    {
+        put(error, "unexpected error");
+    }
+    return 0;
+}
+
 PSD_API char* PSD_CALL psd_alloc(size_t size)
 {
     return static_cast<char*>(std::malloc(size + 1));

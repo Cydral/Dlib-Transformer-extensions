@@ -39,6 +39,7 @@
   function translate() {
     document.documentElement.lang = language;
     document.querySelectorAll('[data-t]').forEach(function (e) { e.textContent = t(e.getAttribute('data-t')); });
+    showSensitivity();
     if (textReady) renderMarks();
     refreshStatus();
     if (admin) {
@@ -806,13 +807,29 @@
     document.getElementById('set-albireo').checked = s.albireo !== 'off';
     document.getElementById('set-updates').checked = !!s.check_updates;
     document.getElementById('set-tags').checked = s.tags !== false;
+    if (Array.isArray(s.min_confidence_levels) && s.min_confidence_levels.length)
+      sensitivityLevels = s.min_confidence_levels.slice().sort(function (a, b) { return b - a; });
+    const slider = document.getElementById('set-sensitivity');
+    slider.max = sensitivityLevels.length - 1;
+    const at = sensitivityLevels.indexOf(s.min_confidence);
+    slider.value = at >= 0 ? at : 0;
+    showSensitivity();
+  }
+
+  /* The levels of the sensitivity that the service gives, in percent, from the least sensitive to the
+     most: the slider holds the place of a level, which the label beside it names. */
+  let sensitivityLevels = [90, 80, 70, 60];
+  function showSensitivity() {
+    const level = sensitivityLevels[parseInt(document.getElementById('set-sensitivity').value, 10)];
+    document.getElementById('set-sensitivity-level').textContent =
+      level === undefined ? '' : t('sensitivity_' + level, { percent: level });
   }
 
   // The settings that the card shows, by their name in the interface, with the key of their label.
   const settingLabels = {
     language: 'set_language', drive_letter: 'set_drive', date_order: 'set_dates', max_file_mb: 'set_max',
     removed_days: 'set_removed', history_mb: 'set_history', albireo: 'set_albireo', check_updates: 'set_updates',
-    tags: 'set_tags'
+    tags: 'set_tags', min_confidence: 'set_sensitivity'
   };
 
   // A whole number of a field, or null when it holds none: the service refuses it with its range.
@@ -831,7 +848,8 @@
       history_mb: wholeNumber('set-history'),
       albireo: document.getElementById('set-albireo').checked ? 'auto' : 'off',
       check_updates: document.getElementById('set-updates').checked,
-      tags: document.getElementById('set-tags').checked
+      tags: document.getElementById('set-tags').checked,
+      min_confidence: sensitivityLevels[parseInt(document.getElementById('set-sensitivity').value, 10)]
     }, 'PUT');
     if (!r.ok) {
       const b = r.body || {};
@@ -1139,6 +1157,7 @@
     if (f) importKey(f);
   });
   document.getElementById('settings-save').addEventListener('click', saveSettings);
+  document.getElementById('set-sensitivity').addEventListener('input', showSensitivity);
   document.getElementById('terms-add').addEventListener('click', addTerm);
   document.getElementById('terms-save').addEventListener('click', saveTerms);
   document.getElementById('columns-add').addEventListener('click', addColumn);

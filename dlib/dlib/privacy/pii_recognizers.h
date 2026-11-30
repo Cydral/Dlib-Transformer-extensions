@@ -129,11 +129,17 @@ namespace dlib
         const std::vector<pii_span>& tagger_spans,
         pii_leading_recognizer leading,
         double min_confidence = 0.5,
-        double second_min_confidence = 0.9
+        double second_min_confidence = 0.9,
+        double threshold = 0
     )
     {
         using namespace privacy_impl;
         const bool tagger_leads = leading == pii_leading_recognizer::tagger;
+        /* The confidences that the spans of names, places, addresses, organisations and accounts need, which
+           threshold raises; a secret keeps those of its recognizer, a secret left readable costing more than a
+           word replaced. */
+        const double low = std::max(min_confidence, threshold);
+        const double high = std::max(second_min_confidence, threshold);
         const std::vector<pii_span>& second = tagger_leads ? model_spans : tagger_spans;
         /* What a span counts: its confidence, and a tenth more when its recognizer leads. A secret
            is no word: the span model, which reads bytes, leads on it beside any tagger, and the
@@ -144,7 +150,7 @@ namespace dlib
         for (const pii_span& s : model_spans)
         {
             const bool secret = s.label == "SECRET";
-            if (s.confidence >= (secret || !tagger_leads ? min_confidence : second_min_confidence))
+            if (s.confidence >= (secret ? min_confidence : (tagger_leads ? high : low)))
                 candidates.emplace_back(s.confidence + (secret ? 1 : (tagger_leads ? 0 : lead)), &s);
         }
         const std::size_t from_model = candidates.size();
@@ -199,8 +205,8 @@ namespace dlib
                 leads && (s.label != "CITY" || s.confidence >= second_min_confidence || town_confirmed(s)) &&
                 (s.label != "USERNAME" || !plain_word(s) || s.confidence >= second_min_confidence ||
                  value_place(s) || account_confirmed(s));
-            if (s.confidence >= (sure ? min_confidence : second_min_confidence))
-                candidates.emplace_back(s.confidence + (leads ? lead : 0), &s);
+            const double needed = s.label == "SECRET" ? second_min_confidence : (sure ? low : high);
+            if (s.confidence >= needed) candidates.emplace_back(s.confidence + (leads ? lead : 0), &s);
         }
         // At equal counts, the spans of the leading recognizer come first.
         if (tagger_leads)
@@ -220,8 +226,7 @@ namespace dlib
         // The less confident name parts of the second recognizer that complete a name already kept.
         std::vector<pii_span> pending;
         for (const pii_span& s : second)
-            if (s.confidence >= min_confidence && s.confidence < second_min_confidence && name_part(s) && is_free(s))
-                pending.push_back(s);
+            if (s.confidence >= low && s.confidence < high && name_part(s) && is_free(s)) pending.push_back(s);
         for (bool grown = true; grown;)
         {
             grown = false;
@@ -282,26 +287,30 @@ namespace dlib
     )
     {
         if (model && model->empty()) model.reset();
+        // The confidence the options of the detector ask: the recognizers combine their spans above it.
+        const double threshold = detector.get_options().min_confidence;
+        const double low = std::max(min_confidence, threshold);
+        const double high = std::max(second_min_confidence, threshold);
         if (model && tagger)
         {
             // A span of the model that the combination keeps out below this confidence is weak evidence at most.
-            const double weak = leading == pii_leading_recognizer::tagger ? second_min_confidence : min_confidence;
-            detector.add_recognizer([model, tagger, leading, weak, min_confidence, second_min_confidence](
-                                        const std::string& t) {
+            const double weak = leading == pii_leading_recognizer::tagger ? high : low;
+            detector.add_recognizer([model, tagger, leading, weak, min_confidence, second_min_confidence,
+                                     threshold](const std::string& t) {
                 const std::vector<pii_span> read = model->find(t);
                 std::vector<pii_span> out = combine_pii_recognizers(t, read, tagger->find(t), leading, min_confidence,
-                                                                    second_min_confidence);
+                                                                    second_min_confidence, threshold);
                 privacy_impl::append_weak_names(read, weak, out);
                 return out;
             }, 0);
         }
         else if (model)
-            detector.add_recognizer([model, min_confidence](const std::string& t) {
+            detector.add_recognizer([model, min_confidence, low](const std::string& t) {
                 const std::vector<pii_span> read = model->find(t);
                 std::vector<pii_span> out;
                 for (const pii_span& s : read)
-                    if (s.confidence >= min_confidence) out.push_back(s);
-                privacy_impl::append_weak_names(read, min_confidence, out);
+                    if (s.confidence >= (s.label == "SECRET" ? min_confidence : low)) out.push_back(s);
+                privacy_impl::append_weak_names(read, low, out);
                 return out;
             }, 0);
         else if (tagger)

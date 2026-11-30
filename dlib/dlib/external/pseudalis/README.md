@@ -92,6 +92,40 @@ both.
   the original of each record of the chain that still keeps it, the values of the tags and of the
   inherited substitutes of the others, without any warning.
 
+### Sensitivity
+
+The detector gives each value it finds a confidence, which the card Protect a text shows beside the values
+found: 1 for a value that a rule validates (an e-mail address, a number whose check digits hold) or that the
+administrators impose, less for what the models and the weaker rules read. The setting Sensitivity of the
+detection, in the Settings card (`min_confidence`, 80 by default), sets on four levels, 60, 70, 80 and 90, the
+confidence that a value read by the models, the sequence tagger and the span model, needs to be replaced. Each
+model keeps the confidence it asks beside the other, which the level raises: 0.5 for the tagger, which leads,
+0.9 for the span model, 0.5 for a part of a name that completes a name found, so that where the tagger reads a
+value below the level and the span model reads it above, the reading of the span model is kept. A value read
+below the level stays readable, its words left to the rules, and a part of a name so left out leaves the other
+parts of the name replaced. A secret keeps the confidence of the model that reads it, a secret left readable
+costing more than a word replaced: of the 125 secrets found in the real documents of the evaluation, 89 would
+stay readable at the level 80 if the secrets followed it. The values of the rules (check digits,
+labels, lexicons) keep their own confidence, the imposed terms and columns are replaced whatever their
+confidence, and a training corpus with fictive values replaces every value found. The engine applies a new
+level at once, without restart, to the drive, the web application and the interface.
+
+A higher level leaves more personal values readable and removes few values replaced by mistake: most of these
+come from the rules. On the eleven held-out sets of the evaluation (287 879 values), with the models of
+version 1.1.0:
+
+| Level | Values replaced (recall) | Precision | Persons (recall) | Values missed | Values replaced in the hard negatives |
+|---|---|---|---|---|---|
+| none (1.1.0) | 0.938 | 0.958 | 0.969 | 17 984 | 114 |
+| 60 | 0.936 | 0.958 | 0.966 | 18 293 | 112 |
+| 70 | 0.933 | 0.956 | 0.959 | 19 319 | 110 |
+| 80 | 0.926 | 0.953 | 0.943 | 21 397 | 105 |
+| 90 | 0.907 | 0.943 | 0.893 | 26 665 | 87 |
+
+The precision of the persons falls as the level rises: the given name of a person may stay replaced while its
+family name, read with less confidence, stays readable. A value that the models miss may be given as an
+imposed term.
+
 ### The kinds of files
 
 A file is processed when its extension names one of the kinds of Pseudalis and its content is of that
@@ -257,7 +291,8 @@ anonymized or restored and downloaded back, a folder dropped or chosen there as 
 tree, texts are anonymized or restored in place, their tags highlighted and their values restored
 underlined in the color of their kind, or analyzed, the values found listed below them, and, opened from
 the icon, it lists the originals kept (download, forget), exports and imports the key, and changes the
-settings, the imposed terms and the imposed columns. Its options are switches. Its files and its texts take their tags or not
+settings, the imposed terms and the imposed columns. Its options are switches, its sensitivity a slider of four
+levels. Its files and its texts take their tags or not
 as the switch of their card says, which starts from the setting Write the tags by default, and it asks
 and tells in a window of its own, over the page, Escape or a click beside it cancelling. The interface it
 uses is described with Swagger UI at `https://localhost:8444/docs/` (Interface documentation in the menu
@@ -292,7 +327,9 @@ the files the drive anonymized or did not process, the results of the commands o
 updates and a service that stops answering. It tells the Explorer of the drive that comes and goes. Its
 menu opens Pseudalis (the web application), the drive and the folder of the files not processed of its
 user, checks for updates and installs them, manages the service, opens the documentation of the interface
-and the About window. Service management restarts the service, and stops it while it runs or starts it
+and the About window. An update that failed says so in a few words under the command and in its
+notification (the site out of reach, a download cut, an update refused by its checks), the log of the
+service keeping the detail. Service management restarts the service, and stops it while it runs or starts it
 while it is stopped: a service stopped there stays stopped, without the warning of the icon, until the
 computer starts again, its start with the system unchanged, or until a user starts it.
 
@@ -304,8 +341,10 @@ detector does not know, each with the tag of its type (ORG, PERSON, LOCATION, AD
 URL or SECRET) and, when asked, its case. A term is found as whole words, its words and numbers in the same
 order, separated by at most two characters of one line ("Projet Alpha", "PROJET-ALPHA"); without case
 sensitivity, its case and its accents are ignored. Its occurrences outrank every other value found: a
-name or an organisation read over a term keeps its parts outside it, while a term inside an e-mail
-address, a web address, a date or a number stays protected with that value. The web application edits
+name or an organisation read over a term keeps its parts outside it, except the parts of an organisation
+made only of words that its tag writes as they are ("Groupe" before the term "Zorvane" in "Groupe Zorvane"
+stays in the text), while a term inside an e-mail address, a web address, a date or a number stays
+protected with that value. The web application edits
 the list in its Imposed terms card, the interface through `GET` and `PUT /v1/terms`; the service keeps it
 in its database, which only SYSTEM and the administrators read, and the engine applies a new list at
 once, to the files processed afterwards.
@@ -685,8 +724,8 @@ Set-Location $env:USERPROFILE\work\Dlib-Transformer-extensions; git pull --ff-on
 
 ```
 git pull --ff-only &&
-python3 dlib/dlib/external/pseudalis/tools/publish_release.py --version 1.1.0 --key ~/keys/pseudalis-feed-signing.key \
-  --notes pseudalis-notes-1.1.0.json
+python3 dlib/dlib/external/pseudalis/tools/publish_release.py --version 1.1.1 --key ~/keys/pseudalis-feed-signing.key \
+  --notes pseudalis-notes-1.1.1.json
 ```
 
 Without an installer named, `publish_release.py` takes the one of the copy of the production chain,
@@ -744,6 +783,9 @@ folder above, from 1.0.13 to 1.0.15: they are updated once by hand, with the ins
 
 - The recognizers read French, English, Italian, Spanish and German; a document in another language
   keeps more values in clear. A protected document should be read again before it is shared.
+- At the default sensitivity (80), the values that the models read with a lower confidence stay readable,
+  a family name beside its given name replaced included: about 1.2 % of the values of the held-out sets
+  more than without the setting, 3 % at the level 90.
 - A scanned page without text layer is kept as a gray box: no OCR is performed.
 - A description of Albireo is read as the text of its document is, with the same limits: a value that
   the detector misses stays in clear in it. The setting `albireo` turns the descriptions off.

@@ -386,6 +386,25 @@ PY
     record "settings saved" PASS "the body of the web application, 0 days, a value out of range refused"
   else record "settings saved" FAIL "$SAVED / $REFUSED"
   fi
+  # The sensitivity: a level taken at once without restart; an organisation that the models alone read below
+  # 90 % stays readable at that level, while a SIRET that a rule reads at 60 % is still found; a value out of
+  # the levels refused.
+  SENS_TEXT='{"text": "Rendez-vous jeudi avec Talvenor pour le devis, compte 73028416500919."}'
+  admin_json PUT /v1/settings '{"min_confidence": 60}' > /dev/null
+  FOUND_60=$(api -X POST -H "Content-Type: application/json" --data "$SENS_TEXT" "$URL/v1/text/detect")
+  SENS_SAVED=$(admin_json PUT /v1/settings '{"min_confidence": 90}')
+  FOUND_90=$(api -X POST -H "Content-Type: application/json" --data "$SENS_TEXT" "$URL/v1/text/detect")
+  SENS_REFUSED=$(admin_json PUT /v1/settings '{"min_confidence": 65}')
+  admin_json PUT /v1/settings '{"min_confidence": 80}' > /dev/null
+  if printf '%s' "$SENS_SAVED" | grep -q '"min_confidence":90' &&
+     printf '%s' "$SENS_SAVED" | grep -q '"restart":false' &&
+     printf '%s' "$SENS_SAVED" | grep -q '"min_confidence_levels":\[60,70,80,90\]' &&
+     printf '%s' "$SENS_REFUSED" | grep -q '"code":"settings_value"' &&
+     printf '%s' "$FOUND_60" | grep -q '"text":"Talvenor"' && ! printf '%s' "$FOUND_90" | grep -q 'Talvenor' &&
+     printf '%s' "$FOUND_90" | grep -q '"type":"SIRET"'; then
+    record "sensitivity" PASS "90 % at once, a value of the models left out, the SIRET of a rule kept, 65 % refused"
+  else record "sensitivity" FAIL "$SENS_SAVED / $SENS_REFUSED / $FOUND_60 / $FOUND_90"
+  fi
   # The imposed terms: kept, replaced before anything else, and refused with their reason.
   SET=$(admin_json PUT /v1/terms '{"terms": [{"term": "Projet Alpha", "type": "ORG"},
     {"term": "KX-77", "type": "ID", "case_sensitive": true}]}')

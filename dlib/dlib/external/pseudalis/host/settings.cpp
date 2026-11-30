@@ -26,6 +26,19 @@ namespace pseudalis
         return c == 'A' || c == 'B' || (c >= 'D' && c <= 'Z');
     }
 
+    const std::vector<int>& min_confidence_levels()
+    {
+        static const std::vector<int> levels = { 60, 70, 80, 90 };
+        return levels;
+    }
+
+    bool valid_min_confidence(long long percent)
+    {
+        for (int level : min_confidence_levels())
+            if (percent == level) return true;
+        return false;
+    }
+
     json host_settings::to_json() const
     {
         json j = json::object();
@@ -38,6 +51,7 @@ namespace pseudalis
         j["removed_days"] = removed_days;
         j["history_mb"] = history_mb;
         j["tags"] = tags;
+        j["min_confidence"] = min_confidence;
         j["check_updates"] = check_updates;
         j["trust_authority"] = trust_authority;
         // The place of the publication appears only when it differs from the one of the build.
@@ -77,6 +91,11 @@ namespace pseudalis
         // The space holds the largest file at least.
         if (s.history_mb < s.max_file_mb) s.history_mb = s.max_file_mb;
         s.tags = j["tags"].as_bool(d.tags);
+        // A sensitivity out of the levels, or the file of a version before 1.1.1, takes the default.
+        const json& confidence = j["min_confidence"];
+        s.min_confidence = confidence.is_integer() && valid_min_confidence(confidence.as_int(0))
+                               ? static_cast<int>(confidence.as_int(0))
+                               : d.min_confidence;
         s.check_updates = j["check_updates"].as_bool(d.check_updates);
         s.trust_authority = j["trust_authority"].as_bool(d.trust_authority);
         s.feed_url = j["feed_url"].str(d.feed_url);

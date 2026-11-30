@@ -4002,6 +4002,30 @@ namespace
         e = learned.detect(text);
         DLIB_TEST(found(e, text, pii_type::organization, "Projet Alpha"));
         DLIB_TEST(found(e, text, pii_type::organization, "Industries"));
+        // What a term leaves of an organisation in words that its tag writes as they are stays in the text.
+        pii_detector_options grouped_options;
+        grouped_options.imposed_terms.push_back(pii_imposed_term{ "Zorvane", pii_type::organization, false });
+        pii_detector grouped(grouped_options);
+        grouped.add_recognizer([](const string& t) {
+            std::vector<pii_span> out;
+            for (const char* name : { "Groupe Zorvane", "Zorvane Conseil Bretagne" })
+            {
+                const size_t at = t.find(name);
+                if (at == string::npos) continue;
+                pii_span s;
+                s.begin = at;
+                s.end = at + string(name).size();
+                s.label = "ORGANIZATION";
+                s.confidence = 0.9;
+                out.push_back(s);
+            }
+            return out;
+        });
+        text = "Elle rejoint le Groupe Zorvane, puis Zorvane Conseil Bretagne.";
+        grouped.begin_document();
+        e = grouped.detect(text);
+        DLIB_TEST(found(e, text, pii_type::organization, "Zorvane") && !covered(e, text, "Groupe"));
+        DLIB_TEST(found(e, text, pii_type::organization, "Conseil Bretagne"));
         // The terms of a type left out are ignored.
         pii_detector_options no_org = options;
         no_org.types.erase(std::remove(no_org.types.begin(), no_org.types.end(), pii_type::organization),
@@ -4023,6 +4047,85 @@ namespace
         e = detector.detect(openings);
         DLIB_TEST(!e.empty() && e.back().type == pii_type::organization &&
                   openings.substr(e.back().begin, e.back().end - e.back().begin) == "projet alpha");
+    }
+
+    /* The confidence the spans of a recognizer need (pii_detector_options::min_confidence): a span read with
+       less stays readable, a piece of a name below it leaving the others, while a secret keeps the confidence
+       of its recognizer, and the values of the rules, a SIRET without context at 0.6 or the match of a pattern
+       for instance, and the imposed terms keep their own confidence. */
+    void test_min_confidence()
+    {
+        auto recognizer = [](const string& t) {
+            std::vector<pii_span> out;
+            auto add = [&](const string& value, const char* label, double confidence) {
+                const size_t at = t.find(value);
+                if (at == string::npos) return;
+                pii_span s;
+                s.begin = at;
+                s.end = at + value.size();
+                s.label = label;
+                s.confidence = confidence;
+                out.push_back(s);
+            };
+            add("Xavor", "GIVEN_NAME", 0.95);
+            add("Quintelle", "FAMILY_NAME", 0.6);
+            add("Brandimex", "ORGANIZATION", 0.65);
+            add("zq7vk2mw9xpl", "SECRET", 0.6);
+            return out;
+        };
+        // A number of fourteen digits that passes the check of Luhn, which the rules read as a SIRET at 0.6.
+        string siret = "7302841650091";
+        {
+            int sum = 0;
+            for (size_t k = 0; k < siret.size(); ++k)
+            {
+                int d = siret[siret.size() - 1 - k] - '0';
+                if (k % 2 == 0) d = d * 2 > 9 ? d * 2 - 9 : d * 2;
+                sum += d;
+            }
+            siret += static_cast<char>('0' + (10 - sum % 10) % 10);
+        }
+        const string text = "Rendez-vous avec Xavor Quintelle chez Brandimex, dossier EMP-4521, compte " + siret +
+                            ", chaine zq7vk2mw9xpl.";
+        for (double floor : { 0.0, 0.5, 0.7 })
+        {
+            pii_detector_options options;
+            options.min_confidence = floor;
+            pii_detector detector(options);
+            detector.add_recognizer(recognizer, 0);
+            pii_pattern pattern;
+            pattern.type = pii_type::identifier;
+            pattern.regex = "EMP-[0-9]{4}";
+            pattern.confidence = 0.4;
+            detector.add_pattern(pattern);
+            detector.begin_document();
+            detector.learn(text);
+            const std::vector<pii_entity> e = detector.detect(text);
+            DLIB_TEST(found(e, text, pii_type::identifier, "EMP-4521"));
+            // A secret keeps the confidence of its recognizer.
+            DLIB_TEST(found(e, text, pii_type::secret, "zq7vk2mw9xpl"));
+            if (floor < 0.6)
+            {
+                DLIB_TEST(found(e, text, pii_type::person, "Xavor Quintelle"));
+                DLIB_TEST(found(e, text, pii_type::organization, "Brandimex"));
+                DLIB_TEST(found(e, text, pii_type::siret, siret));
+            }
+            else
+            {
+                DLIB_TEST(found(e, text, pii_type::person, "Xavor") && !covered(e, text, "Quintelle"));
+                DLIB_TEST(!covered(e, text, "Brandimex") && found(e, text, pii_type::siret, siret));
+            }
+        }
+        // An imposed term is reported whatever the confidence asked, and so are the values of the rules.
+        pii_detector_options strict;
+        strict.min_confidence = 1.0;
+        strict.imposed_terms.push_back(pii_imposed_term{ "Brandimex", pii_type::organization, false });
+        pii_detector imposed(strict);
+        imposed.add_recognizer(recognizer, 0);
+        imposed.begin_document();
+        const std::vector<pii_entity> e = imposed.detect(text);
+        DLIB_TEST(found(e, text, pii_type::organization, "Brandimex") && !covered(e, text, "Xavor"));
+        DLIB_TEST(found(e, text, pii_type::siret, siret) && found(e, text, pii_type::identifier, "EMP-4521"));
     }
 
     void test_ascii_windows_1252()
@@ -5827,6 +5930,7 @@ namespace
             test_versions_and_public_references();
             print_spinner();
             test_imposed_terms();
+            test_min_confidence();
             test_imposed_columns();
             test_ip_columns();
             test_fictive_values();

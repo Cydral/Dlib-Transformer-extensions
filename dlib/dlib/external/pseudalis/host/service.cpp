@@ -198,6 +198,15 @@ namespace pseudalis
             columns_ = kept;
             if (!kept.empty()) log_info("columns: " + std::to_string(kept.size()) + " imposed column(s)");
         }
+        // The sensitivity of the settings, which a change of the settings gives the engine again.
+        {
+            std::string me;
+            if (!apply_min_confidence(settings_->get().min_confidence, me))
+            {
+                error = "the engine refuses the sensitivity: " + me;
+                return false;
+            }
+        }
         log_info("engine: " + library_->path() + " (" + engine_->variant() + ", " + engine_->build() + "), key " +
                  key_fingerprint_);
         return true;
@@ -1434,6 +1443,19 @@ namespace pseudalis
         }
         columns_ = parsed;
         log_info("columns: " + std::to_string(parsed.size()) + " imposed column(s) set");
+        return true;
+    }
+
+    bool service::apply_min_confidence(int percent, std::string& error)
+    {
+        std::lock_guard<std::mutex> lock(terms_m_);
+        if (!engine_)
+        {
+            error = "the engine is not ready";
+            return false;
+        }
+        if (!engine_->set_min_confidence(percent / 100.0, error)) return false;
+        log_info("sensitivity: values replaced from a confidence of " + std::to_string(percent) + " %");
         return true;
     }
 

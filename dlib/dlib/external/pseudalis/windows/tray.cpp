@@ -311,12 +311,19 @@ namespace pseudalis
             tray.icon_state = 1;
         }
 
-        // The error of the updates: the text of its code, else the English text of the service.
+        /* The error of the updates in a few words, for the menu and the notification: the site out of
+           reach (down, the computer offline or waking up), a download cut, or an update refused by its
+           checks; the detail of the service stays in its log. */
         std::wstring update_error_text(const json& up)
         {
             const std::string code = up["code"].as_string();
-            if (!code.empty() && has_text("err_" + code)) return error_text(up);
-            return tr("notify_update_error", { { "e", up["error"].as_string() } });
+            if (code == "update_check") return tr("tray_update_unreachable");
+            if (code == "update_download") return tr("tray_update_download_failed");
+            for (const char* refused : { "update_signature", "update_feed_mismatch", "update_installer_mismatch",
+                                         "update_feed_invalid", "update_feed_missing", "update_outside",
+                                         "update_invalid" })
+                if (code == refused) return tr("tray_update_refused");
+            return tr("notify_update_failed_title");
         }
 
         /*
@@ -655,7 +662,7 @@ namespace pseudalis
             {
                 tray.check_requested = false;
                 if (state == "up_to_date") notify(L"Pseudalis", tr("notify_uptodate"));
-                else if (state == "error") notify(L"Pseudalis", update_error_text(up), true);
+                else if (state == "error") notify(tr("update_title"), update_error_text(up), true);
             }
             check_setup_result();
             set_icon(ready ? 2 : 0);
@@ -895,9 +902,7 @@ namespace pseudalis
             if (on && up["state"].as_string() == "error")
             {
                 // The error of the last check or of the last download, under the command.
-                std::wstring why = update_error_text(up);
-                if (why.size() > 160) why = why.substr(0, 159) + L"\x2026";
-                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, menu_label(why).c_str());
+                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, menu_label(update_error_text(up)).c_str());
             }
             if (on && up["state"].as_string() == "ready")
                 AppendMenuW(m, MF_STRING, CMD_INSTALL_UPDATE,

@@ -50,7 +50,10 @@
     name), and the civility, sex and nationality of a person from their labels and cues.
     Regular expressions given with --patterns add what is specific to an organisation, and
     the terms given with --terms, the name of a project or of a contract for instance, are
-    replaced with their type before any other reading of the text.
+    replaced with their type before any other reading of the text. Each value found carries
+    a confidence: --threshold leaves readable the values that the recognizers read with
+    less, so that fewer words are replaced by mistake and more personal values stay in
+    clear, while the values of the rules keep their own confidence.
     And two learned recognizers, trained here on synthetic data, find the names, places,
     addresses and organisations that the rules miss:
 
@@ -1527,6 +1530,9 @@ int main(int argc, char** argv)
             "keep", "File of terms never replaced (the organisation's own name, public figures), one per line.", 1);
         parser.add_option("patterns", "File of regular expressions, one \"TYPE<tab>regex[<tab>options]\" per line; "
                           "options: luhn, iban, icase, group=N, confidence=X.", 1);
+        parser.add_option("threshold", "Confidence, from 0 to 1, that a value read by the recognizers needs to be "
+                          "replaced, which raises their own: a value they read with less stays readable, while the "
+                          "values of the rules keep their confidence. Default: 0.", 1);
 #if !ANONYMIZER_ESSENTIALS_ONLY
         parser.add_option("tagger", "Sequence tagger model (train-tagger) used with the rules, in place of the one "
                           "compiled into the program.", 1);
@@ -1609,10 +1615,10 @@ int main(int argc, char** argv)
         parser.parse(argc, argv);
 #if ANONYMIZER_ESSENTIALS_ONLY
         const char* single[] = { "key", "passphrase-env", "context", "types", "except", "names", "terms", "keep",
-                                 "patterns", "dates", "date-order", "out-dir" };
+                                 "patterns", "threshold", "dates", "date-order", "out-dir" };
 #else
         const char* single[] = { "key", "passphrase-env", "context", "types", "except", "names", "terms", "keep",
-                                 "patterns",
+                                 "patterns", "threshold",
                                  "tagger", "model", "min-confidence", "second-min-confidence", "leading", "dates",
                                  "date-order",
                                  "out-dir", "out", "dev",
@@ -1700,6 +1706,12 @@ int main(int argc, char** argv)
         dopt.date_order = order;
         dopt.profile_urls_only = !parser.option("all-urls");
         dopt.public_bodies = !parser.option("no-public-bodies");
+        dopt.min_confidence = get_option(parser, "threshold", 0.0);
+        if (!(dopt.min_confidence >= 0 && dopt.min_confidence <= 1))
+        {
+            cerr << "--threshold takes a confidence from 0 to 1.\n";
+            return 1;
+        }
         try
         {
             if (parser.option("types")) dopt.types = read_types(parser.option("types").argument(), "types");

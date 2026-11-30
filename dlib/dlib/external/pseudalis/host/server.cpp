@@ -955,11 +955,19 @@ namespace pseudalis
             }
             send_json(res, 200, json::object());
         });
-        srv.Get("/v1/settings", [s, admin](const httplib::Request& req, httplib::Response& res) {
+        // The settings, with the levels the sensitivity takes.
+        auto settings_json = [](const host_settings& st) {
+            json j = st.to_json();
+            json levels = json::array();
+            for (int level : min_confidence_levels()) levels.push_back(level);
+            j["min_confidence_levels"] = levels;
+            return j;
+        };
+        srv.Get("/v1/settings", [s, admin, settings_json](const httplib::Request& req, httplib::Response& res) {
             if (!admin(req, res)) return;
-            send_json(res, 200, s->settings().get().to_json());
+            send_json(res, 200, settings_json(s->settings().get()));
         });
-        srv.Put("/v1/settings", [s, admin](const httplib::Request& req, httplib::Response& res) {
+        srv.Put("/v1/settings", [s, admin, settings_json](const httplib::Request& req, httplib::Response& res) {
             if (!admin(req, res)) return;
             json parsed;
             if (!parse_body(req, res, parsed)) return;
@@ -1020,6 +1028,16 @@ namespace pseudalis
                     return;
                 }
             }
+            // The sensitivity takes one of its levels.
+            if (body.contains("min_confidence") &&
+                !(body["min_confidence"].is_integer() && valid_min_confidence(body["min_confidence"].as_int(0))))
+            {
+                user_error e;
+                e.set("the setting min_confidence takes one of the levels of the sensitivity", "settings_value")
+                    .arg("field", "min_confidence");
+                send_error(res, 400, e);
+                return;
+            }
             for (const char* flag : { "tags", "check_updates", "trust_authority" })
                 if (body.contains(flag) && !body[flag].is_bool())
                 {
@@ -1062,10 +1080,17 @@ namespace pseudalis
                                  after.date_order != before.date_order || after.proxy != before.proxy ||
                                  after.feed_url != before.feed_url;
             s->albireo().set_enabled(after.albireo != "off");
+            // The engine takes a new sensitivity at once.
+            if (after.min_confidence != before.min_confidence)
+            {
+                std::string me;
+                if (!s->apply_min_confidence(after.min_confidence, me))
+                    log_error("settings: the engine refuses the sensitivity: " + me);
+            }
             // Fewer days or less space: the originals beyond them go now, in the background.
             if (after.removed_days != before.removed_days || after.history_mb != before.history_mb)
                 s->request_cleanup();
-            json j = after.to_json();
+            json j = settings_json(after);
             j["restart"] = restart;
             send_json(res, 200, j);
             if (restart)
