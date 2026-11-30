@@ -1703,10 +1703,14 @@ namespace
         /*
             The same block with its products in whole numbers over the 8-bit forms of their rows
             (tt::gguf_quantize_rows()): the normalized state before the attention and before the
-            feed-forward block, the outputs of the attention, and the gated values.  Its queries
+            feed-forward block, the outputs of the attention, and the gated values.  Each product
             against the same whole numbers multiplied on the processor from the form the device
-            wrote, its output against the one of the floats, and its launches replayed as two
-            graphs against the launches themselves.
+            wrote; the queries and the feed-forward block from the same state against those of the
+            floats; and the launches of the block replayed as two graphs against the launches
+            themselves.  The output of the whole block is only reported against the one of the
+            floats: the key of the token outweighs those of the pages by two orders of magnitude
+            here, and the rounding of its queries to 8 bits may move the weights of the attention
+            between them far beyond the rounding itself.
         */
         dlib::resizable_tensor form(1, static_cast<long>(gb::quantized_floats(std::max(d, std::max(qd, df)))));
         const std::vector<step> whole_numbers = {
@@ -1726,34 +1730,81 @@ namespace
             { "ffn_down    Q4_K 2560x9728", [&]() {
                 dlib::tt::gguf_matvec(tmp, gate, w_down, gb::q4_K, d, df, gb::row_bytes(gb::q4_K, df), &form); } }
         };
+        // The largest gap between two rows of values, and the largest magnitude of the second one.
+        auto gap = [](const std::vector<float>& a, const std::vector<float>& b, float& size) {
+            float apart = 0;
+            size = 1e-6f;
+            for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+            {
+                apart = std::max(apart, std::abs(a[i] - b[i]));
+                size = std::max(size, std::abs(b[i]));
+            }
+            return apart;
+        };
+        // The product of the processor in whole numbers over the form the device wrote.
+        auto processor_product = [&](const dlib::tensor& weights, long rows, long cols) {
+            dlib::resizable_tensor want(1, rows);
+            dlib::cpu::gguf_matvec_quantized(want, form, weights, gb::q4_K, rows, cols, gb::row_bytes(gb::q4_K, cols));
+            return values(want);
+        };
+        float size_q = 0, size_o = 0, size_g = 0, size_d = 0, size_f = 0, size_c = 0, size_b = 0;
+        // The queries, from the hidden state the block was given.
         restart();
         whole_numbers[1].run();
         whole_numbers[2].run();
+        const float apart_q = gap(values(q), processor_product(wq, qd, d), size_q);
+        expect(apart_q <= 1e-5f * size_q,
+            "the queries in whole numbers equal those the processor takes from the same numbers");
+        const float apart_floats = gap(values(q), q_ref, size_q);
+        expect(apart_floats <= 0.05f * size_q, "the queries in whole numbers stay close to those of the floats");
+        // The output of the attention.
+        for (size_t i = 3; i <= 7; ++i) whole_numbers[i].run();
+        const float apart_o = gap(values(tmp), processor_product(wo, d, qd), size_o);
+        expect(apart_o <= 1e-5f * size_o,
+            "the output of the attention in whole numbers equals the one the processor takes from the same numbers");
+        /*
+            The feed-forward block from the state the floats leave after the attention, in floats
+            then in whole numbers: the gated values and the output against the processor on the
+            same numbers, and the output against the one of the floats.
+        */
+        restart();
+        for (size_t i = 1; i <= 6; ++i) launches[i].run();
+        const std::vector<float> state = values(xn);
+        launches[7].run();
+        launches[8].run();
+        const std::vector<float> ffn_floats = values(tmp);
+        std::memcpy(xn.host_write_only(), state.data(), sizeof(float) * state.size());
+        whole_numbers[9].run();
+        whole_numbers[10].run();
         {
-            dlib::resizable_tensor want(1, qd);
-            dlib::cpu::gguf_matvec_quantized(want, form, wq, gb::q4_K, qd, d, rb_d);
-            float apart_q = 0, size_q = 1e-6f, apart_floats = 0;
-            for (long i = 0; i < qd; ++i)
-            {
-                apart_q = std::max(apart_q, std::abs(q.host()[i] - want.host()[i]));
-                apart_floats = std::max(apart_floats, std::abs(q.host()[i] - q_ref[static_cast<size_t>(i)]));
-                size_q = std::max(size_q, std::abs(want.host()[i]));
-            }
-            expect(apart_q <= 1e-5f * size_q,
-                "the queries in whole numbers equal those the processor takes from the same numbers");
-            expect(apart_floats <= 0.05f * size_q, "the queries in whole numbers stay close to those of the floats");
+            const std::vector<float> g = processor_product(w_gate, df, d), u = processor_product(w_up, df, d);
+            std::vector<float> want(g.size());
+            for (size_t i = 0; i < g.size(); ++i) want[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
+            const float apart_g = gap(values(gate), want, size_g);
+            expect(apart_g <= 1e-4f * size_g,
+                "the gated values in whole numbers equal those the processor takes from the same numbers");
         }
+        whole_numbers[11].run();
+        whole_numbers[12].run();
+        const std::vector<float> ffn_integer = values(tmp);
+        const float apart_d = gap(ffn_integer, processor_product(w_down, d, df), size_d);
+        expect(apart_d <= 1e-5f * size_d,
+            "the output of the feed-forward block in whole numbers equals the one the processor takes from the same "
+            "numbers");
+        const float apart_f = gap(ffn_integer, ffn_floats, size_f);
+        expect(finite(ffn_integer) && apart_f <= 0.1f * size_f,
+            "the feed-forward block in whole numbers stays close to the one of the floats from the same state");
+        // The whole block, against the floats and replayed as graphs.
         const std::vector<float> integer_block = block([&]() {
             for (const step& s : whole_numbers) s.run();
         });
-        float block_apart = 0, block_size = 1e-6f;
-        for (size_t i = 0; i < one_by_one.size(); ++i)
-        {
-            block_apart = std::max(block_apart, std::abs(integer_block[i] - one_by_one[i]));
-            block_size = std::max(block_size, std::abs(one_by_one[i]));
-        }
-        expect(finite(integer_block) && block_apart <= 0.1f * block_size,
-            "the output of the block in whole numbers stays close to the one of the floats");
+        const std::vector<float> integer_context = values(ctx);
+        (void)block([&]() {
+            for (const step& s : launches) s.run();
+        });
+        const float apart_c = gap(integer_context, values(ctx), size_c);
+        const float block_apart = gap(integer_block, one_by_one, size_b);
+        expect(finite(integer_block), "the output of the block in whole numbers is made of numbers");
         auto around_integer = [&]() {
             graphs.run(3, 1, [&]() {
                 for (size_t i = 0; i < 5; ++i) whole_numbers[i].run();
@@ -1765,8 +1816,10 @@ namespace
         };
         expect(same(block(around_integer), integer_block) && same(block(around_integer), integer_block),
             "the block in whole numbers replayed as two graphs equals its launches one by one");
-        std::printf("  dense block in whole numbers: its output within %.2g of the one of the floats\n",
-            static_cast<double>(block_apart / block_size));
+        std::printf("  dense block in whole numbers: its queries within %.2g of those of the floats, its feed-forward "
+            "block within %.2g from the same state; the whole block within %.2g, its attention within %.2g\n",
+            static_cast<double>(apart_floats / size_q), static_cast<double>(apart_f / size_f),
+            static_cast<double>(block_apart / size_b), static_cast<double>(apart_c / size_c));
         wait_device();
         for (size_t i : { size_t(1), size_t(2), size_t(7), size_t(10), size_t(12) })
         {

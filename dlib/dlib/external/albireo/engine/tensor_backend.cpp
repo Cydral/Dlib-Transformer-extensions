@@ -2839,9 +2839,10 @@ namespace albireo
             way lets launch_settle_tokens tokens go by, then keeps the median of
             launch_timed_tokens samples.  The products come first: in whole numbers, then in
             floats, the faster ones staying.  The launches follow: replayed as graphs, which the
-            products were timed with, then one by one.  A way must take less than
-            launch_graph_gain of the time of the other to be kept, the floats and the launches
-            one by one being the ways that need no proof.
+            products were timed with, then one by one.  The products in whole numbers must take
+            less than launch_graph_gain of the time of the floats to be kept, and the launches one
+            by one less than launch_graph_gain of the time of the graphs: the floats and the graphs
+            are the ways that need no proof, the graphs sparing the launches of every operation.
         */
         void token_done()
         {
@@ -2908,7 +2909,7 @@ namespace albireo
                 direct_seconds_ = median;
                 compared_launches_ = true;
                 graphs_settled_ = true;
-                way_.graphs = graph_seconds_ < launch_graph_gain * direct_seconds_;
+                way_.graphs = !(direct_seconds_ < launch_graph_gain * graph_seconds_);
                 if (!way_.graphs) graphs_.enable(false);
                 conclude();
                 break;
