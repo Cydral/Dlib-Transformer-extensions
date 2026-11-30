@@ -6,11 +6,15 @@
 // checks against the version it publishes.
 
 #include <winver.h>
+#include "@TRAINING_SOURCE_DIR@/windows/resource.h"
 #include "@TRAINING_SOURCE_DIR@/common/version.h"
 
 LANGUAGE 0, 0
 
 1 24 "@TRAINING_SOURCE_DIR@/windows/setup.manifest"
+
+IDI_APP ICON "@TRAINING_SOURCE_DIR@/resources/albireo-training.ico"
+
 PAYLOAD RCDATA "@TRAINING_PAYLOAD@"
 
 VS_VERSION_INFO VERSIONINFO

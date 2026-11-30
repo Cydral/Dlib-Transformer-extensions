@@ -4,9 +4,13 @@
 // worker and the collector), with the version of common/version.h.
 
 #include <winver.h>
+#include "@TRAINING_SOURCE_DIR@/windows/resource.h"
 #include "@TRAINING_SOURCE_DIR@/common/version.h"
 
 LANGUAGE 0, 0
+
+IDI_APP ICON "@TRAINING_SOURCE_DIR@/resources/albireo-training.ico"
+
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION ALBIREO_TRAINING_VERSION_MAJOR, ALBIREO_TRAINING_VERSION_MINOR, ALBIREO_TRAINING_VERSION_PATCH, 0

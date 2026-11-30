@@ -5,11 +5,20 @@
 // checks against the version it publishes.
 
 #include <winver.h>
+#include "@TRAINING_SOURCE_DIR@/windows/resource.h"
 #include "@TRAINING_SOURCE_DIR@/common/version.h"
 
 LANGUAGE 0, 0
 
 1 24 "@TRAINING_SOURCE_DIR@/windows/tray.manifest"
+
+IDI_APP ICON "@TRAINING_SOURCE_DIR@/resources/albireo-training.ico"
+IDI_TRAY ICON "@TRAINING_SOURCE_DIR@/resources/tray.ico"
+IDI_TRAY_BUSY ICON "@TRAINING_SOURCE_DIR@/resources/tray-busy.ico"
+IDI_TRAY_OFF ICON "@TRAINING_SOURCE_DIR@/resources/tray-off.ico"
+IDI_TRAY_UPDATE ICON "@TRAINING_SOURCE_DIR@/resources/tray-update.ico"
+IDB_MARK RCDATA "@TRAINING_SOURCE_DIR@/resources/mark.png"
+
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION ALBIREO_TRAINING_VERSION_MAJOR, ALBIREO_TRAINING_VERSION_MINOR, ALBIREO_TRAINING_VERSION_PATCH, 0

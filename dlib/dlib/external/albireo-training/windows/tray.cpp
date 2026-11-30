@@ -35,6 +35,7 @@
 #include <commctrl.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <windowsx.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <array>
@@ -50,7 +51,13 @@
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
+#include "../../albireo/windows/ui.h"
+
+// windows/ui_language.cpp: the language this window shows, which the shared layer of interface reads.
+namespace albireo { void set_ui_language(const std::string& code); }
+
 #include "../common/version.h"
+#include "resource.h"
 #include "service_pipe.h"
 #include "../core/channel.h"
 #include "../core/grant.h"
@@ -87,6 +94,13 @@ namespace
         }
     }
 
+    // The code of that language, which the shared layer of interface reads to write numbers and sizes.
+    std::string language_code()
+    {
+        static const char* codes[] = {"en", "fr", "de", "it", "es"};
+        return codes[language()];
+    }
+
     std::wstring tr(const std::string& key)
     {
         static const std::map<std::string, std::array<const char*, 5>> texts = {
@@ -102,6 +116,66 @@ namespace
                                "Espacio de trabajo"}},
             {"tab_resources", {"Resources", "Ressources", "Ressourcen", "Risorse", "Recursos"}},
             {"tab_role", {"Role", "R\xC3\xB4le", "Rolle", "Ruolo", "Rol"}},
+            {"note_state", {"The two roles of this computer, and what the service does with them.",
+                         "Les deux r\xC3\xB4les de cet ordinateur et ce que le service en fait.",
+                         "Die beiden Rollen dieses Rechners und was der Dienst damit macht.",
+                         "I due ruoli di questo computer e che cosa ne fa il servizio.",
+                         "Los dos papeles de este ordenador y lo que el servicio hace con ellos."}},
+            {"note_workspace", {"Where the component writes, and how much room it takes there.",
+                             "O\xC3\xB9 le composant \xC3\xA9" "crit, et la place qu'il y prend.",
+                             "Wohin die Komponente schreibt und wie viel Platz sie dort nimmt.",
+                             "Dove il componente scrive e quanto spazio vi occupa.",
+                             "D\xC3\xB3nde escribe el componente y cu\xC3\xA1nto espacio ocupa."}},
+            {"note_resources", {"What the sensors of this computer report to the service.",
+                             "Ce que les capteurs de cet ordinateur rapportent au service.",
+                             "Was die Sensoren dieses Rechners dem Dienst melden.",
+                             "Quello che i sensori di questo computer riferiscono al servizio.",
+                             "Lo que los sensores de este ordenador informan al servicio."}},
+            {"note_data", {"What this computer accepts to read, and what it lets out of it.",
+                        "Ce que cet ordinateur accepte de lire, et ce qu'il en laisse sortir.",
+                        "Was dieser Rechner zu lesen annimmt und was er davon herausl\xC3\xA4sst.",
+                        "Quello che questo computer accetta di leggere e che cosa ne lascia uscire.",
+                        "Lo que este ordenador acepta leer y lo que deja salir de ello."}},
+            {"note_master", {"The dialogues your teachers write, then the session that distills them.",
+                          "Les dialogues que vos enseignants \xC3\xA9" "crivent, puis la session qui les distille.",
+                          "Die Dialoge, die Ihre Lehrer schreiben, dann die Sitzung, die sie destilliert.",
+                          "I dialoghi che i vostri insegnanti scrivono, poi la sessione che li distilla.",
+                          "Los di\xC3\xA1logos que escriben sus maestros, y la sesi\xC3\xB3n que los destila."}},
+            {"note_student", {"The session this computer trains for, and the corpus it brings to it.",
+                           "La session pour laquelle cet ordinateur entra\xC3\xAEne, et le corpus qu'il y apporte.",
+                           "Die Sitzung, f\xC3\xBCr die dieser Rechner trainiert, und das Korpus, das er mitbringt.",
+                           "La sessione per cui questo computer allena e il corpus che vi porta.",
+                           "La sesi\xC3\xB3n para la que entrena este ordenador y el corpus que aporta."}},
+            {"note_observation", {"What the session does now, and what it has done since its first iteration.",
+                               "Ce que la session fait en ce moment, et ce qu'elle a fait depuis sa "
+                                   "premi\xC3\xA8re it\xC3\xA9ration.",
+                               "Was die Sitzung gerade tut und was sie seit ihrer ersten Iteration getan hat.",
+                               "Che cosa fa la sessione adesso e che cosa ha fatto dalla sua prima iterazione.",
+                               "Lo que la sesi\xC3\xB3n hace ahora y lo que ha hecho desde su primera "
+                                   "iteraci\xC3\xB3n."}},
+            {"note_settings", {"The relay this computer talks to, and the grant of its operator.",
+                            "Le relais auquel cet ordinateur parle, et l'autorisation de son op\xC3\xA9rateur.",
+                            "Das Relais, mit dem dieser Rechner spricht, und die Berechtigung seines Betreibers.",
+                            "Il relais con cui questo computer parla e l'autorizzazione del suo operatore.",
+                            "El relevo con el que habla este ordenador y la autorizaci\xC3\xB3n de su operador."}},
+            {"role_master", {"Master", "Ma\xC3\xAEtre", "Meister", "Maestro", "Maestro"}},
+            {"role_student", {"Student", "\xC3\x89l\xC3\xA8ve", "Sch\xC3\xBCler", "Allievo", "Alumno"}},
+            {"field_session", {"Session", "Session", "Sitzung", "Sessione", "Sesi\xC3\xB3n"}},
+            {"field_visibility", {"Visibility", "Visibilit\xC3\xA9", "Sichtbarkeit", "Visibilit\xC3\xA0",
+                               "Visibilidad"}},
+            {"field_objective", {"Objective", "Objectif", "Ziel", "Obiettivo", "Objetivo"}},
+            {"field_iteration", {"Iteration", "It\xC3\xA9ration", "Iteration", "Iterazione", "Iteraci\xC3\xB3n"}},
+            {"field_students", {"Students", "\xC3\x89l\xC3\xA8ves", "Sch\xC3\xBCler", "Allievi", "Alumnos"}},
+            {"field_architecture", {"Architecture", "Architecture", "Architektur", "Architettura", "Arquitectura"}},
+            {"field_documents", {"Documents", "Documents", "Dokumente", "Documenti", "Documentos"}},
+            {"field_share", {"Share received", "Part re\xC3\xA7ue", "Erhaltener Anteil", "Parte ricevuta",
+                          "Parte recibida"}},
+            {"field_frozen", {"Policy frozen", "Politique fig\xC3\xA9" "e", "Richtlinie eingefroren",
+                           "Politica congelata", "Pol\xC3\xADtica congelada"}},
+            {"field_last_error", {"Last error", "Derni\xC3\xA8re erreur", "Letzter Fehler", "Ultimo errore",
+                               "\xC3\x9Altimo error"}},
+            {"compute_state", {"Computation", "Calcul", "Berechnung", "Calcolo", "C\xC3\xA1lculo"}},
+            {"readings", {"Processor", "Processeur", "Prozessor", "Processore", "Procesador"}},
             {"enable", {"Turn on", "Activer", "Einschalten", "Attiva", "Activar"}},
             {"disable", {"Turn off", "D\xC3\xA9sactiver", "Ausschalten", "Disattiva", "Desactivar"}},
             {"selftest", {"Check the confinement", "V\xC3\xA9rifier le confinement", "Isolierung pr\xC3\xBC" "fen",
@@ -457,9 +531,23 @@ namespace
     // ------------------------------------------------------------------------------------------
     // The window.
 
-    HWND window = nullptr, tabs = nullptr, text = nullptr, enable_button = nullptr, disable_button = nullptr,
+    HWND window = nullptr, text = nullptr, enable_button = nullptr, disable_button = nullptr,
          selftest_button = nullptr;
     std::wstring shown;
+    // The page the rail shows, the one the pointer is over, and whether the window waits for it to leave.
+    int current_page = tab_state, hovered_page = -1;
+    bool tracking_mouse = false;
+    HBRUSH card_brush = nullptr;
+
+    const COLORREF color_page = RGB(244, 245, 247);
+    const COLORREF color_rail = RGB(238, 240, 244);
+    const COLORREF color_card = RGB(255, 255, 255);
+    const COLORREF color_edge = RGB(230, 232, 238);
+    const COLORREF color_ink = RGB(17, 24, 39);
+    const COLORREF color_dim = RGB(91, 101, 119);
+    const COLORREF color_master = RGB(255, 176, 59);
+    const COLORREF color_student = RGB(96, 165, 255);
+    const COLORREF color_good = RGB(47, 163, 96);
 
     // The fields and the buttons of the tabs of the roles: each belongs to one tab, and shows with it.
     struct field
@@ -780,7 +868,7 @@ namespace
         last_status = s;
         if (!policy_filled || (s["policy"].is_object() && sha256_hex(s["policy"].dump()) != policy_read))
             fill_policy_fields(s["policy"]);
-        const std::wstring t = tab_text(TabCtrl_GetCurSel(tabs), s);
+        const std::wstring t = tab_text(current_page, s);
         if (t != shown)
         {
             SetWindowTextW(text, t.c_str());
@@ -1126,45 +1214,325 @@ namespace
 
     // The fields and the buttons of each tab under its text, in as many rows as the width needs: the text leaves the
     // room the shown tab takes.
+    // ------------------------------------------------------------------------------------------
+    // The look of the window: a rail of pages on the left, cards on the right, painted by the window.
+
+    int sc(HWND h, int size96) { return ui::px(h, size96); }
+    int rail_width(HWND h) { return sc(h, 220); }
+
+    RECT rail_item(HWND h, int i)
+    {
+        const int top = sc(h, 78) + i * sc(h, 34);
+        RECT r = {sc(h, 10), top, rail_width(h) - sc(h, 10), top + sc(h, 30)};
+        return r;
+    }
+
+    // The page without its margins: everything of a page is placed and painted inside it.
+    RECT content_rect(HWND h)
+    {
+        RECT c = {};
+        GetClientRect(h, &c);
+        RECT r = {rail_width(h) + sc(h, 22), sc(h, 18), c.right - sc(h, 22), c.bottom - sc(h, 16)};
+        return r;
+    }
+
+    void card(HDC dc, const RECT& r, COLORREF fill, COLORREF edge, int radius96 = 10)
+    {
+        const HPEN pen = CreatePen(PS_SOLID, 1, edge);
+        const HBRUSH brush = CreateSolidBrush(fill);
+        const HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, brush);
+        const int radius = sc(window, radius96);
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+        DeleteObject(brush);
+    }
+
+    void write(HDC dc, const std::wstring& t, RECT r, COLORREF color, ui::font_kind kind, UINT flags = DT_LEFT)
+    {
+        const HGDIOBJ of = SelectObject(dc, ui::font(window, kind));
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, t.c_str(), static_cast<int>(t.size()), &r, flags | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, of);
+    }
+
+    void dot(HDC dc, int x, int y, int radius, COLORREF color)
+    {
+        const HBRUSH brush = CreateSolidBrush(color);
+        const HGDIOBJ ob = SelectObject(dc, brush);
+        const HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(brush);
+    }
+
+    // A value of the status, or a dash where the service says nothing of it.
+    std::wstring value_of(const json& o, const char* name)
+    {
+        if (!o.is_object() || !o.contains(name)) return L"\u2014";
+        const json& v = o[name];
+        if (v.is_string()) return widen(v.as_string());
+        return widen(v.dump());
+    }
+
+    void paint_rail(HDC dc, HWND h)
+    {
+        RECT c = {};
+        GetClientRect(h, &c);
+        RECT r = {0, 0, rail_width(h), c.bottom};
+        const HBRUSH brush = CreateSolidBrush(color_rail);
+        FillRect(dc, &r, brush);
+        DeleteObject(brush);
+        const HPEN pen = CreatePen(PS_SOLID, 1, RGB(226, 229, 236));
+        const HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, r.right - 1, 0, nullptr);
+        LineTo(dc, r.right - 1, c.bottom);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+
+        const int icon = sc(h, 30);
+        const HICON mark = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP),
+            IMAGE_ICON, icon, icon, LR_DEFAULTCOLOR));
+        if (mark)
+        {
+            DrawIconEx(dc, sc(h, 16), sc(h, 18), mark, icon, icon, 0, nullptr, DI_NORMAL);
+            DestroyIcon(mark);
+        }
+        RECT t = {sc(h, 56), sc(h, 18), rail_width(h) - sc(h, 8), sc(h, 36)};
+        write(dc, L"Albireo-Training", t, color_ink, ui::font_kind::bold);
+        RECT v = {sc(h, 56), sc(h, 36), rail_width(h) - sc(h, 8), sc(h, 52)};
+        write(dc, widen(ALBIREO_TRAINING_VERSION), v, color_dim, ui::font_kind::note);
+
+        static const char* names[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
+                                      "tab_student", "tab_observation", "tab_settings"};
+        for (int i = 0; i < tab_count; ++i)
+        {
+            const RECT item = rail_item(h, i);
+            if (i == current_page)
+                card(dc, item, color_card, RGB(224, 227, 234), 7);
+            else if (i == hovered_page)
+                card(dc, item, RGB(232, 235, 240), RGB(232, 235, 240), 7);
+            RECT label = {item.left + sc(h, 12), item.top, item.right - sc(h, 8), item.bottom};
+            write(dc, tr(names[i]), label, i == current_page ? color_ink : RGB(43, 50, 66),
+                i == current_page ? ui::font_kind::bold : ui::font_kind::normal, DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    // The title of the page and the line that says what it is for.
+    int paint_header(HDC dc, HWND h, const RECT& c)
+    {
+        static const char* titles[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
+                                       "tab_student", "tab_observation", "tab_settings"};
+        static const char* notes[] = {"note_state", "note_workspace", "note_resources", "note_data", "note_master",
+                                      "note_student", "note_observation", "note_settings"};
+        RECT t = {c.left, c.top, c.right, c.top + sc(h, 30)};
+        write(dc, tr(titles[current_page]), t, color_ink, ui::font_kind::title);
+        RECT n = {c.left, c.top + sc(h, 30), c.right, c.top + sc(h, 50)};
+        write(dc, tr(notes[current_page]), n, color_dim, ui::font_kind::note);
+        return c.top + sc(h, 62);
+    }
+
+    // One line of a card: its name on the left, its value on the right.
+    void card_line(HDC dc, HWND h, const RECT& box, int row, const std::wstring& name, const std::wstring& value)
+    {
+        const int top = box.top + sc(h, 44) + row * sc(h, 22);
+        RECT k = {box.left + sc(h, 14), top, box.left + (box.right - box.left) / 2, top + sc(h, 20)};
+        RECT v = {k.right, top, box.right - sc(h, 14), top + sc(h, 20)};
+        write(dc, name, k, color_dim, ui::font_kind::note, DT_SINGLELINE | DT_VCENTER);
+        write(dc, value, v, color_ink, ui::font_kind::normal, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    }
+
+    void paint_role_card(HDC dc, HWND h, const RECT& box, bool master, const json& s)
+    {
+        card(dc, box, color_card, color_edge);
+        dot(dc, box.left + sc(h, 20), box.top + sc(h, 22), sc(h, 5), master ? color_master : color_student);
+        RECT t = {box.left + sc(h, 32), box.top + sc(h, 12), box.right - sc(h, 14), box.top + sc(h, 34)};
+        write(dc, tr(master ? "role_master" : "role_student"), t, color_ink, ui::font_kind::subtitle);
+        const json& roles = s["roles"];
+        const json& role = roles.is_object() ? (master ? roles["master"] : roles["student"]) : json();
+        if (!role.is_object())
+        {
+            RECT e = {box.left + sc(h, 14), box.top + sc(h, 46), box.right - sc(h, 14), box.bottom - sc(h, 12)};
+            write(dc, tr(master ? "no_master" : "no_student"), e, color_dim, ui::font_kind::normal, DT_WORDBREAK);
+            return;
+        }
+        if (master)
+        {
+            card_line(dc, h, box, 0, tr("field_session"), value_of(role, "title"));
+            card_line(dc, h, box, 1, tr("field_visibility"), value_of(role, "kind"));
+            card_line(dc, h, box, 2, tr("field_objective"), value_of(role, "objective"));
+            card_line(dc, h, box, 3, tr("field_iteration"), value_of(role, "rounds") + L" / " +
+                value_of(role, "rounds_planned"));
+            card_line(dc, h, box, 4, tr("field_students"), value_of(role, "members"));
+            card_line(dc, h, box, 5, tr("field_architecture"), value_of(role, "architecture"));
+        }
+        else
+        {
+            card_line(dc, h, box, 0, tr("field_session"), value_of(role, "session"));
+            card_line(dc, h, box, 1, tr("field_iteration"), value_of(role, "round"));
+            card_line(dc, h, box, 2, tr("field_documents"), value_of(role, "documents"));
+            card_line(dc, h, box, 3, tr("field_share"), value_of(role, "data_bytes"));
+            card_line(dc, h, box, 4, tr("field_frozen"), value_of(role, "frozen_policy"));
+            card_line(dc, h, box, 5, tr("field_last_error"), value_of(role, "last_error"));
+        }
+    }
+
+    void paint_state_page(HDC dc, HWND h, const RECT& c, int top)
+    {
+        const json& s = last_status;
+        if (!s.is_object() || !s.contains("compute"))
+        {
+            RECT box = {c.left, top, c.right, top + sc(h, 70)};
+            card(dc, box, color_card, color_edge);
+            RECT t = {box.left + sc(h, 14), box.top + sc(h, 14), box.right - sc(h, 14), box.bottom};
+            write(dc, tr("no_service"), t, color_dim, ui::font_kind::normal, DT_WORDBREAK);
+            return;
+        }
+        const int gap = sc(h, 14), half = (c.right - c.left - gap) / 2, tall = sc(h, 196);
+        RECT left = {c.left, top, c.left + half, top + tall};
+        RECT right = {c.left + half + gap, top, c.right, top + tall};
+        paint_role_card(dc, h, left, true, s);
+        paint_role_card(dc, h, right, false, s);
+
+        const int row = top + tall + gap, small = sc(h, 92), third = (c.right - c.left - 2 * gap) / 3;
+        const json& r = s["readings"];
+        for (int i = 0; i < 3; ++i)
+        {
+            RECT box = {c.left + i * (third + gap), row, c.left + i * (third + gap) + third, row + small};
+            card(dc, box, color_card, color_edge);
+            RECT k = {box.left + sc(h, 14), box.top + sc(h, 12), box.right - sc(h, 14), box.top + sc(h, 28)};
+            RECT v = {box.left + sc(h, 14), box.top + sc(h, 30), box.right - sc(h, 14), box.top + sc(h, 58)};
+            RECT n = {box.left + sc(h, 14), box.top + sc(h, 60), box.right - sc(h, 14), box.bottom - sc(h, 8)};
+            if (i == 0)
+            {
+                write(dc, tr("tab_workspace"), k, color_dim, ui::font_kind::note);
+                write(dc, widen(ui::format_size(static_cast<unsigned long long>(
+                    std::max(0.0, s["budget"].as_double())))), v, color_ink, ui::font_kind::subtitle);
+                write(dc, tr("reserve") + L" " + widen(ui::format_size(static_cast<unsigned long long>(
+                    std::max(0.0, s["reserve"].as_double())))), n, color_dim, ui::font_kind::note);
+            }
+            else if (i == 1)
+            {
+                write(dc, tr("compute_state"), k, color_dim, ui::font_kind::note);
+                const bool on = s["compute"].as_bool();
+                write(dc, on ? tr("computing") : (s["enabled"].as_bool() ? tr("paused") : tr("disabled")), v,
+                    on ? color_good : color_ink, ui::font_kind::subtitle);
+                std::wstring why;
+                const json& reasons = s["reasons"];
+                for (const json& x : reasons.elements())
+                    why += (why.empty() ? L"" : L", ") + tr(x.as_string());
+                write(dc, why.empty() ? tr("cap") + L" " + std::to_wstring(s["cpu_cap"].as_int()) + L" %" : why, n,
+                    color_dim, ui::font_kind::note);
+            }
+            else
+            {
+                write(dc, tr("readings"), k, color_dim, ui::font_kind::note);
+                write(dc, number(r["cpu_celsius"].as_double(-1), "C"), v, color_ink, ui::font_kind::subtitle);
+                write(dc, L"GPU " + number(r["gpu_celsius"].as_double(-1), "C") + L"   " + tr("memory") + L" " +
+                    number(r["memory_available"].as_double(-1) * 100, "%"), n, color_dim, ui::font_kind::note);
+            }
+        }
+    }
+
+    void paint_window(HDC dc, HWND h)
+    {
+        RECT c = {};
+        GetClientRect(h, &c);
+        RECT page = {rail_width(h), 0, c.right, c.bottom};
+        const HBRUSH brush = CreateSolidBrush(color_page);
+        FillRect(dc, &page, brush);
+        DeleteObject(brush);
+        paint_rail(dc, h);
+        const RECT area = content_rect(h);
+        const int top = paint_header(dc, h, area);
+        if (current_page == tab_state)
+            paint_state_page(dc, h, area, top);
+        else
+        {
+            // The pages that keep their text and their fields: one card holds them.
+            RECT box = {area.left, top, area.right, area.bottom};
+            card(dc, box, color_card, color_edge);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Where everything goes.
+
     void layout(int w, int hh)
     {
-        MoveWindow(tabs, 8, 8, w - 16, hh - 56, TRUE);
-        RECT r = {8, 8, w - 8, hh - 48};
-        TabCtrl_AdjustRect(tabs, FALSE, &r);
-        const int width = std::max(1, static_cast<int>(r.right - r.left));
-        const int per_row = std::max(1, width / 180), buttons_per_row = std::max(1, width / 160);
-        std::map<int, int> field_count, button_count;
+        const HWND h = window;
+        if (!h) return;
+        (void)w;
+        (void)hh;
+        const RECT c = content_rect(h);
+        const int top = c.top + sc(h, 62), pad = sc(h, 12);
+        const bool state = current_page == tab_state;
+        ShowWindow(text, state ? SW_HIDE : SW_SHOW);
+        for (HWND b : {enable_button, disable_button, selftest_button})
+            ShowWindow(b, state ? SW_SHOW : SW_HIDE);
+        const WPARAM normal = reinterpret_cast<WPARAM>(ui::font(h, ui::font_kind::normal));
+        const WPARAM note = reinterpret_cast<WPARAM>(ui::font(h, ui::font_kind::note));
+        const WPARAM mono = reinterpret_cast<WPARAM>(ui::font(h, ui::font_kind::mono));
+        SendMessageW(text, WM_SETFONT, mono, TRUE);
+        if (state)
+        {
+            const int bw = sc(h, 150), bh = sc(h, 32), bottom = c.bottom - bh;
+            ui::place(enable_button, c.left, bottom, bw, bh);
+            ui::place(disable_button, c.left + bw + sc(h, 8), bottom, bw, bh);
+            ui::place(selftest_button, c.left + 2 * (bw + sc(h, 8)), bottom, sc(h, 190), bh);
+            return;
+        }
+        int fields_here = 0, actions_here = 0;
         for (const field& f : fields)
-            ++field_count[f.tab];
+            if (f.tab == current_page) ++fields_here;
         for (const action& a : actions)
-            ++button_count[a.tab];
-        const auto rows = [](int n, int per) { return (n + per - 1) / per; };
-        const auto form = [&](int tab) {
-            const int n = field_count[tab], b = button_count[tab];
-            return rows(n, per_row) * 44 + rows(b, buttons_per_row) * 30 + (n + b > 0 ? 6 : 0);
-        };
-        MoveWindow(text, r.left, r.top, width, std::max(40, static_cast<int>(r.bottom - r.top) -
-            form(TabCtrl_GetCurSel(tabs))), TRUE);
-        std::map<int, int> placed;
+            if (a.tab == current_page) ++actions_here;
+        const int inner = c.right - c.left - 2 * pad;
+        const int columns = std::max(1, std::min(3, inner / sc(h, 230)));
+        const int cell = inner / columns;
+        const int field_rows = (fields_here + columns - 1) / columns;
+        const int action_rows = actions_here > 0 ? 1 : 0;
+        const int form = field_rows * sc(h, 50) + action_rows * sc(h, 40) + (fields_here + actions_here ? pad : 0);
+        ui::place(text, c.left + pad, top + pad, inner,
+            std::max<int>(sc(h, 60), static_cast<int>(c.bottom - top - 2 * pad - form)));
+        int k = 0;
         for (field& f : fields)
         {
-            const int k = placed[f.tab]++;
-            const int cell = width / std::max(1, std::min(field_count[f.tab], per_row));
-            const int top = r.bottom - form(f.tab) + 4 + (k / per_row) * 44;
-            const int x = r.left + (k % per_row) * cell;
-            MoveWindow(f.caption, x, top, cell - 8, 16, TRUE);
-            MoveWindow(f.edit, x, top + 16, cell - 8, 22, TRUE);
+            if (f.tab != current_page) continue;
+            const int x = c.left + pad + (k % columns) * cell;
+            const int y = c.bottom - pad - form + (k / columns) * sc(h, 50);
+            SendMessageW(f.caption, WM_SETFONT, note, TRUE);
+            SendMessageW(f.edit, WM_SETFONT, normal, TRUE);
+            ui::place(f.caption, x, y, cell - sc(h, 10), sc(h, 16));
+            ui::place(f.edit, x, y + sc(h, 18), cell - sc(h, 10), sc(h, 26));
+            ++k;
         }
-        std::map<int, int> pressed;
+        int b = 0;
         for (action& a : actions)
         {
-            const int k = pressed[a.tab]++;
-            const int top = r.bottom - rows(button_count[a.tab], buttons_per_row) * 30 + (k / buttons_per_row) * 30;
-            MoveWindow(a.button, r.left + (k % buttons_per_row) * 160, top, 154, 26, TRUE);
+            if (a.tab != current_page) continue;
+            const int bw = sc(h, 150);
+            SendMessageW(a.button, WM_SETFONT, normal, TRUE);
+            ui::place(a.button, c.left + pad + b * (bw + sc(h, 8)), c.bottom - pad - sc(h, 32), bw, sc(h, 32));
+            ++b;
         }
-        MoveWindow(enable_button, 8, hh - 40, 120, 30, TRUE);
-        MoveWindow(disable_button, 136, hh - 40, 120, 30, TRUE);
-        MoveWindow(selftest_button, 264, hh - 40, 200, 30, TRUE);
+    }
+
+    void select_page(HWND h, int which)
+    {
+        if (which < 0 || which >= tab_count || which == current_page) return;
+        current_page = which;
+        show_tab_controls(current_page);
+        RECT c = {};
+        GetClientRect(h, &c);
+        layout(c.right, c.bottom);
+        if (current_page == tab_data) policy_filled = false;
+        shown.clear();
+        InvalidateRect(h, nullptr, FALSE);
+        refresh();
     }
 
     LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -1173,73 +1541,108 @@ namespace
         {
             case WM_CREATE:
             {
-                tabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 0, 0, h,
-                    reinterpret_cast<HMENU>(id_tab), nullptr, nullptr);
-                const char* names[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
-                                       "tab_student", "tab_observation", "tab_settings"};
-                for (int i = 0; i < tab_count; ++i)
-                {
-                    std::wstring n = tr(names[i]);
-                    TCITEMW item = {};
-                    item.mask = TCIF_TEXT;
-                    item.pszText = &n[0];
-                    SendMessageW(tabs, TCM_INSERTITEMW, i, reinterpret_cast<LPARAM>(&item));
-                }
-                text = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                text = CreateWindowExW(0, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY, 0, 0, 0, 0, h,
                     reinterpret_cast<HMENU>(id_text), nullptr, nullptr);
-                enable_button = CreateWindowExW(0, L"BUTTON", tr("enable").c_str(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
-                    h, reinterpret_cast<HMENU>(id_enable), nullptr, nullptr);
-                disable_button = CreateWindowExW(0, L"BUTTON", tr("disable").c_str(), WS_CHILD | WS_VISIBLE, 0, 0, 0,
-                    0, h, reinterpret_cast<HMENU>(id_disable), nullptr, nullptr);
-                selftest_button = CreateWindowExW(0, L"BUTTON", tr("selftest").c_str(), WS_CHILD | WS_VISIBLE, 0, 0,
-                    0, 0, h, reinterpret_cast<HMENU>(id_selftest), nullptr, nullptr);
-                for (HWND c : {tabs, text, enable_button, disable_button, selftest_button})
-                    SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+                enable_button = ui::button(h, tr("enable"), id_enable);
+                disable_button = ui::button(h, tr("disable"), id_disable);
+                selftest_button = ui::button(h, tr("selftest"), id_selftest);
                 for (size_t i = 0; i < fields.size(); ++i)
                 {
                     field& f = fields[i];
-                    f.caption = CreateWindowExW(0, L"STATIC", tr(f.label).c_str(), WS_CHILD, 0, 0, 0, 0, h, nullptr,
-                        nullptr, nullptr);
-                    f.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", widen(f.initial).c_str(),
-                        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, h,
-                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id_field0 + static_cast<int>(i))), nullptr,
-                        nullptr);
-                    const WPARAM font = reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT));
-                    SendMessageW(f.caption, WM_SETFONT, font, TRUE);
-                    SendMessageW(f.edit, WM_SETFONT, font, TRUE);
+                    f.caption = ui::label(h, tr(f.label), 0, 0, ui::font_kind::note);
+                    f.edit = ui::edit(h, widen(f.initial),
+                        static_cast<int>(id_field0 + static_cast<int>(i)));
+                    ShowWindow(f.caption, SW_HIDE);
+                    ShowWindow(f.edit, SW_HIDE);
                 }
                 for (size_t i = 0; i < actions.size(); ++i)
                 {
                     action& a = actions[i];
-                    a.button = CreateWindowExW(0, L"BUTTON", tr(a.label).c_str(), WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h,
-                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id_action0 + static_cast<int>(i))), nullptr,
-                        nullptr);
-                    SendMessageW(a.button, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
-                        TRUE);
+                    a.button = ui::button(h, tr(a.label), static_cast<int>(id_action0 + static_cast<int>(i)));
+                    ShowWindow(a.button, SW_HIDE);
                 }
-                show_tab_controls(TabCtrl_GetCurSel(tabs));
+                show_tab_controls(current_page);
                 SetTimer(h, refresh_timer, 1000, nullptr);
                 return 0;
             }
             case WM_SIZE:
                 layout(LOWORD(lp), HIWORD(lp));
+                InvalidateRect(h, nullptr, FALSE);
                 return 0;
-            case WM_NOTIFY:
-                if (reinterpret_cast<NMHDR*>(lp)->code == TCN_SELCHANGE)
-                {
-                    show_tab_controls(TabCtrl_GetCurSel(tabs));
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_PAINT:
+            {
+                PAINTSTRUCT ps = {};
+                const HDC dc0 = BeginPaint(h, &ps);
+                RECT c = {};
+                GetClientRect(h, &c);
+                // Painted on a bitmap of its own, so that a resizing shows no flicker.
+                const HDC dc = CreateCompatibleDC(dc0);
+                const HBITMAP bmp = CreateCompatibleBitmap(dc0, c.right, c.bottom);
+                const HGDIOBJ old = SelectObject(dc, bmp);
+                paint_window(dc, h);
+                BitBlt(dc0, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            case WM_LBUTTONDOWN:
+            {
+                const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+                if (x < rail_width(h))
+                    for (int i = 0; i < tab_count; ++i)
                     {
-                        RECT c = {};
-                        GetClientRect(h, &c);
-                        layout(c.right, c.bottom);
+                        const RECT r = rail_item(h, i);
+                        if (y >= r.top && y < r.bottom) { select_page(h, i); break; }
                     }
-                    if (TabCtrl_GetCurSel(tabs) == tab_data)
-                        policy_filled = false;
-                    shown.clear();
-                    refresh();
+                return 0;
+            }
+            case WM_MOUSEMOVE:
+            {
+                const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+                int over = -1;
+                if (x < rail_width(h))
+                    for (int i = 0; i < tab_count; ++i)
+                    {
+                        const RECT r = rail_item(h, i);
+                        if (y >= r.top && y < r.bottom) { over = i; break; }
+                    }
+                if (over != hovered_page)
+                {
+                    hovered_page = over;
+                    RECT rail = {0, 0, rail_width(h), 10000};
+                    InvalidateRect(h, &rail, FALSE);
+                }
+                if (!tracking_mouse)
+                {
+                    TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, h, 0};
+                    tracking_mouse = TrackMouseEvent(&t) != FALSE;
                 }
                 return 0;
+            }
+            case WM_MOUSELEAVE:
+                tracking_mouse = false;
+                if (hovered_page != -1)
+                {
+                    hovered_page = -1;
+                    RECT rail = {0, 0, rail_width(h), 10000};
+                    InvalidateRect(h, &rail, FALSE);
+                }
+                return 0;
+            case WM_CTLCOLORSTATIC:
+            case WM_CTLCOLOREDIT:
+            {
+                // The fields and the texts sit on the card of their page.
+                if (!card_brush) card_brush = CreateSolidBrush(color_card);
+                SetBkColor(reinterpret_cast<HDC>(wp), color_card);
+                SetTextColor(reinterpret_cast<HDC>(wp),
+                    reinterpret_cast<HWND>(lp) == text ? color_ink : color_dim);
+                return reinterpret_cast<LRESULT>(card_brush);
+            }
             case WM_COMMAND:
                 if (LOWORD(wp) == id_enable) admin(L"enable on");
                 else if (LOWORD(wp) == id_disable) admin(L"enable off");
@@ -1248,6 +1651,13 @@ namespace
                          HIWORD(wp) == BN_CLICKED)
                     on_action(actions[static_cast<size_t>(LOWORD(wp) - id_action0)].label);
                 return 0;
+            case WM_DPICHANGED:
+            {
+                const RECT* r = reinterpret_cast<const RECT*>(lp);
+                SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+                return 0;
+            }
             case WM_TIMER:
                 refresh();
                 return 0;
@@ -1265,13 +1675,21 @@ namespace
             WNDCLASSW wc = {};
             wc.lpfnWndProc = window_proc;
             wc.hInstance = instance;
-            wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+            wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            wc.hbrBackground = nullptr;
             wc.lpszClassName = L"AlbireoTrainingWindow";
             RegisterClassW(&wc);
-            window = CreateWindowExW(0, wc.lpszClassName, L"Albireo-Training", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                CW_USEDEFAULT, 980, 700, nullptr, nullptr, instance, nullptr);
+            window = CreateWindowExW(0, wc.lpszClassName, L"Albireo-Training",
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700, nullptr, nullptr,
+                instance, nullptr);
+            // The icon of the title bar and of the list of windows.
+            const HICON big = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+            const HICON small_icon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+            if (big) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+            if (small_icon) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
         }
         ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(window);
@@ -1570,8 +1988,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
         }
         return 0;
     }
-    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_TAB_CLASSES};
-    InitCommonControlsEx(&icc);
+    ui::init();
+    albireo::set_ui_language(language_code());
     WNDCLASSW wc = {};
     wc.lpfnWndProc = tray_proc;
     wc.hInstance = instance;
@@ -1584,7 +2002,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     icon.uID = 1;
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     icon.uCallbackMessage = tray_message;
-    icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    icon.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_TRAY), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wcscpy_s(icon.szTip, L"Albireo-Training");
     Shell_NotifyIconW(NIM_ADD, &icon);
     std::thread a(agent);

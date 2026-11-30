@@ -240,8 +240,13 @@ if (WIN32)
       target_sources(albireo-training-${program} PRIVATE ${CMAKE_BINARY_DIR}/payload/${program}.rc)
    endforeach()
    configure_file(windows/tray.rc.in ${CMAKE_BINARY_DIR}/payload/tray.rc @ONLY)
-   add_executable(albireo-training WIN32 windows/tray.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
-   target_link_libraries(albireo-training PRIVATE training_programs comctl32 shell32)
+   # The window draws itself with the layer of interface that Albireo and Pseudalis share (scaling to the
+   # resolution of the monitor, fonts, controls, images of the resources); windows/ui_language.cpp gives that
+   # layer the language of this window, its table of texts being its own.
+   add_executable(albireo-training WIN32 windows/tray.cpp windows/ui_language.cpp
+      ${TRAINING_ALBIREO_DIR}/windows/ui.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
+   target_link_libraries(albireo-training PRIVATE training_programs comctl32 windowscodecs ole32 oleaut32 shell32
+      uuid advapi32)
    if (MINGW)
       target_link_options(albireo-training-service PRIVATE -municode)
       target_link_options(albireo-training PRIVATE -municode)
