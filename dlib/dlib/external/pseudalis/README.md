@@ -709,8 +709,9 @@ first failure:
    which state of the repository its installer holds, other subjects moving the main branch meanwhile.
 3. Linux, where the private key and the chain of the website lie: the installer of that copy, which Linux
    reads under `/mnt/c/Users/<user>/work`, goes into the folder of the publication with the feed written
-   and signed for it, the chain of the website publishes the three files, and the publication ends once
-   the website serves them.
+   and signed for it, the chain of the website publishes the three files, then removes from the hosting
+   the installers of the earlier versions, and the publication ends once the website serves the three
+   files.
 
 ```
 bash dlib/dlib/external/pseudalis/tools/test_linux.sh &&
@@ -750,18 +751,21 @@ its pages: notes that hold one are refused before anything is written. A failure
 leaves the folder as it is, and the files being written bear names that start with a dot, which the chain
 of the website does not publish.
 
-The program then runs `tools/site.sh status` and `tools/site.sh publish` from the folder of the website,
-on the terminal of the publisher, where the chain asks for the password of the hosting when it needs it:
-the program opens no session with the hosting, and it neither reads, keeps nor passes on that password.
-It stops when the chain ends with an error. It ends once the website serves the feed and its signature
-as they were written, and the installer by the size it announces, then by its size and its SHA-256, at
-the address the installed copies read; a redirection there is an error, the address being written
-without `www`. A step that fails prints the commands that end the publication, `--check` makes the last
-check again, and `--dry-run` checks everything without writing or publishing anything. `--deposit` stops
-once the three files are written and prints the same commands: the chain of the website then publishes
-them when the publisher runs it, with the files of another product for instance. A computer that did not
-publish the version receives the three files from the hosting with `tools/site.sh take online` of the
-chain of the website.
+The program then runs `tools/site.sh status`, `tools/site.sh publish`, then `tools/site.sh deploy --prune`
+from the folder of the website, on the terminal of the publisher, where the chain asks for the password of
+the hosting when it needs it, once for each of the last two commands: the program opens no session with
+the hosting, and it neither reads, keeps nor passes on that password. It stops when the chain ends with an
+error, so that the installers of the earlier versions leave the hosting only once the new files are
+online. The last command removes every installer that left the folders of the chain, those of the earlier
+versions of the other products too, which no feed online names. The program ends once the website serves
+the feed and its signature as they were written, and the installer by the size it announces, then by its
+size and its SHA-256, at the address the installed copies read; a redirection there is an error, the
+address being written without `www`. A step that fails prints the commands that end the publication,
+`--check` makes the last check again, and `--dry-run` checks everything without writing or publishing
+anything. `--deposit` stops once the three files are written and prints the same commands: the chain of
+the website then publishes them when the publisher runs it, with the files of another product for
+instance. A computer that did not publish the version receives the three files from the hosting with
+`tools/site.sh take online` of the chain of the website.
 
 The services read the feed and its signature on the website five minutes after their start, then every
 day, check the signature, download the installer beside the feed in the background, check its size and

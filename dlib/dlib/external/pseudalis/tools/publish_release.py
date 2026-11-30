@@ -38,13 +38,17 @@ being written bear names that start with a dot, which the chain does not publish
 The chain must be of version 1.0.5 at least (its file VERSION): an earlier one takes the files of
 a product elsewhere, and the program stops before it writes anything.
 
-The website alone carries the files to its hosting.  The program runs tools/site.sh status and
-tools/site.sh publish from <site>, on the terminal of the publisher, where the chain may ask
-for the password of the hosting, and stops when one of the two ends with an error.  The program
-opens no session with the hosting, and it neither reads, keeps nor passes on its password.
---deposit stops once the three files are written: the chain of the website publishes them when
-the publisher runs it (tools/site.sh publish from <site>), with the files of another product
-for instance, and --check then ends the publication.
+The website alone carries the files to its hosting.  The program runs tools/site.sh status,
+tools/site.sh publish, then tools/site.sh deploy --prune from <site>, on the terminal of the
+publisher, where the chain may ask for the password of the hosting at each of the last two, and
+stops when one of the three ends with an error.  The last one removes from the hosting the
+installers that left the folders of the chain, those of the earlier versions of every product,
+which no feed online names; it runs once the publication has put the new files online, never
+after a publication that failed.  The program opens no session with the hosting, and it neither
+reads, keeps nor passes on its password.  --deposit stops once the three files are written: the
+chain of the website publishes them when the publisher runs it (tools/site.sh publish, then
+tools/site.sh deploy --prune, from <site>), with the files of another product for instance, and
+--check then ends the publication.
 
 The publication ends once the website serves the feed and its signature as they were written,
 and the installer by its size and its SHA-256, at the address the installed copies read, that
@@ -280,13 +284,14 @@ def check_site(site):
     return site, os.path.join(site, *PUBLICATION)
 
 
-def site_chain(site, command):
-    """Runs tools/site.sh command from the folder of the website, on the terminal of the publisher:
-    nothing of it is read here, and the chain asks what it needs there.  Raises RuntimeError when
-    it ends with an error."""
+def site_chain(site, *words):
+    """Runs tools/site.sh with words, a command and its options, from the folder of the website, on
+    the terminal of the publisher: nothing of it is read here, and the chain asks what it needs
+    there.  Raises RuntimeError when it ends with an error."""
+    command = " ".join(words)
     print()
     print("== website: tools/site.sh %s (in %s)" % (command, site))
-    code = subprocess.run(["bash", "tools/site.sh", command], cwd=site).returncode
+    code = subprocess.run(["bash", "tools/site.sh"] + list(words), cwd=site).returncode
     if code != 0:
         raise RuntimeError("tools/site.sh %s ended with code %d: nothing more is published" % (command, code))
 
@@ -452,7 +457,8 @@ def main():
         print("version %s, installer of %d bytes, SHA-256 %s" % (version, size, sha))
         print("folder of the publication, %s: %s, feed.json, feed.json.sig" % (dist, name))
         print("chain of the website, %s: %s" % (site, "left to the publisher (--deposit)" if a.deposit else
-                                                "tools/site.sh status, then tools/site.sh publish"))
+                                                "tools/site.sh status, tools/site.sh publish, then "
+                                                "tools/site.sh deploy --prune"))
         if a.dry_run:
             print("dry run: nothing written, nothing published")
             return 0
@@ -471,7 +477,8 @@ def main():
     if site != os.path.realpath(os.path.expanduser(SITE)):
         check += " --site %s" % shlex.quote(site)
     # What remains to run once the files of the folder are written, after --deposit or a step that fails.
-    remaining = "(cd %s && tools/site.sh publish) && %s" % (shlex.quote(site), check)
+    prune = "tools/site.sh deploy --prune"
+    remaining = "(cd %s && tools/site.sh publish && %s) && %s" % (shlex.quote(site), prune, check)
     if a.deposit:
         print("the chain of the website publishes these files when it is run; the publication ends with: %s" %
               remaining)
@@ -479,6 +486,10 @@ def main():
     try:
         site_chain(site, "status")
         site_chain(site, "publish")
+        remaining = "(cd %s && %s) && %s" % (shlex.quote(site), prune, check)
+        # Once the new files are online, the installers that left the folders of the chain leave the hosting;
+        # the check that follows sees the installer of the version still served.
+        site_chain(site, "deploy", "--prune")
         remaining = check
         print()
         check_online(dist, a.wait)
