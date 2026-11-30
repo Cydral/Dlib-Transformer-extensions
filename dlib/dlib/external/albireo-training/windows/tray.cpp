@@ -1397,11 +1397,11 @@ namespace
         paint_role_card(dc, h, left, true, s);
         paint_role_card(dc, h, right, false, s);
 
-        const int row = top + tall + gap, small = sc(h, 92), third = (c.right - c.left - 2 * gap) / 3;
+        const int row = top + tall + gap, band = sc(h, 92), third = (c.right - c.left - 2 * gap) / 3;
         const json& r = s["readings"];
         for (int i = 0; i < 3; ++i)
         {
-            RECT box = {c.left + i * (third + gap), row, c.left + i * (third + gap) + third, row + small};
+            RECT box = {c.left + i * (third + gap), row, c.left + i * (third + gap) + third, row + band};
             card(dc, box, color_card, color_edge);
             RECT k = {box.left + sc(h, 14), box.top + sc(h, 12), box.right - sc(h, 14), box.top + sc(h, 28)};
             RECT v = {box.left + sc(h, 14), box.top + sc(h, 30), box.right - sc(h, 14), box.top + sc(h, 58)};
