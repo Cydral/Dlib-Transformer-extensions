@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iosfwd>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -32,10 +34,10 @@
     gives, the proof and the requirements of its description, then accepts the request at once or
     when accept() is called. Every member accepted between two rounds receives, in its own box and
     before the next round, the content key of the epoch, the position of the box of all from which
-    to read, and the state of the model at that round: a member joins at a round boundary, from the
-    state the others hold. When a member leaves or is excluded, the others receive the content key
-    of a new epoch in their own boxes, and what the master sends to all afterwards stays closed to
-    the one that left.
+    to read, and the state of the model at that round: a member joins at a round boundary, or at the
+    extension of a round no update reached, from the state the others hold. When a member leaves or
+    is excluded, the others receive the content key of a new epoch in their own boxes, and what the
+    master sends to all afterwards stays closed to the one that left.
 
     The master renews the lease of its members once a day (lease_seconds), rounds stopped included;
     a member that hears nothing signed by its master for lease_days stops with the reason
@@ -200,6 +202,52 @@ namespace training
         long long quota_ = 0, retry_after_ = 60;
     };
 
+    class checkpoint_store
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                Where an engine keeps its checkpoint: a record, which holds its keys and the state of
+                its machine, and parts that hold its large values (vectors, objects waiting to leave),
+                each written once under a name that changes with its content. commit() replaces the
+                record in one write and forgets the parts it no longer names, so that a failure at any
+                point leaves the previous checkpoint whole; load() gives the record committed last, the
+                parts it names kept and every other one removed.
+        !*/
+    public:
+        virtual ~checkpoint_store() {}
+        virtual bool has_part(const std::string& name) = 0;
+        virtual void put_part(const std::string& name, const std::string& bytes) = 0;
+        // Throws when the part is missing or cannot be read.
+        virtual std::string get_part(const std::string& name) = 0;
+        virtual void commit(const std::string& record, const std::vector<std::string>& parts) = 0;
+        // False when no checkpoint was committed.
+        virtual bool load(std::string& record) = 0;
+    };
+
+    // A store in memory, safe to share between threads, for the tests: it outlives the engines that write in it.
+    class memory_checkpoint_store : public checkpoint_store
+    {
+    public:
+        bool has_part(const std::string& name) override;
+        void put_part(const std::string& name, const std::string& bytes) override;
+        std::string get_part(const std::string& name) override;
+        void commit(const std::string& record, const std::vector<std::string>& parts) override;
+        bool load(std::string& record) override;
+        // The parts held and the commits made, for the tests.
+        size_t parts() const;
+        unsigned long commits() const;
+        // The bytes of the parts written since the last call.
+        long long take_written();
+
+    private:
+        mutable std::mutex m_;
+        std::map<std::string, std::string> parts_;
+        std::string record_;
+        bool committed_ = false;
+        unsigned long commits_ = 0;
+        long long written_ = 0;
+    };
+
     class relay_outbox
     {
         /*!
@@ -265,6 +313,13 @@ namespace training
         std::vector<std::string> flush(relay& r, const std::string& session, long long* position_of_all = nullptr,
             long long now = 0);
 
+        // Grows with every sending decided: an engine whose checkpoint holds this revision holds them all.
+        unsigned long long revision() const { return revision_; }
+        // The sendings held and the operations under way, the bytes of the chunks in parts of the store, whose
+        // names are added to parts.
+        void save(std::ostream& out, checkpoint_store& store, std::vector<std::string>& parts) const;
+        void load(std::istream& in, checkpoint_store& store);
+
         size_t size() const { return items_.size(); }
         bool empty() const { return items_.empty(); }
         // Until when the first sending waits for room, 0 when it does not.
@@ -302,6 +357,7 @@ namespace training
         unsigned long groups_refused_ = 0;
         long long waiting_until_ = 0;
         unsigned long long random_;
+        unsigned long long revision_ = 0;
     };
 
     class trainable
@@ -535,10 +591,13 @@ namespace training
                 the messages to all older than the oldest round a member can still follow. The
                 members that leave between two contents sent to all lead to one new epoch, whose
                 key goes to each member that stays in its own box, by batches. A round that takes no
-                update by its deadline waits on, its deadline moved and its cohort drawn again. A
-                member that asks for the state of the session again receives it at the next round
-                boundary, as a member that joins. A relay that refuses for lack of room stops no
-                reading, and no round starts until room comes back.
+                update by its deadline waits on, its deadline moved and its cohort drawn again, the
+                members waiting to join taken first, within the room of the relay or else within its
+                other bounds and the size of the cohort it published (min_students at least), which
+                it keeps when fewer members than min_students remain.
+                A member that asks for the state of the session again receives it at the next round
+                boundary or extension, as a member that joins. A relay that refuses for lack of room
+                stops no reading, and no round starts until room comes back.
         !*/
     public:
         // Sends nothing before its first step: the session may be created on the relay in between.
@@ -555,7 +614,7 @@ namespace training
         // How the requests of subscription are taken; by default at once, without proof.
         void set_subscription_rules(const subscription_rules& rules) { rules_ = rules; }
 
-        // Accepts a student without a request: it joins at the next round boundary.
+        // Accepts a student without a request: it joins at the next round boundary or extension.
         void admit(const std::string& student_sign_der, const std::string& student_agree_der);
 
         // The requests kept for a decision, and the decision on one of them.
@@ -586,8 +645,27 @@ namespace training
         // The messages refused so far, with their reasons, for the tests and the journal.
         const std::vector<std::string>& refusals() const { return refusals_; }
 
+        /*!
+            ensures
+                - Writes the engine to store, its keys in the record, the large values that changed since
+                  the last checkpoint in parts, and commits. Throws what the store throws.
+                - With set_checkpoint_store(), the engine checkpoints there before anything it decided
+                  since its last checkpoint leaves for the relay: a store that fails stops the sendings,
+                  and the engine restored from the last checkpoint sends again what that checkpoint held,
+                  which its members read once, their sequences ignoring a repetition. What the engine read
+                  meanwhile it reads again, the messages leaving the relay only once acknowledged.
+                - The service checkpoints a new engine before it creates its session on the relay.
+        !*/
+        void checkpoint(checkpoint_store& store);
+        void set_checkpoint_store(checkpoint_store* store) { store_ = store; }
+        // The engine of the last checkpoint of store, on the relay r; throws schema_error for a record or a
+        // part that cannot be read.
+        static std::unique_ptr<master_engine> restore(relay& r, checkpoint_store& store);
+
     private:
         enum class phase { train, updates, evaluations, done };
+        struct restore_tag {};
+        master_engine(relay& r, restore_tag);
 
         struct member
         {
@@ -611,7 +689,7 @@ namespace training
         void flush_quietly();
         bool advance(long long now);
         void rekey();
-        bool choose_cohort();
+        bool choose_cohort(bool ignore_room = false, size_t at_most = 0);
         void announce_round(long long now);
         void end_session(const std::string& reason);
         void resync(const std::string& id);
@@ -644,8 +722,8 @@ namespace training
         std::string content_key_;
         long long epoch_ = 1, seq_ = 0;
         std::map<std::string, member> members_;   // by the key_id() of their signing key
-        std::map<std::string, member> joining_;   // accepted, joining at the next round boundary
-        std::set<std::string> resyncing_;         // members receiving the state at the next round boundary
+        std::map<std::string, member> joining_;   // accepted, joining at the next boundary or extension
+        std::set<std::string> resyncing_;         // members receiving the state at the next one
         std::set<std::string> removed_;           // keys excluded, declined or gone, never taken again
         subscription_rules rules_;
         std::vector<subscription_request> pending_;
@@ -688,6 +766,16 @@ namespace training
         std::vector<double> steps_;
         std::vector<round_record> history_;
         std::vector<std::string> refusals_;
+        // The checkpoint: the store, the revision of the outbox it holds, the updates the round took (their
+        // round and their serialized delta and curvature), which the consolidator does not save, and the
+        // revisions of the large values, which name their parts under the tag of this instance.
+        checkpoint_store* store_ = nullptr;
+        unsigned long long saved_revision_ = 0;
+        bool saved_ = false;
+        std::vector<std::pair<long long, std::string>> taken_;
+        std::string tag_;
+        unsigned long long state_rev_ = 1, downlink_rev_ = 1, saved_downlink_rev_ = 1, consolidator_rev_ = 1,
+            direction_rev_ = 1;
     };
 
     class student_engine
@@ -713,8 +801,11 @@ namespace training
 
         // Joins the session on the relay, at once and throwing the failure of the relay, and asks the
         // master for a subscription, with the proof of membership when a proof key is given (a session
-        // of an organization).
+        // of an organization). The request then belongs to the sendings of the engine, checkpointed
+        // before it leaves; subscribed() tells it, after a restore too, and a relay that failed the
+        // membership leaves it false, so that the subscription is asked again.
         void subscribe(const subscription_offer& offer, const std::string& proof_key);
+        bool subscribed() const { return subscribed_; }
         // Leaves the session: the master receives the reason, the relay forgets the membership.
         void unsubscribe(const std::string& reason);
 
@@ -741,8 +832,25 @@ namespace training
         double epsilon_spent() const;
         // Whether the student stopped contributing at the bound of its budget.
         bool exhausted() const { return exhausted_; }
+        // The loss of its held-out data at the state of the last round it trained, and that round (-1 for
+        // none): on the documents of the computer it never leaves the computer.
+        double local_loss() const { return local_loss_; }
+        long long local_round() const { return local_round_; }
+        // Makes the privacy of the student at least as strict as floor: the larger noise, the smaller
+        // budget and the smaller delta, as the local policy of the computer asks after a restore.
+        void restrict_privacy(const privacy_rules& floor);
+        const student_privacy& privacy() const { return privacy_; }
+
+        // As for the master: the checkpoint of the engine, kept before anything it decided leaves.
+        void checkpoint(checkpoint_store& store);
+        void set_checkpoint_store(checkpoint_store* store) { store_ = store; }
+        // The engine of the last checkpoint of store, on the relay r and training model, whose parameters it
+        // sets before it trains or evaluates.
+        static std::unique_ptr<student_engine> restore(relay& r, trainable& model, checkpoint_store& store);
 
     private:
+        struct restore_tag {};
+        student_engine(relay& r, trainable& model, restore_tag);
         void flush();
         void flush_quietly();
         void settle();
@@ -798,6 +906,14 @@ namespace training
         std::string storage_ = "ok";
         dlib::rand rnd_;
         std::vector<std::string> refusals_;
+        checkpoint_store* store_ = nullptr;
+        unsigned long long saved_revision_ = 0;
+        bool saved_ = false;
+        std::string tag_;
+        unsigned long long state_rev_ = 1, uplink_rev_ = 1, direction_rev_ = 1;
+        double local_loss_ = std::numeric_limits<double>::quiet_NaN();
+        long long local_round_ = -1;
+        bool subscribed_ = false;
     };
 
     // The lease of the members: renewed every day, lost after 14 days without a signed message.
@@ -806,9 +922,9 @@ namespace training
     // A member that sends nothing for 7 days is removed by its master.
     const long long master_lease_days = 7;
     // The directions a master keeps on the relay, those of its last rounds: a member further behind
-    // asks its master for the state of the session, which it receives at the next round boundary, once
-    // a day at most; a member that asks a fourth time without an update taken in between is excluded
-    // (out_of_sync).
+    // asks its master for the state of the session, which it receives at the next round boundary or
+    // extension, once a day at most; a member that asks a fourth time without an update taken in
+    // between is excluded (out_of_sync).
     const size_t kept_directions = 8;
     const int max_resyncs = 3;
 

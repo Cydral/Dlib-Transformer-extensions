@@ -15,8 +15,27 @@
                                           input and the full screen state, every 500 ms;
         \\.\pipe\albireo-training         the window reads the state ("status"); an elevated
                                           administrator changes the settings ("enable",
-                                          "resources"), runs the checks ("selftest") or purges
-                                          before an uninstallation ("uninstall").
+                                          "resources", "relay", "policy"), runs the checks
+                                          ("selftest"), leads the roles ("master_create",
+                                          "master_accept", "master_decline", "master_exclude",
+                                          "master_dissolve", "master_export", "master_purge",
+                                          "master_key", "student_join", "student_leave",
+                                          "inventory") or purges before an uninstallation
+                                          ("uninstall"); the status shows the folders of the
+                                          policy to the accounts of administrators alone.
+    The roles live in training_host (core/training_host.h): the session of the master and the
+    subscription of the student, kept across restarts by their checkpoints, their secrets sealed by
+    DPAPI for LocalSystem in the folder state. The worker computes the model of the student, and
+    starts only while a subscription runs; the collector of the console session takes the inventory
+    of the documents of its account for the corpus of the subscription, every six hours at most and
+    while the computer computes, pseudonymized by Pseudalis as the policy of the session asks. The
+    export of the model is written as the client of the window, in a folder that is no link. The
+    uninstallation ends both roles, gives their ends a minute to reach the relay, then purges here
+    the checkpoints, the workspace, the corpora of Pseudalis, the journal and the folder of the
+    state before it answers; a component turned off contacts no relay and purges at once. A stop of
+    the service ends the requests to the relay in progress (http_cancel_all()) and those of the
+    worker before the roles stop, and a stop of the roles ends the collector of an inventory under
+    way, whose documents keep their decisions.
     A session open without a fresh report of its agent counts as active: the computer computes
     only while every open session reports its idleness, and a logon, an unlock or a connection to
     a session counts as an input.
@@ -40,6 +59,7 @@ int main()
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <wincrypt.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <userenv.h>
@@ -52,19 +72,27 @@ int main()
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/log.h"
 #include "../../albireo/common/platform.h"
+#include "../../albireo/host/http_fetch.h"
 #include "../../albireo/windows/service_client.h"
 #include "../common/version.h"
 #include "../core/channel.h"
 #include "../core/collector.h"
+#include "../core/compute.h"
 #include "../core/grant.h"
+#include "../core/journal.h"
+#include "../core/model.h"
 #include "../core/protection.h"
+#include "../core/pseudonymize.h"
 #include "../core/schema.h"
+#include "../core/training_host.h"
+#include "../core/workspace.h"
 #include "../windows/confine.h"
 #include "../windows/sensors.h"
 
@@ -103,6 +131,7 @@ namespace
         resource_settings resources;
         std::string workspace;
         relay_settings relay;   // the address of the relay and the grant of its operator for a master
+        local_policy policy;    // the documents the subscriptions may use
 
         static settings_file load(const std::string& path)
         {
@@ -123,6 +152,7 @@ namespace
                 if (j.contains("resources")) s.resources = resource_settings::from_json(j["resources"]);
                 s.workspace = j["workspace"].as_string();
                 if (j.contains("relay")) s.relay = relay_settings::from_json(j["relay"]);
+                if (j.contains("policy")) s.policy = local_policy::from_json(j["policy"]);
             }
             catch (const std::exception& e)
             {
@@ -139,6 +169,7 @@ namespace
             j["resources"] = resources.to_json();
             j["workspace"] = workspace;
             j["relay"] = relay.to_json();
+            j["policy"] = policy.to_json();
             return write_file_restricted(path, j.dump());
         }
     };
@@ -179,6 +210,31 @@ namespace
         return j;
     }
 
+    // The secrets of the roles, sealed by DPAPI for the account of the service, LocalSystem: no other
+    // account opens them, and they stay on this computer.
+    std::string dpapi_seal(const std::string& plain)
+    {
+        DATA_BLOB in = {static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))};
+        DATA_BLOB out = {};
+        if (!CryptProtectData(&in, L"albireo-training", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+            throw std::runtime_error("DPAPI refused to seal (error " + std::to_string(GetLastError()) + ")");
+        std::string sealed(reinterpret_cast<const char*>(out.pbData), out.cbData);
+        LocalFree(out.pbData);
+        return sealed;
+    }
+
+    std::string dpapi_open(const std::string& sealed)
+    {
+        DATA_BLOB in = {static_cast<DWORD>(sealed.size()), reinterpret_cast<BYTE*>(const_cast<char*>(sealed.data()))};
+        DATA_BLOB out = {};
+        if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+            throw std::runtime_error("DPAPI refused to open a secret (error " + std::to_string(GetLastError()) + ")");
+        std::string plain(reinterpret_cast<const char*>(out.pbData), out.cbData);
+        SecureZeroMemory(out.pbData, out.cbData);
+        LocalFree(out.pbData);
+        return plain;
+    }
+
     // The workspace a setting names: a local folder on a fixed volume that keeps permissions.
     bool workspace_allowed(const std::string& folder, std::string& why)
     {
@@ -212,6 +268,17 @@ namespace
             if (secure_)
                 settings_ = settings_file::load(join_path(folder_, "settings.json"));
             relay_status_ = relay_status(settings_.relay);
+            // The requests of the student reach the worker of the moment through its pipe, whose writers
+            // take turns.
+            client_.reset(new worker_client([this](const std::vector<std::string>& frames) {
+                std::lock_guard<std::mutex> lock(worker_send_m_);
+                if (!worker_channel_)
+                    return false;
+                for (const std::string& f : frames)
+                    if (!worker_channel_->send(f))
+                        return false;
+                return true;
+            }));
         }
 
         void run(std::atomic<bool>& stop);
@@ -230,7 +297,15 @@ namespace
         void agent_connection(HANDLE pipe);
         void ui_server(std::atomic<bool>& stop);
         void ui_connection(HANDLE pipe);
-        json answer(const json& request, bool administrator);
+        // The rights of the client of the pipe: an administrator elevated, or the account of an administrator
+        // whose token is not elevated (the window), or neither.
+        struct client_rights
+        {
+            bool elevated = false;
+            bool administrator_account = false;
+        };
+        json answer(const json& request, const client_rights& rights, HANDLE pipe);
+        json uninstall_purge();
         void readings_of_sessions(host_readings& r);
         void probe_albireo(host_readings& r);
         void albireo_prober(std::atomic<bool>& stop);
@@ -241,6 +316,16 @@ namespace
         bool send_worker(const json& m);
         std::string workspace_folder();
         bool connection_slot();
+        void open_workspace(const std::string& folder);
+        std::shared_ptr<training_host> make_host();
+        void start_host();
+        void stop_host();
+        void roles_loop(std::atomic<bool>& stop);
+        void corpus_inventory(std::shared_ptr<training_host> host);
+        static json roles_status(training_host& host);
+        json role_request(const std::string& type, const json& request, HANDLE pipe);
+        bool send_control(const json& m);
+        std::shared_ptr<training_host> host();
 
         std::string folder_;
         bool secure_ = false;
@@ -270,6 +355,34 @@ namespace
         bool albireo_present_ = false;
         double albireo_idle_ = -1;
         double albireo_checked_ = -100;
+        // The roles: the worker client of the student, the generation of the worker of the moment, the
+        // journal and the workspace of the sessions, the host of the roles and the corpora of Pseudalis.
+        std::unique_ptr<worker_client> client_;
+        std::atomic<unsigned long> generation_{1};
+        std::unique_ptr<journal> journal_;
+        std::unique_ptr<workspace> ws_;
+        std::unique_ptr<pseudalis_corpora> pseudalis_;
+        std::string workspace_problem_;         // why the workspace did not open at the start, guarded by m_
+        // The host of the roles, started and stopped by the thread of the roles, which alone talks to the relay:
+        // the loop of the protection never waits for the network. A request of the window holds a copy of it.
+        std::mutex host_m_;
+        std::shared_ptr<training_host> host_;
+        json roles_;                            // what the thread of the roles last read, guarded by m_
+        std::atomic<bool> student_active_{false};
+        std::atomic<bool> computing_{false};    // what the protection last decided
+        std::atomic<bool> restart_roles_{false};   // the address of the relay changed: the roles start again
+        std::atomic<bool> uninstalling_{false};    // the roles end for the uninstallation: the loop leaves them
+        std::atomic<bool> roles_parked_{false};    // the loop of the roles left them, its inventory ended
+        std::atomic<bool> uninstall_busy_{false};  // an uninstallation runs: one at a time
+        std::atomic<bool> service_stops_{false};   // run() is ending: nothing takes requests again
+        // The job of the collector of the inventory under way, which a stop of the roles ends: a reading that the
+        // volume of a document holds back then fails at once.
+        std::mutex collector_m_;
+        win::job* collector_job_ = nullptr;
+        void end_collector();
+        std::thread corpus_thread_;
+        std::atomic<bool> corpus_running_{false}, corpus_requested_{false};
+        std::atomic<bool> corpus_stop_{false};
     };
 
     void training_service::readings_of_sessions(host_readings& r)
@@ -372,21 +485,37 @@ namespace
             {
                 break;
             }
-            const long long frames = static_cast<const json&>(head)["frames"].as_int(0);
-            if (frames < 0 || frames > (1 << 13))
+            const json& m = head;
+            // No more data than the request sent last may receive: a worker that announces more is broken.
+            const long long frames = m["frames"].as_int(0);
+            if (frames < 0 || frames > client_->answer_frames(data_frame_bytes))
                 break;
+            std::vector<std::string> data(static_cast<size_t>(frames));
             bool ok = true;
-            for (long long k = 0; k < frames && ok; ++k)
-                ok = ch->receive(frame);
+            for (size_t k = 0; k < data.size() && ok; ++k)
+                ok = ch->receive(data[k]);
             if (!ok)
                 break;
+            // The answers of the requests of the student; the reports of the worker keep it heard.
+            const std::string type = m["type"].as_string();
+            if (type == "done" || type == "failed")
+                client_->deliver(m, std::move(data));
         }
+        client_->abandon("the worker ended");
     }
 
     bool training_service::send_worker(const json& m)
     {
         std::lock_guard<std::mutex> lock(worker_send_m_);
         return worker_channel_ && worker_channel_->send(m.dump());
+    }
+
+    bool training_service::send_control(const json& m)
+    {
+        // The loop of the protection never waits for a request of many frames written to a worker held to 1 %
+        // of the processor: a control that finds the pipe busy goes at the next turn of the loop.
+        std::unique_lock<std::mutex> lock(worker_send_m_, std::try_to_lock);
+        return lock.owns_lock() && worker_channel_ && worker_channel_->send(m.dump());
     }
 
     bool training_service::start_worker(std::string& error)
@@ -402,7 +531,13 @@ namespace
             desktop_->name(), *job_, worker_, error);
         CloseHandle(token);
         if (!ok) return false;
-        worker_channel_.reset(new channel(handle_channel(worker_.from_child, worker_.to_child, data_frame_bytes)));
+        {
+            std::lock_guard<std::mutex> lock(worker_send_m_);
+            worker_channel_.reset(new channel(handle_channel(worker_.from_child, worker_.to_child, data_frame_bytes)));
+        }
+        // A new worker holds nothing of the session: the student gives it its corpus and its model again.
+        ++generation_;
+        client_->reset();
         worker_heard_at_ = now();
         std::shared_ptr<channel> ch = worker_channel_;
         worker_reader_ = std::thread([this, ch] { read_worker(ch.get()); });
@@ -416,9 +551,10 @@ namespace
         if (!worker_.process) return;
         if (worker_channel_ && worker_stop_at_ < 0 && worker_.alive())
         {
+            // A stop that finds the pipe busy is not sent: the job ends the worker after ten seconds.
             json m = json::object();
             m["type"] = "stop";
-            send_worker(m);
+            send_control(m);
             worker_stop_at_ = now();
         }
         if (now_too || !worker_.alive() || now() - worker_stop_at_ > 10)
@@ -426,9 +562,13 @@ namespace
             if (worker_.alive()) job_->terminate(1);
             WaitForSingleObject(worker_.process, 5000);
             const DWORD code = worker_.exit_code();
-            // The pipes close with the process: the reader of its reports ends.
+            // The pipes close with the process: the reader of its reports ends, and the requests in progress fail.
+            client_->abandon("the worker stopped");
             if (worker_reader_.joinable()) worker_reader_.join();
-            worker_channel_.reset();
+            {
+                std::lock_guard<std::mutex> lock(worker_send_m_);
+                worker_channel_.reset();
+            }
             worker_.close();
             worker_stop_at_ = -1;
             log_info("worker: ended (code " + std::to_string(code) + ")");
@@ -456,8 +596,8 @@ namespace
             log_error("worker: silent for a minute, ended");
             stop_worker(true);
         }
-        // Without its hard cap, the worker computes nothing.
-        if (d.compute && cap_ok_)
+        // Without its hard cap the worker computes nothing, and without a subscription it has nothing to compute.
+        if (d.compute && cap_ok_ && student_active_)
         {
             // A worker asked to stop ends first; the next one starts once it has.
             if (worker_stop_at_ >= 0)
@@ -476,20 +616,20 @@ namespace
                 json m = json::object();
                 m["type"] = "run";
                 m["intensity"] = d.intensity;
-                const bool sent = send_worker(m);
+                const bool sent = send_control(m);
                 worker_paused_ = !sent;
                 if (sent)
                     worker_intensity_ = d.intensity;
             }
         }
-        else if (d.keep_worker || (d.compute && !cap_ok_))
+        else if (student_active_ && (d.keep_worker || (d.compute && !cap_ok_)))
         {
             if (worker_.process && !worker_paused_ && worker_channel_)
             {
                 json m = json::object();
                 m["type"] = "pause";
-                send_worker(m);
-                worker_paused_ = true;
+                if (send_control(m))
+                    worker_paused_ = true;
             }
         }
         else
@@ -555,6 +695,667 @@ namespace
         return win::prepare_workspace_acl(w, error);
     }
 
+    // Whether a workspace holds nothing but its marker; a folder that does not exist holds nothing.
+    bool holds_only_marker(const std::string& workspace)
+    {
+        for (const std::string& name : list_dir(workspace))
+            if (name != ".albireo-training")
+                return false;
+        return true;
+    }
+
+    void training_service::open_workspace(const std::string& folder)
+    {
+        // The journal of the sessions in the folder of the state; the workspace marked with the identifier
+        // of this installation, drawn once.
+        const std::string state = join_path(folder_, "state");
+        if (!dir_exists(state) && !make_dirs(state))
+            throw std::runtime_error("the folder of the state cannot be created");
+        const std::string id_path = join_path(state, "workspace.id");
+        std::string id;
+        if (!file_exists(id_path) || !read_file(id_path, id, 64) || id.size() != 32)
+        {
+            id = to_hex(random_bytes(16));
+            if (!write_file_atomic(id_path, id))
+                throw std::runtime_error("the identifier of the workspace cannot be kept");
+        }
+        if (!file_exists(join_path(folder, ".albireo-training")))
+        {
+            bool empty = true;
+            for (const std::string& name : list_dir(folder))
+                empty = empty && (name == "." || name == "..");
+            if (empty)
+                workspace::create(folder, id);
+        }
+        journal_.reset(new journal(join_path(state, "training.db")));
+        ULARGE_INTEGER free_bytes = {}, total = {}, free_total = {};
+        GetDiskFreeSpaceExW(widen(folder).c_str(), &free_bytes, &total, &free_total);
+        const disk_budget budget = automatic_disk_budget(total.QuadPart, free_bytes.QuadPart);
+        ws_.reset(new workspace(folder, id, *journal_, static_cast<long long>(budget.budget)));
+        pseudalis_.reset(new pseudalis_corpora());
+        log_info("workspace: opened, budget " + std::to_string(budget.budget >> 20) + " MiB");
+    }
+
+    std::shared_ptr<training_host> training_service::host()
+    {
+        std::lock_guard<std::mutex> lock(host_m_);
+        return host_;
+    }
+
+    std::shared_ptr<training_host> training_service::make_host()
+    {
+        host_services hs;
+        hs.seal = dpapi_seal;
+        hs.open = dpapi_open;
+        hs.connect = [this](const std::string& token) {
+            std::string url;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                url = settings_.relay.url;
+            }
+            return std::unique_ptr<http_relay>(new http_relay(url, token));
+        };
+        hs.clock = [] { return static_cast<long long>(now_unix()); };
+        hs.initial_model = [](const std::string& id, unsigned long seed, dlib::parameter_layout& layout,
+            std::vector<float>& parameters) {
+            // The network of the architecture drawn from the seed, built on a corpus of its own just long enough.
+            const architecture* a = find_architecture(id);
+            std::vector<std::vector<int>> documents(1);
+            for (long k = 0; k < 16 * (a ? a->window : 1024); ++k)
+                documents[0].push_back(static_cast<int>(k % std::min<long>(a ? a->vocabulary : 256, 251)));
+            training_options options;
+            options.seed = seed;
+            std::unique_ptr<trainable> t = make_trainable(id, documents, options);
+            layout = t->layout();
+            t->get_parameters(parameters);
+        };
+        hs.worker = client_.get();
+        hs.generation = &generation_;
+        hs.purge = [this](const std::string& area) {
+            const purge_report r = ws_->purge(area);
+            journal_->erase_documents(area);
+            forget_corpus(*journal_, *pseudalis_, area);
+            log_info("purge: area " + area + ", " + std::to_string(r.removed) + " files removed");
+        };
+        hs.ws = ws_.get();
+        hs.j = journal_.get();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            hs.policy = settings_.policy;
+        }
+        return std::shared_ptr<training_host>(new training_host(hs, join_path(folder_, "state")));
+    }
+
+    void training_service::start_host()
+    {
+        if (host() || !ws_)
+            return;
+        try
+        {
+            std::shared_ptr<training_host> h = make_host();
+            h->start();
+            std::lock_guard<std::mutex> lock(host_m_);
+            host_ = h;
+            log_info("roles: started");
+        }
+        catch (const std::exception& e)
+        {
+            log_error(std::string("roles: ") + e.what());
+        }
+    }
+
+    void training_service::end_collector()
+    {
+        std::lock_guard<std::mutex> lock(collector_m_);
+        if (collector_job_)
+            collector_job_->terminate(1);
+    }
+
+    void training_service::stop_host()
+    {
+        corpus_stop_ = true;
+        end_collector();
+        if (corpus_thread_.joinable())
+            corpus_thread_.join();
+        corpus_stop_ = false;
+        std::shared_ptr<training_host> h;
+        {
+            std::lock_guard<std::mutex> lock(host_m_);
+            h.swap(host_);
+        }
+        if (h)
+        {
+            // A request to the relay in progress ends at once, and the runners take it again from their
+            // checkpoints. The requests that follow the stop go out again.
+            const bool cancelled = http_cancelled();
+            if (!cancelled)
+                http_cancel_all("the roles stop");
+            h->stop();
+            if (!cancelled)
+            {
+                http_restore();
+                // A stop of the service that began meanwhile ends the requests again.
+                if (service_stops_)
+                    http_cancel_all("the service stops");
+            }
+            student_active_ = false;
+            log_info("roles: stopped, their checkpoints kept");
+        }
+    }
+
+    void training_service::roles_loop(std::atomic<bool>& stop)
+    {
+        // Every two seconds: the roles follow the switch of the component (off, it reads nothing and contacts no
+        // relay), the sessions that ended are purged or closed, the window gets their state, and the inventory of
+        // the subscription starts when it is due.
+        while (!stop)
+        {
+            if (uninstalling_)
+            {
+                // The uninstallation ends the roles itself, once the inventory under way has ended.
+                corpus_stop_ = true;
+                end_collector();
+                if (corpus_thread_.joinable())
+                    corpus_thread_.join();
+                corpus_stop_ = false;
+                roles_parked_ = true;
+                for (int k = 0; k < 20 && !stop; ++k)
+                    Sleep(100);
+                continue;
+            }
+            bool want = false;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                want = settings_.enabled;
+            }
+            if (restart_roles_.exchange(false) && host())
+                stop_host();
+            if (want && !host() && ws_)
+                start_host();
+            else if (!want && host())
+                stop_host();
+            json roles;
+            if (std::shared_ptr<training_host> h = host())
+            {
+                try
+                {
+                    h->tick();
+                    roles = roles_status(*h);
+                }
+                catch (const std::exception& e)
+                {
+                    log_error(std::string("roles: ") + e.what());
+                }
+                student_active_ = roles.contains("student");
+                // The inventory: asked, never taken, or older than six hours, while the computer computes, and never
+                // during an uninstallation.
+                if (student_active_ && !corpus_running_ && computing_ && !uninstalling_)
+                {
+                    const long long age = h->corpus_age();
+                    if (corpus_requested_ || age < 0 || age > 6 * 3600)
+                    {
+                        if (corpus_thread_.joinable())
+                            corpus_thread_.join();
+                        // A stop that an uninstallation left behind ends no later inventory.
+                        corpus_stop_ = false;
+                        corpus_requested_ = false;
+                        corpus_running_ = true;
+                        corpus_thread_ = std::thread([this, h] { corpus_inventory(h); });
+                    }
+                }
+            }
+            else
+                student_active_ = false;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                roles_ = roles;
+            }
+            for (int k = 0; k < 20 && !stop; ++k)
+                Sleep(100);
+        }
+        stop_host();
+    }
+
+    json training_service::uninstall_purge()
+    {
+        // The loop of the roles leaves them to this request once its inventory ended. A loop held by a request to
+        // the relay or to the worker for more than half a minute has it ended; nothing is purged before the loop
+        // and its inventory have let go of the workspace and of the journal. Each request of the pipe runs on a thread
+        // of its own: a second uninstallation meanwhile is refused.
+        if (uninstall_busy_.exchange(true))
+        {
+            json busy = json::object();
+            busy["error"] = "an uninstallation is under way";
+            busy["busy"] = true;
+            return busy;
+        }
+        struct release
+        {
+            std::atomic<bool>& busy;
+            ~release() { busy = false; }
+        } released{uninstall_busy_};
+        roles_parked_ = false;
+        uninstalling_ = true;
+        for (int k = 0; k < 300 && !roles_parked_; ++k)
+            Sleep(100);
+        bool abandoned = false;
+        // The requests of the relay and of the worker taken again, unless the service stops: a stop that begins
+        // meanwhile ends them again.
+        const auto restore_requests = [this](bool worker) {
+            if (service_stops_)
+                return;
+            http_restore();
+            if (worker)
+                client_->reset();
+            if (service_stops_)
+            {
+                http_cancel_all("the service stops");
+                client_->abandon("the service stops");
+            }
+        };
+        if (!roles_parked_)
+        {
+            // The inventory under way stops as at a stop of the roles: what it decided stays, nothing more.
+            http_cancel_all("the uninstallation");
+            client_->abandon("the uninstallation");
+            abandoned = true;
+            corpus_stop_ = true;
+            end_collector();
+            for (int k = 0; k < 1200 && !roles_parked_; ++k)
+                Sleep(100);
+            // The worker stays abandoned through the purge, or until the roles go on.
+            restore_requests(false);
+        }
+        json report = json::object();
+        if (!roles_parked_)
+        {
+            // The loop still holds the workspace and the journal: nothing is purged, the roles go on with a worker
+            // that takes requests again, and the installer says so and keeps the service for another attempt.
+            if (abandoned)
+                restore_requests(true);
+            uninstalling_ = false;
+            log_error("uninstall: the roles did not stop; the data of the component stays");
+            report["error"] = "the roles did not stop: the data of the component stays in " + folder_;
+            return report;
+        }
+        std::shared_ptr<training_host> h;
+        {
+            std::lock_guard<std::mutex> lock(host_m_);
+            h.swap(host_);
+        }
+        try
+        {
+            if (h)
+            {
+                // The ends of the roles are given a minute to reach the relay; the requests still in progress then
+                // end, and everything purges.
+                report["roles"] = h->uninstall(60, [] { http_cancel_all("the uninstallation"); });
+                restore_requests(false);
+            }
+            else if (ws_)
+            {
+                // A component turned off contacts no relay: a host made for the purge, never started, purges here.
+                h = make_host();
+                report["roles"] = h->uninstall(0);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            if (http_cancelled())
+                restore_requests(false);
+            log_error(std::string("uninstall: ") + e.what());
+            report["roles_error"] = e.what();
+        }
+        h.reset();
+        student_active_ = false;
+        // What the roles leave: every area the registry of the workspace knows, the corpora of Pseudalis, the
+        // journal and the folder of the state. The folder of the state, the marker of the workspace and the
+        // settings, which name the workspace, stay unless the purge ran whole, and the installer names the
+        // workspace whose files may remain.
+        bool purged = false;
+        const std::string workspace_root = ws_ ? ws_->root() : workspace_folder();
+        if (ws_ && journal_)
+        {
+            try
+            {
+                std::set<std::string> areas;
+                for (const file_entry& f : journal_->files())
+                    areas.insert(f.session);
+                size_t refused = 0;
+                for (const std::string& area : areas)
+                {
+                    refused += ws_->purge(area).refused.size();
+                    journal_->erase_documents(area);
+                }
+                report["pseudalis_left"] = static_cast<long long>(forget_every_corpus(*journal_, *pseudalis_));
+                if (refused > 0)
+                    report["purge_error"] = std::to_string(refused) + " entries of the registry could not be removed "
+                        "(held, or outside the workspace)";
+                else
+                    purged = true;
+            }
+            catch (const std::exception& e)
+            {
+                report["purge_error"] = e.what();
+            }
+        }
+        else if (!journal_ && !file_exists(join_path(join_path(folder_, "state"), "training.db")) &&
+                 holds_only_marker(workspace_root))
+            purged = true;      // no journal was ever written, and the workspace holds no file
+        else
+        {
+            std::string why;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                why = workspace_problem_;
+            }
+            report["purge_error"] = "the workspace of the component is not open (" +
+                (why.empty() ? std::string("no journal names its files") : why) + ")";
+        }
+        if (!purged)
+        {
+            log_error("uninstall: " + report["purge_error"].as_string() + "; the state, the settings and the "
+                "workspace " + workspace_root + " stay");
+            report["workspace"] = workspace_root;
+            std::lock_guard<std::mutex> lock(m_);
+            settings_.enabled = false;
+            settings_changed_ = true;
+            roles_ = json();
+            return report;
+        }
+        ws_.reset();
+        journal_.reset();
+        // The folder of the state, which SYSTEM and the administrators alone change, empties whole.
+        const std::string state = join_path(folder_, "state");
+        WIN32_FIND_DATAW found = {};
+        HANDLE walk = FindFirstFileW(widen(join_path(state, "*")).c_str(), &found);
+        if (walk != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (!(found.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+                    DeleteFileW(widen(join_path(state, narrow(found.cFileName))).c_str());
+            }
+            while (FindNextFileW(walk, &found));
+            FindClose(walk);
+        }
+        RemoveDirectoryW(widen(state).c_str());
+        {
+            // The workspace, emptied by the purges: its marker, then its folders, each removed only when empty.
+            remove_file(join_path(workspace_root, ".albireo-training"));
+            for (const std::string& top : workspace_folders())
+                RemoveDirectoryW(widen(join_path(workspace_root, top)).c_str());
+            RemoveDirectoryW(widen(workspace_root).c_str());
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            settings_.enabled = false;
+            settings_changed_ = true;
+            roles_ = json();
+            remove_file(join_path(folder_, "settings.json"));
+        }
+        log_info("uninstall: the roles ended and the data of the component purged");
+        return report;
+    }
+
+    void training_service::corpus_inventory(std::shared_ptr<training_host> host)
+    {
+        // The collector of the console session reads the documents of its account: confined, without network,
+        // without any right to write.
+        std::string error, session;
+        effective_policy policy;
+        if (!host->corpus_policy(policy, session))
+        {
+            corpus_running_ = false;
+            return;
+        }
+        const DWORD console = WTSGetActiveConsoleSessionId();
+        HANDLE token = console != 0xFFFFFFFF ? win::collector_token(console, error) : nullptr;
+        std::string profile;
+        HANDLE user = nullptr;
+        if (console != 0xFFFFFFFF && WTSQueryUserToken(console, &user))
+        {
+            wchar_t raw[MAX_PATH] = {};
+            DWORD size = MAX_PATH;
+            if (GetUserProfileDirectoryW(user, raw, &size))
+                profile = narrow(raw);
+            CloseHandle(user);
+        }
+        win::job j;
+        win::confined_process p;
+        if (!token || profile.empty() || !j.limit(512ull << 20, 1, error) ||
+            !win::start_confined(token, widen(program("albireo-training-collector.exe")), L"", L"winsta0\\default", j,
+                p, error))
+        {
+            log_error("inventory: " + (token ? error : std::string("no console session with a profile")));
+            if (token) CloseHandle(token);
+            corpus_running_ = false;
+            return;
+        }
+        CloseHandle(token);
+        // The job is known while the collector runs, and forgotten on every way out of this function.
+        struct known_job
+        {
+            training_service& s;
+            known_job(training_service& owner, win::job& job) : s(owner)
+            {
+                // A stop that ran before the job was known ends it here, before its walk.
+                std::lock_guard<std::mutex> lock(s.collector_m_);
+                s.collector_job_ = &job;
+                if (s.corpus_stop_)
+                    job.terminate(1);
+            }
+            ~known_job()
+            {
+                std::lock_guard<std::mutex> lock(s.collector_m_);
+                s.collector_job_ = nullptr;
+            }
+        } known(*this, j);
+        try
+        {
+            channel ch = handle_channel(p.from_child, p.to_child, 1u << 20);
+            collector_client collector(ch);
+            // The documents of the account by default; the included folders of the policy otherwise. The
+            // folders of the component, of Albireo and of Pseudalis are never entered.
+            inventory_scope scope;
+            scope.roots = policy.included_folders.empty() ? std::vector<std::string>{profile} : policy.included_folders;
+            scope.excluded = policy.excluded_folders;
+            for (const char* sub : {"AppData", "OneDrive"})
+                scope.excluded.push_back(join_path(profile, sub));
+            scope.excluded.push_back(folder_);
+            scope.excluded.push_back(ws_->root());
+            fictive_pseudonymizer pseudo(*pseudalis_, *journal_, session,
+                fictive_settings_for(policy, computer_language()));
+            const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
+            corpus_builder::counts counts;
+            // A stop of the roles ends the walk or the reading at once: what the inventory decided stays, and no
+            // document leaves the corpus for not being listed.
+            const auto visitor = [&](const corpus_builder::visitor& visit) {
+                return [&](const file_facts& f, const std::string& why) {
+                    if (corpus_stop_)
+                        throw inventory_stopped("the roles stop");
+                    return visit(f, why);
+                };
+            };
+            host->update_corpus(
+                [&](const corpus_builder::visitor& visit) {
+                    // The walk of the computer never enters the import folder, which has a walk of its own with
+                    // the families the session allows there.
+                    inventory_scope computer = scope;
+                    if (!policy.import_folder.empty())
+                        computer.excluded.push_back(policy.import_folder);
+                    collector.inventory(computer, policy, now_unix(), visitor(visit));
+                    // A stop between the two walks ends the inventory there: no document of the import folder
+                    // leaves the corpus for not being listed.
+                    if (corpus_stop_)
+                        throw inventory_stopped("the roles stop");
+                    if (!policy.import_folder.empty())
+                    {
+                        inventory_scope import = scope;
+                        import.roots = {policy.import_folder};
+                        effective_policy p = policy;
+                        p.families = policy.import_families;
+                        collector.inventory(import, p, now_unix(), visitor(visit));
+                    }
+                },
+                [&](const file_facts& f) {
+                    if (corpus_stop_)
+                        throw inventory_stopped("the roles stop");
+                    // A collector ended by the stop fails its reading: the document keeps its former decision.
+                    try
+                    {
+                        return collector.read(f, max_bytes);
+                    }
+                    catch (const std::exception&)
+                    {
+                        if (corpus_stop_)
+                            throw inventory_stopped("the roles stop");
+                        throw;
+                    }
+                },
+                pseudo.function(), pseudo.writer(), pseudo.readiness(), &counts);
+            collector.quit();
+            log_info("inventory: " + std::to_string(counts.used) + " documents in the corpus");
+        }
+        catch (const std::exception& e)
+        {
+            log_error(std::string("inventory: ") + e.what());
+        }
+        WaitForSingleObject(p.process, 5000);
+        j.terminate(1);
+        p.close();
+        corpus_running_ = false;
+    }
+
+    json training_service::roles_status(training_host& host)
+    {
+        json r = host.status();
+        // The key of the organization goes to an elevated administrator alone (master_key).
+        if (r.contains("master"))
+            r["master"].erase("organization_key");
+        return r;
+    }
+
+    // Writes the files of an export as the client of the pipe, in a folder that holds no link: the service writes
+    // nothing where the client could not.
+    void write_export_as_client(HANDLE pipe, const std::string& folder, const std::string& parameters,
+        const std::string& report)
+    {
+        if (!ImpersonateNamedPipeClient(pipe))
+            throw std::runtime_error("the export cannot be written as the client of the window");
+        std::string error;
+        try
+        {
+            // The client opened the pipe for impersonation (win::open_service_pipe): an identification alone opens
+            // no file.
+            HANDLE token = nullptr;
+            SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+            DWORD size = 0;
+            if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
+            {
+                GetTokenInformation(token, TokenImpersonationLevel, &level, sizeof(level), &size);
+                CloseHandle(token);
+            }
+            if (level < SecurityImpersonation)
+                throw std::runtime_error("the window did not let the service write the export as itself");
+            const DWORD attributes = GetFileAttributesW(widen(folder).c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+                error = "the folder " + folder + " does not exist";
+            else if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                error = "the folder " + folder + " is a link: choose the folder it leads to";
+            else if (!write_file_atomic(join_path(folder, "parameters.bin"), parameters) ||
+                     !write_file_atomic(join_path(folder, "report.json"), report))
+                error = "the export cannot be written in " + folder;
+        }
+        catch (const std::exception& e)
+        {
+            error = e.what();
+        }
+        RevertToSelf();
+        if (!error.empty())
+            throw std::runtime_error(error);
+    }
+
+    json training_service::role_request(const std::string& type, const json& request, HANDLE pipe)
+    {
+        // A copy of the host: the thread of the roles may stop it meanwhile, and it ends with the last copy.
+        const std::shared_ptr<training_host> h = host();
+        if (!h)
+            throw std::runtime_error("the component is off, or its workspace is not ready");
+        json reply = json::object();
+        strict_object o(request, "request", 4);
+        o.choice("type", {type});
+        if (type == "master_create")
+        {
+            master_request r = master_request::from_json(o.raw("master"));
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                r.grant = settings_.relay.grant;
+            }
+            o.done();
+            reply = h->create_session(r);
+        }
+        else if (type == "master_accept" || type == "master_decline" || type == "master_exclude")
+        {
+            const std::string key = o.hex("key", 16);
+            o.done();
+            if (type == "master_accept") h->accept(key);
+            else if (type == "master_decline") h->decline(key);
+            else h->exclude(key);
+            reply["ok"] = true;
+        }
+        else if (type == "master_dissolve")
+        {
+            o.done();
+            h->dissolve();
+            reply["ok"] = true;
+        }
+        else if (type == "master_export")
+        {
+            const std::string folder = o.text("folder", 1024);
+            o.done();
+            std::string parameters, report;
+            h->export_bytes(parameters, report);
+            write_export_as_client(pipe, folder, parameters, report);
+            log_info("master: final model and report exported");
+            reply["ok"] = true;
+        }
+        else if (type == "master_purge")
+        {
+            const bool force = o.boolean("force", false);
+            o.done();
+            h->purge_master(force);
+            reply["ok"] = true;
+        }
+        else if (type == "master_key")
+        {
+            o.done();
+            const json st = h->status();
+            reply["organization_key"] = st.contains("master") ? st["master"]["organization_key"] : json();
+        }
+        else if (type == "student_join")
+        {
+            const student_request r = student_request::from_json(o.raw("student"));
+            o.done();
+            reply = h->join_session(r);
+            corpus_requested_ = true;
+        }
+        else if (type == "student_leave")
+        {
+            const bool force = o.boolean("force", false);
+            o.done();
+            h->leave(force);
+            reply["ok"] = true;
+        }
+        else if (type == "inventory")
+        {
+            o.done();
+            corpus_requested_ = true;
+            reply["ok"] = true;
+        }
+        return reply;
+    }
+
     void training_service::run(std::atomic<bool>& stop)
     {
         if (!secure_)
@@ -607,6 +1408,8 @@ namespace
         {
             log_error("workspace: " + error + "; nothing is computed");
             confined = false;
+            std::lock_guard<std::mutex> lock(m_);
+            workspace_problem_ = error;
         }
         resource_settings resources;
         bool enabled = false;
@@ -615,6 +1418,22 @@ namespace
             resources = settings_.resources;
             enabled = settings_.enabled;
         }
+        if (workspace_ok)
+        {
+            try
+            {
+                open_workspace(workspace);
+                // The deletions of corpora of Pseudalis left pending by an earlier run go first.
+                replay_corpus_deletions(*journal_, *pseudalis_);
+            }
+            catch (const std::exception& e)
+            {
+                log_error(std::string("workspace: ") + e.what() + "; the roles stay off");
+                std::lock_guard<std::mutex> lock(m_);
+                workspace_problem_ = e.what();
+            }
+        }
+        std::thread roles([this, &stop] { roles_loop(stop); });
         win::host_sensors sensors(widen(workspace));
         log_info("sensors: " + sensors.description());
         ULARGE_INTEGER free_bytes = {}, total = {}, free_total = {};
@@ -653,6 +1472,7 @@ namespace
             probe_albireo(r);
             const protection_decision d = engine.update(r);
             manage_worker(d);
+            computing_ = d.compute;
             std::string reasons;
             for (const auto& w : d.reasons) reasons += (reasons.empty() ? "" : ",") + w;
             if (reasons != last_reasons)
@@ -695,13 +1515,22 @@ namespace
             s["budget"] = static_cast<unsigned long long>(budget.budget);
             s["reserve"] = static_cast<unsigned long long>(budget.reserve);
             s["resources"] = applied.to_json();
+            s["inventory_running"] = corpus_running_.load();
             {
                 std::lock_guard<std::mutex> lock(m_);
+                s["roles"] = roles_;
                 s["relay"] = relay_status_;
+                s["policy"] = settings_.policy.to_json();
                 status_ = s;
             }
             WaitForSingleObject(stop_event, 500);
         }
+        // The roles stop first: the requests to the relay in progress end at once, those of their student fail, and
+        // the worker ends.
+        service_stops_ = true;
+        http_cancel_all("the service stops");
+        client_->abandon("the service stops");
+        roles.join();
         stop_worker(true);
         agents.detach();
         ui.detach();
@@ -812,11 +1641,13 @@ namespace
         CloseHandle(pipe);
     }
 
-    bool client_is_administrator(HANDLE pipe)
+    // Whether the client is an elevated administrator, and whether its account is one of an administrator: the
+    // token of the window, not elevated, carries the group of the administrators for denial only.
+    void client_rights_of(HANDLE pipe, bool& elevated, bool& administrator_account)
     {
-        if (!ImpersonateNamedPipeClient(pipe)) return false;
+        elevated = administrator_account = false;
+        if (!ImpersonateNamedPipeClient(pipe)) return;
         HANDLE token = nullptr;
-        BOOL member = FALSE;
         if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
         {
             SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
@@ -824,13 +1655,25 @@ namespace
             if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0,
                     &admins))
             {
-                if (!CheckTokenMembership(token, admins, &member)) member = FALSE;
+                BOOL member = FALSE;
+                if (CheckTokenMembership(token, admins, &member) && member)
+                    elevated = true;
+                DWORD size = 0;
+                GetTokenInformation(token, TokenGroups, nullptr, 0, &size);
+                std::vector<unsigned char> buffer(size);
+                if (size > 0 && GetTokenInformation(token, TokenGroups, buffer.data(), size, &size))
+                {
+                    const TOKEN_GROUPS* groups = reinterpret_cast<const TOKEN_GROUPS*>(buffer.data());
+                    for (DWORD i = 0; i < groups->GroupCount; ++i)
+                        if (EqualSid(groups->Groups[i].Sid, admins))
+                            administrator_account = true;
+                }
                 FreeSid(admins);
             }
             CloseHandle(token);
         }
         RevertToSelf();
-        return member != FALSE;
+        administrator_account = administrator_account || elevated;
     }
 
     void training_service::ui_server(std::atomic<bool>& stop)
@@ -876,8 +1719,16 @@ namespace
             try
             {
                 // The identity of the client is the one of the message just read.
-                const bool administrator = client_is_administrator(pipe);
-                reply = answer(parse_canonical(frame, 1 << 16, 6, 512), administrator);
+                client_rights rights;
+                client_rights_of(pipe, rights.elevated, rights.administrator_account);
+                reply = answer(parse_canonical(frame, 1 << 16, 6, 512), rights, pipe);
+            }
+            catch (const waiting_for_relay& e)
+            {
+                // The window offers to do it on this computer alone.
+                reply = json::object();
+                reply["error"] = e.what();
+                reply["force_possible"] = true;
             }
             catch (const std::exception& e)
             {
@@ -890,15 +1741,21 @@ namespace
         CloseHandle(pipe);
     }
 
-    json training_service::answer(const json& request, bool administrator)
+    json training_service::answer(const json& request, const client_rights& rights, HANDLE pipe)
     {
         const std::string type = request["type"].as_string();
         if (type == "status")
         {
             std::lock_guard<std::mutex> lock(m_);
-            return status_;
+            if (rights.administrator_account)
+                return status_;
+            // The folders of the policy name the accounts of the computer: another user sees how many there are.
+            json s = status_;
+            if (s.contains("policy"))
+                s["policy"] = policy_seen_by_accounts(s["policy"]);
+            return s;
         }
-        if (!administrator)
+        if (!rights.elevated)
             throw schema_error("this request needs the rights of an administrator");
         json reply = json::object();
         if (type == "enable")
@@ -936,7 +1793,42 @@ namespace
             // cost the computer for nothing.
             relay_status_ = relay_status(r);
             settings_changed_ = true;
+            // The installations reach the relay through clients made for its address: the roles start again.
+            restart_roles_ = true;
             reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+        }
+        else if (type == "policy")
+        {
+            // The documents the next subscription may use: refused during a subscription, whose policy is frozen
+            // in the record of its host. The host takes it at once, and so does a host started meanwhile.
+            strict_object o(request, "request", 4);
+            o.choice("type", {"policy"});
+            const local_policy p = local_policy::from_json(o.raw("policy"));
+            o.done();
+            std::shared_ptr<training_host> h = host();
+            if (h && h->has_subscription())
+                throw std::runtime_error("the policy is frozen during a subscription: leave the session first");
+            if (h)
+                h->set_policy(p);
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                settings_.policy = p;
+                settings_changed_ = true;
+                reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+            }
+            // A host started meanwhile took the former policy: it takes this one for its next subscription.
+            std::shared_ptr<training_host> now_host = host();
+            if (now_host && now_host != h)
+                now_host->set_policy(p);
+        }
+        else if (type.compare(0, 7, "master_") == 0 || type.compare(0, 8, "student_") == 0 || type == "inventory")
+        {
+            if (type != "master_create" && type != "master_accept" && type != "master_decline" &&
+                type != "master_exclude" && type != "master_dissolve" && type != "master_export" &&
+                type != "master_purge" && type != "master_key" && type != "student_join" &&
+                type != "student_leave" && type != "inventory")
+                throw schema_error("unknown request " + type);
+            reply = role_request(type, request, pipe);
         }
         else if (type == "selftest")
         {
@@ -944,12 +1836,10 @@ namespace
         }
         else if (type == "uninstall")
         {
-            // The service holds no session yet: nothing to purge beyond the settings.
-            std::lock_guard<std::mutex> lock(m_);
-            settings_.enabled = false;
-            settings_changed_ = true;
-            reply["ok"] = remove_file(join_path(folder_, "settings.json")) ||
-                !file_exists(join_path(folder_, "settings.json"));
+            strict_object o(request, "request", 2);
+            o.choice("type", {"uninstall"});
+            o.done();
+            reply = uninstall_purge();
         }
         else
         {

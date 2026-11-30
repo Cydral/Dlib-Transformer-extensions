@@ -5,7 +5,10 @@
         albireo-training-setup /silent              installs, or updates an installation in place
         albireo-training-setup /update /silent      the same, with the return to the previous files
                                                     when the service does not answer in two minutes
-        albireo-training-setup /uninstall [/silent] purges, then removes the component
+        albireo-training-setup /uninstall [/silent] purges, then removes the component: the service ends
+                                                    the roles, gives their ends a minute to reach
+                                                    the relay and purges the data of the component
+                                                    before it answers
     The programs travel in the installer as a ZIP resource (PAYLOAD). Each file is written beside the
     one it replaces, then the two swap names; the service AlbireoTraining (LocalSystem, automatic
     delayed start) is registered or updated, the icon is registered in the Run key of the machine,
@@ -325,7 +328,57 @@ namespace
         const std::string dir = install_dir();
         json request = json::object(), reply;
         request["type"] = "uninstall";
-        ask_service(request, reply);
+        bool incomplete = false, purged = false;
+        // The service answers once the roles ended and the data purged: what did not reach the relay is told.
+        if (!ask_service(request, reply))
+        {
+            say("the service did not answer: its data stays in " + data_dir(), true);
+            incomplete = true;
+        }
+        else if (reply["busy"].as_bool(false))
+        {
+            say("another uninstallation is under way: run this one again once it ended", true);
+            return 1;
+        }
+        else if (reply.contains("error"))
+        {
+            // The roles did not stop, and the service purged nothing: the service and the programs stay, so that the
+            // uninstallation can run again once the roles are free.
+            say("the service could not end its roles (" + reply["error"].as_string() + "): nothing is removed; run "
+                "the uninstallation again", true);
+            return 1;
+        }
+        else
+        {
+            const json& roles = reply["roles"];
+            if (roles.is_object() && !roles["master_told"].as_bool(true))
+                say("the end of the session of the master did not reach the relay: it closes at its retention", true);
+            if (roles.is_object() && !roles["student_told"].as_bool(true))
+                say("the end of the subscription did not reach the relay: the master removes the member after 7 "
+                    "days", true);
+            if (reply["pseudalis_left"].as_int(0) > 0)
+            {
+                say(std::to_string(reply["pseudalis_left"].as_int(0)) + " corpus of Pseudalis could not be deleted: "
+                    "delete them in Pseudalis", true);
+                incomplete = true;
+            }
+            // The errors of the roles and of the purge: the removal goes on, and says what may remain.
+            if (reply.contains("roles_error"))
+            {
+                say("the roles ended with an error (" + reply["roles_error"].as_string() + "): the relay may not "
+                    "know that they ended", true);
+                incomplete = true;
+            }
+            if (reply.contains("purge_error"))
+            {
+                say("the purge of the data of the component did not end (" + reply["purge_error"].as_string() +
+                    "): its state and its settings stay, and files of its workspace " +
+                    reply["workspace"].as_string() + " may remain", true);
+                incomplete = true;
+            }
+            else
+                purged = true;
+        }
         stop_service();
         {
             service_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS));
@@ -357,12 +410,26 @@ namespace
         }
         remove_file(join_path(dir, "training-files.json"));
         RemoveDirectoryW(widen(dir).c_str());
-        for (const char* name : {"settings.json", "service.log", "service.log.1"})
-            remove_file(join_path(data_dir(), name));
+        // The settings name the workspace of the component, which may lie outside its data folder, and the log
+        // tells why the purge did not end: they stay while the data was not purged.
+        if (purged)
+        {
+            for (const char* name : {"settings.json", "service.log", "service.log.1"})
+                remove_file(join_path(data_dir(), name));
+            if (file_exists(join_path(data_dir(), "settings.json")))
+            {
+                say("the settings could not be deleted: " + join_path(data_dir(), "settings.json"), true);
+                incomplete = true;
+            }
+        }
+        else if (!list_dir(data_dir()).empty())
+            say("the state and the log stay in " + data_dir() + ", with the settings if they were saved: install "
+                "Albireo-Training again and uninstall it to end the purge", true);
         RemoveDirectoryW(widen(data_dir()).c_str());
         RegDeleteKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Albireo-Training", KEY_WOW64_64KEY, 0);
-        say("Albireo-Training is removed");
-        return 0;
+        say(incomplete ? "Albireo-Training is removed; the messages above say what may remain" :
+            "Albireo-Training is removed");
+        return incomplete ? 1 : 0;
     }
 }
 

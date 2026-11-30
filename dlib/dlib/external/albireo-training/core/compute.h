@@ -98,11 +98,16 @@ namespace training
                 - Sends head, given its type and its other members, with an identifier and the
                   number of data frames, then data; waits for the answer and returns it, its data
                   frames moved into answer_data when it is given.
+                - The answer may carry max_answer_bytes of data at most: answer_frames() tells the
+                  reader of the pipe how many frames it may take for the request sent last, so
+                  that a worker that announces more is taken for broken.
                 - Throws worker_failure on an answer "failed", when the frames cannot be written
                   and once abandoned.
         !*/
         json request(json head, const std::vector<std::string>& data = std::vector<std::string>(),
-            std::vector<std::string>* answer_data = nullptr);
+            std::vector<std::string>* answer_data = nullptr, long long max_answer_bytes = 0);
+        // The data frames of frame_bytes each that an answer to the request sent last may carry.
+        long long answer_frames(size_t frame_bytes);
 
     private:
         sender send_;
@@ -116,6 +121,7 @@ namespace training
         std::string abandoned_;                // why, until reset()
         std::string last_abandon_;
         unsigned long abandons_ = 0;           // abandon() calls so far
+        long long answer_bytes_ = 0;           // what the answer to the request sent last may carry
     };
 
     // The tokenizer of the session ("bytes" or "bpe"), then each document of the corpus; send_text()

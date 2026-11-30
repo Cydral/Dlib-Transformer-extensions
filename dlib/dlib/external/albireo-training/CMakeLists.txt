@@ -9,6 +9,7 @@
 #   build-training/bin/test_core <scratch folder>
 #   build-training/bin/test_round
 #   build-training/bin/test_resume
+#   build-training/bin/test_checkpoint
 #   build-training/bin/test_compute build-training/bin/albireo-training-worker
 #
 # The core (core/) depends on no library of the system and is tested alone under Linux; the
@@ -118,8 +119,8 @@ target_compile_options(training_core PRIVATE ${TRAINING_WARNINGS})
 
 # Cygnus-M takes several gigabytes of memory to compile; the option leaves it out on a small machine.
 option(ALBIREO_TRAINING_CYGNUS_M "Compile the architecture Cygnus-M into the component" ON)
-add_library(training_round STATIC core/round.cpp core/model.cpp core/model_cygnus_s.cpp core/model_cygnus_test.cpp
-   core/compute.cpp core/session_runner.cpp)
+add_library(training_round STATIC core/round.cpp core/round_checkpoint.cpp core/model.cpp core/model_cygnus_s.cpp
+   core/model_cygnus_test.cpp core/compute.cpp core/session_runner.cpp)
 if (ALBIREO_TRAINING_CYGNUS_M)
    target_sources(training_round PRIVATE core/model_cygnus_m.cpp)
 else()
@@ -139,7 +140,8 @@ add_library(training_programs STATIC core/channel.cpp core/collector.cpp core/pr
 target_link_libraries(training_programs PUBLIC training_collect)
 
 # The relay of the website as the engines reach it, through the downloads of Albireo.
-add_library(training_net STATIC core/http_relay.cpp core/pseudonymize.cpp ${TRAINING_ALBIREO_DIR}/host/http_fetch.cpp
+add_library(training_net STATIC core/http_relay.cpp core/pseudonymize.cpp core/checkpoint_store.cpp
+   core/student_corpus.cpp core/training_host.cpp ${TRAINING_ALBIREO_DIR}/host/http_fetch.cpp
    ${TRAINING_ALBIREO_DIR}/host/pseudonyms.cpp ${TRAINING_ALBIREO_DIR}/host/certificates.cpp)
 target_link_libraries(training_net PUBLIC training_round training_collect dlib::httplib)
 if (WIN32)
@@ -162,7 +164,8 @@ if (WIN32)
    target_link_libraries(training_windows PUBLIC training_core fwpuclnt wtsapi32 userenv pdh ole32 advapi32)
    target_compile_options(training_windows PRIVATE ${TRAINING_WARNINGS})
    add_executable(albireo-training-service host/service.cpp ${TRAINING_ALBIREO_DIR}/windows/service_client.cpp)
-   target_link_libraries(albireo-training-service PRIVATE training_programs training_windows dlib::httplib)
+   target_link_libraries(albireo-training-service PRIVATE training_net training_programs training_windows
+      dlib::httplib crypt32)
    set(TRAINING_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
    configure_file(windows/tray.rc.in ${CMAKE_BINARY_DIR}/payload/tray.rc @ONLY)
    add_executable(albireo-training WIN32 windows/tray.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
@@ -240,6 +243,10 @@ if (ALBIREO_TRAINING_TESTS)
    target_link_libraries(test_resume PRIVATE training_round)
    target_compile_options(test_resume PRIVATE ${TRAINING_WARNINGS})
 
+   add_executable(test_checkpoint tests/test_checkpoint.cpp)
+   target_link_libraries(test_checkpoint PRIVATE training_net)
+   target_compile_options(test_checkpoint PRIVATE ${TRAINING_WARNINGS})
+
    if (NOT WIN32)
       # Starts the worker as a child process: test_compute <worker program>.
       add_executable(test_compute tests/test_compute.cpp)
@@ -252,6 +259,15 @@ if (ALBIREO_TRAINING_TESTS)
    add_executable(test_relay_round tests/test_relay_round.cpp)
    target_link_libraries(test_relay_round PRIVATE training_net)
    target_compile_options(test_relay_round PRIVATE ${TRAINING_WARNINGS})
+
+   if (NOT WIN32)
+      # The roles of three computers through a running relay, their students computed by two workers:
+      # test_host <address of the relay> <worker program> <scratch folder>.
+      add_executable(test_host tests/test_host.cpp)
+      target_link_libraries(test_host PRIVATE training_net training_programs)
+      add_dependencies(test_host albireo-training-worker)
+      target_compile_options(test_host PRIVATE ${TRAINING_WARNINGS})
+   endif()
 
    # The corpora of Pseudalis, played by a server of the test; --installed for the Pseudalis of the computer.
    add_executable(test_pseudalis tests/test_pseudalis.cpp)

@@ -75,7 +75,10 @@ class answer:
         # What a failure shows: the status and the error of the relay, never a body that may hold a secret.
         if self.status == 0:
             return "no answer: %s" % self.raw.decode(errors="replace")[:200]
-        return "status %d%s" % (self.status, ", error " + self.error() if self.error() else "")
+        # A refusal without the answer of the relay comes from the server or its application firewall, which
+        # refuses PUT, DELETE and PATCH on a shared hosting of OVHcloud while it is active.
+        before = ", not an answer of the relay (server or firewall)" if self.status >= 400 and not self.error() else ""
+        return "status %d%s%s" % (self.status, ", error " + self.error() if self.error() else "", before)
 
 
 def call(url, method="GET", token=None, body=None, extra=None, attempts=3, follow=False):

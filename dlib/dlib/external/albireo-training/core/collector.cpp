@@ -373,6 +373,12 @@ namespace training
                     visiting = false;
             }
         }
+        catch (const inventory_stopped&)
+        {
+            // The caller stops the walk: the rest of its answer is never read.
+            broken_ = true;
+            throw;
+        }
         catch (const std::exception&)
         {
             broken_ = true;

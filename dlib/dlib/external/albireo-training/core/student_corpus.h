@@ -1,0 +1,81 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_STUDENT_CORPUS_H_
+#define ALBIREO_TRAINING_CORE_STUDENT_CORPUS_H_
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "compute.h"
+#include "corpus.h"
+#include "journal.h"
+#include "policy.h"
+#include "workspace.h"
+
+/*
+    The data of the subscription of a student: the policy the computer applies to the session (its
+    local policy intersected with the rules of the master), the corpus of the session built from the
+    documents of the computer, and what the worker receives of it. The keys of the corpus (its data
+    key and the key of its journal) derive from a secret of the computer and the name of the session,
+    so that nothing more is kept for them; the purge of the session erases the files they sealed.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    class student_corpus
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The corpus of one session on this computer. update() takes one inventory through the
+                walker and the reader given (the collector in production). feed() gives the worker the
+                tokenizer of the architecture and every document of the corpus, and throws a transient
+                worker_failure while the corpus holds no document, so that the runner waits for the
+                first inventory. An inventory holds a lock of the object, which a feed takes only to
+                list the documents and to read each one, never during its requests to the worker;
+                cancel(), which takes no lock, ends the inventory under way at its next document,
+                nothing more read or pseudonymized, and refuses every later inventory and feed, so
+                that the purge of the session follows; wait_idle() returns once no inventory holds
+                the lock.
+        !*/
+    public:
+        // secret: 32 bytes of the computer; rules: the rules the description of the session gives.
+        student_corpus(journal& j, workspace& ws, const std::string& session, const std::string& secret,
+            const local_policy& local, const master_rules& rules, bool public_master);
+
+        corpus_builder::counts update(const corpus_builder::walker& walk, int64_t now,
+            const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo,
+            const std::string& writer = std::string(), const corpus_builder::readiness& ready =
+            corpus_builder::readiness());
+
+        // Throws worker_failure: transient while the corpus is empty, for good for an architecture whose
+        // tokenizer the session does not carry (anything but 256 tokens in this version).
+        void feed(worker_client& client, const std::string& architecture);
+
+        void cancel() { cancelled_ = true; }
+        bool cancelled() const { return cancelled_; }
+        void wait_idle() { std::lock_guard<std::mutex> lock(m_); }
+        // Grows each time an inventory adds a document to the corpus or removes one from it.
+        unsigned long revision() const { return revision_; }
+
+        // Fixed for the life of the object.
+        const effective_policy& policy() const { return builder_->policy(); }
+        size_t documents();
+
+    private:
+        journal& j_;
+        workspace& ws_;
+        std::string session_;
+        std::string data_key_;
+        std::unique_ptr<corpus_builder> builder_;
+        std::mutex m_;
+        std::atomic<bool> cancelled_{false};
+        std::atomic<unsigned long> revision_{0};
+    };
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_STUDENT_CORPUS_H_

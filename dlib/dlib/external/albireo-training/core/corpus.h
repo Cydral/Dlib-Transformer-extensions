@@ -147,6 +147,14 @@ namespace training
                   writer pseudonymized is read again. While ready answers false, a document to
                   pseudonymize is set aside unread (pseudonymization), and read at a later
                   inventory.
+                - A walk that throws ends the inventory before any document is decided; a reader
+                  that throws inventory_stopped ends it at that document, the documents decided
+                  before it keeping their decision: in both cases no document leaves the corpus
+                  for not being listed, and the exception reaches the caller.
+                - A file of the corpus that the workspace cannot remove (held by another process)
+                  never ends the inventory: its document leaves the corpus, its file still named
+                  by the registry, and each later inventory removes the file once it can, as it
+                  removes a file of the corpus that no document names.
         !*/
         counts update(const walker& walk, int64_t now, const reader& read, const pseudonymizer& pseudo,
             const std::string& writer = std::string(), const readiness& ready = readiness());

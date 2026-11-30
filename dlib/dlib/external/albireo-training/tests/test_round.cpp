@@ -440,6 +440,151 @@ namespace
         size_t calls_ = 0;
     };
 
+    // A relay whose room for the objects of the members runs out while tight is set.
+    class tight_relay : public memory_relay
+    {
+    public:
+        relay_space space(const std::string& session) override
+        {
+            relay_space out = memory_relay::space(session);
+            if (tight)
+                out.members = 0;
+            return out;
+        }
+        bool tight = false;
+    };
+
+    // A cohort gone silent holds no one out of the session: the student that subscribes meanwhile, as a
+    // computer whose checkpoint was lost subscribes again, is admitted at the next extension of the round,
+    // contributes to it, and the session goes on with it to its last round. With a relay out of room at that
+    // extension, the cohort is drawn within the other bounds of the session (max_cohort, 0 for none), and the
+    // round takes the updates of the cohort it published.
+    void silent_cohort(bool tight, long long max_cohort = 0)
+    {
+        tight_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 3;
+        settings.min_students = 1;
+        settings.round_seconds = 600;
+        settings.max_cohort = max_cohort;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        // The first student subscribes and is never heard again: its engine is gone.
+        cygnus_student lost_model(texts[0], 21), again_model(texts[1], 22);
+        student_engine lost(relay, session, master.sign_public(), master.agree_public(), lost_model, settings,
+            privacy, 7);
+        lost.subscribe(offer, std::string());
+        student_engine again(relay, session, master.sign_public(), master.agree_public(), again_model, settings,
+            privacy, 8);
+        long long now = 1000;
+        bool sent = false;
+        for (int iteration = 0; iteration < 20000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            // The other student subscribes once the round runs with the silent cohort; the room of the relay comes
+            // back once it is admitted.
+            if (!sent && master.members() == 1 && !master.history().empty())
+            {
+                again.subscribe(offer, std::string());
+                sent = true;
+                relay.tight = tight;
+            }
+            if (relay.tight && master.members() == 2)
+                relay.tight = false;
+            if (sent)
+                moved = again.step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        size_t outside = 0;
+        for (const std::string& why : master.refusals())
+            outside += why.find("outside the cohort") != std::string::npos ? 1 : 0;
+        check(sent && master.finished() && master.history().size() == 3 && master.history()[0].extensions >= 1 &&
+              master.history()[0].updates == 1 && again.accepted() && again.state() == master.state() && outside == 0,
+            max_cohort > 0 ? "with a cohort of one member at most, drawn without room, the round takes its cohort" :
+            tight ? "with the relay out of room at that extension, the round takes the update of that student" :
+                "a student that subscribes while the cohort is silent joins at the next extension of the round");
+    }
+
+    // A relay without room at the extension of a round: the draw stays within the cohort the round published. A
+    // round announced to one member takes one update, whichever member the draws name, the students admitted at
+    // its extension included.
+    void bounded_extension()
+    {
+        tight_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 3;
+        settings.min_students = 1;
+        settings.round_seconds = 600;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        // The first student is never heard; two others subscribe once the round runs, and the relay has no room
+        // until the round takes an update.
+        cygnus_student silent_model(texts[0], 41), first_model(texts[1], 42), second_model(texts[2], 43);
+        student_engine silent(relay, session, master.sign_public(), master.agree_public(), silent_model, settings,
+            privacy, 7);
+        student_engine first(relay, session, master.sign_public(), master.agree_public(), first_model, settings,
+            privacy, 8);
+        student_engine second(relay, session, master.sign_public(), master.agree_public(), second_model, settings,
+            privacy, 9);
+        silent.subscribe(offer, std::string());
+        long long now = 1000;
+        bool sent = false;
+        for (int iteration = 0; iteration < 40000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            if (!sent && master.members() == 1 && !master.history().empty())
+            {
+                first.subscribe(offer, std::string());
+                second.subscribe(offer, std::string());
+                sent = true;
+                relay.tight = true;
+            }
+            if (relay.tight && master.history()[0].updates > 0)
+                relay.tight = false;
+            if (sent)
+            {
+                moved = first.step(now) || moved;
+                moved = second.step(now) || moved;
+            }
+            if (!moved)
+                now += 60;
+        }
+        size_t outside = 0;
+        for (const std::string& why : master.refusals())
+            outside += why.find("outside the cohort") != std::string::npos ? 1 : 0;
+        check(sent && master.finished() && master.history().size() == 3 && master.history()[0].updates == 1 &&
+              master.history()[0].extensions >= 1 && outside == 0,
+            "without room at its extension, a round announced to one member takes one update (" +
+            std::to_string(master.history().empty() ? 0 : master.history()[0].updates) + ")");
+    }
+
     void flaky_network()
     {
         flaky_relay relay;
@@ -717,13 +862,23 @@ int main()
             stopped = stopped && value < 0 && std::abs(-value - two.epsilon(bounded.delta)) < 1e-9;
         for (const std::string& why : budget.end_reasons)
             stopped = stopped && why == "privacy_budget";
+        // The round the students all left waits for its deadline before each extension: the time of the test holds
+        // about 1700 deadlines of one hour, where a round extended at every step would count 100,000 extensions.
         check(stopped && !budget.finished && budget.members == 0 && budget.history.size() == 3 &&
-              budget.history[1].updates == 3 && budget.history[2].updates == 0 && budget.same_state,
-            "the students leave at the bound of their privacy budget and no round waits for them");
+              budget.history[1].updates == 3 && budget.history[2].updates == 0 && budget.same_state &&
+              budget.history[2].extensions < 2000,
+            "the students leave at the bound of their privacy budget and no round waits for them (" +
+            std::to_string(budget.history.size()) + " rounds, " +
+            std::to_string(budget.history.empty() ? 0 : budget.history.back().extensions) + " extensions, " +
+            (budget.finished ? "finished" : "open") + ")");
 
         rogue_master(false);
         rogue_master(true);
         subscriptions();
+        silent_cohort(false);
+        silent_cohort(true);
+        silent_cohort(true, 1);
+        bounded_extension();
         flaky_network();
     }
     catch (const std::exception& e)

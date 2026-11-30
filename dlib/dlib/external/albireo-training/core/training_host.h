@@ -1,0 +1,305 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_TRAINING_HOST_H_
+#define ALBIREO_TRAINING_CORE_TRAINING_HOST_H_
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "../../albireo/common/json.h"
+#include "checkpoint_store.h"
+#include "compute.h"
+#include "http_relay.h"
+#include "journal.h"
+#include "round.h"
+#include "session_runner.h"
+#include "student_corpus.h"
+#include "workspace.h"
+
+/*
+    The roles of a computer as the service holds them: the session of its master and the subscription
+    of its student, each under an installation of its own on the relay, kept across the restarts of the
+    service.
+
+    A master creates its session in this order, each step written before the next: the engine and its
+    keys, checkpointed; the record of the host, which names the session and holds the key of its
+    organization; the session on the relay, under a name the master chose, so that a creation cut short
+    is made again under the same name, by tick() while the relay does not answer; then its runner. A
+    student finds the session of its organization by the lookup identifier the key of the organization
+    derives, opens its description with that key, takes from it the keys of the master and the settings
+    of the session, and subscribes through its runner, the keys of its engine checkpointed before its
+    subscription leaves. The privacy of a student is the intersection of the local policy of the
+    computer and of the rules of its master (intersect()): the larger noise, the smaller budget.
+
+    A subscription that ends is purged by tick(), outside the lock of the host, in this order: the end
+    is written in the record of the host first ("ended"), so that the next start finishes a purge cut
+    short and takes no new subscription; then the inventory under way is cancelled, the runner stops,
+    the checkpoint goes, then what the session produced in the workspace and the corpus of Pseudalis
+    (purge()), and the record of the subscription last. A request to leave is written in the record
+    too ("leaving"): the runner of the next start sends the unsubscription when the subscription
+    left, and a subscription that never left this computer ends at once. A checkpoint out of its form
+    ends its subscription here; one that the disk or DPAPI does not give is read again a while later
+    (restart_seconds), three times at most. The master keeps its final state until its administrator
+    exports it or purges it. Each installation registers its token on the relay at its first request,
+    and again when the relay forgot it (401 unknown), which the relay does only for an installation
+    that holds no session. The master keeps its checkpoint in an area of the workspace of its own
+    (master_area()), so that this computer may also be a student of its own session.
+
+    The secrets kept on disk (tokens, keys of organizations, records of the engines) go sealed by
+    seal(), DPAPI for LocalSystem on Windows, in the folder of the state. No network request is made
+    under the lock of the host: the window and the status never wait for the relay.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    // A relay that registers its installation when the relay says it does not know it, and asks again.
+    class registering_relay : public relay
+    {
+    public:
+        explicit registering_relay(std::unique_ptr<http_relay> inner) : inner_(std::move(inner)) {}
+        http_relay& http() { return *inner_; }
+        // Registers once now, and later whenever the relay forgot the installation.
+        std::string ensure_registered();
+
+        long long deposit(const std::string& session, const std::string& box, const std::string& blob) override;
+        std::vector<std::pair<long long, std::string>> collect(const std::string& session, const std::string& box,
+            long long after) override;
+        void put_chunk(const std::string& session, const std::string& object_id, size_t index,
+            const std::string& bytes) override;
+        bool get_chunk(const std::string& session, const std::string& object_id, size_t index,
+            std::string& bytes) override;
+        void drop_object(const std::string& session, const std::string& object_id) override;
+        void join(const std::string& session, const std::string& key_id) override;
+        void leave(const std::string& session, const std::string& key_id) override;
+        relay_space space(const std::string& session) override;
+        void acknowledge(const std::string& session, const std::string& box, long long through) override;
+        void deposit_many(const std::string& session,
+            const std::vector<std::pair<std::string, std::string>>& records) override;
+        void drop_objects(const std::string& session, const std::vector<std::string>& object_ids) override;
+
+        // Runs f, registering and running it once more when the relay forgot the installation.
+        template <typename F>
+        auto with_registration(F f) -> decltype(f())
+        {
+            try
+            {
+                return f();
+            }
+            catch (const relay_failure& e)
+            {
+                if (e.status() != 401 || e.code() != "unknown")
+                    throw;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                registered_ = false;
+            }
+            ensure_registered();
+            return f();
+        }
+
+    private:
+        std::unique_ptr<http_relay> inner_;
+        std::mutex m_;
+        bool registered_ = false;
+        std::string installation_;
+    };
+
+    // A request that waits for the relay to be told something first: with force, it is done on this computer alone.
+    class waiting_for_relay : public std::runtime_error
+    {
+    public:
+        explicit waiting_for_relay(const std::string& what) : std::runtime_error(what) {}
+    };
+
+    struct host_services
+    {
+        // Seal and open the secrets the host keeps on disk; open() throws for what seal() did not write.
+        std::function<std::string(const std::string&)> seal, open;
+        // A client of the relay for the token of an installation.
+        std::function<std::unique_ptr<http_relay>(const std::string& token)> connect;
+        // Seconds since 1970.
+        std::function<long long()> clock;
+        // The layout and the initial parameters of an architecture, drawn from a seed, for a master.
+        std::function<void(const std::string& architecture, unsigned long seed, dlib::parameter_layout& layout,
+            std::vector<float>& parameters)> initial_model;
+        // The worker that computes the model of the student, and the generation of the worker of the moment.
+        worker_client* worker = nullptr;
+        const std::atomic<unsigned long>* generation = nullptr;
+        // Gives the worker the tokenizer and the corpus of the session of the student (worker_trainable); when
+        // empty, the host gives the corpus that update_corpus() builds.
+        std::function<void(worker_client&, const std::string& session)> feed;
+        // The local policy of the computer, which the rules of each master can only restrict.
+        local_policy policy;
+        // Removes what an area of the workspace holds besides a checkpoint, and for the session of a student
+        // the corpus of Pseudalis: its files of the workspace and its documents.
+        std::function<void(const std::string& area)> purge;
+        // The workspace and its journal, which keep the parts of the checkpoints.
+        workspace* ws = nullptr;
+        journal* j = nullptr;
+        // Between two steps with nothing to do: the master, and the student before its master tells.
+        double master_poll_seconds = 60;
+        double student_poll_seconds = 600;
+        double retry_seconds = 60;             // first bound of the backoff of the runners after a failure
+        // Before a subscription whose start failed, or whose checkpoint could not be read, starts again.
+        long long restart_seconds = 300;
+    };
+
+    struct master_request
+    {
+        std::string title = "Albireo-Training";
+        std::string architecture = "cygnus-test";
+        std::string visibility = "organization";   // or "public"
+        std::string grant;                         // of the operator of the relay for this installation
+        std::string terms;
+        long long rounds = 10;
+        long long inner_steps = 20;
+        long long round_seconds = 3600;
+        long long min_students = 1;
+        bool automatic = true;                     // accepts at once every request that meets the rules
+        unsigned long seed = 1;
+        // Throws schema_error on a value out of its bounds.
+        static master_request from_json(const json& value);
+    };
+
+    struct student_request
+    {
+        std::string organization_key;   // 64 hexadecimal digits for a session of an organization
+        std::string session;            // the session of the public directory, or one of the organization
+        subscription_offer offer;
+        training_options training;
+        static student_request from_json(const json& value);
+    };
+
+    class training_host
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The master and the student of this computer (see above). Its methods are safe to
+                call from several threads; each one throws std::runtime_error, with a message for the
+                window, when the request cannot be taken, and once stop() was called, so that a host
+                being replaced writes nothing more.
+        !*/
+    public:
+        training_host(const host_services& services, const std::string& state_folder);
+        ~training_host();
+
+        // Restores the session and the subscription of the last run, and starts their runners.
+        void start();
+        // Stops the runners; their checkpoints stay for the next start().
+        void stop();
+
+        // Creates the session of the master; returns its name and, for an organization, the key the students
+        // need (64 hexadecimal digits), which the window shows to the administrator. A relay that does not
+        // answer fails the request, and tick() creates the session once it answers; a relay that refuses it
+        // leaves it to be purged.
+        json create_session(const master_request& r);
+        void accept(const std::string& key_id);
+        void decline(const std::string& key_id);
+        void exclude(const std::string& key_id);
+        // Ends the session before its last round: every member stops and purges.
+        void dissolve();
+        // The final state of an ended session and its report: parameters.bin, report.json.
+        void export_bytes(std::string& parameters, std::string& report);
+        // Writes them in folder.
+        void export_model(const std::string& folder);
+        // Purges the session of the master once it ended and its end reached the relay (waiting_for_relay
+        // before); with force, at once, the relay told nothing (a relay gone for good).
+        void purge_master(bool force = false);
+
+        // Subscribes the student; returns the session and its title.
+        json join_session(const student_request& r);
+        // Leaves the session: the master is told, and the subscription purges; asked again while the request waits
+        // for the relay, throws waiting_for_relay. With force, the subscription purges at once, the master told
+        // nothing (a relay gone for good).
+        void leave(bool force = false);
+        // The local policy the next subscription applies: a subscription keeps the one it joined with.
+        void set_policy(const local_policy& policy);
+        // Whether a subscription runs or ends here, whose policy is frozen.
+        bool has_subscription();
+
+        /*!
+            ensures
+                - Takes one inventory of the documents of the computer for the subscription, through walk
+                  and read (the collector in production), pseudonymized by pseudo as the policy of the
+                  session asks; returns false when no subscription needs it.
+                - The worker receives the corpus at its next start or at its first request.
+        !*/
+        bool update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
+            const corpus_builder::pseudonymizer& pseudo, const std::string& writer = std::string(),
+            const corpus_builder::readiness& ready = corpus_builder::readiness(),
+            corpus_builder::counts* counts = nullptr);
+        // The policy the inventory of the subscription applies; false when there is no subscription.
+        bool corpus_policy(effective_policy& policy, std::string& session);
+        // Seconds since the last inventory of the subscription, -1 when it has none or none was taken.
+        long long corpus_age();
+
+        // Done by the service every few seconds: purges the subscriptions that ended, creates on the relay a
+        // session whose creation it did not answer, closes on the relay the sessions that ended.
+        void tick();
+        // The window shows the installations of both roles ("installations"), the one of the master to give to
+        // the operator of the relay, which issues its grant for it: the identifier the relay derives from the
+        // token, which the host draws here when it has none yet, without contacting the relay.
+        json status();
+
+        /*!
+            ensures
+                - Ends both roles for the uninstallation: the session of the master is dissolved and the
+                  subscription left, their messages given wait_seconds at most to reach the relay, the
+                  session dissolved then closed on the relay; then before_stop() is called (the service
+                  ends there the requests to the relay still in progress), the runners stop and both
+                  roles purge whatever reached the relay: checkpoints, areas of the workspace, corpus of
+                  Pseudalis, the record of the host, the tokens of the installations and the secret of
+                  the corpora. Returns what was told to the relay ("master_told", "student_told": true
+                  as well for a role the relay never held, a session whose creation got no answer
+                  being closed on the relay as well).
+                - The host is stopped afterwards.
+        !*/
+        json uninstall(int wait_seconds, const std::function<void()>& before_stop = nullptr);
+
+    private:
+        struct installation;
+        installation& role(const std::string& name);
+        void save_record();
+        void load_record();
+        void check_running() const;
+        std::unique_ptr<workspace_checkpoint_store> store_for(const std::string& role, const std::string& session);
+        // Starts the runner of a session the relay holds; the caller holds m_.
+        void start_master_runner(bool resume);
+        // Creates on the relay the session the record names, outside the lock, then starts its runner.
+        void publish_master();
+        void start_student(bool resume);
+        // Purges the subscription whose end the record holds, outside the lock; false when there is none to purge.
+        bool finish_student();
+        void close_master();
+
+        host_services services_;
+        std::string folder_;
+        std::recursive_mutex m_;
+        std::unique_ptr<installation> master_role_, student_role_;
+        json record_ = json::object();   // master: session, kind, organization key...; student: session, keys...
+        std::unique_ptr<workspace_checkpoint_store> master_store_, student_store_;
+        std::unique_ptr<master_engine> pending_master_;   // restored, its session not yet on the relay
+        std::unique_ptr<master_runner> master_runner_;
+        std::unique_ptr<student_runner> student_runner_;
+        // The corpus of the subscription, whose inventories and feeds take turns under a lock of its own: the
+        // host never waits for it under m_.
+        std::shared_ptr<student_corpus> corpus_;
+        long long corpus_at_ = 0;
+        bool stopped_ = false;
+        bool finishing_ = false, publishing_ = false, closing_ = false;   // under way outside the lock
+        long long finish_retry_at_ = 0, publish_retry_at_ = 0, close_retry_at_ = 0, restart_student_at_ = 0;
+        std::string secret();
+        std::vector<std::string> events_;   // the last actions, for the window
+        void event(const std::string& what);
+    };
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_TRAINING_HOST_H_

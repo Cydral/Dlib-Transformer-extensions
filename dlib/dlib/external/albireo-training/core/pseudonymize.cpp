@@ -1025,5 +1025,25 @@ namespace training
         for (const long long id : creations) j.finish(id);
         return left;
     }
+
+    size_t forget_every_corpus(journal& j, pseudalis_corpora& corpora, cancellable* cancel)
+    {
+        const std::string prefix = corpus_name_prefix;
+        std::vector<std::string> sessions;
+        for (const auto& v : j.values(prefix))
+            if (v.first.size() > prefix.size())
+                sessions.push_back(v.first.substr(prefix.size()));
+        size_t left = 0;
+        for (const std::string& session : sessions)
+            if (!forget_corpus(j, corpora, session, cancel))
+                ++left;
+        // The corpora of the caller that the journal names nowhere, a creation cut short included.
+        std::vector<pseudalis_corpora::corpus_entry> held;
+        if (corpora.list(held, cancel).ok)
+            for (const auto& c : held)
+                if (!c.deleted && c.caller == "albireo-training" && !corpora.remove(c.id, cancel).ok)
+                    ++left;
+        return left;
+    }
 }
 }

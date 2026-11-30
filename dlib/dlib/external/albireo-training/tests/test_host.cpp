@@ -1,0 +1,400 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+/*
+    Checks the roles of the computers as the service holds them, through a running relay:
+        test_host <address of the relay> <worker program> <scratch folder>
+    Three hosts, each with the folder of its state, its workspace and its journal: a master and two
+    students, whose models two workers compute as child processes, each on the corpus its host builds
+    from a folder of documents of its own. The master creates a session of
+    its organization, under a name of its own and a key the students then type; each student finds
+    the session by that key, opens its description and subscribes. The session trains the small form
+    of Cygnus for six rounds through the relay. The host of the master and the host of a student go
+    down in the middle of the session, and hosts started again on their folders go on from their
+    checkpoints. Every student ends on the state of the master, its subscription purged (record,
+    checkpoint and files of the workspace); the master exports its model and its report, then purges
+    the area of the workspace that holds its checkpoint. A second key of organization finds no session,
+    and a student joined twice is refused. A third student that joins without documents, so that
+    nothing of its subscription leaves the computer, then leaves, its host going down before the
+    request is applied: the host started again ends the subscription at once, purges it, and the master
+    never hears of it. In a second session of the master, the third student subscribes with its
+    documents; its checkpoint, unreadable for a while at a restart, is read again and the subscription
+    goes on; altered while its host is down, it ends the subscription at the next start, which purges
+    it. The third student subscribes again, then uninstalls: its unsubscription reaches the relay and
+    its files go. The master then uninstalls: its dissolution reaches the relay, the session closes, and
+    its records, tokens and files go.
+*/
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../../albireo/common/platform.h"
+#include "../core/checkpoint_store.h"
+#include "../core/corpus.h"
+#include "../core/inventory.h"
+#include "../core/journal.h"
+#include "../core/keys.h"
+#include "../core/model.h"
+#include "../core/training_host.h"
+#include "../core/workspace.h"
+#include "worker_process.h"
+
+using namespace albireo;
+using namespace albireo::training;
+using test_support::worker_process;
+
+namespace
+{
+    int failures = 0;
+
+    void check(bool ok, const std::string& what)
+    {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        std::fflush(stdout);
+        if (!ok) ++failures;
+    }
+
+    long long seconds()
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+
+    const char* const texts[2] = {
+        "Shall I compare thee to a summer's day? Thou art more lovely and more temperate: rough winds do shake "
+        "the darling buds of May, and summer's lease hath all too short a date. ",
+        "Let me not to the marriage of true minds admit impediments. Love is not love which alters when it "
+        "alteration finds, or bends with the remover to remove. "
+    };
+
+    // A computer of the test: the folder of its state, its workspace, its journal and, for a student, its
+    // worker; the secrets are sealed by a mark that open() checks.
+    struct computer
+    {
+        std::string folder, text, session_purged;
+        std::unique_ptr<journal> j;
+        std::unique_ptr<workspace> ws;
+        std::unique_ptr<worker_process> worker;
+        std::atomic<unsigned long> generation{1};
+        std::unique_ptr<training_host> host;
+        std::vector<std::string> purged;
+
+        computer(const std::string& root, const std::string& name, const std::string& worker_program,
+            const std::string& relay, const std::string& text_)
+            : folder(join_path(root, name)), text(text_)
+        {
+            make_dirs(join_path(folder, "state"));
+            const std::string install = to_hex(random_bytes(16));
+            workspace::create(join_path(folder, "workspace"), install);
+            j.reset(new journal(join_path(folder, "state/training.db")));
+            ws.reset(new workspace(join_path(folder, "workspace"), install, *j, 1LL << 30));
+            if (!worker_program.empty())
+            {
+                worker.reset(new worker_process(worker_program));
+                worker->command("run");
+                // Three documents of its own text, each told apart from the others.
+                make_dirs(join_path(folder, "documents"));
+                for (int d = 0; d < 3; ++d)
+                {
+                    std::string body;
+                    for (int k = 0; k < 12; ++k)
+                        body += text;
+                    write_file_atomic(join_path(folder, "documents/note-" + std::to_string(d) + ".txt"),
+                        "Note " + std::to_string(d) + ". " + body);
+                }
+            }
+            start(relay);
+        }
+
+        // One inventory of the folder of documents, read in this process as the collector would.
+        corpus_builder::counts inventory()
+        {
+            corpus_builder::counts counts;
+            effective_policy policy;
+            std::string session;
+            if (!host->corpus_policy(policy, session))
+                return counts;
+            inventory_scope scope;
+            scope.roots = policy.included_folders;
+            host->update_corpus(
+                [&](const corpus_builder::visitor& visit) { walk_inventory(scope, policy, now_unix(), visit); },
+                [](const file_facts& f) {
+                    std::string bytes;
+                    read_file(f.path, bytes);
+                    return extract_text(bytes, family_of(f.path));
+                },
+                nullptr, std::string(), corpus_builder::readiness(), &counts);
+            return counts;
+        }
+
+        host_services services(const std::string& relay)
+        {
+            host_services s;
+            s.seal = [](const std::string& plain) { return "sealed:" + plain; };
+            s.open = [](const std::string& sealed) {
+                if (sealed.compare(0, 7, "sealed:") != 0)
+                    throw std::runtime_error("not sealed here");
+                return sealed.substr(7);
+            };
+            s.connect = [relay](const std::string& token) {
+                return std::unique_ptr<http_relay>(new http_relay(relay, token));
+            };
+            s.clock = seconds;
+            s.initial_model = [](const std::string& architecture, unsigned long seed, dlib::parameter_layout& layout,
+                std::vector<float>& parameters) {
+                // The network of the architecture, built on a corpus of its own just long enough.
+                std::vector<std::vector<int>> documents(1);
+                for (int k = 0; k < 4000; ++k)
+                    documents[0].push_back(k % 251);
+                training_options options;
+                options.seed = seed;
+                std::unique_ptr<trainable> t = make_trainable(architecture, documents, options);
+                layout = t->layout();
+                t->get_parameters(parameters);
+            };
+            if (worker)
+            {
+                s.worker = &worker->client();
+                s.generation = &generation;
+                // The documents of the computer: its folder of documents alone, without Pseudalis.
+                s.policy.included_folders = {join_path(folder, "documents")};
+                s.policy.pseudonymize = false;
+            }
+            // The purge of the service: the files of the area and the entries of its documents.
+            s.purge = [this](const std::string& session) {
+                ws->purge(session);
+                j->erase_documents(session);
+                purged.push_back(session);
+            };
+            s.ws = ws.get();
+            s.j = j.get();
+            s.master_poll_seconds = 2;
+            s.student_poll_seconds = 5;
+            s.retry_seconds = 2;
+            s.restart_seconds = 2;
+            return s;
+        }
+
+        void start(const std::string& relay)
+        {
+            host.reset(new training_host(services(relay), join_path(folder, "state")));
+            host->start();
+        }
+
+        // The host goes down, as the service does at a restart: its runners stop, its checkpoints stay.
+        void restart(const std::string& relay)
+        {
+            host.reset();
+            start(relay);
+        }
+    };
+
+    bool wait_until(const std::function<bool()>& done, int seconds_at_most, std::vector<computer*> computers)
+    {
+        for (int k = 0; k < seconds_at_most * 2; ++k)
+        {
+            for (computer* c : computers)
+                c->host->tick();
+            if (done())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        return false;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 4)
+    {
+        std::printf("usage: test_host <address of the relay> <worker program> <scratch folder>\n");
+        return 2;
+    }
+    const std::string relay = argv[1], worker = argv[2];
+    const std::string root = join_path(argv[3], "host-" + to_hex(random_bytes(4)));
+    try
+    {
+        computer master(root, "master", std::string(), relay, std::string());
+        computer first(root, "first", worker, relay, texts[0]);
+        computer second(root, "second", worker, relay, texts[1]);
+        computer third(root, "third", worker, relay, texts[0]);
+        std::vector<computer*> all = {&master, &first, &second, &third};
+
+        master_request r;
+        r.title = "Session of the test of the hosts";
+        r.architecture = "cygnus-test";
+        r.rounds = 6;
+        r.inner_steps = 4;
+        r.round_seconds = 90;
+        r.min_students = 2;
+        const json created = master.host->create_session(r);
+        const std::string session = created["session"].as_string();
+        const std::string key = created["organization_key"].as_string();
+        check(session.size() == 32 && key.size() == 64, "the master creates the session of its organization");
+        bool twice = false;
+        try { master.host->create_session(r); }
+        catch (const std::runtime_error&) { twice = true; }
+        check(twice, "a master holds one session at a time");
+
+        student_request wrong;
+        wrong.organization_key = to_hex(random_bytes(32));
+        bool none = false;
+        try { first.host->join_session(wrong); }
+        catch (const std::runtime_error&) { none = true; }
+        check(none, "another key of organization finds no session");
+
+        student_request join;
+        join.organization_key = key;
+        join.offer.memory_mb = 4096;
+        join.offer.tokens_per_second = 100;
+        check(first.host->join_session(join)["session"].as_string() == session &&
+              second.host->join_session(join)["session"].as_string() == session,
+            "each student finds the session by the key of its organization and subscribes");
+        const corpus_builder::counts c1 = first.inventory(), c2 = second.inventory();
+        check(c1.used == 3 && c2.used == 3, "each student builds the corpus of the session from its documents (" +
+            std::to_string(c1.used) + " and " + std::to_string(c2.used) + ")");
+        bool joined_twice = false;
+        try { first.host->join_session(join); }
+        catch (const std::runtime_error&) { joined_twice = true; }
+        check(joined_twice, "a student holds one subscription at a time");
+
+        // The third student takes no inventory: its worker gets no corpus, nothing of its subscription leaves. It
+        // leaves, and its host goes down before the request is applied.
+        third.host->join_session(join);
+        third.host->leave();
+        third.restart(relay);
+        const bool third_ended = wait_until([&] { return !third.host->status().contains("student"); }, 60, all);
+        const json third_last = third.host->status()["last_student"];
+        check(third_ended && third_last["end_reason"].as_string() == "student_left" &&
+              third.purged == std::vector<std::string>{session} && third.j->files(session).empty() &&
+              !file_exists(join_path(third.folder, "state/student.checkpoint")),
+            "a subscription left before it left the computer ends at once after a restart, and purges");
+
+        const auto master_rounds = [&]() { return master.host->status()["master"]["rounds"].as_int(0); };
+        const bool started = wait_until([&] { return master_rounds() >= 2; }, 600, all);
+        check(started, "the session takes its first rounds (" + std::to_string(master_rounds()) + ")");
+
+        // The master and a student go down, and hosts started again on their folders go on.
+        master.restart(relay);
+        first.restart(relay);
+        const json after = master.host->status();
+        check(after["master"]["session"].as_string() == session && after["master"]["running"].as_bool(),
+            "the master started again resumes its session from its checkpoint");
+        check(first.host->status()["student"]["running"].as_bool(),
+            "the student started again resumes its subscription from its checkpoint");
+
+        const auto ended = [&]() {
+            const json s1 = first.host->status(), s2 = second.host->status();
+            return master.host->status()["master"]["closed"].as_bool() && !s1.contains("student") &&
+                !s2.contains("student");
+        };
+        check(wait_until(ended, 1500, all), "the session reaches its last round and both subscriptions end");
+        // What each host keeps of its subscription once purged.
+        const json last1 = first.host->status()["last_student"], last2 = second.host->status()["last_student"];
+        const std::string first_digest = last1["digest"].as_string(), second_digest = last2["digest"].as_string();
+        check(last1["end_reason"].as_string() == "objective_reached" &&
+              last2["end_reason"].as_string() == "objective_reached" && last1["session"].as_string() == session,
+            "each host keeps how its subscription ended (" + last1["end_reason"].as_string() + ")");
+        const json final_status = master.host->status()["master"];
+        check(final_status["end_reason"].as_string() == "objective_reached" && final_status["rounds"].as_int() == 6,
+            "the master closes its session at its sixth round (" + final_status["end_reason"].as_string() + ")");
+        check(!first_digest.empty() && first_digest == final_status["digest"].as_string() &&
+              second_digest == final_status["digest"].as_string(),
+            "both students end on the state of the master");
+        check(first.purged == std::vector<std::string>{session} && second.purged == std::vector<std::string>{session} &&
+              first.j->files(session).empty() && second.j->files(session).empty() &&
+              !file_exists(join_path(first.folder, "state/student.checkpoint")),
+            "each subscription purges its checkpoint and its files of the workspace");
+        const json members = master.host->status()["master"];
+        check(members["members"].as_int(-1) == 2 && members["pending"].size() == 0,
+            "the master never heard of the subscription that did not leave its computer (" +
+            std::to_string(members["members"].as_int(-1)) + " members)");
+
+        const std::string out = join_path(root, "export");
+        make_dirs(out);
+        master.host->export_model(out);
+        check(file_exists(join_path(out, "parameters.bin")) && file_exists(join_path(out, "report.json")),
+            "the master exports its final model and its report");
+        check(!master.j->files(master_area(session)).empty(), "the master keeps its checkpoint in an area of its own");
+        master.host->purge_master();
+        check(!master.host->status().contains("master") && master.j->files().empty() &&
+              master.purged == std::vector<std::string>{master_area(session)} &&
+              !file_exists(join_path(master.folder, "state/master.checkpoint")),
+            "the master purges its session, the area of its checkpoint alone");
+        // The events of a host tell the window what happened.
+        check(master.host->status()["events"].size() >= 4, "the host keeps the events of its roles");
+
+        // A second session, which the third student joins with its documents; its policy is frozen meanwhile.
+        master_request again = r;
+        again.title = "Second session of the test of the hosts";
+        again.rounds = 50;
+        again.min_students = 1;
+        const json second_session = master.host->create_session(again);
+        const std::string session2 = second_session["session"].as_string();
+        student_request join2;
+        join2.organization_key = second_session["organization_key"].as_string();
+        join2.offer.memory_mb = 4096;
+        third.host->join_session(join2);
+        check(third.host->has_subscription() && !first.host->has_subscription(),
+            "a host tells whether a subscription freezes its policy");
+        third.inventory();
+        const bool subscribed = wait_until([&] {
+            return third.host->status()["student"]["subscribed"].as_bool(false) &&
+                master.host->status()["master"]["members"].as_int(0) == 1;
+        }, 300, all);
+        check(subscribed, "the third student subscribes to the second session");
+        // Its checkpoint, unreadable for a while at a restart, is read again a little later: the subscription goes on.
+        const std::string checkpoint = join_path(third.folder, "state/student.checkpoint");
+        third.host.reset();
+        std::string kept;
+        read_file(checkpoint, kept, 1 << 26);
+        write_file_atomic(checkpoint, "unreadable for now");
+        third.start(relay);
+        const bool waiting = !third.host->status()["student"]["running"].as_bool(false);
+        write_file_atomic(checkpoint, kept);
+        const bool resumed = wait_until([&] { return third.host->status()["student"]["running"].as_bool(false); },
+            60, all);
+        check(waiting && resumed && third.host->status()["student"]["subscribed"].as_bool(false),
+            "a checkpoint unreadable for a while is read again later, and the subscription goes on");
+        // Altered while its host is down, it cannot be read at the next start: the subscription ends there and
+        // purges.
+        third.host.reset();
+        write_file_atomic(checkpoint, "sealed:altered");
+        third.start(relay);
+        const bool purged = wait_until([&] { return !third.host->status().contains("student"); }, 60, all);
+        check(purged && third.host->status()["last_student"]["end_reason"].as_string() == "restore_failed" &&
+              third.j->files(session2).empty() && !file_exists(join_path(third.folder, "state/student.checkpoint")),
+            "a checkpoint out of its form ends its subscription at the next start, which purges it");
+        // The third student subscribes again, then uninstalls: its unsubscription reaches the relay.
+        third.host->join_session(join2);
+        third.inventory();
+        const bool again_subscribed = wait_until([&] {
+            return third.host->status()["student"]["subscribed"].as_bool(false) &&
+                third.host->status()["student"]["queued"].as_int(1) == 0;
+        }, 300, all);
+        const json left = third.host->uninstall(60);
+        check(again_subscribed && left["student_told"].as_bool(false) && third.j->files(session2).empty() &&
+              !file_exists(join_path(third.folder, "state/host.record")) &&
+              !file_exists(join_path(third.folder, "state/installation-student.token")),
+            "the uninstallation of a student tells the relay and purges its subscription");
+        // The master uninstalls: its dissolution reaches the relay, the session closes, and everything goes.
+        const json removed = master.host->uninstall(60);
+        master.host->status();
+        check(removed["master_told"].as_bool(false) && removed["purged"].as_bool(false) && master.j->files().empty() &&
+              !file_exists(join_path(master.folder, "state/host.record")) &&
+              !file_exists(join_path(master.folder, "state/installation-master.token")) &&
+              !file_exists(join_path(master.folder, "state/master.checkpoint")),
+            "the uninstallation tells the relay, closes the session and purges the master");
+    }
+    catch (const std::exception& e)
+    {
+        std::printf("FAIL unexpected exception: %s\n", e.what());
+        ++failures;
+    }
+    remove_tree(root);
+    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}

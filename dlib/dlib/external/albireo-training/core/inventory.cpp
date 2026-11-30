@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <set>
 
 #if defined(_WIN32)
@@ -150,9 +151,12 @@ namespace training
                     const DWORD a = e.second.dwFileAttributes;
                     const std::string path = join(folder, e.first);
                     const bool reparse = (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    // A name beginning with a dot is hidden as on the other systems: the folders of the tools
+                    // that Windows shows (.ssh, .aws, .git) stay out of the walk.
+                    const bool hidden = (a & FILE_ATTRIBUTE_HIDDEN) != 0 || e.first[0] == '.';
                     if (a & FILE_ATTRIBUTE_DIRECTORY)
                     {
-                        if (reparse || (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ||
+                        if (reparse || hidden || (a & FILE_ATTRIBUTE_SYSTEM) ||
                             depth + 1 > scope.max_depth || excluded_folder(scope, path))
                         {
                             ++counts.refused_folders;
@@ -168,7 +172,7 @@ namespace training
                                            e.second.ftLastWriteTime.dwLowDateTime;
                     f.modified = ticks > 116444736000000000ull
                         ? static_cast<int64_t>((ticks - 116444736000000000ull) / 10000000ull) : 0;
-                    f.hidden = (a & FILE_ATTRIBUTE_HIDDEN) != 0;
+                    f.hidden = hidden;
                     f.system = (a & FILE_ATTRIBUTE_SYSTEM) != 0;
                     f.encrypted = (a & FILE_ATTRIBUTE_ENCRYPTED) != 0;
                     f.on_demand = (a & (FILE_ATTRIBUTE_OFFLINE | 0x40000 | 0x400000)) != 0;
@@ -183,6 +187,8 @@ namespace training
                 ++counts.folders;
                 DIR* d = fdopendir(dir);
                 if (!d) { close(dir); return; }
+                // Closed on every way out, a visitor that stops the walk by an exception included.
+                const std::unique_ptr<DIR, int (*)(DIR*)> held(d, closedir);
                 std::vector<std::string> names;
                 while (dirent* e = readdir(d))
                 {
@@ -218,7 +224,6 @@ namespace training
                     f.link = S_ISLNK(st.st_mode);
                     if (!file(f)) break;
                 }
-                closedir(d);
             }
 #endif
         };

@@ -37,9 +37,11 @@
 #include "../core/round.h"
 #include "../core/schema.h"
 #include "../core/session_runner.h"
+#include "worker_process.h"
 
 using namespace albireo;
 using namespace albireo::training;
+using test_support::worker_process;
 
 namespace
 {
@@ -63,157 +65,6 @@ namespace
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     }
-
-    // The worker as the service holds it: a child process, a channel on its pipes, a thread that
-    // reads its answers and reports, and the client of its requests.
-    class worker_process
-    {
-    public:
-        // The answers go to external when it is given, which then outlives the process.
-        explicit worker_process(const std::string& program, worker_client* external = nullptr)
-        {
-            int in[2], out[2];
-            if (pipe(in) != 0 || pipe(out) != 0)
-                throw std::runtime_error("pipe");
-            pid_ = fork();
-            if (pid_ == 0)
-            {
-                dup2(in[0], 0);
-                dup2(out[1], 1);
-                close(in[0]);
-                close(in[1]);
-                close(out[0]);
-                close(out[1]);
-                execl(program.c_str(), program.c_str(), static_cast<char*>(nullptr));
-                _exit(127);
-            }
-            close(in[0]);
-            close(out[1]);
-            to_ = in[1];
-            from_ = out[0];
-            ch_.reset(new channel(fd_channel(from_, to_, data_frame_bytes)));
-            if (external)
-                client_ = external;
-            else
-            {
-                own_.reset(new worker_client([this](const std::vector<std::string>& frames) { return send(frames); }));
-                client_ = own_.get();
-            }
-            reader_ = std::thread([this] { read(); });
-        }
-
-        ~worker_process()
-        {
-            if (to_ >= 0)
-                command("stop");
-            wait();
-        }
-
-        worker_client& client() { return *client_; }
-
-        void command(const std::string& type)
-        {
-            json m = json::object();
-            m["type"] = type;
-            send(std::vector<std::string>(1, m.dump()));
-        }
-
-        bool send(const std::vector<std::string>& frames)
-        {
-            std::lock_guard<std::mutex> lock(send_m_);
-            for (const std::string& f : frames)
-            {
-                if (!ch_->send(f))
-                    return false;
-                ++sent_;
-            }
-            return true;
-        }
-
-        unsigned long long sent() const { return sent_; }
-
-        // Whether an answer that no request waited for gave this error.
-        bool stray(const std::string& error)
-        {
-            std::lock_guard<std::mutex> lock(stray_m_);
-            return std::find(stray_.begin(), stray_.end(), error) != stray_.end();
-        }
-
-        void kill_now() { ::kill(pid_, SIGKILL); }
-
-        // Closes the pipe of the commands and returns the exit code, -1 when the worker was killed.
-        int wait()
-        {
-            if (to_ >= 0)
-            {
-                close(to_);
-                to_ = -1;
-            }
-            if (pid_ > 0)
-            {
-                int status = 0;
-                waitpid(pid_, &status, 0);
-                code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-                pid_ = -1;
-            }
-            if (reader_.joinable())
-                reader_.join();
-            if (from_ >= 0)
-            {
-                close(from_);
-                from_ = -1;
-            }
-            return code_;
-        }
-
-    private:
-        void read()
-        {
-            std::string frame;
-            while (ch_->receive(frame))
-            {
-                json parsed;
-                try
-                {
-                    parsed = parse_canonical(frame, data_frame_bytes, 6, 1u << 20);
-                }
-                catch (const std::exception&)
-                {
-                    break;
-                }
-                // Read through a constant reference: a member looked up is never added.
-                const json& m = parsed;
-                const long long frames = m["frames"].as_int(0);
-                if (frames < 0 || frames > (1 << 13))
-                    break;
-                std::vector<std::string> data(static_cast<size_t>(frames));
-                bool ok = true;
-                for (size_t k = 0; k < data.size() && ok; ++k)
-                    ok = ch_->receive(data[k]);
-                if (!ok)
-                    break;
-                const std::string type = m["type"].as_string();
-                if ((type == "done" || type == "failed") && !client_->deliver(m, std::move(data)))
-                {
-                    // An answer no request waits for: the test reads what it says.
-                    std::lock_guard<std::mutex> lock(stray_m_);
-                    stray_.push_back(m["error"].as_string());
-                }
-            }
-            client_->abandon("the worker ended");
-        }
-
-        pid_t pid_ = -1;
-        int to_ = -1, from_ = -1, code_ = -1;
-        std::unique_ptr<channel> ch_;
-        std::unique_ptr<worker_client> own_;
-        worker_client* client_ = nullptr;
-        std::mutex send_m_;
-        std::atomic<unsigned long long> sent_{0};
-        std::mutex stray_m_;
-        std::vector<std::string> stray_;
-        std::thread reader_;
-    };
 
     std::string repeated(const std::string& sentence, int times)
     {

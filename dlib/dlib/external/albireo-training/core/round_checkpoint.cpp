@@ -1,0 +1,900 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+
+// The checkpoints of the engines: a record in the serialization of dlib, which holds the keys and the
+// state of the machine, and parts for the large values, named by the tag of the instance that wrote them
+// and by the revision of their content, so that a checkpoint writes again only what changed.
+
+#include "round.h"
+
+#include <cstring>
+#include <sstream>
+
+#include "../../albireo/host/crypto.h"
+
+namespace albireo
+{
+namespace training
+{
+
+    // ---------------------------------------------------------------------------------------
+
+    bool memory_checkpoint_store::has_part(const std::string& name)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return parts_.count(name) > 0;
+    }
+
+    void memory_checkpoint_store::put_part(const std::string& name, const std::string& bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        parts_[name] = bytes;
+        written_ += static_cast<long long>(bytes.size());
+    }
+
+    std::string memory_checkpoint_store::get_part(const std::string& name)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const auto it = parts_.find(name);
+        if (it == parts_.end())
+            throw schema_error("checkpoint: the part " + name + " is missing");
+        return it->second;
+    }
+
+    void memory_checkpoint_store::commit(const std::string& record, const std::vector<std::string>& parts)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const std::set<std::string> named(parts.begin(), parts.end());
+        for (auto it = parts_.begin(); it != parts_.end();)
+            it = named.count(it->first) ? std::next(it) : parts_.erase(it);
+        record_ = record;
+        committed_ = true;
+        ++commits_;
+    }
+
+    bool memory_checkpoint_store::load(std::string& record)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        record = record_;
+        return committed_;
+    }
+
+    size_t memory_checkpoint_store::parts() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return parts_.size();
+    }
+
+    unsigned long memory_checkpoint_store::commits() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return commits_;
+    }
+
+    long long memory_checkpoint_store::take_written()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        const long long w = written_;
+        written_ = 0;
+        return w;
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    namespace
+    {
+        // Overwrites a secret held in a string before the string lets it go: the rounds link no code of the
+        // certificates, which wipe_secret() belongs to.
+        void wipe_secret(std::string& s)
+        {
+            volatile char* p = s.empty() ? nullptr : &s[0];
+            for (size_t i = 0; i < s.size(); ++i)
+                p[i] = 0;
+            s.clear();
+        }
+
+        const std::string record_magic = "albireo-training checkpoint";
+        const int record_version = 2;
+
+        // The values of a record, written and read in the same order.
+        // Unqualified, so that the serializations a class of dlib declares as its friends are found.
+        template <typename T>
+        void put(std::ostream& out, const T& v)
+        {
+            using dlib::serialize;
+            serialize(v, out);
+        }
+
+        template <typename T>
+        void read_into(std::istream& in, T& v)
+        {
+            using dlib::deserialize;
+            deserialize(v, in);
+        }
+
+        template <typename T>
+        T get(std::istream& in)
+        {
+            T v;
+            read_into(in, v);
+            return v;
+        }
+
+        void put_json(std::ostream& out, const json& j)
+        {
+            put(out, j.dump());
+        }
+
+        json get_json(std::istream& in)
+        {
+            const std::string text = get<std::string>(in);
+            const json j = json::parse_or_null(text);
+            if (j.is_null() && text != "null")
+                throw schema_error("checkpoint: a value of the record is no JSON");
+            return j;
+        }
+
+        template <typename T>
+        std::string to_bytes(const T& item)
+        {
+            std::ostringstream out;
+            put(out, item);
+            return out.str();
+        }
+
+        template <typename T>
+        void from_bytes(const std::string& bytes, T& item)
+        {
+            std::istringstream in(bytes);
+            read_into(in, item);
+        }
+
+        std::string floats_to_bytes(const std::vector<float>& v)
+        {
+            std::string bytes(v.size() * sizeof(float), '\0');
+            if (!v.empty())
+                std::memcpy(&bytes[0], v.data(), bytes.size());
+            return bytes;
+        }
+
+        std::vector<float> floats_from_bytes(const std::string& bytes, size_t expected)
+        {
+            if (bytes.size() != expected * sizeof(float))
+                throw schema_error("checkpoint: a vector of another size");
+            std::vector<float> v(expected);
+            if (expected)
+                std::memcpy(v.data(), bytes.data(), bytes.size());
+            return v;
+        }
+
+        void put_settings(std::ostream& out, const session_settings& s)
+        {
+            put(out, s.consolidation);
+            put(out, s.uplink);
+            put(out, s.downlink);
+            put(out, s.inner_steps);
+            put(out, s.curvature_every);
+            put(out, s.round_seconds);
+            put(out, s.rounds);
+            put(out, s.min_students);
+            put(out, s.clip_norm);
+            put(out, s.max_cohort);
+            put(out, s.round_memory_bytes);
+            put(out, s.relay_requests_per_second);
+            put_json(out, s.stop.to_json(s.rounds));
+        }
+
+        session_settings get_settings(std::istream& in)
+        {
+            session_settings s;
+            read_into(in, s.consolidation);
+            read_into(in, s.uplink);
+            read_into(in, s.downlink);
+            s.inner_steps = get<long long>(in);
+            s.curvature_every = get<long long>(in);
+            s.round_seconds = get<long long>(in);
+            s.rounds = get<long long>(in);
+            s.min_students = get<long long>(in);
+            s.clip_norm = get<double>(in);
+            s.max_cohort = get<long long>(in);
+            s.round_memory_bytes = get<long long>(in);
+            s.relay_requests_per_second = get<double>(in);
+            s.stop = stop_conditions::from_json(get_json(in));
+            s.check();
+            return s;
+        }
+
+        void put_envelope(std::ostream& out, const envelope& e)
+        {
+            put(out, e.session);
+            put(out, e.type);
+            put(out, e.epoch);
+            put(out, e.seq);
+            put(out, e.from);
+            put(out, e.to);
+            put(out, e.time);
+            put_json(out, e.body);
+        }
+
+        envelope get_envelope(std::istream& in)
+        {
+            envelope e;
+            e.session = get<std::string>(in);
+            e.type = get<std::string>(in);
+            e.epoch = get<long long>(in);
+            e.seq = get<long long>(in);
+            e.from = get<std::string>(in);
+            e.to = get<std::string>(in);
+            e.time = get<long long>(in);
+            e.body = get_json(in);
+            return e;
+        }
+
+        void put_record(std::ostream& out, const round_record& r)
+        {
+            put(out, r.round);
+            put(out, r.accepted);
+            put(out, r.step);
+            put(out, r.loss);
+            put(out, static_cast<long long>(r.updates));
+            put(out, static_cast<long long>(r.evaluations));
+            put(out, static_cast<long long>(r.refused));
+            put(out, static_cast<long long>(r.extensions));
+            put(out, r.validated);
+            put(out, r.validated_low);
+            put(out, r.gain);
+            put(out, r.rise);
+            put(out, r.diverging);
+        }
+
+        round_record get_record(std::istream& in)
+        {
+            round_record r;
+            r.round = get<long long>(in);
+            r.accepted = get<bool>(in);
+            r.step = get<double>(in);
+            r.loss = get<double>(in);
+            r.updates = static_cast<size_t>(get<long long>(in));
+            r.evaluations = static_cast<size_t>(get<long long>(in));
+            r.refused = static_cast<size_t>(get<long long>(in));
+            r.extensions = static_cast<size_t>(get<long long>(in));
+            r.validated = get<double>(in);
+            r.validated_low = get<double>(in);
+            r.gain = get<double>(in);
+            r.rise = get<double>(in);
+            r.diverging = get<bool>(in);
+            return r;
+        }
+
+        // The last refusals alone: the journal keeps the others.
+        std::vector<std::string> last_refusals(const std::vector<std::string>& all)
+        {
+            const size_t keep = 256;
+            return all.size() <= keep ? all : std::vector<std::string>(all.end() - keep, all.end());
+        }
+
+        void begin_record(std::ostream& out, const std::string& role)
+        {
+            put(out, record_magic);
+            put(out, record_version);
+            put(out, role);
+        }
+
+        void check_record(std::istream& in, const std::string& role)
+        {
+            if (get<std::string>(in) != record_magic || get<int>(in) != record_version || get<std::string>(in) != role)
+                throw schema_error("checkpoint: a record of another kind, version or role");
+        }
+
+        void end_record(std::istream& in)
+        {
+            if (get<std::string>(in) != "end" || in.peek() != std::char_traits<char>::eof())
+                throw schema_error("checkpoint: a record cut short or longer than what it holds");
+        }
+
+        // Writes the part of a value under the tag of the instance and the revision of its content, unless the
+        // store holds it already, and names it in parts.
+        template <typename F>
+        std::string write_part(checkpoint_store& store, std::vector<std::string>& parts, const std::string& tag,
+            const std::string& kind, unsigned long long revision, F bytes)
+        {
+            const std::string name = tag + "-" + kind + "-" + std::to_string(revision);
+            if (!store.has_part(name))
+                store.put_part(name, bytes());
+            parts.push_back(name);
+            return name;
+        }
+
+        // Reads a record, and throws schema_error for anything the serialization refuses.
+        template <typename F>
+        void read_record(checkpoint_store& store, F read)
+        {
+            std::string record;
+            if (!store.load(record))
+                throw schema_error("checkpoint: the store holds no checkpoint");
+            std::istringstream in(record);
+            try
+            {
+                read(in);
+            }
+            catch (const dlib::serialization_error& e)
+            {
+                throw schema_error(std::string("checkpoint: ") + e.what());
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    void relay_outbox::save(std::ostream& out, checkpoint_store& store, std::vector<std::string>& parts) const
+    {
+        put(out, static_cast<long long>(items_.size()));
+        for (const item& i : items_)
+        {
+            put(out, static_cast<int>(i.k));
+            put(out, i.name);
+            if (i.k == kind::chunk)
+            {
+                // A chunk of an object keeps its bytes for as long as the object keeps its name.
+                const std::string name = "chunk-" + i.name + "-" + std::to_string(i.index);
+                if (!store.has_part(name))
+                    store.put_part(name, i.bytes);
+                parts.push_back(name);
+                put(out, name);
+            }
+            else
+                put(out, i.bytes);
+            put(out, i.tag);
+            put(out, i.records);
+            put(out, static_cast<unsigned long long>(i.index));
+            put(out, i.through);
+            put(out, i.group);
+        }
+        put(out, wait_for_room_);
+        put(out, group_);
+        put(out, next_group_);
+        put(out, stored_);
+        put(out, expires_);
+        put(out, sent_);
+        put(out, withdrawn_);
+        put(out, uncertain_);
+        put(out, unanswered_);
+        put(out, static_cast<unsigned long long>(groups_refused_));
+        put(out, waiting_until_);
+        put(out, random_);
+        put(out, revision_);
+    }
+
+    void relay_outbox::load(std::istream& in, checkpoint_store& store)
+    {
+        items_.clear();
+        const long long count = get<long long>(in);
+        if (count < 0 || count > 10000000)
+            throw schema_error("checkpoint: an outbox out of bounds");
+        for (long long n = 0; n < count; ++n)
+        {
+            item i;
+            const int k = get<int>(in);
+            if (k < static_cast<int>(kind::deposit) || k > static_cast<int>(kind::leave))
+                throw schema_error("checkpoint: a sending of an unknown kind");
+            i.k = static_cast<kind>(k);
+            i.name = get<std::string>(in);
+            i.bytes = get<std::string>(in);
+            if (i.k == kind::chunk)
+                i.bytes = store.get_part(i.bytes);
+            i.tag = get<std::string>(in);
+            read_into(in, i.records);
+            i.index = static_cast<size_t>(get<unsigned long long>(in));
+            i.through = get<long long>(in);
+            i.group = get<long long>(in);
+            items_.push_back(std::move(i));
+        }
+        wait_for_room_ = get<bool>(in);
+        group_ = get<long long>(in);
+        next_group_ = get<long long>(in);
+        read_into(in, stored_);
+        read_into(in, expires_);
+        read_into(in, sent_);
+        read_into(in, withdrawn_);
+        read_into(in, uncertain_);
+        read_into(in, unanswered_);
+        groups_refused_ = static_cast<unsigned long>(get<unsigned long long>(in));
+        waiting_until_ = get<long long>(in);
+        random_ = get<unsigned long long>(in);
+        revision_ = get<unsigned long long>(in);
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    master_engine::master_engine(relay& r, restore_tag) : relay_(r), outbox_(true, 1)
+    {
+    }
+
+    void master_engine::checkpoint(checkpoint_store& store)
+    {
+        std::vector<std::string> parts;
+        std::ostringstream out;
+        begin_record(out, "master");
+        put(out, session_);
+        put(out, layout_);
+        put_settings(out, settings_);
+        {
+            std::string sign = sign_.private_pem(), agree = agree_.private_pem();
+            put(out, sign);
+            put(out, agree);
+            wipe_secret(sign);
+            wipe_secret(agree);
+        }
+        put(out, content_key_);
+        put(out, epoch_);
+        put(out, seq_);
+        for (const auto* group : {&members_, &joining_})
+        {
+            put(out, static_cast<long long>(group->size()));
+            for (const auto& m : *group)
+            {
+                put(out, m.first);
+                put(out, m.second.sign_der);
+                put(out, m.second.agree_der);
+                put(out, m.second.seq);
+                put(out, m.second.heard_at);
+                put(out, m.second.resynced_at);
+                put(out, m.second.resyncs);
+            }
+        }
+        put(out, resyncing_);
+        put(out, removed_);
+        put(out, rules_.proof_key);
+        put(out, rules_.automatic);
+        put(out, static_cast<unsigned long long>(rules_.max_students));
+        put(out, static_cast<unsigned long long>(rules_.max_pending));
+        put(out, rules_.min_memory_mb);
+        put(out, rules_.gpu);
+        put(out, rules_.min_tokens_per_second);
+        put(out, static_cast<long long>(pending_.size()));
+        for (const subscription_request& q : pending_)
+        {
+            put(out, q.key_id);
+            put(out, q.sign_der);
+            put(out, q.agree_der);
+            put(out, q.memory_mb);
+            put(out, q.gpu_mb);
+            put(out, q.tokens_per_second);
+            put(out, q.documents);
+            put(out, q.tokens);
+        }
+        put(out, pending_seq_);
+        put(out, static_cast<long long>(inbox_.size()));
+        for (const auto& m : inbox_)
+        {
+            put(out, m.first);
+            put_envelope(out, m.second);
+        }
+        put(out, static_cast<long long>(admissions_.size()));
+        for (const admission& a : admissions_)
+        {
+            put(out, a.object_id);
+            put(out, a.digest);
+            put(out, a.epoch);
+            put_json(out, a.manifest);
+            put(out, a.waiting);
+        }
+        put(out, last_position_);
+        put(out, lease_at_);
+        // The large values, each in a part written once per content.
+        put(out, write_part(store, parts, tag_, "state", state_rev_, [this] { return floats_to_bytes(state_); }));
+        put(out, write_part(store, parts, tag_, "consolidator", consolidator_rev_,
+            [this] { return to_bytes(consolidator_); }));
+        put(out, write_part(store, parts, tag_, "downlink", downlink_rev_, [this] { return to_bytes(downlink_); }));
+        put(out, write_part(store, parts, tag_, "downlink-saved", saved_downlink_rev_,
+            [this] { return to_bytes(downlink_saved_); }));
+        put(out, write_part(store, parts, tag_, "direction", direction_rev_,
+            [this] { return floats_to_bytes(direction_); }));
+        put(out, static_cast<long long>(taken_.size()));
+        for (size_t i = 0; i < taken_.size(); ++i)
+        {
+            put(out, taken_[i].first);
+            put(out, write_part(store, parts, tag_, "update-" + std::to_string(taken_[i].first), i + 1,
+                [this, i] { return taken_[i].second; }));
+        }
+        put(out, static_cast<int>(phase_));
+        put(out, round_);
+        put(out, deadline_);
+        put(out, after_);
+        put(out, now_);
+        put(out, heard_);
+        put(out, losses_);
+        std::vector<unsigned long long> votes(votes_.begin(), votes_.end());
+        put(out, votes);
+        put(out, before_);
+        put(out, rises_);
+        put(out, lowest_loss_);
+        put_json(out, direction_manifest_);
+        put(out, std::vector<std::string>(directions_.begin(), directions_.end()));
+        put(out, discarded_);
+        put(out, direction_posted_);
+        put(out, rekey_);
+        put(out, cohort_all_);
+        put(out, cohort_seed_);
+        put(out, cohort_below_);
+        put(out, selected_);
+        put(out, expected_);
+        put(out, waiting_room_);
+        put(out, fold_seconds_);
+        put(out, update_bytes_);
+        put(out, update_bytes_round_);
+        put(out, acked_master_);
+        put(out, acked_all_);
+        put(out, std::vector<std::pair<long long, long long>>(floors_.begin(), floors_.end()));
+        put(out, started_);
+        put(out, contributions_);
+        put(out, below_quorum_since_);
+        put(out, last_taken_at_);
+        put(out, blocked_);
+        put(out, end_reason_);
+        put(out, steps_);
+        put(out, static_cast<long long>(history_.size()));
+        for (const round_record& r : history_)
+            put_record(out, r);
+        put(out, last_refusals(refusals_));
+        // The names of the parts go on after a restore: the parts that did not change are not written again.
+        put(out, tag_);
+        put(out, std::vector<unsigned long long>{state_rev_, consolidator_rev_, downlink_rev_, saved_downlink_rev_,
+            direction_rev_});
+        outbox_.save(out, store, parts);
+        put(out, std::string("end"));
+        std::string record = out.str();
+        store.commit(record, parts);
+        wipe_secret(record);
+        saved_ = true;
+        saved_revision_ = outbox_.revision();
+    }
+
+    std::unique_ptr<master_engine> master_engine::restore(relay& r, checkpoint_store& store)
+    {
+        std::unique_ptr<master_engine> e(new master_engine(r, restore_tag()));
+        read_record(store, [&](std::istream& in) {
+            check_record(in, "master");
+            e->session_ = get<std::string>(in);
+            read_into(in, e->layout_);
+            e->settings_ = get_settings(in);
+            {
+                std::string sign = get<std::string>(in), agree = get<std::string>(in);
+                e->sign_ = key_pair::from_private_pem(sign);
+                e->agree_ = key_pair::from_private_pem(agree);
+                wipe_secret(sign);
+                wipe_secret(agree);
+            }
+            e->content_key_ = get<std::string>(in);
+            e->epoch_ = get<long long>(in);
+            e->seq_ = get<long long>(in);
+            for (auto* group : {&e->members_, &e->joining_})
+            {
+                const long long n = get<long long>(in);
+                for (long long k = 0; k < n; ++k)
+                {
+                    const std::string id = get<std::string>(in);
+                    member m;
+                    m.sign_der = get<std::string>(in);
+                    m.agree_der = get<std::string>(in);
+                    m.seq = get<long long>(in);
+                    m.heard_at = get<long long>(in);
+                    m.resynced_at = get<long long>(in);
+                    m.resyncs = get<int>(in);
+                    (*group)[id] = m;
+                }
+            }
+            read_into(in, e->resyncing_);
+            read_into(in, e->removed_);
+            e->rules_.proof_key = get<std::string>(in);
+            e->rules_.automatic = get<bool>(in);
+            e->rules_.max_students = static_cast<size_t>(get<unsigned long long>(in));
+            e->rules_.max_pending = static_cast<size_t>(get<unsigned long long>(in));
+            e->rules_.min_memory_mb = get<long long>(in);
+            e->rules_.gpu = get<bool>(in);
+            e->rules_.min_tokens_per_second = get<double>(in);
+            const long long pending = get<long long>(in);
+            for (long long k = 0; k < pending; ++k)
+            {
+                subscription_request q;
+                q.key_id = get<std::string>(in);
+                q.sign_der = get<std::string>(in);
+                q.agree_der = get<std::string>(in);
+                q.memory_mb = get<long long>(in);
+                q.gpu_mb = get<long long>(in);
+                q.tokens_per_second = get<double>(in);
+                q.documents = get<long long>(in);
+                q.tokens = get<long long>(in);
+                e->pending_.push_back(q);
+            }
+            read_into(in, e->pending_seq_);
+            const long long inbox = get<long long>(in);
+            for (long long k = 0; k < inbox; ++k)
+            {
+                const std::string id = get<std::string>(in);
+                e->inbox_.push_back(std::make_pair(id, get_envelope(in)));
+            }
+            const long long admissions = get<long long>(in);
+            for (long long k = 0; k < admissions; ++k)
+            {
+                admission a;
+                a.object_id = get<std::string>(in);
+                a.digest = get<std::string>(in);
+                a.epoch = get<long long>(in);
+                a.manifest = get_json(in);
+                read_into(in, a.waiting);
+                e->admissions_.push_back(a);
+            }
+            e->last_position_ = get<long long>(in);
+            e->lease_at_ = get<long long>(in);
+            e->state_ = floats_from_bytes(store.get_part(get<std::string>(in)), e->layout_.size());
+            from_bytes(store.get_part(get<std::string>(in)), e->consolidator_);
+            from_bytes(store.get_part(get<std::string>(in)), e->downlink_);
+            from_bytes(store.get_part(get<std::string>(in)), e->downlink_saved_);
+            const std::string direction = store.get_part(get<std::string>(in));
+            if (!direction.empty())
+                e->direction_ = floats_from_bytes(direction, e->layout_.size());
+            const long long taken = get<long long>(in);
+            for (long long k = 0; k < taken; ++k)
+            {
+                const long long base_round = get<long long>(in);
+                e->taken_.push_back(std::make_pair(base_round, store.get_part(get<std::string>(in))));
+            }
+            const int phase = get<int>(in);
+            if (phase < static_cast<int>(phase::train) || phase > static_cast<int>(phase::done))
+                throw schema_error("checkpoint: a phase of no kind");
+            e->phase_ = static_cast<master_engine::phase>(phase);
+            e->round_ = get<long long>(in);
+            e->deadline_ = get<long long>(in);
+            e->after_ = get<long long>(in);
+            e->now_ = get<long long>(in);
+            read_into(in, e->heard_);
+            read_into(in, e->losses_);
+            const std::vector<unsigned long long> votes = get<std::vector<unsigned long long>>(in);
+            e->votes_.assign(votes.begin(), votes.end());
+            read_into(in, e->before_);
+            read_into(in, e->rises_);
+            read_into(in, e->lowest_loss_);
+            e->direction_manifest_ = get_json(in);
+            const std::vector<std::string> directions = get<std::vector<std::string>>(in);
+            e->directions_.assign(directions.begin(), directions.end());
+            read_into(in, e->discarded_);
+            e->direction_posted_ = get<bool>(in);
+            e->rekey_ = get<bool>(in);
+            e->cohort_all_ = get<bool>(in);
+            e->cohort_seed_ = get<std::string>(in);
+            e->cohort_below_ = get<long long>(in);
+            read_into(in, e->selected_);
+            read_into(in, e->expected_);
+            e->waiting_room_ = get<bool>(in);
+            e->fold_seconds_ = get<double>(in);
+            e->update_bytes_ = get<long long>(in);
+            e->update_bytes_round_ = get<long long>(in);
+            e->acked_master_ = get<long long>(in);
+            e->acked_all_ = get<long long>(in);
+            const auto floors = get<std::vector<std::pair<long long, long long>>>(in);
+            e->floors_.assign(floors.begin(), floors.end());
+            e->started_ = get<long long>(in);
+            e->contributions_ = get<long long>(in);
+            e->below_quorum_since_ = get<long long>(in);
+            e->last_taken_at_ = get<long long>(in);
+            e->blocked_ = get<bool>(in);
+            e->end_reason_ = get<std::string>(in);
+            read_into(in, e->steps_);
+            const long long history = get<long long>(in);
+            for (long long k = 0; k < history; ++k)
+                e->history_.push_back(get_record(in));
+            read_into(in, e->refusals_);
+            e->tag_ = get<std::string>(in);
+            const std::vector<unsigned long long> revisions = get<std::vector<unsigned long long>>(in);
+            if (revisions.size() != 5 || e->tag_.size() != 8)
+                throw schema_error("checkpoint: the names of the parts out of their form");
+            e->state_rev_ = revisions[0];
+            e->consolidator_rev_ = revisions[1];
+            e->downlink_rev_ = revisions[2];
+            e->saved_downlink_rev_ = revisions[3];
+            e->direction_rev_ = revisions[4];
+            e->outbox_.load(in, store);
+            end_record(in);
+        });
+        if (e->consolidator_.layout().size() != e->layout_.size())
+            throw schema_error("checkpoint: a consolidator of another layout");
+        // The updates the round took go back to the consolidator, which proposes again what it proposed: the
+        // direction published stays the one restored.
+        for (const auto& t : e->taken_)
+        {
+            std::istringstream in(t.second);
+            std::string delta_plain, curvature_plain;
+            read_into(in, delta_plain);
+            read_into(in, curvature_plain);
+            dlib::compressed_delta packed;
+            from_bytes(delta_plain, packed);
+            dlib::curvature_summary curvature;
+            if (!curvature_plain.empty())
+                from_bytes(curvature_plain, curvature);
+            e->consolidator_.add(packed, 1.0, curvature, t.first);
+        }
+        if (e->phase_ == phase::evaluations && !e->consolidator_.consolidate())
+            throw schema_error("checkpoint: the updates of the round no longer consolidate");
+        e->saved_ = true;
+        e->saved_revision_ = e->outbox_.revision();
+        return e;
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    student_engine::student_engine(relay& r, trainable& model, restore_tag) : relay_(r), model_(model)
+    {
+    }
+
+    void student_engine::checkpoint(checkpoint_store& store)
+    {
+        std::vector<std::string> parts;
+        std::ostringstream out;
+        begin_record(out, "student");
+        put(out, session_);
+        put(out, master_sign_);
+        put(out, master_agree_);
+        put_settings(out, settings_);
+        put(out, layout_);
+        {
+            std::string sign = sign_.private_pem(), agree = agree_.private_pem();
+            put(out, sign);
+            put(out, agree);
+            wipe_secret(sign);
+            wipe_secret(agree);
+        }
+        put(out, keys_);
+        put(out, seq_);
+        put(out, master_seq_);
+        put(out, master_seq_own_);
+        put(out, after_all_);
+        put(out, after_own_);
+        put(out, stopped_);
+        put(out, end_reason_);
+        put(out, heard_at_);
+        put(out, reported_at_);
+        put(out, trained_tokens_);
+        put(out, round_);
+        put(out, write_part(store, parts, tag_, "state", state_rev_, [this] { return floats_to_bytes(state_); }));
+        put(out, write_part(store, parts, tag_, "uplink", uplink_rev_, [this] { return to_bytes(uplink_); }));
+        put(out, write_part(store, parts, tag_, "direction", direction_rev_,
+            [this] { return floats_to_bytes(direction_); }));
+        put(out, have_state_);
+        put(out, direction_round_);
+        put(out, trained_round_);
+        put(out, evaluated_round_);
+        put(out, now_);
+        put(out, privacy_.local_data);
+        put(out, privacy_.noise_multiplier);
+        put(out, privacy_.vote_epsilon);
+        put(out, privacy_.max_epsilon);
+        put(out, privacy_.delta);
+        put(out, spent_);
+        put(out, exhausted_);
+        put(out, failed_rounds_);
+        put(out, stuck_since_);
+        put(out, skipped_round_);
+        put(out, withdrawn_round_);
+        put(out, deadline_);
+        put(out, poll_);
+        put(out, acked_own_);
+        put(out, subscribed_at_);
+        put(out, syncing_);
+        put(out, resync_at_);
+        put(out, static_cast<long long>(unsent_.size()));
+        for (const auto& u : unsent_)
+        {
+            put(out, u.first);
+            put(out, u.second.first);
+            put(out, write_part(store, parts, tag_, "unsent-" + std::to_string(u.first), 1,
+                [&u] { return to_bytes(u.second.second); }));
+        }
+        put(out, storage_);
+        put(out, rnd_);
+        put(out, last_refusals(refusals_));
+        put(out, subscribed_);
+        put(out, local_loss_);
+        put(out, local_round_);
+        put(out, tag_);
+        put(out, std::vector<unsigned long long>{state_rev_, uplink_rev_, direction_rev_});
+        outbox_.save(out, store, parts);
+        put(out, std::string("end"));
+        std::string record = out.str();
+        store.commit(record, parts);
+        wipe_secret(record);
+        saved_ = true;
+        saved_revision_ = outbox_.revision();
+    }
+
+    std::unique_ptr<student_engine> student_engine::restore(relay& r, trainable& model, checkpoint_store& store)
+    {
+        std::unique_ptr<student_engine> e(new student_engine(r, model, restore_tag()));
+        read_record(store, [&](std::istream& in) {
+            check_record(in, "student");
+            e->session_ = get<std::string>(in);
+            e->master_sign_ = get<std::string>(in);
+            e->master_agree_ = get<std::string>(in);
+            e->settings_ = get_settings(in);
+            read_into(in, e->layout_);
+            {
+                std::string sign = get<std::string>(in), agree = get<std::string>(in);
+                e->sign_ = key_pair::from_private_pem(sign);
+                e->agree_ = key_pair::from_private_pem(agree);
+                wipe_secret(sign);
+                wipe_secret(agree);
+            }
+            read_into(in, e->keys_);
+            e->seq_ = get<long long>(in);
+            e->master_seq_ = get<long long>(in);
+            e->master_seq_own_ = get<long long>(in);
+            e->after_all_ = get<long long>(in);
+            e->after_own_ = get<long long>(in);
+            e->stopped_ = get<bool>(in);
+            e->end_reason_ = get<std::string>(in);
+            e->heard_at_ = get<long long>(in);
+            e->reported_at_ = get<long long>(in);
+            e->trained_tokens_ = get<long long>(in);
+            e->round_ = get<long long>(in);
+            const std::string state = store.get_part(get<std::string>(in));
+            if (!state.empty())
+                e->state_ = floats_from_bytes(state, e->layout_.size());
+            from_bytes(store.get_part(get<std::string>(in)), e->uplink_);
+            const std::string direction = store.get_part(get<std::string>(in));
+            if (!direction.empty())
+                e->direction_ = floats_from_bytes(direction, e->layout_.size());
+            e->have_state_ = get<bool>(in);
+            e->direction_round_ = get<long long>(in);
+            e->trained_round_ = get<long long>(in);
+            e->evaluated_round_ = get<long long>(in);
+            e->now_ = get<long long>(in);
+            e->privacy_.local_data = get<bool>(in);
+            e->privacy_.noise_multiplier = get<double>(in);
+            e->privacy_.vote_epsilon = get<double>(in);
+            e->privacy_.max_epsilon = get<double>(in);
+            e->privacy_.delta = get<double>(in);
+            read_into(in, e->spent_);
+            e->exhausted_ = get<bool>(in);
+            e->failed_rounds_ = get<int>(in);
+            e->stuck_since_ = get<long long>(in);
+            e->skipped_round_ = get<long long>(in);
+            e->withdrawn_round_ = get<long long>(in);
+            e->deadline_ = get<long long>(in);
+            e->poll_ = get<long long>(in);
+            e->acked_own_ = get<long long>(in);
+            e->subscribed_at_ = get<long long>(in);
+            e->syncing_ = get<bool>(in);
+            e->resync_at_ = get<long long>(in);
+            const long long unsent = get<long long>(in);
+            for (long long k = 0; k < unsent; ++k)
+            {
+                const long long op = get<long long>(in);
+                const long long round = get<long long>(in);
+                dlib::compressed_delta packed;
+                from_bytes(store.get_part(get<std::string>(in)), packed);
+                e->unsent_[op] = std::make_pair(round, packed);
+            }
+            e->storage_ = get<std::string>(in);
+            read_into(in, e->rnd_);
+            read_into(in, e->refusals_);
+            e->subscribed_ = get<bool>(in);
+            e->local_loss_ = get<double>(in);
+            e->local_round_ = get<long long>(in);
+            e->tag_ = get<std::string>(in);
+            const std::vector<unsigned long long> revisions = get<std::vector<unsigned long long>>(in);
+            if (revisions.size() != 3 || e->tag_.size() != 8)
+                throw schema_error("checkpoint: the names of the parts out of their form");
+            e->state_rev_ = revisions[0];
+            e->uplink_rev_ = revisions[1];
+            e->direction_rev_ = revisions[2];
+            e->outbox_.load(in, store);
+            end_record(in);
+        });
+        if (e->have_state_ && e->state_.size() != e->layout_.size())
+            throw schema_error("checkpoint: a state of another layout");
+        e->saved_ = true;
+        e->saved_revision_ = e->outbox_.revision();
+        return e;
+    }
+}
+}

@@ -277,6 +277,15 @@ namespace training
     size_t replay_corpus_deletions(journal& j, pseudalis_corpora& corpora, cancellable* cancel = nullptr,
         long long orphan_seconds = 600);
 
+    /*!
+        ensures
+            - For the uninstallation: deletes the corpus of every session the journal names
+              (forget_corpus()), then every corpus of the caller albireo-training that Pseudalis
+              still holds.
+            - Returns the number of corpora left, whose deletion waits for Pseudalis.
+    !*/
+    size_t forget_every_corpus(journal& j, pseudalis_corpora& corpora, cancellable* cancel = nullptr);
+
 }
 }
 

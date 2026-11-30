@@ -7,30 +7,54 @@
         albireo-training --admin <what>  an elevated action sent to the service: "enable on",
                                          "enable off" or "selftest"; started by the window through
                                          the elevation prompt of Windows
+        albireo-training --admin -pipe <name>
+                                         elevated requests of the roles and of the settings, a JSON
+                                         array that the window writes in the pipe it named, which
+                                         SYSTEM and the elevated administrators alone open, once it
+                                         checked that the client is the copy it started: the key of
+                                         an organization and the grant of an operator never reach
+                                         a command line. The copy shows what the requests do and
+                                         sends them once the administrator confirms, then shows
+                                         their answers (the key of an organization copied to the
+                                         clipboard, kept out of its history and of its cloud)
     The agent reports to the service, every 500 ms, the age of the last input of the session
     (GetLastInputInfo) and whether a program runs in full screen or a presentation is shown
     (SHQueryUserNotificationState). Closing the icon ends the agent: the service then counts the
     session as active and computes nothing while it stays open.
-    The window shows the tabs State, Workspace, Resources and Role in the language of Windows among
-    English, French, German, Italian and Spanish, refreshed every second while it is visible, a text
-    being replaced only when it changes.
+    The window shows the tabs State, Workspace, Resources, Master, Student, Observation and Settings in
+    the language of Windows among English, French, German, Italian and Spanish, refreshed every second
+    while it is visible, a text being replaced only when it changes. The tabs of the roles carry the
+    fields and the buttons of their requests: create a session, accept its requests, give the key of
+    its organization, dissolve it, export its model and purge it; join a session by the key of its
+    organization, leave it, take an inventory; the address of the relay and the grant of its operator.
 */
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <sddl.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <cstring>
+#include <cwctype>
 #include <map>
 #include <string>
 #include <thread>
+#include <vector>
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
+#include "../../albireo/host/crypto.h"
 #include "../common/version.h"
 #include "service_pipe.h"
 #include "../core/channel.h"
+#include "../core/grant.h"
+#include "../core/keys.h"
+#include "../core/policy.h"
 
 using namespace albireo;
 using namespace albireo::training;
@@ -39,7 +63,10 @@ namespace
 {
     const UINT tray_message = WM_APP + 1;
     const UINT_PTR refresh_timer = 1;
-    enum { id_open = 100, id_quit, id_tab, id_text, id_enable, id_disable, id_selftest };
+    enum { id_open = 100, id_quit, id_tab, id_text, id_enable, id_disable, id_selftest,
+           id_field0 = 200, id_action0 = 300 };
+    enum { tab_state, tab_workspace, tab_resources, tab_data, tab_master, tab_student, tab_observation, tab_settings,
+           tab_count };
 
     // ------------------------------------------------------------------------------------------
     // Texts: en, fr, de, it, es.
@@ -124,12 +151,113 @@ namespace
             {"budget", {"Budget", "Budget", "Budget", "Budget", "Presupuesto"}},
             {"reserve", {"Free space kept", "Espace libre r\xC3\xA9serv\xC3\xA9", "Freier Speicher als Reserve",
                          "Spazio libero riservato", "Espacio libre reservado"}},
-            {"role_none", {"Role: none. The roles of master and student come with release R2.",
-                           "R\xC3\xB4le : aucun. Les r\xC3\xB4les de ma\xC3\xAEtre et d'\xC3\xA9l\xC3\xA8ve "
-                           "arrivent avec la R2.",
-                           "Rolle: keine. Die Rollen Master und Sch\xC3\xBCler kommen mit Release R2.",
-                           "Ruolo: nessuno. I ruoli di master e studente arrivano con la release R2.",
-                           "Rol: ninguno. Los roles de maestro y alumno llegan con la versi\xC3\xB3n R2."}},
+            {"tab_data", {"Data", "Donn\xC3\xA9" "es", "Daten", "Dati", "Datos"}},
+            {"included_folders", {"Folders read (;)", "Dossiers lus (;)", "Gelesene Ordner (;)", "Cartelle lette (;)",
+                                  "Carpetas le\xC3\xAD" "das (;)"}},
+            {"excluded_folders", {"Folders left out (;)", "Dossiers exclus (;)", "Ausgeschlossene Ordner (;)",
+                                  "Cartelle escluse (;)", "Carpetas excluidas (;)"}},
+            {"import_folder", {"Import folder", "Dossier d'import", "Importordner", "Cartella di importazione",
+                               "Carpeta de importaci\xC3\xB3n"}},
+            {"max_file_mb", {"Largest file (MB)", "Fichier le plus grand (Mo)", "Gr\xC3\xB6\xC3\x9F" "te Datei (MB)",
+                             "File pi\xC3\xB9 grande (MB)", "Archivo m\xC3\xA1s grande (MB)"}},
+            {"pseudonymize", {"Fictive values (yes/no)", "Valeurs fictives (oui/non)", "Fiktive Werte (ja/nein)",
+                              "Valori fittizi (s\xC3\xAC/no)", "Valores ficticios (s\xC3\xAD/no)"}},
+            {"import_pseudonymize", {"Fictive values in the import folder", "Valeurs fictives du dossier d'import",
+                                     "Fiktive Werte im Importordner", "Valori fittizi della cartella di importazione",
+                                     "Valores ficticios de la carpeta de importaci\xC3\xB3n"}},
+            {"save_policy", {"Save the policy", "Enregistrer la politique", "Richtlinie speichern", "Salva la politica",
+                             "Guardar la pol\xC3\xADtica"}},
+            {"installation", {"Installation of this computer as master (for the grant)",
+                              "Installation de ce poste comme ma\xC3\xAEtre (pour l'autorisation)",
+                              "Installation dieses Computers als Master (f\xC3\xBCr die Berechtigung)",
+                              "Installazione di questo computer come master (per l'autorizzazione)",
+                              "Instalaci\xC3\xB3n de este equipo como maestro (para la autorizaci\xC3\xB3n)"}},
+            {"tab_master", {"Master", "Ma\xC3\xAEtre", "Master", "Master", "Maestro"}},
+            {"tab_student", {"Student", "\xC3\x89l\xC3\xA8ve", "Sch\xC3\xBCler", "Studente", "Alumno"}},
+            {"tab_observation", {"Observation", "Observation", "Beobachtung", "Osservazione", "Observaci\xC3\xB3n"}},
+            {"tab_settings", {"Settings", "R\xC3\xA9glages", "Einstellungen", "Impostazioni", "Ajustes"}},
+            {"no_master", {"No session of a master on this computer.",
+                           "Aucune session de ma\xC3\xAEtre sur cet ordinateur.",
+                           "Keine Master-Sitzung auf diesem Computer.", "Nessuna sessione master su questo computer.",
+                           "Ninguna sesi\xC3\xB3n de maestro en este equipo."}},
+            {"no_student", {"No subscription on this computer.", "Aucun abonnement sur cet ordinateur.",
+                            "Kein Abonnement auf diesem Computer.", "Nessun abbonamento su questo computer.",
+                            "Ninguna suscripci\xC3\xB3n en este equipo."}},
+            {"roles_off", {"The roles start once the component is turned on.",
+                           "Les r\xC3\xB4les d\xC3\xA9marrent une fois le composant activ\xC3\xA9.",
+                           "Die Rollen starten, sobald die Komponente eingeschaltet ist.",
+                           "I ruoli partono una volta attivato il componente.",
+                           "Los roles empiezan una vez activado el componente."}},
+            {"title", {"Title", "Titre", "Titel", "Titolo", "T\xC3\xADtulo"}},
+            {"rounds", {"Rounds", "Tours", "Runden", "Turni", "Rondas"}},
+            {"round_minutes", {"Minutes per round", "Minutes par tour", "Minuten pro Runde", "Minuti per turno",
+                               "Minutos por ronda"}},
+            {"min_students", {"Students per round", "\xC3\x89l\xC3\xA8ves par tour", "Sch\xC3\xBCler pro Runde",
+                              "Studenti per turno", "Alumnos por ronda"}},
+            {"organization_key", {"Key of the organization", "Cl\xC3\xA9 de l'organisation",
+                                  "Schl\xC3\xBCssel der Organisation", "Chiave dell'organizzazione",
+                                  "Clave de la organizaci\xC3\xB3n"}},
+            {"relay_url", {"Address of the relay", "Adresse du relais", "Adresse des Relais", "Indirizzo del relay",
+                           "Direcci\xC3\xB3n del relevo"}},
+            {"grant", {"Grant of the operator", "Autorisation de l'op\xC3\xA9rateur", "Berechtigung des Betreibers",
+                       "Autorizzazione dell'operatore", "Autorizaci\xC3\xB3n del operador"}},
+            {"create", {"Create the session", "Cr\xC3\xA9" "er la session", "Sitzung erstellen", "Crea la sessione",
+                        "Crear la sesi\xC3\xB3n"}},
+            {"accept", {"Accept the requests", "Accepter les demandes", "Anfragen annehmen", "Accetta le richieste",
+                        "Aceptar las solicitudes"}},
+            {"show_key", {"Copy the key", "Copier la cl\xC3\xA9", "Schl\xC3\xBCssel kopieren", "Copia la chiave",
+                          "Copiar la clave"}},
+            {"dissolve", {"Dissolve", "Dissoudre", "Aufl\xC3\xB6sen", "Sciogli", "Disolver"}},
+            {"export", {"Export the model", "Exporter le mod\xC3\xA8le", "Modell exportieren", "Esporta il modello",
+                        "Exportar el modelo"}},
+            {"purge", {"Purge", "Purger", "Bereinigen", "Elimina", "Purgar"}},
+            {"join", {"Join", "Rejoindre", "Beitreten", "Unisciti", "Unirse"}},
+            {"leave", {"Leave", "Quitter", "Verlassen", "Lascia", "Abandonar"}},
+            {"inventory", {"Take an inventory", "Faire l'inventaire", "Inventur starten", "Fai l'inventario",
+                           "Hacer el inventario"}},
+            {"save", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
+            {"key_copied", {"The key of the organization is in the clipboard; give it to the students of the "
+                            "session.",
+                            "La cl\xC3\xA9 de l'organisation est dans le presse-papiers ; donnez-la aux "
+                            "\xC3\xA9l\xC3\xA8ves de la session.",
+                            "Der Schl\xC3\xBCssel der Organisation ist in der Zwischenablage; geben Sie ihn den "
+                            "Sch\xC3\xBClern.",
+                            "La chiave dell'organizzazione \xC3\xA8 negli appunti; datela agli studenti della "
+                            "sessione.",
+                            "La clave de la organizaci\xC3\xB3n est\xC3\xA1 en el portapapeles; d\xC3\xA9sela a los "
+                            "alumnos."}},
+            {"done", {"Done.", "Fait.", "Erledigt.", "Fatto.", "Hecho."}},
+            {"confirm", {"Albireo-Training will do the following as an administrator:",
+                         "Albireo-Training va effectuer en administrateur :",
+                         "Albireo-Training f\xC3\xBChrt als Administrator Folgendes aus:",
+                         "Albireo-Training eseguir\xC3\xA0 come amministratore:",
+                         "Albireo-Training har\xC3\xA1 lo siguiente como administrador:"}},
+            {"force", {"The relay has not been told yet. Do it on this computer alone? The relay is told nothing.",
+                       "Le relais n'a pas encore \xC3\xA9t\xC3\xA9 inform\xC3\xA9. Le faire sur ce poste "
+                       "seulement ? Le relais n'en saura rien.",
+                       "Das Relais wurde noch nicht informiert. Nur auf diesem Computer ausf\xC3\xBChren?",
+                       "Il relay non \xC3\xA8 ancora stato informato. Farlo solo su questo computer?",
+                       "El relevo a\xC3\xBAn no ha sido informado. \xC2\xBFHacerlo solo en este equipo?"}},
+            {"yes_no", {"Answer yes or no for the fictive values.", "R\xC3\xA9pondez oui ou non pour les valeurs "
+                        "fictives.", "Antworten Sie ja oder nein f\xC3\xBCr die fiktiven Werte.",
+                        "Rispondete s\xC3\xAC o no per i valori fittizi.",
+                        "Responda s\xC3\xAD o no para los valores ficticios."}},
+            {"key_not_copied", {"The key could not be copied; here it is:", "La cl\xC3\xA9 n'a pas pu \xC3\xAA"
+                                "tre copi\xC3\xA9" "e ; la voici :", "Der Schl\xC3\xBCssel konnte nicht kopiert "
+                                "werden:", "Impossibile copiare la chiave:", "No se pudo copiar la clave:"}},
+            {"policy_changed", {"The policy changed since the window read it: check the fields, then save again.",
+                                "La politique a chang\xC3\xA9 depuis sa lecture par la fen\xC3\xAAtre : "
+                                "v\xC3\xA9rifiez les champs, puis enregistrez de nouveau.",
+                                "Die Richtlinie hat sich seit dem Lesen ge\xC3\xA4ndert: Felder pr\xC3\xBC" "fen und "
+                                "erneut speichern.",
+                                "La politica \xC3\xA8 cambiata dalla lettura: controllate i campi e salvate di nuovo.",
+                                "La pol\xC3\xADtica cambi\xC3\xB3 desde su lectura: revise los campos y guarde de "
+                                "nuevo."}},
+            {"frozen", {"The subscription keeps the policy it joined with until it ends.",
+                        "L'abonnement garde la politique de son adh\xC3\xA9sion jusqu'\xC3\xA0 sa fin.",
+                        "Das Abonnement beh\xC3\xA4lt die Richtlinie seines Beitritts bis zu seinem Ende.",
+                        "L'abbonamento mantiene la politica della sua adesione fino alla fine.",
+                        "La suscripci\xC3\xB3n conserva la pol\xC3\xADtica de su adhesi\xC3\xB3n hasta su fin."}},
         };
         const auto it = texts.find(key);
         if (it == texts.end()) return widen(key);
@@ -139,9 +267,12 @@ namespace
     // ------------------------------------------------------------------------------------------
     // The service.
 
+    // The export alone lets the service act as the client, which writes its files as the administrator.
     bool ask_service(const json& request, json& reply)
     {
-        HANDLE pipe = win::open_service_pipe(L"\\\\.\\pipe\\albireo-training", GENERIC_READ | GENERIC_WRITE);
+        const bool export_request = request["type"].as_string() == "master_export";
+        HANDLE pipe = win::open_service_pipe(L"\\\\.\\pipe\\albireo-training", GENERIC_READ | GENERIC_WRITE,
+            export_request);
         if (pipe == INVALID_HANDLE_VALUE) return false;
         channel ch = handle_channel(pipe, pipe, 1 << 20);
         std::string frame;
@@ -192,6 +323,38 @@ namespace
          selftest_button = nullptr;
     std::wstring shown;
 
+    // The fields and the buttons of the tabs of the roles: each belongs to one tab, and shows with it.
+    struct field
+    {
+        int tab;
+        const char* label;
+        const char* initial;
+        HWND caption = nullptr, edit = nullptr;
+        std::wstring filled;    // the value of the policy last written in the field
+    };
+    struct action
+    {
+        int tab;
+        const char* label;
+        HWND button = nullptr;
+    };
+    std::vector<field> fields = {
+        {tab_data, "included_folders", ""}, {tab_data, "excluded_folders", ""}, {tab_data, "import_folder", ""},
+        {tab_data, "max_file_mb", "64"}, {tab_data, "pseudonymize", "yes"}, {tab_data, "import_pseudonymize", "yes"},
+        {tab_master, "title", "Albireo-Training"}, {tab_master, "rounds", "40"},
+        {tab_master, "round_minutes", "60"}, {tab_master, "min_students", "2"},
+        {tab_student, "organization_key", ""},
+        {tab_settings, "relay_url", "https://cydral-technology.eu/api/training/v1/"}, {tab_settings, "grant", ""},
+    };
+    std::vector<action> actions = {
+        {tab_data, "save_policy"},
+        {tab_master, "create"}, {tab_master, "accept"}, {tab_master, "show_key"}, {tab_master, "dissolve"},
+        {tab_master, "export"}, {tab_master, "purge"},
+        {tab_student, "join"}, {tab_student, "leave"}, {tab_student, "inventory"},
+        {tab_settings, "save"},
+    };
+    json last_status;
+
     std::wstring number(double v, const char* unit)
     {
         if (v < 0) return L"-";
@@ -235,11 +398,199 @@ namespace
             for (const auto& kv : s["resources"].items())
                 t += widen(kv.first) + L": " + widen(kv.second.dump()) + L"\r\n";
         }
-        else
+        else if (tab == tab_master || tab == tab_student || tab == tab_observation)
         {
-            t = tr("role_none");
+            const json& roles = s["roles"];
+            if (!roles.is_object())
+                return tr("roles_off");
+            const auto line = [](const json& o, const char* name) {
+                return o.contains(name) ? widen(std::string(name) + ": " +
+                    (o[name].is_string() ? o[name].as_string() : o[name].dump())) + L"\r\n" : std::wstring();
+            };
+            if (tab == tab_master)
+            {
+                if (!roles.contains("master"))
+                    return tr("no_master");
+                const json& m = roles["master"];
+                for (const char* name : {"title", "session", "kind", "architecture", "created", "create_error", "ended",
+                                         "end_reason", "rounds", "rounds_planned", "members", "queued", "orders",
+                                         "digest", "last_error"})
+                    t += line(m, name);
+                const json& pending = m["pending"];
+                if (pending.size() > 0)
+                {
+                    t += L"\r\nrequests:\r\n";
+                    for (const json& q : pending.elements())
+                        t += L"  " + widen(q["key"].as_string()) + L"  memory " +
+                             std::to_wstring(q["memory_mb"].as_int()) + L" MB\r\n";
+                }
+                t += L"\r\nrounds:\r\n";
+                for (const json& r : m["last_rounds"].elements())
+                {
+                    wchar_t b[200];
+                    swprintf(b, 200, L"  %lld  %s  updates %lld  evaluations %lld  loss %s\r\n", r["round"].as_int(),
+                        r["accepted"].as_bool() ? L"accepted" : L"rejected", r["updates"].as_int(),
+                        r["evaluations"].as_int(), r.contains("validated") ?
+                            std::to_wstring(r["validated"].as_double()).c_str() : L"-");
+                    t += b;
+                }
+            }
+            else if (tab == tab_student)
+            {
+                if (roles.contains("student"))
+                {
+                    const json& st = roles["student"];
+                    for (const char* name : {"title", "session", "architecture", "subscribed", "accepted", "round",
+                                             "local_loss", "corpus_documents", "epsilon", "queued", "digest",
+                                             "leaving", "ending", "end_reason", "last_error"})
+                        t += line(st, name);
+                }
+                else
+                    t = tr("no_student") + L"\r\n";
+                if (roles.contains("last_student"))
+                {
+                    t += L"\r\nlast subscription:\r\n";
+                    for (const char* name : {"title", "end_reason", "round", "digest", "local_loss"})
+                        t += L"  " + line(roles["last_student"], name);
+                }
+            }
+            else
+            {
+                // The loop as it stands, then the last actions of the roles.
+                if (roles.contains("master"))
+                {
+                    const json& m = roles["master"];
+                    t += L"Master: round " + std::to_wstring(m["rounds"].as_int()) + L" of " +
+                         std::to_wstring(m["rounds_planned"].as_int()) + L", " +
+                         std::to_wstring(m["members"].as_int()) + L" members, " +
+                         std::to_wstring(m["queued"].as_int()) + L" sendings waiting\r\n";
+                }
+                if (roles.contains("student"))
+                {
+                    const json& st = roles["student"];
+                    t += L"Student: round " + std::to_wstring(st["round"].as_int()) +
+                         (st.contains("local_loss") ? L", loss " + std::to_wstring(st["local_loss"].as_double()) :
+                          std::wstring()) + L", " + std::to_wstring(st["corpus_documents"].as_int()) +
+                         L" documents\r\n";
+                }
+                t += L"\r\n";
+                const json& events = roles["events"];
+                for (size_t k = events.size(); k > 0; --k)
+                    t += widen(events[k - 1].as_string()) + L"\r\n";
+            }
+        }
+        else if (tab == tab_settings)
+        {
+            const json& r = s["relay"];
+            t = tr("relay_url") + L": " + widen(r["url"].as_string()) + L"\r\n";
+            t += tr("grant") + L": " + (r["grant"].is_object() ? widen(r["grant"].dump()) : std::wstring(L"-")) +
+                 L"\r\n";
+            const json& roles = s["roles"];
+            if (roles.is_object() && roles.contains("installations"))
+                t += L"\r\n" + tr("installation") + L":\r\n  " +
+                     widen(roles["installations"]["master"].as_string()) + L"\r\n";
+            else
+                t += L"\r\n" + tr("roles_off") + L"\r\n";
+        }
+        else if (tab == tab_data)
+        {
+            // The policy of the computer, then what the inventory of the subscription found.
+            const json& p = s["policy"];
+            for (const auto& kv : p.items())
+                t += widen(kv.first) + L": " + widen(kv.second.dump()) + L"\r\n";
+            const json& roles = s["roles"];
+            if (roles.is_object() && roles.contains("student"))
+                t += L"\r\n" + tr("frozen") + L"\r\ncorpus: " +
+                     std::to_wstring(roles["student"]["corpus_documents"].as_int(-1)) + L" documents" +
+                     (s["inventory_running"].as_bool() ? L" (inventory running)" : L"") + L"\r\n";
         }
         return t;
+    }
+
+    std::wstring field_text(const char* label)
+    {
+        for (const field& f : fields)
+            if (std::string(f.label) == label && f.edit)
+            {
+                const int n = GetWindowTextLengthW(f.edit);
+                std::wstring w(static_cast<size_t>(n) + 1, L'\0');
+                GetWindowTextW(f.edit, &w[0], n + 1);
+                w.resize(static_cast<size_t>(n));
+                return w;
+            }
+        return std::wstring();
+    }
+
+    long long field_number(const char* label, long long fallback)
+    {
+        const std::wstring w = field_text(label);
+        wchar_t* end = nullptr;
+        const long long v = std::wcstoll(w.c_str(), &end, 10);
+        return end && *end == L'\0' && !w.empty() ? v : fallback;
+    }
+
+    void show_tab_controls(int tab)
+    {
+        for (const field& f : fields)
+        {
+            ShowWindow(f.caption, f.tab == tab ? SW_SHOW : SW_HIDE);
+            ShowWindow(f.edit, f.tab == tab ? SW_SHOW : SW_HIDE);
+        }
+        for (const action& a : actions)
+            ShowWindow(a.button, a.tab == tab ? SW_SHOW : SW_HIDE);
+    }
+
+    // The fields of the Data tab take the current policy when the tab or the window is shown and whenever the
+    // policy changes; the folders reach the accounts of administrators alone (folders_known). The elevated copy
+    // saves only over the policy the window read (policy_read, its fingerprint).
+    bool policy_filled = false, folders_known = false;
+    std::string policy_read;
+
+    // A field the administrator changed keeps the change while the policy keeps the value it had when the field was
+    // filled; it takes the value of the policy again once that value changed (another administrator saved it), and
+    // counts as unchanged once it holds that value (its change saved).
+    void set_field(const char* label, const std::wstring& value)
+    {
+        for (field& f : fields)
+        {
+            if (std::string(f.label) != label || !f.edit)
+                continue;
+            if (SendMessageW(f.edit, EM_GETMODIFY, 0, 0))
+            {
+                const int length = GetWindowTextLengthW(f.edit);
+                std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+                text.resize(static_cast<size_t>(GetWindowTextW(f.edit, &text[0], length + 1)));
+                if (text != value && value == f.filled)
+                    continue;
+            }
+            SetWindowTextW(f.edit, value.c_str());
+            SendMessageW(f.edit, EM_SETMODIFY, FALSE, 0);
+            f.filled = value;
+        }
+    }
+
+    void fill_policy_fields(const json& p)
+    {
+        if (!p.is_object() || !p.contains("pseudonymize"))
+            return;
+        const auto joined = [](const json& list) {
+            std::wstring w;
+            for (const json& item : list.elements())
+                w += (w.empty() ? L"" : L"; ") + widen(item.as_string());
+            return w;
+        };
+        folders_known = p["included_folders"].is_array() && p["excluded_folders"].is_array();
+        if (folders_known)
+        {
+            set_field("included_folders", joined(p["included_folders"]));
+            set_field("excluded_folders", joined(p["excluded_folders"]));
+            set_field("import_folder", widen(p["import_folder"].as_string()));
+        }
+        set_field("max_file_mb", std::to_wstring(p["max_file_mb"].as_int(64)));
+        set_field("pseudonymize", p["pseudonymize"].as_bool(true) ? L"yes" : L"no");
+        set_field("import_pseudonymize", p["import_pseudonymize"].as_bool(true) ? L"yes" : L"no");
+        policy_read = sha256_hex(p.dump());
+        policy_filled = true;
     }
 
     void refresh()
@@ -248,6 +599,9 @@ namespace
         json s, request = json::object();
         request["type"] = "status";
         if (!ask_service(request, s)) s = json();
+        last_status = s;
+        if (!policy_filled || (s["policy"].is_object() && sha256_hex(s["policy"].dump()) != policy_read))
+            fill_policy_fields(s["policy"]);
         const std::wstring t = tab_text(TabCtrl_GetCurSel(tabs), s);
         if (t != shown)
         {
@@ -269,6 +623,203 @@ namespace
         ShellExecuteExW(&info);
     }
 
+    // Requests of the roles, which need the rights of an administrator: an elevated copy of the program reads them
+    // from a pipe of this process, which SYSTEM and the elevated administrators alone open, once this process
+    // checked that the client is the copy it started; it shows them, sends them once confirmed, and shows their
+    // answers. Nothing of them reaches a command line, which the logs of the creation of processes keep.
+    void elevated(const json& requests)
+    {
+        const std::wstring name = L"\\\\.\\pipe\\albireo-training-elevated-" + widen(to_hex(random_bytes(16)));
+        SECURITY_ATTRIBUTES sa = {};
+        sa.nLength = sizeof(sa);
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd,
+                nullptr))
+            return;
+        sa.lpSecurityDescriptor = sd;
+        HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE |
+            FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 20, 0, 0, &sa);
+        LocalFree(sd);
+        if (pipe == INVALID_HANDLE_VALUE)
+            return;
+        SHELLEXECUTEINFOW info = {};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = L"runas";
+        const std::wstring exe = widen(executable_path());
+        info.lpFile = exe.c_str();
+        const std::wstring params = L"--admin -pipe " + name;
+        info.lpParameters = params.c_str();
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info) || !info.hProcess)
+        {
+            CloseHandle(pipe);
+            return;
+        }
+        OVERLAPPED ov = {};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        bool connected = ConnectNamedPipe(pipe, &ov) != FALSE || GetLastError() == ERROR_PIPE_CONNECTED;
+        if (!connected && GetLastError() == ERROR_IO_PENDING)
+        {
+            // The copy connects at once, or ended without connecting.
+            const HANDLE waits[2] = {ov.hEvent, info.hProcess};
+            DWORD unused = 0;
+            connected = WaitForMultipleObjects(2, waits, FALSE, 60000) == WAIT_OBJECT_0 &&
+                GetOverlappedResult(pipe, &ov, &unused, FALSE);
+            if (!connected)
+                CancelIo(pipe);
+        }
+        ULONG client = 0;
+        if (connected && GetNamedPipeClientProcessId(pipe, &client) && client == GetProcessId(info.hProcess))
+        {
+            const std::string payload = requests.dump();
+            OVERLAPPED wov = {};
+            wov.hEvent = ov.hEvent;
+            ResetEvent(ov.hEvent);
+            DWORD written = 0;
+            if (!WriteFile(pipe, payload.data(), static_cast<DWORD>(payload.size()), &written, &wov) &&
+                    GetLastError() == ERROR_IO_PENDING &&
+                    (WaitForSingleObject(ov.hEvent, 60000) != WAIT_OBJECT_0 ||
+                     !GetOverlappedResult(pipe, &wov, &written, FALSE)))
+                CancelIo(pipe);
+            FlushFileBuffers(pipe);
+        }
+        CloseHandle(ov.hEvent);
+        CloseHandle(pipe);
+        CloseHandle(info.hProcess);
+    }
+
+    void on_action(const std::string& label)
+    {
+        json requests = json::array();
+        json q = json::object();
+        if (label == "save_policy")
+        {
+            // The lists separated by semicolons; yes or oui (ja, si) turns a choice on.
+            const auto list = [](const std::wstring& w) {
+                json a = json::array();
+                size_t start = 0;
+                while (start <= w.size())
+                {
+                    const size_t end = w.find(L';', start);
+                    std::wstring item = w.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
+                    while (!item.empty() && item.front() == L' ') item.erase(item.begin());
+                    while (!item.empty() && item.back() == L' ') item.pop_back();
+                    if (!item.empty())
+                        a.push_back(narrow(item));
+                    if (end == std::wstring::npos)
+                        break;
+                    start = end + 1;
+                }
+                return a;
+            };
+            // yes, oui, ja, si (and true, 1) or no, non, nein (and false, 0), in any case: anything else is refused,
+            // so that a choice mistyped never turns the fictive values off.
+            const auto answer = [](std::wstring w, int& value) {
+                while (!w.empty() && w.front() == L' ') w.erase(w.begin());
+                while (!w.empty() && w.back() == L' ') w.pop_back();
+                for (wchar_t& c : w) c = static_cast<wchar_t>(std::towlower(c));
+                if (w == L"yes" || w == L"oui" || w == L"ja" || w == L"si" || w == L"s\u00ec" || w == L"s\u00ed" ||
+                        w == L"true" || w == L"1")
+                    value = 1;
+                else if (w == L"no" || w == L"non" || w == L"nein" || w == L"false" || w == L"0")
+                    value = 0;
+                else
+                    return false;
+                return true;
+            };
+            int pseudonymize = 1, import_pseudonymize = 1;
+            if (!answer(field_text("pseudonymize"), pseudonymize) ||
+                    !answer(field_text("import_pseudonymize"), import_pseudonymize))
+            {
+                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            // The fields the window shows, the folders only when it read them: the elevated copy keeps every other
+            // choice of the current policy.
+            json p = json::object();
+            if (folders_known)
+            {
+                p["included_folders"] = list(field_text("included_folders"));
+                p["excluded_folders"] = list(field_text("excluded_folders"));
+                p["import_folder"] = narrow(field_text("import_folder"));
+            }
+            p["max_file_mb"] = std::max<long long>(1, std::min<long long>(4096, field_number("max_file_mb", 64)));
+            p["pseudonymize"] = pseudonymize == 1;
+            p["import_pseudonymize"] = import_pseudonymize == 1;
+            q["type"] = "policy";
+            q["fields"] = p;
+            q["read"] = policy_read;
+            requests.push_back(q);
+        }
+        else if (label == "create")
+        {
+            json m = json::object();
+            const std::string title = narrow(field_text("title"));
+            m["title"] = title.empty() ? std::string("Albireo-Training") : title;
+            m["architecture"] = "cygnus-test";
+            m["visibility"] = "organization";
+            m["rounds"] = std::max<long long>(1, field_number("rounds", 40));
+            m["round_seconds"] = std::max<long long>(60, 60 * field_number("round_minutes", 60));
+            m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
+            m["inner_steps"] = 20;
+            q["type"] = "master_create";
+            q["master"] = m;
+            requests.push_back(q);
+        }
+        else if (label == "accept")
+        {
+            // Every request the master keeps for a decision.
+            const json& roles = last_status["roles"];
+            if (roles.is_object() && roles.contains("master"))
+                for (const json& p : roles["master"]["pending"].elements())
+                {
+                    json a = json::object();
+                    a["type"] = "master_accept";
+                    a["key"] = p["key"].as_string();
+                    requests.push_back(a);
+                }
+        }
+        else if (label == "show_key") { q["type"] = "master_key"; requests.push_back(q); }
+        else if (label == "dissolve") { q["type"] = "master_dissolve"; requests.push_back(q); }
+        else if (label == "purge") { q["type"] = "master_purge"; requests.push_back(q); }
+        else if (label == "export")
+        {
+            BROWSEINFOW bi = {};
+            bi.hwndOwner = window;
+            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            PIDLIST_ABSOLUTE list = SHBrowseForFolderW(&bi);
+            wchar_t path[MAX_PATH] = {};
+            if (!list || !SHGetPathFromIDListW(list, path))
+                return;
+            CoTaskMemFree(list);
+            q["type"] = "master_export";
+            q["folder"] = narrow(path);
+            requests.push_back(q);
+        }
+        else if (label == "join")
+        {
+            json st = json::object();
+            st["organization_key"] = narrow(field_text("organization_key"));
+            q["type"] = "student_join";
+            q["student"] = st;
+            requests.push_back(q);
+        }
+        else if (label == "leave") { q["type"] = "student_leave"; requests.push_back(q); }
+        else if (label == "inventory") { q["type"] = "inventory"; requests.push_back(q); }
+        else if (label == "save")
+        {
+            json r = json::object();
+            r["url"] = narrow(field_text("relay_url"));
+            r["grant"] = narrow(field_text("grant"));
+            q["type"] = "relay";
+            q["settings"] = r;
+            requests.push_back(q);
+        }
+        if (requests.size() > 0)
+            elevated(requests);
+    }
+
     LRESULT CALLBACK window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
         switch (msg)
@@ -277,8 +828,9 @@ namespace
             {
                 tabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 0, 0, h,
                     reinterpret_cast<HMENU>(id_tab), nullptr, nullptr);
-                const char* names[] = {"tab_state", "tab_workspace", "tab_resources", "tab_role"};
-                for (int i = 0; i < 4; ++i)
+                const char* names[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
+                                       "tab_student", "tab_observation", "tab_settings"};
+                for (int i = 0; i < tab_count; ++i)
                 {
                     std::wstring n = tr(names[i]);
                     TCITEMW item = {};
@@ -297,6 +849,29 @@ namespace
                     0, 0, h, reinterpret_cast<HMENU>(id_selftest), nullptr, nullptr);
                 for (HWND c : {tabs, text, enable_button, disable_button, selftest_button})
                     SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+                for (size_t i = 0; i < fields.size(); ++i)
+                {
+                    field& f = fields[i];
+                    f.caption = CreateWindowExW(0, L"STATIC", tr(f.label).c_str(), WS_CHILD, 0, 0, 0, 0, h, nullptr,
+                        nullptr, nullptr);
+                    f.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", widen(f.initial).c_str(),
+                        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, h,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id_field0 + static_cast<int>(i))), nullptr,
+                        nullptr);
+                    const WPARAM font = reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT));
+                    SendMessageW(f.caption, WM_SETFONT, font, TRUE);
+                    SendMessageW(f.edit, WM_SETFONT, font, TRUE);
+                }
+                for (size_t i = 0; i < actions.size(); ++i)
+                {
+                    action& a = actions[i];
+                    a.button = CreateWindowExW(0, L"BUTTON", tr(a.label).c_str(), WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id_action0 + static_cast<int>(i))), nullptr,
+                        nullptr);
+                    SendMessageW(a.button, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
+                        TRUE);
+                }
+                show_tab_controls(TabCtrl_GetCurSel(tabs));
                 SetTimer(h, refresh_timer, 1000, nullptr);
                 return 0;
             }
@@ -306,7 +881,26 @@ namespace
                 MoveWindow(tabs, 8, 8, w - 16, hh - 56, TRUE);
                 RECT r = {8, 8, w - 8, hh - 48};
                 TabCtrl_AdjustRect(tabs, FALSE, &r);
-                MoveWindow(text, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+                // The fields and the buttons of a tab of the roles under its text: one row of fields, one of buttons.
+                const int form = 76;
+                MoveWindow(text, r.left, r.top, r.right - r.left, r.bottom - r.top - form, TRUE);
+                std::map<int, int> placed;
+                for (field& f : fields)
+                {
+                    const int k = placed[f.tab]++;
+                    const int count = static_cast<int>(std::count_if(fields.begin(), fields.end(),
+                        [&](const field& g) { return g.tab == f.tab; }));
+                    const int width = (r.right - r.left) / std::max(1, count);
+                    const int x = r.left + k * width;
+                    MoveWindow(f.caption, x, r.bottom - form + 4, width - 8, 16, TRUE);
+                    MoveWindow(f.edit, x, r.bottom - form + 20, width - 8, 22, TRUE);
+                }
+                std::map<int, int> buttons;
+                for (action& a : actions)
+                {
+                    const int k = buttons[a.tab]++;
+                    MoveWindow(a.button, r.left + k * 128, r.bottom - 30, 122, 26, TRUE);
+                }
                 MoveWindow(enable_button, 8, hh - 40, 120, 30, TRUE);
                 MoveWindow(disable_button, 136, hh - 40, 120, 30, TRUE);
                 MoveWindow(selftest_button, 264, hh - 40, 200, 30, TRUE);
@@ -315,6 +909,9 @@ namespace
             case WM_NOTIFY:
                 if (reinterpret_cast<NMHDR*>(lp)->code == TCN_SELCHANGE)
                 {
+                    show_tab_controls(TabCtrl_GetCurSel(tabs));
+                    if (TabCtrl_GetCurSel(tabs) == tab_data)
+                        policy_filled = false;
                     shown.clear();
                     refresh();
                 }
@@ -323,6 +920,9 @@ namespace
                 if (LOWORD(wp) == id_enable) admin(L"enable on");
                 else if (LOWORD(wp) == id_disable) admin(L"enable off");
                 else if (LOWORD(wp) == id_selftest) admin(L"selftest");
+                else if (LOWORD(wp) >= id_action0 && LOWORD(wp) < id_action0 + static_cast<int>(actions.size()) &&
+                         HIWORD(wp) == BN_CLICKED)
+                    on_action(actions[static_cast<size_t>(LOWORD(wp) - id_action0)].label);
                 return 0;
             case WM_TIMER:
                 refresh();
@@ -347,11 +947,12 @@ namespace
             wc.lpszClassName = L"AlbireoTrainingWindow";
             RegisterClassW(&wc);
             window = CreateWindowExW(0, wc.lpszClassName, L"Albireo-Training", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                CW_USEDEFAULT, 720, 520, nullptr, nullptr, instance, nullptr);
+                CW_USEDEFAULT, 860, 600, nullptr, nullptr, instance, nullptr);
         }
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
         shown.clear();
+        policy_filled = false;
         refresh();
     }
 
@@ -380,8 +981,203 @@ namespace
         return DefWindowProcW(h, msg, wp, lp);
     }
 
+    // Copies a secret to the clipboard, kept out of the history of the clipboard, of its synchronization with the
+    // cloud and of the programs that watch it; false when it could not be copied.
+    bool to_clipboard(const std::string& value)
+    {
+        const std::wstring w = widen(value);
+        if (!OpenClipboard(nullptr))
+            return false;
+        EmptyClipboard();
+        bool copied = false;
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+        if (g)
+        {
+            void* p = GlobalLock(g);
+            std::memcpy(p, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(g);
+            copied = SetClipboardData(CF_UNICODETEXT, g) != nullptr;
+            if (!copied)
+                GlobalFree(g);
+        }
+        const auto mark = [](const wchar_t* format) {
+            const UINT id = RegisterClipboardFormatW(format);
+            HGLOBAL d = id ? GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD)) : nullptr;
+            if (!d)
+                return;
+            *static_cast<DWORD*>(GlobalLock(d)) = 0;
+            GlobalUnlock(d);
+            if (!SetClipboardData(id, d))
+                GlobalFree(d);
+        };
+        if (copied)
+        {
+            mark(L"ExcludeClipboardContentFromMonitorProcessing");
+            mark(L"CanIncludeInClipboardHistory");
+            mark(L"CanUploadToCloudClipboard");
+        }
+        CloseClipboard();
+        return copied;
+    }
+
+    // The button of the window that makes each request, which the confirmation names.
+    const char* label_of(const std::string& type)
+    {
+        static const std::map<std::string, const char*> labels = {
+            {"policy", "save_policy"}, {"master_create", "create"}, {"master_accept", "accept"},
+            {"master_key", "show_key"}, {"master_dissolve", "dissolve"}, {"master_export", "export"},
+            {"master_purge", "purge"}, {"student_join", "join"}, {"student_leave", "leave"},
+            {"inventory", "inventory"}, {"relay", "save"},
+        };
+        const auto it = labels.find(type);
+        return it == labels.end() ? nullptr : it->second;
+    }
+
+    int run_requests(const std::wstring& name)
+    {
+        // The pipe the window named: its prefix and 32 hexadecimal digits.
+        const std::wstring prefix = L"\\\\.\\pipe\\albireo-training-elevated-";
+        if (name.size() != prefix.size() + 32 || name.compare(0, prefix.size(), prefix) != 0 ||
+                name.find_first_not_of(L"0123456789abcdef", prefix.size()) != std::wstring::npos)
+            return 2;
+        HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE)
+            return 2;
+        std::string payload;
+        char buffer[65536];
+        DWORD n = 0;
+        while (payload.size() < (1u << 20) && ReadFile(pipe, buffer, sizeof(buffer), &n, nullptr) && n > 0)
+            payload.append(buffer, n);
+        CloseHandle(pipe);
+        json requests = json::parse_or_null(payload);
+        // One request of a button, or the acceptances of the requests a master keeps.
+        if (!requests.is_array() || requests.size() == 0 || requests.size() > 64)
+            return 2;
+        std::wstring summary;
+        for (const json& q : requests.elements())
+        {
+            const std::string type = q["type"].as_string();
+            if (!q.is_object() || !label_of(type) || (requests.size() > 1 && type != "master_accept"))
+                return 2;
+            summary += L"\r\n\r\n" + tr(label_of(type));
+            // What the request carries: the key of an organization by its beginning alone, and what a grant names.
+            json shown_values = json::object();
+            if (type == "policy")
+                shown_values = q["fields"];
+            else if (type == "master_create")
+                shown_values = q["master"];
+            else if (type == "student_join")
+                shown_values["organization_key"] = q["student"]["organization_key"].as_string().substr(0, 8) + "...";
+            else if (type == "relay")
+            {
+                shown_values["url"] = q["settings"]["url"].as_string();
+                const std::string grant = q["settings"]["grant"].as_string();
+                if (grant.empty())
+                    shown_values["grant"] = "-";
+                else
+                {
+                    // What the grant holds, read without its signature, which the relay checks.
+                    try
+                    {
+                        const relay_grant g = read_grant(grant);
+                        shown_values["grant"] = g.name + ", installation " + g.installation + ", relay " + g.relay +
+                            ", until " + iso_time(g.expires);
+                    }
+                    catch (const std::exception&)
+                    {
+                        shown_values["grant"] = "(not a grant)";
+                    }
+                }
+            }
+            else if (type == "master_export")
+                shown_values["folder"] = q["folder"].as_string();
+            else if (type == "master_accept")
+                shown_values["key"] = q["key"].as_string();
+            for (const auto& kv : shown_values.items())
+                summary += L"\r\n  " + widen(kv.first) + L": " +
+                    widen(kv.second.is_string() ? kv.second.as_string() : kv.second.dump());
+        }
+        if (MessageBoxW(nullptr, (tr("confirm") + summary).c_str(), L"Albireo-Training",
+                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
+            return 1;
+        std::wstring message;
+        int code = 0;
+        for (json q : requests.elements())
+        {
+            if (q["type"].as_string() == "policy")
+            {
+                // The fields of the window over the current policy, which an administrator reads whole.
+                json status = json::object(), current, request = json::object();
+                status["type"] = "status";
+                if (!ask_service(status, current))
+                {
+                    MessageBoxW(nullptr, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return 1;
+                }
+                // Without the current policy, read whole by this administrator, nothing is saved; nor over a policy
+                // that changed since the window read it, which the window shows again.
+                if (!current["policy"].is_object() || !current["policy"]["included_folders"].is_array())
+                {
+                    MessageBoxW(nullptr, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return 1;
+                }
+                // The window read the whole policy when it sends the folders, and the form the service gives the
+                // accounts of other users otherwise: the same form is fingerprinted here.
+                const json& whole = current["policy"];
+                const json read = q["fields"].contains("included_folders") ? whole : policy_seen_by_accounts(whole);
+                if (q["read"].as_string() != sha256_hex(read.dump()))
+                {
+                    MessageBoxW(nullptr, tr("policy_changed").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return 1;
+                }
+                json policy = current["policy"];
+                for (const auto& kv : q["fields"].items())
+                    policy[kv.first] = kv.second;
+                if (policy["import_folder"].as_string().empty())
+                    policy.erase("import_folder");
+                request["type"] = "policy";
+                request["policy"] = policy;
+                q = request;
+            }
+            json reply;
+            if (!ask_service(q, reply))
+            {
+                MessageBoxW(nullptr, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return 1;
+            }
+            if (reply.contains("error") && reply["force_possible"].as_bool(false) &&
+                    MessageBoxW(nullptr, (widen(reply["error"].as_string()) + L"\r\n\r\n" + tr("force")).c_str(),
+                        L"Albireo-Training", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+            {
+                q["force"] = true;
+                if (!ask_service(q, reply))
+                {
+                    MessageBoxW(nullptr, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return 1;
+                }
+            }
+            if (reply.contains("error"))
+            {
+                message += widen(reply["error"].as_string()) + L"\r\n";
+                code = 1;
+            }
+            else if (reply.contains("organization_key") && !reply["organization_key"].as_string().empty())
+            {
+                const std::string key = reply["organization_key"].as_string();
+                message += to_clipboard(key) ? tr("key_copied") + L"\r\n" :
+                    tr("key_not_copied") + L"\r\n" + widen(key) + L"\r\n";
+            }
+        }
+        MessageBoxW(nullptr, (message.empty() ? tr("done") : message).c_str(), L"Albireo-Training",
+            code ? MB_ICONERROR : MB_ICONINFORMATION);
+        return code;
+    }
+
     int run_admin(const std::wstring& what)
     {
+        if (what.compare(0, 6, L"-pipe ") == 0)
+            return run_requests(what.substr(6));
         json request = json::object(), reply;
         if (what == L"enable on" || what == L"enable off")
         {

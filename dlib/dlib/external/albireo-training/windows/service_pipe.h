@@ -10,9 +10,11 @@
 
 /*
     The client end of the pipes of the service (host/service.cpp), for the icon, its agent and the
-    installer: the server may identify the client and never impersonate it (SECURITY_IDENTIFICATION),
-    and the server must be the process of the service AlbireoTraining, which an instance of the pipe
-    created by another program is not. A service run with --console serves no client.
+    installer: the server may identify the client (SECURITY_IDENTIFICATION), and impersonate it only
+    for the request that asks for it, the export of a model, which the service writes as its client;
+    the server must be the process of the service AlbireoTraining, which an instance of the pipe
+    created by another program is not, and the client writes nothing before it checked it. A service
+    run with --console serves no client.
 */
 
 namespace albireo
@@ -41,10 +43,10 @@ namespace win
         return pid;
     }
 
-    inline HANDLE open_service_pipe(const wchar_t* name, DWORD access)
+    inline HANDLE open_service_pipe(const wchar_t* name, DWORD access, bool impersonation = false)
     {
         HANDLE pipe = CreateFileW(name, access, 0, nullptr, OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+            SECURITY_SQOS_PRESENT | (impersonation ? SECURITY_IMPERSONATION : SECURITY_IDENTIFICATION), nullptr);
         if (pipe == INVALID_HANDLE_VALUE)
             return pipe;
         ULONG server = 0;

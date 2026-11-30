@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -37,16 +38,17 @@ namespace training
         /*!
             WHAT THIS OBJECT REPRESENTS
                 The trainable of a session on the worker of the moment. Before each call it makes
-                sure that the worker of the current generation holds the model: if not, feed() gives
-                it the tokenizer and the corpus (send_tokenizer(), send_text()), and the model is
-                built anew. Every call throws worker_failure while no worker answers, and a call that
-                needs the parameters throws it, transient, until they are set on a worker started
-                anew.
+                sure that the worker of the current generation holds the model, built on the corpus
+                of the current revision (revision(), when given): if not, feed() gives it the
+                tokenizer and the corpus (send_tokenizer(), send_text()), which replace what it held,
+                and the model is built anew. Every call throws worker_failure while no worker answers,
+                and a call that needs the parameters throws it, transient, until they are set on a
+                model built anew.
         !*/
     public:
         worker_trainable(worker_client& client, const std::atomic<unsigned long>& generation,
             std::function<void(worker_client&)> feed, const std::string& architecture_id,
-            const training_options& options);
+            const training_options& options, std::function<unsigned long()> revision = nullptr);
 
         // Loads the model on the worker of the current generation if it does not hold it yet.
         void ensure();
@@ -67,8 +69,9 @@ namespace training
         std::function<void(worker_client&)> feed_;
         std::string architecture_;
         training_options options_;
+        std::function<unsigned long()> revision_;
         std::unique_ptr<remote_trainable> remote_;
-        unsigned long loaded_ = 0;
+        unsigned long loaded_ = 0, fed_ = 0;
         dlib::parameter_layout layout_;
         bool built_ = false;
         bool primed_ = false;   // the parameters were set on the worker of this generation
@@ -88,6 +91,11 @@ namespace training
         double poll_seconds = 600;             // between two steps with nothing to do, before the master tells
         double retry_seconds = 60;             // first bound of the backoff after a failure
         double retry_ceiling_seconds = 1800;   // largest bound of the backoff
+        // Where the engine keeps its checkpoint, before anything it decides leaves (restore()).
+        checkpoint_store* store = nullptr;
+        // The revision of the corpus, which grows when an inventory changes it: the worker then receives it
+        // again (worker_trainable). Empty for a corpus that never changes.
+        std::function<unsigned long()> corpus_revision;
     };
 
     class student_runner
@@ -97,11 +105,15 @@ namespace training
                 A subscription run by a thread of its own: start() subscribes once the worker holds
                 the model, then steps the engine until the membership ends and what it decided to
                 send has left; a relay that refuses the membership for good ends it too
-                ("join_refused"). stop() ends the thread at its next wait, cancelling the request the
-                worker computes; the engine is gone with it. A request to the relay in progress runs
-                to its end (minutes for a chunk on a slow link): a service that stops first calls
-                albireo::http_cancel_all(), which stops it at once. clock() gives the time in seconds
-                since 1970.
+                ("join_refused"), and so does a worker that refuses the session for good before the
+                subscription left ("worker_refused"). stop() ends the thread at its next wait,
+                cancelling the requests the worker computes until it has; the engine is gone with
+                it. A request to the relay in progress runs to its end (minutes for a chunk on a
+                slow link): a service that stops first calls albireo::http_cancel_all(), which stops
+                it at once. clock() gives the time in seconds since 1970. With a store, the engine
+                checkpoints there first, its keys before its subscription; restore(), before start(),
+                takes the engine of the last checkpoint, its subscription asked again when it had not
+                left.
         !*/
     public:
         student_runner(relay& r, worker_client& client, const std::atomic<unsigned long>& generation,
@@ -109,12 +121,19 @@ namespace training
             std::function<long long()> clock);
         ~student_runner();
 
+        // Throws when the checkpoint of the store cannot be read; the privacy of the engine restored is made at
+        // least as strict as the one of the session (student_engine::restrict_privacy()).
+        void restore();
         void start();
         void stop();
         // Wakes the thread before the end of its wait, when the service knows there is something to do.
         void wake();
         // How the storage of the computer stands (storage_state()), which the daily report tells the master.
         void set_storage(const std::string& state);
+        // Leaves the session at the next step of the thread: the master receives the reason, the relay
+        // forgets the membership, and the runner ends once that has left. A subscription that never left
+        // this computer ends at once.
+        void leave(const std::string& reason);
 
         struct status
         {
@@ -128,6 +147,9 @@ namespace training
             double epsilon = 0;
             size_t queued = 0;
             std::string last_error;
+            double local_loss = std::numeric_limits<double>::quiet_NaN();   // see student_engine::local_loss()
+            long long local_round = -1;
+            bool subscribed = false;           // the request of subscription is decided, and leaves or left
         };
         status snapshot() const;
 
@@ -135,6 +157,9 @@ namespace training
         void run();
         // Waits seconds at most; true when wake() ended the wait.
         bool wait_for(double seconds);
+        // What the window shows of the engine; the caller holds m_.
+        void read_engine();
+        std::string leave_reason_;
 
         relay& relay_;
         worker_client& client_;
@@ -146,8 +171,94 @@ namespace training
         mutable std::mutex m_;
         std::condition_variable cv_;
         bool stop_ = false, woken_ = false;
+        std::atomic<bool> stopping_{false};
         std::string storage_ = "ok";
         status status_;
+    };
+
+    struct master_session
+    {
+        double poll_seconds = 60;              // between two steps with nothing to do
+        double retry_seconds = 60;             // first bound of the backoff after a failure
+        double retry_ceiling_seconds = 1800;   // largest bound of the backoff
+        unsigned long seed = 1;
+        // Where the decisions of the administrator wait until a checkpoint holds them, read back by the
+        // runner of the next start; empty to keep them in memory alone (the tests).
+        std::string orders_path;
+    };
+
+    class master_runner
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The session of a master run by a thread of its own: start() steps the engine, which
+                checkpoints in its store before anything it decides leaves, until the session ends and
+                what it decided has left. The decisions of the administrator (accept, decline,
+                exclude, dissolve) wait in a queue that the thread takes between two steps, the
+                engine being touched by that thread alone; the queue is written in orders_path at
+                each decision, and a decision leaves it once a checkpoint of the engine holds what it
+                did, so that a decision taken before a stop of the service is applied after it. Each
+                decision applies once whatever the number of times it is read: a key accepted, declined
+                or excluded already, or a session ended, is left as it stands. stop() ends the thread
+                at its next wait; the engine restored from the store goes on where the checkpoint left
+                it.
+        !*/
+    public:
+        master_runner(std::unique_ptr<master_engine> engine, checkpoint_store& store, const master_session& session,
+            std::function<long long()> clock);
+        ~master_runner();
+
+        void start();
+        void stop();
+        void wake();
+        void accept(const std::string& key_id);
+        void decline(const std::string& key_id);
+        void exclude(const std::string& key_id, const std::string& reason = "excluded");
+        void dissolve(const std::string& reason = "master_stopped");
+
+        struct status
+        {
+            bool running = false;
+            bool ended = false;                // the session ended
+            bool finished = false;             // ended, and nothing left to send
+            std::string end_reason;
+            long long rounds = 0;              // rounds decided
+            size_t members = 0;
+            std::vector<subscription_request> pending;
+            std::vector<round_record> last_rounds;   // the last twenty
+            std::string digest;
+            size_t queued = 0;
+            size_t orders = 0;                 // decisions of the administrator not yet applied
+            std::string last_error;
+        };
+        status snapshot() const;
+        // The state the session reached, for the export of the model.
+        std::vector<float> state() const;
+
+    private:
+        struct order
+        {
+            std::string type;   // accept, decline, exclude or dissolve
+            std::string key, reason;
+        };
+        void run();
+        bool wait_for(double seconds);
+        void add(const order& o);
+        // Writes the queue in orders_path; the caller holds m_.
+        void save_orders();
+        void apply(const order& o);
+
+        std::unique_ptr<master_engine> engine_;
+        checkpoint_store& store_;
+        master_session session_;
+        std::function<long long()> clock_;
+        std::thread thread_;
+        mutable std::mutex m_;
+        std::condition_variable cv_;
+        bool stop_ = false, woken_ = false;
+        std::vector<order> orders_;
+        status status_;
+        std::vector<float> state_;
     };
 }
 }

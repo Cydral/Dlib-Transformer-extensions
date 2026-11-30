@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include "policy.h"
@@ -13,13 +14,22 @@
     The inventory of the documents (section 6, step 1): a walk of the allowed locations on the
     attributes of the files alone, without opening any of them. Links, junctions and mount
     points are never followed, hidden and system folders are never entered, and a file that is
-    hidden, system, encrypted, on demand or a link is set aside with its reason.
+    hidden, system, encrypted, on demand or a link is set aside with its reason. A name that
+    begins with a dot is hidden on every system, Windows included.
 */
 
 namespace albireo
 {
 namespace training
 {
+    // Thrown by the visitor of a walk or by the reader of an inventory to stop it at once: the documents decided
+    // so far keep their decision, and no document leaves the corpus for not being listed (corpus_builder).
+    class inventory_stopped : public std::runtime_error
+    {
+    public:
+        explicit inventory_stopped(const std::string& what) : std::runtime_error(what) {}
+    };
+
     // What the walk knows of a file without opening it.
     struct file_facts
     {

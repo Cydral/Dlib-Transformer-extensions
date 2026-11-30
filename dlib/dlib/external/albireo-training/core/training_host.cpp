@@ -1,0 +1,1342 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#include "training_host.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <dlib/serialize.h>
+
+#include "../../albireo/common/platform.h"
+#include "../../albireo/host/certificates.h"
+#include "../../albireo/host/crypto.h"
+#include "keys.h"
+#include "model.h"
+#include "schema.h"
+#include "wire.h"
+
+namespace albireo
+{
+namespace training
+{
+    // ---------------------------------------------------------------------------------------
+
+    std::string registering_relay::ensure_registered()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (!registered_)
+        {
+            installation_ = inner_->register_installation();
+            registered_ = true;
+        }
+        return installation_;
+    }
+
+    long long registering_relay::deposit(const std::string& session, const std::string& box, const std::string& blob)
+    {
+        return with_registration([&] { return inner_->deposit(session, box, blob); });
+    }
+
+    std::vector<std::pair<long long, std::string>> registering_relay::collect(const std::string& session,
+        const std::string& box, long long after)
+    {
+        return with_registration([&] { return inner_->collect(session, box, after); });
+    }
+
+    void registering_relay::put_chunk(const std::string& session, const std::string& object_id, size_t index,
+        const std::string& bytes)
+    {
+        with_registration([&] { inner_->put_chunk(session, object_id, index, bytes); });
+    }
+
+    bool registering_relay::get_chunk(const std::string& session, const std::string& object_id, size_t index,
+        std::string& bytes)
+    {
+        return with_registration([&] { return inner_->get_chunk(session, object_id, index, bytes); });
+    }
+
+    void registering_relay::drop_object(const std::string& session, const std::string& object_id)
+    {
+        with_registration([&] { inner_->drop_object(session, object_id); });
+    }
+
+    void registering_relay::join(const std::string& session, const std::string& key_id)
+    {
+        with_registration([&] { inner_->join(session, key_id); });
+    }
+
+    void registering_relay::leave(const std::string& session, const std::string& key_id)
+    {
+        with_registration([&] { inner_->leave(session, key_id); });
+    }
+
+    relay_space registering_relay::space(const std::string& session)
+    {
+        return with_registration([&] { return inner_->space(session); });
+    }
+
+    void registering_relay::acknowledge(const std::string& session, const std::string& box, long long through)
+    {
+        with_registration([&] { inner_->acknowledge(session, box, through); });
+    }
+
+    void registering_relay::deposit_many(const std::string& session,
+        const std::vector<std::pair<std::string, std::string>>& records)
+    {
+        with_registration([&] { inner_->deposit_many(session, records); });
+    }
+
+    void registering_relay::drop_objects(const std::string& session, const std::vector<std::string>& object_ids)
+    {
+        with_registration([&] { inner_->drop_objects(session, object_ids); });
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    master_request master_request::from_json(const json& value)
+    {
+        master_request r;
+        strict_object o(value, "master", 16);
+        r.title = o.text("title", 200, r.title);
+        if (o.has("architecture"))
+            r.architecture = o.token("architecture", 32, "-");
+        r.visibility = o.choice("visibility", {"organization", "public"}, r.visibility);
+        r.grant = o.text("grant", 4096, r.grant);
+        r.terms = o.text("terms", 4000, r.terms);
+        r.rounds = o.integer("rounds", 1, 1000000, r.rounds);
+        r.inner_steps = o.integer("inner_steps", 1, 1000000, r.inner_steps);
+        r.round_seconds = o.integer("round_seconds", 60, 30 * 86400, r.round_seconds);
+        r.min_students = o.integer("min_students", 1, 100000, r.min_students);
+        r.automatic = o.boolean("automatic", r.automatic);
+        r.seed = static_cast<unsigned long>(o.integer("seed", 0, 4294967295LL, static_cast<long long>(r.seed)));
+        o.done();
+        return r;
+    }
+
+    student_request student_request::from_json(const json& value)
+    {
+        student_request r;
+        strict_object o(value, "student", 12);
+        if (o.has("organization_key"))
+            r.organization_key = o.token("organization_key", 64, "");
+        if (!r.organization_key.empty() && (r.organization_key.size() != 64 ||
+                r.organization_key.find_first_not_of("0123456789abcdef") != std::string::npos))
+            throw schema_error("student.organization_key: 64 hexadecimal digits are expected");
+        if (o.has("session"))
+            r.session = o.token("session", 32, "");
+        r.offer.memory_mb = o.integer("memory_mb", 0, 1LL << 30, r.offer.memory_mb);
+        r.offer.gpu_mb = o.integer("gpu_mb", 0, 1LL << 30, r.offer.gpu_mb);
+        r.offer.tokens_per_second = o.number("tokens_per_second", 0, 1e9, r.offer.tokens_per_second);
+        r.training.batch = static_cast<long>(o.integer("batch", 1, 4096, r.training.batch));
+        r.training.learning_rate = o.number("learning_rate", 1e-7, 1, r.training.learning_rate);
+        o.done();
+        if (r.organization_key.empty() && r.session.empty())
+            throw schema_error("student: the key of an organization or a session of the directory is expected");
+        return r;
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    struct training_host::installation
+    {
+        std::string name;
+        std::string id;   // the identifier the relay derives from the token: SHA-256 of "installation|" and its hash
+        std::unique_ptr<registering_relay> relay;
+    };
+
+    training_host::training_host(const host_services& services, const std::string& state_folder)
+        : services_(services), folder_(state_folder)
+    {
+        if (!services_.seal || !services_.open || !services_.connect || !services_.clock || !services_.ws ||
+                !services_.j)
+            throw std::invalid_argument("training_host: services missing");
+        if (!dir_exists(folder_) && !make_dirs(folder_))
+            throw std::runtime_error("training_host: the folder of the state cannot be created");
+        load_record();
+    }
+
+    training_host::~training_host()
+    {
+        stop();
+    }
+
+    void training_host::event(const std::string& what)
+    {
+        // The same event in a row is told once: a relay that keeps failing does not fill the list.
+        if (!events_.empty() && events_.back().size() > what.size() &&
+                events_.back().compare(events_.back().size() - what.size(), what.size(), what) == 0)
+            return;
+        events_.push_back(iso_time(services_.clock()) + " " + what);
+        if (events_.size() > 50)
+            events_.erase(events_.begin());
+    }
+
+    void training_host::check_running() const
+    {
+        if (stopped_)
+            throw std::runtime_error("the roles are stopping: try again in a moment");
+    }
+
+    training_host::installation& training_host::role(const std::string& name)
+    {
+        std::unique_ptr<installation>& slot = name == "master" ? master_role_ : student_role_;
+        if (slot)
+            return *slot;
+        // The token of an installation is drawn once and kept sealed: the relay knows the installation by it.
+        const std::string path = join_path(folder_, "installation-" + name + ".token");
+        std::string token;
+        std::string sealed;
+        if (file_exists(path) && read_file(path, sealed, 1 << 16))
+            token = services_.open(sealed);
+        if (token.size() != 64)
+        {
+            token = to_hex(random_bytes(32));
+            if (!write_file_atomic(path, services_.seal(token)))
+                throw std::runtime_error("the token of the installation cannot be kept");
+        }
+        slot.reset(new installation());
+        slot->name = name;
+        slot->id = to_hex(sha256("installation|" + to_hex(sha256(token)))).substr(0, 32);
+        slot->relay.reset(new registering_relay(services_.connect(token)));
+        wipe_secret(token);
+        return *slot;
+    }
+
+    void training_host::save_record()
+    {
+        std::string plain = record_.dump();
+        const bool written = write_file_atomic(join_path(folder_, "host.record"), services_.seal(plain));
+        wipe_secret(plain);
+        if (!written)
+            throw std::runtime_error("the record of the roles cannot be written");
+    }
+
+    void training_host::load_record()
+    {
+        const std::string path = join_path(folder_, "host.record");
+        std::string sealed;
+        record_ = json::object();
+        if (!file_exists(path) || !read_file(path, sealed, 1 << 24))
+            return;
+        std::string plain = services_.open(sealed);
+        const json j = json::parse_or_null(plain);
+        wipe_secret(plain);
+        if (j.is_object())
+            record_ = j;
+    }
+
+    std::string training_host::secret()
+    {
+        // The secret of the computer from which the keys of the corpora derive, drawn once and kept sealed.
+        const std::string path = join_path(folder_, "corpus.secret");
+        std::string sealed, value;
+        if (file_exists(path) && read_file(path, sealed, 1 << 16))
+            value = services_.open(sealed);
+        if (value.size() != 32)
+        {
+            value = random_bytes(32);
+            if (!write_file_atomic(path, services_.seal(value)))
+                throw std::runtime_error("the secret of the corpora cannot be kept");
+        }
+        return value;
+    }
+
+    std::unique_ptr<workspace_checkpoint_store> training_host::store_for(const std::string& role_name,
+        const std::string& session)
+    {
+        // The master keeps its parts in an area of its own: a student of the same session keeps its own.
+        const std::string area = role_name == "master" ? master_area(session) : session;
+        return std::unique_ptr<workspace_checkpoint_store>(new workspace_checkpoint_store(*services_.ws,
+            *services_.j, area, join_path(folder_, role_name + ".checkpoint"), services_.seal, services_.open));
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    void training_host::start()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        stopped_ = false;
+        if (record_.contains("master") && !master_runner_)
+        {
+            try
+            {
+                if (record_["master"]["created"].as_bool(false))
+                    start_master_runner(true);
+                else
+                    publish_retry_at_ = 0;   // tick() creates the session on the relay
+            }
+            catch (const std::exception& e)
+            {
+                event(std::string("master: ") + e.what());
+            }
+        }
+        if (record_.contains("student") && !student_runner_ && !record_["student"].contains("ended"))
+        {
+            try
+            {
+                start_student(true);
+            }
+            catch (const std::exception& e)
+            {
+                // Taken again by tick() a while later.
+                restart_student_at_ = services_.clock() + services_.restart_seconds;
+                event(std::string("student: ") + e.what());
+            }
+        }
+    }
+
+    void training_host::stop()
+    {
+        std::unique_ptr<master_runner> master;
+        std::unique_ptr<student_runner> student;
+        std::shared_ptr<student_corpus> corpus;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            stopped_ = true;
+            master.swap(master_runner_);
+            student.swap(student_runner_);
+            corpus = corpus_;
+        }
+        // An inventory under way ends at its next document, and a feed with it: a host started later makes a corpus
+        // of its own. The runners stop outside the lock: a request of the window does not wait for their threads.
+        if (corpus)
+            corpus->cancel();
+        if (master)
+            master->stop();
+        if (student)
+            student->stop();
+        // The work under way outside the lock ends before the host is left, writing nothing once it sees the stop.
+        while (true)
+        {
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                if (!publishing_ && !closing_ && !finishing_)
+                    break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    void training_host::start_master_runner(bool resume)
+    {
+        const json& m = record_["master"];
+        const std::string session = m["session"].as_string();
+        installation& r = role("master");
+        if (!master_store_)
+            master_store_ = store_for("master", session);
+        std::unique_ptr<master_engine> engine;
+        if (pending_master_)
+            engine.swap(pending_master_);
+        else
+            engine = master_engine::restore(*r.relay, *master_store_);
+        master_session ms;
+        ms.seed = static_cast<unsigned long>(services_.clock());
+        ms.poll_seconds = services_.master_poll_seconds;
+        ms.retry_seconds = services_.retry_seconds;
+        ms.orders_path = join_path(folder_, "master.orders");
+        master_runner_.reset(new master_runner(std::move(engine), *master_store_, ms, services_.clock));
+        master_runner_->start();
+        if (resume)
+            event("master: session " + session + " resumed from its checkpoint");
+    }
+
+    void training_host::publish_master()
+    {
+        std::string session, kind, lookup, description, join_key, grant;
+        installation* r = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (stopped_ || publishing_ || !record_.contains("master") || record_["master"]["created"].as_bool(false) ||
+                    record_["master"].contains("create_error"))
+                return;
+            const json& m = record_["master"];
+            session = m["session"].as_string();
+            r = &role("master");
+            if (!master_store_)
+                master_store_ = store_for("master", session);
+            if (!pending_master_)
+            {
+                if (!master_store_->exists())
+                {
+                    // The creation stopped before the first checkpoint: nothing of it reached the relay.
+                    event("master: the creation of session " + session + " stopped before its checkpoint; nothing "
+                        "to resume");
+                    record_.erase("master");
+                    save_record();
+                    master_store_.reset();
+                    return;
+                }
+                pending_master_ = master_engine::restore(*r->relay, *master_store_);
+            }
+            // A creation cut short is made again under the same name; a name the relay holds already is ours.
+            std::string org = from_hex(m["organization_key"].as_string());
+            const organization_keys keys = org.empty() ? organization_keys() : derive_organization_keys(org);
+            wipe_secret(org);
+            session_description d;
+            d.title = m["title"].as_string();
+            d.architecture = m["architecture"].as_string();
+            description = pending_master_->description(d, keys.description_key);
+            kind = m["kind"].as_string();
+            lookup = keys.lookup_id;
+            join_key = keys.join_key;
+            grant = m["grant"].as_string();
+            publishing_ = true;
+        }
+        try
+        {
+            r->relay->with_registration([&] {
+                return r->relay->http().create_session(kind, lookup, description, session, join_key, grant);
+            });
+        }
+        catch (const relay_failure& f)
+        {
+            if (!(f.status() == 409 && f.code() == "id"))
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                publishing_ = false;
+                if (stopped_ || !record_.contains("master") || record_["master"]["session"].as_string() != session)
+                    throw std::runtime_error("the roles are stopping: try again in a moment");
+                if (!f.transient() && !f.full())
+                {
+                    // A refusal stays: the administrator purges the session, then creates another.
+                    record_["master"]["create_error"] = std::string(f.what());
+                    save_record();
+                    event(std::string("master: the relay refused the session (") + f.what() + "); purge it");
+                    throw std::runtime_error(std::string("the relay refused the session (") + f.what() +
+                        "): purge it, then create another");
+                }
+                publish_retry_at_ = services_.clock() + 60;
+                event(std::string("master: the relay did not create the session yet (") + f.what() + ")");
+                throw std::runtime_error(std::string("the relay did not answer (") + f.what() +
+                    "): the session is created as soon as it does");
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            publishing_ = false;
+            publish_retry_at_ = services_.clock() + 60;
+            event(std::string("master: the relay did not create the session yet (") + e.what() + ")");
+            throw std::runtime_error(std::string("the relay did not answer (") + e.what() +
+                "): the session is created as soon as it does");
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        publishing_ = false;
+        if (stopped_ || !record_.contains("master") || record_["master"]["session"].as_string() != session)
+            return;
+        record_["master"]["created"] = true;
+        record_["master"].erase("grant");
+        save_record();
+        event("master: session " + session + " created on the relay");
+        start_master_runner(false);
+    }
+
+    json training_host::create_session(const master_request& req)
+    {
+        std::string session, org_hex;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            check_running();
+            if (record_.contains("master"))
+                throw std::runtime_error("this computer holds a session of a master already");
+            if (!find_architecture(req.architecture))
+                throw std::runtime_error("this component does not hold the architecture " + req.architecture);
+            if (!services_.initial_model)
+                throw std::runtime_error("the models of the masters are not available here");
+            dlib::parameter_layout layout;
+            std::vector<float> initial;
+            services_.initial_model(req.architecture, req.seed, layout, initial);
+            // The checkpoint holds the state, the direction, the consolidator and the downlinks of the session,
+            // and a new one is written before the former goes: the workspace holds both, with room to spare.
+            const long long need = 2LL * 6 * 4 * static_cast<long long>(layout.size()) + (64LL << 20);
+            if (services_.ws->budget() - services_.ws->used() < need)
+                throw std::runtime_error("the workspace leaves " +
+                    std::to_string((services_.ws->budget() - services_.ws->used()) >> 20) + " MiB; the checkpoints "
+                    "of this session need " + std::to_string(need >> 20) + " MiB");
+            session_settings settings;
+            settings.inner_steps = req.inner_steps;
+            settings.rounds = req.rounds;
+            settings.round_seconds = req.round_seconds;
+            settings.min_students = req.min_students;
+            settings.check();
+
+            session = new_identifier();
+            const bool organization = req.visibility == "organization";
+            std::string org = organization ? random_bytes(32) : std::string();
+            const organization_keys keys = organization ? derive_organization_keys(org) : organization_keys();
+            installation& r = role("master");
+            std::unique_ptr<master_engine> engine(new master_engine(*r.relay, session, layout, initial, settings));
+            subscription_rules rules;
+            rules.proof_key = keys.proof_key;
+            rules.automatic = req.automatic;
+            engine->set_subscription_rules(rules);
+            // The keys reach the disk first, then the record of the host, then the relay.
+            std::unique_ptr<workspace_checkpoint_store> store = store_for("master", session);
+            store->erase();
+            engine->checkpoint(*store);
+            remove_file(join_path(folder_, "master.orders"));
+            org_hex = to_hex(org);
+            wipe_secret(org);
+            json m = json::object();
+            m["session"] = session;
+            m["kind"] = organization ? "organization" : "public";
+            m["organization_key"] = org_hex;
+            m["title"] = req.title;
+            m["architecture"] = req.architecture;
+            m["created"] = false;
+            m["grant"] = req.grant;
+            m["rounds"] = req.rounds;
+            record_["master"] = m;
+            save_record();
+            master_store_ = std::move(store);
+            pending_master_ = std::move(engine);
+            event("master: session " + session + " prepared (" + req.architecture + ", " + std::to_string(req.rounds) +
+                " rounds)");
+        }
+        publish_master();
+        json out = json::object();
+        out["session"] = session;
+        out["organization_key"] = org_hex;
+        return out;
+    }
+
+    void training_host::accept(const std::string& key_id)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!master_runner_)
+            throw std::runtime_error("no session of a master runs here");
+        master_runner_->accept(key_id);
+        event("master: request " + key_id + " accepted");
+    }
+
+    void training_host::decline(const std::string& key_id)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!master_runner_)
+            throw std::runtime_error("no session of a master runs here");
+        master_runner_->decline(key_id);
+        event("master: request " + key_id + " declined");
+    }
+
+    void training_host::exclude(const std::string& key_id)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!master_runner_)
+            throw std::runtime_error("no session of a master runs here");
+        master_runner_->exclude(key_id);
+        event("master: member " + key_id + " excluded");
+    }
+
+    void training_host::dissolve()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!master_runner_)
+            throw std::runtime_error("no session of a master runs here");
+        master_runner_->dissolve();
+        event("master: session dissolved; every member stops and purges");
+    }
+
+    void training_host::export_bytes(std::string& parameters, std::string& report_text)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!record_.contains("master") || !master_runner_)
+            throw std::runtime_error("no session of a master to export");
+        const master_runner::status s = master_runner_->snapshot();
+        if (!s.ended)
+            throw std::runtime_error("the session runs still: it is exported once it ended");
+        // The parameters in the order of the layout of the architecture, as raw floats behind a header.
+        const std::vector<float> state = master_runner_->state();
+        std::ostringstream out;
+        dlib::serialize(std::string("albireo-training parameters"), out);
+        dlib::serialize(record_["master"]["architecture"].as_string(), out);
+        dlib::serialize(state, out);
+        json report = json::object();
+        report["session"] = record_["master"]["session"].as_string();
+        report["title"] = record_["master"]["title"].as_string();
+        report["architecture"] = record_["master"]["architecture"].as_string();
+        report["end_reason"] = s.end_reason;
+        report["digest"] = s.digest;
+        report["rounds"] = s.rounds;
+        json rounds = json::array();
+        for (const round_record& rec : s.last_rounds)
+        {
+            json o = json::object();
+            o["round"] = rec.round;
+            o["accepted"] = rec.accepted;
+            o["step"] = rec.step;
+            o["updates"] = static_cast<long long>(rec.updates);
+            if (std::isfinite(rec.loss)) o["loss"] = rec.loss;
+            if (std::isfinite(rec.validated)) o["validated"] = rec.validated;
+            rounds.push_back(o);
+        }
+        report["last_rounds"] = rounds;
+        parameters = out.str();
+        report_text = report.dump_formatted(2);
+    }
+
+    void training_host::export_model(const std::string& folder)
+    {
+        std::string parameters, report;
+        export_bytes(parameters, report);
+        if (!dir_exists(folder))
+            throw std::runtime_error("the folder " + folder + " does not exist");
+        if (!write_file_atomic(join_path(folder, "parameters.bin"), parameters) ||
+                !write_file_atomic(join_path(folder, "report.json"), report))
+            throw std::runtime_error("the export cannot be written in " + folder);
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        event("master: final model and report exported to " + folder);
+    }
+
+    void training_host::purge_master(bool force)
+    {
+        std::unique_ptr<master_runner> runner;
+        std::string session;
+        bool closed = false;
+        installation* r = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            check_running();
+            if (!record_.contains("master"))
+                throw std::runtime_error("no session of a master to purge");
+            if (publishing_ || closing_)
+                throw std::runtime_error("the relay is being told about the session: purge it in a moment");
+            // The close or the dissolution leaves for the relay before the checkpoint that holds it goes.
+            if (!force && master_runner_ && !master_runner_->snapshot().ended)
+                throw std::runtime_error("the session runs still: dissolve it first");
+            if (!force && master_runner_ && !master_runner_->snapshot().finished)
+                throw waiting_for_relay("the end of the session has not reached the relay yet: purge it once it "
+                    "has, or purge it on this computer alone");
+            runner.swap(master_runner_);
+            session = record_["master"]["session"].as_string();
+            closed = record_["master"]["closed"].as_bool(false);
+            r = &role("master");
+            publishing_ = true;   // no creation and no other purge meanwhile
+        }
+        if (runner)
+            runner->stop();
+        runner.reset();
+        std::string close_error;
+        if (!closed && !force)
+        {
+            try
+            {
+                r->relay->with_registration([&] { r->relay->http().close(session); });
+            }
+            catch (const std::exception& e)
+            {
+                close_error = e.what();
+            }
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        publishing_ = false;
+        // A host stopped meanwhile leaves the purge to the host that follows it.
+        if (stopped_)
+            throw std::runtime_error("the roles restarted during the purge: purge the session again");
+        if (!close_error.empty())
+            event("master: the relay did not close the session (" + close_error + ")");
+        pending_master_.reset();
+        if (master_store_)
+            master_store_->erase();
+        else
+            store_for("master", session)->erase();
+        master_store_.reset();
+        remove_file(join_path(folder_, "master.orders"));
+        if (services_.purge)
+            services_.purge(master_area(session));
+        record_.erase("master");
+        save_record();
+        event("master: session " + session + " purged" + (force ? " here alone" : ""));
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    void training_host::start_student(bool resume)
+    {
+        const json& s = record_["student"];
+        const std::string session = s["session"].as_string();
+        if (!services_.worker || !services_.generation)
+            throw std::runtime_error("the worker of the students is not available here");
+        // The local policy the subscription joined with: frozen for its life, a later one waiting for the next.
+        const local_policy local = s.contains("policy") ? local_policy::from_json(s["policy"]) : services_.policy;
+        std::shared_ptr<student_corpus> corpus;
+        {
+            std::string key = secret();
+            corpus = std::make_shared<student_corpus>(*services_.j, *services_.ws, session, key, local,
+                master_rules::from_json(s["description"]["rules"]), s["organization_key"].as_string().empty());
+            wipe_secret(key);
+        }
+        installation& r = role("student");
+        std::string org = from_hex(s["organization_key"].as_string());
+        const organization_keys keys = org.empty() ? organization_keys() : derive_organization_keys(org);
+        wipe_secret(org);
+        if (!keys.join_key.empty())
+            r.relay->http().set_join_key(session, keys.join_key);
+        std::unique_ptr<workspace_checkpoint_store> store = store_for("student", session);
+        student_session ss;
+        ss.session = session;
+        ss.master_sign_der = base64_decode(s["master_sign"].as_string());
+        ss.master_agree_der = base64_decode(s["master_agree"].as_string());
+        ss.settings = session_settings::from_description(s["description"]);
+        ss.architecture = s["architecture"].as_string();
+        ss.training = training_options();
+        ss.training.batch = static_cast<long>(s["batch"].as_int(ss.training.batch));
+        ss.training.learning_rate = s["learning_rate"].as_double(ss.training.learning_rate);
+        ss.offer.memory_mb = s["memory_mb"].as_int(0);
+        ss.offer.gpu_mb = s["gpu_mb"].as_int(0);
+        ss.offer.tokens_per_second = s["tokens_per_second"].as_double(0);
+        ss.proof_key = keys.proof_key;
+        ss.seed = static_cast<unsigned long>(services_.clock());
+        ss.poll_seconds = services_.student_poll_seconds;
+        ss.retry_seconds = services_.retry_seconds;
+        // The documents of the computer: the update clipped, with the noise, the budget and the delta of the
+        // intersection of the local policy and of the rules of the master, which the master can only restrict.
+        const privacy_rules& privacy = corpus->policy().privacy;
+        ss.privacy.local_data = true;
+        ss.privacy.noise_multiplier = privacy.noise_multiplier;
+        ss.privacy.max_epsilon = privacy.max_epsilon;
+        ss.privacy.delta = privacy.delta;
+        ss.store = store.get();
+        ss.corpus_revision = [corpus] { return corpus->revision(); };
+        const auto feed = services_.feed;
+        const std::string architecture = ss.architecture;
+        std::function<void(worker_client&)> give;
+        if (feed)
+            give = [feed, session](worker_client& client) { feed(client, session); };
+        else
+            give = [corpus, architecture](worker_client& client) { corpus->feed(client, architecture); };
+        std::unique_ptr<student_runner> runner(new student_runner(*r.relay, *services_.worker, *services_.generation,
+            give, ss, services_.clock));
+        const bool resumed = resume && store->exists();
+        if (resumed)
+        {
+            try
+            {
+                runner->restore();
+            }
+            catch (const std::exception& e)
+            {
+                // A checkpoint out of its form ends the subscription here, and so does one that three starts could
+                // not read: tick() purges it. A failure of the disk or of DPAPI is tried again later (restart_seconds).
+                const long long failures = record_["student"]["restore_failures"].as_int(0) + 1;
+                if (dynamic_cast<const schema_error*>(&e) != nullptr || failures >= 3)
+                {
+                    record_["student"]["ended"] = "restore_failed";
+                    save_record();
+                    event("student: the checkpoint of session " + session + " cannot be read (" + e.what() +
+                        "); the subscription ends here");
+                    return;
+                }
+                record_["student"]["restore_failures"] = failures;
+                save_record();
+                restart_student_at_ = services_.clock() + services_.restart_seconds;
+                event("student: the checkpoint of session " + session + " cannot be read now (" + e.what() +
+                    "); taken again in " + std::to_string(services_.restart_seconds) + " s");
+                return;
+            }
+            if (record_["student"].contains("restore_failures"))
+            {
+                record_["student"].erase("restore_failures");
+                save_record();
+            }
+        }
+        else
+        {
+            store->erase();
+        }
+        if (s.contains("leaving"))
+            runner->leave(s["leaving"].as_string());
+        corpus_ = corpus;
+        corpus_at_ = s["corpus_at"].as_int(0);
+        student_store_ = std::move(store);
+        student_runner_ = std::move(runner);
+        student_runner_->start();
+        event(std::string("student: session ") + session + (resumed ? " resumed from its checkpoint" : " joined"));
+    }
+
+    json training_host::join_session(const student_request& req)
+    {
+        installation* r = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            check_running();
+            if (record_.contains("student"))
+                throw std::runtime_error("this computer is subscribed to a session already");
+            r = &role("student");
+        }
+        // The directory and the description, outside the lock.
+        std::string org = from_hex(req.organization_key);
+        const organization_keys keys = org.empty() ? organization_keys() : derive_organization_keys(org);
+        const bool organization = !org.empty();
+        wipe_secret(org);
+        const std::vector<session_entry> entries = r->relay->with_registration([&] {
+            return r->relay->http().directory(keys.lookup_id);
+        });
+        // The session named, or the latest open one of the organization.
+        const session_entry* found = nullptr;
+        for (const session_entry& e : entries)
+            if (e.state == "open" &&
+                    (req.session.empty() ? (!found || e.created > found->created) : e.session == req.session))
+                found = &e;
+        if (!found)
+            throw std::runtime_error(organization ? "no open session of this organization on the relay" :
+                "the directory lists no such open session");
+        const envelope desc = open_description(found->description, keys.description_key, found->session);
+        const std::string architecture = desc.body["architecture"]["id"].as_string();
+        if (!find_architecture(architecture))
+            throw std::runtime_error("this component does not hold the architecture " + architecture);
+        // The settings of the session are read now, so that a description out of its schema is refused here.
+        session_settings::from_description(desc.body);
+        json s = json::object();
+        s["session"] = found->session;
+        s["organization_key"] = req.organization_key;
+        s["master_sign"] = desc.body["keys"]["sign"].as_string();
+        s["master_agree"] = desc.body["keys"]["agree"].as_string();
+        s["description"] = desc.body;
+        s["architecture"] = architecture;
+        s["title"] = desc.body["title"].as_string();
+        s["memory_mb"] = req.offer.memory_mb;
+        s["gpu_mb"] = req.offer.gpu_mb;
+        s["tokens_per_second"] = req.offer.tokens_per_second;
+        s["batch"] = static_cast<long long>(req.training.batch);
+        s["learning_rate"] = req.training.learning_rate;
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (record_.contains("student"))
+            throw std::runtime_error("this computer is subscribed to a session already");
+        s["policy"] = services_.policy.to_json();
+        record_["student"] = s;
+        save_record();
+        try
+        {
+            start_student(false);
+        }
+        catch (...)
+        {
+            record_.erase("student");
+            save_record();
+            throw;
+        }
+        json out = json::object();
+        out["session"] = found->session;
+        out["title"] = s["title"];
+        return out;
+    }
+
+    void training_host::leave(bool force)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!record_.contains("student"))
+            throw std::runtime_error("this computer is subscribed to no session");
+        if (record_["student"].contains("ended"))
+            return;
+        if (force)
+        {
+            // The subscription purges at once, its runner stopped there: the master is told nothing.
+            record_["student"]["ended"] = "student_left";
+            save_record();
+            event("student: leaving the session here alone; the subscription purges");
+            return;
+        }
+        if (record_["student"].contains("leaving"))
+            throw waiting_for_relay("the request to leave waits for the relay: leave on this computer alone, the "
+                "master told nothing, or wait");
+        // Written first: a stop of the service before the runner sends the unsubscription keeps the request.
+        record_["student"]["leaving"] = "student_left";
+        save_record();
+        if (student_runner_)
+            student_runner_->leave("student_left");
+        event("student: leaving the session; the subscription purges");
+    }
+
+    void training_host::set_policy(const local_policy& policy)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        services_.policy = policy;
+    }
+
+    bool training_host::has_subscription()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        return record_.contains("student");
+    }
+
+    bool training_host::finish_student()
+    {
+        std::unique_ptr<student_runner> runner;
+        std::shared_ptr<student_corpus> corpus;
+        std::unique_ptr<workspace_checkpoint_store> store;
+        std::string session, reason;
+        json last = json::object();
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (stopped_ || finishing_ || !record_.contains("student") || services_.clock() < finish_retry_at_)
+                return false;
+            json& s = record_["student"];
+            if (!s.contains("ended"))
+            {
+                // The end is written before anything goes: a purge cut short is finished at the next start.
+                std::string why;
+                if (student_runner_)
+                {
+                    const student_runner::status st = student_runner_->snapshot();
+                    if (st.finished)
+                        why = st.end_reason.empty() ? std::string("stopped") : st.end_reason;
+                }
+                else if (s.contains("leaving") && !store_for("student", s["session"].as_string())->exists())
+                {
+                    // Without a checkpoint nothing of the subscription left the computer; with one, the runner of
+                    // the next start sends the unsubscription.
+                    why = s["leaving"].as_string();
+                }
+                if (why.empty())
+                    return false;
+                s["ended"] = why;
+                save_record();
+            }
+            reason = s["ended"].as_string();
+            session = s["session"].as_string();
+            // What the window keeps of the subscription once it is purged: how it ended and the state it reached.
+            last["session"] = session;
+            last["title"] = s["title"].as_string();
+            last["end_reason"] = reason;
+            last["ended_at"] = services_.clock();
+            runner.swap(student_runner_);
+            corpus.swap(corpus_);
+            store.swap(student_store_);
+            corpus_at_ = 0;
+            finishing_ = true;
+        }
+        try
+        {
+            // The inventory under way ends at its next document, and a feed that waits for it with it; then the
+            // runner stops, and the corpus is left by every inventory before it goes.
+            if (corpus)
+                corpus->cancel();
+            if (runner)
+            {
+                runner->stop();
+                const student_runner::status st = runner->snapshot();
+                last["round"] = st.round;
+                last["digest"] = st.digest;
+                if (std::isfinite(st.local_loss))
+                    last["local_loss"] = st.local_loss;
+                runner.reset();
+            }
+            if (corpus)
+                corpus->wait_idle();
+            if (!store)
+                store = store_for("student", session);
+            store->erase();
+            if (services_.purge)
+                services_.purge(session);
+        }
+        catch (const std::exception& e)
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            finishing_ = false;
+            finish_retry_at_ = services_.clock() + 60;
+            event("student: the purge of session " + session + " stopped (" + e.what() + "); it is taken again");
+            return false;
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        finishing_ = false;
+        // A host stopped meanwhile writes nothing: the next one finds the end and purges again.
+        if (stopped_)
+            return false;
+        record_["last_student"] = last;
+        record_.erase("student");
+        save_record();
+        event("student: session " + session + " ended (" + reason + ") and purged");
+        return true;
+    }
+
+    bool training_host::update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
+        const corpus_builder::pseudonymizer& pseudo, const std::string& writer, const corpus_builder::readiness& ready,
+        corpus_builder::counts* counts)
+    {
+        std::shared_ptr<student_corpus> corpus;
+        std::string session;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (!corpus_ || !record_.contains("student") || record_["student"].contains("ended"))
+                return false;
+            corpus = corpus_;
+            session = record_["student"]["session"].as_string();
+        }
+        // The inventory runs outside the lock of the host, under the one of the corpus.
+        corpus_builder::counts n;
+        try
+        {
+            n = corpus->update(walk, services_.clock(), read, pseudo, writer, ready);
+        }
+        catch (const std::exception&)
+        {
+            if (corpus->cancelled())
+                return false;
+            throw;
+        }
+        if (counts)
+            *counts = n;
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (stopped_ || corpus_ != corpus || !record_.contains("student") ||
+                record_["student"]["session"].as_string() != session)
+            return false;
+        corpus_at_ = services_.clock();
+        record_["student"]["corpus_at"] = corpus_at_;
+        record_["student"]["corpus_documents"] = static_cast<long long>(n.used);
+        save_record();
+        event("student: inventory taken, " + std::to_string(n.used) + " documents in the corpus (" +
+            std::to_string(n.added) + " added, " + std::to_string(n.removed) + " removed, " +
+            std::to_string(n.excluded) + " set aside)");
+        // A worker that waits for its first corpus gets it at its next request.
+        if (student_runner_)
+            student_runner_->wake();
+        return true;
+    }
+
+    bool training_host::corpus_policy(effective_policy& policy, std::string& session)
+    {
+        std::shared_ptr<student_corpus> corpus;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (!corpus_ || !record_.contains("student") || record_["student"].contains("ended"))
+                return false;
+            corpus = corpus_;
+            session = record_["student"]["session"].as_string();
+        }
+        // The policy of a corpus is fixed: reading it waits for no inventory.
+        policy = corpus->policy();
+        return true;
+    }
+
+    long long training_host::corpus_age()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (!corpus_ || corpus_at_ == 0)
+            return -1;
+        return services_.clock() - corpus_at_;
+    }
+
+    void training_host::close_master()
+    {
+        std::string session, end_reason;
+        installation* r = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (stopped_ || closing_ || publishing_ || !master_runner_ || !record_.contains("master") ||
+                    record_["master"]["closed"].as_bool(false) || services_.clock() < close_retry_at_)
+                return;
+            const master_runner::status s = master_runner_->snapshot();
+            if (!s.finished)
+                return;
+            session = record_["master"]["session"].as_string();
+            end_reason = s.end_reason;
+            r = &role("master");
+            closing_ = true;
+        }
+        std::string error;
+        try
+        {
+            r->relay->with_registration([&] { r->relay->http().close(session); });
+        }
+        catch (const std::exception& e)
+        {
+            error = e.what();
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        closing_ = false;
+        if (stopped_)
+            return;
+        if (!error.empty())
+        {
+            close_retry_at_ = services_.clock() + 60;
+            event("master: the relay did not close the session yet (" + error + ")");
+            return;
+        }
+        if (!record_.contains("master") || record_["master"]["session"].as_string() != session)
+            return;
+        record_["master"]["closed"] = true;
+        record_["master"]["end_reason"] = end_reason;
+        save_record();
+        event("master: session ended (" + end_reason + "); export the model, then purge");
+    }
+
+    void training_host::tick()
+    {
+        finish_student();
+        {
+            // A subscription whose start failed, or whose checkpoint could not be read for a while, starts again.
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (!stopped_ && !finishing_ && !student_runner_ && restart_student_at_ > 0 &&
+                    services_.clock() >= restart_student_at_ && record_.contains("student") &&
+                    !record_["student"].contains("ended"))
+            {
+                restart_student_at_ = 0;
+                try
+                {
+                    start_student(true);
+                }
+                catch (const std::exception& e)
+                {
+                    restart_student_at_ = services_.clock() + services_.restart_seconds;
+                    event(std::string("student: ") + e.what());
+                }
+            }
+        }
+        bool publish = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            publish = !stopped_ && !publishing_ && record_.contains("master") &&
+                !record_["master"]["created"].as_bool(false) && !record_["master"].contains("create_error") &&
+                services_.clock() >= publish_retry_at_;
+        }
+        if (publish)
+        {
+            try { publish_master(); }
+            catch (const std::exception&) {}   // told in the events
+        }
+        close_master();
+    }
+
+    json training_host::status()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        json out = json::object();
+        json installations = json::object();
+        for (const char* name : {"master", "student"})
+        {
+            // A host stopped draws no token any more: the uninstallation removed them.
+            const std::unique_ptr<installation>& slot = std::string(name) == "master" ? master_role_ : student_role_;
+            if (!stopped_)
+                installations[name] = role(name).id;
+            else if (slot)
+                installations[name] = slot->id;
+        }
+        out["installations"] = installations;
+        if (record_.contains("master"))
+        {
+            const json& m = record_["master"];
+            json o = json::object();
+            o["session"] = m["session"].as_string();
+            o["kind"] = m["kind"].as_string();
+            o["title"] = m["title"].as_string();
+            o["architecture"] = m["architecture"].as_string();
+            o["organization_key"] = m["organization_key"].as_string();
+            o["created"] = m["created"].as_bool(false);
+            o["closed"] = m["closed"].as_bool(false);
+            if (m.contains("create_error"))
+                o["create_error"] = m["create_error"].as_string();
+            o["rounds_planned"] = m["rounds"].as_int(0);
+            if (master_runner_)
+            {
+                const master_runner::status s = master_runner_->snapshot();
+                o["running"] = s.running;
+                o["ended"] = s.ended;
+                o["end_reason"] = s.end_reason;
+                o["rounds"] = s.rounds;
+                o["members"] = static_cast<long long>(s.members);
+                o["queued"] = static_cast<long long>(s.queued);
+                o["orders"] = static_cast<long long>(s.orders);
+                o["digest"] = s.digest;
+                o["last_error"] = s.last_error;
+                json pending = json::array();
+                for (const subscription_request& q : s.pending)
+                {
+                    json p = json::object();
+                    p["key"] = q.key_id;
+                    p["memory_mb"] = q.memory_mb;
+                    p["tokens_per_second"] = q.tokens_per_second;
+                    pending.push_back(p);
+                }
+                o["pending"] = pending;
+                json rounds = json::array();
+                for (const round_record& rec : s.last_rounds)
+                {
+                    json r = json::object();
+                    r["round"] = rec.round;
+                    r["accepted"] = rec.accepted;
+                    r["updates"] = static_cast<long long>(rec.updates);
+                    r["evaluations"] = static_cast<long long>(rec.evaluations);
+                    if (std::isfinite(rec.loss)) r["loss"] = rec.loss;
+                    if (std::isfinite(rec.validated)) r["validated"] = rec.validated;
+                    rounds.push_back(r);
+                }
+                o["last_rounds"] = rounds;
+            }
+            out["master"] = o;
+        }
+        if (record_.contains("student"))
+        {
+            const json& s = record_["student"];
+            json o = json::object();
+            o["session"] = s["session"].as_string();
+            o["title"] = s["title"].as_string();
+            o["architecture"] = s["architecture"].as_string();
+            o["corpus_documents"] = s["corpus_documents"].as_int(-1);
+            o["corpus_at"] = s["corpus_at"].as_int(0);
+            o["leaving"] = s.contains("leaving");
+            if (s.contains("ended"))
+                o["ending"] = s["ended"].as_string();
+            if (student_runner_)
+            {
+                const student_runner::status st = student_runner_->snapshot();
+                o["running"] = st.running;
+                o["subscribed"] = st.subscribed;
+                o["accepted"] = st.accepted;
+                o["stopped"] = st.stopped;
+                o["end_reason"] = st.end_reason;
+                o["round"] = st.round;
+                o["digest"] = st.digest;
+                o["epsilon"] = std::isfinite(st.epsilon) ? st.epsilon : -1.0;
+                o["queued"] = static_cast<long long>(st.queued);
+                o["last_error"] = st.last_error;
+                if (std::isfinite(st.local_loss)) o["local_loss"] = st.local_loss;
+                o["local_round"] = st.local_round;
+            }
+            out["student"] = o;
+        }
+        if (record_.contains("last_student"))
+            out["last_student"] = record_["last_student"];
+        json events = json::array();
+        for (const std::string& e : events_)
+            events.push_back(e);
+        out["events"] = events;
+        return out;
+    }
+
+    json training_host::uninstall(int wait_seconds, const std::function<void()>& before_stop)
+    {
+        json report = json::object();
+        // The end of each role leaves for the relay first.
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (master_runner_ && !master_runner_->snapshot().ended)
+            {
+                try { master_runner_->dissolve("master_stopped"); }
+                catch (const std::exception& e) { event(std::string("uninstall: ") + e.what()); }
+            }
+            if (record_.contains("student") && !record_["student"].contains("ended"))
+            {
+                record_["student"]["leaving"] = "student_left";
+                save_record();
+                if (student_runner_)
+                    student_runner_->leave("student_left");
+            }
+        }
+        // A role without a runner has nothing to send; the others are given wait_seconds.
+        bool master_finished = false, student_finished = false, master_runs = false, student_runs = false;
+        for (int k = 0; k <= wait_seconds * 2; ++k)
+        {
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                master_runs = master_runner_ != nullptr;
+                student_runs = student_runner_ != nullptr;
+                master_finished = master_runs && master_runner_->snapshot().finished;
+                student_finished = student_runs && student_runner_->snapshot().finished;
+            }
+            if (((!master_runs || master_finished) && (!student_runs || student_finished)) || k == wait_seconds * 2)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        // The session the dissolution ended closes on the relay, and so does one whose creation the relay may have
+        // taken without its answer reaching this computer: a relay that knows no such session holds nothing to end.
+        bool closed = false, created = false, master = false;
+        std::string session;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (record_.contains("master"))
+            {
+                master = true;
+                session = record_["master"]["session"].as_string();
+                created = record_["master"]["created"].as_bool(false);
+                closed = record_["master"]["closed"].as_bool(false);
+            }
+        }
+        if (master && !closed && wait_seconds > 0 && (master_finished || !created))
+        {
+            try
+            {
+                // The installation of the master, taken only here: a failure to read its token is one more reason
+                // the relay was not told, and the purge follows all the same.
+                installation* r = nullptr;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_);
+                    r = &role("master");
+                }
+                r->relay->with_registration([&] { r->relay->http().close(session); });
+                closed = true;
+            }
+            catch (const relay_failure& f)
+            {
+                closed = f.status() == 404 && !created;
+                if (!closed)
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_);
+                    event(std::string("uninstall: the relay did not close the session (") + f.what() + ")");
+                }
+            }
+            catch (const std::exception& e)
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                event(std::string("uninstall: the relay did not close the session (") + e.what() + ")");
+            }
+        }
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            report["master_told"] = !record_.contains("master") || (closed && (master_finished || !created));
+            report["student_told"] = !record_.contains("student") || student_finished ||
+                (!student_runs && !store_for("student", record_["student"]["session"].as_string())->exists());
+        }
+        // Then everything goes, whatever reached the relay.
+        if (before_stop)
+            before_stop();
+        stop();
+        std::shared_ptr<student_corpus> corpus;
+        std::string student_session, master_session_id;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            corpus.swap(corpus_);
+            if (record_.contains("student"))
+                student_session = record_["student"]["session"].as_string();
+            if (record_.contains("master"))
+                master_session_id = record_["master"]["session"].as_string();
+            pending_master_.reset();
+        }
+        if (corpus)
+        {
+            corpus->cancel();
+            corpus->wait_idle();
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (!master_session_id.empty())
+        {
+            (master_store_ ? std::move(master_store_) : store_for("master", master_session_id))->erase();
+            if (services_.purge)
+                services_.purge(master_area(master_session_id));
+        }
+        if (!student_session.empty())
+        {
+            (student_store_ ? std::move(student_store_) : store_for("student", student_session))->erase();
+            if (services_.purge)
+                services_.purge(student_session);
+        }
+        master_store_.reset();
+        student_store_.reset();
+        record_ = json::object();
+        for (const char* name : {"host.record", "master.orders", "corpus.secret", "installation-master.token",
+                                 "installation-student.token", "master.checkpoint", "student.checkpoint"})
+            remove_file(join_path(folder_, name));
+        report["purged"] = true;
+        return report;
+    }
+}
+}

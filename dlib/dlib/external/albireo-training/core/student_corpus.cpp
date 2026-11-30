@@ -1,0 +1,116 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#include "student_corpus.h"
+
+#include "../../albireo/host/certificates.h"
+#include "keys.h"
+#include "model.h"
+
+namespace albireo
+{
+namespace training
+{
+    student_corpus::student_corpus(journal& j, workspace& ws, const std::string& session, const std::string& secret,
+        const local_policy& local, const master_rules& rules, bool public_master)
+        : j_(j), ws_(ws), session_(session)
+    {
+        if (secret.size() != 32)
+            throw std::invalid_argument("student_corpus: a secret of 32 bytes is expected");
+        data_key_ = hkdf_sha256(secret, session, "albireo-training corpus data", 32);
+        std::string journal_key = hkdf_sha256(secret, session, "albireo-training corpus journal", 32);
+        builder_.reset(new corpus_builder(j, ws, session, data_key_, journal_key,
+            intersect(local, rules, public_master)));
+        wipe_secret(journal_key);
+    }
+
+    corpus_builder::counts student_corpus::update(const corpus_builder::walker& walk, int64_t now,
+        const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo, const std::string& writer,
+        const corpus_builder::readiness& ready)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (cancelled_)
+            throw std::runtime_error("the subscription ended: no inventory");
+        // Once cancelled, the walk or the reading stops at once, nothing more read or pseudonymized: the purge
+        // erases what the inventory decided.
+        const corpus_builder::walker cancellable_walk = [&](const corpus_builder::visitor& visit) {
+            walk([&](const file_facts& f, const std::string& why) {
+                if (cancelled_)
+                    throw inventory_stopped("the subscription ended");
+                return visit(f, why);
+            });
+        };
+        const corpus_builder::reader cancellable_read = [&](const file_facts& f) {
+            if (cancelled_)
+                throw inventory_stopped("the subscription ended");
+            return read(f);
+        };
+        const corpus_builder::pseudonymizer cancellable_pseudo = [&](std::string& text, const std::string& document,
+            std::string& by) {
+            return !cancelled_ && pseudo && pseudo(text, document, by);
+        };
+        const corpus_builder::readiness cancellable_ready = [&] { return !cancelled_ && (!ready || ready()); };
+        const corpus_builder::counts c = builder_->update(cancellable_walk, now, cancellable_read,
+            pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready);
+        if (c.added > 0 || c.removed > 0)
+            ++revision_;
+        return c;
+    }
+
+    size_t student_corpus::documents()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return builder_->corpus_files().size();
+    }
+
+    void student_corpus::feed(worker_client& client, const std::string& architecture)
+    {
+        const struct architecture* a = find_architecture(architecture);
+        if (!a)
+            throw worker_failure("the component does not hold the architecture " + architecture);
+        if (a->vocabulary != 256)
+        {
+            // The tokenizer of a larger vocabulary comes from the master, which this version does not carry.
+            struct refusal : worker_failure
+            {
+                explicit refusal(const std::string& w) : worker_failure(w) {}
+                bool transient() const override { return false; }
+            };
+            throw refusal("the session needs the tokenizer of its master, which this version does not carry");
+        }
+        // The list of the documents under the lock, then each document read under it in turn: the requests to the
+        // worker, which may wait while it is paused, hold no lock, and an inventory meanwhile changes the revision,
+        // which feeds the worker again.
+        std::vector<std::string> files;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (cancelled_)
+                throw worker_failure("the subscription ended");
+            files = builder_->corpus_files();
+        }
+        if (files.empty())
+            throw worker_failure("the corpus of the session holds no document yet");
+        send_tokenizer(client, "bytes", std::string());
+        for (const std::string& path : files)
+        {
+            std::vector<std::string> texts;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (cancelled_)
+                    throw worker_failure("the subscription ended");
+                // A document an inventory removed meanwhile fails the feed, which the runner takes again on the
+                // corpus as it stands: the worker never builds its model on a part of it.
+                file_entry entry;
+                if (!j_.find_file(path, entry) || !entry.complete)
+                    throw worker_failure("the corpus changed during the feed");
+                const std::string id = path.substr(path.find_last_of('/') + 1);
+                texts = corpus_documents(data_key_, session_, id, ws_.read_file(path, 1LL << 30));
+            }
+            for (std::string& text : texts)
+            {
+                send_text(client, text);
+                wipe_secret(text);
+            }
+        }
+    }
+}
+}

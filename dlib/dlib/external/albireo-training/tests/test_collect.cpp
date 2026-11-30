@@ -11,12 +11,23 @@
     file its reason. The extraction reads Office packages, PDF, HTML and text by their content and
     refuses what does not match its family. The filters remove secrets and apply the criteria of a
     policy. The corpus builder keeps what an inventory admits, follows changes, duplicates and
-    deletions, seals each document and each entry, and leaves nothing after a purge. The collector
+    deletions, seals each document and each entry, removes nothing when an inventory is stopped in
+    its walk or at a reading, and leaves nothing after a purge. The collector
     program walks and reads the same tree through its pipes as the core does in process, and a
     collector that lies (a file outside the scope, a text of another size, an answer of another
     type) breaks its client, which reads nothing more from it.
         test_collect <scratch folder> [<collector program>]
 */
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <sys/utime.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -222,7 +233,8 @@ namespace
         r.gpu_margin_celsius = 10;
         d = m.update(r);
         check(d.compute && has(d.reduced, "memory_low") && has(d.reduced, "gpu_warm") &&
-              std::abs(d.intensity - 0.2) < 1e-9, "memory short and a warm card lower the intensity, the smallest wins");
+              std::abs(d.intensity - 0.2) < 1e-9,
+            "memory short and a warm card lower the intensity, the smallest wins");
         r = calm(t + 1);
         r.memory_available_share = 0.205;
         d = m.update(r);
@@ -501,6 +513,14 @@ namespace
         utimes(join_path(root, "old.md").c_str(), times);
         check(symlink(join_path(root, "c.txt").c_str(), join_path(root, "link.txt").c_str()) == 0, "a link is made");
         check(symlink(join_path(root, "sub").c_str(), join_path(root, "linkdir").c_str()) == 0, "a folder link too");
+#else
+        // The same age on Windows, and a file that its attribute alone hides.
+        struct _utimbuf aged;
+        aged.actime = aged.modtime = 1000000000;
+        check(_wutime(widen(join_path(root, "old.md")).c_str(), &aged) == 0, "an old file is made");
+        write_bytes(join_path(root, "veiled.txt"), english);
+        check(SetFileAttributesW(widen(join_path(root, "veiled.txt")).c_str(), FILE_ATTRIBUTE_HIDDEN) != 0,
+            "a file is hidden by its attribute");
 #endif
         effective_policy policy = default_policy();
         policy.max_file_mb = 1;
@@ -512,7 +532,8 @@ namespace
         std::vector<std::string> order;
         const inventory_counts counts = walk_inventory(scope, policy, now_unix(),
             [&](const file_facts& f, const std::string& why) {
-                const std::string name = f.path.substr(root.size() + 1);
+                std::string name = f.path.substr(root.size() + 1);
+                std::replace(name.begin(), name.end(), '\\', '/');
                 reasons[name] = why;
                 order.push_back(name);
                 return true;
@@ -522,6 +543,9 @@ namespace
         check(reasons["d.csv"] == "family", "data is a family left out by default");
         check(reasons["e.kdbx"] == "sensitive", "a vault is sensitive");
         check(reasons[".hidden.txt"] == "hidden", "a hidden file is set aside");
+#if defined(_WIN32)
+        check(reasons["veiled.txt"] == "hidden", "a file its attribute hides is set aside");
+#endif
         check(reasons["f.zip"] == "type", "an archive has no family");
         check(reasons["g.txt"] == "empty", "an empty file is set aside");
         check(reasons["big.pdf"] == "too_large", "a file above the size threshold is set aside");
@@ -598,6 +622,133 @@ namespace
         n = c.update(scope, now_unix(), read, nullptr);
         check(n.added == 1 && n.removed == 1 && n.used == 3 && reads == 1,
             "a changed document is read again and a deleted one leaves the corpus");
+
+        // An inventory stopped in its walk, or at the reading of a document, removes no document from the corpus.
+        size_t listed = 0;
+        bool stopped = false;
+        try
+        {
+            c.update([&](const corpus_builder::visitor& visit) {
+                walk_inventory(scope, policy, now_unix(), [&](const file_facts& f, const std::string& why) {
+                    if (++listed > 1)
+                        throw inventory_stopped("the service stops");
+                    return visit(f, why);
+                });
+            }, now_unix(), read, nullptr);
+        }
+        catch (const inventory_stopped&)
+        {
+            stopped = true;
+        }
+        check(stopped && c.corpus_files().size() == 3, "an inventory stopped in its walk removes no document");
+        write_bytes(join_path(root, "c.txt"), std::string(english) + " It was extended twice.");
+        stopped = false;
+        try
+        {
+            c.update(scope, now_unix(), [](const file_facts&) -> extraction { throw inventory_stopped("stop"); },
+                nullptr);
+        }
+        catch (const inventory_stopped&)
+        {
+            stopped = true;
+        }
+        check(stopped && c.corpus_files().size() == 3, "an inventory stopped at a reading removes no document");
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(n.added == 1 && n.removed == 0 && n.used == 3 && reads == 1,
+            "the next inventory reads what the stopped one left (" + std::to_string(n.added) + " added, " +
+            std::to_string(n.removed) + " removed, " + std::to_string(reads) + " read)");
+
+        // A document out of the corpus whose entry the registry still names (a write cut short): the next inventory
+        // writes it all the same and goes on to its end, where a document deleted meanwhile leaves the corpus.
+        write_bytes(join_path(root, "n.txt"), std::string(english) + " It was noted twice.");
+        n = c.update(scope, now_unix(), read, nullptr);
+        std::string noted;
+        for (const document_entry& e : c.entries())
+            if (e.path == join_path(root, "n.txt"))
+                noted = e.path;
+        write_bytes(join_path(root, "n.txt"), std::string(english));
+        n = c.update(scope, now_unix(), read, nullptr);
+        const std::string cut = c.corpus_path(c.document_id(noted));
+        file_entry before;
+        const bool out_of_corpus = !noted.empty() && !j.find_file(cut, before) && n.reasons["duplicate"] >= 1;
+        j.enter_file(session, cut, cut + ".part-cut", 64);
+        write_bytes(join_path(root, "n.txt"), std::string(english) + " It was noted again.");
+        std::remove(join_path(root, "b.pdf").c_str());
+        bool went_on = true;
+        try { n = c.update(scope, now_unix(), read, nullptr); }
+        catch (const std::exception&) { went_on = false; }
+        file_entry after;
+        check(out_of_corpus && went_on && n.removed >= 1 && j.find_file(cut, after) && after.complete,
+            "a document whose entry a cut write left behind is written, and the inventory goes to its end");
+
+        // The files of the corpus purged while its entries stay: the next inventory reads its documents again.
+        ws.purge(session);
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(n.added == 3 && n.used == 3 && reads == 3 && c.corpus_files().size() == 3,
+            "the documents of the corpus whose files are gone are read again (" + std::to_string(n.added) +
+            " added, " + std::to_string(reads) + " read)");
+
+#if !defined(_WIN32)
+        // A file of the corpus the workspace cannot remove (held by another process; here a folder takes its name):
+        // its document leaves the corpus with its file still named, and the inventories try again until the file
+        // goes, for a document become a duplicate as for a deleted one.
+        const auto file_of = [&](const std::string& source) { return c.corpus_path(c.document_id(source)); };
+        const auto block = [&](const std::string& source) {
+            const std::string path = join_path(ws.root(), file_of(source));
+            return std::remove(path.c_str()) == 0 && ::mkdir(path.c_str(), 0700) == 0;
+        };
+        const auto unblock = [&](const std::string& source) {
+            return ::rmdir(join_path(ws.root(), file_of(source)).c_str()) == 0;
+        };
+        const auto recorded = [&](const std::string& source, bool& used) {
+            for (const document_record& r : j.documents(session))
+                if (r.id == c.document_id(source))
+                {
+                    used = r.used;
+                    return true;
+                }
+            return false;
+        };
+        const std::string duplicate = join_path(root, "c.txt"), deleted = join_path(root, "n.txt");
+        file_entry named;
+        bool used = true, went_through = true;
+        const bool blocked = block(duplicate) && block(deleted);
+        write_bytes(duplicate, english);
+        std::remove(deleted.c_str());
+        size_t held_back = 0, removed = 0, duplicates = 0;
+        for (int k = 0; k < 2; ++k)
+        {
+            try { n = c.update(scope, now_unix(), read, nullptr); }
+            catch (const std::exception&) { went_through = false; }
+            used = true;
+            removed += n.removed;
+            duplicates += n.reasons["duplicate"];
+            held_back += n.used == 1 && recorded(deleted, used) && !used && j.find_file(file_of(duplicate), named) &&
+                j.find_file(file_of(deleted), named) ? 1 : 0;
+        }
+        check(blocked && went_through && held_back == 2 && removed == 2 && duplicates == 2,
+            "the documents whose files the workspace cannot remove leave the corpus and stay recorded, inventory "
+            "after inventory (" + std::to_string(held_back) + " inventories, " + std::to_string(removed) +
+            " removed)");
+        // A file of the corpus that no document names, as a stop between a write and its record leaves it.
+        const std::string orphan = c.corpus_path(to_hex(random_bytes(32)));
+        ws.write_file(session, orphan, "left by a stop");
+        const bool unblocked = unblock(duplicate) && unblock(deleted);
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(unblocked && n.used == 1 && reads == 1 && !recorded(deleted, used) &&
+            !j.find_file(file_of(duplicate), named) && !j.find_file(file_of(deleted), named) &&
+            !j.find_file(orphan, named),
+            "the next inventory removes their files and the one no document names, the unchanged duplicate read "
+            "again and the deleted document forgotten (" + std::to_string(reads) + " read)");
+        // The documents come back, for the checks that follow.
+        write_bytes(duplicate, std::string(english) + " It was extended once more.");
+        write_bytes(deleted, std::string(english) + " It was noted again.");
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(n.used == 3 && n.added == 2, "the documents that come back enter the corpus again");
+#endif
 
         // The pseudonymization the policy requires: without Pseudalis nothing is kept in clear.
         effective_policy strict = policy;
@@ -687,7 +838,8 @@ namespace
         const bool held = n.used == 0 && n.reasons["budget"] == 3;
         bounded.set_share(0);
         n = bounded.update(scope, now_unix(), read, nullptr);
-        check(held && n.used == 3 && n.added == 3, "a corpus beyond its share sets its documents aside until room comes");
+        check(held && n.used == 3 && n.added == 3,
+            "a corpus beyond its share sets its documents aside until room comes");
 
         // The windows of the worker: tokens, causal windows, 2 % held out.
         std::vector<std::vector<int>> tokens;

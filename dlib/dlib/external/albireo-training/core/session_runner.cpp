@@ -6,6 +6,8 @@
 #include <cmath>
 #include <random>
 #include <utility>
+#include "../../albireo/common/json.h"
+#include "../../albireo/common/platform.h"
 #include "pacing.h"
 
 namespace albireo
@@ -13,18 +15,21 @@ namespace albireo
 namespace training
 {
     worker_trainable::worker_trainable(worker_client& client, const std::atomic<unsigned long>& generation,
-        std::function<void(worker_client&)> feed, const std::string& architecture_id, const training_options& options)
+        std::function<void(worker_client&)> feed, const std::string& architecture_id, const training_options& options,
+        std::function<unsigned long()> revision)
         : client_(client), generation_(generation), feed_(std::move(feed)), architecture_(architecture_id),
-          options_(options)
+          options_(options), revision_(std::move(revision))
     {
     }
 
     void worker_trainable::ensure()
     {
-        // A worker started since the model was built holds nothing of the session: it receives the
-        // corpus and the model again. A worker that fails meanwhile fails the call, which comes back.
+        // A worker started since the model was built holds nothing of the session, and one fed before the corpus
+        // changed holds documents the corpus may no longer hold: it receives the corpus and the model again. A
+        // worker that fails meanwhile fails the call, which comes back.
         const unsigned long generation = generation_.load();
-        if (remote_ && loaded_ == generation)
+        const unsigned long revision = revision_ ? revision_() : 0;
+        if (remote_ && loaded_ == generation && fed_ == revision)
             return;
         remote_.reset();
         primed_ = false;
@@ -37,6 +42,7 @@ namespace training
         built_ = true;
         remote_ = std::move(fresh);
         loaded_ = generation;
+        fed_ = revision;
     }
 
     dlib::parameter_layout worker_trainable::layout()
@@ -96,7 +102,7 @@ namespace training
     student_runner::student_runner(relay& r, worker_client& client, const std::atomic<unsigned long>& generation,
         std::function<void(worker_client&)> feed, const student_session& session, std::function<long long()> clock)
         : relay_(r), client_(client), session_(session), clock_(std::move(clock)),
-          model_(client, generation, std::move(feed), session.architecture, session.training)
+          model_(client, generation, std::move(feed), session.architecture, session.training, session.corpus_revision)
     {
     }
 
@@ -105,12 +111,31 @@ namespace training
         stop();
     }
 
+    void student_runner::restore()
+    {
+        if (!session_.store)
+            throw std::logic_error("student_runner: no store to restore from");
+        std::unique_ptr<student_engine> e = student_engine::restore(relay_, model_, *session_.store);
+        e->set_checkpoint_store(session_.store);
+        // The privacy of the session, from the policy the subscription joined with and the rules of its master,
+        // holds for the engine restored as well, whatever its checkpoint says.
+        privacy_rules floor;
+        floor.noise_multiplier = session_.privacy.noise_multiplier;
+        floor.max_epsilon = session_.privacy.max_epsilon;
+        floor.delta = session_.privacy.delta;
+        e->restrict_privacy(floor);
+        std::lock_guard<std::mutex> lock(m_);
+        engine_ = std::move(e);
+        read_engine();
+    }
+
     void student_runner::start()
     {
         std::lock_guard<std::mutex> lock(m_);
         if (thread_.joinable())
             return;
         stop_ = false;
+        stopping_ = false;
         status_.running = true;
         thread_ = std::thread([this] { run(); });
     }
@@ -121,11 +146,20 @@ namespace training
             std::lock_guard<std::mutex> lock(m_);
             stop_ = true;
         }
+        stopping_ = true;
         cv_.notify_all();
-        // A request the worker computes is abandoned at its next step.
-        client_.cancel();
-        if (thread_.joinable())
-            thread_.join();
+        if (!thread_.joinable())
+            return;
+        // A request the worker computes is abandoned at its next step, and so is one the thread sends just after
+        // a cancellation: the thread is cancelled until it ends.
+        while (true)
+        {
+            client_.cancel();
+            std::unique_lock<std::mutex> lock(m_);
+            if (cv_.wait_for(lock, std::chrono::milliseconds(100), [this] { return !status_.running; }))
+                break;
+        }
+        thread_.join();
     }
 
     void student_runner::wake()
@@ -143,6 +177,15 @@ namespace training
         storage_ = state;
     }
 
+    void student_runner::leave(const std::string& reason)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            leave_reason_ = reason.empty() ? std::string("student_left") : reason;
+        }
+        wake();
+    }
+
     student_runner::status student_runner::snapshot() const
     {
         std::lock_guard<std::mutex> lock(m_);
@@ -158,9 +201,22 @@ namespace training
         return woken;
     }
 
+    void student_runner::read_engine()
+    {
+        status_.accepted = engine_->accepted();
+        status_.stopped = engine_->stopped();
+        status_.end_reason = engine_->end_reason();
+        status_.round = engine_->round();
+        status_.epsilon = engine_->epsilon_spent();
+        status_.queued = engine_->queued();
+        status_.digest = engine_->digest();
+        status_.local_loss = engine_->local_loss();
+        status_.local_round = engine_->local_round();
+        status_.subscribed = engine_->subscribed();
+    }
+
     void student_runner::run()
     {
-        bool subscribed = false;
         std::random_device device;
         retry_pacing pacing(session_.retry_seconds, session_.retry_ceiling_seconds,
             (static_cast<uint64_t>(device()) << 32) ^ device() ^ session_.seed);
@@ -168,25 +224,49 @@ namespace training
         // published, the end of a round this member does not take part in, or the pause the relay gave to an
         // update waiting for room. The thread wakes at least every poll_seconds to look at the clock.
         long long next_step_at = 0;
+        const auto end_here = [this](const std::string& reason, const std::string& error) {
+            std::lock_guard<std::mutex> lock(m_);
+            if (!error.empty())
+                status_.last_error = error;
+            status_.end_reason = reason;
+            status_.stopped = status_.finished = true;
+        };
         while (true)
         {
+            std::string leaving;
             {
                 std::lock_guard<std::mutex> lock(m_);
                 if (stop_)
                     break;
+                leaving = leave_reason_;
             }
             double wait = session_.poll_seconds;
             try
             {
                 bool moved = false;
+                // A subscription that never left this computer ends here when the administrator leaves it.
+                if (!leaving.empty() && (!engine_ || !engine_->subscribed()))
+                {
+                    end_here(leaving, std::string());
+                    break;
+                }
                 if (!engine_)
                 {
-                    // The engine takes the layout of the model, which the worker builds first.
+                    // The engine takes the layout of the model, which the worker builds first, and its keys
+                    // reach the store before its subscription reaches the relay.
                     model_.ensure();
-                    engine_.reset(new student_engine(relay_, session_.session, session_.master_sign_der,
-                        session_.master_agree_der, model_, session_.settings, session_.privacy, session_.seed));
+                    std::unique_ptr<student_engine> e(new student_engine(relay_, session_.session,
+                        session_.master_sign_der, session_.master_agree_der, model_, session_.settings,
+                        session_.privacy, session_.seed));
+                    if (session_.store)
+                    {
+                        e->set_checkpoint_store(session_.store);
+                        e->checkpoint(*session_.store);
+                    }
+                    std::lock_guard<std::mutex> lock(m_);
+                    engine_ = std::move(e);
                 }
-                if (!subscribed)
+                if (!engine_->subscribed())
                 {
                     try
                     {
@@ -198,14 +278,24 @@ namespace training
                             throw;
                         // The relay refuses the membership for good (a key removed, a closed session, the
                         // keys of the installation spent): the subscription cannot run.
-                        std::lock_guard<std::mutex> lock(m_);
-                        status_.last_error = e.what();
-                        status_.end_reason = "join_refused";
-                        status_.stopped = status_.finished = true;
+                        end_here("join_refused", e.what());
                         break;
                     }
-                    subscribed = true;
                     moved = true;
+                }
+                if (!leaving.empty())
+                {
+                    // The administrator asked to leave: the engine stops and sends its unsubscription, which its
+                    // checkpoint holds before it leaves; the request is forgotten once the engine took it.
+                    if (!engine_->stopped())
+                    {
+                        engine_->unsubscribe(leaving);
+                        moved = true;
+                        next_step_at = 0;
+                    }
+                    std::lock_guard<std::mutex> lock(m_);
+                    if (leave_reason_ == leaving)
+                        leave_reason_.clear();
                 }
                 if (next_step_at == 0 || clock_() >= next_step_at)
                 {
@@ -228,13 +318,7 @@ namespace training
                 if (next_step_at > 0)
                     wait = std::min(wait, std::max(0.0, static_cast<double>(next_step_at - clock_())));
                 std::lock_guard<std::mutex> lock(m_);
-                status_.accepted = engine_->accepted();
-                status_.stopped = engine_->stopped();
-                status_.end_reason = engine_->end_reason();
-                status_.round = engine_->round();
-                status_.epsilon = engine_->epsilon_spent();
-                status_.queued = engine_->queued();
-                status_.digest = engine_->digest();
+                read_engine();
                 status_.last_error.clear();
                 if (status_.stopped && status_.queued == 0)
                 {
@@ -246,15 +330,16 @@ namespace training
             }
             catch (const unavailable& e)
             {
-                std::lock_guard<std::mutex> lock(m_);
-                status_.last_error = e.what();
-                if (!e.transient() && !engine_)
+                const bool refused = !e.transient() && !e.full() && dynamic_cast<const worker_failure*>(&e) != nullptr;
+                if (refused && (!engine_ || !engine_->subscribed()))
                 {
-                    // The worker refuses the session for good (an architecture it does not hold, a
-                    // corpus too short): the subscription cannot run.
-                    status_.stopped = status_.finished = true;
+                    // The worker refuses the session for good (an architecture it does not hold, a tokenizer
+                    // this version does not carry) before anything left: the subscription cannot run.
+                    end_here("worker_refused", e.what());
                     break;
                 }
+                std::lock_guard<std::mutex> lock(m_);
+                status_.last_error = e.what();
                 wait = pacing.after_failure(static_cast<double>(e.retry_after()));
             }
             catch (const std::exception& e)
@@ -266,6 +351,239 @@ namespace training
             // A wake from the service brings the next step forward.
             if (wait > 0 && wait_for(wait))
                 next_step_at = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            status_.running = false;
+        }
+        cv_.notify_all();
+    }
+
+// ----------------------------------------------------------------------------------------
+
+    master_runner::master_runner(std::unique_ptr<master_engine> engine, checkpoint_store& store,
+        const master_session& session, std::function<long long()> clock)
+        : engine_(std::move(engine)), store_(store), session_(session), clock_(std::move(clock))
+    {
+        engine_->set_checkpoint_store(&store_);
+        state_ = engine_->state();
+        // The decisions a stop of the service left waiting.
+        std::string text;
+        if (!session_.orders_path.empty() && file_exists(session_.orders_path) &&
+            read_file(session_.orders_path, text, 1 << 22))
+        {
+            const json queue = json::parse_or_null(text);
+            for (const json& o : queue.elements())
+            {
+                order d;
+                d.type = o["type"].as_string();
+                d.key = o["key"].as_string();
+                d.reason = o["reason"].as_string();
+                if (d.type == "accept" || d.type == "decline" || d.type == "exclude" || d.type == "dissolve")
+                    orders_.push_back(d);
+            }
+        }
+        status_.orders = orders_.size();
+    }
+
+    master_runner::~master_runner()
+    {
+        stop();
+    }
+
+    void master_runner::start()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (thread_.joinable())
+            return;
+        stop_ = false;
+        status_.running = true;
+        thread_ = std::thread([this] { run(); });
+    }
+
+    void master_runner::stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable())
+            thread_.join();
+    }
+
+    void master_runner::wake()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            woken_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void master_runner::save_orders()
+    {
+        status_.orders = orders_.size();
+        if (session_.orders_path.empty())
+            return;
+        if (orders_.empty())
+        {
+            if (file_exists(session_.orders_path) && !remove_file(session_.orders_path))
+                throw std::runtime_error("the decisions of the administrator cannot be written");
+            return;
+        }
+        json queue = json::array();
+        for (const order& o : orders_)
+        {
+            json item = json::object();
+            item["type"] = o.type;
+            item["key"] = o.key;
+            item["reason"] = o.reason;
+            queue.push_back(item);
+        }
+        if (!write_file_atomic(session_.orders_path, queue.dump()))
+            throw std::runtime_error("the decisions of the administrator cannot be written");
+    }
+
+    void master_runner::add(const order& o)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            orders_.push_back(o);
+            try
+            {
+                save_orders();
+            }
+            catch (...)
+            {
+                orders_.pop_back();
+                status_.orders = orders_.size();
+                throw;
+            }
+        }
+        wake();
+    }
+
+    void master_runner::apply(const order& o)
+    {
+        if (o.type == "accept")
+            engine_->accept(o.key);
+        else if (o.type == "decline")
+            engine_->decline(o.key);
+        else if (o.type == "exclude")
+            engine_->exclude(o.key, o.reason.empty() ? std::string("excluded") : o.reason);
+        else if (o.type == "dissolve")
+            engine_->dissolve(o.reason.empty() ? std::string("master_stopped") : o.reason);
+    }
+
+    void master_runner::accept(const std::string& key_id)
+    {
+        add(order{"accept", key_id, std::string()});
+    }
+
+    void master_runner::decline(const std::string& key_id)
+    {
+        add(order{"decline", key_id, std::string()});
+    }
+
+    void master_runner::exclude(const std::string& key_id, const std::string& reason)
+    {
+        add(order{"exclude", key_id, reason});
+    }
+
+    void master_runner::dissolve(const std::string& reason)
+    {
+        add(order{"dissolve", std::string(), reason});
+    }
+
+    master_runner::status master_runner::snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return status_;
+    }
+
+    std::vector<float> master_runner::state() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return state_;
+    }
+
+    bool master_runner::wait_for(double seconds)
+    {
+        std::unique_lock<std::mutex> lock(m_);
+        cv_.wait_for(lock, std::chrono::duration<double>(seconds), [this] { return stop_ || woken_; });
+        const bool woken = woken_;
+        woken_ = false;
+        return woken;
+    }
+
+    void master_runner::run()
+    {
+        std::random_device device;
+        retry_pacing pacing(session_.retry_seconds, session_.retry_ceiling_seconds,
+            (static_cast<uint64_t>(device()) << 32) ^ device() ^ session_.seed);
+        while (true)
+        {
+            std::vector<order> orders;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (stop_)
+                    break;
+                orders = orders_;
+            }
+            double wait = session_.poll_seconds;
+            try
+            {
+                // The decisions of the administrator first, held by a checkpoint before they leave the queue:
+                // what they decide leaves with the step that follows. A decision that fails stays in the queue
+                // with those after it, for the next step.
+                if (!orders.empty())
+                {
+                    for (const order& o : orders)
+                        apply(o);
+                    engine_->checkpoint(store_);
+                    std::lock_guard<std::mutex> lock(m_);
+                    orders_.erase(orders_.begin(), orders_.begin() + static_cast<std::ptrdiff_t>(orders.size()));
+                    save_orders();
+                }
+                const bool moved = engine_->step(clock_()) || !orders.empty();
+                pacing.succeeded();
+                wait = moved ? 0 : pacing.poll(session_.poll_seconds);
+                std::lock_guard<std::mutex> lock(m_);
+                const auto& history = engine_->history();
+                status_.ended = engine_->finished() || !engine_->end_reason().empty();
+                status_.end_reason = engine_->end_reason();
+                status_.rounds = static_cast<long long>(history.size());
+                status_.members = engine_->members();
+                status_.pending = engine_->pending();
+                status_.last_rounds.assign(history.size() > 20 ? history.end() - 20 : history.begin(), history.end());
+                status_.digest = engine_->digest();
+                status_.queued = engine_->queued();
+                status_.last_error.clear();
+                if (moved)
+                    state_ = engine_->state();
+                if (status_.ended && status_.queued == 0)
+                {
+                    status_.finished = true;
+                    state_ = engine_->state();
+                    break;
+                }
+            }
+            catch (const unavailable& e)
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                status_.last_error = e.what();
+                wait = pacing.after_failure(static_cast<double>(e.retry_after()));
+            }
+            catch (const std::exception& e)
+            {
+                // A store that fails keeps the sendings back: the step comes again after the backoff.
+                std::lock_guard<std::mutex> lock(m_);
+                status_.last_error = e.what();
+                wait = pacing.after_failure(0);
+            }
+            if (wait > 0)
+                wait_for(wait);
         }
         std::lock_guard<std::mutex> lock(m_);
         status_.running = false;

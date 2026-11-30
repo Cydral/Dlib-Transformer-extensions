@@ -131,6 +131,27 @@ namespace training
     !*/
     effective_policy intersect(const local_policy& local, const master_rules& rules, bool public_master);
 
+    /*!
+        requires
+            - policy is the JSON form of a local_policy (local_policy::to_json()).
+        ensures
+            - Returns the policy as the window of an account that is not an administrator receives it:
+              the folders it includes and excludes replaced by their number, and the import folder,
+              when it has one, by "(set)", since the folders name the accounts of the computer.
+            - The service answers this form to such accounts, and the elevated copy of the window
+              fingerprints it to check that the policy did not change since such a window read it.
+    !*/
+    inline json policy_seen_by_accounts(const json& policy)
+    {
+        json seen = policy;
+        for (const char* name : {"included_folders", "excluded_folders"})
+            if (seen.contains(name))
+                seen[name] = static_cast<long long>(seen[name].size());
+        if (seen.contains("import_folder"))
+            seen["import_folder"] = seen["import_folder"].as_string().empty() ? "" : "(set)";
+        return seen;
+    }
+
 }
 }
 

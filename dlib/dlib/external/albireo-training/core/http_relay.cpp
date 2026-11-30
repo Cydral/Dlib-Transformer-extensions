@@ -94,6 +94,8 @@ namespace training
         httplib::Result r;
         try
         {
+            // The bound of the whole request counts from now: a request built here carries no start of its own.
+            req.start_time_ = std::chrono::steady_clock::now();
             r = c->send(req);
         }
         catch (...)

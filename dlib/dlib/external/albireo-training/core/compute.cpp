@@ -160,7 +160,15 @@ namespace training
         send_(std::vector<std::string>(1, m.dump()));
     }
 
-    json worker_client::request(json head, const std::vector<std::string>& data, std::vector<std::string>* answer_data)
+    long long worker_client::answer_frames(size_t frame_bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return answer_bytes_ <= 0 ? 0 : (answer_bytes_ + static_cast<long long>(frame_bytes) - 1) /
+            static_cast<long long>(frame_bytes);
+    }
+
+    json worker_client::request(json head, const std::vector<std::string>& data, std::vector<std::string>* answer_data,
+        long long max_answer_bytes)
     {
         std::unique_lock<std::mutex> lock(m_);
         if (!abandoned_.empty())
@@ -169,6 +177,7 @@ namespace training
             throw std::logic_error("worker_client: a request is in progress");
         const long long id = next_id_++;
         head["id"] = id;
+        answer_bytes_ = max_answer_bytes;
         if (!data.empty())
             head["frames"] = static_cast<long long>(data.size());
         waiting_ = id;
@@ -322,7 +331,8 @@ namespace training
         std::vector<std::string> data;
         // After a failure, what the worker holds is unknown: a worker started anew holds nothing.
         known_ = false;
-        const json answer = client_.request(head, std::vector<std::string>(), &data);
+        const json answer = client_.request(head, std::vector<std::string>(), &data,
+            static_cast<long long>(layout_.size() * sizeof(float)));
         out = read_vector(answer, data);
         held_ = held_digest(out, seed_);
         known_ = true;
@@ -362,7 +372,8 @@ namespace training
         head["curvature_every"] = curvature_every;
         head["squares"] = squares != nullptr;
         std::vector<std::string> data;
-        const json answer = client_.request(head, std::vector<std::string>(), &data);
+        const json answer = client_.request(head, std::vector<std::string>(), &data,
+            squares ? static_cast<long long>(layout_.size() * sizeof(float)) : 0);
         if (squares)
         {
             const std::vector<float> add = read_vector(answer, data);

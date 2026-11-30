@@ -455,9 +455,32 @@ namespace training
             file_entry f;
             return j_.find_file(corpus_path(id), f) ? std::max(f.planned, f.size) : 0LL;
         };
+        // The files of the corpus the registry names, and those the workspace holds whole.
+        std::set<std::string> registered, held;
         for (const auto& f : j_.files(session_))
             if (f.path.compare(0, 7, "corpus/") == 0)
+            {
                 corpus_bytes += std::max(f.planned, f.size);
+                registered.insert(f.path);
+                if (f.complete)
+                    held.insert(f.path);
+            }
+        // Removes the file of a document from the registry and the workspace; false when the workspace cannot remove
+        // it (held by another process), which a later inventory tries again.
+        const auto drop_file = [&](const std::string& id) {
+            try
+            {
+                const long long left = stored(id);
+                drop(id, true);
+                corpus_bytes -= left;
+                registered.erase(corpus_path(id));
+                return true;
+            }
+            catch (const workspace_error&)
+            {
+                return false;
+            }
+        };
 
         // The inventory first, then the reading: a collector answers one request at a time.
         std::vector<std::pair<file_facts, std::string>> listed;
@@ -481,8 +504,13 @@ namespace training
                 (old->second.reason == "pseudonymization" || old->second.reason == "budget")) ||
                 (old->second.decision == "used" && !writer.empty() && !old->second.writer.empty() &&
                  old->second.writer != writer));
+            // A document of the corpus whose file the workspace no longer holds whole (a purge of its area, a write
+            // cut short) is read again, and so is a document out of the corpus whose file the registry still names.
+            const bool lost = was_used && !held.count(corpus_path(id));
+            const bool stale = !was_used && registered.count(corpus_path(id)) > 0;
             if (old != entries.end() && old->second.size == f.size && old->second.modified == f.modified &&
-                old->second.path == f.path && (why.empty() || old->second.decision == "excluded") && !passing)
+                old->second.path == f.path && (why.empty() || old->second.decision == "excluded") && !passing &&
+                !lost && !stale)
             {
                 ++c.unchanged;
                 continue;
@@ -508,6 +536,11 @@ namespace training
                     reason = x.reason;
                     text.swap(x.text);
                 }
+                catch (const inventory_stopped&)
+                {
+                    // The inventory stops here: what it decided stays, nothing leaves the corpus.
+                    throw;
+                }
                 catch (...)
                 {
                     reason = "unreadable";
@@ -532,11 +565,14 @@ namespace training
                 reason = "pseudonymization";
                 e.writer.clear();
             }
-            if (was_used)
+            // The file the registry names for the document, whole or cut short, goes first: the registry names a
+            // path once. A file the workspace cannot remove (held by another process) keeps the document out of the
+            // corpus, its file still named, so that the next inventory tries again; the inventory never stops on it.
+            if (was_used || stale)
             {
-                corpus_bytes -= stored(id);
-                drop(id, true);
-                if (old != entries.end()) fingerprints.erase(old->second.fingerprint);
+                if (!drop_file(id) && reason.empty())
+                    reason = "budget";
+                if (was_used && old != entries.end()) fingerprints.erase(old->second.fingerprint);
             }
             if (reason.empty())
             {
@@ -554,6 +590,11 @@ namespace training
                     }
                     catch (const workspace_error&)
                     {
+                        // A write that failed once its entry was made leaves that entry, which the share counts
+                        // and the next inventory removes.
+                        const long long left = stored(id);
+                        corpus_bytes += left;
+                        if (left > 0) registered.insert(corpus_path(id));
                         reason = "budget";
                     }
                 }
@@ -582,15 +623,42 @@ namespace training
             if (!same) record(id, e, now);
         }
 
+        // The documents no longer listed leave the corpus; one whose file the workspace cannot remove stays recorded
+        // out of the corpus, so that the next inventory tries again.
         for (const auto& k : known)
         {
             if (seen.count(k.first)) continue;
             if (k.second.used)
-            {
-                drop(k.first, true);
                 ++c.removed;
+            if (!(k.second.used || registered.count(corpus_path(k.first))) || drop_file(k.first))
+            {
+                j_.forget_document(session_, k.first);
+                continue;
             }
-            j_.forget_document(session_, k.first);
+            const auto e = entries.find(k.first);
+            if (e != entries.end())
+            {
+                document_entry kept = e->second;
+                kept.decision = "excluded";
+                kept.reason = "budget";
+                record(k.first, kept, now);
+            }
+            else if (k.second.used)
+            {
+                // An entry that does not open keeps its sealed form, out of the corpus all the same.
+                document_record r = k.second;
+                r.used = false;
+                r.updated = now;
+                j_.put_document(r);
+            }
+        }
+        // A file of the corpus that no document names (a stop between its write and its record) goes too, or at a
+        // later inventory when the workspace cannot remove it yet.
+        for (const std::string& path : std::set<std::string>(registered))
+        {
+            const std::string id = path.substr(path.find_last_of('/') + 1);
+            if (path == corpus_path(id) && !seen.count(id) && !known.count(id))
+                drop_file(id);
         }
         for (const auto& r : j_.documents(session_))
             if (r.used) ++c.used;
