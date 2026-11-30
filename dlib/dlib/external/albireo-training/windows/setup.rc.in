@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 // License: Boost Software License   See LICENSE.txt for the full license.
 // Resources of albireo-training-setup.exe (generated from windows/setup.rc.in): the payload is the
-// archive of the programs made by the build.
+// archive of the programs made by the build, the side image and the license are those the wizard
+// shows.
 // The version resource gives the version of common/version.h, which tools/publish_training.py
 // checks against the version it publishes.
 
@@ -14,6 +15,8 @@ LANGUAGE 0, 0
 1 24 "@TRAINING_SOURCE_DIR@/windows/setup.manifest"
 
 IDI_APP ICON "@TRAINING_SOURCE_DIR@/resources/albireo-training.ico"
+IDB_SIDE RCDATA "@TRAINING_SOURCE_DIR@/resources/setup-side.png"
+IDR_LICENSE RCDATA "@TRAINING_SOURCE_DIR@/resources/license.txt"
 
 PAYLOAD RCDATA "@TRAINING_PAYLOAD@"
 

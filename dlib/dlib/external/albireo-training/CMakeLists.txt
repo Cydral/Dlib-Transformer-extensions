@@ -261,8 +261,11 @@ if (WIN32)
       VERBATIM)
    configure_file(windows/setup.rc.in ${CMAKE_BINARY_DIR}/payload/setup.rc @ONLY)
    set_source_files_properties(${CMAKE_BINARY_DIR}/payload/setup.rc PROPERTIES OBJECT_DEPENDS ${TRAINING_PAYLOAD})
-   add_executable(albireo-training-setup windows/setup.cpp ${CMAKE_BINARY_DIR}/payload/setup.rc)
-   target_link_libraries(albireo-training-setup PRIVATE training_windows training_programs shell32 ole32)
+   # The wizard of the installer draws itself with the same layer of interface as the window.
+   add_executable(albireo-training-setup WIN32 windows/setup.cpp windows/ui_language.cpp
+      ${TRAINING_ALBIREO_DIR}/windows/ui.cpp ${CMAKE_BINARY_DIR}/payload/setup.rc)
+   target_link_libraries(albireo-training-setup PRIVATE training_windows training_programs comctl32 windowscodecs
+      shell32 ole32 oleaut32 uuid gdi32)
    if (MINGW)
       target_link_options(albireo-training-setup PRIVATE -municode)
    endif()
