@@ -44,6 +44,7 @@
 #include <cwctype>
 #include <map>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 #include "../../albireo/common/json.h"
@@ -62,6 +63,9 @@ using namespace albireo::training;
 namespace
 {
     const UINT tray_message = WM_APP + 1;
+    // An instance started again asks the one at work to show its window, and leaves.
+    const UINT open_message = WM_APP + 2;
+    const wchar_t* const tray_class = L"AlbireoTrainingTray";
     const UINT_PTR refresh_timer = 1;
     enum { id_open = 100, id_quit, id_tab, id_text, id_enable, id_disable, id_selftest,
            id_field0 = 200, id_action0 = 300 };
@@ -1269,7 +1273,7 @@ namespace
             window = CreateWindowExW(0, wc.lpszClassName, L"Albireo-Training", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                 CW_USEDEFAULT, 980, 700, nullptr, nullptr, instance, nullptr);
         }
-        ShowWindow(window, SW_SHOW);
+        ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(window);
         shown.clear();
         policy_filled = false;
@@ -1278,6 +1282,11 @@ namespace
 
     LRESULT CALLBACK tray_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
+        if (msg == open_message)
+        {
+            show_window(GetModuleHandleW(nullptr));
+            return 0;
+        }
         if (msg == tray_message && (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK))
         {
             if (LOWORD(lp) == WM_LBUTTONDBLCLK)
@@ -1537,14 +1546,36 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     const std::wstring args = command_line ? command_line : L"";
     if (args.compare(0, 8, L"--admin ") == 0)
         return run_admin(args.substr(8));
+    const bool open = args.find(L"--open") != std::wstring::npos;
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\AlbireoTrainingTray");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (single == nullptr || GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        /*
+            The icon is already at work in this session: it shows its window where this start asks for it,
+            so that the installer and a start by hand reach the window of the instance that holds the icon.
+            A mutex that cannot be taken says the same: one icon to a session, whatever its rights. The
+            instance at work takes its mutex before it creates its window, so the window is waited for.
+        */
+        if (single != nullptr) CloseHandle(single);
+        for (int wait = 0; open && wait < 30; ++wait)
+        {
+            const HWND running = FindWindowExW(HWND_MESSAGE, nullptr, tray_class, nullptr);
+            if (running != nullptr)
+            {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(running, open_message, 0, 0);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return 0;
+    }
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_TAB_CLASSES};
     InitCommonControlsEx(&icc);
     WNDCLASSW wc = {};
     wc.lpfnWndProc = tray_proc;
     wc.hInstance = instance;
-    wc.lpszClassName = L"AlbireoTrainingTray";
+    wc.lpszClassName = tray_class;
     RegisterClassW(&wc);
     HWND tray = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, nullptr);
     NOTIFYICONDATAW icon = {};
@@ -1557,6 +1588,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     wcscpy_s(icon.szTip, L"Albireo-Training");
     Shell_NotifyIconW(NIM_ADD, &icon);
     std::thread a(agent);
+    // The window opens from the loop of messages, which answers the service while it fills.
+    if (open)
+        PostMessageW(tray, open_message, 0, 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {

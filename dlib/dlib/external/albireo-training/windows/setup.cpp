@@ -11,9 +11,10 @@
                                                     before it answers
     The programs travel in the installer as a ZIP resource (PAYLOAD). Each file is written beside the
     one it replaces, then the two swap names; the service AlbireoTraining (LocalSystem, automatic
-    delayed start) is registered or updated, the icon is registered in the Run key of the machine,
-    and training-files.json lists what was installed, which the uninstallation removes and nothing
-    else. Albireo and Pseudalis are never touched. The folders of the programs and of the data are
+    delayed start) is registered or updated, the icon is registered in the Run key of the machine and
+    started at once in the session of the user, with its window open where the installation is not
+    silent, and training-files.json lists what was installed, which the uninstallation removes and
+    nothing else. Albireo and Pseudalis are never touched. The folders of the programs and of the data are
     made folders that only SYSTEM and the administrators change (secure_folder()) before anything is
     written in them, and the libraries the installer loads come from System32 only, wherever it was
     started from. Return codes: 0 done, 1 failure, 3 update reverted, 5 elevation missing.
@@ -23,6 +24,8 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#include <shldisp.h>
+#include <exdisp.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -51,6 +54,15 @@ namespace
         std::fprintf(error ? stderr : stdout, "%s\n", text.c_str());
         if (!silent && error)
             MessageBoxW(nullptr, widen(text).c_str(), L"Albireo-Training", MB_ICONERROR);
+    }
+
+    // A line the user must read, where say() would leave it in a console that the shell closes with the
+    // installer: what to do when the window of the component did not open.
+    void tell(const std::string& text)
+    {
+        std::fprintf(stdout, "%s\n", text.c_str());
+        if (!silent)
+            MessageBoxW(nullptr, widen(text).c_str(), L"Albireo-Training", MB_ICONINFORMATION);
     }
 
     bool elevated()
@@ -216,6 +228,96 @@ namespace
         RegCloseKey(key);
     }
 
+    /*
+        Starts the window of the component in the session of the user, with the rights of the user: the
+        desktop of its shell starts the program, so that the window does not inherit the rights of the
+        installer. Returns false when no desktop answers, which a session without Explorer does.
+    */
+    bool open_window_for_user(const std::string& program, const std::string& args)
+    {
+        bool ok = false;
+        // The apartment comes from wmain(), which holds it for the whole installation.
+        IShellWindows* windows = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_IShellWindows,
+                reinterpret_cast<void**>(&windows))))
+        {
+            VARIANT empty;
+            VariantInit(&empty);
+            long window = 0;
+            IDispatch* desktop = nullptr;
+            if (SUCCEEDED(windows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &window, SWFO_NEEDDISPATCH, &desktop)) &&
+                desktop != nullptr)
+            {
+                IServiceProvider* provider = nullptr;
+                IShellBrowser* browser = nullptr;
+                IShellView* view = nullptr;
+                IDispatch* background = nullptr;
+                IShellFolderViewDual* folder = nullptr;
+                IDispatch* application = nullptr;
+                IShellDispatch2* shell = nullptr;
+                if (SUCCEEDED(desktop->QueryInterface(IID_IServiceProvider,
+                        reinterpret_cast<void**>(&provider))) &&
+                    SUCCEEDED(provider->QueryService(SID_STopLevelBrowser, IID_IShellBrowser,
+                        reinterpret_cast<void**>(&browser))) &&
+                    SUCCEEDED(browser->QueryActiveShellView(&view)) &&
+                    SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_IDispatch,
+                        reinterpret_cast<void**>(&background))) &&
+                    SUCCEEDED(background->QueryInterface(IID_IShellFolderViewDual,
+                        reinterpret_cast<void**>(&folder))) &&
+                    SUCCEEDED(folder->get_Application(&application)) &&
+                    SUCCEEDED(application->QueryInterface(IID_IShellDispatch2,
+                        reinterpret_cast<void**>(&shell))))
+                {
+                    BSTR file = SysAllocString(widen(program).c_str());
+                    VARIANT line, directory, operation, show;
+                    VariantInit(&line);
+                    VariantInit(&directory);
+                    VariantInit(&operation);
+                    VariantInit(&show);
+                    line.vt = VT_BSTR;
+                    line.bstrVal = SysAllocString(widen(args).c_str());
+                    show.vt = VT_I4;
+                    show.lVal = SW_SHOWNORMAL;
+                    ok = SUCCEEDED(shell->ShellExecute(file, line, directory, operation, show));
+                    VariantClear(&line);
+                    SysFreeString(file);
+                }
+                if (shell) shell->Release();
+                if (application) application->Release();
+                if (folder) folder->Release();
+                if (background) background->Release();
+                if (view) view->Release();
+                if (browser) browser->Release();
+                if (provider) provider->Release();
+                desktop->Release();
+            }
+            windows->Release();
+        }
+        return ok;
+    }
+
+    /*
+        Ends the icon of the session before the new one starts, so that an update in place leaves no icon
+        running the files it replaced: its loop of messages reads WM_QUIT, whatever version it runs, which
+        a message of its window would not reach in a version that does not know it. The installer, elevated,
+        posts to a window of its own session at a lower level of integrity, which Windows allows.
+    */
+    void end_window_of_user()
+    {
+        for (int wait = 0; wait < 50; ++wait)
+        {
+            const HWND running = FindWindowExW(HWND_MESSAGE, nullptr, L"AlbireoTrainingTray", nullptr);
+            if (running == nullptr)
+                return;
+            DWORD process = 0;
+            const DWORD thread = GetWindowThreadProcessId(running, &process);
+            if (thread == 0)
+                return;
+            PostThreadMessageW(thread, WM_QUIT, 0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
     int install(bool update)
     {
         const std::string zip = payload();
@@ -320,6 +422,15 @@ namespace
             RegCloseKey(key);
         }
         say(std::string("Albireo-Training ") + ALBIREO_TRAINING_VERSION + " is installed in " + dir);
+        /*
+            The window, which the Run key of the machine would open at the next session of the user alone:
+            it opens now too, so that the component is reached without a logon. A silent installation starts
+            the icon without its window.
+        */
+        const std::string window = join_path(dir, "albireo-training.exe");
+        end_window_of_user();
+        if (!open_window_for_user(window, silent ? "" : "--open"))
+            tell("the window of the component opens at your next logon, or now by starting " + window);
         return 0;
     }
 

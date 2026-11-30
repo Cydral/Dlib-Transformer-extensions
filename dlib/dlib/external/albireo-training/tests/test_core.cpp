@@ -613,8 +613,13 @@ namespace
                  feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"date\":\"2026-13-01\","),
                  feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"date\":\"2026-1-01\","),
                  feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"date\":\"\",")})
-            check(!read_feed(bad, sign_data(bad, publisher.private_pem(), err), publisher.public_pem(), e, err),
-                "a feed outside its schema is refused even signed: " + err);
+        {
+            // The reason comes from the call, so it is read after it: an argument of check() built beside the
+            // call would carry the reason of the call before it, in the order a compiler chooses.
+            const bool taken = read_feed(bad, sign_data(bad, publisher.private_pem(), err),
+                publisher.public_pem(), e, err);
+            check(!taken, "a feed outside its schema is refused even signed: " + err);
+        }
         read_feed(body, sig, publisher.public_pem(), e, err);
         check(judge_update(e, "0.1.0", "1.0.31", 1) == update_verdict::newer, "a newer version applies");
         check(judge_update(e, "0.2.0", "1.0.31", 1) == update_verdict::up_to_date, "the same version does not");
