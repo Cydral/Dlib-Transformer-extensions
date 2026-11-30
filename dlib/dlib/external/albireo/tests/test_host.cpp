@@ -65,7 +65,9 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -1223,6 +1225,16 @@ int main(int argc, char** argv)
             "address (" + refreshed + ")");
         m.stop();
 
+        // The waits before the next check after the checks that cannot download from the website.
+        {
+            int64_t wait = 0;
+            std::vector<int64_t> waits;
+            for (int i = 0; i < 7; ++i) waits.push_back(wait = albireo::update_retry_after(wait, 6 * 3600));
+            check(waits == std::vector<int64_t>{ 900, 1800, 3600, 7200, 14400, 21600, 21600 },
+                "the checks that cannot reach the website come again after 15, 30, 60, 120 and 240 minutes, then "
+                "at the usual period");
+        }
+
         // The updates: the feed and its signature come from the folder of the versions alone.
         const int official_before_updates = official_files.requests;
         int folder = 0;
@@ -2083,6 +2095,54 @@ int main(int argc, char** argv)
             }
             check(withheld && earlier, "a saved profile edited to name another address reads no secret, and a "
                 "document without profiles reads as before, its key in clear moved to relay.secret");
+
+            /*
+                The profiles typed for the other providers, which the tray sends with the one it
+                shows, and the account and the base of GitHub Copilot, which its sign-in alone sets.
+            */
+            albireo::relay_settings base, typed, refused_mask, kept, replaced;
+            base.provider = "chatgpt";
+            base.secret = "sk-c";
+            base.model = "gpt-6.2-sol";
+            base.saved["claude"].secret = "sk-a";
+            base.saved["claude"].model = "claude-opus-5-5";
+            const bool all_typed = change(base, "{\"provider\": \"claude\", \"secret\": \"********\", \"profiles\": "
+                "{\"chatgpt\": {\"model\": \"gpt-6-luna\", \"secret\": \"********\"}, \"ollama\": {\"model\": "
+                "\"gpt-oss:20b\", \"secret\": \"sk-o\"}, \"openai\": {\"url\": \"\"}}}", typed)
+                && typed.provider == "claude" && typed.secret == "sk-a"
+                && typed.saved.at("chatgpt").model == "gpt-6-luna"
+                && typed.saved.at("chatgpt").secret == "sk-c" && typed.saved.at("ollama").secret == "sk-o"
+                && typed.saved.count("openai") == 0 && typed.saved.count("claude") == 0;
+            const bool mask_refused = !change(base, "{\"profiles\": {\"ollama\": {\"secret\": \"********\"}}}",
+                refused_mask);
+            albireo::relay_profile& github = base.saved["copilot"];
+            github.secret = "gho_kept";
+            github.user = "octocat";
+            github.url = "https://api.individual.githubcopilot.com";
+            github.model = "auto";
+            const bool account_kept = change(base, "{\"profiles\": {\"copilot\": {\"model\": \"gpt-test\", "
+                "\"secret\": \"********\", \"user\": \"mallory\", \"url\": \"https://evil.example\"}}}", kept)
+                && kept.saved.at("copilot").secret == "gho_kept" && kept.saved.at("copilot").user == "octocat"
+                && kept.saved.at("copilot").url == "https://api.individual.githubcopilot.com"
+                && kept.saved.at("copilot").model == "gpt-test"
+                && change(base, "{\"provider\": \"copilot\", \"secret\": \"github_pat_typed\"}", replaced)
+                && replaced.secret == "github_pat_typed" && replaced.user.empty() && replaced.url.empty()
+                && replaced.model == "auto" && replaced.saved.at("chatgpt").secret == "sk-c";
+            {
+                albireo::settings_store store(profiles_file);
+                store.update([&](albireo::host_settings& s) { s.relay = kept; });
+            }
+            bool github_reread = false;
+            {
+                albireo::settings_store store(profiles_file);
+                const albireo::relay_settings r = store.get().relay;
+                github_reread = r.saved.count("copilot") == 1 && r.saved.at("copilot").secret == "gho_kept"
+                    && r.saved.at("copilot").user == "octocat"
+                    && read_text(profiles_file).find("gho_kept") == std::string::npos;
+            }
+            check(all_typed && mask_refused && account_kept && github_reread,
+                "a saving keeps what was typed for every provider shown, the mask standing for a stored key alone, "
+                "and the account of GitHub Copilot stays the one of its sign-in");
         }
 
         // The values come back in an answer cut at any place, at the boundaries of words only.
@@ -2442,6 +2502,139 @@ int main(int argc, char** argv)
             }
             res.set_content("{\"data\": [{\"id\": \"m1\"}, {\"id\": \"m2\"}]}", "application/json");
         });
+        /*
+            GitHub and GitHub Copilot: the device flow of the sign-in, the account and the base of a
+            token, the models of the account, and its interfaces of chat completions and responses.
+        */
+        struct copilot_mock
+        {
+            std::mutex m;
+            std::map<std::string, int> polls;
+            std::string model, path, authorization, integration;
+        } copilot;
+        const std::string github_token = "gho_test_token";
+        auto form_field = [](const std::string& body, const std::string& name) {
+            for (size_t at = 0; at < body.size();)
+            {
+                const size_t end = std::min(body.find('&', at), body.size());
+                const std::string pair = body.substr(at, end - at);
+                if (pair.compare(0, name.size() + 1, name + "=") == 0) return pair.substr(name.size() + 1);
+                at = end + 1;
+            }
+            return std::string();
+        };
+        relay_server.Post("/login/device/code", [&](const httplib::Request& req, httplib::Response& res) {
+            const std::string client = form_field(req.body, "client_id");
+            if (client == "Iv23unknown")
+            {
+                res.status = 404;
+                res.set_content("{\"error\": \"Not Found\"}", "application/json");
+                return;
+            }
+            if (client == "Iv23off")
+            {
+                res.set_content("{\"error\": \"device_flow_disabled\"}", "application/json");
+                return;
+            }
+            json o = json::object();
+            o["device_code"] = "dev-" + client;
+            o["user_code"] = "ABCD-1234";
+            o["verification_uri"] = "https://github.com/login/device";
+            o["expires_in"] = 60;
+            o["interval"] = 1;
+            res.set_content(o.dump(), "application/json");
+        });
+        relay_server.Post("/login/oauth/access_token", [&](const httplib::Request& req, httplib::Response& res) {
+            const std::string device = form_field(req.body, "device_code");
+            const bool grant = form_field(req.body, "grant_type")
+                == "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code";
+            int polls = 0;
+            {
+                std::lock_guard<std::mutex> lock(copilot.m);
+                polls = ++copilot.polls[device];
+            }
+            json o = json::object();
+            if (!grant) o["error"] = "unsupported_grant_type";
+            else if (device == "dev-Iv23deny") o["error"] = "access_denied";
+            else if (polls == 1) o["error"] = "authorization_pending";
+            else
+            {
+                o["access_token"] = github_token;
+                o["token_type"] = "bearer";
+                o["scope"] = "";
+            }
+            res.set_content(o.dump(), "application/json");
+        });
+        relay_server.Get("/user", [&](const httplib::Request& req, httplib::Response& res) {
+            if (req.get_header_value("Authorization") != "Bearer " + github_token)
+            {
+                res.status = 401;
+                return;
+            }
+            res.set_content("{\"login\": \"octocat\"}", "application/json");
+        });
+        relay_server.Post("/graphql", [&](const httplib::Request& req, httplib::Response& res) {
+            const bool ok = req.get_header_value("Authorization") == "Bearer " + github_token
+                && json::parse_or_null(req.body)["query"].as_string().find("copilotEndpoints") != std::string::npos;
+            res.set_content(ok ? "{\"data\": {\"viewer\": {\"copilotEndpoints\": {\"api\": "
+                "\"https://api.individual.githubcopilot.com\"}}}}" : "{\"errors\": [{\"message\": \"no\"}]}",
+                "application/json");
+        });
+        // A request of GitHub Copilot: the token as its bearer and the integration that it names.
+        auto copilot_request = [&](const httplib::Request& req) {
+            std::lock_guard<std::mutex> lock(copilot.m);
+            copilot.path = req.path;
+            copilot.model = json::parse_or_null(req.body)["model"].as_string();
+            copilot.authorization = req.get_header_value("Authorization");
+            copilot.integration = req.get_header_value("Copilot-Integration-Id");
+            return copilot.authorization == "Bearer " + github_token && !copilot.integration.empty();
+        };
+        relay_server.Get("/copilot/models", [&](const httplib::Request& req, httplib::Response& res) {
+            if (req.get_header_value("Authorization") != "Bearer " + github_token
+                || req.get_header_value("Copilot-Integration-Id").empty())
+            {
+                res.status = 401;
+                res.set_content("{\"error\": {\"message\": \"bad token\"}}", "application/json");
+                return;
+            }
+            res.set_content(R"({"data": [
+                {"id": "gpt-test", "name": "GPT Test", "model_picker_enabled": true, "capabilities": {"type": "chat",
+                    "limits": {"max_context_window_tokens": 128000, "max_output_tokens": 16384},
+                    "supports": {"vision": true, "reasoning_effort": ["low", "medium", "high"]}},
+                    "supported_endpoints": ["/chat/completions", "/responses"]},
+                {"id": "claude-test", "name": "Claude Test", "is_chat_default": true, "model_picker_enabled": true,
+                    "capabilities": {"type": "chat", "limits": {"max_context_window_tokens": 200000,
+                    "max_output_tokens": 32000}, "supports": {"vision": false}},
+                    "supported_endpoints": ["/chat/completions", "/v1/messages"]},
+                {"id": "resp-only", "name": "Responses Only", "model_picker_enabled": true,
+                    "capabilities": {"type": "chat", "limits": {"max_output_tokens": 8000}},
+                    "supported_endpoints": ["/responses"]},
+                {"id": "embed-test", "capabilities": {"type": "embeddings"}},
+                {"id": "hidden-test", "model_picker_enabled": false, "capabilities": {"type": "chat"}},
+                {"id": "off-test", "policy": {"state": "disabled"}, "capabilities": {"type": "chat"}}]})",
+                "application/json");
+        });
+        relay_server.Post("/copilot/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!copilot_request(req))
+            {
+                res.status = 401;
+                return;
+            }
+            res.set_content("data: {\"choices\": [{\"delta\": {\"content\": \"Bonjour Copilot\"}}]}\n\n"
+                "data: {\"choices\": [{\"delta\": {}, \"finish_reason\": \"stop\"}], \"usage\": "
+                "{\"prompt_tokens\": 5, \"completion_tokens\": 2}}\n\ndata: [DONE]\n\n", "text/event-stream");
+        });
+        relay_server.Post("/copilot/responses", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!copilot_request(req))
+            {
+                res.status = 401;
+                return;
+            }
+            res.set_content("event: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", "
+                "\"output_index\": 0, \"content_index\": 0, \"delta\": \"R\u00e9ponse\"}\n\n"
+                "event: response.completed\ndata: {\"type\": \"response.completed\", \"response\": {\"status\": "
+                "\"completed\", \"usage\": {\"input_tokens\": 4, \"output_tokens\": 1}}}\n\n", "text/event-stream");
+        });
         const int relay_port = port + 7;
         const bool relay_listening = relay_server.bind_to_port("127.0.0.1", relay_port);
         std::thread relay_listener([&]() { if (relay_listening) relay_server.listen_after_bind(); });
@@ -2451,6 +2644,8 @@ int main(int argc, char** argv)
         albireo::relay_origin_for_tests("chatgpt", origin);
         albireo::relay_origin_for_tests("claude", origin);
         albireo::relay_origin_for_tests("ollama", origin);
+        albireo::relay_origin_for_tests("copilot", origin + "/copilot");
+        albireo::relay_origin_for_tests("github", origin);
 
         // The memory of the pseudonymization: a text served again without Pseudalis, its values forgotten.
         {
@@ -2500,6 +2695,17 @@ int main(int argc, char** argv)
             [&](const std::string&, const std::atomic<bool>&, std::string& description, std::string&) {
                 ++described;
                 description = "Une photo de Jean Dupont devant la tour Eiffel.";
+                return true;
+            },
+            // The token of a sign-in to GitHub Copilot, kept as the service keeps it.
+            [&](const std::string& token, const std::string& account, const std::string& base,
+                const std::string& client) {
+                std::lock_guard<std::mutex> lock(settings_m);
+                albireo::relay_profile& p = hs.relay.saved["copilot"];
+                p.secret = token;
+                p.user = account;
+                p.url = base;
+                p.client_id = client;
                 return true;
             });
         auto ask = [&](const json& request, std::shared_ptr<answer>& a, int& status, std::string& code) {
@@ -2941,7 +3147,8 @@ int main(int argc, char** argv)
             const json reached = relay.test(openai_itself);
             const json described_relay = albireo::relay_description(openai_itself);
             std::string offline_why;
-            check(order == "openai chatgpt claude ollama " && listed_providers[1]["models"].size() == 5
+            check(order == "openai chatgpt claude ollama copilot " && listed_providers[1]["models"].size() == 5
+                && listed_providers[4]["models"].size() == 0 && listed_providers[4]["application"].is_bool()
                 && listed_providers[1]["models"][0]["id"].as_string() == "gpt-6.2-astra"
                 && listed_providers[1]["models"][0]["efforts"].size() == 5
                 && listed_providers[1]["models"][2]["efforts"][0].as_string() == "none"
@@ -2954,7 +3161,7 @@ int main(int argc, char** argv)
                 && described_relay["images"].as_bool(false)
                 && !albireo::relay_offline_ready(openai_itself, offline_why)
                 && offline_why.find("needs the Internet") != std::string::npos,
-                "the catalog lists the four providers and the five models of OpenAI with their traits, the test of "
+                "the catalog lists the five providers and the five models of OpenAI with their traits, the test of "
                 "its key lists its models, and the offline mode refuses it (" + order + reached.dump() + ")");
         }
 
@@ -3088,6 +3295,127 @@ int main(int argc, char** argv)
             leaked = leaked || line.find("sk-test") != std::string::npos || line.find(key) != std::string::npos
                 || line.find("Jean Dupont") != std::string::npos;
         check(!leaked, "the log names no key and no value of the discussions");
+
+        // GitHub Copilot: the sign-in through the device flow of GitHub, without and with an application.
+        {
+            {
+                std::lock_guard<std::mutex> lock(settings_m);
+                hs.offline = false;
+            }
+            const json none = relay.copilot_sign_in("");
+            const bool no_application = std::strlen(ALBIREO_GITHUB_CLIENT_ID) > 0
+                || none["code"].as_string() == "copilot_no_application";
+            const json unknown = relay.copilot_sign_in("Iv23unknown");
+            const json off = relay.copilot_sign_in("Iv23off");
+            const json started = relay.copilot_sign_in("Iv23test");
+            json state;
+            for (int i = 0; i < 100; ++i)
+            {
+                state = relay.copilot_sign_in_state();
+                if (state["state"].as_string() != "waiting") break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            albireo::relay_profile kept_profile;
+            {
+                std::lock_guard<std::mutex> lock(settings_m);
+                kept_profile = hs.relay.saved["copilot"];
+            }
+            check(no_application && unknown["code"].as_string() == "copilot_application"
+                && off["code"].as_string() == "copilot_device_flow" && started["ok"].as_bool(false)
+                && started["user_code"].as_string() == "ABCD-1234"
+                && started["verification_uri"].as_string() == "https://github.com/login/device"
+                && started.dump().find("dev-") == std::string::npos,
+                "the sign-in to GitHub Copilot starts with an application that GitHub knows, its code to type at an "
+                "address of GitHub, the code of the device kept by the service (" + started.dump() + ")");
+            check(state["state"].as_string() == "done" && state["user"].as_string() == "octocat"
+                && state.dump().find(github_token) == std::string::npos && kept_profile.secret == github_token
+                && kept_profile.user == "octocat" && kept_profile.url == "https://api.individual.githubcopilot.com"
+                && kept_profile.client_id == "Iv23test",
+                "the token of the sign-in goes to the settings with its account and its base, never to its state ("
+                + state.dump() + ")");
+            const json denied_start = relay.copilot_sign_in("Iv23deny");
+            json denied;
+            for (int i = 0; i < 100; ++i)
+            {
+                denied = relay.copilot_sign_in_state();
+                if (denied["state"].as_string() != "waiting") break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            relay.copilot_cancel_sign_in();
+            check(denied_start["ok"].as_bool(false) && denied["state"].as_string() == "denied"
+                && denied["code"].as_string() == "copilot_denied"
+                && relay.copilot_sign_in_state()["state"].as_string() == "idle",
+                "a sign-in refused on GitHub ends with its refusal (" + denied.dump() + ")");
+
+            // The models of the account, those of chat that its picker offers, and the account of the token.
+            albireo::relay_settings listing;
+            listing.provider = "copilot";
+            listing.secret = github_token;
+            listing.model = "auto";
+            const json listed = relay.test(listing);
+            const json& details = listed["details"];
+            bool traits = details.size() == 3;
+            for (const json& d : details.elements())
+            {
+                const std::string id = d["id"].as_string();
+                if (id == "gpt-test")
+                    traits = traits && d["images"].as_bool(false) && d["efforts"].size() == 3
+                        && d["endpoint"].as_string() == "/chat/completions" && d["context"].as_int(0) == 128000;
+                if (id == "claude-test") traits = traits && d["default"].as_bool(false) && !d["images"].as_bool(true);
+                if (id == "resp-only") traits = traits && d["endpoint"].as_string() == "/responses";
+            }
+            albireo::relay_settings wrong = listing;
+            wrong.secret = "gho_wrong";
+            const json refused_token = relay.test(wrong);
+            check(listed["ok"].as_bool(false) && listed["models"].size() == 3 && traits
+                && listed["user"].as_string() == "octocat" && refused_token["code"].as_string() == "relay_http_key",
+                "the list of the models of GitHub Copilot keeps the models of chat of the account with their traits, "
+                "its default one marked, and a token refused says so (" + listed.dump() + ")");
+
+            // Automatic: the default model of the account, through its chat completions; a model of responses alone.
+            set_relay([&](albireo::relay_settings& r) {
+                r.provider = "copilot";
+                r.model = "auto";
+                r.secret = github_token;
+            });
+            json question = json::object();
+            question["model"] = albireo::relay_model_id;
+            question["stream"] = true;
+            question["messages"] = json::parse_or_null("[{\"role\": \"user\", \"content\": \"Bonjour\"}]");
+            std::shared_ptr<answer> automatic, responses;
+            int s1 = 0, s2 = 0;
+            std::string c1, c2;
+            const bool auto_answered = ask(question, automatic, s1, c1);
+            std::string auto_model, auto_path, integration;
+            {
+                std::lock_guard<std::mutex> lock(copilot.m);
+                auto_model = copilot.model;
+                auto_path = copilot.path;
+                integration = copilot.integration;
+            }
+            set_relay([&](albireo::relay_settings& r) {
+                r.provider = "copilot";
+                r.model = "resp-only";
+                r.secret = github_token;
+            });
+            const bool responses_answered = ask(question, responses, s2, c2);
+            std::string responses_path;
+            {
+                std::lock_guard<std::mutex> lock(copilot.m);
+                responses_path = copilot.path;
+            }
+            check(auto_answered && automatic->content == "Bonjour Copilot" && automatic->error.empty()
+                && auto_model == "claude-test" && auto_path == "/copilot/chat/completions"
+                && integration == "copilot-developer-cli",
+                "Automatic sends a question to the default model of the account of GitHub Copilot, the token as "
+                "its bearer and the integration named (" + automatic->error + ")");
+            check(responses_answered && responses->content == "R\u00e9ponse" && responses_path == "/copilot/responses",
+                "a model of GitHub Copilot served by its responses alone goes there (" + responses->error + ")");
+            const json description = albireo::relay_description(hs.relay);
+            check(description["provider_name"].as_string() == "GitHub Copilot"
+                && description["model"].as_string() == "resp-only",
+                "the state of the relay names GitHub Copilot and its model");
+        }
         relay.stop();
         albireo::pseudalis_client::endpoint_for_tests("");
         // The state of Pseudalis names by a code why it is not reached, whether this computer holds it or not.
@@ -3103,6 +3431,8 @@ int main(int argc, char** argv)
         albireo::relay_origin_for_tests("chatgpt", "");
         albireo::relay_origin_for_tests("claude", "");
         albireo::relay_origin_for_tests("ollama", "");
+        albireo::relay_origin_for_tests("copilot", "");
+        albireo::relay_origin_for_tests("github", "");
         relay_server.stop();
         relay_listener.join();
     }

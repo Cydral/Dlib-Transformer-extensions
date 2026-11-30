@@ -244,13 +244,32 @@ namespace albireo
 
         /*!
             ensures
-                - Called after a pass of a few tokens that the device attended differed from
-                  the processor.  Returns true when the device launched the layers of these
-                  tokens as graphs (dlib::tt::gguf_launch_graphs), which it gives up for the
-                  model: the runtime then compares the same pass again; false when its
-                  launches already went one by one.
+                - Tells the pass that the passes to come are probes or measures of the runtime
+                  (true), then that they are over (false).  Such passes run as the answers
+                  do, and count in none of the measures the pass takes of its own tokens.
         !*/
-        virtual bool leave_launch_graphs() { return false; }
+        virtual void probing(bool on) { (void)on; }
+
+        /*!
+            ensures
+                - Returns true when the passes of a single token that the device attends
+                  multiply in whole numbers over activations rounded to 8 bits: their logits
+                  then lie farther from those of the processor than the rounding of floats
+                  alone leaves them.
+        !*/
+        virtual bool integer_tokens() const { return false; }
+
+        /*!
+            ensures
+                - Called after passes of a single token that the device attended differed from
+                  the processor.  The device gives up, for the model, one of the ways it
+                  computed them with, and returns true with left telling which, so that the
+                  runtime compares the same passes again: first its products in whole numbers
+                  over activations in 8 bits, then its launches replayed as graphs
+                  (dlib::tt::gguf_launch_graphs).  Returns false when its products already read
+                  floats and its launches went one by one.
+        !*/
+        virtual bool leave_token_option(std::string& left) { (void)left; return false; }
 
         /*!
             requires

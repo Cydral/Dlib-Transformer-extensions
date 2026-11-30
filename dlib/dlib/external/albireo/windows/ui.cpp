@@ -4,6 +4,7 @@
 #include "ui.h"
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -314,6 +315,35 @@ namespace ui
         return c;
     }
 
+    void set_tab_icons(HWND tabs, const std::vector<int>& icons, int size)
+    {
+        HIMAGELIST list = nullptr;
+        if (size > 0)
+        {
+            list = ImageList_Create(size, size, ILC_COLOR32 | ILC_MASK, static_cast<int>(icons.size()), 0);
+            for (const int resource : icons)
+            {
+                HICON h = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(resource),
+                    IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
+                // An icon that cannot load leaves its tab without one; the others keep their places.
+                ImageList_ReplaceIcon(list, -1, h ? h : LoadIconW(nullptr, IDI_APPLICATION));
+                if (h) DestroyIcon(h);
+            }
+        }
+        // The room around the icon and the label of a tab, in proportion to the icons.
+        if (size > 0) SendMessageW(tabs, TCM_SETPADDING, 0, MAKELPARAM(size * 3 / 4, size / 4));
+        HIMAGELIST old = reinterpret_cast<HIMAGELIST>(SendMessageW(tabs, TCM_SETIMAGELIST, 0,
+            reinterpret_cast<LPARAM>(list)));
+        for (size_t i = 0; i < icons.size(); ++i)
+        {
+            TCITEMW item = {};
+            item.mask = TCIF_IMAGE;
+            item.iImage = list ? static_cast<int>(i) : -1;
+            SendMessageW(tabs, TCM_SETITEMW, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&item));
+        }
+        if (old) ImageList_Destroy(old);
+    }
+
     HWND icon(HWND parent, int resource, int size, int id)
     {
         HWND c = create(parent, L"STATIC", L"", SS_ICON | SS_CENTERIMAGE, id);
@@ -442,6 +472,29 @@ namespace ui
     void open_url(const std::wstring& target)
     {
         ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    bool copy_text(HWND owner, const std::wstring& text)
+    {
+        if (!OpenClipboard(owner)) return false;
+        EmptyClipboard();
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        bool done = false;
+        if (memory)
+        {
+            void* p = GlobalLock(memory);
+            if (p)
+            {
+                std::memcpy(p, text.c_str(), bytes);
+                GlobalUnlock(memory);
+                // The clipboard owns the memory once it takes it.
+                done = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+            }
+            if (!done) GlobalFree(memory);
+        }
+        CloseClipboard();
+        return done;
     }
 
     std::wstring choose_folder(HWND owner, const std::wstring& initial)

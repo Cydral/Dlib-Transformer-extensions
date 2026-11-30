@@ -42,6 +42,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 
 #include "../common/engine_api.h"
 #include "../common/log.h"
@@ -912,33 +913,65 @@ namespace albireo
             return true;
         }
 
+        // Whether a text is a client of an application of GitHub: letters, digits, dots, hyphens and underscores.
+        bool github_client(const json& v)
+        {
+            if (!v.is_string() || v.as_string().size() > 64) return false;
+            for (const char c : v.as_string())
+                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_') return false;
+            return true;
+        }
+
         /*
             Checks the members of the relay (relay_settings) that a change gives: the secret and the
-            user go in the headers of the requests, where no control character may lie.
+            user go in the headers of the requests, where no control character may lie.  The
+            member "profiles" gives the profiles of other providers, each checked as the members
+            of a profile at the top (outer false).
         */
-        bool validate_relay(const json& r, std::string& error)
+        bool validate_relay(const json& r, std::string& error, bool outer = true, const std::string& prefix = "relay.")
         {
-            static const char* const keys[] = { "enabled", "provider", "url", "model", "auth", "user", "secret",
-                "context", "max_output", "images", "reasoning", "pseudonymize", "tags", "keep_substitutes" };
+            static const char* const keys[] = { "url", "model", "auth", "user", "secret", "context", "max_output",
+                "images", "reasoning", "client_id", "enabled", "provider", "pseudonymize", "tags", "keep_substitutes",
+                "profiles" };
+            // The members of a profile come first in keys, those of the relay itself after them.
+            const size_t profile_keys = 10, all_keys = sizeof(keys) / sizeof(keys[0]);
             if (!r.is_object())
             {
-                error = "relay must be an object";
+                error = prefix.substr(0, prefix.size() - 1) + " must be an object";
                 return false;
             }
             for (const auto& kv : r.items())
-                if (std::find_if(std::begin(keys), std::end(keys), [&](const char* k) { return kv.first == k; })
-                    == std::end(keys))
+            {
+                const size_t at = static_cast<size_t>(std::find_if(std::begin(keys), std::end(keys),
+                    [&](const char* k) { return kv.first == k; }) - std::begin(keys));
+                if (at >= (outer ? all_keys : profile_keys))
                 {
-                    error = "the setting 'relay." + kv.first + "' does not exist";
+                    error = "the setting '" + prefix + kv.first + "' does not exist";
                     return false;
                 }
+            }
             auto fail = [&](const char* key) {
-                error = std::string("invalid value for relay.") + key;
+                error = "invalid value for " + prefix + key;
                 return false;
             };
             for (const char* key : { "enabled", "images", "reasoning", "pseudonymize", "tags", "keep_substitutes" })
                 if (r.contains(key) && !r[key].is_bool()) return fail(key);
             if (r.contains("provider") && !known_relay_provider(r["provider"].as_string())) return fail("provider");
+            if (r.contains("client_id") && !github_client(r["client_id"])) return fail("client_id");
+            if (r.contains("profiles"))
+            {
+                const json& profiles = r["profiles"];
+                if (!profiles.is_object()) return fail("profiles");
+                for (const auto& kv : profiles.items())
+                {
+                    if (!known_relay_provider(kv.first))
+                    {
+                        error = "the relay has no provider '" + kv.first + "'";
+                        return false;
+                    }
+                    if (!validate_relay(kv.second, error, false, prefix + "profiles." + kv.first + ".")) return false;
+                }
+            }
             const std::string auth = r["auth"].as_string();
             if (r.contains("auth") && auth != "key" && auth != "basic" && auth != "none") return fail("auth");
             if (r.contains("url") && !(plain_text(r["url"], 2048)
@@ -1691,6 +1724,37 @@ namespace albireo
                 return;
             }
             send_json(res, 200, s->relay().test(r));
+        });
+        /*
+            The sign-in to GitHub Copilot of the relay (relay_service::copilot_sign_in()), for the
+            administrator: its start, with the application of GitHub that the tray gives or the
+            one of the build, its state, which the tray asks for until it ends, and its end.  The
+            token goes to the settings alone.
+        */
+        srv.Post("/albireo/v1/relay/copilot/sign-in", [s, admin](const httplib::Request& req, httplib::Response& res) {
+            if (!admin(req, res)) return;
+            json body;
+            if (!parse_body(req, res, body)) return;
+            // Read through a const reference, which adds no member to the body.
+            const json& given = body;
+            const json& client = given["client_id"];
+            if (given.contains("client_id") && !github_client(client))
+            {
+                send_error(res, 400, "invalid_request_error", "invalid value for client_id");
+                return;
+            }
+            const json o = s->relay().copilot_sign_in(client.as_string());
+            send_json(res, o["ok"].as_bool(false) ? 202 : 200, o);
+        });
+        srv.Get("/albireo/v1/relay/copilot/sign-in", [s, admin](const httplib::Request& req, httplib::Response& res) {
+            if (!admin(req, res)) return;
+            send_json(res, 200, s->relay().copilot_sign_in_state());
+        });
+        srv.Delete("/albireo/v1/relay/copilot/sign-in", [s, admin](const httplib::Request& req,
+                                                                    httplib::Response& res) {
+            if (!admin(req, res)) return;
+            s->relay().copilot_cancel_sign_in();
+            send_json(res, 200, ok_result(true));
         });
 
         // The catalog is fetched in the background; its state is in /albireo/v1/models.

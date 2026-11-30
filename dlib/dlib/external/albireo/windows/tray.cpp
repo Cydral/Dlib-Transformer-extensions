@@ -63,7 +63,7 @@ namespace albireo
         {
             CMD_OPEN = 100, CMD_MODELS, CMD_HOST, CMD_ACCEL_AUTO, CMD_ACCEL_NONE, CMD_MEASURE, CMD_CHECK_UPDATES,
             CMD_INSTALL_UPDATE, CMD_RESTART, CMD_START_SERVICE, CMD_STOP_SERVICE, CMD_DOCS, CMD_ABOUT, CMD_QUIT,
-            CMD_ACCEL_CHOICE = 300
+            CMD_UPDATE_WHY, CMD_ACCEL_CHOICE = 300
         };
 
         enum action_tag { ACT_SETTINGS = 1, ACT_MEASURE, ACT_CHECK, ACT_APPLY_UPDATE, ACT_RESTART };
@@ -232,6 +232,15 @@ namespace albireo
             const std::string code = up["code"].as_string();
             if (!code.empty() && has_text("err_" + code)) return error_text(up);
             return tr("notify_update_error", { { "e", up["error"].as_string() } });
+        }
+
+        // The error of the updates in a few words, for the menu, whose entry shows the whole text.
+        std::wstring update_error_label(const json& up)
+        {
+            const std::string code = up["code"].as_string();
+            if (code == "update_download") return tr("tray_update_unreachable");
+            if (code == "update_not_published") return tr("tray_update_unpublished");
+            return tr("tray_update_failed");
         }
 
         /*
@@ -731,13 +740,9 @@ namespace albireo
             const bool offline = status["offline"].as_bool(false);
             AppendMenuW(m, MF_STRING | (on && !offline ? 0 : MF_GRAYED), CMD_CHECK_UPDATES, tr("tray_updates").c_str());
             const json& up = status["updates"];
+            // The error of the last check or of the last download, in a few words under the command.
             if (on && up["state"].as_string() == "error")
-            {
-                // The error of the last check or of the last download, under the command.
-                std::wstring why = update_error_text(up);
-                if (why.size() > 160) why = why.substr(0, 159) + L"…";
-                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, menu_label(why).c_str());
-            }
+                AppendMenuW(m, MF_STRING, CMD_UPDATE_WHY, menu_label(update_error_label(up)).c_str());
             if (on && up["state"].as_string() == "ready")
                 AppendMenuW(m, MF_STRING, CMD_INSTALL_UPDATE,
                     tr("tray_install_update", { { "v", up["latest"].as_string() } }).c_str());
@@ -777,6 +782,16 @@ namespace albireo
             case CMD_MEASURE: post_action("/albireo/v1/engines/benchmark", ACT_MEASURE, 3600); break;
             case CMD_CHECK_UPDATES: post_action("/albireo/v1/updates/check", ACT_CHECK, 30); break;
             case CMD_INSTALL_UPDATE: post_action("/albireo/v1/updates/apply", ACT_APPLY_UPDATE, 30); break;
+            case CMD_UPDATE_WHY:
+            {
+                // The whole text of the error the menu named, and what comes next.
+                const json& status = tray.status;
+                const json& up = status["updates"];
+                if (up["state"].as_string() == "error")
+                    ui::message(tray.hwnd, update_error_text(up) + L"\n\n" + tr("tray_update_later"),
+                        MB_OK | MB_ICONINFORMATION);
+                break;
+            }
             case CMD_RESTART: post_action("/albireo/v1/restart", ACT_RESTART, 30); break;
             case CMD_START_SERVICE: run_service_command(L"/service start"); break;
             case CMD_STOP_SERVICE:

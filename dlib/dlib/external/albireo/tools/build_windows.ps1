@@ -60,6 +60,11 @@
     9.12 start at Turing (GTX 16 and RTX series), which a warning repeats at the end.
     -Jobs bounds the number of compilations run at once, for a machine with little memory.
 
+    The environment variable ALBIREO_GITHUB_CLIENT_ID names the client of the OAuth
+    application of GitHub, its device flow turned on, through which the relay of the programs
+    signs in to GitHub Copilot (host/relay.h); the tree keeps the one of its configuration
+    when the variable is absent, and without any, the page of the relay asks for it.
+
     The models that come with Albireo (resources/builtin_models.json) are downloaded once
     into the cache, %LOCALAPPDATA%\Albireo\build-cache or -ModelCache, about 6.8 GB with
     their converted files, then checked, converted and appended to the complete installer.
@@ -971,6 +976,9 @@ $dirs = ($extra | ForEach-Object { $_.Replace('\', '/') }) -join ';'
 $builtin = if ($NoBuiltinModels) { "OFF" } else { "ON" }
 $options = @("-DALBIREO_EXTRA_ENGINE_DIRS=$dirs", "-DALBIREO_TESTS=$testing", "-DALBIREO_BUILTIN_MODELS=$builtin")
 if ($ModelCache) { $options += "-DALBIREO_MODEL_CACHE=$($ModelCache.Replace('\', '/'))" }
+# The OAuth application of GitHub of the sign-in to GitHub Copilot, which the environment names; a tree keeps the
+# one of its configuration otherwise.
+if ($env:ALBIREO_GITHUB_CLIENT_ID) { $options += "-DALBIREO_GITHUB_CLIENT_ID=$env:ALBIREO_GITHUB_CLIENT_ID" }
 Invoke-Step "configuring the programs" (@("-S", $source, "-B", $main) + $generator + $options)
 Clear-Engines $main
 # The payload of the installer depends on the programs of this tree only: deleted, it is packed

@@ -289,6 +289,7 @@ namespace albireo
               rounding errors.
     !*/
     void qk_set_exact_products(bool on);
+    bool qk_exact_products();
 
     // Half and bfloat16 conversions used throughout the engine.
     float qk_half_to_float(uint16_t h);

@@ -350,6 +350,172 @@ namespace dlib
             }
 
             /*
+                The 8-bit forms of the n rows of cols values of x, one after the other in form
+                (gguf_blocks::quantized_floats()).  A warp takes a group of 32 values, a lane a
+                value: the lanes share the largest magnitude of the group, round their value by
+                its 127th, pack their whole numbers four to a word, and add them by halves of
+                the group.
+            */
+            __global__ void __launch_bounds__(32 * warps_per_block) gguf_quantize_rows_kernel(
+                const float* __restrict__ x,
+                int cols,
+                int n,
+                float* __restrict__ form
+            )
+            {
+                const int lane = threadIdx.x;
+                const int groups = cols / 32;
+                const long long group = static_cast<long long>(blockIdx.x) * warps_per_block + threadIdx.y;
+                if (group >= static_cast<long long>(n) * groups) return;
+                const int t = static_cast<int>(group / groups);
+                const int g = static_cast<int>(group - static_cast<long long>(t) * groups);
+                const float v = x[static_cast<size_t>(t) * cols + static_cast<size_t>(g) * 32 + lane];
+                const float a = fabsf(v);
+                // Written so that a value that is not a number fails the test.
+                const bool finite = __all_sync(0xffffffffu, a <= 3.4028234e38f) != 0;
+                float amax = a;
+                for (int offset = 16; offset > 0; offset >>= 1)
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+                const float inverse = amax > 0 ? 127.0f / amax : 0.0f;
+                const float scaled = v * inverse;
+                // Half a unit away from zero, then the whole part: the rounding of gguf_blocks::quantize_group().
+                int r = finite ? static_cast<int>(scaled < 0 ? scaled - 0.5f : scaled + 0.5f) : 0;
+                r = r > 127 ? 127 : (r < -127 ? -127 : r);
+                int word = (r & 255) << (8 * (lane & 3));
+                word |= __shfl_xor_sync(0xffffffffu, word, 1);
+                word |= __shfl_xor_sync(0xffffffffu, word, 2);
+                int low = lane < 16 ? r : 0;
+                int high = lane < 16 ? 0 : r;
+                for (int offset = 16; offset > 0; offset >>= 1)
+                {
+                    low += __shfl_xor_sync(0xffffffffu, low, offset);
+                    high += __shfl_xor_sync(0xffffffffu, high, offset);
+                }
+                float* row = form + static_cast<size_t>(t) * gguf_blocks::quantized_floats(cols);
+                if ((lane & 3) == 0) reinterpret_cast<int*>(row)[g * 8 + (lane >> 2)] = word;
+                if (lane == 0)
+                {
+                    const float d = finite ? amax / 127.0f : CUDART_NAN_F;
+                    float* scales = row + cols / 4;
+                    scales[g] = d;
+                    scales[groups + 2 * g] = d * static_cast<float>(low);
+                    scales[groups + 2 * g + 1] = d * static_cast<float>(high);
+                }
+            }
+
+            /*
+                The products of gguf_matvec_kernel with a single row of activations, read in its
+                8-bit form (gguf_blocks::quantized_floats()): y[r] = sum over i of W[r][i] * d * q[i],
+                d and q being the scale and the whole number of column i in form.  A warp computes
+                a row, lane l the products of the groups l, l + 32, ... of the row, in whole
+                numbers (gguf_blocks::group_product()), and the warp adds the sums of its lanes.
+                The form holds a quarter of the bytes of the floats it stands for, which every
+                warp reads where they lie.  set and PAIR as for gguf_matvec_kernel.
+            */
+            template <int TYPE, bool PAIR>
+            __global__ void __launch_bounds__(32 * warps_per_block) gguf_matvec_q8_kernel(
+                matvec_set set,
+                size_t row_bytes,
+                int cols,
+                const float* __restrict__ form
+            )
+            {
+                const int lane = threadIdx.x;
+                int part = 0;
+                int block = blockIdx.x;
+                if (!PAIR && block >= set.blocks[0])
+                {
+                    block -= set.blocks[0];
+                    part = 1;
+                    if (block >= set.blocks[1])
+                    {
+                        block -= set.blocks[1];
+                        part = 2;
+                    }
+                }
+                const int rows = set.rows[part];
+                const int row = block * warps_per_block + threadIdx.y;
+                if (row >= rows) return;
+                const uint8_t* wr = set.w[part] + static_cast<size_t>(row) * row_bytes;
+                const uint8_t* wr2 = set.w[PAIR ? 1 : part] + static_cast<size_t>(row) * row_bytes;
+                const int groups = cols / 32;
+                float acc = 0, acc2 = 0;
+                for (int g = lane; g < groups; g += 32)
+                {
+                    acc += gguf_blocks::group_product<TYPE>(wr, g, form, cols);
+                    if (PAIR) acc2 += gguf_blocks::group_product<TYPE>(wr2, g, form, cols);
+                }
+                if (PAIR)
+                {
+                    // The expression of silu_multiply_kernel, so that both ways give the same values.
+                    const float g = warp_sum(acc);
+                    const float u = warp_sum(acc2);
+                    if (lane == 0) set.y[0][row] = g / (1.0f + expf(-g)) * u;
+                    return;
+                }
+                const float s = warp_sum(acc);
+                const float* b = set.b[part];
+                if (lane == 0) set.y[part][row] = b ? s + b[row] : s;
+            }
+
+            /*
+                gguf_matvec_q8_kernel for the matrices in Q4_K and Q6_K: a warp computes a row, one
+                super-block at a time, whose bytes its lanes read in a few contiguous accesses
+                (gguf_blocks::lane_integer_products()), each lane with the whole numbers of its
+                values in the form.  The warp adds the shares of its lanes.
+            */
+            template <int TYPE, bool PAIR>
+            __global__ void __launch_bounds__(32 * warps_per_block) gguf_matvec_q8_k_kernel(
+                matvec_set set,
+                size_t row_bytes,
+                int cols,
+                const float* __restrict__ form
+            )
+            {
+                const int lane = threadIdx.x;
+                int part = 0;
+                int block = blockIdx.x;
+                if (!PAIR && block >= set.blocks[0])
+                {
+                    block -= set.blocks[0];
+                    part = 1;
+                    if (block >= set.blocks[1])
+                    {
+                        block -= set.blocks[1];
+                        part = 2;
+                    }
+                }
+                const int rows = set.rows[part];
+                const int row = block * warps_per_block + threadIdx.y;
+                if (row >= rows) return;
+                const uint8_t* wr = set.w[part] + static_cast<size_t>(row) * row_bytes;
+                const uint8_t* wr2 = set.w[PAIR ? 1 : part] + static_cast<size_t>(row) * row_bytes;
+                const size_t block_bytes = TYPE == gguf_blocks::q4_K ? 144 : 210;
+                const int supers = cols / 256;
+                float acc = 0, acc2 = 0;
+#pragma unroll 2
+                for (int s = 0; s < supers; ++s)
+                {
+                    acc += gguf_blocks::lane_integer_products<TYPE>(wr + static_cast<size_t>(s) * block_bytes, s, form,
+                        cols, lane);
+                    if (PAIR)
+                        acc2 += gguf_blocks::lane_integer_products<TYPE>(wr2 + static_cast<size_t>(s) * block_bytes, s,
+                            form, cols, lane);
+                }
+                if (PAIR)
+                {
+                    // The expression of silu_multiply_kernel, so that both ways give the same values.
+                    const float g = warp_sum(acc);
+                    const float u = warp_sum(acc2);
+                    if (lane == 0) set.y[0][row] = g / (1.0f + expf(-g)) * u;
+                    return;
+                }
+                const float s = warp_sum(acc);
+                const float* b = set.b[part];
+                if (lane == 0) set.y[part][row] = b ? s + b[row] : s;
+            }
+
+            /*
                 dst[r * cols + i] = W[first + r][i], for r < count and i < cols: a thread decodes
                 one group of 32 values at a time, and writes them four at a time when dst starts
                 on 16 bytes.
@@ -563,6 +729,92 @@ namespace dlib
                 with_format(type, [&](auto format) {
                     gguf_matvec_kernel<decltype(format)::value, N, PAIR><<<blocks, threads, 0, next_launch()>>>(set,
                         row_bytes, cols, x, n, aligned);
+                });
+            }
+
+            /*
+                Calls f with std::integral_constant<int, type> for a format whose products have an
+                integer version (gguf_blocks::integer_format()).
+            */
+            template <typename F>
+            void with_integer_format(int type, F&& f)
+            {
+                switch (type)
+                {
+                case gguf_blocks::q4_0: f(std::integral_constant<int, gguf_blocks::q4_0>()); break;
+                case gguf_blocks::q4_1: f(std::integral_constant<int, gguf_blocks::q4_1>()); break;
+                case gguf_blocks::q5_0: f(std::integral_constant<int, gguf_blocks::q5_0>()); break;
+                case gguf_blocks::q5_1: f(std::integral_constant<int, gguf_blocks::q5_1>()); break;
+                case gguf_blocks::q8_0: f(std::integral_constant<int, gguf_blocks::q8_0>()); break;
+                case gguf_blocks::q4_K: f(std::integral_constant<int, gguf_blocks::q4_K>()); break;
+                case gguf_blocks::q5_K: f(std::integral_constant<int, gguf_blocks::q5_K>()); break;
+                case gguf_blocks::q6_K: f(std::integral_constant<int, gguf_blocks::q6_K>()); break;
+                default: DLIB_CASSERT(false, "no integer products for the GGUF weight format " << type);
+                }
+            }
+
+            /*
+                Whether the products of the count matrices of set with one row of activations go
+                through the integer kernels: a format that has them, and matrices that start on 4
+                bytes, where the kernels read their words.
+            */
+            inline bool integer_launch(int type, const matvec_set& set, int count)
+            {
+                if (!gguf_blocks::integer_format(type)) return false;
+                for (int p = 0; p < count; ++p)
+                    if (reinterpret_cast<uintptr_t>(set.w[p]) % 4 != 0) return false;
+                return true;
+            }
+
+            // The integer kernel of a format: the one of the super-blocks for Q4_K and Q6_K (true).
+            template <int TYPE, bool PAIR>
+            void launch_q8_kernel(std::true_type, dim3 blocks, dim3 threads, const matvec_set& set, size_t row_bytes,
+                int cols, const float* form)
+            {
+                gguf_matvec_q8_k_kernel<TYPE, PAIR><<<blocks, threads, 0, next_launch()>>>(set, row_bytes, cols, form);
+            }
+
+            template <int TYPE, bool PAIR>
+            void launch_q8_kernel(std::false_type, dim3 blocks, dim3 threads, const matvec_set& set, size_t row_bytes,
+                int cols, const float* form)
+            {
+                gguf_matvec_q8_kernel<TYPE, PAIR><<<blocks, threads, 0, next_launch()>>>(set, row_bytes, cols, form);
+            }
+
+            /*
+                launch_matvec() for the single row of activations whose 8-bit form is form
+                (gguf_quantize_rows()), through the integer kernels: integer_launch() is true.
+            */
+            template <bool PAIR>
+            void launch_matvec_q8(
+                int type,
+                matvec_set set,
+                int count,
+                size_t row_bytes,
+                int cols,
+                const float* form
+            )
+            {
+                const dim3 threads(32, warps_per_block);
+                int total = 0;
+                for (int p = 0; p < matvec_parts; ++p)
+                {
+                    if (p >= count)
+                    {
+                        set.w[p] = nullptr;
+                        set.y[p] = nullptr;
+                        set.b[p] = nullptr;
+                        set.rows[p] = 0;
+                    }
+                    set.blocks[p] = PAIR ? 0 : matvec_blocks(set.rows[p]);
+                    total += set.blocks[p];
+                }
+                if (PAIR) total = matvec_blocks(set.rows[0]);
+                const dim3 blocks(total);
+                with_integer_format(type, [&](auto format) {
+                    constexpr int TYPE = decltype(format)::value;
+                    launch_q8_kernel<TYPE, PAIR>(std::integral_constant<bool, TYPE == gguf_blocks::q4_K
+                        || TYPE == gguf_blocks::q6_K>(), blocks, threads, set, row_bytes, cols, form);
                 });
             }
 
@@ -1617,7 +1869,8 @@ namespace dlib
             int type,
             long rows,
             long cols,
-            size_t row_bytes
+            size_t row_bytes,
+            const tensor* quantized
         )
         {
             DLIB_CASSERT(gguf_blocks::known_format(type) && rows > 0 && cols > 0);
@@ -1632,7 +1885,28 @@ namespace dlib
             if (n == 0) return;
             tensor* dests[1] = { &dest };
             const tensor* matrices[1] = { &weights };
-            gguf_matvec_group(dests, src, matrices, 1, type, &rows, cols, row_bytes, nullptr);
+            gguf_matvec_group(dests, src, matrices, 1, type, &rows, cols, row_bytes, nullptr, quantized);
+        }
+
+        void gguf_quantize_rows (
+            tensor& dest,
+            const tensor& src,
+            long cols
+        )
+        {
+            DLIB_CASSERT(cols > 0 && cols % 32 == 0 && static_cast<long long>(cols) <= std::numeric_limits<int>::max());
+            DLIB_CASSERT(src.size() % static_cast<size_t>(cols) == 0 && !is_same_object(dest, src));
+            const size_t n = src.size() / static_cast<size_t>(cols);
+            DLIB_CASSERT(dest.size() >= n * gguf_blocks::quantized_floats(cols));
+            DLIB_CASSERT(n * static_cast<size_t>(cols / 32) <= static_cast<size_t>(std::numeric_limits<int>::max()));
+            if (n == 0) return;
+            const size_t warps = n * static_cast<size_t>(cols / 32);
+            const dim3 threads(32, warps_per_block);
+            const dim3 blocks(static_cast<unsigned int>((warps + warps_per_block - 1) / warps_per_block));
+            const float* x = src.device();
+            gguf_quantize_rows_kernel<<<blocks, threads, 0, next_launch()>>>(x, static_cast<int>(cols),
+                static_cast<int>(n), dest.device());
+            CHECK_CUDA(cudaGetLastError());
         }
 
         void gguf_matvec_group (
@@ -1644,7 +1918,8 @@ namespace dlib
             const long* rows,
             long cols,
             size_t row_bytes,
-            const tensor* const* biases
+            const tensor* const* biases,
+            const tensor* quantized
         )
         {
             DLIB_CASSERT(count >= 1 && count <= matvec_parts && dests && weights && rows);
@@ -1662,9 +1937,11 @@ namespace dlib
                 DLIB_CASSERT(weights[p]->size() * sizeof(float) >= static_cast<size_t>(rows[p]) * row_bytes);
                 for (int q = 0; q < p; ++q) DLIB_CASSERT(!is_same_object(*dests[p], *dests[q]));
                 DLIB_CASSERT(!biases || !biases[p] || biases[p]->size() == static_cast<size_t>(rows[p]));
+                DLIB_CASSERT(!quantized || !is_same_object(*dests[p], *quantized));
             }
+            DLIB_CASSERT(!quantized
+                || quantized->size() >= static_cast<size_t>(n) * gguf_blocks::quantized_floats(cols));
             if (n == 0) return;
-            const float* x = src.device();
             matvec_set set = {};
             float* y[matvec_parts] = {};
             for (int p = 0; p < count; ++p)
@@ -1674,6 +1951,14 @@ namespace dlib
                 set.rows[p] = static_cast<int>(rows[p]);
                 y[p] = dests[p]->device_write_only();
             }
+            if (quantized && n == 1 && integer_launch(type, set, count))
+            {
+                for (int p = 0; p < count; ++p) set.y[p] = y[p];
+                launch_matvec_q8<false>(type, set, count, row_bytes, static_cast<int>(cols), quantized->device());
+                CHECK_CUDA(cudaGetLastError());
+                return;
+            }
+            const float* x = src.device();
             for (long t0 = 0; t0 < n; t0 += max_matvec_rows)
             {
                 const int k = static_cast<int>(std::min<long>(max_matvec_rows, n - t0));
@@ -1694,7 +1979,8 @@ namespace dlib
             int type,
             long rows,
             long cols,
-            size_t row_bytes
+            size_t row_bytes,
+            const tensor* quantized
         )
         {
             DLIB_CASSERT(gguf_blocks::known_format(type) && rows > 0 && cols > 0);
@@ -1704,6 +1990,8 @@ namespace dlib
             DLIB_CASSERT(src.size() % static_cast<size_t>(cols) == 0);
             DLIB_CASSERT(dest.size() == src.size() / static_cast<size_t>(cols) * static_cast<size_t>(rows)
                 && work.size() == dest.size());
+            DLIB_CASSERT(!quantized || (!is_same_object(dest, *quantized) && quantized->size()
+                >= src.size() / static_cast<size_t>(cols) * gguf_blocks::quantized_floats(cols)));
             DLIB_CASSERT(!is_same_object(dest, src) && !is_same_object(work, src) && !is_same_object(dest, work));
             DLIB_CASSERT(!is_same_object(dest, gate_weights) && !is_same_object(dest, up_weights)
                 && !is_same_object(work, gate_weights) && !is_same_object(work, up_weights));
@@ -1713,8 +2001,8 @@ namespace dlib
             if (src.size() != static_cast<size_t>(cols))
             {
                 // More rows than the paired kernels take: the two products, then their gate.
-                gguf_matvec(dest, src, gate_weights, type, rows, cols, row_bytes);
-                gguf_matvec(work, src, up_weights, type, rows, cols, row_bytes);
+                gguf_matvec(dest, src, gate_weights, type, rows, cols, row_bytes, nullptr);
+                gguf_matvec(work, src, up_weights, type, rows, cols, row_bytes, nullptr);
                 silu_multiply(dest, work);
                 return;
             }
@@ -1722,6 +2010,13 @@ namespace dlib
             set.w[0] = reinterpret_cast<const uint8_t*>(gate_weights.device());
             set.w[1] = reinterpret_cast<const uint8_t*>(up_weights.device());
             set.rows[0] = set.rows[1] = static_cast<int>(rows);
+            if (quantized && integer_launch(type, set, 2))
+            {
+                set.y[0] = dest.device_write_only();
+                launch_matvec_q8<true>(type, set, 2, row_bytes, static_cast<int>(cols), quantized->device());
+                CHECK_CUDA(cudaGetLastError());
+                return;
+            }
             const float* x = src.device();
             set.y[0] = dest.device_write_only();
             launch_matvec<1, true>(type, set, 2, row_bytes, static_cast<int>(cols), x, 1);

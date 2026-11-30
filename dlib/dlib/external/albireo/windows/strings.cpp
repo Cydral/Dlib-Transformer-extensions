@@ -64,6 +64,23 @@ namespace albireo
             { "tray_install_update", { "Install version {v} and restart", "Installer la version {v} et redémarrer",
                 "Version {v} installieren und neu starten", "Installa la versione {v} e riavvia",
                 "Instalar la versión {v} y reiniciar" } },
+            { "tray_update_unreachable", { "Update website unreachable…", "Site des mises à jour injoignable…",
+                "Update-Website nicht erreichbar…", "Sito degli aggiornamenti irraggiungibile…",
+                "Sitio de actualizaciones inaccesible…" } },
+            { "tray_update_unpublished", { "Update not online yet…", "Mise à jour pas encore en ligne…",
+                "Update noch nicht online…", "Aggiornamento non ancora online…", "Actualización aún no publicada…" } },
+            { "tray_update_failed", { "Update failed…", "Échec de la mise à jour…", "Update fehlgeschlagen…",
+                "Aggiornamento non riuscito…", "La actualización falló…" } },
+            { "tray_update_later", { "Albireo checks again by itself, sooner when the website could not be reached. "
+                "\"Check for updates\" tries again at once.",
+                "Albireo vérifie de nouveau de lui-même, plus tôt quand le site n'a pas pu être joint. "
+                "« Rechercher des mises à jour » réessaie tout de suite.",
+                "Albireo prüft von selbst erneut, früher, wenn die Website nicht erreichbar war. "
+                "„Nach Updates suchen“ versucht es sofort erneut.",
+                "Albireo ricontrolla da solo, prima se il sito non era raggiungibile. "
+                "«Cerca aggiornamenti» riprova subito.",
+                "Albireo vuelve a comprobarlo por sí mismo, antes si no se pudo acceder al sitio. "
+                "«Buscar actualizaciones» lo intenta de nuevo al instante." } },
             { "tray_service", { "Service management", "Gestion du service", "Dienstverwaltung",
                 "Gestione del servizio", "Gestión del servicio" } },
             { "tray_restart", { "Restart", "Redémarrer", "Neu starten", "Riavvia", "Reiniciar" } },
@@ -215,6 +232,66 @@ namespace albireo
                 "Ollama (nube)" } },
             { "relay_provider_claude", { "Claude (Anthropic)", "Claude (Anthropic)", "Claude (Anthropic)",
                 "Claude (Anthropic)", "Claude (Anthropic)" } },
+            { "relay_provider_copilot", { "GitHub Copilot", "GitHub Copilot", "GitHub Copilot", "GitHub Copilot",
+                "GitHub Copilot" } },
+            // GitHub Copilot: its account, its sign-in through GitHub, its token and its models.
+            { "relay_copilot_account", { "GitHub account", "Compte GitHub", "GitHub-Konto", "Account GitHub",
+                "Cuenta de GitHub" } },
+            { "relay_copilot_signed_in", { "Signed in as {u}", "Connecté en tant que {u}", "Angemeldet als {u}",
+                "Accesso effettuato come {u}", "Sesión iniciada como {u}" } },
+            { "relay_copilot_token_only", { "A token is given", "Un jeton est fourni", "Ein Token ist angegeben",
+                "È fornito un token", "Se ha indicado un token" } },
+            { "relay_copilot_signed_out", { "Not signed in", "Non connecté", "Nicht angemeldet",
+                "Accesso non effettuato", "Sin sesión iniciada" } },
+            { "relay_copilot_client", { "GitHub application (client ID)", "Application GitHub (client ID)",
+                "GitHub-Anwendung (Client-ID)", "Applicazione GitHub (client ID)",
+                "Aplicación de GitHub (client ID)" } },
+            { "relay_copilot_token", { "Token (instead of signing in)", "Jeton (à la place de la connexion)",
+                "Token (statt der Anmeldung)", "Token (al posto dell'accesso)",
+                "Token (en lugar de iniciar sesión)" } },
+            { "relay_copilot_auto", { "Automatic (the default model of the account)",
+                "Automatique (le modèle par défaut du compte)", "Automatisch (das Standardmodell des Kontos)",
+                "Automatico (il modello predefinito dell'account)",
+                "Automático (el modelo predeterminado de la cuenta)" } },
+            { "relay_copilot_note", { "The requests count against the Copilot plan of the account, at the rate GitHub "
+                "sets for each model.",
+                "Les requêtes sont décomptées sur l'abonnement Copilot du compte, au taux que GitHub fixe pour chaque "
+                "modèle.",
+                "Die Anfragen werden auf das Copilot-Abonnement des Kontos angerechnet, zu dem Satz, den GitHub für "
+                "jedes Modell festlegt.",
+                "Le richieste sono conteggiate sull'abbonamento Copilot dell'account, alla tariffa che GitHub "
+                "stabilisce per ogni modello.",
+                "Las solicitudes se descuentan del plan de Copilot de la cuenta, a la tarifa que GitHub fija para cada "
+                "modelo." } },
+            { "relay_copilot_starting", { "Asking GitHub for a code…", "Demande d'un code à GitHub…",
+                "GitHub wird um einen Code gebeten…", "Richiesta di un codice a GitHub…",
+                "Solicitando un código a GitHub…" } },
+            { "relay_copilot_code", { "Type the code {c} on the page of GitHub that opened in the browser ({u}); the "
+                "code is in the clipboard.",
+                "Saisissez le code {c} sur la page de GitHub ouverte dans le navigateur ({u}) ; le code est dans le "
+                "presse-papiers.",
+                "Geben Sie den Code {c} auf der GitHub-Seite ein, die sich im Browser geöffnet hat ({u}); der Code "
+                "ist in der Zwischenablage.",
+                "Digitate il codice {c} nella pagina di GitHub aperta nel browser ({u}); il codice è negli appunti.",
+                "Escriba el código {c} en la página de GitHub abierta en el navegador ({u}); el código está en el "
+                "portapapeles." } },
+            { "relay_copilot_waiting", { "Waiting for the code {c} on GitHub ({m} min left)…",
+                "En attente du code {c} sur GitHub (encore {m} min)…",
+                "Warten auf den Code {c} bei GitHub (noch {m} Min.)…",
+                "In attesa del codice {c} su GitHub (ancora {m} min)…",
+                "Esperando el código {c} en GitHub (quedan {m} min)…" } },
+            { "relay_copilot_done", { "Signed in to GitHub Copilot as {u}.",
+                "Connecté à GitHub Copilot en tant que {u}.",
+                "Bei GitHub Copilot angemeldet als {u}.", "Accesso a GitHub Copilot effettuato come {u}.",
+                "Sesión iniciada en GitHub Copilot como {u}." } },
+            { "relay_copilot_done_anonymous", { "Signed in to GitHub Copilot.", "Connecté à GitHub Copilot.",
+                "Bei GitHub Copilot angemeldet.", "Accesso a GitHub Copilot effettuato.",
+                "Sesión iniciada en GitHub Copilot." } },
+            { "relay_copilot_out", { "Signed out of GitHub Copilot: the token is deleted.",
+                "Déconnecté de GitHub Copilot : le jeton est supprimé.",
+                "Von GitHub Copilot abgemeldet: Das Token ist gelöscht.",
+                "Disconnesso da GitHub Copilot: il token è eliminato.",
+                "Sesión cerrada en GitHub Copilot: el token se ha eliminado." } },
             { "relay_url", { "Address of the interface", "Adresse de l'interface", "Adresse der Schnittstelle",
                 "Indirizzo dell'interfaccia", "Dirección de la interfaz" } },
             { "relay_auth", { "Authentication", "Authentification", "Authentifizierung", "Autenticazione",
@@ -286,15 +363,15 @@ namespace albireo
                 "Inviare i tag dei valori (altrimenti solo i loro sostituti)",
                 "Enviar las etiquetas de los valores (si no, solo sus sustitutos)" } },
             { "relay_offline_note", { "Offline mode: only an engine of this computer or of the local network stays "
-                "within reach; ChatGPT, Claude and Ollama need the Internet.",
+                "within reach; ChatGPT, Claude, Ollama and GitHub Copilot need the Internet.",
                 "Mode hors ligne : seul un moteur de cet ordinateur ou du réseau local reste joignable ; ChatGPT, "
-                "Claude et Ollama demandent l'accès à Internet.",
+                "Claude, Ollama et GitHub Copilot demandent l'accès à Internet.",
                 "Offlinemodus: Nur eine Engine dieses Computers oder des lokalen Netzwerks bleibt erreichbar; "
-                "ChatGPT, Claude und Ollama benötigen das Internet.",
+                "ChatGPT, Claude, Ollama und GitHub Copilot benötigen das Internet.",
                 "Modalità offline: resta raggiungibile solo un motore di questo computer o della rete locale; "
-                "ChatGPT, Claude e Ollama richiedono Internet.",
-                "Modo sin conexión: solo sigue accesible un motor de este equipo o de la red local; ChatGPT, Claude y "
-                "Ollama necesitan Internet." } },
+                "ChatGPT, Claude, Ollama e GitHub Copilot richiedono Internet.",
+                "Modo sin conexión: solo sigue accesible un motor de este equipo o de la red local; ChatGPT, Claude, "
+                "Ollama y GitHub Copilot necesitan Internet." } },
             { "relay_keep", { "Leave the substitutes in the answers, to check what leaves this computer",
                 "Laisser les substituts dans les réponses, pour vérifier ce qui quitte cet ordinateur",
                 "Ersatzwerte in den Antworten belassen, um zu prüfen, was diesen Computer verlässt",
@@ -357,6 +434,12 @@ namespace albireo
                 "respuestas." } },
             { "btn_test", { "Test", "Tester", "Testen", "Prova", "Probar" } },
             { "btn_save", { "Save", "Enregistrer", "Speichern", "Salva", "Guardar" } },
+            { "btn_refresh_relay", { "Refresh", "Actualiser", "Aktualisieren", "Aggiorna", "Actualizar" } },
+            { "btn_sign_in", { "Sign in with GitHub…", "Se connecter avec GitHub…", "Mit GitHub anmelden…",
+                "Accedi con GitHub…", "Iniciar sesión con GitHub…" } },
+            { "btn_cancel_sign_in", { "Cancel the sign-in", "Annuler la connexion", "Anmeldung abbrechen",
+                "Annulla l'accesso", "Cancelar el inicio de sesión" } },
+            { "btn_sign_out", { "Sign out", "Se déconnecter", "Abmelden", "Esci", "Cerrar sesión" } },
             { "relay_testing", { "The engine is being asked…", "Le moteur est interrogé…", "Die Engine wird abgefragt…",
                 "Il motore viene interrogato…", "Se consulta el motor…" } },
             { "relay_test_ok", { "The engine answers: {n} models.", "Le moteur répond : {n} modèles.",
@@ -517,6 +600,58 @@ namespace albireo
                 "Die Adresse antwortet ohne die Modellliste einer OpenAI-Schnittstelle.",
                 "L'indirizzo risponde senza l'elenco dei modelli di un'interfaccia OpenAI.",
                 "La dirección responde sin la lista de modelos de una interfaz de OpenAI." } },
+            { "err_copilot_no_application", { "No GitHub application is given for the sign-in: type the client ID of "
+                "an OAuth application of GitHub whose device flow is turned on, or a token.",
+                "Aucune application GitHub n'est indiquée pour la connexion : saisissez le client ID d'une application "
+                "OAuth de GitHub dont le flux d'appareil est activé, ou un jeton.",
+                "Für die Anmeldung ist keine GitHub-Anwendung angegeben: Geben Sie die Client-ID einer "
+                "OAuth-Anwendung von GitHub mit aktiviertem Gerätefluss oder ein Token ein.",
+                "Nessuna applicazione GitHub è indicata per l'accesso: inserite il client ID di un'applicazione OAuth "
+                "di GitHub con il flusso dispositivo attivo, oppure un token.",
+                "No se indica ninguna aplicación de GitHub para iniciar sesión: escriba el client ID de una "
+                "aplicación OAuth de GitHub con el flujo de dispositivo activado, o un token." } },
+            { "err_copilot_device_flow", { "The device flow of the GitHub application is turned off: turn on Enable "
+                "Device Flow in its settings on GitHub.",
+                "Le flux d'appareil de l'application GitHub est désactivé : cochez Enable Device Flow dans ses "
+                "réglages sur GitHub.",
+                "Der Gerätefluss der GitHub-Anwendung ist deaktiviert: Aktivieren Sie Enable Device Flow in ihren "
+                "Einstellungen auf GitHub.",
+                "Il flusso dispositivo dell'applicazione GitHub è disattivato: attivate Enable Device Flow nelle sue "
+                "impostazioni su GitHub.",
+                "El flujo de dispositivo de la aplicación de GitHub está desactivado: active Enable Device Flow en su "
+                "configuración en GitHub." } },
+            { "err_copilot_application", { "GitHub does not know this application: check its client ID.",
+                "GitHub ne connaît pas cette application : vérifiez son client ID.",
+                "GitHub kennt diese Anwendung nicht: Prüfen Sie ihre Client-ID.",
+                "GitHub non conosce questa applicazione: verificate il suo client ID.",
+                "GitHub no conoce esta aplicación: compruebe su client ID." } },
+            { "err_copilot_sign_in_refused", { "GitHub refused the sign-in.", "GitHub a refusé la connexion.",
+                "GitHub hat die Anmeldung abgelehnt.", "GitHub ha rifiutato l'accesso.",
+                "GitHub rechazó el inicio de sesión." } },
+            { "err_copilot_expired", { "The code expired before it was typed on GitHub: sign in again.",
+                "Le code a expiré avant sa saisie sur GitHub : reconnectez-vous.",
+                "Der Code ist abgelaufen, bevor er bei GitHub eingegeben wurde: Melden Sie sich erneut an.",
+                "Il codice è scaduto prima di essere digitato su GitHub: accedete di nuovo.",
+                "El código caducó antes de escribirse en GitHub: vuelva a iniciar sesión." } },
+            { "err_copilot_denied", { "The access was refused on GitHub.", "L'accès a été refusé sur GitHub.",
+                "Der Zugriff wurde bei GitHub abgelehnt.", "L'accesso è stato rifiutato su GitHub.",
+                "El acceso se rechazó en GitHub." } },
+            { "err_copilot_store", { "The settings could not keep the token.",
+                "Les réglages n'ont pas pu conserver le jeton.", "Die Einstellungen konnten das Token nicht speichern.",
+                "Le impostazioni non hanno potuto conservare il token.",
+                "La configuración no pudo guardar el token." } },
+            { "err_copilot_sign_in_failed", { "The sign-in failed.", "La connexion a échoué.",
+                "Die Anmeldung ist fehlgeschlagen.", "L'accesso non è riuscito.", "El inicio de sesión falló." } },
+            { "err_copilot_signed_out", { "GitHub Copilot is not signed in: sign in with GitHub or type a token.",
+                "GitHub Copilot n'est pas connecté : connectez-vous avec GitHub ou saisissez un jeton.",
+                "GitHub Copilot ist nicht angemeldet: Melden Sie sich mit GitHub an oder geben Sie ein Token ein.",
+                "GitHub Copilot non è connesso: accedete con GitHub o inserite un token.",
+                "GitHub Copilot no tiene sesión iniciada: inicie sesión con GitHub o escriba un token." } },
+            { "err_copilot_no_model", { "The GitHub Copilot account lists no chat model.",
+                "Le compte GitHub Copilot ne propose aucun modèle de discussion.",
+                "Das GitHub-Copilot-Konto bietet kein Chatmodell an.",
+                "L'account GitHub Copilot non offre alcun modello di chat.",
+                "La cuenta de GitHub Copilot no ofrece ningún modelo de chat." } },
             { "err_proxy_password", { "The masked password of the proxy applies to its saved address and user only: "
                 "type the password again.", "Le mot de passe masqué du proxy ne vaut que pour l'adresse et "
                 "l'utilisateur enregistrés : saisissez à nouveau le mot de passe.", "Das maskierte Kennwort des "

@@ -51,6 +51,9 @@ async def main():
         await icon(page, os.path.join(WEB, 'albireo-icon.svg'), os.path.join(OUT, 'albireo.ico'), app_sizes)
         for name in ('tray', 'tray-busy', 'tray-off', 'tray-update'):
             await icon(page, os.path.join(ART, name + '.svg'), os.path.join(OUT, name + '.ico'), tray_sizes)
+        # The icons of the tabs of the window of the models.
+        for name in ('tab-models', 'tab-relay'):
+            await icon(page, os.path.join(ART, name + '.svg'), os.path.join(OUT, name + '.ico'), tray_sizes)
         # Images of the installer and of the windows, at twice their size at 96 DPI.
         (await render(page, os.path.join(ART, 'setup-side.svg'), 480, 1040)).save(os.path.join(OUT, 'setup-side.png'))
         (await render(page, os.path.join(WEB, 'about.svg'), 1440, 440)).save(os.path.join(OUT, 'about.png'))

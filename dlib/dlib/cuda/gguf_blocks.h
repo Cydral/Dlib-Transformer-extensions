@@ -509,6 +509,425 @@ namespace dlib
             if (TYPE == q4_K) impl::q4_k_lane<N>(p, x, stride, n, lane, acc);
             else impl::q6_k_lane<N>(p, x, stride, n, lane, acc);
         }
+
+        /*!
+            The 8-bit form of a row of cols activations, which the integer products read in
+            place of its floats (tt::gguf_quantize_rows(), tt::gguf_matvec_group()).  Each
+            group of 32 consecutive values has a scale d, the largest magnitude of the group
+            divided by 127, and each value x becomes the whole number round(x / d), between
+            -127 and 127.  A group thus keeps its values within half a 127th of its largest
+            one.  The form of a row takes quantized_floats(cols) floats, which only store its
+            bytes: the cols whole numbers, one byte each, then the scale of each of the cols/32
+            groups, then, for each group, the sum of the whole numbers of its first 16 values
+            and the sum of those of its last 16, each multiplied by the scale of the group.
+            A group with a value that is not a finite number takes a scale that is not a
+            number, which its products then are.
+        !*/
+        DLIB_GGUF_HD size_t quantized_floats(long cols)
+        {
+            return static_cast<size_t>(cols) / 4 + 3 * (static_cast<size_t>(cols) / 32);
+        }
+
+        /*!
+            ensures
+                - Returns true when the products of a matrix in the format type have an integer
+                  version, which reads the 8-bit form of a row of activations: every quantized
+                  format but IQ4_NL.  The floating formats and IQ4_NL keep their products in
+                  floats.
+        !*/
+        DLIB_GGUF_HD bool integer_format(int type)
+        {
+            switch (type)
+            {
+            case q4_0: case q4_1: case q5_0: case q5_1: case q8_0:
+            case q4_K: case q5_K: case q6_K:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        /*!
+            requires
+                - x points to the 32 values of a group
+                - q points to room for 32 bytes
+            ensures
+                - Writes to q the whole numbers of the group and returns its scale; s0 and s1
+                  receive the sums of the whole numbers of its first and last 16 values.
+        !*/
+        inline float quantize_group(const float* x, int8_t* q, int& s0, int& s1)
+        {
+            float amax = 0;
+            bool finite = true;
+            for (int i = 0; i < 32; ++i)
+            {
+                const float a = x[i] < 0 ? -x[i] : x[i];
+                // Written so that a value that is not a number fails the test.
+                if (!(a <= 3.4028234e38f)) finite = false;
+                if (a > amax) amax = a;
+            }
+            s0 = s1 = 0;
+            if (!finite)
+            {
+                for (int i = 0; i < 32; ++i) q[i] = 0;
+                return bits_to_float(0x7FC00000u);
+            }
+            const float inverse = amax > 0 ? 127.0f / amax : 0.0f;
+            for (int i = 0; i < 32; ++i)
+            {
+                const float v = x[i] * inverse;
+                // Half a unit away from zero, then the whole part: the rounding of the device kernel.
+                const int r = static_cast<int>(v < 0 ? v - 0.5f : v + 0.5f);
+                q[i] = static_cast<int8_t>(r > 127 ? 127 : (r < -127 ? -127 : r));
+                (i < 16 ? s0 : s1) += q[i];
+            }
+            return amax / 127.0f;
+        }
+
+        // The 32-bit word at p: four bytes on the processor, one load on a device, where p lies on 4 bytes.
+        DLIB_GGUF_HD uint32_t word_on_4(const uint8_t* p)
+        {
+#if defined(__CUDA_ARCH__)
+            return *reinterpret_cast<const uint32_t*>(p);
+#else
+            return read_u32(p);
+#endif
+        }
+
+        // The 32-bit word at p: four bytes on the processor, two loads on a device, where p lies on 2 bytes.
+        DLIB_GGUF_HD uint32_t word_on_2(const uint8_t* p)
+        {
+#if defined(__CUDA_ARCH__)
+            const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+            return static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
+#else
+            return read_u32(p);
+#endif
+        }
+
+        // The whole numbers word i of the 8-bit form of a row, whose bytes start at a.
+        DLIB_GGUF_HD int32_t quantized_word(const float* a, long i)
+        {
+#if defined(__CUDA_ARCH__)
+            return reinterpret_cast<const int32_t*>(a)[i];
+#else
+            int32_t w;
+            std::memcpy(&w, reinterpret_cast<const uint8_t*>(a) + 4 * i, sizeof(w));
+            return w;
+#endif
+        }
+
+        /*
+            c plus the sum of the products of the four bytes of w with the four bytes of a, all
+            signed: one instruction of the devices that have it (compute capability 6.1).
+        */
+        DLIB_GGUF_HD int add_byte_products(uint32_t w, int32_t a, int c)
+        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+            return __dp4a(static_cast<int>(w), a, c);
+#else
+            DLIB_GGUF_UNROLL
+            for (int i = 0; i < 4; ++i)
+                c += static_cast<int>(static_cast<int8_t>(w >> (8 * i)))
+                    * static_cast<int>(static_cast<int8_t>(a >> (8 * i)));
+            return c;
+#endif
+        }
+
+        // Bit i of b, for i < 4, as the lowest bit of byte i.
+        DLIB_GGUF_HD uint32_t bits_to_bytes(uint32_t b)
+        {
+            return ((b & 15u) * 0x00204081u) & 0x01010101u;
+        }
+
+        /*!
+            requires
+                - integer_format(TYPE) == true
+                - row points to the bytes of a row in the format TYPE, on 4 bytes on a device
+                - g < the number of values of the row / 32
+                - form points to the 8-bit form of the activations of the row (quantized_floats()),
+                  of cols values
+            ensures
+                - Returns the product of group g of the row with group g of the activations of
+                  form: the sum over i < 32 of the value i of the group times d * q[i], d and q
+                  being the scale and the whole numbers of the group in form.  The products of
+                  the bytes are taken in whole numbers, four at a time, the scales of the
+                  weights and of the activations once per group.
+        !*/
+        template <int TYPE>
+        DLIB_GGUF_HD float group_product(const uint8_t* row, long g, const float* form, long cols);
+
+        namespace impl
+        {
+            // What group g of form holds: its eight words, its scale and its two sums.
+            struct quantized_group
+            {
+                int32_t a[8];
+                float d, s0, s1;
+            };
+
+            DLIB_GGUF_HD quantized_group group_of(const float* form, long g, long cols)
+            {
+                quantized_group x;
+                DLIB_GGUF_UNROLL
+                for (int k = 0; k < 8; ++k) x.a[k] = quantized_word(form, 8 * g + k);
+                const float* scales = form + cols / 4;
+                x.d = scales[g];
+                x.s0 = scales[cols / 32 + 2 * g];
+                x.s1 = scales[cols / 32 + 2 * g + 1];
+                return x;
+            }
+
+            // The sum of the products of the 16 low nibbles of the words w, then of their 16 high ones.
+            DLIB_GGUF_HD int nibble_products(const uint32_t* w, const quantized_group& x)
+            {
+                int s = 0;
+                DLIB_GGUF_UNROLL
+                for (int k = 0; k < 4; ++k)
+                {
+                    s = add_byte_products(w[k] & 0x0F0F0F0Fu, x.a[k], s);
+                    s = add_byte_products((w[k] >> 4) & 0x0F0F0F0Fu, x.a[4 + k], s);
+                }
+                return s;
+            }
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q8_0>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + g * 34;
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            int s = 0;
+            DLIB_GGUF_UNROLL
+            for (int k = 0; k < 8; ++k) s = add_byte_products(word_on_2(p + 2 + 4 * k), x.a[k], s);
+            return read_half(p) * x.d * static_cast<float>(s);
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q4_0>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + g * 18;
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            uint32_t w[4];
+            DLIB_GGUF_UNROLL
+            for (int k = 0; k < 4; ++k) w[k] = word_on_2(p + 2 + 4 * k);
+            // A value is d * (q - 8).
+            return read_half(p) * (x.d * static_cast<float>(impl::nibble_products(w, x)) - 8.0f * (x.s0 + x.s1));
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q4_1>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + g * 20;
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            uint32_t w[4];
+            DLIB_GGUF_UNROLL
+            for (int k = 0; k < 4; ++k) w[k] = word_on_4(p + 4 + 4 * k);
+            // A value is d * q + m.
+            return read_half(p) * x.d * static_cast<float>(impl::nibble_products(w, x))
+                + read_half(p + 2) * (x.s0 + x.s1);
+        }
+
+        namespace impl
+        {
+            /*
+                The products of a group of 5-bit values: the nibbles of the 16 bytes at qs, the
+                low ones first, with their fifth bits in the word high, bit i for value i.
+            */
+            template <bool ON_4>
+            DLIB_GGUF_HD int five_bit_products(const uint8_t* qs, uint32_t high, const quantized_group& x)
+            {
+                int s = 0;
+                DLIB_GGUF_UNROLL
+                for (int k = 0; k < 4; ++k)
+                {
+                    const uint32_t w = ON_4 ? word_on_4(qs + 4 * k) : word_on_2(qs + 4 * k);
+                    s = add_byte_products((w & 0x0F0F0F0Fu) | (bits_to_bytes(high >> (4 * k)) << 4), x.a[k], s);
+                    s = add_byte_products(((w >> 4) & 0x0F0F0F0Fu) | (bits_to_bytes(high >> (16 + 4 * k)) << 4),
+                        x.a[4 + k], s);
+                }
+                return s;
+            }
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q5_0>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + g * 22;
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            const int s = impl::five_bit_products<false>(p + 6, word_on_2(p + 2), x);
+            // A value is d * (q - 16).
+            return read_half(p) * (x.d * static_cast<float>(s) - 16.0f * (x.s0 + x.s1));
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q5_1>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + g * 24;
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            const int s = impl::five_bit_products<true>(p + 8, word_on_4(p + 4), x);
+            return read_half(p) * x.d * static_cast<float>(s) + read_half(p + 2) * (x.s0 + x.s1);
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q4_K>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + (g >> 3) * 144;
+            const int j = static_cast<int>(g & 7);
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            int sc, mn;
+            scale_min_k4(j, p + 4, sc, mn);
+            const uint8_t* qs = p + 16 + (j >> 1) * 32;
+            const int shift = (j & 1) * 4;
+            int s = 0;
+            DLIB_GGUF_UNROLL
+            for (int k = 0; k < 8; ++k)
+                s = add_byte_products((word_on_4(qs + 4 * k) >> shift) & 0x0F0F0F0Fu, x.a[k], s);
+            // A value is d * sc * q - dmin * mn.
+            return read_half(p) * static_cast<float>(sc) * x.d * static_cast<float>(s)
+                - read_half(p + 2) * static_cast<float>(mn) * (x.s0 + x.s1);
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q5_K>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + (g >> 3) * 176;
+            const int j = static_cast<int>(g & 7);
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            int sc, mn;
+            scale_min_k4(j, p + 4, sc, mn);
+            const uint8_t* qh = p + 16;
+            const uint8_t* qs = p + 48 + (j >> 1) * 32;
+            const int shift = (j & 1) * 4;
+            int s = 0;
+            DLIB_GGUF_UNROLL
+            for (int k = 0; k < 8; ++k)
+            {
+                const uint32_t fifth = ((word_on_4(qh + 4 * k) >> j) & 0x01010101u) << 4;
+                s = add_byte_products(((word_on_4(qs + 4 * k) >> shift) & 0x0F0F0F0Fu) | fifth, x.a[k], s);
+            }
+            return read_half(p) * static_cast<float>(sc) * x.d * static_cast<float>(s)
+                - read_half(p + 2) * static_cast<float>(mn) * (x.s0 + x.s1);
+        }
+
+        template <>
+        DLIB_GGUF_HD float group_product<q6_K>(const uint8_t* row, long g, const float* form, long cols)
+        {
+            const uint8_t* p = row + (g >> 3) * 210;
+            const int j = static_cast<int>(g & 7);
+            const int half = j >> 2;
+            const int k4 = j & 3;
+            const impl::quantized_group x = impl::group_of(form, g, cols);
+            const uint8_t* ql = p + half * 64 + (k4 & 1) * 32;
+            const uint8_t* qh = p + 128 + half * 32;
+            const uint8_t* sc = p + 192 + half * 8 + 2 * k4;
+            const int low_shift = (k4 >> 1) * 4;
+            const int high_shift = 2 * k4;
+            int s[2] = { 0, 0 };
+            DLIB_GGUF_UNROLL
+            for (int k = 0; k < 8; ++k)
+            {
+                const uint32_t w = ((word_on_2(ql + 4 * k) >> low_shift) & 0x0F0F0F0Fu)
+                    | (((word_on_2(qh + 4 * k) >> high_shift) & 0x03030303u) << 4);
+                s[k >> 2] = add_byte_products(w, x.a[k], s[k >> 2]);
+            }
+            // A value is d * sc * (q - 32), with one scale for each half of the group.
+            return read_half(p + 208) * (static_cast<float>(static_cast<int8_t>(sc[0]))
+                    * (x.d * static_cast<float>(s[0]) - 32.0f * x.s0)
+                + static_cast<float>(static_cast<int8_t>(sc[1])) * (x.d * static_cast<float>(s[1]) - 32.0f * x.s1));
+        }
+
+        /*!
+            requires
+                - TYPE == q4_K or TYPE == q6_K
+                - p points to super-block sb of a row in the format TYPE, on 4 bytes for q4_K and
+                  on 2 bytes for q6_K
+                - form points to the 8-bit form of a row of cols activations (quantized_floats())
+                - 0 <= lane < 32
+            ensures
+                - Returns the share of lane in the product of the super-block with the activations
+                  of form: the shares of the 32 lanes add up to the products of group_product()
+                  over the 8 groups of the super-block.  The lanes read the bytes of the super-block
+                  in a few contiguous accesses, as lane_products() does for floats: in Q4_K, lane
+                  l takes 4 values in each of the two sub-blocks of its 4 bytes of nibbles, in
+                  Q6_K 4 values in each half of the super-block, and multiplies them with their
+                  whole numbers four at a time.  The first lane of a sub-block of Q4_K adds its
+                  minimum, the first lane of each 16 values of Q6_K the offset of 32 of its values.
+        !*/
+        template <int TYPE>
+        DLIB_GGUF_HD float lane_integer_products(const uint8_t* p, long sb, const float* form, long cols, int lane);
+
+        template <>
+        DLIB_GGUF_HD float lane_integer_products<q4_K>(const uint8_t* p, long sb, const float* form, long cols,
+            int lane)
+        {
+            const int c = lane >> 3, k = lane & 7;
+            const uint32_t q = word_on_4(p + 16 + 4 * lane);
+            // The sub-block of the low nibbles of the lane, a group of the form; the high ones follow it.
+            const long g = 8 * sb + 2 * c;
+            const float* scales = form + cols / 4;
+            const float* sums = scales + cols / 32;
+            int sc_low, mn_low, sc_high, mn_high;
+            scale_min_k4(2 * c, p + 4, sc_low, mn_low);
+            scale_min_k4(2 * c + 1, p + 4, sc_high, mn_high);
+            const int low = add_byte_products(q & 0x0F0F0F0Fu, quantized_word(form, 8 * g + k), 0);
+            const int high = add_byte_products((q >> 4) & 0x0F0F0F0Fu, quantized_word(form, 8 * g + 8 + k), 0);
+            float s = read_half(p) * (static_cast<float>(sc_low) * scales[g] * static_cast<float>(low)
+                + static_cast<float>(sc_high) * scales[g + 1] * static_cast<float>(high));
+            // A value is d * sc * q - dmin * mn: the minimum once per sub-block.
+            if (k == 0)
+                s -= read_half(p + 2) * (static_cast<float>(mn_low) * (sums[2 * g] + sums[2 * g + 1])
+                    + static_cast<float>(mn_high) * (sums[2 * g + 2] + sums[2 * g + 3]));
+            return s;
+        }
+
+        template <>
+        DLIB_GGUF_HD float lane_integer_products<q6_K>(const uint8_t* p, long sb, const float* form, long cols,
+            int lane)
+        {
+            const int k4 = lane >> 3, k = lane & 7;
+            // The 16 values of the group, the first or the last, that hold the 4 values of the lane.
+            const int part = k >> 2;
+            const float* scales = form + cols / 4;
+            const float* sums = scales + cols / 32;
+            float s = 0;
+            DLIB_GGUF_UNROLL
+            for (int h = 0; h < 2; ++h)
+            {
+                const long g = 8 * sb + 4 * h + k4;
+                const uint32_t low = word_on_2(p + 64 * h + (k4 & 1) * 32 + 4 * k);
+                const uint32_t high = word_on_2(p + 128 + 32 * h + 4 * k);
+                const uint32_t w = ((low >> (4 * (k4 >> 1))) & 0x0F0F0F0Fu) | (((high >> (2 * k4)) & 0x03030303u) << 4);
+                float t = static_cast<float>(add_byte_products(w, quantized_word(form, 8 * g + k), 0)) * scales[g];
+                // A value is d * sc * (q - 32): the offset once per 16 values.
+                if ((k & 3) == 0) t -= 32.0f * sums[2 * g + part];
+                s += static_cast<float>(static_cast<int8_t>(p[192 + 8 * h + 2 * k4 + part])) * t;
+            }
+            return read_half(p + 208) * s;
+        }
+
+        /*!
+            requires
+                - integer_format(type) == true
+            ensures
+                - Returns group_product<type>(row, g, form, cols): the dispatch of the processor
+                  code.
+        !*/
+        inline float group_product(int type, const uint8_t* row, long g, const float* form, long cols)
+        {
+            switch (type)
+            {
+            case q4_0: return group_product<q4_0>(row, g, form, cols);
+            case q4_1: return group_product<q4_1>(row, g, form, cols);
+            case q5_0: return group_product<q5_0>(row, g, form, cols);
+            case q5_1: return group_product<q5_1>(row, g, form, cols);
+            case q8_0: return group_product<q8_0>(row, g, form, cols);
+            case q4_K: return group_product<q4_K>(row, g, form, cols);
+            case q5_K: return group_product<q5_K>(row, g, form, cols);
+            case q6_K: return group_product<q6_K>(row, g, form, cols);
+            default: return 0;
+            }
+        }
     }
 }
 

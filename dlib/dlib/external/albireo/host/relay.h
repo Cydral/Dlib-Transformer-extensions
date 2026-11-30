@@ -25,15 +25,27 @@
     web application, or any client of its interface, and the external engine, whose address
     and key the clients never see; the other models keep the engine of the computer.
 
-    Four providers are known: "openai", any engine of the interface of OpenAI (the base of its
+    Five providers are known: "openai", any engine of the interface of OpenAI (the base of its
     interface in the settings, a key, a user and a password, or nothing), "chatgpt", the
     interface of OpenAI itself (https://api.openai.com/v1/responses, a key), "claude", the
-    interface of Anthropic (https://api.anthropic.com/v1/messages, a key), and "ollama", the
-    cloud of Ollama (https://ollama.com/v1, interface of OpenAI, a key).  The models of the last
-    three are known with their context window, the tokens of their answers, their images and
-    their reasoning; those of an "openai" engine come from the settings.  The settings keep
-    what was given for each provider, its key included, while the relay points to another one
-    (relay_settings).
+    interface of Anthropic (https://api.anthropic.com/v1/messages, a key), "ollama", the cloud
+    of Ollama (https://ollama.com/v1, interface of OpenAI, a key), and "copilot", GitHub Copilot
+    (https://api.githubcopilot.com, or the base its sign-in gives, a token).  The models of
+    "chatgpt", "claude" and "ollama" are known with their context window, the tokens of their
+    answers, their images and their reasoning; those of an "openai" engine come from the
+    settings, and those of GitHub Copilot from the list of its account, each request going to
+    the interface the list names for its model: its chat completions, its responses or its
+    messages.  The settings keep what was given for each provider, its key included, while the
+    relay points to another one (relay_settings).
+
+    The token of GitHub Copilot comes from the sign-in of the user through the device flow of
+    GitHub (RFC 8628), with the application of GitHub of Albireo that ALBIREO_GITHUB_CLIENT_ID
+    names (common/version.h), or the one the settings give: the user types at github.com/login/
+    device the code the service obtained, and the service receives the token, which goes to the
+    settings, sealed with the other secrets of the relay.  A fine-grained token of GitHub with
+    the permission Copilot Requests, typed as a key, serves the same way.  Every request names
+    the integration of the command line of GitHub Copilot in its header Copilot-Integration-Id,
+    which the interface of GitHub Copilot asks of every request.
 
     With the pseudonymization, the texts of a request leave through Pseudalis (pseudonyms.h):
     each personal value is replaced by its substitute, or its tag, and the answer gets the
@@ -66,7 +78,10 @@ namespace albireo
         std::string default_effort;
     };
 
-    // The models that relay.cpp knows for a provider ("chatgpt", "claude", "ollama"), newest first; none for "openai".
+    /*
+        The models that relay.cpp knows for a provider ("chatgpt", "claude", "ollama"), newest first;
+        none for "openai" and "copilot", whose models come from the settings and from the account.
+    */
     std::vector<relay_model> known_relay_models(const std::string& provider);
 
     // Whether the models of a provider search the web themselves when a request asks for it: "claude" and "chatgpt".
@@ -81,7 +96,9 @@ namespace albireo
     /*!
         ensures
             - Gives in m the model that r names, with its traits: those relay.cpp knows for
-              "chatgpt", "claude" and "ollama", those of the settings for "openai".
+              "chatgpt", "claude" and "ollama", those of the settings for "openai", those of the
+              latest list of the account for "copilot", else those of the settings, its model
+              "auto" being the model that the account names by default once listed.
             - Returns false when r names no model, or a model its provider does not offer here.
     !*/
     bool relay_model_of(const relay_settings& r, relay_model& m);
@@ -138,8 +155,16 @@ namespace albireo
         */
         typedef std::function<bool(const std::string& data_url, const std::atomic<bool>& cancelled,
             std::string& description, std::string& error)> image_describer;
+        /*
+            Keeps the token of GitHub Copilot that a sign-in received, with its account, the base
+            of its interface and the application of GitHub it went through, in the profile of
+            the provider "copilot" of the settings: returns false when the settings cannot be
+            written.
+        */
+        typedef std::function<bool(const std::string& token, const std::string& account, const std::string& base,
+            const std::string& client)> token_sink;
 
-        relay_service(settings_source settings, image_describer describe);
+        relay_service(settings_source settings, image_describer describe, token_sink store_token = token_sink());
         ~relay_service();
         relay_service(const relay_service&) = delete;
         relay_service& operator=(const relay_service&) = delete;
@@ -183,6 +208,33 @@ namespace albireo
         !*/
         json test(const relay_settings& r);
 
+        /*!
+            ensures
+                - Starts the sign-in to GitHub Copilot through the device flow of GitHub, with
+                  the application of GitHub client, or the one of the build when client is
+                  empty: GitHub gives a code, which the user types at the address of the answer,
+                  {"ok": true, "user_code", "verification_uri", "expires_in"}, while the service
+                  asks GitHub for the token at the pace GitHub sets, until the user grants it,
+                  refuses it or the code expires (copilot_sign_in_state()).  The token granted
+                  goes to the settings with its account and the base of its interface
+                  (token_sink), never to an answer or a log.
+                - Returns {"ok": false, "error", "code"} when the sign-in cannot start: no
+                  application ("copilot_no_application"), the offline mode, GitHub out of
+                  reach, or an application that GitHub refuses or whose device flow is off.  A
+                  new sign-in ends the one in progress.
+        !*/
+        json copilot_sign_in(const std::string& client);
+
+        /*
+            The state of the sign-in: {"state"}, "idle" before any, "waiting" for the user with
+            "user_code", "verification_uri" and the seconds left ("expires_in"), "done" with the
+            account ("user"), "denied", "expired", or "failed" with "error" and "code".
+        */
+        json copilot_sign_in_state();
+
+        // Ends the sign-in in progress, whose state turns "idle".
+        void copilot_cancel_sign_in();
+
         // The state of the pseudonymization: {"found", "reason", "memory": {...}}.
         json pseudonymization_status();
 
@@ -193,7 +245,18 @@ namespace albireo
 
     private:
         struct job;
+        struct sign_in;
         void run(const std::shared_ptr<job>& j);
+        // Asks GitHub for the token of a sign-in until it ends; runs on the thread of the sign-in.
+        void sign_in_run(const std::shared_ptr<sign_in>& s);
+        /*
+            The model of a request to GitHub Copilot: the one of r, or the default one of the
+            account for "auto", with its traits and the interface that serves it (endpoint), from
+            the list of the account, asked again once older than copilot_list_seconds.  Returns
+            false with failure, {"error", "code"}, when the list cannot be had.
+        */
+        bool copilot_resolve(const relay_settings& r, bool offline, cancellable* control, relay_model& m,
+            std::string& endpoint, json& failure);
         /*
             The base of the interface of the provider of r: for "openai", the address typed, or
             the same with /v1 when only there a list of models answers, found once per address
@@ -209,6 +272,7 @@ namespace albireo
 
         settings_source settings_;
         image_describer describe_;
+        token_sink store_token_;
         pseudalis_client pseudalis_;
         pseudonym_memory memory_;
 
@@ -246,14 +310,20 @@ namespace albireo
         std::mutex descriptions_m_;
         std::list<std::pair<std::string, std::string>> descriptions_;
         static const size_t max_descriptions = 64;
+
+        // The sign-in to GitHub Copilot in progress or ended last, and the threads of the sign-ins.
+        std::mutex sign_in_m_;
+        std::shared_ptr<sign_in> sign_in_;
+        std::vector<std::shared_ptr<sign_in>> sign_ins_;
     };
 
     /*!
         Reserved for the tests (tests/test_host.cpp).  No setting and no route reaches it.
         ensures
-            - Sends the requests of the provider "chatgpt", "claude" or "ollama" to origin
-              ("http://127.0.0.1:port"), where a test server answers as the provider; an empty origin
-              gives them their address back.
+            - Sends the requests of the provider "chatgpt", "claude", "ollama" or "copilot" to
+              origin ("http://127.0.0.1:port"), where a test server answers as the provider, and
+              those of "github", the sign-in and the interface of GitHub, likewise; an empty
+              origin gives them their address back.
     !*/
     void relay_origin_for_tests(const std::string& provider, const std::string& origin);
 

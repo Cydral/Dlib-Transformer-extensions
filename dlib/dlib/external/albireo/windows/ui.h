@@ -66,6 +66,12 @@ namespace ui
     HWND combo(HWND parent, int id, bool editable = false);
     // A strip of tabs, the first one selected.
     HWND tabs(HWND parent, int id, const std::vector<std::wstring>& labels);
+    /*
+        Gives the tabs of a strip the icon resources icons, one per tab in their order, at size
+        pixels on a side, with room around each icon and label in proportion, after a change of
+        resolution too; size 0 frees the icons, which the strip does not free itself.
+    */
+    void set_tab_icons(HWND tabs, const std::vector<int>& icons, int size);
     // An icon of the resources of the program, size pixels on a side.
     HWND icon(HWND parent, int resource, int size, int id = 0);
     // Gives the icon control c the icon resource at size pixels, after a change of resolution; 0 frees it.
@@ -93,6 +99,9 @@ namespace ui
 
     // Opens an address or a folder with the program Windows associates with it.
     void open_url(const std::wstring& target);
+
+    // Puts a text in the clipboard; false when the clipboard cannot be opened.
+    bool copy_text(HWND owner, const std::wstring& text);
 
     // A folder chosen by the user, or an empty string.
     std::wstring choose_folder(HWND owner, const std::wstring& initial);

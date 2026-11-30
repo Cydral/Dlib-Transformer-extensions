@@ -14,8 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -675,6 +677,21 @@ namespace
             case gguf_blocks::q8_0:
                 for (long g = 0; g < cols / 32; ++g) half(row + g * 34);
                 break;
+            case gguf_blocks::q4_0:
+                for (long g = 0; g < cols / 32; ++g) half(row + g * 18);
+                break;
+            case gguf_blocks::q5_0:
+                for (long g = 0; g < cols / 32; ++g) half(row + g * 22);
+                break;
+            case gguf_blocks::q4_1:
+            case gguf_blocks::q5_1:
+                for (long g = 0; g < cols / 32; ++g)
+                {
+                    uint8_t* block = row + g * (type == gguf_blocks::q4_1 ? 20 : 24);
+                    half(block);
+                    half(block + 2);
+                }
+                break;
             case gguf_blocks::q4_K:
                 for (long b = 0; b < cols / 256; ++b)
                 {
@@ -1234,6 +1251,138 @@ namespace
         }
     }
 
+    /*
+        The integer products of a row of activations in its 8-bit form: the form against the one
+        the processor writes, the products against those the processor takes from the same form,
+        then against the products of the floats, which the rounding of the activations moves by a
+        small part of a row.
+    */
+    void test_integer_products()
+    {
+        dlib::rand rnd;
+        const int types[8] = { gguf_blocks::q4_0, gguf_blocks::q4_1, gguf_blocks::q5_0, gguf_blocks::q5_1,
+            gguf_blocks::q8_0, gguf_blocks::q4_K, gguf_blocks::q5_K, gguf_blocks::q6_K };
+        DLIB_TEST(!gguf_blocks::integer_format(gguf_blocks::f32) && !gguf_blocks::integer_format(gguf_blocks::f16)
+            && !gguf_blocks::integer_format(gguf_blocks::bf16) && !gguf_blocks::integer_format(gguf_blocks::iq4_nl));
+        for (int type : types)
+        {
+            DLIB_TEST(gguf_blocks::integer_format(type));
+            const bool k_quant = type == gguf_blocks::q4_K || type == gguf_blocks::q5_K || type == gguf_blocks::q6_K;
+            for (const long cols : { k_quant ? 1280L : 1056L, k_quant ? 256L : 32L })
+            {
+                const long rows[3] = { 19, 8, 5 };
+                const size_t row_bytes = gguf_blocks::row_bytes(type, cols);
+                const long groups = cols / 32;
+                const size_t form_floats = gguf_blocks::quantized_floats(cols);
+                resizable_tensor w[3], w_up;
+                for (int p = 0; p < 3; ++p) store_bytes(w[p], random_weight_rows(type, rows[p], cols, rnd));
+                store_bytes(w_up, random_weight_rows(type, rows[0], cols, rnd));
+                resizable_tensor x(1, cols);
+                for (float& v : x) v = rnd.get_random_gaussian();
+                // A group of zeros, which takes a scale of zero.
+                for (int i = 0; i < 32; ++i) x.host()[cols - 32 + i] = 0;
+
+                resizable_tensor form(1, static_cast<long>(form_floats)), form_host(1, static_cast<long>(form_floats));
+                tt::gguf_quantize_rows(form, x, cols);
+                cpu::gguf_quantize_rows(form_host, x, cols);
+                const int8_t* q = reinterpret_cast<const int8_t*>(form.host());
+                const int8_t* q_host = reinterpret_cast<const int8_t*>(form_host.host());
+                const float* scales = form.host() + cols / 4;
+                const float* scales_host = form_host.host() + cols / 4;
+                int apart = 0;
+                bool scaled = true, summed = true, bounded = true;
+                for (long g = 0; g < groups; ++g)
+                {
+                    int s0 = 0, s1 = 0;
+                    for (int i = 0; i < 32; ++i)
+                    {
+                        const int v = q[g * 32 + i];
+                        // A fused multiplication and addition may round a value at a half the other way.
+                        apart = std::max(apart, std::abs(v - q_host[g * 32 + i]));
+                        bounded = bounded && v >= -127 && v <= 127;
+                        (i < 16 ? s0 : s1) += v;
+                    }
+                    const float d = scales[g];
+                    scaled = scaled && std::abs(d - scales_host[g]) <= 1e-6f * scales_host[g];
+                    summed = summed && std::abs(scales[groups + 2 * g] - d * s0) <= 1e-5f * (1 + std::abs(d * s0))
+                        && std::abs(scales[groups + 2 * g + 1] - d * s1) <= 1e-5f * (1 + std::abs(d * s1));
+                }
+                DLIB_TEST_MSG(apart <= 1 && scaled && summed && bounded, "type " << type << ", " << cols
+                    << " columns: whole numbers " << apart << " apart");
+                DLIB_TEST(scales[groups - 1] == 0);
+
+                resizable_tensor alone[3], grouped[3], bias[3];
+                for (int p = 0; p < 3; ++p)
+                {
+                    alone[p].set_size(1, rows[p]);
+                    grouped[p].set_size(1, rows[p]);
+                    bias[p].set_size(1, rows[p]);
+                    for (float& v : bias[p]) v = rnd.get_random_gaussian();
+                    alone[p] = 1e30f;
+                    tt::gguf_matvec(alone[p], x, w[p], type, rows[p], cols, row_bytes, &form);
+                    // The same whole numbers on the processor, then the floats they stand for.
+                    resizable_tensor expected(1, rows[p]), exact(1, rows[p]);
+                    cpu::gguf_matvec_quantized(expected, form, w[p], type, rows[p], cols, row_bytes);
+                    cpu::gguf_matvec(exact, x, w[p], type, rows[p], cols, row_bytes);
+                    const float size = 1 + max(abs(mat(exact)));
+                    DLIB_TEST_MSG(max(abs(mat(alone[p]) - mat(expected))) <= 1e-5 * size, "type " << type << ", "
+                        << cols << " columns: " << max(abs(mat(alone[p]) - mat(expected))));
+                    DLIB_TEST_MSG(max(abs(mat(alone[p]) - mat(exact))) <= 0.05 * size, "type " << type << ", "
+                        << cols << " columns: " << max(abs(mat(alone[p]) - mat(exact))) << " of " << size);
+                }
+                for (int count = 1; count <= 3; ++count)
+                {
+                    tensor* dests[3] = { &grouped[0], &grouped[1], &grouped[2] };
+                    const tensor* weights[3] = { &w[0], &w[1], &w[2] };
+                    const tensor* biases[3] = { &bias[0], nullptr, &bias[2] };
+                    for (int p = 0; p < 3; ++p) grouped[p] = 1e30f;
+                    tt::gguf_matvec_group(dests, x, weights, count, type, rows, cols, row_bytes, biases, &form);
+                    for (int p = 0; p < count; ++p)
+                    {
+                        resizable_tensor expected(alone[p]);
+                        if (biases[p]) tt::add(1, expected, 1, bias[p]);
+                        const float size = 1 + max(abs(mat(expected)));
+                        DLIB_TEST_MSG(max(abs(mat(grouped[p]) - mat(expected))) <= 1e-6 * size, "type " << type
+                            << ", " << count << " matrices, matrix " << p);
+                    }
+                }
+                resizable_tensor gate(1, rows[0]), up(1, rows[0]), gated(1, rows[0]), work(1, rows[0]);
+                tt::gguf_matvec(gate, x, w[0], type, rows[0], cols, row_bytes, &form);
+                tt::gguf_matvec(up, x, w_up, type, rows[0], cols, row_bytes, &form);
+                tt::silu_multiply(gate, up);
+                gated = 1e30f;
+                work = 0;
+                tt::gguf_matvec_swiglu(gated, work, x, w[0], w_up, type, rows[0], cols, row_bytes, &form);
+                const float size = 1 + max(abs(mat(gate)));
+                DLIB_TEST_MSG(max(abs(mat(gated) - mat(gate))) < 1e-5 * size, "type " << type << ": "
+                    << max(abs(mat(gated) - mat(gate))));
+
+                // A value that is no finite number reaches every product of its row.
+                resizable_tensor bad(x);
+                bad.host()[3] = std::numeric_limits<float>::infinity();
+                tt::gguf_quantize_rows(form, bad, cols);
+                tt::gguf_matvec(alone[0], bad, w[0], type, rows[0], cols, row_bytes, &form);
+                bool none = true;
+                for (long r = 0; r < rows[0]; ++r) none = none && std::isnan(alone[0].host()[r]);
+                DLIB_TEST_MSG(none, "type " << type);
+
+                // Two rows: their forms follow each other, and their products read the floats.
+                resizable_tensor two(2, cols), forms(1, static_cast<long>(2 * form_floats)), out(2, rows[0]);
+                for (float& v : two) v = rnd.get_random_gaussian();
+                tt::gguf_quantize_rows(forms, two, cols);
+                resizable_tensor second(1, cols), second_form(1, static_cast<long>(form_floats));
+                std::memcpy(second.host(), two.host() + cols, sizeof(float) * static_cast<size_t>(cols));
+                tt::gguf_quantize_rows(second_form, second, cols);
+                DLIB_TEST(std::memcmp(second_form.host(), forms.host() + form_floats,
+                    sizeof(float) * form_floats) == 0);
+                resizable_tensor expected(2, rows[0]);
+                cpu::gguf_matvec(expected, two, w[0], type, rows[0], cols, row_bytes);
+                tt::gguf_matvec(out, two, w[0], type, rows[0], cols, row_bytes, &forms);
+                DLIB_TEST(max(abs(mat(out) - mat(expected))) < 1e-4 * (1 + max(abs(mat(expected)))));
+            }
+        }
+    }
+
     // tt::mamba3_step() over several tokens in one call against one call per token.
     void test_mamba3_step_tokens()
     {
@@ -1626,6 +1775,7 @@ namespace
             print_spinner();
             test_long_pass_operations();
             test_grouped_products();
+            test_integer_products();
             print_spinner();
             test_expert_operations();
             print_spinner();

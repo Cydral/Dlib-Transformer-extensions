@@ -1313,10 +1313,12 @@ namespace albireo
         of the logits of each token within tolerance, 0 when they differ, -1 when the keys and
         values or the device lack room for the probe.  The keys and values of the probe go into
         a pool of its own, in the given format, and the device attends the tokens itself when
-        attention is true and it takes the pass (attended).  detail describes the comparison.
+        attention is true and it takes the pass (attended).  With one_by_one, the device takes
+        the tokens in n passes of one token each, as a generation gives them, and attended tells
+        whether it attended them all.  detail describes the comparison.
     */
     int cpu_runtime::probe_layer_pass(long n, kv_format format, bool attention, double tolerance, bool& attended,
-        std::string& detail)
+        std::string& detail, bool one_by_one)
     {
         const long V = cfg_.vocab;
         const long B = kv_.block_positions();
@@ -1346,8 +1348,40 @@ namespace albireo
             } scope{ attention_allowed_ };
             attention_allowed_ = attention;
             attended_ = false;
-            if (!run(b, device, true)) return -1;
-            attended = attended_;
+            if (!one_by_one)
+            {
+                if (!run(b, device, true)) return -1;
+                attended = attended_;
+            }
+            else
+            {
+                /*
+                    Each pass continues the sequence by one token and gives its logits.  The
+                    processor computes the logits of a single token in whole numbers over
+                    activations rounded to 8 bits, which would move them by more than the
+                    tolerance of the probe: it multiplies floats while the probe lasts.
+                */
+                struct exact_products
+                {
+                    const bool before = qk_exact_products();
+                    exact_products() { qk_set_exact_products(true); }
+                    ~exact_products() { qk_set_exact_products(before); }
+                } exact;
+                forward_batch one;
+                one.tokens.resize(1);
+                one.segments.push_back({ seq, 0, 1 });
+                one.logit_rows.push_back(0);
+                std::vector<float> row;
+                attended = true;
+                for (long i = 0; i < n; ++i)
+                {
+                    one.tokens[0] = b.tokens[static_cast<size_t>(i)];
+                    attended_ = false;
+                    if (!run(one, row, true)) return -1;
+                    attended = attended && attended_;
+                    device.insert(device.end(), row.begin(), row.end());
+                }
+            }
         }
         // The truncation gives the blocks back.
         truncate_sequence(seq, 0);
@@ -1385,15 +1419,19 @@ namespace albireo
         }
         std::ostringstream o;
         o << "logits of " << n << " probe tokens" << (attended ? " attended by the device" : "")
+            << (one_by_one ? " one by one" : "")
             << (format == kv_format::q8 ? " with keys and values in 8 bits" : "") << " within " << worst * 100
             << "% of those of the processor" << (apart && worst <= tolerance ? ", some not numbers" : "") << ", "
             << same << " of " << n << " most likely tokens the same";
         detail = o.str();
         /*
             Two candidates whose logits are nearly equal may change places: one row in sixteen may
-            differ, one in eight with the looser tolerance of the keys and values in 8 bits.
+            differ, one in eight with the looser tolerance of the keys and values in 8 bits, one in
+            two with activations rounded to 8 bits in every product, on tokens drawn at random
+            whose candidates lie close to each other.
         */
-        const long misses = std::max<long>(1, tolerance > probe_tolerance ? n / 8 : n / 16);
+        const long misses = tolerance > q8_probe_tolerance ? n / 2
+            : std::max<long>(1, tolerance > probe_tolerance ? n / 8 : n / 16);
         return !apart && same >= n - misses ? 1 : 0;
     }
 
@@ -1424,22 +1462,35 @@ namespace albireo
     }
 
     /*
-        probe_layer_pass() for a pass that the device attends.  When the pass differs and the
-        device launched its layers as graphs (layer_pass::leave_launch_graphs()), the graphs may
-        be alone to differ: the device gives them up and the same pass is compared again, so that
-        the device keeps its attention with its launches one by one.
+        The passes of a single token that the device attends, which the generation makes and no
+        other probe runs: the tokens of a probe, one pass each, against the processor.  The
+        device computes them in the ways of its layer pass, with products in whole numbers over
+        activations in 8 bits and launches replayed as graphs when it has them, the first of
+        which leaves the logits within the looser tolerance of a rounding to 8 bits.  When the
+        tokens differ, the device gives up one of these ways and the same tokens are compared
+        again (layer_pass::leave_token_option()).  Returns 1 when the tokens agree, 0 when they
+        differ in every way, -1 without room for the probe; details receives the comparisons.
     */
-    int cpu_runtime::probe_attended_pass(long n, kv_format format, double tolerance, bool& attended,
-        std::string& detail)
+    int cpu_runtime::probe_token_passes(std::string& details)
     {
-        int outcome = probe_layer_pass(n, format, true, tolerance, attended, detail);
-        if (outcome == 0 && attended && layer_pass_->leave_launch_graphs())
+        const long first = probe_size();
+        std::string detail;
+        bool attended = false;
+        for (;;)
         {
-            const std::string differed = detail;
-            outcome = probe_layer_pass(n, format, true, tolerance, attended, detail);
-            detail = differed + ", the launches of the device going one by one again; " + detail;
+            const double tolerance = layer_pass_->integer_tokens() ? integer_probe_tolerance : probe_tolerance;
+            const int outcome = probe_layer_pass(first, kv_format::f16, true, tolerance, attended, detail, true);
+            if (outcome < 0) return outcome;
+            // Without room for its copies of the keys and values, the device attended none of them.
+            if (!attended) return 1;
+            std::string left;
+            if (outcome != 0 || !layer_pass_->leave_token_option(left))
+            {
+                details += detail;
+                return outcome;
+            }
+            details += detail + ", " + left + "; ";
         }
-        return outcome;
     }
 
     void cpu_runtime::check_layer_pass()
@@ -1450,13 +1501,19 @@ namespace albireo
         auto note = [&details](const std::string& d) { details += (details.empty() ? "" : "; ") + d; };
         std::string detail;
         bool attended = false;
+        // The passes below count in no measure the pass takes of its own tokens.
+        struct probes
+        {
+            cpu_runtime& rt;
+            explicit probes(cpu_runtime& r) : rt(r) { rt.layer_pass_->probing(true); }
+            ~probes() { if (rt.layer_pass_) rt.layer_pass_->probing(false); }
+        } probing(*this);
 
         // The passes of a few tokens, which the device attends itself when it can.
         bool attention = layer_pass_->attends() && first <= attention_tokens;
         // Without passes of a few tokens on the device, its attention would serve none.
         if (!attention) layer_pass_->allow_attention(false);
-        int outcome = attention ? probe_attended_pass(first, kv_format::f16, probe_tolerance, attended, detail)
-            : probe_layer_pass(first, kv_format::f16, false, probe_tolerance, attended, detail);
+        int outcome = probe_layer_pass(first, kv_format::f16, attention, probe_tolerance, attended, detail);
         if (outcome < 0) return;
         if (attention && !attended)
         {
@@ -1482,6 +1539,23 @@ namespace albireo
         {
             drop_layer_pass(details);
             return;
+        }
+        if (attention)
+        {
+            // The tokens of a generation, a pass each, in the ways the device computes them.
+            std::string tokens;
+            outcome = probe_token_passes(tokens);
+            if (outcome < 0) return;
+            if (outcome == 0)
+            {
+                note(tokens + ", the attention of the processor serving");
+                layer_pass_->allow_attention(false);
+                attention = false;
+            }
+            else if (!tokens.empty())
+            {
+                note(tokens);
+            }
         }
 
         /*
@@ -1549,7 +1623,7 @@ namespace albireo
 
         if (attention && kv_.format() == kv_format::q8)
         {
-            outcome = probe_attended_pass(first, kv_format::q8, q8_probe_tolerance, attended, detail);
+            outcome = probe_layer_pass(first, kv_format::q8, true, q8_probe_tolerance, attended, detail);
             if (outcome < 0) return;
             if (outcome == 0 || !attended)
             {
@@ -1620,17 +1694,30 @@ namespace albireo
         layer_pass_->allow_attention(true);
         std::string details, detail;
         bool attended = false;
-        int outcome = probe_attended_pass(first, kv_format::f16, probe_tolerance, attended, detail);
+        struct probes
+        {
+            cpu_runtime& rt;
+            explicit probes(cpu_runtime& r) : rt(r) { rt.layer_pass_->probing(true); }
+            ~probes() { if (rt.layer_pass_) rt.layer_pass_->probing(false); }
+        } probing(*this);
+        int outcome = probe_layer_pass(first, kv_format::f16, true, probe_tolerance, attended, detail);
+        if (outcome > 0 && attended)
+        {
+            // The tokens of a generation, a pass each, in the ways the device computes them.
+            details = detail;
+            detail.clear();
+            outcome = probe_token_passes(detail);
+        }
         if (outcome > 0 && attended && kv_.format() == kv_format::q8)
         {
-            details = detail;
-            outcome = probe_attended_pass(first, kv_format::q8, q8_probe_tolerance, attended, detail);
+            details += (detail.empty() ? "" : "; ") + detail;
+            outcome = probe_layer_pass(first, kv_format::q8, true, q8_probe_tolerance, attended, detail);
         }
         if (outcome > 0 && attended)
         {
             // allow_attention() lets the device attend every pass again: the longer ones stay as their probe left them.
             if (long_attention_differs_) layer_pass_->allow_long_attention(false);
-            details += (details.empty() ? "" : "; ") + detail;
+            if (!detail.empty()) details += (details.empty() ? "" : "; ") + detail;
             layer_pass_->report(true, details);
             return;
         }

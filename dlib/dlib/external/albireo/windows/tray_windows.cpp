@@ -374,6 +374,8 @@ namespace albireo
             }
             virtual void on_destroy() {}
             SIZE min_size{ 480, 360 };
+            // Styles the window adds to those of its kind, such as WS_CLIPCHILDREN.
+            DWORD extra_style = 0;
         };
 
         std::set<tool_window*> open_windows;
@@ -474,8 +476,8 @@ namespace albireo
                 RegisterClassExW(&wc);
                 registered = true;
             }
-            const DWORD style = resizable ? WS_OVERLAPPEDWINDOW
-                : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
+            const DWORD style = (resizable ? WS_OVERLAPPEDWINDOW
+                : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)) | extra_style;
             // Created hidden at its size for the resolution of the primary monitor, then
             // centered on the work area.
             const int dpi = static_cast<int>(ui::dpi_of(nullptr));
@@ -584,16 +586,19 @@ namespace albireo
             IDC_R_MODEL_LABEL, IDC_R_MODEL_LIST, IDC_R_MODEL_EDIT, IDC_R_TRAITS, IDC_R_CONTEXT_LABEL, IDC_R_CONTEXT,
             IDC_R_OUTPUT_LABEL, IDC_R_OUTPUT, IDC_R_IMAGES, IDC_R_REASONING, IDC_R_PRIVACY, IDC_R_PSEUDONYMIZE,
             IDC_R_TAGS, IDC_R_PSEUDALIS, IDC_R_TEST, IDC_R_SAVE, IDC_R_STATUS, IDC_R_KEEP, IDC_R_PSEUDALIS_ICON,
-            IDC_R_PSEUDALIS_ABOUT, IDC_R_OFFLINE
+            IDC_R_PSEUDALIS_ABOUT, IDC_R_OFFLINE, IDC_R_ACCOUNT_LABEL, IDC_R_ACCOUNT, IDC_R_SIGN_IN, IDC_R_SIGN_OUT,
+            IDC_R_CLIENT_LABEL, IDC_R_CLIENT, IDC_R_REFRESH
         };
         enum
         {
             R_LIST = 1, R_ACTION, R_VERIFY, R_IMPORT, R_UPLOAD_DONE, R_CATALOG, R_RELAY, R_RELAY_TEST, R_RELAY_SAVE,
-            R_RELAY_MODELS
+            R_RELAY_MODELS, R_RELAY_INFO, R_SIGN_IN, R_SIGN_IN_STATE, R_SIGN_OUT, R_SIGN_IN_CANCEL
         };
+        // The timers of the window of the models: its refresh every second, and the wait of a sign-in.
+        enum { T_REFRESH = 1, T_SIGN_IN = 2 };
         // The providers of the relay, in the order of the service (relay_providers of host/settings.h), and
         // its authentications, each in the order of its list.
-        const char* const relay_providers[4] = { "openai", "chatgpt", "claude", "ollama" };
+        const char* const relay_providers[5] = { "openai", "chatgpt", "claude", "ollama", "copilot" };
         const char* const relay_auths[3] = { "key", "basic", "none" };
 
         // The text of an edit field without the spaces around it, in UTF-8.
@@ -645,6 +650,9 @@ namespace albireo
                 HWND reasoning = nullptr, privacy = nullptr, pseudonymize = nullptr, tags = nullptr;
                 HWND pseudalis = nullptr, test = nullptr, save = nullptr, status = nullptr;
                 HWND keep = nullptr, pseudalis_icon = nullptr, pseudalis_about = nullptr, offline_note = nullptr;
+                // GitHub Copilot: its account with the buttons of its sign-in, and the application of GitHub.
+                HWND account_label = nullptr, account = nullptr, sign_in = nullptr, sign_out = nullptr;
+                HWND client_label = nullptr, client = nullptr, refresh = nullptr;
             } relay;
             // The providers and their models, the state of Pseudalis, and the relay of the settings.
             json relay_info, relay_saved;
@@ -661,16 +669,51 @@ namespace albireo
             // The fields whose models the latest listing asked for, and the number of that listing.
             std::string relay_list_key;
             long long relay_list_seq = 0;
+            /*
+                GitHub Copilot: the models of chat of its account as the latest listing gave them,
+                with their traits, the account of the token of the form, and whether a sign-in
+                waits for its code.
+            */
+            json copilot_models = json::array();
+            std::string copilot_user;
+            bool signing_in = false;
+            // The depth of the changes whose controls paint once at their end (batch()).
+            int batching = 0;
 
             // High enough for the longest page of the relay: offline, a user, an address in clear and the boxes.
-            models_window() { min_size = SIZE{ 760, 680 }; }
+            models_window()
+            {
+                min_size = SIZE{ 760, 680 };
+                // The controls paint over the window without the background painted below them first.
+                extra_style = WS_CLIPCHILDREN;
+            }
 
-            // The icon of Pseudalis, which its control does not free.
-            void on_destroy() override { ui::set_icon(relay.pseudalis_icon, IDI_PSEUDALIS, 0); }
+            // The icons of Pseudalis and of the tabs, which their controls do not free.
+            void on_destroy() override
+            {
+                ui::set_icon(relay.pseudalis_icon, IDI_PSEUDALIS, 0);
+                ui::set_tab_icons(tabs, { IDI_TAB_MODELS, IDI_TAB_RELAY }, 0);
+            }
+
+            /*
+                Runs a change that shows, hides or moves several controls, the window painted once
+                at its end rather than control by control; a change within another one paints at
+                the end of the outer one.
+            */
+            template <typename F>
+            void batch(F&& change)
+            {
+                if (batching++ == 0) SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
+                change();
+                if (--batching > 0) return;
+                SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
 
             void build() override
             {
                 tabs = add(ui::tabs(hwnd, IDC_TABS, { tr("tab_models"), tr("tab_relay") }));
+                ui::set_tab_icons(tabs, { IDI_TAB_MODELS, IDI_TAB_RELAY }, px(16));
                 intro = add(ui::label(hwnd, tr("models_intro"), IDC_INTRO, SS_LEFT), ui::font_kind::normal);
                 space = add(ui::label(hwnd, L"", IDC_SPACE, SS_RIGHT), ui::font_kind::note);
                 list = add(ui::listview(hwnd, IDC_LIST));
@@ -703,7 +746,7 @@ namespace albireo
                 close = add(ui::button(hwnd, tr("btn_close"), IDC_CLOSE));
                 show_progress(false);
                 build_relay();
-                SetTimer(hwnd, 1, 1000, nullptr);
+                SetTimer(hwnd, T_REFRESH, 1000, nullptr);
                 update_buttons();
                 load();
                 load_relay();
@@ -723,7 +766,9 @@ namespace albireo
                     relay.model_label, relay.model_list, relay.model_edit, relay.traits, relay.context_label,
                     relay.context, relay.output_label, relay.output, relay.images, relay.reasoning, relay.privacy,
                     relay.pseudonymize, relay.tags, relay.keep, relay.pseudalis_icon, relay.pseudalis,
-                    relay.pseudalis_about, relay.offline_note, relay.test, relay.save, relay.status };
+                    relay.pseudalis_about, relay.offline_note, relay.test, relay.save, relay.status,
+                    relay.account_label, relay.account, relay.sign_in, relay.sign_out, relay.client_label, relay.client,
+                    relay.refresh };
             }
 
             void show_progress(bool on)
@@ -735,15 +780,19 @@ namespace albireo
             void show_page(int p)
             {
                 page = p;
-                for (HWND c : model_controls()) ShowWindow(c, page == 0 ? SW_SHOW : SW_HIDE);
-                ShowWindow(progress, page == 0 && progress_wanted ? SW_SHOW : SW_HIDE);
-                // The controls of the relay show by its layout, which hides those its provider does not take.
-                if (page != 0) relay_update();
-                else
-                    for (HWND c : relay_controls()) ShowWindow(c, SW_HIDE);
-                RECT rc;
-                GetClientRect(hwnd, &rc);
-                layout(rc.right, rc.bottom);
+                batch([this]() {
+                    for (HWND c : model_controls()) ShowWindow(c, page == 0 ? SW_SHOW : SW_HIDE);
+                    ShowWindow(progress, page == 0 && progress_wanted ? SW_SHOW : SW_HIDE);
+                    // The controls of the relay show by its layout, which hides those its provider does not take.
+                    if (page != 0) relay_update();
+                    else
+                        for (HWND c : relay_controls()) ShowWindow(c, SW_HIDE);
+                    RECT rc;
+                    GetClientRect(hwnd, &rc);
+                    layout(rc.right, rc.bottom);
+                });
+                // The page of the relay shows the state of the service as it is now: Pseudalis, the offline mode.
+                if (page == 1) load_relay_info();
             }
 
             void build_relay()
@@ -787,21 +836,43 @@ namespace albireo
                 relay.pseudalis = add(ui::label(hwnd, L"", IDC_R_PSEUDALIS, SS_LEFT), ui::font_kind::note);
                 relay.pseudalis_about = add(ui::label(hwnd, tr("relay_pseudalis_about"), IDC_R_PSEUDALIS_ABOUT,
                     SS_LEFT), ui::font_kind::note);
+                relay.account_label = add(ui::label(hwnd, tr("relay_copilot_account"), IDC_R_ACCOUNT_LABEL));
+                relay.account = add(ui::label(hwnd, L"", IDC_R_ACCOUNT, SS_LEFT | SS_ENDELLIPSIS));
+                relay.sign_in = add(ui::button(hwnd, tr("btn_sign_in"), IDC_R_SIGN_IN));
+                relay.sign_out = add(ui::button(hwnd, tr("btn_sign_out"), IDC_R_SIGN_OUT));
+                relay.client_label = add(ui::label(hwnd, tr("relay_copilot_client"), IDC_R_CLIENT_LABEL));
+                relay.client = add(ui::edit(hwnd, L"", IDC_R_CLIENT));
                 relay.test = add(ui::button(hwnd, tr("btn_test"), IDC_R_TEST));
                 relay.save = add(ui::button(hwnd, tr("btn_save"), IDC_R_SAVE));
+                relay.refresh = add(ui::button(hwnd, tr("btn_refresh_relay"), IDC_R_REFRESH));
                 relay.status = add(ui::label(hwnd, L"", IDC_R_STATUS), ui::font_kind::note);
                 for (HWND c : relay_controls()) ShowWindow(c, SW_HIDE);
             }
 
             std::string relay_provider() const
             {
-                return relay_providers[std::min(selection(relay.provider), 3)];
+                return relay_providers[std::min(selection(relay.provider), 4)];
             }
 
             // The authentication of a provider: the one chosen for an engine of OpenAI, a key for the others.
             std::string relay_auth(const std::string& provider) const
             {
                 return provider == "openai" ? relay_auths[std::min(selection(relay.auth), 2)] : "key";
+            }
+
+            // Whether the build names the application of GitHub of the sign-in to GitHub Copilot.
+            bool copilot_application() const
+            {
+                const json* p = provider_info("copilot");
+                return p && (*p)["application"].as_bool(false);
+            }
+
+            // The model of the list of the account of GitHub Copilot that id names, "auto" its default one.
+            const json* copilot_model(const std::string& id) const
+            {
+                for (const auto& m : copilot_models.elements())
+                    if (id == "auto" ? m["default"].as_bool(false) : m["id"].as_string() == id) return &m;
+                return id == "auto" && copilot_models.size() > 0 ? &copilot_models[0] : nullptr;
             }
 
             std::string relay_auth() const { return relay_auth(relay_provider()); }
@@ -817,6 +888,8 @@ namespace albireo
             std::string relay_model(const std::string& provider) const
             {
                 if (provider == "openai") return field_text(relay.model_edit);
+                // GitHub Copilot: its first entry, Automatic, until the list of the account comes.
+                if (provider == "copilot" && relay_models.empty()) return "auto";
                 const LRESULT i = SendMessageW(relay.model_list, CB_GETCURSEL, 0, 0);
                 return i >= 0 && static_cast<size_t>(i) < relay_models.size() ? relay_models[static_cast<size_t>(i)]
                     : std::string();
@@ -846,6 +919,21 @@ namespace albireo
                     p["images"] = ui::checked(relay.images);
                     p["reasoning"] = ui::checked(relay.reasoning);
                 }
+                if (provider == "copilot")
+                {
+                    // The traits of the model chosen, as the list of the account gives them.
+                    if (const json* m = copilot_model(p["model"].as_string()))
+                    {
+                        p["context"] = (*m)["context"];
+                        p["max_output"] = (*m)["max_output"];
+                        p["images"] = (*m)["images"];
+                        p["reasoning"] = (*m)["thinking"].as_string() != "none";
+                    }
+                    // The application of GitHub of the sign-in, which a build without one asks for.
+                    if (!copilot_application()) p["client_id"] = field_text(relay.client);
+                    // The account, shown with the profile and kept by the service from the sign-in alone.
+                    p["user"] = copilot_user;
+                }
                 return p;
             }
 
@@ -859,6 +947,8 @@ namespace albireo
             // Shows a profile in the form; one that holds nothing gives the fields their defaults.
             void show_relay_profile(const json& p)
             {
+                ui::set_text(relay.client, widen(p["client_id"].as_string()));
+                copilot_user = p["user"].as_string();
                 const std::string auth = p["auth"].str("key");
                 for (int i = 0; i < 3; ++i)
                     if (auth == relay_auths[i]) SendMessageW(relay.auth, CB_SETCURSEL, i, 0);
@@ -874,17 +964,103 @@ namespace albireo
                 fill_relay_models(p["model"].as_string());
             }
 
-            void load_relay()
+            /*
+                Reads the relay of the settings and what the service offers for it.  keep leaves the
+                form as it is, its drafts included: the settings read serve the providers chosen
+                next, after a sign-in or a sign-out of GitHub Copilot.
+            */
+            void load_relay(bool keep = false)
             {
                 service_client c = client;
-                request(R_RELAY, [c]() {
+                request(R_RELAY, [c, keep]() {
                     json r = json::object(), info, set;
                     std::string error;
                     if (!c.get("/albireo/v1/relay", info, error)) return failed_answer(info, error);
                     if (!c.get("/albireo/v1/settings", set, error)) return failed_answer(set, error);
                     r["info"] = info;
                     r["relay"] = set["relay"];
+                    r["keep"] = keep;
                     return r;
+                });
+            }
+
+            // What the service offers for the relay, read again while the page shows: Pseudalis, the offline mode.
+            void load_relay_info()
+            {
+                service_client c = client;
+                request(R_RELAY_INFO, [c]() {
+                    json info;
+                    std::string error;
+                    if (!c.get("/albireo/v1/relay", info, error)) return failed_answer(info, error);
+                    return info;
+                });
+            }
+
+            /*
+                Starts the sign-in to GitHub Copilot, or ends the one that waits for its code: the
+                service obtains a code from GitHub, which the clipboard receives while the page of
+                GitHub opens in the browser, then waits for the token.
+            */
+            void copilot_sign_in()
+            {
+                service_client c = client;
+                if (signing_in)
+                {
+                    signing_in = false;
+                    KillTimer(hwnd, T_SIGN_IN);
+                    ui::set_text(relay.status, L"");
+                    request(R_SIGN_IN_CANCEL, [c]() {
+                        json r;
+                        std::string error;
+                        c.send("DELETE", "/albireo/v1/relay/copilot/sign-in", json(), r, error, 15);
+                        return json::object();
+                    });
+                    relay_update();
+                    return;
+                }
+                json body = json::object();
+                if (!copilot_application() && !field_text(relay.client).empty())
+                    body["client_id"] = field_text(relay.client);
+                signing_in = true;
+                ui::set_text(relay.status, tr("relay_copilot_starting"));
+                relay_update();
+                request(R_SIGN_IN, [c, body]() {
+                    json r;
+                    std::string error;
+                    if (!c.send("POST", "/albireo/v1/relay/copilot/sign-in", body, r, error, 45))
+                        return failed_answer(r, error);
+                    return r;
+                });
+            }
+
+            // Deletes the token of GitHub Copilot from the settings, whichever provider the relay points to.
+            void copilot_sign_out()
+            {
+                const json& saved = relay_saved;
+                const bool current = saved["provider"].as_string() == "copilot";
+                json profile = json::object();
+                profile["secret"] = "";
+                json changes = json::object(), r = json::object();
+                if (current)
+                {
+                    r["provider"] = "copilot";
+                    r["secret"] = "";
+                }
+                else
+                {
+                    json profiles = json::object();
+                    profiles["copilot"] = profile;
+                    r["profiles"] = profiles;
+                }
+                changes["relay"] = r;
+                relay_busy = true;
+                relay_update();
+                service_client c = client;
+                request(R_SIGN_OUT, [c, changes]() {
+                    json a;
+                    std::string error;
+                    if (!c.send("PUT", "/albireo/v1/settings", changes, a, error)) return failed_answer(a, error);
+                    return a;
                 });
             }
 
@@ -894,9 +1070,9 @@ namespace albireo
                 relay_drafts.clear();
                 SendMessageW(relay.enabled, BM_SETCHECK, r["enabled"].as_bool(false) ? BST_CHECKED : BST_UNCHECKED, 0);
                 relay_shown = relay_providers[0];
-                for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < 5; ++i)
                     if (r["provider"].as_string() == relay_providers[i]) relay_shown = relay_providers[i];
-                for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < 5; ++i)
                     if (relay_shown == relay_providers[i]) SendMessageW(relay.provider, CB_SETCURSEL, i, 0);
                 const std::pair<HWND, const char*> boxes[] = { { relay.pseudonymize, "pseudonymize" },
                     { relay.tags, "tags" }, { relay.keep, "keep_substitutes" } };
@@ -913,13 +1089,36 @@ namespace albireo
                 relay_models.clear();
                 const json* p = provider_info(relay_provider());
                 int chosen = 0;
+                auto offer = [this](const std::string& id, const std::wstring& name) {
+                    relay_models.push_back(id);
+                    SendMessageW(relay.model_list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+                };
+                if (relay_provider() == "copilot")
+                {
+                    // Automatic first, then the models of the account, the one of the settings until they come.
+                    offer("auto", tr("relay_copilot_auto"));
+                    bool listed = model == "auto" || model.empty();
+                    for (const auto& m : copilot_models.elements())
+                    {
+                        if (m["id"].as_string() == model)
+                        {
+                            chosen = static_cast<int>(relay_models.size());
+                            listed = true;
+                        }
+                        offer(m["id"].as_string(), widen(m["name"].str(m["id"].as_string())));
+                    }
+                    if (!listed)
+                    {
+                        chosen = static_cast<int>(relay_models.size());
+                        offer(model, widen(model));
+                    }
+                    p = nullptr;
+                }
                 if (p)
                     for (const auto& m : (*p)["models"].elements())
                     {
                         if (m["id"].as_string() == model) chosen = static_cast<int>(relay_models.size());
-                        relay_models.push_back(m["id"].as_string());
-                        SendMessageW(relay.model_list, CB_ADDSTRING, 0,
-                            reinterpret_cast<LPARAM>(widen(m["name"].as_string()).c_str()));
+                        offer(m["id"].as_string(), widen(m["name"].as_string()));
                     }
                 SendMessageW(relay.model_list, CB_SETCURSEL,
                     relay_models.empty() ? static_cast<WPARAM>(-1) : static_cast<WPARAM>(chosen), 0);
@@ -927,14 +1126,23 @@ namespace albireo
                 relay_update();
             }
 
-            // What the model chosen offers, as the service knows it.
+            // What the model chosen offers, as the service knows it, or as the account of GitHub Copilot lists it.
             std::wstring relay_traits() const
             {
+                const bool copilot = relay_provider() == "copilot";
                 const json* p = provider_info(relay_provider());
                 if (!p) return L"";
-                for (const auto& m : (*p)["models"].elements())
+                json listed = json::array();
+                if (copilot)
                 {
-                    if (m["id"].as_string() != relay_model()) continue;
+                    if (const json* m = copilot_model(relay_model())) listed.push_back(*m);
+                    // Before the list of the account, what its requests cost.
+                    if (listed.size() == 0) return tr("relay_copilot_note");
+                }
+                const json& models = copilot ? listed : (*p)["models"];
+                for (const auto& m : models.elements())
+                {
+                    if (!copilot && m["id"].as_string() != relay_model()) continue;
                     std::string efforts;
                     for (const auto& e : m["efforts"].elements())
                         efforts += (efforts.empty() ? "" : ", ") + e.as_string();
@@ -948,6 +1156,12 @@ namespace albireo
                     // What a request costs with the providers that bill each of them.
                     if (relay_provider() == "ollama") text += L"\n" + tr("relay_ollama_note");
                     if (relay_provider() == "chatgpt") text += L"\n" + tr("relay_chatgpt_note");
+                    if (copilot)
+                    {
+                        // The model that Automatic stands for, then what the requests cost.
+                        if (relay_model() == "auto") text = widen(m["name"].str(m["id"].as_string())) + L" · " + text;
+                        text += L"\n" + tr("relay_copilot_note");
+                    }
                     return text;
                 }
                 return L"";
@@ -966,12 +1180,29 @@ namespace albireo
                 return host != "localhost" && host != "127.0.0.1" && url.compare(7, 5, "[::1]") != 0;
             }
 
+            // What the form shows of the account of GitHub Copilot: signed in, a token typed, or nothing.
+            std::wstring copilot_account_text() const
+            {
+                if (field_text(relay.secret).empty()) return tr("relay_copilot_signed_out");
+                if (copilot_user.empty()) return tr("relay_copilot_token_only");
+                return tr("relay_copilot_signed_in", { { "u", copilot_user } });
+            }
+
             void relay_update()
             {
+                batch([this]() { relay_show(); });
+            }
+
+            // The texts and the controls of the page of the relay for the provider chosen (relay_update()).
+            void relay_show()
+            {
                 const bool openai = relay_provider() == "openai";
+                const bool copilot = relay_provider() == "copilot";
                 const std::string auth = relay_auth();
                 const bool in_clear = relay_in_clear();
-                ui::set_text(relay.secret_label, auth == "basic" ? tr("relay_password") : tr("relay_key"));
+                ui::set_text(relay.secret_label, copilot ? tr("relay_copilot_token")
+                    : auth == "basic" ? tr("relay_password") : tr("relay_key"));
+                ui::set_text(relay.account, copilot_account_text());
                 ui::set_text(relay.traits, openai ? (in_clear ? tr("relay_http_warning") : L"") : relay_traits());
                 ui::enable(relay.tags, ui::checked(relay.pseudonymize));
                 ui::enable(relay.keep, ui::checked(relay.pseudonymize));
@@ -983,7 +1214,13 @@ namespace albireo
                     : tr("relay_pseudalis_missing", { { "r", p["reason"].as_string() } });
                 ui::set_text(relay.pseudalis, !p.is_object() ? std::wstring()
                     : p["found"].as_bool(false) ? tr("relay_pseudalis_found") : missing);
-                for (HWND c : { relay.test, relay.save, relay.enabled, relay.provider }) ui::enable(c, !relay_busy);
+                for (HWND c : { relay.test, relay.save, relay.enabled, relay.provider, relay.refresh })
+                    ui::enable(c, !relay_busy);
+                // A sign-in waits for its code until it ends; signing out takes a token stored or typed.
+                ui::enable(relay.sign_in, !relay_busy && !signing_in);
+                ui::set_text(relay.sign_in, signing_in ? tr("btn_cancel_sign_in") : tr("btn_sign_in"));
+                if (signing_in) ui::enable(relay.sign_in, true);
+                ui::enable(relay.sign_out, !relay_busy && !signing_in && !field_text(relay.secret).empty());
                 if (page != 1) return;
                 const bool basic = openai && auth == "basic", keyed = auth != "none";
                 // The offline mode keeps the engines of this computer and of its local network alone.
@@ -995,6 +1232,9 @@ namespace albireo
                     { relay.user_label, basic }, { relay.user, basic }, { relay.secret_label, keyed },
                     { relay.secret, keyed }, { relay.model_label, true }, { relay.model_list, !openai },
                     { relay.model_edit, openai }, { relay.traits, !openai || in_clear },
+                    { relay.account_label, copilot }, { relay.account, copilot }, { relay.sign_in, copilot },
+                    { relay.sign_out, copilot }, { relay.client_label, copilot && !copilot_application() },
+                    { relay.client, copilot && !copilot_application() }, { relay.refresh, true },
                     { relay.context_label, openai },
                     { relay.context, openai }, { relay.output_label, openai }, { relay.output, openai },
                     { relay.images, openai }, { relay.reasoning, openai }, { relay.privacy, true },
@@ -1007,8 +1247,12 @@ namespace albireo
                 layout(rc.right, rc.bottom);
             }
 
-            // The relay as the form gives it, for its test and its saving: its provider with the profile shown.
-            json relay_form() const
+            /*
+                The relay as the form gives it, for its test and its saving: its provider with the
+                profile shown, and with others, the profiles typed for the other providers that the
+                form showed, so that the settings keep what was typed for each of them.
+            */
+            json relay_form(bool others = false) const
             {
                 json r = json::object();
                 const std::string provider = relay_provider();
@@ -1019,6 +1263,13 @@ namespace albireo
                 r["pseudonymize"] = ui::checked(relay.pseudonymize);
                 r["tags"] = ui::checked(relay.tags);
                 r["keep_substitutes"] = ui::checked(relay.keep);
+                if (others)
+                {
+                    json typed = json::object();
+                    for (const auto& kv : relay_drafts)
+                        if (kv.first != provider) typed[kv.first] = kv.second;
+                    if (typed.size() > 0) r["profiles"] = typed;
+                }
                 return r;
             }
 
@@ -1029,6 +1280,12 @@ namespace albireo
             */
             std::string relay_listing_key() const
             {
+                // GitHub Copilot: the models of the account of the token, stored or typed.
+                if (relay_provider() == "copilot")
+                {
+                    const std::string token = field_text(relay.secret);
+                    return token.empty() ? std::string() : "copilot\n" + token;
+                }
                 if (relay_provider() != "openai") return std::string();
                 const std::string url = field_text(relay.url);
                 const std::string auth = relay_auth();
@@ -1098,7 +1355,8 @@ namespace albireo
                 ui::set_text(relay.status, tag == R_RELAY_TEST ? tr("relay_testing") : L"");
                 relay_update();
                 service_client c = client;
-                const json form = relay_form();
+                // A saving keeps what was typed for every provider shown, a test the provider shown alone.
+                const json form = relay_form(tag == R_RELAY_SAVE);
                 request(tag, [c, form, tag]() {
                     json r;
                     std::string error;
@@ -1117,7 +1375,37 @@ namespace albireo
                     if (r.contains("error") && !r.contains("info")) return;
                     relay_info = r["info"];
                     relay_saved = r["relay"];
-                    fill_relay();
+                    if (r["keep"].as_bool(false)) relay_update();
+                    else fill_relay();
+                    return;
+                }
+                if (tag == R_RELAY_INFO)
+                {
+                    // The form stays as typed: the catalog of the providers, the relay and Pseudalis alone change.
+                    if (r.contains("providers")) relay_info = r;
+                    relay_update();
+                    return;
+                }
+                if (tag == R_SIGN_IN || tag == R_SIGN_IN_STATE)
+                {
+                    copilot_result(tag, r);
+                    return;
+                }
+                if (tag == R_SIGN_OUT)
+                {
+                    relay_busy = false;
+                    if (r.contains("error") && r["error"].is_string()) ui::set_text(relay.status, error_text(r));
+                    else
+                    {
+                        ui::set_text(relay.secret, L"");
+                        copilot_user.clear();
+                        copilot_models = json::array();
+                        relay_drafts.erase("copilot");
+                        if (relay_provider() == "copilot") fill_relay_models("auto");
+                        ui::set_text(relay.status, tr("relay_copilot_out"));
+                        load_relay(true);
+                    }
+                    relay_update();
                     return;
                 }
                 relay_busy = false;
@@ -1149,6 +1437,58 @@ namespace albireo
                 relay_update();
             }
 
+            // The start of a sign-in to GitHub Copilot, then its state, which the timer T_SIGN_IN asks for.
+            void copilot_result(WPARAM tag, const json& r)
+            {
+                if (!signing_in) return;
+                const std::string state = tag == R_SIGN_IN ? (r["ok"].as_bool(false) ? "waiting" : "failed")
+                    : r["state"].as_string();
+                if (tag == R_SIGN_IN && state == "waiting")
+                {
+                    // The code in the clipboard, and the page of GitHub where it goes.
+                    const std::string code = r["user_code"].as_string();
+                    const std::string url = r["verification_uri"].as_string();
+                    ui::copy_text(hwnd, widen(code));
+                    if (url.compare(0, 19, "https://github.com/") == 0) ui::open_url(widen(url));
+                    ui::set_text(relay.status, tr("relay_copilot_code", { { "c", code }, { "u", url } }));
+                    SetTimer(hwnd, T_SIGN_IN, 2000, nullptr);
+                    relay_update();
+                    return;
+                }
+                if (state == "waiting")
+                {
+                    const long long minutes = (r["expires_in"].as_int(0) + 59) / 60;
+                    ui::set_text(relay.status, tr("relay_copilot_waiting", { { "c", r["user_code"].as_string() },
+                        { "m", std::to_string(minutes) } }));
+                    return;
+                }
+                signing_in = false;
+                KillTimer(hwnd, T_SIGN_IN);
+                if (state == "done")
+                {
+                    // The token stays with the service: the form shows its mask and lists the models of the account.
+                    copilot_user = r["user"].as_string();
+                    ui::set_text(relay.secret, widen(relay_secret_mask_text()));
+                    ui::set_text(relay.status, copilot_user.empty() ? tr("relay_copilot_done_anonymous")
+                        : tr("relay_copilot_done", { { "u", copilot_user } }));
+                    relay_list_key.clear();
+                    list_relay_models();
+                    load_relay(true);
+                }
+                else if (state == "idle")
+                {
+                    ui::set_text(relay.status, L"");
+                }
+                else
+                {
+                    ui::set_text(relay.status, error_text(r));
+                }
+                relay_update();
+            }
+
+            // The text that stands for a secret stored by the service (relay_secret_mask of host/settings.h).
+            static std::string relay_secret_mask_text() { return "********"; }
+
             void layout_relay(int w, int h, int top)
             {
                 const int m = px(16), g = px(8), bh = px(30), row = px(34), label_w = px(190);
@@ -1170,6 +1510,24 @@ namespace albireo
                     y += row;
                 };
                 field(relay.provider_label, relay.provider, field_w, px(200));
+                // GitHub Copilot: its account, the buttons of its sign-in under it, then its application.
+                if (IsWindowVisible(relay.account))
+                {
+                    ui::place(relay.account_label, m, y + px(4), label_w - g, px(22));
+                    ui::place(relay.account, field_x, y + px(4), field_w, px(22));
+                    y += row - px(4);
+                    int x = field_x;
+                    for (HWND b : { relay.sign_in, relay.sign_out })
+                    {
+                        const int bw = b == relay.sign_in
+                            ? ui::button_width(b, px(90), { tr("btn_sign_in"), tr("btn_cancel_sign_in") })
+                            : ui::button_width(b, px(90));
+                        ui::place(b, x, y, bw, bh);
+                        x += bw + g;
+                    }
+                    y += bh + px(8);
+                }
+                field(relay.client_label, relay.client, field_w, px(26));
                 field(relay.url_label, relay.url, field_w, px(26));
                 field(relay.auth_label, relay.auth, std::min(field_w, px(240)), px(120));
                 field(relay.user_label, relay.user, field_w, px(26));
@@ -1211,7 +1569,7 @@ namespace albireo
                 const int bottom = h - m - bh;
                 ui::place(relay.status, m, bottom - g - px(20), w - 2 * m, px(20));
                 int x = m;
-                for (HWND b : { relay.test, relay.save })
+                for (HWND b : { relay.test, relay.save, relay.refresh })
                 {
                     const int bw = ui::button_width(b, px(90));
                     ui::place(b, x, bottom, bw, bh);
@@ -1224,8 +1582,8 @@ namespace albireo
                 // The actions on the selected model under the list, the window commands at the bottom.
                 const int m = px(16), g = px(8), bh = px(30);
                 // The tabs above the pages, the Close button on both.
-                ui::place(tabs, m, px(10), w - 2 * m, px(28));
-                const int top = px(46);
+                ui::place(tabs, m, px(10), w - 2 * m, px(32));
+                const int top = px(50);
                 {
                     const int bw = ui::button_width(close, px(90));
                     ui::place(close, w - m - bw, h - m - bh, bw, bh);
@@ -1697,14 +2055,32 @@ namespace albireo
 
             void on_result(WPARAM tag, const json& r) override
             {
+                if (tag == R_SIGN_IN_CANCEL) return;
                 if (tag == R_RELAY_MODELS)
                 {
                     // The latest listing alone, for the fields it was asked for; a failure leaves no proposal.
-                    if (r["seq"].as_int(0) == relay_list_seq && relay_provider() == "openai")
+                    if (r["seq"].as_int(0) != relay_list_seq) return;
+                    if (relay_provider() == "openai")
                         fill_relay_proposals(r["ok"].as_bool(false) ? r["models"] : json::array());
+                    if (relay_provider() == "copilot")
+                    {
+                        // The models of the account with their traits, the model chosen kept; a failure says why.
+                        const std::string chosen = relay_model();
+                        if (r["ok"].as_bool(false))
+                        {
+                            copilot_models = r["details"];
+                            if (r["user"].is_string()) copilot_user = r["user"].as_string();
+                        }
+                        else if (!signing_in)
+                        {
+                            ui::set_text(relay.status, relay_failure(r));
+                        }
+                        fill_relay_models(chosen);
+                    }
                     return;
                 }
-                if (tag == R_RELAY || tag == R_RELAY_TEST || tag == R_RELAY_SAVE)
+                if (tag == R_RELAY || tag == R_RELAY_TEST || tag == R_RELAY_SAVE || tag == R_RELAY_INFO
+                    || tag == R_SIGN_IN || tag == R_SIGN_IN_STATE || tag == R_SIGN_OUT)
                 {
                     relay_result(tag, r);
                     return;
@@ -1934,17 +2310,34 @@ namespace albireo
                     handled = true;
                     return 0;
                 }
+                if (msg == WM_TIMER && wp == T_SIGN_IN)
+                {
+                    // The state of the sign-in to GitHub Copilot, until it ends.
+                    service_client c = client;
+                    if (signing_in)
+                        request(R_SIGN_IN_STATE, [c]() {
+                            json r;
+                            std::string error;
+                            if (!c.get("/albireo/v1/relay/copilot/sign-in", r, error)) return failed_answer(r, error);
+                            return r;
+                        });
+                    handled = true;
+                    return 0;
+                }
                 if (msg == WM_TIMER)
                 {
-                    // Every second while a download runs, every five seconds otherwise.
+                    // Every second while a download runs or the catalog is checked, every five seconds otherwise.
                     static int ticks = 0;
-                    bool active = false;
+                    bool active = overview["catalog"]["state"].as_string() == "checking";
                     for (const auto& d : overview["downloads"].elements())
                     {
                         const std::string s = d["state"].as_string();
                         active = active || s == "downloading" || s == "verifying" || s == "queued";
                     }
-                    if (!busy && (active || ++ticks % 5 == 0)) load();
+                    const bool fifth = ++ticks % 5 == 0;
+                    if (!busy && (active || fifth)) load();
+                    // The page of the relay follows the state of the service, the form staying as typed.
+                    if (page == 1 && fifth && !relay_busy) load_relay_info();
                     handled = true;
                     return 0;
                 }
@@ -1977,6 +2370,7 @@ namespace albireo
                 {
                     fitted = false;
                     ui::set_icon(relay.pseudalis_icon, IDI_PSEUDALIS, px(20));
+                    ui::set_tab_icons(tabs, { IDI_TAB_MODELS, IDI_TAB_RELAY }, px(16));
                 }
                 return 0;
             }
@@ -1995,10 +2389,13 @@ namespace albireo
                         */
                         const std::string taken = relay_provider();
                         if (taken == relay_shown) break;
-                        relay_drafts[relay_shown] = relay_profile(relay_shown);
-                        relay_shown = taken;
-                        const auto draft = relay_drafts.find(taken);
-                        show_relay_profile(draft != relay_drafts.end() ? draft->second : stored_relay_profile(taken));
+                        batch([&]() {
+                            relay_drafts[relay_shown] = relay_profile(relay_shown);
+                            relay_shown = taken;
+                            const auto draft = relay_drafts.find(taken);
+                            show_relay_profile(draft != relay_drafts.end() ? draft->second
+                                : stored_relay_profile(taken));
+                        });
                         list_relay_models();
                     }
                     break;
@@ -2023,6 +2420,21 @@ namespace albireo
                 case IDC_R_USER:
                 case IDC_R_SECRET:
                     if (code == EN_KILLFOCUS) list_relay_models();
+                    // The account of GitHub Copilot follows its token, typed or erased.
+                    if (code == EN_CHANGE && id == IDC_R_SECRET && relay_provider() == "copilot")
+                    {
+                        if (field_text(relay.secret) != relay_secret_mask_text()) copilot_user.clear();
+                        ui::set_text(relay.account, copilot_account_text());
+                        ui::enable(relay.sign_out, !relay_busy && !signing_in && !field_text(relay.secret).empty());
+                    }
+                    break;
+                case IDC_R_SIGN_IN: copilot_sign_in(); break;
+                case IDC_R_SIGN_OUT: copilot_sign_out(); break;
+                case IDC_R_REFRESH:
+                    // The state of the service, then the models of the provider shown, asked for again.
+                    load_relay_info();
+                    relay_list_key.clear();
+                    list_relay_models();
                     break;
                 case IDC_R_PSEUDONYMIZE:
                     if (code == BN_CLICKED) relay_update();

@@ -66,6 +66,70 @@ namespace dlib
             }
         }
 
+        void gguf_quantize_rows (
+            tensor& dest,
+            const tensor& src,
+            long cols
+        )
+        {
+            DLIB_CASSERT(cols > 0 && cols % 32 == 0);
+            DLIB_CASSERT(src.size() % static_cast<size_t>(cols) == 0 && !is_same_object(dest, src));
+            const size_t n = src.size() / static_cast<size_t>(cols);
+            const size_t per_row = gguf_blocks::quantized_floats(cols);
+            DLIB_CASSERT(dest.size() >= n * per_row);
+            if (n == 0) return;
+            const float* x = src.host();
+            float* out = dest.host();
+            const long groups = cols / 32;
+            for (size_t t = 0; t < n; ++t)
+            {
+                float* form = out + t * per_row;
+                int8_t* q = reinterpret_cast<int8_t*>(form);
+                float* scales = form + cols / 4;
+                for (long g = 0; g < groups; ++g)
+                {
+                    int s0, s1;
+                    const float d = gguf_blocks::quantize_group(x + t * static_cast<size_t>(cols) + g * 32, q + g * 32,
+                        s0, s1);
+                    scales[g] = d;
+                    scales[groups + 2 * g] = d * static_cast<float>(s0);
+                    scales[groups + 2 * g + 1] = d * static_cast<float>(s1);
+                }
+            }
+        }
+
+        void gguf_matvec_quantized (
+            tensor& dest,
+            const tensor& quantized,
+            const tensor& weights,
+            int type,
+            long rows,
+            long cols,
+            size_t row_bytes
+        )
+        {
+            DLIB_CASSERT(gguf_blocks::integer_format(type) && rows > 0 && cols > 0);
+            DLIB_CASSERT(row_bytes != 0 && row_bytes == gguf_blocks::row_bytes(type, cols));
+            DLIB_CASSERT(!is_same_object(dest, quantized) && !is_same_object(dest, weights));
+            DLIB_CASSERT(dest.size() == static_cast<size_t>(rows));
+            DLIB_CASSERT(quantized.size() >= gguf_blocks::quantized_floats(cols));
+            DLIB_CASSERT(weights.size() * sizeof(float) >= static_cast<size_t>(rows) * row_bytes);
+            const uint8_t* w = reinterpret_cast<const uint8_t*>(weights.host());
+            const float* form = quantized.host();
+            float* y = dest.host_write_only();
+            const long groups = cols / 32;
+            for (long r = 0; r < rows; ++r)
+            {
+                const uint8_t* wr = w + static_cast<size_t>(r) * row_bytes;
+                // The sums of the 32 lanes of a warp of the device, which takes the groups l, l + 32, ... in lane l.
+                float lanes[32] = {};
+                for (long g = 0; g < groups; ++g) lanes[g & 31] += gguf_blocks::group_product(type, wr, g, form, cols);
+                for (int offset = 16; offset > 0; offset >>= 1)
+                    for (int l = 0; l < offset; ++l) lanes[l] += lanes[l + offset];
+                y[r] = lanes[0];
+            }
+        }
+
     // ----------------------------------------------------------------------------------------
 
         void gguf_dequantize (

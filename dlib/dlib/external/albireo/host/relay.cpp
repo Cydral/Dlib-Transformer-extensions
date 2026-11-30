@@ -22,6 +22,7 @@
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <thread>
 #include <utility>
 
 #include "../common/engine_api.h"
@@ -127,6 +128,20 @@ namespace albireo
         */
         const long long chatgpt_web_calls = 10;
 
+        /*
+            GitHub Copilot: the base of its interface for the accounts whose sign-in names none,
+            and the integration that its requests name in their header Copilot-Integration-Id,
+            which its interface asks of every request: the one of the command line of GitHub
+            Copilot, through which the Copilot SDK of GitHub serves the applications of its users.
+        */
+        const char* const copilot_base = "https://api.githubcopilot.com";
+        const char* const copilot_integration = "copilot-developer-cli";
+        // The hosts of the sign-in to GitHub and of its interface, the only ones a token of GitHub goes to.
+        const char* const github_origin_default = "https://github.com";
+        const char* const github_api_default = "https://api.github.com";
+        // The seconds a list of the models of an account of GitHub Copilot serves before it is asked again.
+        const int64_t copilot_list_seconds = 900;
+
         std::mutex origins_m;
         std::map<std::string, std::string> test_origins;
         std::map<std::string, std::vector<std::string>> test_names;
@@ -191,6 +206,7 @@ namespace albireo
         {
             if (provider == "claude") return "Claude";
             if (provider == "ollama") return "Ollama";
+            if (provider == "copilot") return "GitHub Copilot";
             return "OpenAI";
         }
 
@@ -205,12 +221,21 @@ namespace albireo
             return std::find(m.efforts.begin(), m.efforts.end(), level) != m.efforts.end();
         }
 
-        // The headers of a request to the provider of r, the secret included.
-        httplib::Headers headers_of(const relay_settings& r)
+        /*
+            The headers of a request to the provider of r, the secret included; messages tells a
+            request of GitHub Copilot to the interface of the messages of Anthropic.
+        */
+        httplib::Headers headers_of(const relay_settings& r, bool messages = false)
         {
             httplib::Headers h;
             const std::string auth = auth_of(r);
-            if (r.provider == "claude")
+            if (r.provider == "copilot")
+            {
+                h.emplace("Authorization", "Bearer " + r.secret);
+                h.emplace("Copilot-Integration-Id", copilot_integration);
+                if (messages) h.emplace("anthropic-version", "2023-06-01");
+            }
+            else if (r.provider == "claude")
             {
                 h.emplace("x-api-key", r.secret);
                 h.emplace("anthropic-version", "2023-06-01");
@@ -406,6 +431,30 @@ namespace albireo
             return host;
         }
 
+        // Whether url can be the base of the interface of an account of GitHub Copilot: a host of githubcopilot.com.
+        bool copilot_host(const std::string& url)
+        {
+            url_parts u;
+            if (url.compare(0, 8, "https://") != 0 || url.size() > 256 || !parse_url(url, u)) return false;
+            if (!(u.target.empty() || u.target == "/")) return false;
+            const std::string host = origin_host(u.origin);
+            const std::string domain = ".githubcopilot.com";
+            if (host.size() <= domain.size() || host.compare(host.size() - domain.size(), domain.size(), domain) != 0)
+                return false;
+            for (const char c : host)
+                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-') return false;
+            return true;
+        }
+
+        // The origin of the sign-in to GitHub ("github"), or of its interface, or the one of the tests.
+        std::string github_origin(bool api)
+        {
+            std::lock_guard<std::mutex> lock(origins_m);
+            auto it = test_origins.find("github");
+            if (it != test_origins.end()) return it->second;
+            return api ? github_api_default : github_origin_default;
+        }
+
         /*
             The addresses of the name host, which the resolver of the system gives within the bound
             of http_resolve_local(), whatever the cancellation of the downloads; empty with error
@@ -569,6 +618,7 @@ namespace albireo
             std::string code;               // the refusal of the offline mode, for the tray
             bool listed = false;            // a list of models, {"data": [{"id"}, ...]}
             json models = json::array();
+            json answer;                    // the list as the engine gave it
             std::string body;               // the start of an answer of another status, for its message
         };
 
@@ -622,9 +672,10 @@ namespace albireo
                 out.body = res->body.substr(0, 64 * 1024);
                 return out;
             }
-            const json answer = json::parse_or_null(res->body.substr(0, size_t(8) << 20));
-            out.listed = answer["data"].is_array();
-            for (const json& m : answer["data"].elements())
+            out.answer = json::parse_or_null(res->body.substr(0, size_t(8) << 20));
+            const json& data = out.answer["data"];
+            out.listed = data.is_array();
+            for (const json& m : data.elements())
             {
                 if (out.models.size() >= 500) break;
                 if (m["id"].is_string()) out.models.push_back(m["id"]);
@@ -683,6 +734,240 @@ namespace albireo
                 if (control && control->cancelled()) break;
             }
             return first;
+        }
+
+        // A model of the list of an account of GitHub Copilot.
+        struct copilot_entry
+        {
+            relay_model model;
+            std::string endpoint;               // "/chat/completions", "/responses" or "/v1/messages"
+            bool chosen = false;                // the model that the account names for chat by default
+        };
+
+        // The latest list of the models of an account, by the SHA-256 of its token, and its time.
+        struct copilot_list
+        {
+            std::string account;
+            int64_t time = 0;
+            std::vector<copilot_entry> models;
+        };
+        std::mutex copilot_m;
+        copilot_list copilot_models;
+
+        /*
+            The models of chat of the answer of GET <base>/models of GitHub Copilot that the
+            account may choose, with their traits: those of embeddings, those its policy turns off
+            and those its picker leaves out stay aside.  Each one goes to its chat completions when
+            it lists them, else to its responses, else to its messages.
+        */
+        std::vector<copilot_entry> copilot_entries(const json& answer)
+        {
+            std::vector<copilot_entry> out;
+            const json& data = answer["data"];
+            for (const json& e : data.elements())
+            {
+                if (out.size() >= 200) break;
+                const json& caps = e["capabilities"];
+                if (!e["id"].is_string() || e["id"].as_string().empty() || e["id"].as_string().size() > 128) continue;
+                if (caps["type"].is_string() && caps["type"].as_string() != "chat") continue;
+                if (e["model_picker_enabled"].is_bool() && !e["model_picker_enabled"].as_bool()) continue;
+                if (e["policy"]["state"].as_string() == "disabled") continue;
+                copilot_entry c;
+                c.model.id = e["id"].as_string();
+                c.model.name = e["name"].str(c.model.id);
+                const json& limits = caps["limits"];
+                const long long context = limits["max_context_window_tokens"].as_int(
+                    limits["max_prompt_tokens"].as_int(128000));
+                const long long output = limits["max_output_tokens"].as_int(16384);
+                c.model.context = static_cast<long>(std::min<long long>(std::max<long long>(context, 1024), 1LL << 24));
+                c.model.max_output = static_cast<long>(std::min<long long>(std::max<long long>(output, 16), 1LL << 20));
+                const json& supports = caps["supports"];
+                c.model.images = supports["vision"].as_bool(false);
+                // The levels of effort its reasoning takes when the list gives them, the three of OpenAI otherwise.
+                const json& effort = supports["reasoning_effort"];
+                for (const json& level : effort.elements())
+                    if (level.is_string() && level.as_string().size() <= 16)
+                        c.model.efforts.push_back(level.as_string());
+                if (c.model.efforts.empty() && effort.as_bool(false)) c.model.efforts = split_words(openai_efforts);
+                c.model.thinking = c.model.efforts.empty() ? "none" : "always";
+                std::vector<std::string> endpoints;
+                const json& listed = e["supported_endpoints"];
+                for (const json& p : listed.elements()) endpoints.push_back(p.as_string());
+                auto serves = [&endpoints](const char* p) {
+                    return std::find(endpoints.begin(), endpoints.end(), p) != endpoints.end();
+                };
+                c.endpoint = endpoints.empty() || serves("/chat/completions") ? "/chat/completions"
+                    : serves("/responses") ? "/responses" : serves("/v1/messages") ? "/v1/messages"
+                    : "/chat/completions";
+                c.chosen = e["is_chat_default"].as_bool(false);
+                out.push_back(c);
+            }
+            return out;
+        }
+
+        /*
+            The failure of a listing of models as the tray takes it: {"error", "code"}, with
+            "args": {"s": status} and "detail", the message of the engine, for an HTTP status.
+        */
+        json listing_failure(const model_listing& l, const relay_settings& r)
+        {
+            json o = json::object();
+            o["ok"] = false;
+            if (!l.error.empty())
+            {
+                o["error"] = l.error;
+                if (!l.code.empty()) o["code"] = l.code;
+                return o;
+            }
+            if (l.status == 0)
+            {
+                const bool cancelled = l.transfer == httplib::Error::Canceled;
+                o["error"] = cancelled ? std::string("the request to the external engine was cancelled")
+                    : transfer_error(l.transfer);
+                if (!cancelled) o["code"] = transfer_code(l.transfer);
+                return o;
+            }
+            o["error"] = provider_error(l.status, l.body, r);
+            o["code"] = status_code(l.status);
+            json args = json::object();
+            args["s"] = std::to_string(l.status);
+            o["args"] = args;
+            // The message of the engine, in its language, which the tray adds to its own.
+            const std::string message = provider_message(l.body, r);
+            if (!message.empty()) o["detail"] = message;
+            return o;
+        }
+
+        /*
+            Asks GitHub Copilot for the models of the account of the token of r, which the list of
+            the service then keeps (copilot_models).  Returns false with failure otherwise.
+        */
+        bool copilot_fetch(const relay_settings& r, bool offline, int timeout_seconds, cancellable* control,
+            std::vector<copilot_entry>& models, json& failure)
+        {
+            const model_listing l = list_models(r, offline, relay_base_url(r), timeout_seconds, control);
+            if (l.status != 200)
+            {
+                failure = listing_failure(l, r);
+                return false;
+            }
+            if (!l.listed)
+            {
+                failure = json::object();
+                failure["error"] = "GitHub Copilot answered without a list of models";
+                failure["code"] = "relay_not_interface";
+                return false;
+            }
+            models = copilot_entries(l.answer);
+            std::lock_guard<std::mutex> lock(copilot_m);
+            copilot_models.account = sha256_hex(r.secret);
+            copilot_models.time = now_unix();
+            copilot_models.models = models;
+            return true;
+        }
+
+        // A value of a form of the device flow, percent-encoded beyond the letters, digits and "-._~".
+        std::string form_value(const std::string& v)
+        {
+            static const char hex[] = "0123456789ABCDEF";
+            std::string out;
+            for (const char c : v)
+            {
+                const unsigned char u = static_cast<unsigned char>(c);
+                if (std::isalnum(u) || c == '-' || c == '.' || c == '_' || c == '~') out += c;
+                else
+                {
+                    out += '%';
+                    out += hex[u >> 4];
+                    out += hex[u & 15];
+                }
+            }
+            return out;
+        }
+
+        // The answer of a request of the sign-in to GitHub or of its interface: its status and its JSON.
+        struct github_reply
+        {
+            int status = 0;
+            httplib::Error transfer = httplib::Error::Success;
+            std::string error;
+            json answer;
+        };
+
+        /*
+            Sends a request to GitHub (api false) or to its interface (true), through the proxy of
+            the downloads: a form to post, a JSON to post, or nothing for a GET; token, when
+            given, as its bearer.  control, when given, holds the connection for a cancellation.
+        */
+        github_reply github_request(bool api, const std::string& path, const std::string& form, const json* body,
+            const std::string& token, cancellable* control)
+        {
+            github_reply out;
+            std::shared_ptr<httplib::Client> client = http_client(github_origin(api), 30, out.error);
+            if (!client) return out;
+            if (control)
+            {
+                client->set_socket_options([control](socket_t sock) {
+                    if (!http_cancelled() && !control->cancelled()) return;
+                    httplib::detail::close_socket(sock);
+                    throw answer_cancelled();
+                });
+                control->hold(client);
+            }
+            http_registration registered(client);
+            httplib::Headers h;
+            h.emplace("Accept", api ? "application/vnd.github+json" : "application/json");
+            if (api) h.emplace("X-GitHub-Api-Version", "2022-11-28");
+            if (!token.empty()) h.emplace("Authorization", "Bearer " + token);
+            httplib::Result res;
+            try
+            {
+                if (!control || !control->cancelled())
+                {
+                    if (body) res = client->Post(path, h, body->dump(), "application/json");
+                    else if (!form.empty()) res = client->Post(path, h, form, "application/x-www-form-urlencoded");
+                    else res = client->Get(path, h);
+                }
+            }
+            catch (...)
+            {
+            }
+            if (control) control->release();
+            if (!res)
+            {
+                out.transfer = (control && control->cancelled()) || http_cancelled() ? httplib::Error::Canceled
+                    : res.error();
+                return out;
+            }
+            out.status = res->status;
+            out.answer = json::parse_or_null(res->body.substr(0, size_t(1) << 20));
+            return out;
+        }
+
+        // The account of a token of GitHub, empty when GitHub does not tell it.
+        std::string github_account(const std::string& token, cancellable* control)
+        {
+            const github_reply r = github_request(true, "/user", std::string(), nullptr, token, control);
+            const std::string login = r.status == 200 ? r.answer["login"].as_string() : std::string();
+            return login.size() <= 64 ? login : std::string();
+        }
+
+        /*
+            The base of the interface of GitHub Copilot for the account of a token, which the
+            interface of GitHub gives (the object CopilotEndpoints of its GraphQL schema), or the
+            base of the accounts that it gives none for.
+        */
+        std::string copilot_base_of(const std::string& token, cancellable* control)
+        {
+            json query = json::object();
+            query["query"] = "query { viewer { copilotEndpoints { api } } }";
+            const github_reply r = github_request(true, "/graphql", std::string(), &query, token, control);
+            const std::string api = r.status == 200
+                ? r.answer["data"]["viewer"]["copilotEndpoints"]["api"].as_string() : std::string();
+            if (!copilot_host(api)) return copilot_base;
+            std::string base = api;
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            return base;
         }
 
         /*
@@ -1321,11 +1606,20 @@ namespace albireo
         {
             std::lock_guard<std::mutex> lock(origins_m);
             auto it = test_origins.find(r.provider);
-            if (it != test_origins.end()) return it->second + "/v1";
+            // The interface of GitHub Copilot lies at the root of its host.
+            if (it != test_origins.end()) return it->second + (r.provider == "copilot" ? "" : "/v1");
         }
         if (r.provider == "claude") return "https://api.anthropic.com/v1";
         if (r.provider == "ollama") return "https://ollama.com/v1";
         if (r.provider == "chatgpt") return "https://api.openai.com/v1";
+        if (r.provider == "copilot")
+        {
+            // The base that the sign-in found for the account, a host of githubcopilot.com alone.
+            if (!copilot_host(r.url)) return copilot_base;
+            std::string base = r.url;
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            return base;
+        }
         std::string url = r.url;
         while (!url.empty() && url.back() == '/') url.pop_back();
         return url;
@@ -1348,6 +1642,38 @@ namespace albireo
     bool relay_model_of(const relay_settings& r, relay_model& m)
     {
         if (r.model.empty()) return false;
+        if (r.provider == "copilot")
+        {
+            // The model in the latest list of the account, "auto" being the one it names by default.
+            {
+                std::lock_guard<std::mutex> lock(copilot_m);
+                if (!r.secret.empty() && copilot_models.account == sha256_hex(r.secret))
+                {
+                    const std::vector<copilot_entry>& list = copilot_models.models;
+                    for (const copilot_entry& e : list)
+                        if (r.model == "auto" ? e.chosen : e.model.id == r.model)
+                        {
+                            m = e.model;
+                            return true;
+                        }
+                    if (r.model == "auto" && !list.empty())
+                    {
+                        m = list.front().model;
+                        return true;
+                    }
+                }
+            }
+            // Before the list, or a model it does not name: the traits that the settings give.
+            m = relay_model();
+            m.id = r.model;
+            m.name = r.model;
+            m.context = r.context;
+            m.max_output = r.max_output;
+            m.images = r.images;
+            m.thinking = r.reasoning ? "always" : "none";
+            if (r.reasoning) m.efforts = split_words(openai_efforts);
+            return true;
+        }
         if (r.provider == "openai")
         {
             m = relay_model();
@@ -1378,6 +1704,7 @@ namespace albireo
         else if (r.model.empty()) why = "the relay has no model";
         else if (!relay_model_of(r, m)) why = "the model of the relay is not one of its provider here";
         else if (auth == "basic" && r.user.empty()) why = "the relay has no user";
+        else if (r.provider == "copilot" && r.secret.empty()) why = "the relay is not signed in to GitHub Copilot";
         else if (auth != "none" && r.secret.empty()) why = auth == "basic" ? "the relay has no password"
             : "the relay has no key";
         else
@@ -1424,6 +1751,8 @@ namespace albireo
             json models = json::array();
             for (const relay_model& m : known_relay_models(id)) models.push_back(model_json(m));
             p["models"] = models;
+            // GitHub Copilot: whether the build names the application of GitHub of its sign-in.
+            if (std::string(id) == "copilot") p["application"] = std::strlen(ALBIREO_GITHUB_CLIENT_ID) > 0;
             providers.push_back(p);
         }
         json j = json::object();
@@ -1472,8 +1801,23 @@ namespace albireo
         std::thread thread;
     };
 
-    relay_service::relay_service(settings_source settings, image_describer describe)
-        : settings_(std::move(settings)), describe_(std::move(describe))
+    // A sign-in to GitHub Copilot through the device flow of GitHub, whose state sign_in_m_ guards.
+    struct relay_service::sign_in
+    {
+        std::string client;                     // the application of GitHub
+        std::string device_code;                // which the service and GitHub alone know
+        std::string user_code, verification_uri;
+        int64_t expires = 0;                    // Unix seconds
+        int interval = 5;                       // the seconds GitHub asks between two requests of the token
+        std::string state = "waiting";          // waiting, done, denied, expired or failed
+        std::string user, error, code;
+        cancellable control;
+        std::atomic<bool> ended{false};
+        std::thread thread;
+    };
+
+    relay_service::relay_service(settings_source settings, image_describer describe, token_sink store_token)
+        : settings_(std::move(settings)), describe_(std::move(describe)), store_token_(std::move(store_token))
     {
     }
 
@@ -1602,7 +1946,233 @@ namespace albireo
             std::lock_guard<std::mutex> lock(jobs_m_);
             jobs_.clear();
         }
+        // The sign-ins, which ask GitHub for their token until their cancellation.
+        std::vector<std::shared_ptr<sign_in>> signs;
+        {
+            std::lock_guard<std::mutex> lock(sign_in_m_);
+            signs.swap(sign_ins_);
+            sign_in_.reset();
+        }
+        for (const auto& s : signs) s->control.cancel();
+        for (const auto& s : signs)
+            if (s->thread.joinable()) s->thread.join();
         forget_pseudonyms();
+    }
+
+    json relay_service::copilot_sign_in(const std::string& requested)
+    {
+        json o = json::object();
+        o["ok"] = false;
+        auto refuse = [&o](const std::string& error, const std::string& code) {
+            o["error"] = error;
+            o["code"] = code;
+            return o;
+        };
+        const std::string client = requested.empty() ? std::string(ALBIREO_GITHUB_CLIENT_ID) : requested;
+        if (client.empty())
+            return refuse("no application of GitHub is given for the sign-in to GitHub Copilot",
+                "copilot_no_application");
+        if (settings_().offline) return refuse("offline mode: GitHub Copilot needs the Internet", "relay_offline");
+        copilot_cancel_sign_in();
+        auto s = std::make_shared<sign_in>();
+        s->client = client;
+        // The code of the device and the one the user types, which no scope limits: the requests of Copilot take none.
+        const github_reply r = github_request(false, "/login/device/code",
+            "client_id=" + form_value(client) + "&scope=", nullptr, std::string(), &s->control);
+        if (!r.error.empty()) return refuse(r.error, "relay_unreachable");
+        if (r.status == 0) return refuse(transfer_error(r.transfer), transfer_code(r.transfer));
+        const std::string refused = r.answer["error"].as_string();
+        if (refused == "device_flow_disabled")
+            return refuse("the device flow of the application of GitHub is turned off", "copilot_device_flow");
+        if (r.status == 404 || refused == "incorrect_client_credentials" || refused == "unauthorized_client")
+            return refuse("GitHub does not know the application " + client, "copilot_application");
+        if (r.status != 200 || !refused.empty())
+            return refuse("GitHub refused the sign-in (" + (refused.empty() ? "HTTP " + std::to_string(r.status)
+                : refused) + ")", "copilot_sign_in_refused");
+        s->device_code = r.answer["device_code"].as_string();
+        s->user_code = r.answer["user_code"].as_string();
+        s->verification_uri = r.answer["verification_uri"].as_string();
+        const long long lifetime = r.answer["expires_in"].as_int(900);
+        s->expires = now_unix() + std::min<long long>(std::max<long long>(lifetime, 60), 3600);
+        s->interval = static_cast<int>(std::min<long long>(std::max<long long>(r.answer["interval"].as_int(5), 1),
+            60));
+        // The address GitHub gives, which the tray opens: one of its own pages alone.
+        if (s->device_code.empty() || s->device_code.size() > 256 || s->user_code.empty() || s->user_code.size() > 32
+            || s->verification_uri.compare(0, 19, "https://github.com/") != 0 || s->verification_uri.size() > 256)
+            return refuse("GitHub answered the sign-in without its code", "copilot_sign_in_refused");
+        {
+            std::lock_guard<std::mutex> lock(sign_in_m_);
+            {
+                std::lock_guard<std::mutex> jobs(jobs_m_);
+                if (stopped_) return refuse("the service is stopping", "server_error");
+            }
+            // The threads of the sign-ins that ended, joined before the new one starts.
+            for (auto it = sign_ins_.begin(); it != sign_ins_.end();)
+            {
+                if (!(*it)->ended)
+                {
+                    ++it;
+                    continue;
+                }
+                if ((*it)->thread.joinable()) (*it)->thread.join();
+                it = sign_ins_.erase(it);
+            }
+            sign_in_ = s;
+            sign_ins_.push_back(s);
+            s->thread = std::thread([this, s]() {
+                try
+                {
+                    sign_in_run(s);
+                }
+                catch (const std::exception& x)
+                {
+                    std::lock_guard<std::mutex> lock(sign_in_m_);
+                    s->state = "failed";
+                    s->error = std::string("the sign-in failed: ") + x.what();
+                    s->code = "copilot_sign_in_failed";
+                }
+                catch (...)
+                {
+                    std::lock_guard<std::mutex> lock(sign_in_m_);
+                    s->state = "failed";
+                    s->error = "the sign-in failed";
+                    s->code = "copilot_sign_in_failed";
+                }
+                s->ended = true;
+            });
+        }
+        o["ok"] = true;
+        o["user_code"] = s->user_code;
+        o["verification_uri"] = s->verification_uri;
+        o["expires_in"] = static_cast<long long>(s->expires - now_unix());
+        return o;
+    }
+
+    void relay_service::sign_in_run(const std::shared_ptr<sign_in>& s)
+    {
+        auto finish = [&](const std::string& state, const std::string& error, const std::string& code) {
+            std::lock_guard<std::mutex> lock(sign_in_m_);
+            if (s->state == "waiting") s->state = state;
+            s->error = error;
+            s->code = code;
+            wipe_secret(s->device_code);
+        };
+        int interval = s->interval;
+        std::string token;
+        for (;;)
+        {
+            // The pace GitHub sets, by tenths of a second, which the cancellation ends.
+            for (int t = 0; t < interval * 10 && !s->control.cancelled(); ++t)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (s->control.cancelled()) return finish("failed", "the sign-in was cancelled", "cancelled");
+            if (now_unix() >= s->expires)
+                return finish("expired", "the code of the sign-in expired", "copilot_expired");
+            const std::string form = "client_id=" + form_value(s->client) + "&device_code=" + form_value(s->device_code)
+                + "&grant_type=" + form_value("urn:ietf:params:oauth:grant-type:device_code");
+            github_reply r = github_request(false, "/login/oauth/access_token", form, nullptr, std::string(),
+                &s->control);
+            // GitHub out of reach for a moment: the next request may reach it before the code expires.
+            if (r.status == 0 && http_cancelled())
+                return finish("failed", "the requests to the Internet were cancelled", "cancelled");
+            if (r.status == 0) continue;
+            const std::string refused = r.answer["error"].as_string();
+            if (r.status == 200 && r.answer["access_token"].is_string() && refused.empty())
+            {
+                token = r.answer["access_token"].as_string();
+                r.answer = json();
+                break;
+            }
+            if (refused == "authorization_pending") continue;
+            if (refused == "slow_down")
+            {
+                interval = static_cast<int>(std::min<long long>(r.answer["interval"].as_int(interval + 5), 60));
+                continue;
+            }
+            if (refused == "expired_token")
+                return finish("expired", "the code of the sign-in expired", "copilot_expired");
+            if (refused == "access_denied") return finish("denied", "the sign-in was refused", "copilot_denied");
+            return finish("failed", "GitHub refused the sign-in (" + (refused.empty() ? "HTTP "
+                + std::to_string(r.status) : refused) + ")", "copilot_sign_in_refused");
+        }
+        // The account of the token and the base of its interface, then the settings, which keep the token.
+        const std::string account = github_account(token, &s->control);
+        const std::string base = copilot_base_of(token, &s->control);
+        const bool kept = store_token_ && store_token_(token, account, base, s->client);
+        wipe_secret(token);
+        if (!kept) return finish("failed", "the settings could not keep the token of the sign-in", "copilot_store");
+        {
+            std::lock_guard<std::mutex> lock(sign_in_m_);
+            s->user = account;
+        }
+        log_info("relay: signed in to GitHub Copilot");
+        finish("done", std::string(), std::string());
+    }
+
+    json relay_service::copilot_sign_in_state()
+    {
+        std::lock_guard<std::mutex> lock(sign_in_m_);
+        json o = json::object();
+        if (!sign_in_)
+        {
+            o["state"] = "idle";
+            return o;
+        }
+        const sign_in& s = *sign_in_;
+        o["state"] = s.state;
+        if (s.state == "waiting")
+        {
+            o["user_code"] = s.user_code;
+            o["verification_uri"] = s.verification_uri;
+            o["expires_in"] = static_cast<long long>(std::max<int64_t>(0, s.expires - now_unix()));
+        }
+        if (!s.user.empty()) o["user"] = s.user;
+        if (!s.error.empty()) o["error"] = s.error;
+        if (!s.code.empty()) o["code"] = s.code;
+        return o;
+    }
+
+    void relay_service::copilot_cancel_sign_in()
+    {
+        std::lock_guard<std::mutex> lock(sign_in_m_);
+        if (!sign_in_) return;
+        sign_in_->control.cancel();
+        sign_in_.reset();
+    }
+
+    bool relay_service::copilot_resolve(const relay_settings& r, bool offline, cancellable* control, relay_model& m,
+        std::string& endpoint, json& failure)
+    {
+        std::vector<copilot_entry> models;
+        {
+            std::lock_guard<std::mutex> lock(copilot_m);
+            const bool recent = now_unix() - copilot_models.time < copilot_list_seconds;
+            if (copilot_models.account == sha256_hex(r.secret) && recent) models = copilot_models.models;
+        }
+        if (models.empty() && !copilot_fetch(r, offline, 30, control, models, failure)) return false;
+        const copilot_entry* chosen = nullptr;
+        for (const copilot_entry& e : models)
+            if (r.model == "auto" ? e.chosen : e.model.id == r.model)
+            {
+                chosen = &e;
+                break;
+            }
+        if (!chosen && r.model == "auto" && !models.empty()) chosen = &models.front();
+        if (chosen)
+        {
+            m = chosen->model;
+            endpoint = chosen->endpoint;
+            return true;
+        }
+        if (r.model == "auto")
+        {
+            failure = json::object();
+            failure["error"] = "the account of GitHub Copilot lists no model of chat";
+            failure["code"] = "copilot_no_model";
+            return false;
+        }
+        // A model the list does not name keeps the traits of the settings and goes to the chat completions.
+        endpoint = "/chat/completions";
+        return true;
     }
 
     json relay_service::pseudonymization_status()
@@ -1639,6 +2209,20 @@ namespace albireo
         {
             fail(why.empty() ? std::string("the relay changed its model") : why, "relay_unavailable");
             return;
+        }
+        // GitHub Copilot: the model of the list of the account, and the interface that serves it.
+        const bool copilot = r.provider == "copilot";
+        std::string endpoint;
+        if (copilot)
+        {
+            json failure;
+            if (!copilot_resolve(r, st.offline, &j->control, m, endpoint, failure))
+            {
+                const bool cancelled = j->control.cancelled();
+                fail(cancelled ? std::string("the answer was cancelled") : failure["error"].as_string(),
+                    cancelled ? "cancelled" : failure["code"].str("relay_unavailable"));
+                return;
+            }
         }
         std::vector<message> msgs = messages_of(request);
 
@@ -1733,8 +2317,9 @@ namespace albireo
             if (on.as_bool()) effort = "high";
             else reasoning_off = true;
         }
-        const bool claude = r.provider == "claude";
-        const bool chatgpt = r.provider == "chatgpt";
+        // The interface of the request: the one of the provider, or the one GitHub Copilot serves the model through.
+        const bool claude = r.provider == "claude" || endpoint == "/v1/messages";
+        const bool chatgpt = r.provider == "chatgpt" || endpoint == "/responses";
         // The settings of the answer itself: the web access and the pseudonymization may have changed since submit().
         const bool web = relay_provider_searches(r.provider) && request["web_search"].as_bool(false) && st.web_access
             && !r.pseudonymize;
@@ -1755,7 +2340,8 @@ namespace albireo
         // The base of an engine of the interface of OpenAI, as typed or with /v1, which its models tell once.
         const std::string base = base_of(r, &j->control);
         url_parts u;
-        if (!parse_url(base + (claude ? "/messages" : chatgpt ? "/responses" : "/chat/completions"), u))
+        if (!parse_url(base + (copilot ? endpoint : claude ? "/messages" : chatgpt ? "/responses"
+                : "/chat/completions"), u))
         {
             fail("the relay has no valid address", "relay_unavailable");
             return;
@@ -2012,7 +2598,7 @@ namespace albireo
             httplib::Request req;
             req.method = "POST";
             req.path = u.target;
-            req.headers = headers_of(r);
+            req.headers = headers_of(r, claude);
             req.body = body.dump();
             req.set_header("Content-Type", "application/json");
             req.response_handler = on_response;
@@ -2237,6 +2823,31 @@ namespace albireo
             return o;
         };
         const std::string auth = auth_of(r);
+        if (r.provider == "copilot")
+        {
+            // The models of chat of the account, which the tray offers, with the account of the token.
+            if (r.secret.empty()) return refuse("GitHub Copilot is not signed in", "copilot_signed_out");
+            if (settings_().offline) return refuse("offline mode: GitHub Copilot needs the Internet", "relay_offline");
+            std::vector<copilot_entry> models;
+            json failure;
+            if (!copilot_fetch(r, false, 30, nullptr, models, failure)) return failure;
+            json ids = json::array(), details = json::array();
+            for (const copilot_entry& e : models)
+            {
+                ids.push_back(e.model.id);
+                json d = model_json(e.model);
+                d["endpoint"] = e.endpoint;
+                d["default"] = e.chosen;
+                details.push_back(d);
+            }
+            o["ok"] = true;
+            o["models"] = ids;
+            o["details"] = details;
+            // The account of a token typed, which no sign-in named.
+            const std::string account = r.user.empty() ? github_account(r.secret, nullptr) : r.user;
+            if (!account.empty()) o["user"] = account;
+            return o;
+        }
         if (r.provider == "openai" && !valid_relay_url(r.url))
             return refuse("the address is not valid: http:// or https:// followed by the base of the interface",
                 "relay_address");

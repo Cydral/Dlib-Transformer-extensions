@@ -507,9 +507,29 @@ namespace albireo
         {
             // Under the lock of stop(), which a thread of the system may call at any time.
             std::lock_guard<std::mutex> lock(server_m_);
+            /*
+                The token of a sign-in to GitHub Copilot goes to the profile of the provider
+                "copilot", the one of the relay or the one saved beside it, which then names
+                the model that its account gives by default until the tray chooses another one.
+            */
+            auto keep_token = [this](const std::string& token, const std::string& account, const std::string& base,
+                const std::string& client) {
+                settings_->update([&](host_settings& s) {
+                    relay_profile& p = s.relay.provider == "copilot" ? static_cast<relay_profile&>(s.relay)
+                        : s.relay.saved["copilot"];
+                    p.auth = "key";
+                    p.secret = token;
+                    p.user = account;
+                    p.url = base;
+                    if (!client.empty() && client != ALBIREO_GITHUB_CLIENT_ID) p.client_id = client;
+                    if (p.model.empty()) p.model = "auto";
+                });
+                return true;
+            };
             relay_.reset(new relay_service([this]() { return settings_->get(); },
                 [this](const std::string& data_url, const std::atomic<bool>& cancelled, std::string& description,
-                    std::string& error) { return describe_image(data_url, cancelled, description, error); }));
+                    std::string& error) { return describe_image(data_url, cancelled, description, error); },
+                keep_token));
         }
         const host_settings st = settings_->get();
         if (first_run) settings_->set(st);
@@ -931,6 +951,10 @@ namespace albireo
         bool online = false;
         int64_t next_catalog = 0;
         int64_t next_update = 0;
+        // The wait given after the last check that could not download from the website, 0 otherwise.
+        int64_t update_retry = 0;
+        // The start of the last of those checks already counted.
+        long long failed_check = 0;
         auto network = [&](const host_settings& st) {
             if (st.offline)
             {
@@ -956,6 +980,27 @@ namespace albireo
             {
                 next_update = now + update_period;
                 updater_->check_async();
+            }
+            else if (st.check_updates)
+            {
+                /*
+                    A check that could not reach the website comes again sooner than the usual
+                    period (update_retry_after()), and a check that ends otherwise brings the
+                    waits back to their start.
+                */
+                const json u = updater_->status();
+                const std::string state = u["state"].as_string();
+                const long long at = u["checked_at"].as_int(0);
+                if (state == "error" && u["code"].as_string() == "update_download")
+                {
+                    if (at != failed_check)
+                    {
+                        failed_check = at;
+                        update_retry = update_retry_after(update_retry, update_period);
+                        next_update = std::min<int64_t>(next_update, at + update_retry);
+                    }
+                }
+                else if (state != "checking") update_retry = 0;
             }
         };
         // A task that fails, on a database that cannot be written for instance, is logged and

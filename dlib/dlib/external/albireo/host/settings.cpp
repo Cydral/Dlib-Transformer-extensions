@@ -17,7 +17,7 @@ namespace albireo
     const char* const embedding_role = "embedding";
     const char* const proxy_password_mask = "********";
     const char* const relay_secret_mask = "********";
-    const char* const relay_providers[4] = { "openai", "chatgpt", "claude", "ollama" };
+    const char* const relay_providers[5] = { "openai", "chatgpt", "claude", "ollama", "copilot" };
 
     namespace
     {
@@ -154,11 +154,12 @@ namespace albireo
 
     std::string relay_profile::secret_scope(const std::string& provider) const
     {
+        const bool github = provider == "copilot";
         json j = json::object();
         j["provider"] = provider;
-        j["url"] = url;
+        j["url"] = github ? std::string() : url;
         j["auth"] = auth;
-        j["user"] = user;
+        j["user"] = github ? std::string() : user;
         return j.dump();
     }
 
@@ -166,7 +167,8 @@ namespace albireo
     {
         const relay_profile d;
         return url.empty() && model.empty() && auth == d.auth && user.empty() && secret.empty()
-            && context == d.context && max_output == d.max_output && images == d.images && reasoning == d.reasoning;
+            && context == d.context && max_output == d.max_output && images == d.images && reasoning == d.reasoning
+            && client_id.empty();
     }
 
     json relay_profile::to_json() const
@@ -181,6 +183,7 @@ namespace albireo
         j["max_output"] = static_cast<long long>(max_output);
         j["images"] = images;
         j["reasoning"] = reasoning;
+        j["client_id"] = client_id;
         return j;
     }
 
@@ -198,6 +201,7 @@ namespace albireo
         max_output = m >= 16 && m <= (1LL << 20) ? static_cast<long>(m) : d.max_output;
         images = j["images"].as_bool(d.images);
         reasoning = j["reasoning"].as_bool(d.reasoning);
+        client_id = j["client_id"].str(d.client_id);
     }
 
     json relay_settings::to_json() const
@@ -237,6 +241,35 @@ namespace albireo
         }
     }
 
+    namespace
+    {
+        /*
+            The secret of the profile out of provider, whose changes applied to held: the mask
+            stands for the secret of held, for the same scope only, and the account and the base
+            of GitHub Copilot stay those of its sign-in but for a token typed in place of the one
+            held.  Returns false when the mask stands for no secret of that scope.
+        */
+        bool settle_secret(const relay_profile& held, const std::string& provider, relay_profile& out)
+        {
+            if (provider == "copilot")
+            {
+                out.auth = "key";
+                const bool typed = out.secret != relay_secret_mask && out.secret != held.secret;
+                out.user = typed ? std::string() : held.user;
+                out.url = typed ? std::string() : held.url;
+            }
+            if (provider == "openai" && out.auth == "none")
+            {
+                out.secret.clear();
+                return true;
+            }
+            if (out.secret != relay_secret_mask) return true;
+            if (held.secret.empty() || out.secret_scope(provider) != held.secret_scope(provider)) return false;
+            out.secret = held.secret;
+            return true;
+        }
+    }
+
     bool relay_settings::merge(const json& changes, relay_settings& out) const
     {
         out = *this;
@@ -256,18 +289,26 @@ namespace albireo
         for (const auto& kv : changes.items())
         {
             // The provider changed above when changes names one that exists; no other name replaces it.
-            if (kv.first != "saved" && kv.first != "provider") merged[kv.first] = kv.second;
+            if (kv.first != "saved" && kv.first != "provider" && kv.first != "profiles") merged[kv.first] = kv.second;
         }
         out.from_json(merged);
         out.saved = held.saved;
-        if (out.provider == "openai" && out.auth == "none")
+        if (!settle_secret(held, out.provider, out)) return false;
+        // What was typed for the other providers, each profile over the one saved for it.
+        const json& typed = changes["profiles"];
+        for (const auto& kv : typed.items())
         {
-            out.secret.clear();
-            return true;
+            if (!known_relay_provider(kv.first) || kv.first == out.provider || !kv.second.is_object()) continue;
+            const auto it = out.saved.find(kv.first);
+            const relay_profile before = it == out.saved.end() ? relay_profile() : it->second;
+            json profile = before.to_json();
+            for (const auto& member : kv.second.items()) profile[member.first] = member.second;
+            relay_profile after;
+            after.from_json(profile);
+            if (!settle_secret(before, kv.first, after)) return false;
+            if (after.blank()) out.saved.erase(kv.first);
+            else out.saved[kv.first] = after;
         }
-        if (out.secret != relay_secret_mask) return true;
-        if (held.secret.empty() || out.secret_scope() != held.secret_scope()) return false;
-        out.secret = held.secret;
         return true;
     }
 

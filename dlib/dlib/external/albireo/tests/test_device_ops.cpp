@@ -57,6 +57,7 @@
 #include <string>
 #include <vector>
 
+#include <dlib/cuda/cpu_gguf.h>
 #include <dlib/cuda/gguf_blocks.h>
 #include <dlib/cuda/kv_pages.h>
 #include <dlib/cuda/tensor_tools.h>
@@ -339,6 +340,102 @@ namespace
             }
         expect(worst <= 2e-5, what + ": products (relative error " + std::to_string(worst) + ")");
         std::printf("  %-7s %4ldx%-5ld products within %.2g of their magnitude\n", f.name, rows, cols, worst);
+    }
+
+    /*
+        The products in whole numbers of a format that has them: the 8-bit form of a row against
+        the one the processor writes, the products of one matrix, of a group with biases and of
+        a gated pair against the same whole numbers multiplied on the processor from the form
+        the device wrote, then against the products of the floats, which the rounding of the
+        activations moves by a small part of a row.
+    */
+    void check_integer(const format& f, long rows, long cols, std::mt19937& rng)
+    {
+        const size_t rb = gb::row_bytes(f.type, cols);
+        const std::string what = std::string(f.name) + " " + std::to_string(rows) + "x" + std::to_string(cols);
+        dlib::resizable_tensor w[3], bias[2];
+        const long sizes[3] = { rows, rows / 2 + 1, rows };
+        for (int p = 0; p < 3; ++p)
+        {
+            std::vector<uint8_t> bytes(static_cast<size_t>(sizes[p]) * rb);
+            for (long r = 0; r < sizes[p]; ++r) random_row(f, bytes.data() + static_cast<size_t>(r) * rb, cols, rng);
+            load_weights(w[p], bytes);
+        }
+        for (int p = 0; p < 2; ++p)
+        {
+            bias[p].set_size(1, sizes[p]);
+            random_floats(bias[p].host_write_only(), bias[p].size(), 1.0f, rng);
+        }
+        dlib::resizable_tensor x(1, cols);
+        random_floats(x.host_write_only(), x.size(), 1.0f, rng);
+        const size_t floats = gb::quantized_floats(cols);
+        dlib::resizable_tensor form(1, static_cast<long>(floats)), form_host(1, static_cast<long>(floats));
+        dlib::tt::gguf_quantize_rows(form, x, cols);
+        dlib::cpu::gguf_quantize_rows(form_host, x, cols);
+        const int8_t* q = reinterpret_cast<const int8_t*>(form.host());
+        const int8_t* q_host = reinterpret_cast<const int8_t*>(form_host.host());
+        int apart = 0;
+        for (long i = 0; i < cols; ++i) apart = std::max(apart, std::abs(q[i] - q_host[i]));
+        float scale_apart = 0;
+        for (size_t i = static_cast<size_t>(cols) / 4; i < floats; ++i)
+            scale_apart = std::max(scale_apart, std::abs(form.host()[i] - form_host.host()[i])
+                / (1e-6f + std::abs(form_host.host()[i])));
+        // A fused multiplication and addition may round a value at a half the other way.
+        expect(apart <= 1 && scale_apart <= (apart == 0 ? 1e-5f : 0.02f), what + ": the 8-bit form of a row");
+
+        auto distance = [](const dlib::tensor& a, const dlib::tensor& b) {
+            float worst = 0, size = 1e-6f;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                if (!(std::abs(a.host()[i] - b.host()[i]) <= 1e30f)) return 1e30f;
+                worst = std::max(worst, std::abs(a.host()[i] - b.host()[i]));
+                size = std::max(size, std::abs(b.host()[i]));
+            }
+            return worst / size;
+        };
+        dlib::resizable_tensor y[3], same_numbers[3], exact(1, rows);
+        float kernel = 0;
+        for (int p = 0; p < 3; ++p)
+        {
+            y[p].set_size(1, sizes[p]);
+            same_numbers[p].set_size(1, sizes[p]);
+            y[p] = 1e30f;
+            dlib::tt::gguf_matvec(y[p], x, w[p], f.type, sizes[p], cols, rb, &form);
+            dlib::cpu::gguf_matvec_quantized(same_numbers[p], form, w[p], f.type, sizes[p], cols, rb);
+            kernel = std::max(kernel, distance(y[p], same_numbers[p]));
+        }
+        dlib::cpu::gguf_matvec(exact, x, w[0], f.type, rows, cols, rb);
+        const float rounding = distance(y[0], exact);
+        expect(kernel <= 1e-5f, what + ": the products in whole numbers equal those of the processor");
+        expect(rounding <= 0.05f, what + ": the products in whole numbers stay close to those of the floats");
+
+        dlib::resizable_tensor g[2];
+        g[0].set_size(1, sizes[0]);
+        g[1].set_size(1, sizes[1]);
+        dlib::tensor* dests[2] = { &g[0], &g[1] };
+        const dlib::tensor* weights[2] = { &w[0], &w[1] };
+        const dlib::tensor* biases[2] = { &bias[0], &bias[1] };
+        dlib::tt::gguf_matvec_group(dests, x, weights, 2, f.type, sizes, cols, rb, biases, &form);
+        float grouped = 0;
+        for (int p = 0; p < 2; ++p)
+        {
+            dlib::resizable_tensor want(same_numbers[p]);
+            for (long r = 0; r < sizes[p]; ++r) want.host()[r] += bias[p].host()[r];
+            grouped = std::max(grouped, distance(g[p], want));
+        }
+        expect(grouped <= 1e-5f, what + ": the products in whole numbers of a group with its biases");
+
+        dlib::resizable_tensor gated(1, rows), work(1, rows), want(1, rows);
+        dlib::tt::gguf_matvec_swiglu(gated, work, x, w[0], w[2], f.type, rows, cols, rb, &form);
+        for (long r = 0; r < rows; ++r)
+        {
+            const float gate = same_numbers[0].host()[r];
+            want.host_write_only()[r] = gate / (1.0f + std::exp(-gate)) * same_numbers[2].host()[r];
+        }
+        expect(distance(gated, want) <= 1e-5f, what + ": the gated values of the products in whole numbers");
+        std::printf("  %-6s %4ldx%-5ld products in whole numbers within %.2g of the processor on the same numbers, "
+            "%.2g of the products of the floats\n", f.name, rows, cols, static_cast<double>(std::max(kernel, grouped)),
+            static_cast<double>(rounding));
     }
 
     /*
@@ -1178,6 +1275,9 @@ namespace
             { "attn_q   Q4_K", gb::q4_K, 2048, 2048 },
             { "ffn_up   Q4_K", gb::q4_K, 6144, 2048 },
             { "ffn_down Q6_K", gb::q6_K, 2048, 6144 },
+            { "attn_q   Q8_0", gb::q8_0, 1536, 1536 },
+            { "ffn_up   Q8_0", gb::q8_0, 8960, 1536 },
+            { "ffn_down Q8_0", gb::q8_0, 1536, 8960 },
             { "output   Q6_K", gb::q6_K, 151936, 2048 }
         };
 #ifdef DLIB_USE_CUDA
@@ -1213,6 +1313,25 @@ namespace
                     / repeats;
                 std::printf("  %s %6ldx%-5ld %ld token%s: %8.1f us, %7.1f GB/s of weights\n", s.name, s.rows, s.cols,
                     n, n > 1 ? "s" : " ", seconds * 1e6, static_cast<double>(s.rows) * rb / seconds / 1e9);
+                if (n != 1 || !gb::integer_format(s.type)) continue;
+                // The same product in whole numbers over the 8-bit form of the row, and the form alone.
+                dlib::resizable_tensor form(1, static_cast<long>(gb::quantized_floats(s.cols)));
+                dlib::tt::gguf_quantize_rows(form, x, s.cols);
+                dlib::tt::gguf_matvec(y, x, w, s.type, s.rows, s.cols, rb, &form);
+                y.host();
+                const auto t1 = std::chrono::steady_clock::now();
+                for (int i = 0; i < repeats; ++i) dlib::tt::gguf_matvec(y, x, w, s.type, s.rows, s.cols, rb, &form);
+                y.host();
+                const double integer = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count()
+                    / repeats;
+                const auto t2 = std::chrono::steady_clock::now();
+                for (int i = 0; i < repeats; ++i) dlib::tt::gguf_quantize_rows(form, x, s.cols);
+                form.host();
+                const double formed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count()
+                    / repeats;
+                std::printf("  %s %6ldx%-5ld 1 token , whole numbers: %8.1f us, %7.1f GB/s of weights; the 8-bit form "
+                    "of its row, %.1f us\n", s.name, s.rows, s.cols, integer * 1e6,
+                    static_cast<double>(s.rows) * rb / integer / 1e9, formed * 1e6);
             }
         }
     }
@@ -1558,7 +1677,7 @@ namespace
             for (const step& s : launches) s.run();
         });
         dlib::tt::gguf_launch_graphs graphs;
-        graphs.set_slots(3);
+        graphs.set_slots(5);
         graphs.enable(true);
         auto around = [&]() {
             graphs.run(0, 1, [&]() {
@@ -1580,6 +1699,93 @@ namespace
             "the block replayed as two graphs around its attention equals its launches one by one");
         expect(same(block(whole), one_by_one) && same(block(whole), one_by_one),
             "the block replayed as one graph equals its launches one by one");
+
+        /*
+            The same block with its products in whole numbers over the 8-bit forms of their rows
+            (tt::gguf_quantize_rows()): the normalized state before the attention and before the
+            feed-forward block, the outputs of the attention, and the gated values.  Its queries
+            against the same whole numbers multiplied on the processor from the form the device
+            wrote, its output against the one of the floats, and its launches replayed as two
+            graphs against the launches themselves.
+        */
+        dlib::resizable_tensor form(1, static_cast<long>(gb::quantized_floats(std::max(d, std::max(qd, df)))));
+        const std::vector<step> whole_numbers = {
+            launches[0],
+            { "the form of the state     ", [&]() { dlib::tt::gguf_quantize_rows(form, xn, d); } },
+            { "attn_q, attn_k and attn_v ", [&]() {
+                dlib::tt::gguf_matvec_group(qkv, xn, qkv_weights, 3, gb::q4_K, qkv_rows, d, rb_d, nullptr, &form); } },
+            launches[2], launches[3], launches[4],
+            { "the form of the attention ", [&]() { dlib::tt::gguf_quantize_rows(form, ctx, qd); } },
+            { "attn_output Q4_K 2560x4096", [&]() {
+                dlib::tt::gguf_matvec(tmp, ctx, wo, gb::q4_K, d, qd, gb::row_bytes(gb::q4_K, qd), &form); } },
+            launches[6],
+            { "the form of the state     ", [&]() { dlib::tt::gguf_quantize_rows(form, xn, d); } },
+            { "ffn_gate, ffn_up, the gate", [&]() {
+                dlib::tt::gguf_matvec_swiglu(gate, up, xn, w_gate, w_up, gb::q4_K, df, d, rb_d, &form); } },
+            { "the form of the gated rows", [&]() { dlib::tt::gguf_quantize_rows(form, gate, df); } },
+            { "ffn_down    Q4_K 2560x9728", [&]() {
+                dlib::tt::gguf_matvec(tmp, gate, w_down, gb::q4_K, d, df, gb::row_bytes(gb::q4_K, df), &form); } }
+        };
+        restart();
+        whole_numbers[1].run();
+        whole_numbers[2].run();
+        {
+            dlib::resizable_tensor want(1, qd);
+            dlib::cpu::gguf_matvec_quantized(want, form, wq, gb::q4_K, qd, d, rb_d);
+            float apart_q = 0, size_q = 1e-6f, apart_floats = 0;
+            for (long i = 0; i < qd; ++i)
+            {
+                apart_q = std::max(apart_q, std::abs(q.host()[i] - want.host()[i]));
+                apart_floats = std::max(apart_floats, std::abs(q.host()[i] - q_ref[static_cast<size_t>(i)]));
+                size_q = std::max(size_q, std::abs(want.host()[i]));
+            }
+            expect(apart_q <= 1e-5f * size_q,
+                "the queries in whole numbers equal those the processor takes from the same numbers");
+            expect(apart_floats <= 0.05f * size_q, "the queries in whole numbers stay close to those of the floats");
+        }
+        const std::vector<float> integer_block = block([&]() {
+            for (const step& s : whole_numbers) s.run();
+        });
+        float block_apart = 0, block_size = 1e-6f;
+        for (size_t i = 0; i < one_by_one.size(); ++i)
+        {
+            block_apart = std::max(block_apart, std::abs(integer_block[i] - one_by_one[i]));
+            block_size = std::max(block_size, std::abs(one_by_one[i]));
+        }
+        expect(finite(integer_block) && block_apart <= 0.1f * block_size,
+            "the output of the block in whole numbers stays close to the one of the floats");
+        auto around_integer = [&]() {
+            graphs.run(3, 1, [&]() {
+                for (size_t i = 0; i < 5; ++i) whole_numbers[i].run();
+            });
+            graphs.direct(whole_numbers[5].run);
+            graphs.run(4, 1, [&]() {
+                for (size_t i = 6; i < whole_numbers.size(); ++i) whole_numbers[i].run();
+            });
+        };
+        expect(same(block(around_integer), integer_block) && same(block(around_integer), integer_block),
+            "the block in whole numbers replayed as two graphs equals its launches one by one");
+        std::printf("  dense block in whole numbers: its output within %.2g of the one of the floats\n",
+            static_cast<double>(block_apart / block_size));
+        wait_device();
+        for (size_t i : { size_t(1), size_t(2), size_t(7), size_t(10), size_t(12) })
+        {
+            const auto start = std::chrono::steady_clock::now();
+            for (int r = 0; r < repeats; ++r)
+            {
+                whole_numbers[i].run();
+                wait_device();
+            }
+            std::printf("  dense block in whole numbers, %s: %8.1f us\n", whole_numbers[i].name,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / repeats * 1e6);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        for (int i = 0; i < repeats; ++i)
+            for (const step& s : whole_numbers) s.run();
+        wait_device();
+        const double integer_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count()
+            / repeats;
+
         wait_device();
         for (size_t i : { size_t(1), size_t(7) })
         {
@@ -1600,20 +1806,24 @@ namespace
         std::printf("  dense block, one token as the layer pass launches it: %8.1f us in %d launches, against %.1f us "
             "in %d; 36 such blocks, %.1f ms\n", fewer * 1e6, static_cast<int>(launches.size()), chained * 1e6,
             static_cast<int>(steps.size()), fewer * 36e3);
+        std::printf("  dense block, one token in whole numbers: %8.1f us in %d launches, against %.1f us in floats; 36 "
+            "such blocks, %.1f ms\n", integer_seconds * 1e6, static_cast<int>(whole_numbers.size()), fewer * 1e6,
+            integer_seconds * 36e3);
 #ifdef DLIB_USE_CUDA
         if (graphs.recorded() == 0 || !graphs.failure().empty())
         {
             std::printf("  dense block: the device replays no graph of launches (%s)\n", graphs.failure().c_str());
             return;
         }
-        double graph_seconds[2];
-        for (int way = 0; way < 2; ++way)
+        double graph_seconds[3];
+        for (int way = 0; way < 3; ++way)
         {
             const auto start = std::chrono::steady_clock::now();
             for (int i = 0; i < repeats; ++i)
             {
                 if (way == 0) around();
-                else whole();
+                else if (way == 1) whole();
+                else around_integer();
             }
             graphs.wait();
             wait_device();
@@ -1624,6 +1834,9 @@ namespace
             "%.1f us; against %.1f us in %d launches (%llu graphs recorded, %llu launches of them)\n",
             graph_seconds[0] * 1e6, graph_seconds[1] * 1e6, fewer * 1e6, static_cast<int>(launches.size()),
             graphs.recorded(), graphs.replayed());
+        std::printf("  dense block, one token in whole numbers replayed as two graphs around its attention: %8.1f us, "
+            "against %.1f us in floats; 36 such blocks, %.1f ms\n", graph_seconds[2] * 1e6, graph_seconds[0] * 1e6,
+            graph_seconds[2] * 36e3);
         if (!graphs.failure().empty())
             std::printf("  dense block: the device left the graphs of launches (%s)\n", graphs.failure().c_str());
 #endif
@@ -1807,6 +2020,8 @@ static int run_checks(int argc, char** argv)
     for (const format& f : formats())
         for (const auto& s : shapes) check_format(f, s[0], s[1], rng);
     for (const format& f : formats()) check_gemm(f, 19, 768, rng);
+    for (const format& f : formats())
+        if (gb::integer_format(f.type)) check_integer(f, 19, f.block_values == 256 ? 1280 : 1056, rng);
     check_row_operations(rng);
     check_rope(rng);
     check_kv_store(rng);

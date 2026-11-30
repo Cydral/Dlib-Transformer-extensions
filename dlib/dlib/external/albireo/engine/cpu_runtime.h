@@ -223,6 +223,15 @@ namespace albireo
         */
         static constexpr double probe_tolerance = 0.01;
         static constexpr double q8_probe_tolerance = 0.05;
+        /*
+            The distance of the logits of a token whose every product multiplies in whole
+            numbers over activations rounded to 8 bits, as the processor computes its own
+            tokens and as the device may: the roundings of a layer add to those of the layers
+            before it.  The probe of such tokens tells a defect, whose logits lie anywhere,
+            from that rounding; the device checks its integer kernels themselves against the
+            processor, on the same whole numbers.
+        */
+        static constexpr double integer_probe_tolerance = 0.35;
 
         /*
             The tokens of the passes, at most, that the device attends token by token when it can,
@@ -318,9 +327,9 @@ namespace albireo
         // The tokens of a pass whose attention the device may compute, in plan_; false when they cannot be planned.
         bool plan_attention(const forward_batch& batch, bool given);
         int probe_layer_pass(long n, kv_format format, bool attention, double tolerance, bool& attended,
-            std::string& detail);
-        // probe_layer_pass() for a pass the device attends, made again without its graphs of launches when it differs.
-        int probe_attended_pass(long n, kv_format format, double tolerance, bool& attended, std::string& detail);
+            std::string& detail, bool one_by_one = false);
+        // The probe of the passes of a single token, in the ways the device computes them.
+        int probe_token_passes(std::string& details);
         void check_layer_pass();
         // Probes again the attention of the device, which found no room at its probe.
         void check_attention();

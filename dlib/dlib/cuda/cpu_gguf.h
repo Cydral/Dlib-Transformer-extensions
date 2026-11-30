@@ -27,6 +27,23 @@ namespace dlib
             size_t row_bytes
         );
 
+        void gguf_quantize_rows (
+            tensor& dest,
+            const tensor& src,
+            long cols
+        );
+
+        // gguf_matvec() for the single row of activations whose 8-bit form is quantized, in whole numbers.
+        void gguf_matvec_quantized (
+            tensor& dest,
+            const tensor& quantized,
+            const tensor& weights,
+            int type,
+            long rows,
+            long cols,
+            size_t row_bytes
+        );
+
         void gguf_dequantize (
             tensor& dest,
             const tensor& weights,

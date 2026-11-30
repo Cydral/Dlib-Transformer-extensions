@@ -3225,7 +3225,8 @@ namespace dlib { namespace tt
         int type,
         long rows,
         long cols,
-        size_t row_bytes
+        size_t row_bytes,
+        const tensor* quantized = nullptr
     );
     /*!
         requires
@@ -3237,12 +3238,42 @@ namespace dlib { namespace tt
             - src.size() == n*cols for some n, the number of rows of src
             - dest.size() == n*rows
             - is_same_object(dest, src) == false
+            - quantized is null, or holds the 8-bit form of src that
+              gguf_quantize_rows(*quantized, src, cols) writes, and is not dest
         ensures
             - performs: dest[t*rows + r] = sum over i of W[r][i]*src[t*cols + i], for t < n and
               r < rows, W being the matrix the bytes of weights encode.
             - The weights are read once for every 8 rows of src, in their compact form: this is
               the product of the generation of a few tokens, which the reading of the weights
               bounds.  For many rows, gguf_gemm() reads them once.
+            - With quantized, a src of one row and gguf_blocks::integer_format(type) == true,
+              the product reads the 8-bit form in place of src and multiplies in whole
+              numbers: each value of src then counts as the scale of its group of 32 values
+              times its whole number, within half a 127th of the largest value of the group.
+              The product reads a quarter of the bytes of src and decodes no weight to a
+              float, which is how the generation of a token goes fastest on a device.  The
+              other calls read src and ignore quantized.
+    !*/
+
+    void gguf_quantize_rows (
+        tensor& dest,
+        const tensor& src,
+        long cols
+    );
+    /*!
+        requires
+            - cols > 0 and cols % 32 == 0
+            - src.size() == n*cols for some n, the number of rows of src
+            - dest.size() >= n*gguf_blocks::quantized_floats(cols)
+            - is_same_object(dest, src) == false
+        ensures
+            - writes to dest the 8-bit forms of the n rows of src, one after the other
+              (gguf_blocks::quantized_floats() in gguf_blocks.h describes the form of a row):
+              what gguf_matvec(), gguf_matvec_group() and gguf_matvec_swiglu() take as their
+              quantized argument for a src of one row.  The floats of dest only store these
+              bytes.
+            - A group of 32 values with a value that is not a finite number gets a scale that
+              is not a number, and so do the products that read it.
     !*/
 
     void gguf_matvec_group (
@@ -3254,22 +3285,23 @@ namespace dlib { namespace tt
         const long* rows,
         long cols,
         size_t row_bytes,
-        const tensor* const* biases = nullptr
+        const tensor* const* biases = nullptr,
+        const tensor* quantized = nullptr
     );
     /*!
         requires
             - 1 <= count <= 3
             - dests, weights and rows point to count elements
-            - for all p < count: *dests[p], src, *weights[p], type, rows[p], cols and row_bytes
-              meet the requirements of gguf_matvec()
+            - for all p < count: *dests[p], src, *weights[p], type, rows[p], cols, row_bytes
+              and quantized meet the requirements of gguf_matvec()
             - the tensors of dests are distinct objects
             - biases is null or points to count elements, each null or a tensor of rows[p]
               values
         ensures
-            - performs gguf_matvec(*dests[p], src, *weights[p], type, rows[p], cols, row_bytes)
-              for all p < count, with the same values: the products of several matrices of one
-              format and one width with the same rows, such as the queries, keys and values
-              of an attention block.
+            - performs gguf_matvec(*dests[p], src, *weights[p], type, rows[p], cols, row_bytes,
+              quantized) for all p < count, with the same values: the products of several
+              matrices of one format and one width with the same rows, such as the queries,
+              keys and values of an attention block.
             - for all p with a bias, adds *biases[p] to every row of *dests[p], as
               add(1, *dests[p], 1, *biases[p]) does after the product.
             - With CUDA, the device computes the count products in one launch for every 8 rows
@@ -3286,19 +3318,20 @@ namespace dlib { namespace tt
         int type,
         long rows,
         long cols,
-        size_t row_bytes
+        size_t row_bytes,
+        const tensor* quantized = nullptr
     );
     /*!
         requires
-            - dest, src, gate_weights, type, rows, cols and row_bytes meet the requirements of
-              gguf_matvec(), and so do dest, src and up_weights
+            - dest, src, gate_weights, type, rows, cols, row_bytes and quantized meet the
+              requirements of gguf_matvec(), and so do dest, src and up_weights
             - work.size() == dest.size()
             - dest, work and src are distinct objects
         ensures
             - performs: #dest[i] == g[i]*sigmoid(g[i])*u[i], g being the product of
-              gguf_matvec() with gate_weights and u the one with up_weights: the gated values
-              of a SwiGLU feed-forward block, as these two products followed by
-              silu_multiply() give them.
+              gguf_matvec() with gate_weights and u the one with up_weights, both with
+              quantized: the gated values of a SwiGLU feed-forward block, as these two
+              products followed by silu_multiply() give them.
             - With CUDA and a src of one row, the device computes dest in one launch and leaves
               work as it is.  Otherwise the function computes the two products and their gate,
               and work holds the product with up_weights.

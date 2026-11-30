@@ -32,7 +32,7 @@ namespace albireo
     extern const char* const relay_secret_mask;   // "********"
 
     // The providers of the relay, in the order the tray and the catalog of the relay list them.
-    extern const char* const relay_providers[4];   // "openai", "chatgpt", "claude", "ollama"
+    extern const char* const relay_providers[5];   // "openai", "chatgpt", "claude", "ollama", "copilot"
     bool known_relay_provider(const std::string& id);
 
     struct relay_profile
@@ -44,17 +44,22 @@ namespace albireo
                 the profile of the provider it points to, and keeps those given for the other
                 providers, so that a return to one of them finds its model and its key again.
         !*/
-        std::string url;                        // openai: the base of its interface
-        std::string model;
+        std::string url;                        // openai: the base of its interface; copilot: the one of its account
+        std::string model;                      // copilot: "auto" for the model its account names by default
         std::string auth = "key";               // key, basic or none
-        std::string user;                       // basic
-        std::string secret;                     // the key or the password, kept in relay.secret
-        long context = 131072;                  // openai: the context window of the model
-        long max_output = 16384;                // openai: the tokens of an answer at most
-        bool images = false;                    // openai: the model reads images
-        bool reasoning = false;                 // openai: the model takes reasoning_effort
+        std::string user;                       // basic; copilot: the account of GitHub signed in
+        std::string secret;                     // the key, the password or the token, kept in relay.secret
+        long context = 131072;                  // openai, copilot: the context window of the model
+        long max_output = 16384;                // openai, copilot: the tokens of an answer at most
+        bool images = false;                    // openai, copilot: the model reads images
+        bool reasoning = false;                 // openai, copilot: the model takes reasoning_effort
+        std::string client_id;                  // copilot: the application of GitHub of the sign-in, when given
 
-        // What the secret was given for: a secret never goes to another provider, address or user.
+        /*
+            What the secret was given for: a secret never goes to another provider, address or
+            user.  The token of GitHub Copilot goes to the hosts of GitHub alone, which relay.cpp
+            names: its scope is the provider, whatever the account and the base of its sign-in.
+        */
         std::string secret_scope(const std::string& provider) const;
         // Whether the profile holds what a provider never set up holds.
         bool blank() const;
@@ -73,11 +78,16 @@ namespace albireo
                 provider is "openai", an engine of the interface of OpenAI at url (its base,
                 "https://host/v1", where /chat/completions and /models lie, or the same without
                 /v1, which relay.cpp then adds), "chatgpt", the interface of OpenAI itself,
-                "claude", the interface of Anthropic, or "ollama", the cloud of Ollama: the last
-                three have their address and their models in relay.cpp.  auth is "key" (a bearer
-                key, the only one of the last three), "basic" (user and secret) or "none".
-                context, max_output, images and reasoning describe the model of an "openai"
-                engine, which the program cannot know; relay.cpp knows those of the others.
+                "claude", the interface of Anthropic, "ollama", the cloud of Ollama, or
+                "copilot", GitHub Copilot: the last four have their address in relay.cpp, and the
+                three before copilot their models.  auth is "key" (a bearer key or token, the
+                only one of the last four), "basic" (user and secret) or "none".  context,
+                max_output, images and reasoning describe the model of an "openai" engine, which
+                the program cannot know, or the one chosen among the models of the account of
+                GitHub Copilot; relay.cpp knows those of the others.  The sign-in to GitHub
+                Copilot gives its token, its account (user) and the base of its interface (url);
+                client_id names the application of GitHub it goes through when the build names
+                none.
 
                 The members of relay_profile are those of provider.  saved holds the profiles
                 given for the other providers, never the one of provider: merge() moves them
@@ -109,10 +119,18 @@ namespace albireo
                 - When changes names another provider, the profile of the provider left goes
                   to saved, and the one saved for the provider named, or a blank one, takes its
                   place before the other members of changes apply to it.
+                - The member "profiles" of changes, an object by provider, gives what was typed
+                  for the other providers: each one applies to the profile saved for its
+                  provider, as the members of changes apply to the one of out, and a profile left
+                  blank leaves saved.  The tray sends there what its form holds for the
+                  providers it showed before the one saved.
                 - relay_secret_mask as the secret stands for the secret stored for the provider
-                  of out, with the address, the authentication and the user it was given for
-                  only.  Returns false when they differ or when no secret is stored: a secret
-                  never goes to another server.
+                  of a profile, with the scope it was given for only (secret_scope()).  Returns
+                  false when the scope differs or when no secret is stored: a secret never goes to
+                  another server.
+                - The account and the base of GitHub Copilot come from its sign-in: changes
+                  leave them as they are, but for a token typed in place of the one stored, whose
+                  account and base are unknown until its requests go.
         !*/
         bool merge(const json& changes, relay_settings& out) const;
     };

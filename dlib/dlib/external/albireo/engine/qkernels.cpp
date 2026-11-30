@@ -1817,6 +1817,7 @@ namespace albireo
     }
 
     void qk_set_exact_products(bool on) { exact_products.store(on); }
+    bool qk_exact_products() { return exact_products.load(); }
 
     // Products of several tokens on floats
 

@@ -3,6 +3,7 @@
 #ifndef ALBIREO_HOST_UPDATER_H_
 #define ALBIREO_HOST_UPDATER_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -155,6 +156,21 @@ namespace albireo
     bool download_installer(const std::string& address, const std::string& file, uint64_t size, const std::string& sha,
         const std::string& version, const std::function<void(uint64_t)>& progress, const std::atomic<bool>& cancelled,
         user_error& why);
+
+    /*!
+        ensures
+            - Returns the wait, in seconds, before the next check of the updates after a check
+              that could not download from the website (update_download): a website out of
+              reach for a while, a computer that wakes from sleep before its network.
+              previous is the wait given after the failure before, 0 after a check that ended
+              otherwise: 15 minutes after a first failure, twice previous after each further
+              one, and period at most.
+    !*/
+    inline int64_t update_retry_after(int64_t previous, int64_t period)
+    {
+        const int64_t first = 15 * 60;
+        return std::min(previous > 0 ? 2 * previous : first, period);
+    }
 
 }
 

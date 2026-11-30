@@ -16,7 +16,7 @@
 # folders whose files go into the engines folder of the installation.
 
 cmake_minimum_required(VERSION 3.16)
-project(albireo VERSION 1.0.29 LANGUAGES C CXX)
+project(albireo VERSION 1.1.0 LANGUAGES C CXX)
 
 # The version is written in four places that must agree: project() above, the numbers of
 # common/version.h, which the version resources of the programs and of the installer carry and
@@ -46,6 +46,14 @@ option(ALBIREO_ENGINE_CUDA "Build the engine for NVIDIA graphics processors (dli
 option(ALBIREO_ENGINE_OPENVINO "Build the engine for Intel NPU and graphics processors (dlib built with OpenVINO)" OFF)
 option(ALBIREO_ENGINE_DLIB "Build an engine whose products go through the host code of dlib (validation)" OFF)
 option(ALBIREO_TESTS "Build the test programs" ON)
+# The client of the OAuth application of Albireo on GitHub, device flow on, for the sign-in to GitHub Copilot.
+set(ALBIREO_GITHUB_CLIENT_ID "" CACHE STRING "Client of the application of GitHub of the sign-in to GitHub Copilot")
+if (NOT ALBIREO_GITHUB_CLIENT_ID MATCHES "^[A-Za-z0-9._-]*$")
+   message(FATAL_ERROR "ALBIREO_GITHUB_CLIENT_ID holds letters, digits, dots, hyphens and underscores alone")
+endif()
+if (ALBIREO_GITHUB_CLIENT_ID)
+   add_compile_definitions(ALBIREO_GITHUB_CLIENT_ID="${ALBIREO_GITHUB_CLIENT_ID}")
+endif()
 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

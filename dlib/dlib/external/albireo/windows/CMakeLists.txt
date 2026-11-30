@@ -18,7 +18,8 @@ add_executable(albireo-tray WIN32 tray.cpp tray_windows.cpp ui.cpp strings.cpp s
 target_link_libraries(albireo-tray PRIVATE albireo_common dlib::httplib ${ui_libraries})
 target_compile_options(albireo-tray PRIVATE ${ALBIREO_WARNINGS})
 # The images the resources embed: the Makefile and Ninja generators follow only the files they include.
-set(tray_images about.png mark.png albireo.ico tray.ico tray-busy.ico tray-off.ico tray-update.ico)
+set(tray_images about.png mark.png albireo.ico tray.ico tray-busy.ico tray-off.ico tray-update.ico tab-models.ico
+   tab-relay.ico)
 list(TRANSFORM tray_images PREPEND ${ALBIREO_SOURCE_DIR}/resources/)
 # The icon of Pseudalis, which the page of the relay shows beside its state.
 list(APPEND tray_images ${ALBIREO_SOURCE_DIR}/../pseudalis/resources/pseudalis.ico)

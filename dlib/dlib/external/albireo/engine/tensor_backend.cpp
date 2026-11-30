@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -291,14 +292,16 @@ namespace albireo
         const int precision_timed_runs = 3;
 
         /*
-            The tokens a dense pass lets go by before it times a way of launching the layers of a
+            The tokens a dense pass lets go by before it times a way of computing the layers of a
             token (tensor_layer_pass::token_done()), the first of them recording the graphs, and
-            the tokens it then times in that way; the share of the time of the launches one by
-            one that the graphs must stay under to be kept.
+            the tokens it then times in that way; the share of the time of the other way that a
+            way must stay under to be kept; and the seconds between the starts of two tokens
+            beyond which they belong to two answers.
         */
         const int launch_settle_tokens = 3;
-        const int launch_timed_tokens = 8;
+        const int launch_timed_tokens = 12;
         const double launch_graph_gain = 0.97;
+        const double token_interval_limit = 1.0;
         const size_t attention_work_bytes = size_t(384) << 20;
 
         // The pages of keys and values a first growth of the copies of a layer pass makes at least.
@@ -521,6 +524,9 @@ namespace albireo
         // the processor, whose matrices are copied in single precision, and those that agreed.
         std::atomic<unsigned> faulty_formats{0};
         std::atomic<unsigned> verified_formats{0};
+        // The formats whose products in whole numbers the device computes as the processor, or wrongly.
+        std::atomic<unsigned> verified_integer{0};
+        std::atomic<unsigned> faulty_integer{0};
         // The card of the engine (CUDA), -1 for the other backends.
         int cuda_device = -1;
         // The bytes of copies the memory of the card holds; beyond, the extended memory moves them over the bus.
@@ -1195,6 +1201,91 @@ namespace albireo
             return true;
         }
 
+        /*
+            Multiplies the first rows of a copy of W with a probe row in whole numbers on the
+            device, the row in its 8-bit form, and tells whether the products agree with the same
+            whole numbers multiplied on the processor from the form the device wrote, and the
+            form with the row: a kernel that multiplies wrongly shows in every row, whatever the
+            rounding of the activations.
+        */
+        static bool verify_integer(const weight_matrix& W, const dlib::tensor& t)
+        {
+            const int type = static_cast<int>(W.type);
+            const long rows = std::min(W.rows, verified_rows);
+            const long groups = W.cols / 32;
+            dlib::resizable_tensor x(1, W.cols), y(1, rows);
+            dlib::resizable_tensor form(1, static_cast<long>(dlib::gguf_blocks::quantized_floats(W.cols)));
+            float* xp = x.host_write_only();
+            uint32_t s = 88172645u;
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                xp[i] = static_cast<float>(s >> 8) * (2.0f / 16777216.0f) - 1.0f;
+            }
+            dlib::tt::gguf_quantize_rows(form, x, W.cols);
+            dlib::tt::gguf_matvec(y, x, t, type, rows, W.cols, W.row_bytes, &form);
+            const float* got = y.host();
+            const float* f = form.host();
+            const float* probe = x.host();
+            const int8_t* q = reinterpret_cast<const int8_t*>(f);
+            const float* scales = f + W.cols / 4;
+            for (long g = 0; g < groups; ++g)
+            {
+                const float d = scales[g];
+                // Written so that a scale that is not a number fails.
+                if (!(d >= 0)) return false;
+                for (int i = 0; i < 32; ++i)
+                    if (!(std::fabs(probe[g * 32 + i] - d * static_cast<float>(q[g * 32 + i])) <= 0.51f * d + 1e-12f))
+                        return false;
+            }
+            for (long r = 0; r < rows; ++r)
+            {
+                const uint8_t* row = W.data + static_cast<size_t>(r) * W.row_bytes;
+                double sum = 0, magnitude = 0;
+                for (long g = 0; g < groups; ++g)
+                {
+                    const double term = dlib::gguf_blocks::group_product(type, row, g, f, W.cols);
+                    sum += term;
+                    magnitude += std::fabs(term);
+                }
+                if (!(std::fabs(got[r] - sum) <= 1e-4 * magnitude + 1e-6)) return false;
+            }
+            return true;
+        }
+
+        /*
+            Whether the device multiplies the format of W in whole numbers as the processor does,
+            checked once for each format with the copy t of W on the device (verify_integer()).
+            A format that fails keeps its products in floats on this device.
+        */
+        bool integer_verified(const weight_matrix& W, const dlib::tensor& t)
+        {
+            const unsigned bit = 1u << static_cast<int>(W.type);
+            if ((d_.faulty_integer.load() & bit) != 0) return false;
+            if ((d_.verified_integer.load() & bit) != 0) return true;
+            bool ok = false;
+            try
+            {
+                ok = verify_integer(W, t);
+            }
+            catch (const std::exception&)
+            {
+                ok = false;
+            }
+            if (ok)
+            {
+                d_.verified_integer |= bit;
+                return true;
+            }
+            if ((d_.faulty_integer.fetch_or(bit) & bit) == 0)
+                d_.message(ALBIREO_LOG_WARNING, "device: the products in whole numbers of the weights in "
+                    + format_name(static_cast<int>(W.type)) + " on the device differ from those of the processor; "
+                    "the tokens of the models keep their products in floats");
+            return false;
+        }
+
 #if defined(DLIB_USE_CUDA) && defined(_WIN32)
         /*
             Records whether the commit of the engine grew by half of the bytes of a copy at least while
@@ -1334,7 +1425,7 @@ namespace albireo
             the other passes keep to the arithmetics of floats.
         */
         void product_on_device(const weight_matrix& W, const dlib::tensor& w, bool quantized, const dlib::tensor& x,
-            dlib::tensor& y, bool halves = false)
+            dlib::tensor& y, bool halves = false, const dlib::tensor* form = nullptr)
         {
             if (!quantized)
             {
@@ -1345,7 +1436,7 @@ namespace albireo
             const long n = x.num_samples();
             if (n < expanded_product_tokens)
             {
-                dlib::tt::gguf_matvec(y, x, w, type, W.rows, W.cols, W.row_bytes);
+                dlib::tt::gguf_matvec(y, x, w, type, W.rows, W.cols, W.row_bytes, n == 1 ? form : nullptr);
                 return;
             }
             if (d_.precision.load(std::memory_order_relaxed) < 0) choose_precision(W, w);
@@ -1365,10 +1456,13 @@ namespace albireo
             launch (dlib::tt::gguf_matvec_group()): the time of a token on the device counts its
             launches as well as the bytes it reads.  The other products go one by one
             (product_on_device()).  biases, when given, holds for each matrix the bias its product
-            takes or null: the launch of a group adds it, a sum follows the other products.
+            takes or null: the launch of a group adds it, a sum follows the other products.  form,
+            when given, is the 8-bit form of the single row of x (dlib::tt::gguf_quantize_rows()),
+            which the matrices of the formats with integer products read in place of x.
         */
         void products_on_device(const weight_matrix* const* W, const copy* const* c, dlib::tensor* const* y, int count,
-            const dlib::tensor& x, bool halves = false, const dlib::tensor* const* biases = nullptr)
+            const dlib::tensor& x, bool halves = false, const dlib::tensor* const* biases = nullptr,
+            const dlib::tensor* form = nullptr)
         {
             const long n = x.num_samples();
             std::vector<bool>& done = grouped_done_;
@@ -1379,7 +1473,7 @@ namespace albireo
                 done[static_cast<size_t>(i)] = true;
                 if (n >= expanded_product_tokens || !c[i]->quantized)
                 {
-                    product_on_device(*W[i], *c[i]->t, c[i]->quantized, x, *y[i], halves);
+                    product_on_device(*W[i], *c[i]->t, c[i]->quantized, x, *y[i], halves, form);
                     if (biases && biases[i]) dlib::tt::add(1, *y[i], 1, *biases[i]);
                     continue;
                 }
@@ -1401,7 +1495,7 @@ namespace albireo
                     ++members;
                 }
                 dlib::tt::gguf_matvec_group(dests, x, weights, members, static_cast<int>(W[i]->type), rows, W[i]->cols,
-                    W[i]->row_bytes, biases ? added : nullptr);
+                    W[i]->row_bytes, biases ? added : nullptr, n == 1 ? form : nullptr);
             }
         }
 
@@ -1412,18 +1506,25 @@ namespace albireo
             the two products and their gate follow one another.
         */
         void gated_product_on_device(const weight_matrix& Wg, const copy& cg, const weight_matrix& Wu, const copy& cu,
-            const dlib::tensor& x, dlib::tensor& gate, dlib::tensor& up, bool halves = false)
+            const dlib::tensor& x, dlib::tensor& gate, dlib::tensor& up, bool halves = false,
+            const dlib::tensor* form = nullptr)
         {
             if (x.num_samples() < expanded_product_tokens && cg.quantized && cu.quantized && Wg.type == Wu.type
                 && Wg.rows == Wu.rows && Wg.cols == Wu.cols && Wg.row_bytes == Wu.row_bytes)
             {
                 dlib::tt::gguf_matvec_swiglu(gate, up, x, *cg.t, *cu.t, static_cast<int>(Wg.type), Wg.rows, Wg.cols,
-                    Wg.row_bytes);
+                    Wg.row_bytes, x.num_samples() == 1 ? form : nullptr);
                 return;
             }
-            product_on_device(Wg, *cg.t, cg.quantized, x, gate, halves);
-            product_on_device(Wu, *cu.t, cu.quantized, x, up, halves);
+            product_on_device(Wg, *cg.t, cg.quantized, x, gate, halves, form);
+            product_on_device(Wu, *cu.t, cu.quantized, x, up, halves, form);
             dlib::tt::silu_multiply(gate, up);
+        }
+
+        // Whether the product of a single row with the copy c of W reads the 8-bit form of the row.
+        static bool reads_form(const weight_matrix& W, const copy& c)
+        {
+            return c.quantized && W.cols % 32 == 0 && dlib::gguf_blocks::integer_format(static_cast<int>(W.type));
         }
 
         /*
@@ -1715,7 +1816,16 @@ namespace albireo
             dlib::alias_tensor_instance x = xa(x_);
             dlib::alias_tensor_instance y = ya(y_);
             rows_to_device(X, n, W.cols, x_stride, x);
-            product_on_device(W, w, quantized, x, y);
+            // The product of a token of a model whose tokens multiply in whole numbers, as its layers do.
+            const dlib::tensor* form = nullptr;
+            if (n == 1 && integer_tokens_ && quantized && W.cols % 32 == 0
+                && dlib::gguf_blocks::integer_format(static_cast<int>(W.type)) && integer_verified(W, w))
+            {
+                reserve_buffer(form_, dlib::gguf_blocks::quantized_floats(W.cols));
+                dlib::tt::gguf_quantize_rows(form_, x, W.cols);
+                form = &form_;
+            }
+            product_on_device(W, w, quantized, x, y, false, form);
             rows_to_host(y, n, W.rows, Y, y_stride);
         }
 
@@ -2055,6 +2165,13 @@ namespace albireo
         bool single_only_ = false;
         // The matrices of a call of products_on_device() whose product is launched.
         std::vector<bool> grouped_done_;
+        /*
+            Whether the products of a single token outside the layers, the one of the logits
+            first, read the 8-bit form of their activations, as the layers of the token do
+            (tensor_layer_pass), and that form.
+        */
+        bool integer_tokens_ = false;
+        dlib::resizable_tensor form_;
         // The matrix expanded on the host before it goes to w_ (CUDA).
         std::vector<float> expanded_;
         // The layer pass of the model, which keeps copies of its keys and values.
@@ -2132,6 +2249,10 @@ namespace albireo
                 tensor_offload::reserve_buffer(ctx_, rows * m_.q_dim);
                 tensor_offload::reserve_buffer(gate_, rows * m_.d_ffn);
                 tensor_offload::reserve_buffer(up_, rows * m_.d_ffn);
+                // The 8-bit form of the widest row a token gives to its products.
+                if (n == 1)
+                    tensor_offload::reserve_buffer(form_, dlib::gguf_blocks::quantized_floats(
+                        std::max(d_model, std::max(m_.q_dim, m_.d_ffn))));
                 // The tiles of the expansions of the larger passes, so that no layer allocates.
                 if (n >= expanded_product_tokens)
                 {
@@ -2175,7 +2296,7 @@ namespace albireo
                 const long qd = m_.q_dim, kvd = m_.kv_dim;
                 dlib::device_scope pin({ &x_, &xn_, &tmp_, &qkv_, &o_.tile_, &o_.saturated_ });
                 // The processor attends: it adds the biases of the model itself.
-                project(layer, pending_, false);
+                project(layer, pending_, false, false);
                 pending_ = false;
                 const size_t qn = static_cast<size_t>(n_ * qd), kn = static_cast<size_t>(n_ * kvd);
                 const float* all = download(view(qkv_, n_, qd + 2 * kvd), qn + 2 * kn);
@@ -2191,7 +2312,7 @@ namespace albireo
                 dlib::device_scope pin({ &x_, &xn_, &ctx_, &tmp_, &gate_, &up_, &o_.tile_, &o_.saturated_ });
                 dlib::alias_tensor_instance attended = view(ctx_, n_, m_.q_dim);
                 upload(attended, ctx, static_cast<size_t>(n_ * m_.q_dim));
-                finish(layer);
+                finish(layer, false);
                 pending_ = true;
             });
         }
@@ -2230,10 +2351,39 @@ namespace albireo
             return o_.retreat_precision("a pass of '" + o_.model() + "' differed from the processor", true);
         }
 
-        bool leave_launch_graphs() override
+        void probing(bool on) override
         {
-            if (!use_graphs_) return false;
-            leave_graphs("a pass differed from the processor", ALBIREO_LOG_WARNING);
+            probing_ = on;
+            // The tokens of a probe belong to no answer.
+            previous_timed_ = false;
+        }
+
+        bool integer_tokens() const override
+        {
+            return !options_tried_ ? integer_wanted() : way_.integer;
+        }
+
+        bool leave_token_option(std::string& left) override
+        {
+            if (!options_tried_) return false;
+            if (way_.integer)
+            {
+                set_integer(false);
+                integer_settled_ = true;
+                left = "the products of a token reading floats again";
+                o_.d_.message(ALBIREO_LOG_WARNING, "device: the products of a token of '" + o_.model()
+                    + "' read floats again (its tokens differed from the processor)");
+            }
+            else if (way_.graphs)
+            {
+                leave_graphs("its tokens differed from the processor", ALBIREO_LOG_WARNING);
+                left = "the launches of a token going one by one again";
+            }
+            else
+            {
+                return false;
+            }
+            restart_trial();
             return true;
         }
 
@@ -2280,7 +2430,7 @@ namespace albireo
                 const long qd = m_.q_dim, kvd = m_.kv_dim, H = m_.n_heads, KVH = m_.n_kv_heads, hd = m_.head_dim;
                 const dense_layer& L = m_.layers[static_cast<size_t>(layer)];
                 dlib::device_scope pin({ &x_, &xn_, &qkv_, &ctx_, &tmp_, &gate_, &up_, &o_.tile_, &o_.saturated_ });
-                dlib::device_scope pin_pages({ &pages_, &plan_, &attention_work_ });
+                dlib::device_scope pin_pages({ &pages_, &plan_, &attention_work_, &form_ });
                 dlib::alias_tensor_instance q = view(qkv_, n_, qd);
                 dlib::alias_tensor_instance k = view(qkv_, n_, kvd, n_ * qd);
                 dlib::alias_tensor_instance v = view(qkv_, n_, kvd, n_ * (qd + kvd));
@@ -2299,8 +2449,10 @@ namespace albireo
                     tensors: the state of the pass changes around them.
                 */
                 const bool sum = pending_;
+                // A single token multiplies in whole numbers when the model does (way_).
+                const bool integer = single_token() && way_.integer;
                 auto first = [&]() {
-                    project(layer, sum, true);
+                    project(layer, sum, true, integer);
                     if (L.q_norm)
                     {
                         dlib::tt::rms_norm_rows(q, q, extras_[at + 3], m_.rms_eps);
@@ -2322,12 +2474,12 @@ namespace albireo
                             tables, span_);
                     }
                 };
-                auto last = [&]() { finish(layer); };
+                auto last = [&]() { finish(layer, integer); };
                 if (launch_graphs(layer))
                 {
-                    graphs_.run(2 * static_cast<size_t>(layer), first_signature(layer, sum), first);
+                    graphs_.run(2 * static_cast<size_t>(layer), first_signature(layer, sum, integer), first);
                     graphs_.direct(attention);
-                    graphs_.run(2 * static_cast<size_t>(layer) + 1, last_signature(layer), last);
+                    graphs_.run(2 * static_cast<size_t>(layer) + 1, last_signature(layer, integer), last);
                 }
                 else
                 {
@@ -2377,7 +2529,7 @@ namespace albireo
                 {
                     // A pass without logits, a part of a prompt, ends once the device has computed it,
                     // so that a failure of the device belongs to the pass that met it.
-                    if (use_graphs_) graphs_.wait();
+                    if (graphs_.enabled()) graphs_.wait();
                     cuda_check(cudaStreamSynchronize(0), "computation of a layer on the device");
                 }
 #endif
@@ -2394,8 +2546,9 @@ namespace albireo
                 // The copies of the rows crossed with the hidden states, which the device waited for.
                 if (written) scatter_written(written);
             });
-            if (token_timed_)
-                token_done(std::chrono::duration<double>(std::chrono::steady_clock::now() - token_start_).count());
+            // A pass of another kind, or a probe, separates the tokens of two answers.
+            if (token_timed_ && !probing_) token_done();
+            else previous_timed_ = false;
             attending_ = false;
             n_ = 0;
         }
@@ -2517,9 +2670,11 @@ namespace albireo
         /*
             The queries, keys and values of the tokens of the pass for layer, into qkv_.  sum tells
             that the output of the previous layer still joins the hidden states (pending_, which
-            the caller clears), biased that the products take the biases of the model.
+            the caller clears), biased that the products take the biases of the model, integer
+            that the single token of the pass multiplies in whole numbers over the 8-bit form of
+            its normalized state.
         */
-        void project(long layer, bool sum, bool biased)
+        void project(long layer, bool sum, bool biased, bool integer)
         {
             const long d = m_.d_model, qd = m_.q_dim, kvd = m_.kv_dim;
             const dense_layer& L = m_.layers[static_cast<size_t>(layer)];
@@ -2544,105 +2699,251 @@ namespace albireo
             dlib::tensor* products[3] = { &qv, &kv, &vv };
             const size_t at = 5 * static_cast<size_t>(layer);
             const dlib::tensor* biases[3] = { &extras_[at], &extras_[at + 1], &extras_[at + 2] };
-            o_.products_on_device(matrices, c, products, 3, xn, true, biased && L.bq ? biases : nullptr);
+            const bool reads = integer && (tensor_offload::reads_form(L.wq, *c[0])
+                || tensor_offload::reads_form(L.wk, *c[1]) || tensor_offload::reads_form(L.wv, *c[2]));
+            o_.products_on_device(matrices, c, products, 3, xn, true, biased && L.bq ? biases : nullptr,
+                reads ? form_of(xn, d) : nullptr);
+        }
+
+        // The 8-bit form of the single row x of cols values, in form_ (dlib::tt::gguf_quantize_rows()).
+        const dlib::tensor* form_of(const dlib::tensor& x, long cols)
+        {
+            dlib::tt::gguf_quantize_rows(form_, x, cols);
+            return &form_;
+        }
+
+        /*
+            True for a pass of a single token that the device attends: the token of a generation,
+            whose layers take the way of the model (way_), which the first such token sets
+            (try_options()), and whose time the trial of the ways counts (token_done()).
+        */
+        bool single_token()
+        {
+            if (n_ != 1 || rows_ || !attending_) return false;
+            token_timed_ = true;
+            if (!options_tried_) try_options();
+            return true;
         }
 
         /*
             True when the layer of the single token of the pass goes to the device as graphs of
-            launches: the pass uses them, the device attends the token, and every matrix of the
-            layer keeps its GGUF format, so that each launch of the layer is one a graph records
-            (dlib::tt::gguf_launch_graphs).  The first such token of the model turns the graphs
-            on, which the passes that compare the device with the processor then run through.
+            launches: the model uses them, and every matrix of the layer keeps its GGUF format,
+            so that each launch of the layer is one a graph records (dlib::tt::gguf_launch_graphs).
         */
         bool launch_graphs(long layer)
         {
-            if (n_ != 1 || rows_ || !attending_) return false;
-            token_timed_ = true;
-            if (stage_ == graph_stage::untried) try_graphs();
-            if (!use_graphs_ || !graphs_.enabled()) return false;
+            if (!single_token() || !way_.graphs || !graphs_.enabled()) return false;
             const tensor_offload::copy* const* c = &copies_[static_cast<size_t>(layer) * 7];
             for (int i = 0; i < 7; ++i)
                 if (!c[i]->quantized) return false;
             return true;
         }
 
-        /*
-            Turns the graphs of the launches on for the first token the device attends, unless
-            ALBIREO_LAUNCH_GRAPHS is "off"; "on" keeps them without timing them.
-        */
-        void try_graphs()
+        static std::string setting(const char* name)
         {
-            const char* asked = std::getenv("ALBIREO_LAUNCH_GRAPHS");
-            const std::string mode = asked ? asked : "";
-            stage_ = graph_stage::left;
-            if (mode == "off") return;
-            graphs_.set_slots(2 * m_.layers.size());
-            graphs_.enable(true);
-            if (!graphs_.enabled())
+            const char* asked = std::getenv(name);
+            return asked ? asked : "";
+        }
+
+        /*
+            Whether the tokens of the model may multiply in whole numbers: unless
+            ALBIREO_INTEGER_PRODUCTS is "off", on a card of CUDA, whose kernels multiply them, and
+            through the host code of dlib, which the tests compare with them.  The engine of
+            OpenVINO multiplies the tokens on the processor, in floats.
+        */
+        static bool integer_wanted()
+        {
+#if defined(DLIB_USE_NPU) && !defined(DLIB_USE_CUDA)
+            return false;
+#else
+            return setting("ALBIREO_INTEGER_PRODUCTS") != "off";
+#endif
+        }
+
+        void set_integer(bool on)
+        {
+            way_.integer = on;
+            // The product of the logits of a token follows its layers.
+            o_.integer_tokens_ = on;
+        }
+
+        /*
+            Sets the way of the tokens the device attends, at the first of them: their launches
+            replayed as graphs unless ALBIREO_LAUNCH_GRAPHS is "off" or the device records none,
+            their products in whole numbers over activations in 8 bits unless
+            ALBIREO_INTEGER_PRODUCTS is "off" or no matrix of the layers has such products.  "on"
+            keeps an option without timing it against the other way.
+        */
+        void try_options()
+        {
+            options_tried_ = true;
+            const std::string graphs = setting("ALBIREO_LAUNCH_GRAPHS");
+            way_.graphs = false;
+            if (graphs != "off")
             {
+                graphs_.set_slots(2 * m_.layers.size());
+                graphs_.enable(true);
+                way_.graphs = graphs_.enabled();
                 const std::string why = graphs_.failure();
-                if (!why.empty())
+                if (!way_.graphs && !why.empty())
                     o_.d_.message(ALBIREO_LOG_INFO, "device: the launches of a token of '" + o_.model()
                         + "' go one by one (" + why + ")");
-                return;
             }
-            use_graphs_ = true;
-            stage_ = mode == "on" ? graph_stage::kept : graph_stage::graphs;
-            stage_tokens_ = 0;
+            graphs_settled_ = !way_.graphs || graphs == "on";
+            /*
+                The products in whole numbers: some matrix of the layers must have them, and the
+                device must compute each of their formats as the processor does.
+            */
+            bool integer = false, verified = true;
+            if (integer_wanted())
+                for (size_t i = 0; i < m_.layers.size() && verified; ++i)
+                {
+                    const dense_layer& L = m_.layers[i];
+                    const weight_matrix* W[7] = { &L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down };
+                    for (int j = 0; j < 7 && verified; ++j)
+                    {
+                        const tensor_offload::copy& c = *copies_[7 * i + static_cast<size_t>(j)];
+                        if (!tensor_offload::reads_form(*W[j], c)) continue;
+                        integer = true;
+                        verified = o_.integer_verified(*W[j], *c.t);
+                    }
+                }
+            integer = integer && verified;
+            set_integer(integer);
+            integer_settled_ = !integer || setting("ALBIREO_INTEGER_PRODUCTS") == "on";
+            restart_trial();
         }
 
         void leave_graphs(const std::string& why, int level)
         {
-            use_graphs_ = false;
+            way_.graphs = false;
+            graphs_settled_ = true;
             graphs_.enable(false);
-            stage_ = graph_stage::left;
             o_.d_.message(level, "device: the launches of a token of '" + o_.model() + "' go one by one again ("
                 + why + ")");
         }
 
-        /*
-            Takes the time of a token the device attended, from the copy of its hidden state to
-            the device to the copy of its result, and chooses between the two ways of launching
-            its layers: launch_timed_tokens tokens through the graphs, as many launched one by
-            one, each after launch_settle_tokens tokens, the shortest token of each way counting.
-        */
-        void token_done(double seconds)
+        void restart_trial()
         {
-            if (stage_ != graph_stage::graphs && stage_ != graph_stage::direct && stage_ != graph_stage::kept) return;
+            trial_ = trial_stage::waiting;
+            samples_.clear();
+            trial_tokens_ = 0;
+            previous_timed_ = false;
+            compared_products_ = compared_launches_ = false;
+        }
+
+        /*
+            Counts a token the device attended in the trial of the ways of computing a token.  A
+            sample is the time from the start of the previous token to the start of this one,
+            within one answer: the layers, the logits and everything else a token costs.  Each
+            way lets launch_settle_tokens tokens go by, then keeps the median of
+            launch_timed_tokens samples.  The products come first: in whole numbers, then in
+            floats, the faster ones staying.  The launches follow: replayed as graphs, which the
+            products were timed with, then one by one.  A way must take less than
+            launch_graph_gain of the time of the other to be kept, the floats and the launches
+            one by one being the ways that need no proof.
+        */
+        void token_done()
+        {
             const std::string failure = graphs_.failure();
-            if (!failure.empty())
+            if (!failure.empty() && way_.graphs)
             {
                 leave_graphs(failure, ALBIREO_LOG_WARNING);
-                return;
+                restart_trial();
             }
-            if (stage_ == graph_stage::kept) return;
-            double& best = stage_ == graph_stage::graphs ? graph_seconds_ : direct_seconds_;
-            if (++stage_tokens_ > launch_settle_tokens && (best <= 0 || seconds < best)) best = seconds;
-            if (stage_tokens_ < launch_settle_tokens + launch_timed_tokens) return;
-            stage_tokens_ = 0;
-            if (stage_ == graph_stage::graphs)
+            if (trial_ == trial_stage::done) return;
+            if (trial_ == trial_stage::waiting)
             {
+                if (way_.integer && !integer_settled_) trial_ = trial_stage::integer;
+                else if (way_.graphs && !graphs_settled_) trial_ = trial_stage::graphs;
+                else
+                {
+                    conclude();
+                    return;
+                }
+            }
+            const bool follows = previous_timed_;
+            const double seconds = std::chrono::duration<double>(token_start_ - previous_start_).count();
+            previous_timed_ = true;
+            previous_start_ = token_start_;
+            if (!follows || seconds > token_interval_limit) return;
+            if (++trial_tokens_ <= launch_settle_tokens) return;
+            samples_.push_back(seconds);
+            if (static_cast<int>(samples_.size()) < launch_timed_tokens) return;
+            std::sort(samples_.begin(), samples_.end());
+            const double median = samples_[samples_.size() / 2];
+            samples_.clear();
+            trial_tokens_ = 0;
+            switch (trial_)
+            {
+            case trial_stage::integer:
+                integer_seconds_ = median;
+                set_integer(false);
+                trial_ = trial_stage::floats;
+                break;
+            case trial_stage::floats:
+                float_seconds_ = median;
+                compared_products_ = true;
+                set_integer(integer_seconds_ < launch_graph_gain * float_seconds_);
+                integer_settled_ = true;
+                if (way_.graphs && !graphs_settled_)
+                {
+                    // The graphs replayed the tokens of both products: their time is the one of the products kept.
+                    graph_seconds_ = way_.integer ? integer_seconds_ : float_seconds_;
+                    way_.graphs = false;
+                    trial_ = trial_stage::direct;
+                }
+                else
+                {
+                    conclude();
+                }
+                break;
+            case trial_stage::graphs:
+                graph_seconds_ = median;
                 // The graphs stay recorded while the launches one by one are timed.
-                stage_ = graph_stage::direct;
-                use_graphs_ = false;
-                return;
+                way_.graphs = false;
+                trial_ = trial_stage::direct;
+                break;
+            case trial_stage::direct:
+                direct_seconds_ = median;
+                compared_launches_ = true;
+                graphs_settled_ = true;
+                way_.graphs = graph_seconds_ < launch_graph_gain * direct_seconds_;
+                if (!way_.graphs) graphs_.enable(false);
+                conclude();
+                break;
+            default:
+                break;
             }
-            char times[96];
-            std::snprintf(times, sizeof(times), "%.2f ms against %.2f ms", graph_seconds_ * 1e3, direct_seconds_ * 1e3);
-            if (graph_seconds_ < launch_graph_gain * direct_seconds_)
+        }
+
+        // Ends the trial and tells the way kept, with the times of the ways it was compared with.
+        void conclude()
+        {
+            trial_ = trial_stage::done;
+            auto ms = [](double seconds) {
+                char text[32];
+                std::snprintf(text, sizeof(text), "%.2f ms", seconds * 1e3);
+                return std::string(text);
+            };
+            std::string text = "device: the layers of a token of '" + o_.model() + "' multiply "
+                + (way_.integer ? "in whole numbers over activations in 8 bits" : "in floats") + " and are launched "
+                + (way_.graphs ? "as graphs of the device" : "one by one");
+            if (compared_products_ || compared_launches_)
             {
-                stage_ = graph_stage::kept;
-                use_graphs_ = true;
-                o_.d_.message(ALBIREO_LOG_INFO, "device: the layers of a token of '" + o_.model() + "' are launched "
-                    "as graphs of the device, a token in " + times + " with its launches one by one");
+                double kept = compared_launches_ ? (way_.graphs ? graph_seconds_ : direct_seconds_)
+                    : (way_.integer ? integer_seconds_ : float_seconds_);
+                text += ": a token every " + ms(kept);
+                std::string others;
+                if (compared_products_)
+                    others = ms(way_.integer ? float_seconds_ : integer_seconds_) + " with "
+                        + (way_.integer ? "the products of floats" : "the products in whole numbers");
+                if (compared_launches_)
+                    others += (others.empty() ? "" : " and ") + ms(way_.graphs ? direct_seconds_ : graph_seconds_)
+                        + " with " + (way_.graphs ? "the launches one by one" : "the graphs of the device");
+                text += ", against " + others;
             }
-            else
-            {
-                graphs_.enable(false);
-                stage_ = graph_stage::left;
-                o_.d_.message(ALBIREO_LOG_INFO, "device: the layers of a token of '" + o_.model() + "' are launched "
-                    "one by one, the graphs of the device giving a token in " + times + " that way");
-            }
+            o_.d_.message(ALBIREO_LOG_INFO, text);
         }
 
         static void mix(unsigned long long& h, unsigned long long v)
@@ -2656,10 +2957,11 @@ namespace albireo
             copy of a matrix that left the card and returned, or other pages give other
             signatures, and the sequences are recorded again.
         */
-        unsigned long long first_signature(long layer, bool sum)
+        unsigned long long first_signature(long layer, bool sum, bool integer)
         {
 #if defined(DLIB_USE_CUDA)
             unsigned long long h = sum ? 1 : 2;
+            mix(h, integer ? reinterpret_cast<uintptr_t>(form_.device()) : 0);
             mix(h, static_cast<unsigned long long>(n_));
             mix(h, static_cast<unsigned long long>(layer));
             for (dlib::resizable_tensor* t : { &x_, &xn_, &tmp_, &qkv_, &plan_, &pages_ })
@@ -2680,14 +2982,15 @@ namespace albireo
             return h;
 #else
             (void)layer;
-            return sum ? 1 : 2;
+            return (sum ? 1 : 2) + (integer ? 4 : 0);
 #endif
         }
 
-        unsigned long long last_signature(long layer)
+        unsigned long long last_signature(long layer, bool integer)
         {
 #if defined(DLIB_USE_CUDA)
             unsigned long long h = 3;
+            mix(h, integer ? reinterpret_cast<uintptr_t>(form_.device()) : 0);
             mix(h, static_cast<unsigned long long>(n_));
             mix(h, static_cast<unsigned long long>(layer));
             for (dlib::resizable_tensor* t : { &x_, &xn_, &tmp_, &ctx_, &gate_, &up_ })
@@ -2700,16 +3003,17 @@ namespace albireo
             return h;
 #else
             (void)layer;
-            return 3;
+            return integer ? 7 : 3;
 #endif
         }
 
         /*
             The projection of the outputs of the attention in ctx_ with its residual sum, then the
             feed-forward block, whose output stays in tmp_ for the sum that the next normalization
-            or the end of the pass makes (pending_, which the caller sets).
+            or the end of the pass makes (pending_, which the caller sets).  With integer, the
+            products of the single token of the pass read the 8-bit forms of their rows.
         */
-        void finish(long layer)
+        void finish(long layer, bool integer)
         {
             const long d = m_.d_model, qd = m_.q_dim, df = m_.d_ffn;
             const dense_layer& L = m_.layers[static_cast<size_t>(layer)];
@@ -2718,13 +3022,18 @@ namespace albireo
             dlib::alias_tensor_instance xn = view(xn_, n_, d);
             dlib::alias_tensor_instance tmp = view(tmp_, n_, d);
             dlib::alias_tensor_instance attended = view(ctx_, n_, qd);
-            o_.product_on_device(L.wo, *c[3]->t, c[3]->quantized, attended, tmp, true);
+            o_.product_on_device(L.wo, *c[3]->t, c[3]->quantized, attended, tmp, true,
+                integer && tensor_offload::reads_form(L.wo, *c[3]) ? form_of(attended, qd) : nullptr);
             dlib::tt::add_rms_norm_rows(xn, x, tmp, m_.residual_scale, norms_[2 * static_cast<size_t>(layer) + 1],
                 m_.rms_eps);
             dlib::alias_tensor_instance gate = view(gate_, n_, df);
             dlib::alias_tensor_instance up = view(up_, n_, df);
-            o_.gated_product_on_device(L.w_gate, *c[4], L.w_up, *c[5], xn, gate, up, true);
-            o_.product_on_device(L.w_down, *c[6]->t, c[6]->quantized, gate, tmp, true);
+            const bool gated = integer && (tensor_offload::reads_form(L.w_gate, *c[4])
+                || tensor_offload::reads_form(L.w_up, *c[5]));
+            o_.gated_product_on_device(L.w_gate, *c[4], L.w_up, *c[5], xn, gate, up, true,
+                gated ? form_of(xn, d) : nullptr);
+            o_.product_on_device(L.w_down, *c[6]->t, c[6]->quantized, gate, tmp, true,
+                integer && tensor_offload::reads_form(L.w_down, *c[6]) ? form_of(gate, df) : nullptr);
         }
 
         /*
@@ -3215,20 +3524,42 @@ namespace albireo
         kv_pool* pool_ = nullptr;
         dlib::resizable_tensor gathered_;
         /*
-            The launches of the layers of a token as graphs of the device, two sequences per layer
-            (attend()), and their trial: the tokens of the model first run through the graphs,
-            with the passes that compare the device with the processor, then launched one by one,
-            and the faster way is kept (token_done()).
+            The way of computing the layers of a token that the device attends: its launches
+            replayed as graphs of the device, two sequences per layer (attend()), or one by one;
+            its products in whole numbers over the 8-bit forms of their rows, which form_ holds
+            one after the other, or in floats.  The first such token sets the way
+            (try_options()), the probes of the runtime compare it with the processor
+            (leave_token_option()), and the tokens of the answers then time its options against
+            the other ways, the faster one staying (token_done()).  An option is settled once
+            nothing can change it: imposed, refused, left by a probe or timed.
         */
-        enum class graph_stage { untried, graphs, direct, kept, left };
+        struct token_way
+        {
+            bool graphs = false;
+            bool integer = false;
+        };
+        enum class trial_stage { waiting, integer, floats, graphs, direct, done };
         dlib::tt::gguf_launch_graphs graphs_;
-        graph_stage stage_ = graph_stage::untried;
-        bool use_graphs_ = false;
-        bool token_timed_ = false;
-        int stage_tokens_ = 0;
+        dlib::resizable_tensor form_;
+        token_way way_;
+        bool options_tried_ = false;
+        bool graphs_settled_ = false;
+        bool integer_settled_ = false;
+        bool probing_ = false;
+        trial_stage trial_ = trial_stage::waiting;
+        std::vector<double> samples_;
+        int trial_tokens_ = 0;
+        bool compared_products_ = false;
+        bool compared_launches_ = false;
+        double integer_seconds_ = 0;
+        double float_seconds_ = 0;
         double graph_seconds_ = 0;
         double direct_seconds_ = 0;
+        // Whether the pass is a token of the trial, and whether the previous pass was one, with their starts.
+        bool token_timed_ = false;
+        bool previous_timed_ = false;
         std::chrono::steady_clock::time_point token_start_;
+        std::chrono::steady_clock::time_point previous_start_;
 #if defined(DLIB_USE_CUDA)
         // The rows that cross the bus, each way, the tokens of a pass, and the keys and values they wrote.
         pinned_floats to_device_, from_device_, plan_staging_, kv_from_device_;

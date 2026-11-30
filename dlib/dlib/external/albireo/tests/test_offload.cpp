@@ -880,7 +880,11 @@ static int run_checks(int argc, char** argv)
     // Half precision arithmetic on an NPU or an Intel GPU: the comparisons are looser.
     const bool half = backend == "openvino" && device.find(":f32") == std::string::npos && device != "CPU";
 
-    // 1 and 2: every product on the device, against exact processor products.
+    /*
+        1 and 2: every product on the device, against exact processor products: in floats, then
+        with the products of the single tokens in whole numbers over activations rounded to 8 bits,
+        whose rounding the comparison of the distributions takes, then with a small budget.
+    */
     qk_set_exact_products(true);
     std::vector<float> exact;
     {
@@ -888,28 +892,35 @@ static int run_checks(int argc, char** argv)
         exact = run(rt, tokens, k, ms);
         std::printf("processor, exact products: %.1f ms\n", ms);
     }
-    for (int pass = 0; pass < 2; ++pass)
+    for (int pass = 0; pass < 3; ++pass)
     {
-        const bool small = pass == 1;
+        const bool small = pass == 2, whole_numbers = pass == 1;
         const long budget = small ? 16 : first_budget;
+        set_variable("ALBIREO_INTEGER_PRODUCTS", whole_numbers ? "on" : "off");
         tensor_device dev(device_config(device, budget, "device"), pool, print_log);
         cpu_runtime rt(file, cfg, pool, kv, 16);
         rt.set_offload(dev.make_offload());
         std::printf("%s\n", rt.description().c_str());
         const std::vector<float> got = run(rt, tokens, k, ms);
         const json st = dev.stats();
-        std::printf("device, every product, budget %s: %.1f ms, %s\n",
-            budget ? (std::to_string(budget) + " MB").c_str() : "automatic", ms, st.dump().c_str());
+        std::printf("device, every product, budget %s%s: %.1f ms, %s\n",
+            budget ? (std::to_string(budget) + " MB").c_str() : "automatic",
+            whole_numbers ? ", tokens in whole numbers" : "", ms, st.dump().c_str());
         const stats d = compare(exact.data(), got.data(), T, V);
-        report(small ? "device (small budget) vs exact" : "device vs exact", d);
+        report(small ? "device (small budget) vs exact" : whole_numbers ? "device, whole numbers, vs exact"
+            : "device vs exact", d);
         if (half)
             expect(d.mean_kl < 0.02 && d.top1 >= 0.9, "device products in half precision");
+        else if (whole_numbers)
+            // The activations of a token rounded to 8 bits move its logits as the usual kernels of the processor do.
+            expect(d.mean_kl < 0.01 && d.top1 >= 0.95, "device products of the tokens in whole numbers");
         else if (cfg.is_moe())
             // A rounding difference in the logits of the router can change the experts of a
             // token whose two candidates are close: the comparison bears on the distributions.
             expect(d.mean_kl < 0.01 && d.top1 >= 0.95, "device products");
         else
             expect(d.max_abs <= 2e-3 * std::max(1.0, d.scale) && d.top1 >= 0.97, "device products");
+        set_variable("ALBIREO_INTEGER_PRODUCTS", nullptr);
         expect(st["device_products"].as_int() > 0 || st["layer_passes"].as_int() > 0, "the device computed products");
         if ((backend == "cuda" || backend == "dlib") && !small && !cfg.is_moe())
         {

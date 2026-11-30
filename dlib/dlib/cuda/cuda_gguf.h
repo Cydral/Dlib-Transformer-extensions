@@ -29,7 +29,14 @@ namespace dlib
             int type,
             long rows,
             long cols,
-            size_t row_bytes
+            size_t row_bytes,
+            const tensor* quantized
+        );
+
+        void gguf_quantize_rows (
+            tensor& dest,
+            const tensor& src,
+            long cols
         );
 
         void gguf_matvec_group (
@@ -41,7 +48,8 @@ namespace dlib
             const long* rows,
             long cols,
             size_t row_bytes,
-            const tensor* const* biases
+            const tensor* const* biases,
+            const tensor* quantized
         );
 
         void gguf_matvec_swiglu (
@@ -53,7 +61,8 @@ namespace dlib
             int type,
             long rows,
             long cols,
-            size_t row_bytes
+            size_t row_bytes,
+            const tensor* quantized
         );
 
         class gguf_launch_graphs

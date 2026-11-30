@@ -2039,14 +2039,33 @@ namespace dlib { namespace tt
         int type,
         long rows,
         long cols,
-        size_t row_bytes
+        size_t row_bytes,
+        const tensor* quantized
     )
     {
 #ifdef DLIB_USE_CUDA
-        cuda::gguf_matvec(dest, src, weights, type, rows, cols, row_bytes);
+        cuda::gguf_matvec(dest, src, weights, type, rows, cols, row_bytes, quantized);
 #else
+        if (quantized && src.size() == static_cast<size_t>(cols) && gguf_blocks::integer_format(type))
+        {
+            cpu::gguf_matvec_quantized(dest, *quantized, weights, type, rows, cols, row_bytes);
+            return;
+        }
         DLIB_AVX2_TRY(gguf_matvec(dest, src, weights, type, rows, cols, row_bytes));
         cpu::gguf_matvec(dest, src, weights, type, rows, cols, row_bytes);
+#endif
+    }
+
+    void gguf_quantize_rows (
+        tensor& dest,
+        const tensor& src,
+        long cols
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::gguf_quantize_rows(dest, src, cols);
+#else
+        cpu::gguf_quantize_rows(dest, src, cols);
 #endif
     }
 
@@ -2059,16 +2078,17 @@ namespace dlib { namespace tt
         const long* rows,
         long cols,
         size_t row_bytes,
-        const tensor* const* biases
+        const tensor* const* biases,
+        const tensor* quantized
     )
     {
         DLIB_CASSERT(count >= 1 && count <= 3 && dests && weights && rows);
 #ifdef DLIB_USE_CUDA
-        cuda::gguf_matvec_group(dests, src, weights, count, type, rows, cols, row_bytes, biases);
+        cuda::gguf_matvec_group(dests, src, weights, count, type, rows, cols, row_bytes, biases, quantized);
 #else
         for (int p = 0; p < count; ++p)
         {
-            gguf_matvec(*dests[p], src, *weights[p], type, rows[p], cols, row_bytes);
+            gguf_matvec(*dests[p], src, *weights[p], type, rows[p], cols, row_bytes, quantized);
             if (biases && biases[p]) add(1, *dests[p], 1, *biases[p]);
         }
 #endif
@@ -2083,15 +2103,16 @@ namespace dlib { namespace tt
         int type,
         long rows,
         long cols,
-        size_t row_bytes
+        size_t row_bytes,
+        const tensor* quantized
     )
     {
         DLIB_CASSERT(work.size() == dest.size() && !is_same_object(dest, work));
 #ifdef DLIB_USE_CUDA
-        cuda::gguf_matvec_swiglu(dest, work, src, gate_weights, up_weights, type, rows, cols, row_bytes);
+        cuda::gguf_matvec_swiglu(dest, work, src, gate_weights, up_weights, type, rows, cols, row_bytes, quantized);
 #else
-        gguf_matvec(dest, src, gate_weights, type, rows, cols, row_bytes);
-        gguf_matvec(work, src, up_weights, type, rows, cols, row_bytes);
+        gguf_matvec(dest, src, gate_weights, type, rows, cols, row_bytes, quantized);
+        gguf_matvec(work, src, up_weights, type, rows, cols, row_bytes, quantized);
         silu_multiply(dest, work);
 #endif
     }

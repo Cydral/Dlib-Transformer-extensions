@@ -573,40 +573,59 @@ behind it. A graph of the device is one submission whatever the kernels it holds
 token, the layer pass therefore records the launches of a layer before its attention and those
 after it as two graphs (`tt::gguf_launch_graphs`) and replays them at the next tokens; the
 attention, which reads one more position at every token, is launched between them on the same
-stream. A graph is recorded again when a tensor it uses changes its address on the card. The
-graphs serve the first tokens of a model, through the passes that compare the card with the
-processor, then the launches go one by one for as many tokens, and the model keeps the graphs
-when its shortest token through them took under 97 % of the other; the log gives both times. A
-pass that differs from the processor through the graphs is compared again without them, and a
-step the card refuses turns them off with its reason in the log. `ALBIREO_LAUNCH_GRAPHS=off`
-keeps the launches one by one and `on` keeps the graphs without timing them. `test_device_ops`
-prints the time of a block launched one by one, replayed as two graphs around its attention, and
-replayed as one graph.
-For a pass of up to 8 tokens, as a step of the generation, a
-block of the card attends each token and key/value head, the positions of a token
-split among the blocks of the card when its heads alone would leave most of it idle, the partial
-sums being merged afterwards (the split of FlashDecoding). For a longer pass, as a chunk of a
-prompt, the card attends all the tokens together, with matrix products: it expands the keys and
+stream. A graph is recorded again when a tensor it uses changes its address on the card.
+
+The products of a single token may also multiply in whole numbers. Before the products of a row, the
+card rounds it to 8 bits (`tt::gguf_quantize_rows()`): each group of 32 values keeps a scale, its
+largest magnitude over 127, the whole numbers of its values, and the sums of the whole numbers of
+its two halves, which the minimums and offsets of the formats take. The products then read a quarter
+of the bytes of the floats, decode no weight to a float and multiply four bytes at a time with
+`__dp4a` (compute capability 6.1 and later; a loop of the same products before): a warp takes a row,
+its lanes a group each in the formats of 32 values (`gguf_matvec_q8_kernel`), or the words of a
+super-block together in Q4_K and Q6_K (`gguf_matvec_q8_k_kernel`,
+`gguf_blocks::lane_integer_products()`). The formats Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K and
+Q6_K have them, IQ4_NL and the floating formats keep their floats. A format whose products in whole
+numbers differ on the card from the same whole numbers multiplied by the processor
+(`cpu::gguf_matvec_quantized()`) keeps its floats on that card. The product of the logits of a token
+follows the layers.
+
+The first tokens of the answers of a model try these ways: the products in whole numbers then in
+floats, each way timed on 12 tokens after 3, the time of a token running from the start of the one
+before it to its own start, logits and sampling included, within one answer; then the launches one
+by one against the graphs. A way is kept when its median token takes under 97 % of the other, and
+the log gives the ways kept with their times. Before them, the passes that compare the card with the
+processor take a probe of single tokens, each one a pass as the generation makes it, the processor
+multiplying its floats meanwhile: tokens that differ give up the products in whole numbers, then the
+graphs, before the processor takes the attention back. Rounded to 8 bits in every product, the
+logits of a token lie farther from those of the processor than the rounding of floats leaves them:
+their probe tells a defect, whose logits lie anywhere, from that rounding.
+`ALBIREO_INTEGER_PRODUCTS=off` keeps the floats, and `ALBIREO_LAUNCH_GRAPHS=off` the launches one by
+one; `on` keeps a way without timing it. `test_device_ops` prints the time of a block launched one
+by one, replayed as two graphs around its attention and as one graph, and in whole numbers, with the
+products of each shape in whole numbers beside those of floats. For a pass of up to 8 tokens, as a
+step of the generation, a block of the card attends each token and key/value head, the positions of
+a token split among the blocks of the card when its heads alone would leave most of it idle, the
+partial sums being merged afterwards (the split of FlashDecoding). For a longer pass, as a chunk of
+a prompt, the card attends all the tokens together, with matrix products: it expands the keys and
 the values of the positions the pass attends to floats, head after head, then takes the tokens by
-runs, the scores of a run being one batched product of its queries with the keys, their softmax
-one launch with a block per row, and the outputs one batched product of the weights with the
-values. The work of that attention keeps within 384 MB, the tokens of a pass going in as many runs
-as it takes; a pass whose keys and values alone exceed it, beyond some 46,000 positions for 8
-key/value heads of 128 values, and a pass that holds the tokens of several sequences leave their
-attention to the processor. The layers of a pass the card attends exchange
-nothing with the processor: the tokens go to the card at the start of the pass, and the hidden
-state of the next token comes back at its end with the keys and values of the pass, which go into
-the pages of the processor, where the layers of a step of a model of 36 layers crossed the bus 72
-times. A page that a pass reads and the card lacks, or whose rows the processor wrote
-since, crosses whole before the pass. The copies take room in
-the budget of the device and grow with the conversations; the page of the block least recently read
-goes to another block, an idle model gives its copies back with its matrices, and a pass whose
-pages do not fit is attended by the processor. For a pass the processor attends, it
-keeps the attention over its pages, the biases, the normalizations of queries and keys and the
-rotary positions: a layer crosses the bus once each way, the queries, keys and values of its tokens
-to the processor and the outputs of their attention back, through pinned memory and asynchronous
-copies, where the products alone crossed it twice per product. Until version 1.0.28 every pass of
-more than 8 tokens went that way.
+runs, the scores of a run being one batched product of its queries with the keys, their softmax one
+launch with a block per row, and the outputs one batched product of the weights with the values. The
+work of that attention keeps within 384 MB, the tokens of a pass going in as many runs as it takes;
+a pass whose keys and values alone exceed it, beyond some 46,000 positions for 8 key/value heads of
+128 values, and a pass that holds the tokens of several sequences leave their attention to the
+processor. The layers of a pass the card attends exchange nothing with the processor: the tokens go
+to the card at the start of the pass, and the hidden state of the next token comes back at its end
+with the keys and values of the pass, which go into the pages of the processor, where the layers of
+a step of a model of 36 layers crossed the bus 72 times. A page that a pass reads and the card
+lacks, or whose rows the processor wrote since, crosses whole before the pass. The copies take room
+in the budget of the device and grow with the conversations; the page of the block least recently
+read goes to another block, an idle model gives its copies back with its matrices, and a pass whose
+pages do not fit is attended by the processor. For a pass the processor attends, it keeps the
+attention over its pages, the biases, the normalizations of queries and keys and the rotary
+positions: a layer crosses the bus once each way, the queries, keys and values of its tokens to the
+processor and the outputs of their attention back, through pinned memory and asynchronous copies,
+where the products alone crossed it twice per product. Until version 1.0.28 every pass of more than
+8 tokens went that way.
 
 Before their first use, the layers of the card pass probes against the processor alone, with the
 keys and values of the probe tokens in half precision in a pool of their own: in 8 bits, the keys
@@ -1737,13 +1756,13 @@ cmake --build build-albireo-win -j
 | `test_qkernels`  | every quantized kernel against its portable version and a reference in floats, the products of the prompts on 8-bit panels against a reference in double precision over the activations rounded to 8 bits, each token as computed in another pass, the attention by tiles against a reference in double precision, the bound of the scores of an attention (`qk_softcap()`) and the step of the state of a Mamba-3 layer (`qk_state_step()`) against their definitions in double precision, the expansion of Q6_K bit for bit with dlib, and the products of a group (`qk_matmul_group()`) against the same products computed one by one, bit for bit, for every format, 1 to 7 tokens and 1 to 12 threads, the products whatever the number of threads that share them, bit for bit, and the thread pool: every task of a section run once for 2 to 5,000 tasks, the exception of a task, two threads that open sections at once, and pools of 3, 8 and 16 threads; `test_qkernels_avxvnni` checks the kernels of AVX-VNNI, and skips the processors without its instructions |
 | `test_runtime`   | the logits of a model against `tests/reference_forward.py`, and the same results whatever the cut of the batches; `synthetic` checks the attention on a tiny model, then a tiny hybrid decoder (Mamba-3 layers, differential attentions, experts in a latent space) against the logits of the reference for 24 tokens, which `tests/data/hybrid.golden` holds, on two threads and on twelve, with 8-bit keys, by passes and by steps, its sequences cut and copied at the lengths of their saved states, and the states saved along the prompts (a lone token of a prompt, the prompt after generated tokens), then a tiny mixture of experts (8 experts of which 3 answer a token) cut the same ways; both models give the same logits, bit for bit, in their passes of a few tokens whether the products of a layer share their parallel sections or take one each, as a model given on the command line does; also as `test_runtime_portable`, without the instructions of AVX2 in the kernels. `test_runtime hybrid-model file.gguf` writes that tiny decoder, from which `python3 tests/reference_forward.py file.gguf hybrid.golden 1 2 ... 24` computes the logits again |
 | `test_tokenizer` | the tokenizer of a GGUF file against reference token sequences                     |
-| `test_offload`   | the products and the layers of a device against the processor kernels, the small budget path and the measured routing; `synthetic` runs a script of passes through the attention of the device on the tiny model, against the processor, then on a card that runs out of memory and has room again (`ALBIREO_TEST_CARD_FREE_MB` gives the device a card of that many megabytes less its copies), whose copies leave it, wait for the ceiling the release left to rise (`ALBIREO_TEST_CARD_RAISE_MS` gives the period of the rise), come back, then leave it again within the period of that rise, which bounds the next rises and doubles their period; then the tiny mixture of experts and the tiny hybrid decoder, whose steps hand their products over by groups, with a device that routes to the processor (the logits of the runtime alone, bit for bit), with the measured routing and with every product on the device; then the layers of the tiny hybrid decoder on the device, its experts in single precision then in Q8_0 with a latent exit in BF16, through a script of prompts, steps of two sequences, copies and cuts, against the processor, with a pass the device fails (`ALBIREO_TEST_HYBRID_FAILURE` gives the operation that fails), a pass that lacks memory, and states the device loses, which send the sequence back to its saved state; then the passes timed against the processor, for the dense and the hybrid decoder, the device keeping the passes of a few tokens, the longer ones, both or none (`ALBIREO_TEST_TIMED_PASSES` names them), with the logits of the processor and the count of the passes of the device in each case; with a model, the measured routing follows the usual kernels or, through the layers of the device, the exact products |
-| `test_device_ops` | on the processor, the lanes of the kernel of the card for Q4_K and Q6_K (`gguf_blocks::lane_products()`) against the processor kernels; then the operations of dlib on the weights in their GGUF formats (`tt::gguf_matvec`, `tt::gguf_dequantize`, `tt::rms_norm_rows`, `tt::silu_multiply`, and `tt::add` of the biases of the attention without cuDNN) against the processor kernels, for every format, with activations on 16 bytes and off them; the operations of the attention (`tt::rope_rows`, `tt::paged_kv_store` and `tt::paged_kv_gather` against the rows the processor writes, in half precision and in 8 bits, `tt::paged_attention` against a reference in double precision over heads of 32 to 256 values); the operations of the experts (`tt::expert_routes`, with scores that tie, `tt::gguf_matvec_picked`, `tt::squared_relu`, `tt::mix_rows`) and the step of a Mamba-3 layer (`tt::mamba3_step`, with the sizes of Olala mini among others, token by token then several tokens in one call) against the processor code of dlib; then the time of the products of one and of eight tokens on the matrices of a 2B model, of the attention of a generated token over 4,096 positions, of the 18 operations of a token in a block of Olala mini, one by one and chained, of the step of its Mamba-3 layer over 64 tokens, and of the 16 operations of a token in a block of a dense 4B model; the operations of the longer passes: `tt::gguf_gemm` for 64 and 130 tokens in every arithmetic the device computes with, through tiles of one row to the whole matrix, against products in double precision, with the float the halves set for a value beyond them, `tt::add_rms_norm_rows` against its definition, `tt::rope_rows` of two sets of rows against a call each, and `tt::paged_attention_rows` against `tt::paged_attention` for 40 consecutive tokens, from the start of a sequence and from position 300, in one run and in runs of seven; then their measures: the time of a launch of a kernel, chained and with the device waited for, the expansion of a tile, the products of 64 and of 512 tokens with a matrix of 9,728 by 2,560 in each arithmetic, and the attention of 512 tokens token by token and together |
+| `test_offload`   | the products and the layers of a device against the processor kernels, in floats then with the products of the single tokens in whole numbers over activations rounded to 8 bits, compared by their distributions, the small budget path and the measured routing; `synthetic` runs a script of passes through the attention of the device on the tiny model, against the processor, then on a card that runs out of memory and has room again (`ALBIREO_TEST_CARD_FREE_MB` gives the device a card of that many megabytes less its copies), whose copies leave it, wait for the ceiling the release left to rise (`ALBIREO_TEST_CARD_RAISE_MS` gives the period of the rise), come back, then leave it again within the period of that rise, which bounds the next rises and doubles their period; then the tiny mixture of experts and the tiny hybrid decoder, whose steps hand their products over by groups, with a device that routes to the processor (the logits of the runtime alone, bit for bit), with the measured routing and with every product on the device; then the layers of the tiny hybrid decoder on the device, its experts in single precision then in Q8_0 with a latent exit in BF16, through a script of prompts, steps of two sequences, copies and cuts, against the processor, with a pass the device fails (`ALBIREO_TEST_HYBRID_FAILURE` gives the operation that fails), a pass that lacks memory, and states the device loses, which send the sequence back to its saved state; then the passes timed against the processor, for the dense and the hybrid decoder, the device keeping the passes of a few tokens, the longer ones, both or none (`ALBIREO_TEST_TIMED_PASSES` names them), with the logits of the processor and the count of the passes of the device in each case; with a model, the measured routing follows the usual kernels or, through the layers of the device, the exact products |
+| `test_device_ops` | on the processor, the lanes of the kernel of the card for Q4_K and Q6_K (`gguf_blocks::lane_products()`) against the processor kernels; the products in whole numbers of each format that has them (`tt::gguf_quantize_rows()`, `tt::gguf_matvec()` with the 8-bit form of its row, alone, in a group with biases and gated) against the same whole numbers multiplied by the processor and against the products of floats, then a dense block in whole numbers, its queries, its output and its two graphs; then the operations of dlib on the weights in their GGUF formats (`tt::gguf_matvec`, `tt::gguf_dequantize`, `tt::rms_norm_rows`, `tt::silu_multiply`, and `tt::add` of the biases of the attention without cuDNN) against the processor kernels, for every format, with activations on 16 bytes and off them; the operations of the attention (`tt::rope_rows`, `tt::paged_kv_store` and `tt::paged_kv_gather` against the rows the processor writes, in half precision and in 8 bits, `tt::paged_attention` against a reference in double precision over heads of 32 to 256 values); the operations of the experts (`tt::expert_routes`, with scores that tie, `tt::gguf_matvec_picked`, `tt::squared_relu`, `tt::mix_rows`) and the step of a Mamba-3 layer (`tt::mamba3_step`, with the sizes of Olala mini among others, token by token then several tokens in one call) against the processor code of dlib; then the time of the products of one and of eight tokens on the matrices of a 2B model, of the attention of a generated token over 4,096 positions, of the 18 operations of a token in a block of Olala mini, one by one and chained, of the step of its Mamba-3 layer over 64 tokens, and of the 16 operations of a token in a block of a dense 4B model; the operations of the longer passes: `tt::gguf_gemm` for 64 and 130 tokens in every arithmetic the device computes with, through tiles of one row to the whole matrix, against products in double precision, with the float the halves set for a value beyond them, `tt::add_rms_norm_rows` against its definition, `tt::rope_rows` of two sets of rows against a call each, and `tt::paged_attention_rows` against `tt::paged_attention` for 40 consecutive tokens, from the start of a sequence and from position 300, in one run and in runs of seven; then their measures: the time of a launch of a kernel, chained and with the device waited for, the expansion of a tile, the products of 64 and of 512 tokens with a matrix of 9,728 by 2,560 in each arithmetic, and the attention of 512 tokens token by token and together |
 | `test_model_file` | a small Qwen3 model built in memory and 144 damaged forms of it (names given twice and tensors off the alignment among them), which the loader must all refuse without allocating more than 256 MB, then a sparse file of more than 2 GiB whose last tensor lies beyond 2 GiB, read mapped and streamed, each value of that tensor checked and the logits compared with those of the same model in a small file |
 | `test_engine_api` | the refusals of the C interface, three threads of requests with cancellations under the pressure of the keys and values, the unloading and the destruction during requests, one final event per request, the history of an answer read ahead of the next question, and the drafts of the answers that repeat, kept, the answers being those of the model without drafts |
 | `test_sampler`   | the draws with a draft against the distribution of the draws without one, a draft the filters leave out never returned, the most likely token at temperature 0, and the pending tokens of a verification counted by the penalties as the tokens accepted |
 | `test_chat_format` | the prompts of the agent mode and of each chat format against those of its template rendered by Jinja, the marker tokens and the parsing of the tool calls, whole or cut in pieces, the calls of Mistral with and without their identifier, the prompts of Mistral Small 3.2 (default system prompt joined with the dates, tools before the last question, identifiers of 9 characters for the calls and their results), the calls whose code leaves its quotes unescaped, the calls of Mistral and Granite 3 read to their end with a `"}"` in such code, followed by a space or not, or a marker in a string, a call followed by text or by JSON, two calls with a text between them, the calls a call cut short writes as examples, two Granite 3 calls without a marker between them, the XML parameters without their closing marker, on their lines or on one, an XML value that writes a parameter, given or not, or names one within a line, and an XML call cut inside a value, the Llama 3 answers that are no call and an earlier answer holding `</think>`; the prompts of the format of Olala (the instructions of its template for each reasoning effort, with and without tools, the effort of a request among those the model learned, the tools of a developer turn, the analyses kept along a loop of tool calls and dropped by a new question, a call and its result) and its answers read channel by channel, whole or cut in pieces, with the tools channel of a request without tools dropped, a marker inside a channel, a channel without content, a name longer than those of the channels and what a model writes after a complete answer dropped |
-| `test_host`      | in a data folder of its own: the files of the downloads and of the imports through no link, the refusals of the import route, the copies of models already installed, the identifiers of the imports, the replacement of a model file, the ranges of the downloads, a damaged database, the downloads of the models from a local server of official addresses, and from nowhere else (the address of a message without its query; a file of another size or of other bytes, a web page in place of a file and a server that fails, each failing the download with the address and its failure, the progress kept; a model of eight parts, one compressed, resumed with the part it lacked; a download cancelled at once; an address that answers twice 404, 410 or 451, or 401 or 403 with the error headers of the hub, by itself or through another address of its own server and without a web page, ending the download with the code `download_unavailable`, its progress and its partial files dropped and its address kept seven days, the same statuses from a web page or from another server a redirection led to, and 401 or 403 without these headers, staying failures of the transfer), the catalog and the feed of the updates from a local folder of the versions alone (the signed catalog of the repository and the signed feed of `tests/data` read from it; a file it lacks, answered with a line of text or with the page of a website, another signature, with no request to an official address), the installer of an update written through a new partial file and named once it has the size and the hash the feed names, each failure of the folder of the versions with the bounds of the tests shortened (web pages with 200 and 403, a proxy that asks for its authentication, connections reset or refused, a server that stalls or answers byte by byte) failing with the address and the failure, without exception, the local server still answering, the settings of an earlier version written again without the link of that version and the search providers, the graph of OpenVINO `auto` of a document before version 2 read `off` unless its accelerator is `cpu`, the 8192 tokens of an answer of the relay of a document before version 3 read 16384, and the web access through a local server (the public addresses on both sides of each range, the addresses refused before any connection, a page, a text cut at 2 MB, a type refused, the PDF files above 20 MB, a redirection to a private address, the search of Wikipedia, the refusals offline, with the web access turned off and without provider), and the relay (its secret kept out of `settings.json` for its provider, address and user, the model and the key of the other providers kept beside it, read again at the next start and found again at the return to their provider, the relay turned off in between, the mask of a key refused for another provider or another address, the substitutes of an answer cut anywhere restored at the boundaries of words, the memory of the pseudonymization served again, bounded and forgetting, the requests of an engine of OpenAI, of OpenAI itself through its Responses interface (its roles, its image, its effort, the summary of its reasoning and its commentary, its search of the web with its sources, an answer cut at its bound, the summary then the stream refused to an account and left out from then on, a key quoted in part masked), of Ollama and of Claude to a local server that answers as each and as Pseudalis, the texts and the descriptions of the images sent pseudonymized, a refused key, an account without credit, the substitutes left in the answer for a check, an address without `/v1` or with the path of an operation reaching the interface at `/v1`, the codes, statuses and messages of the failures of the test, the refusals of the tools, of the offline mode and of a missing key, offline an engine of this computer answering with Pseudalis while the downloads are cancelled and the providers of the Internet and the public addresses refused before any connection, and a log that names no key and no value) |
+| `test_host`      | in a data folder of its own: the files of the downloads and of the imports through no link, the refusals of the import route, the copies of models already installed, the identifiers of the imports, the replacement of a model file, the ranges of the downloads, a damaged database, the downloads of the models from a local server of official addresses, and from nowhere else (the address of a message without its query; a file of another size or of other bytes, a web page in place of a file and a server that fails, each failing the download with the address and its failure, the progress kept; a model of eight parts, one compressed, resumed with the part it lacked; a download cancelled at once; an address that answers twice 404, 410 or 451, or 401 or 403 with the error headers of the hub, by itself or through another address of its own server and without a web page, ending the download with the code `download_unavailable`, its progress and its partial files dropped and its address kept seven days, the same statuses from a web page or from another server a redirection led to, and 401 or 403 without these headers, staying failures of the transfer), the catalog and the feed of the updates from a local folder of the versions alone (the signed catalog of the repository and the signed feed of `tests/data` read from it; a file it lacks, answered with a line of text or with the page of a website, another signature, with no request to an official address), the installer of an update written through a new partial file and named once it has the size and the hash the feed names, each failure of the folder of the versions with the bounds of the tests shortened (web pages with 200 and 403, a proxy that asks for its authentication, connections reset or refused, a server that stalls or answers byte by byte) failing with the address and the failure, without exception, the local server still answering, the settings of an earlier version written again without the link of that version and the search providers, the graph of OpenVINO `auto` of a document before version 2 read `off` unless its accelerator is `cpu`, the 8192 tokens of an answer of the relay of a document before version 3 read 16384, and the web access through a local server (the public addresses on both sides of each range, the addresses refused before any connection, a page, a text cut at 2 MB, a type refused, the PDF files above 20 MB, a redirection to a private address, the search of Wikipedia, the refusals offline, with the web access turned off and without provider), and the relay (its secret kept out of `settings.json` for its provider, address and user, the model and the key of the other providers kept beside it, the profiles typed for the other providers kept by one change, the account of GitHub Copilot kept from its sign-in, read again at the next start and found again at the return to their provider, the relay turned off in between, the mask of a key refused for another provider or another address, the substitutes of an answer cut anywhere restored at the boundaries of words, the memory of the pseudonymization served again, bounded and forgetting, the requests of an engine of OpenAI, of OpenAI itself through its Responses interface (its roles, its image, its effort, the summary of its reasoning and its commentary, its search of the web with its sources, an answer cut at its bound, the summary then the stream refused to an account and left out from then on, a key quoted in part masked), of Ollama and of Claude to a local server that answers as each and as Pseudalis, the texts and the descriptions of the images sent pseudonymized, a refused key, an account without credit, the sign-in to GitHub Copilot through a local server that answers as GitHub (an application unknown or whose device flow is off, the code to type, the token that goes to the settings with its account and its base and never to the state of the sign-in, a sign-in refused), the models of chat of its account with their traits and Automatic answered by the default one through the chat completions, a model of the responses alone, a token refused, the substitutes left in the answer for a check, an address without `/v1` or with the path of an operation reaching the interface at `/v1`, the codes, statuses and messages of the failures of the test, the refusals of the tools, of the offline mode and of a missing key, offline an engine of this computer answering with Pseudalis while the downloads are cancelled and the providers of the Internet and the public addresses refused before any connection, and a log that names no key and no value) |
 | `engine_chat`    | drives an engine library through its C interface: chat, images with their projector (`--image`, `--detail`), tools, the results of the tool calls given back to the model as the agent mode gives them (`--tools --tool-result`), reasoning and its budget (`--budget`), the sampling the authors of the model advise (`--temperature auto`) and a presence penalty (`--presence`), the drafts of the answers (`--draft N`, 0 for none) and the products of the prompts on floats (`--floats`), the threads (`--threads`) and the time they wait for the next parallel section before they sleep (`--spin`, in microseconds), the device of the OpenVINO engine over `DLIB_NPU_DEVICE` (`--device`, written to the environment block of the process, which dlib reads on Windows whatever the runtime of C of the program), its graph (`--graph off\|auto\|on`) and the cache of the engine where the graph writes its weights (`--cache-dir`), parallel requests, turns with pauses (`--turns --pause`), embeddings compared with a reference; it ends without unloading the engine of a device, as the service does |
 | `bench_runtime`  | the tokens per second of the runtime as `llama-bench` of llama.cpp measures its own: a prompt of 512 tokens drawn at random, read in passes of the size of the engine with the logits of the last token of each (`pp512`), and 128 tokens written one pass each from an empty sequence (`tg128`), each test run once unmeasured then 5 times, with the mean and the standard deviation of its repetitions; neither a tokenization nor a sampling counts. `--threads 8,24` runs the tests for each number of threads, `--prompt`, `--generate`, `--repetitions`, `--batch` and `--depth` (positions the sequence holds before each test) set them, `--parallel` adds the steps of several sequences in one pass, each after the first tokens of a prompt, 64 at most, `--kv` gives the format of the keys and values, those of the engine by default, and `--floats` computes the prompts on floats; also as `bench_runtime_avxvnni`. A tree with a device engine builds it as `bench_offload`, which hands the layers to the device as the engine does (`--routing`, `--device`, `--offload-mb`, `--precision` for the arithmetic of the products of the longer passes): its unmeasured runs hold the probes and the measures of the first passes, and it prints the log and the statistics of the device |
 | `test_ov_graph`  | the graph of OpenVINO of a model against the processor runtime (OpenVINO tree): the logits of a prompt read by passes and of single steps, compared as distributions, with the hidden states; a sequence cut inside its positions and read further, against the processor runtime and against a new sequence of the same runtime that reads the same tokens, which the cut sequence of the graph has to match within a divergence of 0.01, a second sequence that copies the start of the first, both stepping in one batch, then again after `trim_memory()`; with Qwen3-VL, an image of 4 x 4 tokens with multimodal positions and DeepStack slices; the speeds of both runtimes and the memory the graph takes; `-mask` gives the processor the graph of the other devices, whose attention takes the causal mask as an input, `-f32` has the other devices compute in single precision rather than in half precision, and `-dq` leaves their plugin its default, which rounds the inputs of the products of the long passes of a prompt to 8 bits; a comparison whose largest divergence exceeds 0.1 names its pass or step and the most probable tokens of both runtimes with their probabilities. `test_ov_graph model.gguf [device] [threads] [f16\|u8][-mask][-f32][-dq] [prompt] [chunk] [steps]` |
@@ -1909,12 +1928,16 @@ Two ways to update an installed computer:
   update wizard;
 - automatically: once a version is published (see [Publishing a version](#publishing-a-version)),
   the service reads the signed feed at its start and every six hours on the website of Cydral
-  Technology, downloads the installer without models in the background from the same folder,
-  checks its size, its SHA-256 and the signature of the feed, and the menu of the icon offers
-  "Install version <version> and restart"; otherwise the update is installed at the next start of
-  the service. "Check for updates" asks the feed at once. The versions up to 1.0.24 read their
-  updates elsewhere, in a storage space that no longer receives them: they are updated by hand,
-  once, with an installer of the website.
+  Technology, downloads the installer without models in the background from the same folder, checks
+  its size, its SHA-256 and the signature of the feed, and the menu of the icon offers "Install
+  version <version> and restart"; otherwise the update is installed at the next start of the
+  service. "Check for updates" asks the feed at once. A check that cannot download from the website,
+  which is out of reach for a while or which a computer that wakes from sleep calls before its
+  network is back, comes again 15 minutes later, then after twice the previous wait each time it
+  fails again, six hours at most. Meanwhile the menu names the failure in a few words under "Check
+  for updates" (website unreachable, update not online yet, update failed), and that entry opens its
+  whole text. The versions up to 1.0.24 read their updates elsewhere, in a storage space that no
+  longer receives them: they are updated by hand, once, with an installer of the website.
 
 ## Settings
 
@@ -2253,7 +2276,7 @@ The model `albireo-relay` of the interface sends a discussion to an external eng
 settings name, through the service ([`host/relay.h`](host/relay.h)): the service then serves as a
 proxy between the web application, or any client of its interface, and the external engine, whose
 address and key the clients never see. The other models keep the engine of the computer, and the
-discussions keep it until they turn the relay on. Four providers are known, and the settings keep
+discussions keep it until they turn the relay on. Five providers are known, and the settings keep
 what was given for each of them:
 
 | Provider | Address | Authentication | Models |
@@ -2262,6 +2285,7 @@ what was given for each of them:
 | `chatgpt` | `https://api.openai.com/v1/responses`, the Responses interface of OpenAI | a key (`Authorization: Bearer`) | the five latest models of OpenAI, below |
 | `claude` | `https://api.anthropic.com/v1/messages` | a key (`x-api-key`) | the seven latest models of Anthropic, below |
 | `ollama` | `https://ollama.com/v1`, interface of OpenAI | a key | five models of the cloud of Ollama, below |
+| `copilot` | `https://api.githubcopilot.com`, or the base that the sign-in finds for the account | the token of the sign-in through GitHub, or a fine-grained token of GitHub (`Authorization: Bearer`) | the models of chat of the account, or Automatic, its default one, below |
 
 Ollama ended its free plan on 31 August 2026: an account without subscription, Pay as you go, pays
 each request by its tokens with the credits it bought. The relay offers the models of the lowest
@@ -2312,30 +2336,68 @@ masked, as OpenAI quotes the first and the last characters of a key it refuses, 
 These models may stay silent ten minutes before the relay gives up, the bound of the libraries of
 OpenAI, the other providers five.
 
+GitHub Copilot serves the models of the plan of a GitHub account, each request counting against that
+plan at the rate GitHub sets for its model. The page of the relay signs the account in through the
+device flow of GitHub ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)): Sign in with GitHub has
+the service ask GitHub for a code, which goes to the clipboard while the browser opens the page of
+GitHub where the user types it and grants Albireo its access; the service meanwhile asks GitHub for
+the token at the pace GitHub sets, until the user grants it, refuses it, or the code expires. The
+token goes to `relay.secret` with the other secrets of the relay, never to the tray, an answer or a
+log; the account it belongs to and the base of the interface of GitHub Copilot for that account,
+which the interface of GitHub gives (`viewer.copilotEndpoints.api` of its GraphQL schema), go to
+`settings.json`. Sign out deletes the token, which the page of the authorized applications of GitHub
+also revokes. The sign-in goes through an OAuth application of GitHub with its device flow turned
+on, which names Albireo to GitHub and holds neither account nor plan. It is registered once, by
+those who build the copies they distribute, in the developer settings of a GitHub account or of an
+organization (Settings, Developer settings, OAuth Apps, then Enable Device Flow), and its owner can
+transfer it to an organization; its client goes into the build through the CMake variable
+`ALBIREO_GITHUB_CLIENT_ID`, and the page of the relay asks for a client only in a build without one.
+Each person who signs in grants that application access with the GitHub account the browser holds:
+the token is issued to that account, and the requests count against its Copilot plan, whoever
+registered the application. A fine-grained token of GitHub with the permission Copilot Requests,
+typed in place of the sign-in, serves the same way for the account that owns it. The relay lists the
+models of chat of the account (`GET /models`), leaving aside those of embeddings, those a policy
+turns off and those its picker does not offer, with their context windows, the tokens of their
+answers, their images and their levels of reasoning effort; Automatic stands for the model the
+account names as its default for chat. Each request goes to the interface the list names for its
+model: its chat completions when it lists them, else its responses, else its messages, in the forms
+the relay already writes for OpenAI and Anthropic. Every request names an integration in its header
+`Copilot-Integration-Id`, which the interface of GitHub Copilot asks of each one: the relay names
+the one of the command line of GitHub Copilot, `copilot-developer-cli`, through which the Copilot
+SDK of GitHub serves the applications of its users.
+
 | Setting of `relay` | Default | Meaning |
 |--------------------|---------|---------|
 | `enabled` | false | the relay offered to the discussions |
-| `provider` | `openai` | `openai`, `chatgpt`, `claude` or `ollama` |
-| `url` | `""` | `openai`: the base of its interface, where `/chat/completions` and `/models` lie |
-| `model` | `""` | the model of the provider |
-| `auth`, `user`, `secret` | `key` | `openai`: `key`, `basic` or `none`; the others take a key |
-| `context`, `max_output`, `images`, `reasoning` | 131072, 16384, false, false | `openai`: what its model offers |
+| `provider` | `openai` | `openai`, `chatgpt`, `claude`, `ollama` or `copilot` |
+| `url` | `""` | `openai`: the base of its interface, where `/chat/completions` and `/models` lie; `copilot`: the base of the interface of its account, which its sign-in finds |
+| `model` | `""` | the model of the provider; `copilot`: `auto` for the default model of the account |
+| `auth`, `user`, `secret` | `key` | `openai`: `key`, `basic` or `none`; the others take a key; `copilot`: the account of the sign-in as `user`, the token as `secret` |
+| `context`, `max_output`, `images`, `reasoning` | 131072, 16384, false, false | `openai`: what its model offers; `copilot`: what the list of the account gives for the model chosen |
+| `client_id` | `""` | `copilot`: the client of the OAuth application of GitHub of the sign-in, when the build names none |
 | `pseudonymize` | false | the texts leave through Pseudalis |
 | `tags` | false | the values leave as their tags rather than as their substitutes alone |
 | `keep_substitutes` | false | the answers keep the substitutes, without their values: a check of what left the computer |
-| `saved` | `{}` | what was given for the other providers, by provider: their `url`, `model`, `auth`, `user`, `secret`, `context`, `max_output`, `images` and `reasoning`; the service alone writes it |
+| `saved` | `{}` | what was given for the other providers, by provider: their `url`, `model`, `auth`, `user`, `secret`, `context`, `max_output`, `images`, `reasoning` and `client_id`; the service alone writes it |
 
 `url`, `model`, `auth`, `user`, `secret`, `context`, `max_output`, `images` and `reasoning` are
 those of the provider of the relay. A change of `provider` moves them to `saved` and takes those
 saved for the provider named, their defaults without any, before the other members of the change
 apply: a return to a provider finds its model and its key again, without typing them, whether the
-relay was turned off in between or not, and turning the relay off keeps them all. `pseudonymize`,
-`tags` and `keep_substitutes` hold for every provider. A `settings.json` of an earlier version,
-which has no `saved`, reads as before.
+relay was turned off in between or not, and turning the relay off keeps them all. A change may
+also give `profiles`, an object by provider, with what was typed for the other providers: each
+applies to the profile saved for its provider, the mask of a key standing for the key stored for it
+under the same rule, and a profile left blank leaves `saved`. The tray sends there what its form
+holds for every provider it showed, so that one saving keeps the keys and the models typed for
+each of them. The account and the base of GitHub Copilot come from its sign-in alone: a change
+leaves them as they are, but for a token typed in place of the one stored. `pseudonymize`, `tags`
+and `keep_substitutes` hold for every provider. A `settings.json` of an earlier version, which has
+no `saved`, reads as before.
 
 The key or the password is written to `relay.secret` beside `settings.json`, encrypted with DPAPI
 for the account of the service on Windows, with the provider, the address and the user it was
-given for, those of the saved providers beside it, each with its own: the settings and the answers
+given for, those of the saved providers beside it, each with its own, the token of GitHub Copilot
+with its provider alone, which goes to the hosts of GitHub only: the settings and the answers
 of the administration interface give each of them as `********`, which stands for the secret of its
 provider with that address and that user only, so that a change of them asks for the key again, the
 mask sent for a provider that has no key is refused (400 `relay_secret`), and a `settings.json`
@@ -2398,34 +2460,44 @@ substitutes.
 | `POST /v1/chat/completions` with `"model": "albireo-relay"` | the answer of the external engine, whole or streamed, its reasoning in `reasoning_content`; `reasoning_effort` gives the level of effort among those of the model, `reasoning` turns on or off the reasoning of a model that takes no level; `"web_search": true` has Claude or a model of OpenAI search the web |
 | `GET /v1/models` | `albireo-relay` once the relay is ready, with its provider, its model, its inputs and its context |
 | `GET /albireo/v1/relay` | the providers, their models with their traits, the state of the relay and of Pseudalis, without address nor key |
-| `POST /albireo/v1/relay/test` | administration: the models of the provider that the given settings reach, the mask standing for the stored key under the same rule, with `url` when the interface answers at another base than the address typed; a failure gives its `code` (`relay_http_key`, `relay_http_credit`, `relay_http_address`, `relay_unreachable`...), the HTTP status in `args.s` and the message of the engine in `detail` |
+| `POST /albireo/v1/relay/test` | administration: the models of the provider that the given settings reach, the mask standing for the stored key under the same rule, with `url` when the interface answers at another base than the address typed, and for `copilot` the traits of each model in `details` and the account of the token in `user`; a failure gives its `code` (`relay_http_key`, `relay_http_credit`, `relay_http_address`, `relay_unreachable`...), the HTTP status in `args.s` and the message of the engine in `detail` |
+| `POST /albireo/v1/relay/copilot/sign-in` | administration: starts the sign-in to GitHub Copilot with the application `client_id` of the body, else the one of the build: `user_code` and `verification_uri`, the code and the page of GitHub where the user types it, and `expires_in`; a refusal gives its `code` (`copilot_no_application`, `copilot_application`, `copilot_device_flow`, `relay_offline`...) |
+| `GET /albireo/v1/relay/copilot/sign-in` | administration: the state of the sign-in, `idle`, `waiting` with its code, `done` with the account in `user`, `denied`, `expired` or `failed` with its `code` |
+| `DELETE /albireo/v1/relay/copilot/sign-in` | administration: ends the sign-in in progress |
 | `POST /albireo/v1/count` | for `albireo-relay`, the tokens as the general model of the computer counts them, about four bytes a token without it, and the context of the external model |
 | `GET /albireo/v1/status` | `relay`: its state, its model and its traits, `image_mode`, `sent`, `described` or `none`, `scope`, a fingerprint of its provider, address, authentication and user that names none of them, `web_search`, whether the models of its provider search the web themselves, `web`, whether a request may ask them to, `keep_substitutes` and `offline` |
 
-The Models window of the tray has two tabs, the models of the computer and the relay, whose page
-sets the provider, its address, its authentication, its model and the pseudonymization, tests the
-connection and saves them. A provider chosen in its list shows what was typed for it since the
-window opened, else what the settings keep for it, its key as `********`: going back to a provider
-asks for no key again. The model of an `openai` engine is typed, and the models that its engine
-lists fill the proposals of the field at the opening, once the field of its address, of its user or
-of its key is left, and when the list opens, never while a field is typed, a listing that fails
-saying nothing. The Test button gives the failures in the language of the tray, the message of the
-engine after them. Beside the pseudonymization, the icon of Pseudalis marks its state, which the
-service names by a code the tray translates (`not_installed`, `no_authority`, `unprotected`,
-`failed`), and a note below tells what Pseudalis does. In the web application, a ready relay puts a
-padlock beside the Send button: closed while the discussion is answered on the computer, red and
-open, with the name of the external model, while its questions leave the computer. The discussion
-keeps its choice for the provider, the model, the address and the pseudonymization it was made for,
-another one since asking for a new click; the button of the reasoning becomes a menu of the levels
-of effort of the external model when it takes some, its default first; the Agent button is disabled,
-and the Web button searches the web through Claude or a model of OpenAI, off while the relay
-pseudonymizes, a choice that holds for the model it was made for, so that a relay that lapses hands
-no search of the web to a model of the computer. An answer of the relay shows the name of the
-external model below it from its first moment, as the answers of the models of the computer show
-theirs. The images go to the external model when it reads them and the pseudonymization is off;
-otherwise the model of the computer that reads images, the one of the general function first,
-describes each of them, its text copied in full, and the description takes its place, kept for the
-next turns of the discussion.
+The Models window of the tray has two tabs, each with its icon, the models of the computer and the
+relay, whose page sets the provider, its address, its authentication, its model and the
+pseudonymization, tests the connection and saves them. A provider chosen in its list shows what was
+typed for it since the window opened, else what the settings keep for it, its key as `********`:
+going back to a provider asks for no key again, and Save keeps what was typed for every provider
+shown. The page of GitHub Copilot shows the account signed in, the buttons of its sign-in, the field
+of a token, the client of the application of GitHub when the build names none, and the list of the
+models of the account, Automatic first, with the traits of the model chosen. While it is open, the
+page reads again every five seconds the state of the service, Pseudalis and the offline mode, the
+form staying as typed, and its Refresh button reads it at once with the models of the provider
+shown. The window paints the controls of a page or of a provider once they are all in place, so that
+it does not flicker when the page or the provider changes. The model of an `openai` engine is typed,
+and the models that its engine lists fill the proposals of the field at the opening, once the field
+of its address, of its user or of its key is left, and when the list opens, never while a field is
+typed, a listing that fails saying nothing. The Test button gives the failures in the language of
+the tray, the message of the engine after them. Beside the pseudonymization, the icon of Pseudalis
+marks its state, which the service names by a code the tray translates (`not_installed`,
+`no_authority`, `unprotected`, `failed`), and a note below tells what Pseudalis does. In the web
+application, a ready relay puts a padlock beside the Send button: closed while the discussion is
+answered on the computer, red and open, with the name of the external model, while its questions
+leave the computer. The discussion keeps its choice for the provider, the model, the address and the
+pseudonymization it was made for, another one since asking for a new click; the button of the
+reasoning becomes a menu of the levels of effort of the external model when it takes some, its
+default first; the Agent button is disabled, and the Web button searches the web through Claude or a
+model of OpenAI, off while the relay pseudonymizes, a choice that holds for the model it was made
+for, so that a relay that lapses hands no search of the web to a model of the computer. An answer of
+the relay shows the name of the external model below it from its first moment, as the answers of the
+models of the computer show theirs. The images go to the external model when it reads them and the
+pseudonymization is off; otherwise the model of the computer that reads images, the one of the
+general function first, describes each of them, its text copied in full, and the description takes
+its place, kept for the next turns of the discussion.
 
 ### Pseudonymization through Pseudalis
 
