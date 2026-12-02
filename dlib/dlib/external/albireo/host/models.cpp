@@ -416,6 +416,44 @@ namespace albireo
         return pair;
     }
 
+    namespace
+    {
+        /*
+            The parameters that compute a token in a mixture of experts: those of every tensor
+            but the experts, and of the tensors of the experts (names ending in _exps) the share
+            of the experts of a token, expert_used_count of expert_count.  0 for a decoder
+            without experts.
+        */
+        uint64_t active_parameters_of(const dlib::gguf_reader& g, const std::string& arch)
+        {
+            const int64_t count = g.get_int(arch + ".expert_count", 0);
+            const int64_t used = g.get_int(arch + ".expert_used_count", 0);
+            if (count <= 0 || used <= 0 || used > count) return 0;
+            uint64_t shared = 0, experts = 0;
+            for (const auto& t : g.tensors())
+            {
+                if (t.name.find("_exps.") != std::string::npos) experts += t.n_elements();
+                else shared += t.n_elements();
+            }
+            if (experts == 0) return 0;
+            return shared + static_cast<uint64_t>(static_cast<double>(experts) * static_cast<double>(used)
+                / static_cast<double>(count));
+        }
+    }
+
+    uint64_t gguf_active_parameters(const std::string& path)
+    {
+        try
+        {
+            dlib::gguf_reader g(path);
+            return active_parameters_of(g, g.get_str("general.architecture", ""));
+        }
+        catch (const std::exception&)
+        {
+            return 0;
+        }
+    }
+
     json describe_gguf(const std::string& path)
     {
         json d = json::object();
@@ -474,6 +512,9 @@ namespace albireo
             if (!g.get_str(arch + ".layer_types", "").empty() && window > 0 && window < context) context = window;
             d["context"] = context;
             d["experts"] = static_cast<long long>(g.get_int(arch + ".expert_count", 0));
+            // The parameters that compute a token, for a mixture of experts (host/model_fit.h).
+            const uint64_t active = active_parameters_of(g, arch);
+            if (active > 0) d["active_parameters"] = static_cast<unsigned long long>(active);
             /*
                 A decoder that reads images: Qwen3-VL, a LLaVA decoder, whose vocabulary holds
                 <image>, or a Mistral decoder, whose vocabulary holds [IMG] and [IMG_END].

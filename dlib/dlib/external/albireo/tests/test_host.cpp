@@ -87,6 +87,7 @@
 
 #include <zlib.h>
 
+#include <dlib/data_io/gguf_reader.h>
 #include <dlib/external/httplib/httplib.h>
 
 #include "../common/builtin_models.h"
@@ -97,6 +98,7 @@
 #include "../host/crypto.h"
 #include "../host/distribution.h"
 #include "../host/http_fetch.h"
+#include "../host/model_fit.h"
 #include "../host/models.h"
 #include "../host/pseudonyms.h"
 #include "../host/relay.h"
@@ -800,6 +802,20 @@ int main(int argc, char** argv)
         check(h["arch"].as_string() == "olala" && h["context"].as_int() == 2048 && h["experts"].as_int() == 8
             && h["reasoning"].as_bool(false) && !h["reasoning_always"].as_bool(true) && h["tools"].as_bool(false)
             && h["quantization"].as_string() == "F32", "a hybrid decoder described from its header (" + h.dump() + ")");
+        // Its active parameters: every tensor but the experts, and the share of the experts a token takes.
+        {
+            dlib::gguf_reader g(hybrid_path);
+            const int64_t count = g.get_int("olala.expert_count", 0), used = g.get_int("olala.expert_used_count", 0);
+            uint64_t shared = 0, experts = 0;
+            for (const auto& t : g.tensors())
+                (t.name.find("_exps.") != std::string::npos ? experts : shared) += t.n_elements();
+            const uint64_t expected = shared + static_cast<uint64_t>(static_cast<double>(experts) * used / count);
+            check(experts > 0 && used < count && h["active_parameters"].as_int(0) == static_cast<long long>(expected)
+                && albireo::gguf_active_parameters(hybrid_path) == expected
+                && expected < static_cast<uint64_t>(h["parameters"].as_int(0)),
+                "the active parameters of a mixture of experts count the share of the experts of a token (" +
+                std::to_string(expected) + " of " + std::to_string(h["parameters"].as_int(0)) + ")");
+        }
         albireo::remove_file(hybrid_path);
         m.stop();
     }
@@ -1233,6 +1249,65 @@ int main(int argc, char** argv)
             check(waits == std::vector<int64_t>{ 900, 1800, 3600, 7200, 14400, 21600, 21600 },
                 "the checks that cannot reach the website come again after 15, 30, 60, 120 and 240 minutes, then "
                 "at the usual period");
+        }
+
+        /*
+            The models that suit the hardware (host/model_fit.h): a card that holds the model and
+            its work, else the memory of the computer, within half its size, read fast enough
+            for ten tokens per second at the throughput measured or at 20 GB/s, the share of the
+            active parameters of a mixture of experts read for each token.
+        */
+        {
+            const uint64_t gib = uint64_t(1) << 30;
+            auto model = [](uint64_t decoder, uint64_t files, uint64_t parameters, uint64_t active) {
+                albireo::fit_model m;
+                m.decoder = decoder;
+                m.files = files;
+                m.parameters = parameters;
+                m.active_parameters = active;
+                return m;
+            };
+            auto hardware = [](uint64_t memory, std::vector<uint64_t> cards, double throughput) {
+                albireo::fit_hardware h;
+                h.memory = memory;
+                h.cards = cards;
+                h.throughput = throughput;
+                return h;
+            };
+            const albireo::fit_model eight = model(5000000000ull, 5400000000ull, 8000000000ull, 0);
+            const albireo::fit_model large = model(14300000000ull, 14300000000ull, 23600000000ull, 0);
+            const albireo::fit_model two = model(1100000000ull, 1450000000ull, 1700000000ull, 0);
+            const albireo::fit_model four = model(2500000000ull, 2750000000ull, 4000000000ull, 0);
+            const albireo::fit_model experts = model(6300000000ull, 6300000000ull, 6780000000ull, 1000000000ull);
+            const albireo::fit_model dense_view = model(6300000000ull, 6300000000ull, 6780000000ull, 0);
+            const albireo::fit_model twelve = model(12000000000ull, 12000000000ull, 20000000000ull, 0);
+            auto code = [](const albireo::fit_model& m, const albireo::fit_hardware& h) {
+                const json r = albireo::model_fit(m, h);
+                return r["code"].as_string() + (r["suited"].as_bool(false) ? "+" : "-") + ":"
+                    + std::to_string(r["memory"].as_int(0));
+            };
+            const albireo::fit_hardware card12 = hardware(32 * gib, { 12000000000ull }, 0);
+            const albireo::fit_hardware laptop = hardware(32 * gib, {}, 0);
+            const albireo::fit_hardware small = hardware(16 * gib, {}, 0);
+            const albireo::fit_hardware measured = hardware(32 * gib, {}, 30e9);
+            const albireo::fit_hardware two_cards = hardware(64 * gib, { 8000000000ull, 24000000000ull }, 0);
+            const std::string all = code(eight, card12) + " " + code(large, card12) + " " + code(large, small) + " "
+                + code(two, laptop) + " " + code(four, laptop) + " " + code(four, measured) + " "
+                + code(experts, laptop) + " " + code(dense_view, laptop) + " " + code(twelve, two_cards);
+            const std::string memory32 = std::to_string(32 * gib), memory16 = std::to_string(16 * gib);
+            check(all == "card+:12000000000 too_slow-:" + memory32 + " too_large-:" + memory16 + " memory+:" + memory32
+                + " too_slow-:" + memory32 + " memory+:" + memory32 + " memory+:" + memory32 + " too_slow-:" + memory32
+                + " card+:24000000000",
+                "the models suit a card that holds them, else the memory of the computer that holds them and reads "
+                "them fast enough, the active parameters of a mixture of experts and the throughput measured counted ("
+                + all + ")");
+            check(albireo::fit_card_room(4 * gib) == 3 * gib
+                && albireo::fit_card_room(16000000000ull) == 14400000000ull
+                && albireo::fit_work_memory(2000000000ull) == gib + 100000000ull
+                && albireo::fit_token_bytes(experts) == 929203539ull
+                && albireo::fit_token_bytes(eight) == 5000000000ull,
+                "a card keeps 1 GiB or a tenth of its memory, a model 1 GiB and 5 % of its files for its work, and a "
+                "token reads the share of the decoder of the active parameters");
         }
 
         // The updates: the feed and its signature come from the folder of the versions alone.
@@ -3368,9 +3443,22 @@ int main(int argc, char** argv)
             wrong.secret = "gho_wrong";
             const json refused_token = relay.test(wrong);
             check(listed["ok"].as_bool(false) && listed["models"].size() == 3 && traits
-                && listed["user"].as_string() == "octocat" && refused_token["code"].as_string() == "relay_http_key",
+                && listed["user"].as_string() == "octocat"
+                && refused_token["code"].as_string() == "copilot_token_refused",
                 "the list of the models of GitHub Copilot keeps the models of chat of the account with their traits, "
                 "its default one marked, and a token refused says so (" + listed.dump() + ")");
+            // The relay with the token refused waits for a new sign-in; the token of the sign-in is ready.
+            albireo::relay_settings refused_relay = wrong;
+            refused_relay.enabled = true;
+            albireo::relay_settings signed_relay = listing;
+            signed_relay.enabled = true;
+            const json refused_state = albireo::relay_description(refused_relay);
+            const json signed_state = albireo::relay_description(signed_relay);
+            check(!refused_state["ready"].as_bool(true)
+                && refused_state["reason_code"].as_string() == "copilot_token_refused"
+                && signed_state["ready"].as_bool(false) && !signed_state.contains("reason_code"),
+                "a token that GitHub Copilot refuses leaves the relay waiting for a new sign-in, which another token "
+                "ends (" + refused_state.dump() + ")");
 
             // Automatic: the default model of the account, through its chat completions; a model of responses alone.
             set_relay([&](albireo::relay_settings& r) {
@@ -3415,6 +3503,27 @@ int main(int argc, char** argv)
             check(description["provider_name"].as_string() == "GitHub Copilot"
                 && description["model"].as_string() == "resp-only",
                 "the state of the relay names GitHub Copilot and its model");
+
+            // An answer whose token GitHub Copilot refuses names the refusal, and the relay then waits for a sign-in.
+            set_relay([&](albireo::relay_settings& r) {
+                r.provider = "copilot";
+                r.model = "auto";
+                r.secret = "gho_revoked";
+            });
+            std::shared_ptr<answer> revoked;
+            int s3 = 0;
+            std::string c3;
+            const bool revoked_ended = ask(question, revoked, s3, c3);
+            albireo::relay_settings revoked_settings;
+            {
+                std::lock_guard<std::mutex> lock(settings_m);
+                revoked_settings = hs.relay;
+            }
+            const json waiting = albireo::relay_description(revoked_settings);
+            check(revoked_ended && json::parse_or_null(revoked->error)["code"].as_string() == "copilot_token_refused"
+                && !waiting["ready"].as_bool(true) && waiting["reason_code"].as_string() == "copilot_token_refused",
+                "an answer whose token GitHub Copilot refuses names the refusal, and the relay waits for a new "
+                "sign-in (" + revoked->error + ")");
         }
         relay.stop();
         albireo::pseudalis_client::endpoint_for_tests("");

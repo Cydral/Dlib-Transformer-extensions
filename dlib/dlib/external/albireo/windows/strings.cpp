@@ -111,23 +111,43 @@ namespace albireo
                 "Acerca de Albireo" } },
             { "tray_quit", { "Close the notification icon", "Fermer l'icône de notification",
                 "Infobereich-Symbol schließen", "Chiudi l'icona di notifica", "Cerrar el icono de notificación" } },
-            { "tip_off", { "Albireo: the service does not answer", "Albireo : le service ne répond pas",
-                "Albireo: Der Dienst antwortet nicht", "Albireo: il servizio non risponde",
-                "Albireo: el servicio no responde" } },
-            { "tip_starting", { "Albireo: the service is starting", "Albireo : démarrage du service",
-                "Albireo: Der Dienst startet", "Albireo: avvio del servizio",
-                "Albireo: el servicio se está iniciando" } },
-            { "tip_stopping", { "Albireo: the service is stopping", "Albireo : arrêt du service",
-                "Albireo: Der Dienst wird beendet", "Albireo: arresto del servizio",
-                "Albireo: el servicio se está deteniendo" } },
-            { "tip_stopped", { "Albireo: the service is stopped", "Albireo : le service est arrêté",
-                "Albireo: Der Dienst ist beendet", "Albireo: il servizio è arrestato",
-                "Albireo: el servicio está detenido" } },
-            { "tip_stopped_manual", { "Albireo: the service is stopped until started from this icon",
-                "Albireo : le service est arrêté jusqu'à son démarrage depuis cette icône",
-                "Albireo: Der Dienst ist beendet, bis er über dieses Symbol gestartet wird",
-                "Albireo: il servizio è arrestato finché non viene avviato da questa icona",
-                "Albireo: el servicio está detenido hasta que se inicie desde este icono" } },
+            // The second line of the tooltip, under the product and its version.
+            { "tip_off", { "the service does not answer", "le service ne répond pas", "der Dienst antwortet nicht",
+                "il servizio non risponde", "el servicio no responde" } },
+            { "tip_starting", { "the service is starting", "démarrage du service", "der Dienst startet",
+                "avvio del servizio", "el servicio se está iniciando" } },
+            { "tip_stopping", { "the service is stopping", "arrêt du service", "der Dienst wird beendet",
+                "arresto del servizio", "el servicio se está deteniendo" } },
+            { "tip_stopped", { "the service is stopped", "le service est arrêté", "der Dienst ist beendet",
+                "il servizio è arrestato", "el servicio está detenido" } },
+            { "tip_stopped_manual", { "the service is stopped until started from this icon",
+                "le service est arrêté jusqu'à son démarrage depuis cette icône",
+                "der Dienst ist beendet, bis er über dieses Symbol gestartet wird",
+                "il servizio è arrestato finché non viene avviato da questa icona",
+                "el servicio está detenido hasta que se inicie desde este icono" } },
+            // An update being installed ({v} its version, {p} the percentage of the copy of the programs).
+            { "tip_updating", { "installing version {v}", "installation de la version {v}",
+                "Version {v} wird installiert", "installazione della versione {v}", "instalando la versión {v}" } },
+            { "tip_update_stopping", { "installing version {v}: the service stops",
+                "installation de la version {v} : arrêt du service",
+                "Version {v} wird installiert: Der Dienst wird beendet",
+                "installazione della versione {v}: arresto del servizio",
+                "instalando la versión {v}: el servicio se detiene" } },
+            { "tip_update_copying", { "installing version {v}: copy of the programs, {p} %",
+                "installation de la version {v} : copie des programmes, {p} %",
+                "Version {v} wird installiert: Kopieren der Programme, {p} %",
+                "installazione della versione {v}: copia dei programmi, {p} %",
+                "instalando la versión {v}: copia de los programas, {p} %" } },
+            { "tip_update_configuring", { "installing version {v}: configuration",
+                "installation de la version {v} : configuration", "Version {v} wird installiert: Einrichtung",
+                "installazione della versione {v}: configurazione", "instalando la versión {v}: configuración" } },
+            { "tip_update_starting", { "installing version {v}: start of the new service",
+                "installation de la version {v} : démarrage du nouveau service",
+                "Version {v} wird installiert: Start des neuen Dienstes",
+                "installazione della versione {v}: avvio del nuovo servizio",
+                "instalando la versión {v}: inicio del nuevo servicio" } },
+            { "tip_update_ready", { "update {v} ready", "mise à jour {v} prête", "Update {v} bereit",
+                "aggiornamento {v} pronto", "actualización {v} lista" } },
             { "tip_no_model", { "no active model", "aucun modèle actif", "kein aktives Modell", "nessun modello attivo",
                 "ningún modelo activo" } },
             { "tip_loading", { "loading the model", "chargement du modèle", "Modell wird geladen",
@@ -181,6 +201,26 @@ namespace albireo
                 "Los motores están medidos: {r}" } },
             { "notify_restarting", { "Albireo restarts.", "Albireo redémarre.", "Albireo startet neu.",
                 "Albireo si riavvia.", "Albireo se reinicia." } },
+            // The installation of an update asked from the menu, then the icon of the new version once it runs.
+            { "notify_update_installing", { "Albireo installs version {v}: the service stops for a few minutes, then "
+                "starts again by itself.", "Albireo installe la version {v} : le service s'arrête quelques minutes, "
+                "puis redémarre de lui-même.", "Albireo installiert Version {v}: Der Dienst hält einige Minuten an "
+                "und startet dann von selbst neu.", "Albireo installa la versione {v}: il servizio si ferma per "
+                "qualche minuto, poi riparte da solo.", "Albireo instala la versión {v}: el servicio se detiene unos "
+                "minutos y luego se reinicia por sí solo." } },
+            { "notify_updated_title", { "Albireo updated", "Albireo mis à jour", "Albireo aktualisiert",
+                "Albireo aggiornato", "Albireo actualizado" } },
+            { "notify_updated_text", { "Albireo {v} runs, in place of version {o}.",
+                "Albireo {v} est en service, à la place de la version {o}.",
+                "Albireo {v} läuft anstelle von Version {o}.", "Albireo {v} è in funzione al posto della versione {o}.",
+                "Albireo {v} está en marcha en lugar de la versión {o}." } },
+            { "notify_copilot_refused", { "GitHub Copilot refuses the token of the relay: sign in again on the "
+                "External relay page of the Models window.", "GitHub Copilot refuse le jeton du relais : reconnectez "
+                "le compte depuis la page Relais externe de la fenêtre Modèles.", "GitHub Copilot lehnt das Token "
+                "des Relais ab: Melden Sie das Konto auf der Seite Externes Relais des Fensters Modelle erneut an.",
+                "GitHub Copilot rifiuta il token dell'inoltro: accedi di nuovo con l'account dalla pagina Inoltro "
+                "esterno della finestra Modelli.", "GitHub Copilot rechaza el token del relé: vuelva a iniciar "
+                "sesión con la cuenta desde la página Relé externo de la ventana Modelos." } },
 
             { "models_title", { "Albireo models", "Modèles d'Albireo", "Albireo-Modelle", "Modelli di Albireo",
                 "Modelos de Albireo" } },
@@ -200,6 +240,37 @@ namespace albireo
                 "Hasta tres modelos responden, uno por función; una función sin modelo usa el modelo general, si no "
                 "el modelo incluido con Albireo. Las entradas de un modelo deciden los adjuntos de la aplicación "
                 "web; la búsqueda en documentos tiene su propio modelo de embeddings." } },
+            /*
+                The models that suit the hardware of this computer (host/model_fit.h), in bold and in blue:
+                the line under the introduction, then the line of the details of a model ({m} the memory
+                of the card or of the computer).
+            */
+            { "models_suited", { "The models in bold and in blue suit the hardware of this computer.",
+                "Les modèles en gras et en bleu conviennent au matériel de cet ordinateur.",
+                "Die Modelle in fettem Blau passen zur Hardware dieses Computers.",
+                "I modelli in grassetto blu sono adatti all'hardware di questo computer.",
+                "Los modelos en negrita y en azul se adaptan al hardware de este equipo." } },
+            { "lbl_fit", { "On this computer", "Sur cet ordinateur", "Auf diesem Computer", "Su questo computer",
+                "En este equipo" } },
+            { "fit_card", { "suited, the graphics card holds it whole ({m})",
+                "adapté, la carte graphique le tient entier ({m})", "geeignet, die Grafikkarte fasst es ganz ({m})",
+                "adatto, la scheda grafica lo contiene per intero ({m})",
+                "adecuado, la tarjeta gráfica lo contiene entero ({m})" } },
+            { "fit_memory", { "suited, the memory holds it and reads it fast enough ({m})",
+                "adapté, la mémoire le tient et le lit assez vite ({m})",
+                "geeignet, der Arbeitsspeicher fasst es und liest es schnell genug ({m})",
+                "adatto, la memoria lo contiene e lo legge abbastanza in fretta ({m})",
+                "adecuado, la memoria lo contiene y lo lee lo bastante rápido ({m})" } },
+            { "fit_too_slow", { "usable, its answers come slowly from the memory of this computer ({m})",
+                "utilisable, ses réponses viennent lentement de la mémoire de cet ordinateur ({m})",
+                "nutzbar, seine Antworten kommen langsam aus dem Arbeitsspeicher dieses Computers ({m})",
+                "utilizzabile, le sue risposte arrivano lentamente dalla memoria di questo computer ({m})",
+                "utilizable, sus respuestas llegan despacio desde la memoria de este equipo ({m})" } },
+            { "fit_too_large", { "too large for the memory of this computer ({m})",
+                "trop grand pour la mémoire de cet ordinateur ({m})",
+                "zu groß für den Arbeitsspeicher dieses Computers ({m})",
+                "troppo grande per la memoria di questo computer ({m})",
+                "demasiado grande para la memoria de este equipo ({m})" } },
             // The tabs of the window of the models, and the relay to an external engine.
             { "tab_models", { "Models of this computer", "Modèles de cet ordinateur", "Modelle dieses Computers",
                 "Modelli di questo computer", "Modelos de este equipo" } },
@@ -243,6 +314,9 @@ namespace albireo
                 "È fornito un token", "Se ha indicado un token" } },
             { "relay_copilot_signed_out", { "Not signed in", "Non connecté", "Nicht angemeldet",
                 "Accesso non effettuato", "Sin sesión iniciada" } },
+            { "relay_copilot_refused", { "Token refused by GitHub: sign in again",
+                "Jeton refusé par GitHub : reconnectez-vous", "Token von GitHub abgelehnt: Melden Sie sich erneut an",
+                "Token rifiutato da GitHub: accedi di nuovo", "Token rechazado por GitHub: vuelva a iniciar sesión" } },
             { "relay_copilot_client", { "GitHub application (client ID)", "Application GitHub (client ID)",
                 "GitHub-Anwendung (Client-ID)", "Applicazione GitHub (client ID)",
                 "Aplicación de GitHub (client ID)" } },
@@ -560,6 +634,16 @@ namespace albireo
             { "err_relay_no_answer", { "The external engine stopped answering.", "Le moteur externe ne répond plus.",
                 "Die externe Engine antwortet nicht mehr.", "Il motore esterno non risponde più.",
                 "El motor externo dejó de responder." } },
+            { "err_copilot_token_refused", { "GitHub Copilot refuses the token of the account: it was revoked on "
+                "GitHub, unused for a year, or replaced by newer sign-ins of the account. Sign in again.",
+                "GitHub Copilot refuse le jeton du compte : il a été révoqué sur GitHub, est resté inutilisé un an, "
+                "ou a été remplacé par des connexions plus récentes du compte. Reconnectez-vous.",
+                "GitHub Copilot lehnt das Token des Kontos ab: Es wurde auf GitHub widerrufen, ein Jahr lang nicht "
+                "verwendet oder durch neuere Anmeldungen des Kontos ersetzt. Melden Sie sich erneut an.",
+                "GitHub Copilot rifiuta il token dell'account: è stato revocato su GitHub, è rimasto inutilizzato "
+                "per un anno o è stato sostituito da accessi più recenti dell'account. Accedi di nuovo.",
+                "GitHub Copilot rechaza el token de la cuenta: se revocó en GitHub, no se usó durante un año o lo "
+                "sustituyeron inicios de sesión más recientes de la cuenta. Vuelva a iniciar sesión." } },
             { "err_relay_http_key", { "The external engine refuses the key or the user (HTTP {s}).",
                 "Le moteur externe refuse la clé ou l'utilisateur (HTTP {s}).",
                 "Die externe Engine lehnt den Schlüssel oder den Benutzer ab (HTTP {s}).",

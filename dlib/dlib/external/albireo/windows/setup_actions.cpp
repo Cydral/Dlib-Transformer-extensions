@@ -838,6 +838,111 @@ namespace setup
 
     namespace
     {
+        // Enables a privilege of the token of this process, when the token holds it.
+        void enable_privilege(const wchar_t* name)
+        {
+            HANDLE token = nullptr;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
+            TOKEN_PRIVILEGES tp = {};
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
+                AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+            CloseHandle(token);
+        }
+    }
+
+    int start_icons_in_sessions(const std::string& program_dir, const std::string& args)
+    {
+        const std::wstring dir = full_folder(program_dir);
+        const std::wstring exe = dir + L"\\albireo-tray.exe";
+        // The icons of the folder: the processes of albireo-tray.exe whose image lies in it.
+        std::vector<DWORD> icons;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE)
+        {
+            PROCESSENTRY32W e = {};
+            e.dwSize = sizeof(e);
+            for (BOOL more = Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e))
+            {
+                if (_wcsicmp(e.szExeFile, L"albireo-tray.exe") != 0) continue;
+                HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);
+                if (!p) continue;
+                std::wstring image(32768, L'\0');
+                DWORD n = static_cast<DWORD>(image.size());
+                if (QueryFullProcessImageNameW(p, 0, &image[0], &n))
+                {
+                    image.resize(n);
+                    if (same_or_inside(image, dir)) icons.push_back(e.th32ProcessID);
+                }
+                CloseHandle(p);
+            }
+            CloseHandle(snap);
+        }
+        if (icons.empty()) return 0;
+        // The environment of each user comes from userenv.dll, loaded from System32 alone.
+        typedef BOOL(WINAPI * create_environment_t)(LPVOID*, HANDLE, BOOL);
+        typedef BOOL(WINAPI * destroy_environment_t)(LPVOID);
+        HMODULE userenv = LoadLibraryExW(L"userenv.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const create_environment_t create_environment = userenv ? reinterpret_cast<create_environment_t>(
+            reinterpret_cast<void*>(GetProcAddress(userenv, "CreateEnvironmentBlock"))) : nullptr;
+        const destroy_environment_t destroy_environment = userenv ? reinterpret_cast<destroy_environment_t>(
+            reinterpret_cast<void*>(GetProcAddress(userenv, "DestroyEnvironmentBlock"))) : nullptr;
+        enable_privilege(L"SeAssignPrimaryTokenPrivilege");
+        enable_privilege(L"SeIncreaseQuotaPrivilege");
+        DWORD own_session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &own_session);
+        std::set<DWORD> sessions;
+        int started = 0;
+        for (DWORD pid : icons)
+        {
+            DWORD session = 0;
+            if (!ProcessIdToSessionId(pid, &session) || !sessions.insert(session).second) continue;
+            bool done = false;
+            DWORD failure = 0;
+            HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            HANDLE token = nullptr, primary = nullptr;
+            if (p && OpenProcessToken(p, TOKEN_DUPLICATE | TOKEN_QUERY, &token)
+                && DuplicateTokenEx(token, TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
+                    nullptr, SecurityImpersonation, TokenPrimary, &primary))
+            {
+                void* environment = nullptr;
+                if (create_environment && !create_environment(&environment, primary, FALSE)) environment = nullptr;
+                std::wstring cmd = L"\"" + exe + L"\" " + widen(args);
+                wchar_t desktop[] = L"winsta0\\default";
+                STARTUPINFOW si = {};
+                si.cb = sizeof(si);
+                si.lpDesktop = desktop;
+                PROCESS_INFORMATION pi = {};
+                done = CreateProcessAsUserW(primary, exe.c_str(), &cmd[0], nullptr, nullptr, FALSE,
+                    CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP, environment, dir.c_str(), &si, &pi) != FALSE;
+                failure = done ? 0 : GetLastError();
+                if (done)
+                {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                if (environment && destroy_environment) destroy_environment(environment);
+            }
+            else
+            {
+                failure = GetLastError();
+            }
+            if (primary) CloseHandle(primary);
+            if (token) CloseHandle(token);
+            if (p) CloseHandle(p);
+            // An installer that is not SYSTEM starts the icon of its own session through the shell.
+            if (!done && session == own_session) done = launch_unelevated(narrow(exe), args);
+            if (done) ++started;
+            else log("the icon of the session " + std::to_string(session) + " cannot start (error "
+                + std::to_string(failure) + ")");
+        }
+        if (userenv) FreeLibrary(userenv);
+        return started;
+    }
+
+    namespace
+    {
         // The processes, of every session, whose program lies in folder (or is folder\program), this one aside.
         std::vector<DWORD> processes_in(const std::wstring& folder, const std::string& program)
         {

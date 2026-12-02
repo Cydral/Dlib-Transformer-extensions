@@ -9,19 +9,30 @@
         albireo-tray --show <window>    opens a window of the icon: models, host or about
         albireo-tray --setup-result     started again by the installer after an installation
                                         made without its window: notifies its failure
+        albireo-tray --replace --updated <version>
+                                        started by the installer of an update in the session
+                                        of each icon of the earlier programs: the icon of an
+                                        older version closes and this one takes its place, then
+                                        tells the update once the service answers
 
-    The icon follows the service: its state (running, generating, stopped, update ready),
-    its tooltip (model, engine, speed), and the notifications of the updates and of the
-    downloads.  Its menu opens the web application, the windows of the models, of this
-    computer and the About window, chooses the accelerator, checks for updates and manages
-    the service: restarts it, stops it, which turns its start with Windows off until the
-    icon starts it again, and starts it, which turns that start back on.
+    The icon follows the service: its state (answering, stopped, update ready), which it
+    shows on a rounded square that stands out on light and dark taskbars, its tooltip (the
+    product and its version, then the model, the engine and the speed), and the notifications
+    of the updates and of the downloads.  While the service works (an answer, a model that
+    loads, a download, its start), the icon blinks between its frame at rest and its lit
+    frame, unless the animations of Windows are turned off.  Its menu opens the web
+    application, the windows of the models, of this computer and the About window, chooses the
+    accelerator, checks for updates and manages the service: restarts it, stops it, which turns
+    its start with Windows off until the icon starts it again, and starts it, which turns that
+    start back on.
 
     While the service does not answer, the icon asks the service manager of Windows what
     the service does.  A service that starts (the delayed start after the system starts,
-    the engines and the models of a slow machine), restarts or stops for an update is
-    shown as starting, and the icon warns only when the service stays stopped, or stays
-    silent while it runs, beyond the time such a step takes.
+    the engines and the models of a slow machine) or restarts is shown as starting, and the
+    icon warns only when the service stays stopped, or stays silent while it runs, beyond the
+    time such a step takes.  An update stops the service for minutes: the installer writes its
+    steps (logs\setup-progress.json), which the tooltip names while the icon waits without a
+    warning, and the icon of the new version tells the update once the service answers.
 */
 
 #include "ui.h"
@@ -40,6 +51,7 @@
 
 #include "../common/platform.h"
 #include "../common/version.h"
+#include "pe_version.h"
 #include "resource.h"
 #include "service_client.h"
 #include "strings.h"
@@ -51,12 +63,29 @@ namespace albireo
     namespace
     {
         const wchar_t window_class[] = L"AlbireoTrayWindow";
+        // The message by which an icon asks the icon that runs for its version (packed_version()).
+        const wchar_t version_message_name[] = L"AlbireoTrayVersion";
         const UINT WM_TRAY = WM_APP + 1;
         const UINT WM_STATUS = WM_APP + 2;
         const UINT WM_ACTION_DONE = WM_APP + 3;
         const UINT WM_OPEN_APP = WM_APP + 4;
         const UINT WM_SHOW_WINDOW = WM_APP + 5;
         const UINT_PTR TIMER_POLL = 1;
+        const UINT_PTR TIMER_BLINK = 2;
+        // The time each frame of the blinking icon stays.
+        const UINT blink_ms = 600;
+
+        // The frames of the icon: at rest, lit, off, and with the mark of an update at rest and lit.
+        enum frame { F_REST, F_LIT, F_OFF, F_UPDATE, F_UPDATE_LIT, FRAME_COUNT };
+        const int frame_ids[FRAME_COUNT] = { IDI_TRAY, IDI_TRAY_BUSY, IDI_TRAY_OFF, IDI_TRAY_UPDATE,
+            IDI_TRAY_UPDATE_BUSY };
+
+        // The version of this icon in one number, 10 bits for each of its parts, which an older icon answers as 0.
+        DWORD_PTR packed_version()
+        {
+            return (static_cast<DWORD_PTR>(ALBIREO_VERSION_MAJOR) << 20)
+                | (static_cast<DWORD_PTR>(ALBIREO_VERSION_MINOR) << 10) | static_cast<DWORD_PTR>(ALBIREO_VERSION_PATCH);
+        }
 
         // The choices of the devices of the menu take CMD_ACCEL_CHOICE and the identifiers after it.
         enum command_id
@@ -95,7 +124,31 @@ namespace albireo
             bool menu_shown = false;
             ULONGLONG opened_at = 0;
             bool polling = false;
-            int icon_state = -1;
+            // The frames of the icon at the size the notification area shows them, and the frame shown.
+            HICON frames[FRAME_COUNT] = {};
+            int frames_size = 0;
+            int shown = -1;
+            // The state of the icon: its frame at rest, its lit frame, and whether it blinks between them.
+            int rest = F_OFF;
+            int lit = F_LIT;
+            bool blinking = false;
+            bool lit_now = false;
+            // The text of the tooltip, given again with each change of the icon.
+            std::wstring tip;
+            // The message by which another icon asks for the version of this one.
+            UINT version_message = 0;
+            /*
+                An update being installed: the version it brings and when the icon learned of it
+                (GetTickCount64), by the menu or by the update ready when the service stopped
+                answering, and the progress the installer writes.
+            */
+            std::string updating_to;
+            ULONGLONG updating_since = 0;
+            json update_progress;
+            // The version an update replaced (--updated), told once the service answers.
+            std::string updated_from;
+            // Whether the refusal of the token of GitHub Copilot was told.
+            bool copilot_refusal_told = false;
             std::string notified_update;
             bool check_requested = false;
             json download_states = json::object();
@@ -104,7 +157,7 @@ namespace albireo
             ULONGLONG version_checked = 0;
             // When the engines were last asked for, 0 to ask at the next poll.
             ULONGLONG engines_at = 0;
-            // The period of the polls: short while something changes, long otherwise.
+            // The period of the polls: short while something changes, longer otherwise.
             UINT poll_ms = 2000;
             // The settings {engine, accelerator} of the choices of devices of the menu shown last.
             std::vector<std::pair<std::string, std::string>> choices;
@@ -167,33 +220,111 @@ namespace albireo
                 size, size, LR_DEFAULTCOLOR));
         }
 
-        void set_icon(int state)
+        // A frame of the icon at the size of the notification area, loaded once for each size.
+        HICON frame_icon(int f)
         {
-            if (state == tray.icon_state) return;
-            tray.icon_state = state;
-            static const int ids[] = { IDI_TRAY, IDI_TRAY_BUSY, IDI_TRAY_OFF, IDI_TRAY_UPDATE };
             const int size = GetSystemMetrics(SM_CXSMICON);
-            HICON old = tray.nid.hIcon;
-            tray.nid.hIcon = load_icon(ids[state], size);
-            tray.nid.uFlags = NIF_ICON;
-            Shell_NotifyIconW(NIM_MODIFY, &tray.nid);
-            if (old) DestroyIcon(old);
+            if (size != tray.frames_size)
+            {
+                for (HICON& h : tray.frames)
+                {
+                    if (h) DestroyIcon(h);
+                    h = nullptr;
+                }
+                tray.frames_size = size;
+            }
+            if (!tray.frames[f]) tray.frames[f] = load_icon(frame_ids[f], size);
+            return tray.frames[f];
         }
 
+        /*
+            Every change of the icon gives the shell its tooltip again, with NIF_SHOWTIP: for an
+            icon of the version 4, a change without it hides the standard tooltip, which
+            Windows 11 then shows as an empty bubble.
+        */
+        void modify_icon(UINT flags)
+        {
+            tray.nid.uFlags = flags | NIF_TIP | NIF_SHOWTIP;
+            Shell_NotifyIconW(NIM_MODIFY, &tray.nid);
+        }
+
+        void show_frame(int f)
+        {
+            if (f == tray.shown) return;
+            tray.shown = f;
+            tray.nid.hIcon = frame_icon(f);
+            modify_icon(NIF_ICON);
+        }
+
+        // Whether Windows plays its animations (Settings, Accessibility, Visual effects), which the blinking follows.
+        bool animations_on()
+        {
+            BOOL on = TRUE;
+            return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0) || on != FALSE;
+        }
+
+        /*
+            Gives the icon its frame at rest and its lit frame.  While working, the icon shows
+            them in turn, each for blink_ms; without the animations of Windows, the lit frame
+            stays.
+        */
+        void set_icon(int rest, int lit, bool working)
+        {
+            tray.rest = rest;
+            tray.lit = lit;
+            const bool blink = working && animations_on();
+            if (blink != tray.blinking)
+            {
+                tray.blinking = blink;
+                tray.lit_now = blink;
+                if (blink) SetTimer(tray.hwnd, TIMER_BLINK, blink_ms, nullptr);
+                else KillTimer(tray.hwnd, TIMER_BLINK);
+            }
+            show_frame(blink ? (tray.lit_now ? lit : rest) : working ? lit : rest);
+        }
+
+        void blink()
+        {
+            if (!tray.blinking) return;
+            tray.lit_now = !tray.lit_now;
+            show_frame(tray.lit_now ? tray.lit : tray.rest);
+        }
+
+        // The first line of the tooltip: the product and the version of the service, else of this icon.
+        std::wstring tip_title()
+        {
+            const std::string version = tray.online ? tray.status["version"].str(ALBIREO_VERSION) : ALBIREO_VERSION;
+            return L"Albireo " + widen(version);
+        }
+
+        /*
+            The tooltip holds 127 characters: the lines beyond them are left out whole, the first
+            one, the product and its version, staying.
+        */
         void set_tooltip(const std::wstring& text)
         {
-            std::wstring t = text.substr(0, 127);
+            std::wstring t = text.empty() ? tip_title() : text;
+            while (t.size() > 127)
+            {
+                const size_t cut = t.rfind(L'\n');
+                if (cut == std::wstring::npos || cut == 0)
+                {
+                    t.resize(127);
+                    break;
+                }
+                t.resize(cut);
+            }
+            tray.tip = t;
             if (t == tray.nid.szTip) return;
             wcsncpy(tray.nid.szTip, t.c_str(), 127);
             tray.nid.szTip[127] = 0;
-            tray.nid.uFlags = NIF_TIP | NIF_SHOWTIP;
-            Shell_NotifyIconW(NIM_MODIFY, &tray.nid);
+            modify_icon(0);
         }
 
         void notify(const std::wstring& title, const std::wstring& text)
         {
             NOTIFYICONDATAW n = tray.nid;
-            n.uFlags = NIF_INFO;
+            n.uFlags = NIF_INFO | NIF_TIP | NIF_SHOWTIP;
             wcsncpy(n.szInfoTitle, title.substr(0, 63).c_str(), 63);
             n.szInfoTitle[63] = 0;
             wcsncpy(n.szInfo, text.substr(0, 255).c_str(), 255);
@@ -202,6 +333,7 @@ namespace albireo
             Shell_NotifyIconW(NIM_MODIFY, &n);
         }
 
+        // Adds the icon to the notification area, at the start and when Explorer starts again, as it stands.
         void add_icon()
         {
             tray.nid = NOTIFYICONDATAW();
@@ -210,12 +342,14 @@ namespace albireo
             tray.nid.uID = 1;
             tray.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             tray.nid.uCallbackMessage = WM_TRAY;
-            tray.nid.hIcon = load_icon(IDI_TRAY_OFF, GetSystemMetrics(SM_CXSMICON));
-            wcscpy(tray.nid.szTip, L"Albireo");
+            if (tray.shown < 0) tray.shown = F_OFF;
+            tray.nid.hIcon = frame_icon(tray.shown);
+            if (tray.tip.empty()) tray.tip = tip_title();
+            wcsncpy(tray.nid.szTip, tray.tip.c_str(), 127);
+            tray.nid.szTip[127] = 0;
             Shell_NotifyIconW(NIM_ADD, &tray.nid);
             tray.nid.uVersion = NOTIFYICON_VERSION_4;
             tray.version4 = Shell_NotifyIconW(NIM_SETVERSION, &tray.nid) != FALSE;
-            tray.icon_state = 2;
         }
 
         std::string model_name(const std::string& id)
@@ -300,40 +434,64 @@ namespace albireo
             SetTimer(tray.hwnd, TIMER_POLL, ms, nullptr);
         }
 
-        // The version of the program file on disk, which an update replaces while this one runs.
-        std::string file_version(const std::string& path)
-        {
-            const DWORD flags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
-            HMODULE m = LoadLibraryExW(widen(path).c_str(), nullptr, flags);
-            if (!m) return std::string();
-            HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION);
-            HGLOBAL g = r ? LoadResource(m, r) : nullptr;
-            const BYTE* data = g ? static_cast<const BYTE*>(LockResource(g)) : nullptr;
-            const DWORD size = r ? SizeofResource(m, r) : 0;
-            std::string version;
-            // The fixed part of the version starts with its signature, on a boundary of 4 bytes.
-            for (DWORD at = 0; data && at + sizeof(VS_FIXEDFILEINFO) <= size && version.empty(); at += 4)
-            {
-                VS_FIXEDFILEINFO info;
-                std::memcpy(&info, data + at, sizeof(info));
-                if (info.dwSignature != 0xFEEF04BD) continue;
-                version = std::to_string(HIWORD(info.dwFileVersionMS)) + "."
-                    + std::to_string(LOWORD(info.dwFileVersionMS)) + "." + std::to_string(HIWORD(info.dwFileVersionLS));
-            }
-            FreeLibrary(m);
-            return version;
-        }
-
         /*
             Whether the program file of the icon is newer than the icon that runs, read once
-            a minute at most: an icon whose file an update did not replace keeps running.
+            a minute at most: an icon whose file an update did not replace keeps running.  The
+            version comes from the bytes of the file (pe_version.h): the loader of Windows gives
+            the version of the program that runs for its own path, which an update renamed, so
+            that an icon would never see its new program.
         */
         bool program_replaced()
         {
             const ULONGLONG now = GetTickCount64();
             if (tray.version_checked && now - tray.version_checked < 60000) return false;
             tray.version_checked = now;
-            return compare_versions(file_version(executable_path()), ALBIREO_VERSION) > 0;
+            std::string bytes;
+            if (!read_file(executable_path(), bytes, 64u << 20)) return false;
+            return compare_versions(pe_file_version(bytes), ALBIREO_VERSION) > 0;
+        }
+
+        /*
+            Whether an update is being installed while the service does not answer: the
+            installer writes its steps for the updates it makes out of sight
+            (logs\setup-progress.json in the data folder), the last one less than ten minutes
+            ago; until its first step, the update the menu asked for or the one that was ready
+            when the service stopped answering, for three minutes.
+        */
+        bool update_in_progress(ULONGLONG now)
+        {
+            std::string text;
+            const std::string path = join_path(join_path(tray.client.data_dir(), "logs"), "setup-progress.json");
+            const json p = read_file(path, text, 1u << 16) ? json::parse_or_null(text) : json();
+            const int64_t written = p["time"].as_int(0);
+            const int64_t at = now_unix();
+            if (p.is_object() && written > 0 && at - written < 600 && written - at < 60)
+            {
+                tray.update_progress = p;
+                if (!p["version"].as_string().empty()) tray.updating_to = p["version"].as_string();
+                if (!tray.updating_since) tray.updating_since = now;
+                return true;
+            }
+            tray.update_progress = json();
+            return !tray.updating_to.empty() && tray.updating_since && now - tray.updating_since < 3 * 60000;
+        }
+
+        // The tooltip of an update being installed: its version and the step the installer named.
+        std::wstring update_tip()
+        {
+            const json& p = tray.update_progress;
+            const std::string step = p["step"].as_string();
+            const std::string v = tray.updating_to;
+            if (step == "stop") return tr("tip_update_stopping", { { "v", v } });
+            if (step == "copy")
+            {
+                const long long percent = std::min<long long>(100,
+                    std::max<long long>(0, p["permille"].as_int(0) / 10));
+                return tr("tip_update_copying", { { "v", v }, { "p", std::to_string(percent) } });
+            }
+            if (step == "configure") return tr("tip_update_configuring", { { "v", v } });
+            if (step == "start") return tr("tip_update_starting", { { "v", v } });
+            return tr("tip_updating", { { "v", v } });
         }
 
         void relaunch(const wchar_t* args)
@@ -355,6 +513,7 @@ namespace albireo
             const bool online = !result->contains("error");
             if (!online)
             {
+                const bool was_online = tray.online;
                 tray.online = false;
                 const ULONGLONG now = GetTickCount64();
                 if (!tray.silent_since) tray.silent_since = now;
@@ -362,11 +521,19 @@ namespace albireo
                 const json& scm = (*result)["service"];
                 const std::string st = scm["state"].as_string();
                 const ULONGLONG minute = 60000;
+                // A service that stops while an update is ready applies it as it starts again.
+                const json& last = tray.status["updates"];
+                if (was_online && tray.updating_to.empty() && last["state"].as_string() == "ready")
+                {
+                    tray.updating_to = last["latest"].as_string();
+                    tray.updating_since = now;
+                }
                 /*
                     How long each state may last before the icon warns.  The delayed start of
                     the service comes about two minutes after the system starts, then a slow
-                    machine describes its engines and loads its models; a restart and an
-                    update stop the service for a while.
+                    machine describes its engines and loads its models; a restart stops the
+                    service for a while.  An update waits without a warning while its installer
+                    writes its steps.
                 */
                 bool starting = false;
                 ULONGLONG grace = minute;
@@ -406,15 +573,18 @@ namespace albireo
                     // A service the manager does not know, as a console run: a long wait.
                     grace = 5 * minute;
                 }
-                const bool waiting = starting && silent < grace;
-                if (waiting) tip = "tip_starting";
-                if (warning && !tray.warned && silent >= grace)
+                const bool updating = update_in_progress(now);
+                const bool waiting = updating || (starting && silent < grace);
+                if (waiting && !updating) tip = "tip_starting";
+                // The time the update took counts from its end: a service that does not come back is told.
+                if (updating) tray.silent_since = now;
+                if (warning && !waiting && !tray.warned && silent >= grace)
                 {
                     tray.warned = true;
                     notify(L"Albireo", tr(warning));
                 }
-                set_icon(waiting ? 1 : 2);
-                set_tooltip(tr(tip));
+                set_icon(F_OFF, F_LIT, waiting);
+                set_tooltip(tip_title() + L"\n" + (updating ? update_tip() : tr(tip)));
                 tray.client.reload();
                 set_poll_period(2000);
                 check_setup_result();
@@ -424,6 +594,9 @@ namespace albireo
             tray.warned = false;
             tray.online = true;
             tray.seen_online = true;
+            tray.updating_to.clear();
+            tray.updating_since = 0;
+            tray.update_progress = json();
             if (tray.open_pending)
             {
                 tray.open_pending = false;
@@ -433,42 +606,59 @@ namespace albireo
             if ((*result).contains("engines")) tray.engines = (*result)["engines"];
             const json& s = tray.status;
 
-            // A newer service means the programs were updated: the icon starts again, once,
-            // when its program file is the new one.
+            /*
+                A newer service means the programs were updated: the icon starts again, once, when
+                its program file is the new one, and the new icon tells the update.
+            */
             const std::string version = s["version"].as_string();
             if (compare_versions(version, ALBIREO_VERSION) > 0 && !tray.relaunch_on_restart && program_replaced())
             {
                 tray.relaunch_on_restart = true;
-                relaunch(L"--relaunched");
+                relaunch((L"--relaunched --updated " + widen(ALBIREO_VERSION)).c_str());
                 PostMessageW(tray.hwnd, WM_CLOSE, 0, 0);
                 return;
             }
+            // Started after an update: the version that runs now and the one it replaced, once.
+            if (!tray.updated_from.empty())
+            {
+                if (compare_versions(version, tray.updated_from) > 0)
+                    notify(tr("notify_updated_title"), tr("notify_updated_text", { { "v", version },
+                        { "o", tray.updated_from } }));
+                tray.updated_from.clear();
+            }
 
-            // Tooltip: model, engine, speed, requests.
+            // Tooltip: the product and its version, the model, the engine with its state and its speed.
             const std::string general = s["active"]["general"].as_string();
             const json& stats = s["engine"]["stats"];
             bool loading = false;
             for (const auto& kv : s["models_state"].items()) loading = loading || kv.second.as_string() == "loading";
-            std::wstring tip = L"Albireo";
-            if (!general.empty()) tip += L" · " + widen(model_name(general));
-            tip += L"\n" + widen(s["engine"]["variant"].as_string());
-            if (s["offline"].as_bool(false)) tip += L" · " + tr("tip_offline");
             const long long active = stats["active"].as_int(0);
             const double tps = stats["generation_tokens_per_second"].as_double(0);
-            if (general.empty()) tip += L" · " + tr("tip_no_model");
-            else if (loading) tip += L" · " + tr("tip_loading");
-            else if (active > 0) tip += L" · " + tr("tip_active", { { "n", std::to_string(active) } });
-            else tip += L" · " + tr("tip_idle");
-            if (tps > 0.05) tip += L"\n" + tr("tokens_s", { { "n", ui::format_decimal(tps, 1) } });
-            // The server answers while the engines start and the models load.
-            const bool starting = s["state"].as_string() == "starting";
-            if (starting) tip = tr("tip_starting");
-            set_tooltip(tip);
-
-            // Updates: notified once per version; a check asked from the menu is answered.
             const json& up = s["updates"];
             const std::string state = up["state"].as_string();
             const bool ready = state == "ready";
+            // The server answers while the engines start and the models load.
+            const bool starting = s["state"].as_string() == "starting";
+            std::wstring tip = tip_title();
+            if (s["offline"].as_bool(false)) tip += L" · " + tr("tip_offline");
+            if (starting)
+            {
+                tip += L"\n" + tr("tip_starting");
+            }
+            else
+            {
+                tip += L"\n" + (general.empty() ? tr("tip_no_model") : widen(model_name(general)));
+                std::wstring line = widen(s["engine"]["variant"].as_string());
+                if (loading) line += L" · " + tr("tip_loading");
+                else if (active > 0) line += L" · " + tr("tip_active", { { "n", std::to_string(active) } });
+                else if (!general.empty()) line += L" · " + tr("tip_idle");
+                if (tps > 0.05) line += L" · " + tr("tokens_s", { { "n", ui::format_decimal(tps, 1) } });
+                tip += L"\n" + line;
+            }
+            if (ready) tip += L"\n" + tr("tip_update_ready", { { "v", up["latest"].as_string() } });
+            set_tooltip(tip);
+
+            // Updates: notified once per version; a check asked from the menu is answered.
             if (ready && tray.notified_update != up["latest"].as_string())
             {
                 tray.notified_update = up["latest"].as_string();
@@ -481,6 +671,17 @@ namespace albireo
                 else if (state == "error") notify(L"Albireo", update_error_text(up));
             }
             check_setup_result();
+
+            // GitHub Copilot that refuses the token of the relay: told once, until a sign-in ends the refusal.
+            if (s["relay"]["reason_code"].as_string() == "copilot_token_refused")
+            {
+                if (!tray.copilot_refusal_told) notify(L"Albireo", tr("notify_copilot_refused"));
+                tray.copilot_refusal_told = true;
+            }
+            else
+            {
+                tray.copilot_refusal_told = false;
+            }
 
             // Downloads that finished since the last poll.
             bool downloading = false;
@@ -505,11 +706,12 @@ namespace albireo
                 downloading = downloading || st == "downloading" || st == "verifying" || st == "queued";
             }
 
-            set_icon(ready ? 3 : active > 0 || loading || starting ? 1 : 0);
-            // Every two seconds while something changes, every ten seconds otherwise.
-            const bool changing = starting || loading || active > 0 || downloading || tray.check_requested
-                || state == "checking" || state == "downloading";
-            set_poll_period(changing ? 2000 : 10000);
+            // The icon blinks while the service works: an answer, a model that loads, a download, its start.
+            const bool working = starting || loading || active > 0 || downloading || state == "downloading";
+            set_icon(ready ? F_UPDATE : F_REST, ready ? F_UPDATE_LIT : F_LIT, working);
+            // Every two seconds while something changes, every five seconds otherwise.
+            const bool changing = working || tray.check_requested || state == "checking";
+            set_poll_period(changing ? 2000 : 5000);
         }
 
         void put_settings(const json& changes)
@@ -569,14 +771,18 @@ namespace albireo
                 tray.check_requested = true;
                 break;
             case ACT_APPLY_UPDATE:
+            {
+                // The installer works a few minutes, which the icon announces and then follows.
+                tray.updating_to = tray.status["updates"]["latest"].as_string();
+                tray.updating_since = GetTickCount64();
+                notify(L"Albireo", tr("notify_update_installing", { { "v", tray.updating_to } }));
+                break;
+            }
             case ACT_RESTART:
                 notify(L"Albireo", tr("notify_restarting"));
-                if (tag == ACT_RESTART)
-                {
-                    // Everything restarts: the service by itself, the icon from its program.
-                    relaunch(L"--relaunched");
-                    PostMessageW(tray.hwnd, WM_CLOSE, 0, 0);
-                }
+                // Everything restarts: the service by itself, the icon from its program.
+                relaunch(L"--relaunched");
+                PostMessageW(tray.hwnd, WM_CLOSE, 0, 0);
                 break;
             default:
                 break;
@@ -819,11 +1025,13 @@ namespace albireo
         {
             if (msg == tray.taskbar_created && msg != 0)
             {
-                // Explorer started again: the icon is added again.
+                // Explorer started again: the icon is added again, its frames at the size of the new taskbar.
+                tray.frames_size = 0;
                 add_icon();
-                tray.icon_state = -1;
                 return 0;
             }
+            // Another icon asks for the version of this one (--replace).
+            if (msg == tray.version_message && msg != 0) return static_cast<LRESULT>(packed_version());
             switch (msg)
             {
             case WM_TRAY:
@@ -851,6 +1059,7 @@ namespace albireo
             }
             case WM_TIMER:
                 if (wp == TIMER_POLL) poll();
+                else if (wp == TIMER_BLINK) blink();
                 return 0;
             case WM_STATUS:
             {
@@ -895,6 +1104,53 @@ namespace albireo
                 return json::parse_or_null(text)["language"].str("auto");
             return "auto";
         }
+
+        // The version that follows --updated on the command line: digits and dots, empty otherwise.
+        std::string updated_version(const std::wstring& args)
+        {
+            const std::wstring flag = L"--updated ";
+            const size_t at = args.find(flag);
+            if (at == std::wstring::npos) return std::string();
+            std::string v;
+            for (size_t i = at + flag.size(); i < args.size() && args[i] != L' ' && v.size() < 32; ++i)
+            {
+                const wchar_t c = args[i];
+                if ((c < L'0' || c > L'9') && c != L'.') return std::string();
+                v += static_cast<char>(c);
+            }
+            return v;
+        }
+
+        /*
+            Started by the installer of an update in this session (--replace): the icon that runs
+            here closes when it is older than this one, an icon earlier than 1.1.1 answering 0 to
+            the question of its version, and this icon takes its place; an icon that does not
+            close within 20 seconds ends.  An icon of this version or of a newer one stays, and
+            this one leaves.  Returns the wait on the mutex of the icons of the session.
+        */
+        DWORD replace_running_icon(HANDLE mutex)
+        {
+            HWND other = FindWindowW(window_class, nullptr);
+            if (!other) return WaitForSingleObject(mutex, 15000);
+            DWORD_PTR theirs = 0;
+            const UINT ask = RegisterWindowMessageW(version_message_name);
+            const bool answered = SendMessageTimeoutW(other, ask, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000,
+                &theirs) != 0;
+            if (answered && theirs >= packed_version()) return WAIT_TIMEOUT;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(other, &pid);
+            PostMessageW(other, WM_CLOSE, 0, 0);
+            const DWORD closed = WaitForSingleObject(mutex, 20000);
+            if (closed == WAIT_OBJECT_0 || closed == WAIT_ABANDONED) return closed;
+            HANDLE p = pid ? OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid) : nullptr;
+            if (p)
+            {
+                TerminateProcess(p, 1);
+                WaitForSingleObject(p, 5000);
+                CloseHandle(p);
+            }
+            return WaitForSingleObject(mutex, 5000);
+        }
     }
 
 }
@@ -911,11 +1167,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     else if (args.find(L"--show host") != std::wstring::npos) show = 2;
     else if (args.find(L"--show about") != std::wstring::npos) show = 3;
 
-    // One icon per session: a second start passes its request to the first one, and a
-    // relaunch waits for the previous icon to close.
+    /*
+        One icon per session: a second start passes its request to the first one, a relaunch
+        waits for the previous icon to close, and the icon that an update started replaces the
+        icon of an older version.
+    */
     const bool relaunched = args.find(L"--relaunched") != std::wstring::npos;
+    const bool replace = args.find(L"--replace") != std::wstring::npos;
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\AlbireoTray");
-    const DWORD owned = mutex ? WaitForSingleObject(mutex, relaunched ? 15000 : 0) : WAIT_FAILED;
+    DWORD owned = mutex ? WaitForSingleObject(mutex, relaunched ? 15000 : 0) : WAIT_FAILED;
+    if (mutex && replace && owned != WAIT_OBJECT_0 && owned != WAIT_ABANDONED) owned = replace_running_icon(mutex);
     if (owned != WAIT_OBJECT_0 && owned != WAIT_ABANDONED)
     {
         HWND other = FindWindowW(window_class, nullptr);
@@ -932,6 +1193,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     ui::init();
     tray.started = now_unix();
     tray.report_setup_result = args.find(L"--setup-result") != std::wstring::npos;
+    tray.updated_from = updated_version(args);
+    tray.version_message = RegisterWindowMessageW(version_message_name);
 
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = proc;

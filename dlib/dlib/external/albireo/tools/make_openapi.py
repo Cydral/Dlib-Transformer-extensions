@@ -57,8 +57,9 @@ relay_replies = dict(generation_replies, **{
     "404": reply("Unknown or inactive model; for albireo-relay, a relay turned off, incomplete or out of reach of "
                  "the offline mode (code relay_unavailable)", ref("Error")),
     "502": reply("albireo-relay, not streamed: the external engine refused the request (code relay_refused, its "
-                 "reason without the key nor the address), failed (relay_failed) or could not be reached "
-                 "(relay_unreachable)", ref("Error")),
+                 "reason without the key nor the address; copilot_token_refused when GitHub Copilot refuses the token "
+                 "of the account, the relay then waiting for a new sign-in), failed (relay_failed) or could not be "
+                 "reached (relay_unreachable)", ref("Error")),
 })
 relay_replies["503"] = reply(generation_replies["503"]["description"] + "; for albireo-relay, an engine found out of "
                              "reach of the offline mode by the request itself, its name resolved (code offline), "
@@ -471,6 +472,9 @@ schemas = {
     "RelayState": {"type": "object", "description": "The relay without its address and its secret.", "properties": {
         "enabled": {"type": "boolean"}, "ready": {"type": "boolean"},
         "reason": {"type": "string", "description": "What the relay lacks while it is not ready."},
+        "reason_code": {"type": "string", "enum": ["copilot_token_refused"],
+                        "description": "The reason the tray and the web application word in their language: GitHub "
+                        "Copilot refused the token of the account, which waits for a new sign-in."},
         "provider": {"type": "string"}, "provider_name": {"type": "string"}, "model": {"type": "string"},
         "name": {"type": "string"}, "context": {"type": "integer"}, "max_output": {"type": "integer"},
         "images": {"type": "boolean"}, "thinking": {"type": "string"},
@@ -743,7 +747,18 @@ paths = {
                 "description": {"type": "string"}, "publisher": {"type": "string"},
                 "license": {"type": "string", "description": "The license of the entry of the model in the catalog, "
                             "or in the manifest of the models that come with Albireo; absent for a file imported "
-                            "without an entry."}}}},
+                            "without an entry."},
+                "parameters": {"type": "integer", "description": "The parameters of the decoder."},
+                "active_parameters": {"type": "integer", "description": "For a mixture of experts, the parameters "
+                                      "that compute a token, from its entry in the catalog or from its file."},
+                "fit": {"type": "object", "description": "How the model suits the hardware of this computer, which "
+                        "the window of the models shows in bold and in blue: a CUDA card holds its files and its "
+                        "work, or the memory of the computer holds them within half its size and reads the weights "
+                        "of a token ten times a second. Absent while the engines are described.", "properties": {
+                            "suited": {"type": "boolean"},
+                            "code": {"type": "string", "enum": ["card", "memory", "too_slow", "too_large"]},
+                            "memory": {"type": "integer", "description": "The bytes of the device the code names: "
+                                       "the card that holds the model, else the memory of the computer."}}}}}},
             "background": {"type": "string", "description": "The model of albireo-background, empty without one."},
             "embedding_models": {"type": "array", "items": {"type": "object", "properties": {
                 "id": {"type": "string"}, "name": {"type": "string"},
@@ -847,7 +862,8 @@ paths = {
                                                 "relay_unreachable", "relay_proxy", "relay_certificate",
                                                 "relay_no_answer", "relay_http_key", "relay_http_credit",
                                                 "relay_http_address", "relay_http_size", "relay_http_limit",
-                                                "relay_http_failing", "relay_http_refused", "relay_not_interface"],
+                                                "relay_http_failing", "relay_http_refused", "relay_not_interface",
+                                                "copilot_token_refused"],
                      "description": "The failure, which the tray words in its language."},
             "args": {"type": "object", "description": "s: the HTTP status of the engine."},
             "detail": {"type": "string", "description": "The message of the engine with its status."}}}),

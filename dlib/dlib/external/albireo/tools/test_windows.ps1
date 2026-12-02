@@ -419,9 +419,11 @@ if (-not $NoService) {
                 else { "not ready: $($relay.relay.reason)" }
             $pseudalis = if ($relay.pseudalis.found) { "Pseudalis found" }
                 else { "Pseudalis: $($relay.pseudalis.reason)" }
-            # The state of the relay names neither its address nor its key.
+            # The five providers of the relay in the order of the service, and a state without its address nor its key.
+            $expected = "openai chatgpt claude ollama copilot"
+            $ids = (@($relay.providers | ForEach-Object { $_.id }) -join " ")
             $result = "FAIL"
-            if ($providers.Count -eq 3 -and ($relay.relay | ConvertTo-Json -Depth 4) -notmatch '"(url|secret)"') {
+            if ($ids -eq $expected -and ($relay.relay | ConvertTo-Json -Depth 4) -notmatch '"(url|secret)"') {
                 $result = "PASS"
             }
             Add-Result "service relay" $result (($providers -join ", ") + "; $state; $pseudalis") 0

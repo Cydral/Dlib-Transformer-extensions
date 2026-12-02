@@ -43,6 +43,12 @@ model is installed, and one default embedding model, which it downloads in every
 search in the documents of the conversations and of the projects relies on it.  An embedding
 model holds the "embedding" role alone.
 
+"active_parameters" gives, for a mixture of experts, the parameters that compute a token: those of
+every tensor of its file but the experts, and the share of the tensors of the experts that a token
+takes (expert_used_count of expert_count), counted once from the header of its file.  The service
+rates the models against the hardware of the computer with them (host/model_fit.h), the weights a
+token reads being that share of the decoder; a model without them counts as dense.
+
 "since" gives the first version of Albireo whose engines serve a model, for a model of an
 architecture or of a format the earlier versions do not read.  The versions from 1.0.27 on leave
 out of their catalog the models of the versions after them; a default model is one that every
@@ -549,6 +555,8 @@ MODELS = [
         "publisher": "OVHai LLM",
         "hub": ("OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF", "Olala-v1.0-mini-7A1B-q6_k.gguf"),
         "quantization": "Q6_K",
+        # Counted from the tensors of its file: 6 of its 256 experts compute each token.
+        "active_parameters": 1466856608,
         # The positions a query of its attention sees, which bound the sequences the engine reads.
         "context": 32768,
         "roles": ["general"],
@@ -590,6 +598,8 @@ MODELS = [
         "hub": ("Qwen/Qwen3-VL-30B-A3B-Thinking-GGUF", "Qwen3VL-30B-A3B-Thinking-Q4_K_M.gguf"),
         "projector": ("Qwen/Qwen3-VL-30B-A3B-Thinking-GGUF", "mmproj-Qwen3VL-30B-A3B-Thinking-Q8_0.gguf", "Q8_0"),
         "quantization": "Q4_K_M",
+        # Counted from the tensors of its file: 8 of its 128 experts compute each token.
+        "active_parameters": 3353032704,
         "roles": ["general", "code", "security"],
         "inputs": ["text", "image"],
         "tools": True,
@@ -884,6 +894,8 @@ def from_hub(model, cache):
     out = {k: v for k, v in model.items() if k not in ("hub", "projector")}
     out["arch"] = gguf.get("architecture", "")
     out["parameters"] = gguf.get("total", 0)
+    check("active_parameters" not in model or model["active_parameters"] < out["parameters"],
+          "%s: the active parameters are fewer than the %d parameters of its file" % (model["id"], out["parameters"]))
     # The context its entry gives, when the model reads less than its file declares.
     out["context"] = model.get("context") or gguf.get("context_length", 0)
     out["source"] = "https://huggingface.co/" + repo
@@ -933,6 +945,8 @@ def check_models(models):
               "%s: a model that always reasons is a model that reasons" % m["id"])
         check("since" not in m or (re.fullmatch(r"[0-9]+(\.[0-9]+){2}", m["since"]) and not m.get("default")),
               "%s: \"since\" names a version x.y.z, and a default model names none" % m["id"])
+        check("active_parameters" not in m or (isinstance(m["active_parameters"], int) and m["active_parameters"] > 0),
+              "%s: \"active_parameters\" is a positive integer" % m["id"])
     ids = [m["id"] for m in models]
     check(len(ids) == len(set(ids)), "identifiers listed twice: %s"
           % ", ".join(sorted({i for i in ids if ids.count(i) > 1})))

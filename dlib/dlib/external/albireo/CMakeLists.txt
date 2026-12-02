@@ -16,7 +16,7 @@
 # folders whose files go into the engines folder of the installation.
 
 cmake_minimum_required(VERSION 3.16)
-project(albireo VERSION 1.1.0 LANGUAGES C CXX)
+project(albireo VERSION 1.1.1 LANGUAGES C CXX)
 
 # The version is written in four places that must agree: project() above, the numbers of
 # common/version.h, which the version resources of the programs and of the installer carry and
@@ -657,9 +657,9 @@ if (ALBIREO_PROGRAMS)
 
    # The service.
    add_executable(albireo-service host/main.cpp host/service.cpp host/server.cpp host/settings.cpp host/store.cpp
-      host/models.cpp host/updater.cpp host/engine_host.cpp host/http_fetch.cpp host/distribution.cpp host/crypto.cpp
-      host/certificates.cpp host/speech.cpp host/speech_text.cpp host/web_access.cpp host/relay.cpp
-      host/pseudonyms.cpp)
+      host/models.cpp host/model_fit.cpp host/updater.cpp host/engine_host.cpp host/http_fetch.cpp
+      host/distribution.cpp host/crypto.cpp host/certificates.cpp host/speech.cpp host/speech_text.cpp
+      host/web_access.cpp host/relay.cpp host/pseudonyms.cpp)
    target_link_libraries(albireo-service PRIVATE albireo_common albireo_sqlite albireo_zlib dlib::httplib)
    target_compile_options(albireo-service PRIVATE ${ALBIREO_WARNINGS})
    if (WIN32)
@@ -814,7 +814,7 @@ if (ALBIREO_TESTS AND ALBIREO_PROGRAMS)
    # The files the service writes in its models folder and reads in its imports, the downloads of the
    # models, of the catalog and of the updates, the settings, the web access and the relay, with local
    # servers.
-   add_executable(test_host tests/test_host.cpp host/models.cpp host/store.cpp host/http_fetch.cpp
+   add_executable(test_host tests/test_host.cpp host/models.cpp host/model_fit.cpp host/store.cpp host/http_fetch.cpp
       host/distribution.cpp host/crypto.cpp host/settings.cpp host/web_access.cpp host/updater.cpp
       host/certificates.cpp host/relay.cpp host/pseudonyms.cpp)
    target_link_libraries(test_host PRIVATE albireo_common albireo_sqlite albireo_zlib dlib::httplib)

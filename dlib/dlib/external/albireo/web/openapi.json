@@ -2,7 +2,7 @@
  "openapi": "3.0.3",
  "info": {
   "title": "Albireo Community Edition local interface",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "The interface of the Albireo service, served on https://localhost (port 8443 unless changed in the tray). The routes under /v1 follow the OpenAI interface, so that its client libraries work with base_url https://localhost:8443/v1 and any API key. The functions albireo-general, albireo-code and albireo-security name the models activated in the tray, albireo-background the model that comes with Albireo, or the default model of the catalog that stands for it, which the web application uses for its work in the background, and albireo-embedding the embedding model of the search in documents.\n\nThe administration routes require the token of the data folder of the service (admin.token) in the X-Albireo-Admin header.\n\nRequests carry JSON bodies of 64 MB and 524,288 values at most, with their length: a body without length is refused with 411, a longer one with 413, another type with 415. GET, HEAD, DELETE and OPTIONS take no body (400). While the JSON bodies being read at once hold the values of their budget, a route that reads one answers 503 with the code busy and a Retry-After of 2 seconds. An answer being written whose model has no memory left for its keys and values ends with the error code out_of_memory.\n\nBefore any route, the server refuses, as plain text: a request whose Host header names another server than this computer (421), a request whose Origin header names another origin than the local server (403), so that no web site drives the service through a browser, and a body of more than 8 MB while four such bodies are being read (503, with a Retry-After header).",
   "license": {
    "name": "Boost Software License 1.0",
@@ -149,7 +149,7 @@
       }
      },
      "502": {
-      "description": "albireo-relay, not streamed: the external engine refused the request (code relay_refused, its reason without the key nor the address), failed (relay_failed) or could not be reached (relay_unreachable)",
+      "description": "albireo-relay, not streamed: the external engine refused the request (code relay_refused, its reason without the key nor the address; copilot_token_refused when GitHub Copilot refuses the token of the account, the relay then waiting for a new sign-in), failed (relay_failed) or could not be reached (relay_unreachable)",
       "content": {
        "application/json": {
         "schema": {
@@ -813,6 +813,36 @@
              "license": {
               "type": "string",
               "description": "The license of the entry of the model in the catalog, or in the manifest of the models that come with Albireo; absent for a file imported without an entry."
+             },
+             "parameters": {
+              "type": "integer",
+              "description": "The parameters of the decoder."
+             },
+             "active_parameters": {
+              "type": "integer",
+              "description": "For a mixture of experts, the parameters that compute a token, from its entry in the catalog or from its file."
+             },
+             "fit": {
+              "type": "object",
+              "description": "How the model suits the hardware of this computer, which the window of the models shows in bold and in blue: a CUDA card holds its files and its work, or the memory of the computer holds them within half its size and reads the weights of a token ten times a second. Absent while the engines are described.",
+              "properties": {
+               "suited": {
+                "type": "boolean"
+               },
+               "code": {
+                "type": "string",
+                "enum": [
+                 "card",
+                 "memory",
+                 "too_slow",
+                 "too_large"
+                ]
+               },
+               "memory": {
+                "type": "integer",
+                "description": "The bytes of the device the code names: the card that holds the model, else the memory of the computer."
+               }
+              }
              }
             }
            }
@@ -1288,7 +1318,8 @@
             "relay_http_limit",
             "relay_http_failing",
             "relay_http_refused",
-            "relay_not_interface"
+            "relay_not_interface",
+            "copilot_token_refused"
            ],
            "description": "The failure, which the tray words in its language."
           },
@@ -3934,6 +3965,13 @@
      "reason": {
       "type": "string",
       "description": "What the relay lacks while it is not ready."
+     },
+     "reason_code": {
+      "type": "string",
+      "enum": [
+       "copilot_token_refused"
+      ],
+      "description": "The reason the tray and the web application word in their language: GitHub Copilot refused the token of the account, which waits for a new sign-in."
      },
      "provider": {
       "type": "string"

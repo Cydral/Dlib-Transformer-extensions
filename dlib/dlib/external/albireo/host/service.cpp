@@ -28,6 +28,7 @@
 #include "certificates.h"
 #include "crypto.h"
 #include "http_fetch.h"
+#include "model_fit.h"
 #include "relay.h"
 #include "web_access.h"
 
@@ -1965,6 +1966,66 @@ namespace albireo
         for (const auto& kv : load_state_)
             if (kv.second == "unloading" || kv.second == "removing") o[kv.first] = kv.second;
         return o;
+    }
+
+    void service::rate_models(json& models)
+    {
+        if (!engines_ready_) return;
+        // The parameters that compute a token in the file of an installed model, read once per file and size.
+        auto active_of = [this](const std::string& file, uint64_t size) -> uint64_t {
+            if (file.empty()) return 0;
+            {
+                std::lock_guard<std::mutex> lock(active_m_);
+                const auto it = active_parameters_.find(file);
+                if (it != active_parameters_.end() && it->second.first == size) return it->second.second;
+            }
+            const uint64_t active = gguf_active_parameters(file);
+            std::lock_guard<std::mutex> lock(active_m_);
+            active_parameters_[file] = std::make_pair(size, active);
+            return active;
+        };
+        auto read_model = [&](const json& m) {
+            fit_model f;
+            f.decoder = static_cast<uint64_t>(std::max<long long>(0, m["size"].as_int(0)));
+            f.files = static_cast<uint64_t>(std::max<long long>(0, m["total_size"].as_int(static_cast<long long>(
+                f.decoder))));
+            f.parameters = static_cast<uint64_t>(std::max<long long>(0, m["parameters"].as_int(0)));
+            f.active_parameters = static_cast<uint64_t>(std::max<long long>(0, m["active_parameters"].as_int(0)));
+            if (f.active_parameters == 0 && m["installed"].as_bool(false))
+                f.active_parameters = active_of(m["file"].as_string(), f.decoder);
+            return f;
+        };
+        fit_hardware h;
+        h.memory = read_memory_info().total;
+        // The cards of the CUDA engine, which the description of the engines gives with their memory.
+        for (const auto& c : candidates_)
+        {
+            if (c.variant != "cuda" || !c.usable) continue;
+            for (const auto& d : c.description["devices"].elements())
+                if (d["type"].as_string() == "gpu" && d["memory"].as_int(0) > 0)
+                    h.cards.push_back(static_cast<uint64_t>(d["memory"].as_int(0)));
+        }
+        /*
+            The throughput of the memory of the computer, from the measures of the engines that read it (all of them
+            but the one of the cards): the tokens per second of a measure times the weights a token of the model of
+            that measure reads.
+        */
+        const host_settings st = settings_->get();
+        for (const auto& kv : st.engine_benchmarks.items())
+        {
+            const double rate = kv.second["tokens_per_second"].as_double(0);
+            installed_model im;
+            if (kv.first == "cuda" || rate <= 0 || !db_->find_model(kv.second["model"].as_string(), im)) continue;
+            fit_model measured;
+            measured.decoder = im.size;
+            measured.files = im.size + im.projector_size;
+            measured.parameters = static_cast<uint64_t>(std::max<long long>(0, im.descriptor["parameters"].as_int(0)));
+            measured.active_parameters = static_cast<uint64_t>(std::max<long long>(0,
+                im.descriptor["active_parameters"].as_int(0)));
+            if (measured.active_parameters == 0) measured.active_parameters = active_of(im.file, im.size);
+            h.throughput = std::max(h.throughput, rate * static_cast<double>(fit_token_bytes(measured)));
+        }
+        for (auto& m : models.elements()) m["fit"] = model_fit(read_model(m), h);
     }
 
     void service::wait_retired(const std::string& id)

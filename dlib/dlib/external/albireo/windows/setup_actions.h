@@ -179,6 +179,19 @@ namespace setup
     // Asks the trays of this session to close and waits for them; true when one was open.
     bool close_trays(unsigned timeout_ms);
 
+    /*!
+        ensures
+            - Starts albireo-tray.exe of program_dir with args once in each session where an icon
+              of program_dir runs (albireo-tray.exe, whatever an update renamed it to), with the
+              rights of the user of that icon: its token, as a primary token, and the
+              environment of its user.  The installer of an update that the service started runs
+              as SYSTEM, which may start a program in the session of another account; an icon of
+              the session of the installer that cannot be started so starts through the shell of
+              the desktop (launch_unelevated()).
+            - Returns the number of icons started.
+    !*/
+    int start_icons_in_sessions(const std::string& program_dir, const std::string& args);
+
     /*
         Waits until no process runs a program of folder, this one aside, for timeout_ms at
         most, then ends those that remain, in every session, and waits for their end: the

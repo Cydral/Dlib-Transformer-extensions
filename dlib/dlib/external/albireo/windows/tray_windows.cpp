@@ -600,6 +600,8 @@ namespace albireo
         // its authentications, each in the order of its list.
         const char* const relay_providers[5] = { "openai", "chatgpt", "claude", "ollama", "copilot" };
         const char* const relay_auths[3] = { "key", "basic", "none" };
+        // The light blue of the rows of the models that suit this computer, which reads on the white of the list.
+        const COLORREF suited_color = RGB(30, 110, 230);
 
         // The text of an edit field without the spaces around it, in UTF-8.
         std::string field_text(HWND control)
@@ -626,6 +628,10 @@ namespace albireo
             // The rows of the list, one per model, named by its identifier.
             list_rows rows;
             std::string selected;
+            // The models that suit the hardware of this computer ("fit" of the list), shown in bold and in blue.
+            std::set<std::string> suited;
+            // Whether the first list selected its first model, which the window gives the focus at its opening.
+            bool first_selected = false;
             bool busy = false;
             bool uploading = false;
             bool showing_download = false;   // the status line shows the progress of a download
@@ -677,6 +683,8 @@ namespace albireo
             json copilot_models = json::array();
             std::string copilot_user;
             bool signing_in = false;
+            // Whether GitHub Copilot refused the token the service keeps: the account then waits for a new sign-in.
+            bool copilot_refused = false;
             // The depth of the changes whose controls paint once at their end (batch()).
             int batching = 0;
 
@@ -1180,10 +1188,12 @@ namespace albireo
                 return host != "localhost" && host != "127.0.0.1" && url.compare(7, 5, "[::1]") != 0;
             }
 
-            // What the form shows of the account of GitHub Copilot: signed in, a token typed, or nothing.
+            // What the form shows of the account of GitHub Copilot: signed in, a token typed, refused, or nothing.
             std::wstring copilot_account_text() const
             {
                 if (field_text(relay.secret).empty()) return tr("relay_copilot_signed_out");
+                if (copilot_refused && field_text(relay.secret) == relay_secret_mask_text())
+                    return tr("relay_copilot_refused");
                 if (copilot_user.empty()) return tr("relay_copilot_token_only");
                 return tr("relay_copilot_signed_in", { { "u", copilot_user } });
             }
@@ -1375,6 +1385,7 @@ namespace albireo
                     if (r.contains("error") && !r.contains("info")) return;
                     relay_info = r["info"];
                     relay_saved = r["relay"];
+                    copilot_refused = relay_info["relay"]["reason_code"].as_string() == "copilot_token_refused";
                     if (r["keep"].as_bool(false)) relay_update();
                     else fill_relay();
                     return;
@@ -1382,7 +1393,11 @@ namespace albireo
                 if (tag == R_RELAY_INFO)
                 {
                     // The form stays as typed: the catalog of the providers, the relay and Pseudalis alone change.
-                    if (r.contains("providers")) relay_info = r;
+                    if (r.contains("providers"))
+                    {
+                        relay_info = r;
+                        copilot_refused = r["relay"]["reason_code"].as_string() == "copilot_token_refused";
+                    }
                     relay_update();
                     return;
                 }
@@ -1467,6 +1482,7 @@ namespace albireo
                 if (state == "done")
                 {
                     // The token stays with the service: the form shows its mask and lists the models of the account.
+                    copilot_refused = false;
                     copilot_user = r["user"].as_string();
                     ui::set_text(relay.secret, widen(relay_secret_mask_text()));
                     ui::set_text(relay.status, copilot_user.empty() ? tr("relay_copilot_done_anonymous")
@@ -1776,9 +1792,11 @@ namespace albireo
                     int rank;
                 };
                 std::vector<model_row> found;
+                std::set<std::string> now_suited;
                 for (const auto& m : overview["models"].elements())
                 {
                     const std::string id = m["id"].as_string();
+                    if (m["fit"]["suited"].as_bool(false)) now_suited.insert(id);
                     std::wstring roles;
                     const json& listed = m["roles"];
                     if (listed.size() == 3)
@@ -1820,6 +1838,12 @@ namespace albireo
                     cells.push_back(std::move(r.cells));
                 }
                 rows.refresh(list, now, cells);
+                // A model whose rating changed is painted again, its texts unchanged.
+                if (now_suited != suited)
+                {
+                    suited.swap(now_suited);
+                    InvalidateRect(list, nullptr, FALSE);
+                }
                 // The selected model keeps its selection when the list is filled again.
                 if (rows.rebuilt && !selected.empty() && rows.selected(list) != selected)
                 {
@@ -1832,6 +1856,18 @@ namespace albireo
                     rows.filling = false;
                 }
                 if (!fitted || rows.rebuilt || !rows.changed.empty()) fit_columns();
+            }
+
+            // The width of a text in the bold font of the list.
+            int bold_width(const std::wstring& text) const
+            {
+                HDC dc = GetDC(list);
+                HGDIOBJ old = SelectObject(dc, ui::font(hwnd, ui::font_kind::bold));
+                SIZE size = {};
+                GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+                SelectObject(dc, old);
+                ReleaseDC(list, dc);
+                return size.cx;
             }
 
             /*
@@ -1848,10 +1884,14 @@ namespace albireo
                     const std::wstring title = tr(column_titles[c]);
                     const int arrow = c == models_order().column ? px(20) : 0;
                     int fit = ListView_GetStringWidth(list, title.c_str()) + px(16) + arrow;
-                    for (const auto& row : rows.texts)
+                    for (size_t r = 0; r < rows.texts.size(); ++r)
                     {
+                        const auto& row = rows.texts[r];
                         if (row.size() <= static_cast<size_t>(c)) continue;
-                        const int text = ListView_GetStringWidth(list, row[static_cast<size_t>(c)].c_str());
+                        const std::wstring& t = row[static_cast<size_t>(c)];
+                        // The rows of the models that suit this computer are written in bold.
+                        const bool bold = r < rows.keys.size() && suited.count(rows.keys[r]) != 0;
+                        const int text = bold ? bold_width(t) : ListView_GetStringWidth(list, t.c_str());
                         fit = std::max(fit, text + px(16));
                     }
                     if (c == COL_MODEL) fit = std::min(fit, px(260));
@@ -1910,6 +1950,17 @@ namespace albireo
                 InvalidateRect(list, nullptr, TRUE);
             }
 
+            // How a model suits this computer (host/model_fit.h), with the memory of the device it names.
+            std::wstring fit_text(const json& fit) const
+            {
+                const std::string code = fit["code"].as_string();
+                if (code != "card" && code != "memory" && code != "too_slow" && code != "too_large") return L"";
+                const std::string memory = ui::format_size(static_cast<unsigned long long>(fit["memory"].as_int(0)));
+                const std::string key = code == "card" ? "fit_card" : code == "memory" ? "fit_memory"
+                    : code == "too_slow" ? "fit_too_slow" : "fit_too_large";
+                return tr(key, std::vector<std::pair<std::string, std::string>>{ { "m", memory } });
+            }
+
             void show_details()
             {
                 const json* m = model(selected);
@@ -1935,6 +1986,7 @@ namespace albireo
                 line("lbl_quantization", (*m)["quantization"].as_string());
                 line("lbl_inputs", narrow(inputs_text(*m)));
                 if ((*m)["context"].as_int(0) > 0) line("lbl_context", std::to_string((*m)["context"].as_int()));
+                line("lbl_fit", narrow(fit_text((*m)["fit"])));
                 line("lbl_license", (*m)["license"].as_string());
                 const json& source = (*m)["source"].is_string() ? (*m)["source"] : (*m)["homepage"];
                 const json& sha = (*m)["sha256"].is_string() ? (*m)["sha256"] : (*m)["local_sha256"];
@@ -2070,9 +2122,11 @@ namespace albireo
                         {
                             copilot_models = r["details"];
                             if (r["user"].is_string()) copilot_user = r["user"].as_string();
+                            copilot_refused = false;
                         }
                         else if (!signing_in)
                         {
+                            copilot_refused = r["code"].as_string() == "copilot_token_refused";
                             ui::set_text(relay.status, relay_failure(r));
                         }
                         fill_relay_models(chosen);
@@ -2093,10 +2147,33 @@ namespace albireo
                         return;
                     }
                     overview = r;
-                    ui::set_text(intro, tr("models_intro") + L"\n" + catalog_text());
                     const std::string available = ui::format_size(static_cast<unsigned long long>(r["free"].as_int(0)));
                     ui::set_text(space, tr("lbl_free_space", { { "s", available } }));
                     fill_list();
+                    // The introduction, the state of the catalog, and the meaning of the rows in bold and in blue.
+                    std::wstring text = tr("models_intro");
+                    const std::wstring catalog = catalog_text();
+                    if (!catalog.empty()) text += L"\n" + catalog;
+                    if (!suited.empty()) text += L"\n" + tr("models_suited");
+                    ui::set_text(intro, text);
+                    /*
+                        At the opening of the window, the first model of the list is selected and takes
+                        the focus, its details and its actions shown.
+                    */
+                    if (!first_selected && !rows.keys.empty())
+                    {
+                        first_selected = true;
+                        if (selected.empty())
+                        {
+                            const UINT focus = LVIS_SELECTED | LVIS_FOCUSED;
+                            rows.filling = true;
+                            ListView_SetItemState(list, 0, focus, focus);
+                            rows.filling = false;
+                            selected = rows.keys[0];
+                            ListView_EnsureVisible(list, 0, FALSE);
+                            if (page == 0) SetFocus(list);
+                        }
+                    }
                     show_details();
                     update_buttons();
                     return;
@@ -2298,6 +2375,23 @@ namespace albireo
                 });
             }
 
+            /*
+                The rows of the models that suit this computer, whole, in bold and in blue; a row
+                selected in the list that holds the focus keeps the colors of the selection.
+            */
+            LRESULT draw_row(NMLVCUSTOMDRAW* cd)
+            {
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+                const size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
+                const bool suits = row < rows.keys.size() && suited.count(rows.keys[row]) != 0;
+                // Each row names its font, so that the bold one of a row does not stay for the next rows.
+                SelectObject(cd->nmcd.hdc, ui::font(hwnd, suits ? ui::font_kind::bold : ui::font_kind::normal));
+                const bool selected_row = ListView_GetItemState(list, static_cast<int>(row), LVIS_SELECTED) != 0;
+                if (suits && (!selected_row || GetFocus() != list)) cd->clrText = suited_color;
+                return CDRF_NEWFONT;
+            }
+
             LRESULT on_message(UINT msg, WPARAM wp, LPARAM lp, bool& handled) override
             {
                 handled = false;
@@ -2340,6 +2434,12 @@ namespace albireo
                     if (page == 1 && fifth && !relay_busy) load_relay_info();
                     handled = true;
                     return 0;
+                }
+                if (msg == WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->idFrom == IDC_LIST
+                    && reinterpret_cast<NMHDR*>(lp)->code == NM_CUSTOMDRAW)
+                {
+                    handled = true;
+                    return draw_row(reinterpret_cast<NMLVCUSTOMDRAW*>(lp));
                 }
                 if (msg == WM_NOTIFY)
                 {

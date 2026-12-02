@@ -753,6 +753,39 @@ namespace albireo
         };
         std::mutex copilot_m;
         copilot_list copilot_models;
+        /*
+            The SHA-256 of the last token that GitHub Copilot refused (HTTP 401): a token revoked on
+            GitHub, unused for a year, or the oldest of more than ten tokens of the account for the
+            application, which GitHub then revokes.  The relay waits for a new sign-in until a request
+            with that token succeeds again.
+        */
+        std::string copilot_refused;
+        const char* const copilot_refused_reason = "GitHub Copilot refuses the token of the account: sign in again";
+
+        // Notes the answer of GitHub Copilot to a request made with the token of r: a refusal, or a success.
+        void note_copilot_answer(const relay_settings& r, int status)
+        {
+            if (r.provider != "copilot" || r.secret.empty() || (status != 401 && status != 200)) return;
+            const std::string token = sha256_hex(r.secret);
+            std::lock_guard<std::mutex> lock(copilot_m);
+            if (status == 200)
+            {
+                if (copilot_refused == token) copilot_refused.clear();
+                return;
+            }
+            if (copilot_refused != token)
+                log_warning("relay: GitHub Copilot refuses the token of the account (HTTP 401): a new sign-in is "
+                    "needed");
+            copilot_refused = token;
+        }
+
+        // Whether GitHub Copilot refused the token of r at its last request.
+        bool copilot_token_refused(const relay_settings& r)
+        {
+            if (r.provider != "copilot" || r.secret.empty()) return false;
+            std::lock_guard<std::mutex> lock(copilot_m);
+            return !copilot_refused.empty() && copilot_refused == sha256_hex(r.secret);
+        }
 
         /*
             The models of chat of the answer of GET <base>/models of GitHub Copilot that the
@@ -846,9 +879,11 @@ namespace albireo
             std::vector<copilot_entry>& models, json& failure)
         {
             const model_listing l = list_models(r, offline, relay_base_url(r), timeout_seconds, control);
+            note_copilot_answer(r, l.status);
             if (l.status != 200)
             {
                 failure = listing_failure(l, r);
+                if (l.status == 401) failure["code"] = "copilot_token_refused";
                 return false;
             }
             if (!l.listed)
@@ -1705,6 +1740,7 @@ namespace albireo
         else if (!relay_model_of(r, m)) why = "the model of the relay is not one of its provider here";
         else if (auth == "basic" && r.user.empty()) why = "the relay has no user";
         else if (r.provider == "copilot" && r.secret.empty()) why = "the relay is not signed in to GitHub Copilot";
+        else if (copilot_token_refused(r)) why = copilot_refused_reason;
         else if (auth != "none" && r.secret.empty()) why = auth == "basic" ? "the relay has no password"
             : "the relay has no key";
         else
@@ -1768,6 +1804,8 @@ namespace albireo
         j["enabled"] = r.enabled;
         j["ready"] = ready;
         j["reason"] = why;
+        // The reason the tray and the web application give in their language.
+        if (!ready && why == copilot_refused_reason) j["reason_code"] = "copilot_token_refused";
         j["provider"] = r.provider;
         j["provider_name"] = provider_name(r.provider);
         relay_model m;
@@ -2207,7 +2245,8 @@ namespace albireo
         std::string why;
         if (!relay_ready(r, why) || !relay_model_of(r, m))
         {
-            fail(why.empty() ? std::string("the relay changed its model") : why, "relay_unavailable");
+            fail(why.empty() ? std::string("the relay changed its model") : why,
+                why == copilot_refused_reason ? "copilot_token_refused" : "relay_unavailable");
             return;
         }
         // GitHub Copilot: the model of the list of the account, and the interface that serves it.
@@ -2718,9 +2757,11 @@ namespace albireo
                 : std::string("the answer was cancelled"), "cancelled");
             return;
         }
+        note_copilot_answer(r, status);
         if (status != 0 && status != 200)
         {
-            fail(provider_error(status, error_body, r), "relay_refused");
+            fail(provider_error(status, error_body, r), copilot && status == 401 ? "copilot_token_refused"
+                : "relay_refused");
             return;
         }
         if (too_large)

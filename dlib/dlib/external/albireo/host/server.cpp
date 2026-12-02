@@ -1595,6 +1595,8 @@ namespace albireo
             // The default model of the catalog standing for the model that comes with Albireo shows as that model.
             for (auto& m : o["models"].elements())
                 if (!background.empty() && m["id"].as_string() == background) m["builtin"] = true;
+            // The rating of each model against the hardware of this computer (model_fit.h).
+            s->rate_models(o["models"]);
             send_json(res, 200, o);
         });
         srv.Get("/albireo/v1/usage", [s](const httplib::Request&, httplib::Response& res) {

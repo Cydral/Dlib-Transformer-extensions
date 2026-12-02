@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../common/json.h"
@@ -223,6 +225,15 @@ namespace albireo
         // The models waiting for their requests before they leave: id -> "unloading" or
         // "removing".
         json leaving_models();
+        /*!
+            ensures
+                - Gives each model of models, the list of model_manager::overview(), its rating
+                  against the hardware of this computer, "fit" (model_fit() of model_fit.h): the
+                  memory of the computer, the memory of the cards of the CUDA engine, and the
+                  throughput of the memory that the measure of the engines gives.  The models
+                  stay without rating while the engines are described, the cards unknown.
+        !*/
+        void rate_models(json& models);
         // Loads the models of the roles of the settings into the engine.
         void load_active_models();
 
@@ -421,6 +432,9 @@ namespace albireo
         std::string background_model_;
         std::atomic<bool> engines_ready_{false};
         std::atomic<bool> models_ready_{false};
+        // The active parameters of the files of the installed mixtures of experts (rate_models()), by path and size.
+        std::mutex active_m_;
+        std::map<std::string, std::pair<uint64_t, uint64_t>> active_parameters_;
         // Set by run() when a damaged database was set aside and a new one started.
         bool database_restarted_ = false;
 

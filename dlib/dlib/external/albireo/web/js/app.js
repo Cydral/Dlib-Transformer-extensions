@@ -7135,7 +7135,7 @@ function errorText(e) {
   const known = { model_not_found: 'errModelNotFound', context_length_exceeded: 'errContextLength', unloaded: 'errUnloaded',
     starting: 'errStarting', model_loading: 'modelLoading', speech_unavailable: 'errSpeechUnavailable',
     speech_failed: 'errSpeechFailed', too_many_images: 'errTooManyImages', invalid_image_format: 'errImageFormat',
-    engine_busy: 'errEngineBusy', busy: 'errBusy' };
+    engine_busy: 'errEngineBusy', busy: 'errBusy', copilot_token_refused: 'errCopilotToken' };
   if (e && known[e.code]) return t(known[e.code]);
   const reading = {
     'zip-invalid': 'errZipInvalid', 'zip-compression': 'errZipCompression', 'xml-invalid': 'errXmlInvalid'

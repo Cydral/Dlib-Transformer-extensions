@@ -197,6 +197,8 @@ const texts = {
     errImageFormat: 'An image is not a PNG or JPEG file, the formats the service reads.',
     errEngineBusy: 'The model is busy with other images: send the question again in a moment.',
     errBusy: 'The service is reading too many large requests at once: send the question again in a moment.',
+    errCopilotToken: 'GitHub Copilot refuses the token of the account: sign in again on the External relay page of ' +
+      'the Models window of the Albireo icon.',
     errZipInvalid: 'the file is damaged, or is not the document its name says',
     errZipCompression: 'it uses a compression method that the browser does not read',
     errXmlInvalid: 'its content is damaged (invalid XML)',
@@ -542,6 +544,8 @@ const texts = {
     errImageFormat: 'Une image n\'est pas un fichier PNG ou JPEG, les formats que lit le service.',
     errEngineBusy: 'Le modèle est occupé par d\'autres images : envoyez de nouveau la question dans un instant.',
     errBusy: 'Le service lit trop de grandes requêtes à la fois : envoyez de nouveau la question dans un instant.',
+    errCopilotToken: 'GitHub Copilot refuse le jeton du compte : reconnectez-vous depuis la page Relais externe de ' +
+      'la fenêtre Modèles de l\'icône d\'Albireo.',
     errZipInvalid: 'le fichier est endommagé, ou n\'est pas le document qu\'indique son nom',
     errZipCompression: 'il utilise une méthode de compression que le navigateur ne lit pas',
     errXmlInvalid: 'son contenu est endommagé (XML non valide)',
@@ -893,6 +897,8 @@ const texts = {
     errImageFormat: 'Ein Bild ist keine PNG- oder JPEG-Datei, die Formate, die der Dienst liest.',
     errEngineBusy: 'Das Modell ist mit anderen Bildern beschäftigt: Senden Sie die Frage gleich noch einmal.',
     errBusy: 'Der Dienst liest zu viele große Anfragen auf einmal: Senden Sie die Frage gleich noch einmal.',
+    errCopilotToken: 'GitHub Copilot lehnt das Token des Kontos ab: Melden Sie sich auf der Seite Externes Relais ' +
+      'des Fensters Modelle des Albireo-Symbols erneut an.',
     errZipInvalid: 'die Datei ist beschädigt oder nicht das Dokument, das ihr Name angibt',
     errZipCompression: 'sie verwendet ein Komprimierungsverfahren, das der Browser nicht liest',
     errXmlInvalid: 'ihr Inhalt ist beschädigt (ungültiges XML)',
@@ -1237,6 +1243,8 @@ const texts = {
     errImageFormat: 'Un\'immagine non è un file PNG o JPEG, i formati che il servizio legge.',
     errEngineBusy: 'Il modello è occupato con altre immagini: invia di nuovo la domanda tra un istante.',
     errBusy: 'Il servizio sta leggendo troppe richieste grandi alla volta: invia di nuovo la domanda tra un istante.',
+    errCopilotToken: 'GitHub Copilot rifiuta il token dell\'account: accedi di nuovo dalla pagina Inoltro esterno ' +
+      'della finestra Modelli dell\'icona di Albireo.',
     errZipInvalid: 'il file è danneggiato, o non è il documento indicato dal suo nome',
     errZipCompression: 'usa un metodo di compressione che il browser non legge',
     errXmlInvalid: 'il suo contenuto è danneggiato (XML non valido)',
@@ -1582,6 +1590,8 @@ const texts = {
     errEngineBusy: 'El modelo está ocupado con otras imágenes: vuelva a enviar la pregunta en un momento.',
     errBusy: 'El servicio está leyendo demasiadas solicitudes grandes a la vez: vuelva a enviar la pregunta en un ' +
       'momento.',
+    errCopilotToken: 'GitHub Copilot rechaza el token de la cuenta: vuelva a iniciar sesión desde la página Relé ' +
+      'externo de la ventana Modelos del icono de Albireo.',
     errZipInvalid: 'el archivo está dañado, o no es el documento que indica su nombre',
     errZipCompression: 'usa un método de compresión que el navegador no lee',
     errXmlInvalid: 'su contenido está dañado (XML no válido)',

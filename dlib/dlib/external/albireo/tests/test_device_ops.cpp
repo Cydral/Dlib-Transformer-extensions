@@ -1708,9 +1708,12 @@ namespace
             wrote; the queries and the feed-forward block from the same state against those of the
             floats; and the launches of the block replayed as two graphs against the launches
             themselves.  The output of the whole block is only reported against the one of the
-            floats: the key of the token outweighs those of the pages by two orders of magnitude
-            here, and the rounding of its queries to 8 bits may move the weights of the attention
-            between them far beyond the rounding itself.
+            floats, with the gap of its attention: the attention in whole numbers stays close to
+            the one of the floats, but the synthetic weights of this feed-forward block give its
+            gated values and its output magnitudes far above those of the state it reads, so that
+            the small difference of that state, which the 8-bit rounding of the queries and of the
+            outputs of the attention leaves, comes out of the block amplified far beyond the
+            rounding itself.
         */
         dlib::resizable_tensor form(1, static_cast<long>(gb::quantized_floats(std::max(d, std::max(qd, df)))));
         const std::vector<step> whole_numbers = {

@@ -105,6 +105,69 @@ namespace albireo
         // Progress of an operation: thousandths, and a text naming a step or, with detail, a file.
         typedef std::function<void(int permille, const std::wstring& text, bool detail)> progress_fn;
 
+        /*
+            The progress of an update made out of sight, for the icons of the users, which wait
+            without a warning while it changes (logs\setup-progress.json in the data folder): the
+            version installed and the version it replaces, the step, "stop", "copy" with its
+            thousandths, "configure" or "start", and the time of its last change.  The file goes
+            at the end of the update, whose result setup::write_result() records.
+        */
+        class update_progress
+        {
+        public:
+            explicit update_progress(const std::string& previous) : previous_(previous), started_(now_unix())
+            {
+                write("stop", 0);
+            }
+
+            ~update_progress() { finish(); }
+
+            // Follows the progress of install_programs(): the copy names its files, the next steps their thousandths.
+            void step(int permille, bool detail)
+            {
+                const char* now = permille >= 950 ? "start" : permille >= 850 ? "configure"
+                    : detail || step_ == "copy" ? "copy" : "stop";
+                const int64_t at = now_unix();
+                if (step_ == now && (permille - permille_ < 50 || step_ != "copy") && at - written_ < 15) return;
+                write(now, permille);
+            }
+
+            void finish()
+            {
+                if (done_) return;
+                done_ = true;
+                remove_file(path());
+            }
+
+        private:
+            static std::string path() { return join_path(join_path(data_dir(), "logs"), "setup-progress.json"); }
+
+            void write(const std::string& step, int permille)
+            {
+                if (done_ || !dir_exists(join_path(data_dir(), "logs"))) return;
+                step_ = step;
+                permille_ = permille;
+                written_ = now_unix();
+                json p = json::object();
+                p["operation"] = "update";
+                p["version"] = ALBIREO_VERSION;
+                p["previous"] = previous_;
+                p["started"] = static_cast<long long>(started_);
+                p["time"] = static_cast<long long>(written_);
+                p["step"] = step;
+                p["permille"] = permille;
+                p["pid"] = static_cast<long long>(GetCurrentProcessId());
+                write_file_atomic(path(), p.dump_formatted(2) + "\n");
+            }
+
+            std::string previous_;
+            int64_t started_ = 0;
+            int64_t written_ = 0;
+            std::string step_;
+            int permille_ = 0;
+            bool done_ = false;
+        };
+
         // The bytes of the programs of the payload, once extracted.
         uint64_t payload_size()
         {
@@ -1427,7 +1490,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         }
         const setup::install_options o = setup::installed_options();
         install_report report;
-        const bool ok = perform_install(o, true, false, [](int, const std::wstring&, bool) {}, report);
+        // The icons of the users follow the steps while the service does not answer.
+        update_progress progress(version);
+        const bool ok = perform_install(o, true, false, [&progress](int permille, const std::wstring&, bool detail) {
+            progress.step(permille, detail);
+        }, report);
+        progress.finish();
         if (!ok)
         {
             // The service starts again on its previous programs.
@@ -1436,10 +1504,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             return 1;
         }
         /*
-            The icons stay open during this update: the programs they run are set aside and
-            go once each icon starts again from its new program, which it does when it sees
-            the new version of the service, within two minutes.
+            The icons stay open during this update.  The new icon starts in the session of each
+            one, with the rights of its user, and takes the place of the icon of the previous
+            version, which closes (albireo-tray --replace); it tells the update once the service
+            answers.  The programs the previous icons ran were set aside, and go once they closed.
         */
+        const int icons = setup::start_icons_in_sessions(o.program_dir, "--replace --updated " + version);
+        if (icons > 0) setup::log("the icon of version " + std::string(ALBIREO_VERSION) + " starts in "
+            + std::to_string(icons) + " session(s)");
         size_t left = setup::remove_old_files(o.program_dir, true);
         for (int i = 0; i < 120 && left > 0; ++i)
         {

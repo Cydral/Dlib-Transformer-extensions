@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -431,6 +432,16 @@ namespace albireo
             - "error" when the file cannot be read.
     !*/
     json describe_gguf(const std::string& path);
+
+    /*!
+        ensures
+            - Returns the parameters that compute a token in the decoder of a GGUF file whose
+              header names experts (expert_count and expert_used_count): those of every tensor
+              but the experts, and the share of the experts a token takes of the tensors of the
+              experts, whose names end in _exps.  Returns 0 for a decoder without experts and
+              for a file that cannot be read.
+    !*/
+    uint64_t gguf_active_parameters(const std::string& path);
 
     // Whether the decoders of an architecture take the vision tokens of a projector: qwen3vl, qwen3vlmoe.
     bool reads_images(const std::string& arch);

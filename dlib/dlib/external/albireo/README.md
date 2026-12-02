@@ -1175,6 +1175,21 @@ service does not answer, once per episode, only after a grace period adapted to 
 minutes for a service in its start, 5 minutes for a running service that has not answered yet, 15
 minutes for a delayed automatic start during the first 15 minutes after the boot, 2 minutes for a
 service that stops, 30 seconds for a service that answered before, one minute for a stopped service.
+
+The icon draws the two stars of Albireo on a rounded square of the night blue of the icon of the
+programs, which stands out on the light and the dark taskbars; it turns gray while the service does
+not answer, and carries an orange mark with its arrow while an update waits for the restart of the
+service (`resources/art/tray*.svg`, rendered by `tools/make_images.py tray`). While the service
+works, an answer being written, a model that loads, a download or its start, the icon blinks between
+its frame at rest and its lit frame, whose stars sparkle, every 0.6 second; with the animations of
+Windows turned off (Settings, Accessibility, Visual effects), the lit frame stays without blinking.
+The icon reads the service every two seconds while something changes and every five seconds
+otherwise. Its tooltip always starts with the product and its version, "Albireo 1.1.1", then gives
+the model of the general function, the engine with its state and its speed, and an update ready.
+Every change of the icon gives the shell its tooltip again with the flag of the standard tooltip
+(`NIF_SHOWTIP`): for an icon of the version 4 of the notification icons, a change without that flag
+hides the standard tooltip, which Windows 11 showed as an empty bubble.
+
 The Service management submenu gives the start of the service with Windows, automatic, from the icon
 alone or disabled by an administrator, restarts it while it answers, stops it and starts it: Stop,
 which asks for a confirmation, turns its start with Windows off, so that it stays stopped after a
@@ -1195,7 +1210,11 @@ its reason, as the window of the computer does. The Models window gives for each
 company that made it, its functions, what it reads, the size of its files (a projector included) and
 its state; a click on the title of a column sorts the list by it, an arrow showing the order, which
 a second click reverses and which the next start keeps (`HKCU\Software\Albireo`), the models ranked
-alike staying in the order of the catalog. The window of the computer, the Models window and the
+alike staying in the order of the catalog. At its opening, the window selects the first model of the
+list and gives it the focus, its details and its actions shown; the rows of the models that suit the
+hardware of this computer are written whole in bold and in light blue, the model that comes with
+Albireo included, and the details of a model say how it suits it (see [Models that suit this
+computer](#models-that-suit-this-computer)). The window of the computer, the Models window and the
 menu update their lists in place, without flicker, and the tray keeps its connection to the service
 between two polls. A window laid out again at a refresh moves and paints only the controls whose
 place changed ([`windows/ui.cpp`](windows/ui.cpp)), the lists to choose from included, which show
@@ -1763,7 +1782,7 @@ cmake --build build-albireo-win -j
 | `test_engine_api` | the refusals of the C interface, three threads of requests with cancellations under the pressure of the keys and values, the unloading and the destruction during requests, one final event per request, the history of an answer read ahead of the next question, and the drafts of the answers that repeat, kept, the answers being those of the model without drafts |
 | `test_sampler`   | the draws with a draft against the distribution of the draws without one, a draft the filters leave out never returned, the most likely token at temperature 0, and the pending tokens of a verification counted by the penalties as the tokens accepted |
 | `test_chat_format` | the prompts of the agent mode and of each chat format against those of its template rendered by Jinja, the marker tokens and the parsing of the tool calls, whole or cut in pieces, the calls of Mistral with and without their identifier, the prompts of Mistral Small 3.2 (default system prompt joined with the dates, tools before the last question, identifiers of 9 characters for the calls and their results), the calls whose code leaves its quotes unescaped, the calls of Mistral and Granite 3 read to their end with a `"}"` in such code, followed by a space or not, or a marker in a string, a call followed by text or by JSON, two calls with a text between them, the calls a call cut short writes as examples, two Granite 3 calls without a marker between them, the XML parameters without their closing marker, on their lines or on one, an XML value that writes a parameter, given or not, or names one within a line, and an XML call cut inside a value, the Llama 3 answers that are no call and an earlier answer holding `</think>`; the prompts of the format of Olala (the instructions of its template for each reasoning effort, with and without tools, the effort of a request among those the model learned, the tools of a developer turn, the analyses kept along a loop of tool calls and dropped by a new question, a call and its result) and its answers read channel by channel, whole or cut in pieces, with the tools channel of a request without tools dropped, a marker inside a channel, a channel without content, a name longer than those of the channels and what a model writes after a complete answer dropped |
-| `test_host`      | in a data folder of its own: the files of the downloads and of the imports through no link, the refusals of the import route, the copies of models already installed, the identifiers of the imports, the replacement of a model file, the ranges of the downloads, a damaged database, the downloads of the models from a local server of official addresses, and from nowhere else (the address of a message without its query; a file of another size or of other bytes, a web page in place of a file and a server that fails, each failing the download with the address and its failure, the progress kept; a model of eight parts, one compressed, resumed with the part it lacked; a download cancelled at once; an address that answers twice 404, 410 or 451, or 401 or 403 with the error headers of the hub, by itself or through another address of its own server and without a web page, ending the download with the code `download_unavailable`, its progress and its partial files dropped and its address kept seven days, the same statuses from a web page or from another server a redirection led to, and 401 or 403 without these headers, staying failures of the transfer), the catalog and the feed of the updates from a local folder of the versions alone (the signed catalog of the repository and the signed feed of `tests/data` read from it; a file it lacks, answered with a line of text or with the page of a website, another signature, with no request to an official address), the installer of an update written through a new partial file and named once it has the size and the hash the feed names, each failure of the folder of the versions with the bounds of the tests shortened (web pages with 200 and 403, a proxy that asks for its authentication, connections reset or refused, a server that stalls or answers byte by byte) failing with the address and the failure, without exception, the local server still answering, the settings of an earlier version written again without the link of that version and the search providers, the graph of OpenVINO `auto` of a document before version 2 read `off` unless its accelerator is `cpu`, the 8192 tokens of an answer of the relay of a document before version 3 read 16384, and the web access through a local server (the public addresses on both sides of each range, the addresses refused before any connection, a page, a text cut at 2 MB, a type refused, the PDF files above 20 MB, a redirection to a private address, the search of Wikipedia, the refusals offline, with the web access turned off and without provider), and the relay (its secret kept out of `settings.json` for its provider, address and user, the model and the key of the other providers kept beside it, the profiles typed for the other providers kept by one change, the account of GitHub Copilot kept from its sign-in, read again at the next start and found again at the return to their provider, the relay turned off in between, the mask of a key refused for another provider or another address, the substitutes of an answer cut anywhere restored at the boundaries of words, the memory of the pseudonymization served again, bounded and forgetting, the requests of an engine of OpenAI, of OpenAI itself through its Responses interface (its roles, its image, its effort, the summary of its reasoning and its commentary, its search of the web with its sources, an answer cut at its bound, the summary then the stream refused to an account and left out from then on, a key quoted in part masked), of Ollama and of Claude to a local server that answers as each and as Pseudalis, the texts and the descriptions of the images sent pseudonymized, a refused key, an account without credit, the sign-in to GitHub Copilot through a local server that answers as GitHub (an application unknown or whose device flow is off, the code to type, the token that goes to the settings with its account and its base and never to the state of the sign-in, a sign-in refused), the models of chat of its account with their traits and Automatic answered by the default one through the chat completions, a model of the responses alone, a token refused, the substitutes left in the answer for a check, an address without `/v1` or with the path of an operation reaching the interface at `/v1`, the codes, statuses and messages of the failures of the test, the refusals of the tools, of the offline mode and of a missing key, offline an engine of this computer answering with Pseudalis while the downloads are cancelled and the providers of the Internet and the public addresses refused before any connection, and a log that names no key and no value) |
+| `test_host`      | in a data folder of its own: the files of the downloads and of the imports through no link, the refusals of the import route, the copies of models already installed, the identifiers of the imports, the replacement of a model file, the ranges of the downloads, a damaged database, the downloads of the models from a local server of official addresses, and from nowhere else (the address of a message without its query; a file of another size or of other bytes, a web page in place of a file and a server that fails, each failing the download with the address and its failure, the progress kept; a model of eight parts, one compressed, resumed with the part it lacked; a download cancelled at once; an address that answers twice 404, 410 or 451, or 401 or 403 with the error headers of the hub, by itself or through another address of its own server and without a web page, ending the download with the code `download_unavailable`, its progress and its partial files dropped and its address kept seven days, the same statuses from a web page or from another server a redirection led to, and 401 or 403 without these headers, staying failures of the transfer), the catalog and the feed of the updates from a local folder of the versions alone (the signed catalog of the repository and the signed feed of `tests/data` read from it; a file it lacks, answered with a line of text or with the page of a website, another signature, with no request to an official address), the installer of an update written through a new partial file and named once it has the size and the hash the feed names, each failure of the folder of the versions with the bounds of the tests shortened (web pages with 200 and 403, a proxy that asks for its authentication, connections reset or refused, a server that stalls or answers byte by byte) failing with the address and the failure, without exception, the local server still answering, the settings of an earlier version written again without the link of that version and the search providers, the graph of OpenVINO `auto` of a document before version 2 read `off` unless its accelerator is `cpu`, the rating of the models against the hardware (a card that holds a model, the memory that holds it and reads it fast enough at the throughput measured or at 20 GB/s, the active parameters of a mixture of experts counted from its file), the 8192 tokens of an answer of the relay of a document before version 3 read 16384, and the web access through a local server (the public addresses on both sides of each range, the addresses refused before any connection, a page, a text cut at 2 MB, a type refused, the PDF files above 20 MB, a redirection to a private address, the search of Wikipedia, the refusals offline, with the web access turned off and without provider), and the relay (its secret kept out of `settings.json` for its provider, address and user, the model and the key of the other providers kept beside it, the profiles typed for the other providers kept by one change, the account of GitHub Copilot kept from its sign-in, read again at the next start and found again at the return to their provider, the relay turned off in between, the mask of a key refused for another provider or another address, the substitutes of an answer cut anywhere restored at the boundaries of words, the memory of the pseudonymization served again, bounded and forgetting, the requests of an engine of OpenAI, of OpenAI itself through its Responses interface (its roles, its image, its effort, the summary of its reasoning and its commentary, its search of the web with its sources, an answer cut at its bound, the summary then the stream refused to an account and left out from then on, a key quoted in part masked), of Ollama and of Claude to a local server that answers as each and as Pseudalis, the texts and the descriptions of the images sent pseudonymized, a refused key, an account without credit, the sign-in to GitHub Copilot through a local server that answers as GitHub (an application unknown or whose device flow is off, the code to type, the token that goes to the settings with its account and its base and never to the state of the sign-in, a sign-in refused), the models of chat of its account with their traits and Automatic answered by the default one through the chat completions, a model of the responses alone, a token refused, which leaves the relay waiting for a new sign-in until another token, and an answer whose token GitHub Copilot refuses naming the refusal, the substitutes left in the answer for a check, an address without `/v1` or with the path of an operation reaching the interface at `/v1`, the codes, statuses and messages of the failures of the test, the refusals of the tools, of the offline mode and of a missing key, offline an engine of this computer answering with Pseudalis while the downloads are cancelled and the providers of the Internet and the public addresses refused before any connection, and a log that names no key and no value) |
 | `engine_chat`    | drives an engine library through its C interface: chat, images with their projector (`--image`, `--detail`), tools, the results of the tool calls given back to the model as the agent mode gives them (`--tools --tool-result`), reasoning and its budget (`--budget`), the sampling the authors of the model advise (`--temperature auto`) and a presence penalty (`--presence`), the drafts of the answers (`--draft N`, 0 for none) and the products of the prompts on floats (`--floats`), the threads (`--threads`) and the time they wait for the next parallel section before they sleep (`--spin`, in microseconds), the device of the OpenVINO engine over `DLIB_NPU_DEVICE` (`--device`, written to the environment block of the process, which dlib reads on Windows whatever the runtime of C of the program), its graph (`--graph off\|auto\|on`) and the cache of the engine where the graph writes its weights (`--cache-dir`), parallel requests, turns with pauses (`--turns --pause`), embeddings compared with a reference; it ends without unloading the engine of a device, as the service does |
 | `bench_runtime`  | the tokens per second of the runtime as `llama-bench` of llama.cpp measures its own: a prompt of 512 tokens drawn at random, read in passes of the size of the engine with the logits of the last token of each (`pp512`), and 128 tokens written one pass each from an empty sequence (`tg128`), each test run once unmeasured then 5 times, with the mean and the standard deviation of its repetitions; neither a tokenization nor a sampling counts. `--threads 8,24` runs the tests for each number of threads, `--prompt`, `--generate`, `--repetitions`, `--batch` and `--depth` (positions the sequence holds before each test) set them, `--parallel` adds the steps of several sequences in one pass, each after the first tokens of a prompt, 64 at most, `--kv` gives the format of the keys and values, those of the engine by default, and `--floats` computes the prompts on floats; also as `bench_runtime_avxvnni`. A tree with a device engine builds it as `bench_offload`, which hands the layers to the device as the engine does (`--routing`, `--device`, `--offload-mb`, `--precision` for the arithmetic of the products of the longer passes): its unmeasured runs hold the probes and the measures of the first passes, and it prints the log and the statistics of the device |
 | `test_ov_graph`  | the graph of OpenVINO of a model against the processor runtime (OpenVINO tree): the logits of a prompt read by passes and of single steps, compared as distributions, with the hidden states; a sequence cut inside its positions and read further, against the processor runtime and against a new sequence of the same runtime that reads the same tokens, which the cut sequence of the graph has to match within a divergence of 0.01, a second sequence that copies the start of the first, both stepping in one batch, then again after `trim_memory()`; with Qwen3-VL, an image of 4 x 4 tokens with multimodal positions and DeepStack slices; the speeds of both runtimes and the memory the graph takes; `-mask` gives the processor the graph of the other devices, whose attention takes the causal mask as an input, `-f32` has the other devices compute in single precision rather than in half precision, and `-dq` leaves their plugin its default, which rounds the inputs of the products of the long passes of a prompt to 8 bits; a comparison whose largest divergence exceeds 0.1 names its pass or step and the most probable tokens of both runtimes with their probabilities. `test_ov_graph model.gguf [device] [threads] [f16\|u8][-mask][-f32][-dq] [prompt] [chunk] [steps]` |
@@ -1939,6 +1958,25 @@ Two ways to update an installed computer:
   for updates" (website unreachable, update not online yet, update failed), and that entry opens its
   whole text. The versions up to 1.0.24 read their updates elsewhere, in a storage space that no
   longer receives them: they are updated by hand, once, with an installer of the website.
+
+An update stops the service for some minutes: the service stops, the installer copies the programs,
+configures them and starts the new service. The installer of an update made out of sight writes its
+steps in `<data>\logs\setup-progress.json` (the version, the version it replaces, the step `stop`,
+`copy` with its progress, `configure` or `start`, and the time of its last change), which it removes
+at its end. Meanwhile the icon blinks gray and lit, its tooltip names the step, "installing version
+1.1.2: copy of the programs, 45 %", and it gives no warning that the service does not answer: the
+warning comes once the steps stop changing for ten minutes, or once the update has ended without a
+service that answers. The entry of the menu that installs the update announces these minutes. Once
+the new service answers, the installer starts the icon of the new version in the session of each
+user whose icon of the previous version runs, with the rights of that user (`albireo-tray --replace
+--updated <previous>`): that icon asks the icon that runs for its version, closes it when it is
+older, an icon earlier than 1.1.1 answering nothing, and takes its place, then tells "Albireo
+<version> runs, in place of version <previous>". An icon of 1.1.1 or later that sees a newer service
+also starts again from its program file, whose version it reads from the bytes of the file: for its
+own path, the loader of Windows gives a running program the resources of the program in memory, so
+that the icons up to 1.1.0 never saw their new program and kept their windows of the previous
+version until a restart of the service from their menu. The update from 1.1.0 runs under the icon of
+1.1.0, which does not read the steps of the installer and may still warn during that update.
 
 ## Settings
 
@@ -2367,6 +2405,19 @@ the relay already writes for OpenAI and Anthropic. Every request names an integr
 the one of the command line of GitHub Copilot, `copilot-developer-cli`, through which the Copilot
 SDK of GitHub serves the applications of its users.
 
+The token of an OAuth application has no lifetime of its own: GitHub revokes it when its user
+revokes the application, when it stays unused for a year, and when the account receives more than
+ten tokens of the application for the same scopes, the oldest one going then; each sign-in, on each
+computer, receives a new token (GitHub documentation, Token expiration and revocation). The requests
+carry that token as it is, so that the relay renews nothing while the token lives. When GitHub
+Copilot refuses the token (HTTP 401), the answer fails with the code `copilot_token_refused`, the
+relay waits for a new sign-in (`reason_code` of its state), the icon tells it once, the page of the
+relay shows the account as refused, and a new sign-in, or a request that succeeds again with that
+token, a test of the relay for instance, ends the wait. A fine-grained token typed in place of the
+sign-in ends on the date given at its creation, the relay then waiting the same way, and a GitHub
+App whose user tokens expire, after eight hours by default, would ask for a new sign-in as often:
+the build names an OAuth application.
+
 | Setting of `relay` | Default | Meaning |
 |--------------------|---------|---------|
 | `enabled` | false | the relay offered to the discussions |
@@ -2731,6 +2782,36 @@ comes as two files, the decoder and its projector, which the Models window count
 projector imported alone waits for its decoder (`pending_projectors`), then goes with the decoder
 whose catalog entry names its SHA-256, else with the decoder of an architecture that reads images
 whose width is the width of its tokens, the closest names deciding between several.
+
+### Models that suit this computer
+
+The window of the models writes in bold and in light blue the rows of the models that suit the
+hardware of this computer, the model that comes with Albireo included, and the details of a model
+say how it suits it; `GET /albireo/v1/models` gives the rating of each model (`fit`: `suited`,
+`code`, and `memory`, the bytes of the device the code names). The rules
+([`host/model_fit.h`](host/model_fit.h)) read the sizes and the parameters of a model alone, so that
+a model added to the catalog, or imported, is rated as the others:
+
+- A CUDA card suits a model when its memory, less 1 GiB or a tenth of the card for the driver, the
+  display and the other programs, holds the files of the model and its work memory, 1 GiB and 5 %
+  of its files for its keys and values and its buffers (`card`);
+- Without such a card, the memory of the computer suits a model when half of it holds the files and
+  the work memory, and when the engines read the weights of a token ten times a second at the
+  throughput of the memory (`memory`): the decoder, or for a mixture of experts the share of the
+  decoder of its active parameters. A model that the memory holds but reads slower is usable
+  (`too_slow`), and a model that no device holds is too large (`too_large`);
+- The throughput of the memory comes from the measure of the engines (Accelerator, Measure the
+  engines): the tokens per second of the model measured times the weights a token of that model
+  reads, the fastest of the engines that compute on the processor or on its integrated graphics;
+  20 GB/s without a measure.
+
+The active parameters of a mixture of experts come from its entry in the catalog
+(`active_parameters`, which [`tools/make_catalog.py`](tools/make_catalog.py) gives for Olala 1.0
+mini 7A1B and Qwen3-VL 30B A3B from the next catalog on) or, once the model is installed, from the
+header of its file: the tensors outside the experts and the share of the tensors of the experts that
+a token takes (`expert_used_count` of `expert_count`). A mixture of experts without them counts as a
+dense model. The models stay without rating while the service describes its engines, the cards then
+unknown.
 
 ## Models that come with Albireo
 
