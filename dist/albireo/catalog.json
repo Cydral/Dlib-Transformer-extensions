@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "updated": "2026-11-20T18:26:20Z",
+  "updated": "2026-12-02T22:28:49Z",
   "models": [
     {
       "id": "qwen3-vl-4b-instruct",
@@ -670,6 +670,7 @@
       "name": "Olala 1.0 mini 7A1B",
       "publisher": "OVHai LLM",
       "quantization": "Q6_K",
+      "active_parameters": 1466856608,
       "context": 32768,
       "roles": [
         "general"
@@ -707,6 +708,7 @@
       "name": "Qwen3-VL 30B A3B Thinking",
       "publisher": "Alibaba",
       "quantization": "Q4_K_M",
+      "active_parameters": 3353032704,
       "roles": [
         "general",
         "code",
