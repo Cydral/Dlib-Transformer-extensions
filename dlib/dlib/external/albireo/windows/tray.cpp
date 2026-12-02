@@ -17,14 +17,14 @@
 
     The icon follows the service: its state (answering, stopped, update ready), which it
     shows on a rounded square that stands out on light and dark taskbars, its tooltip (the
-    product and its version, then the model, the engine and the speed), and the notifications
-    of the updates and of the downloads.  While the service works (an answer, a model that
-    loads, a download, its start), the icon blinks between its frame at rest and its lit
-    frame, unless the animations of Windows are turned off.  Its menu opens the web
-    application, the windows of the models, of this computer and the About window, chooses the
-    accelerator, checks for updates and manages the service: restarts it, stops it, which turns
-    its start with Windows off until the icon starts it again, and starts it, which turns that
-    start back on.
+    product and its version, then the engine of the inference with its state and its speed),
+    and the notifications of the updates and of the downloads.  While the service works (an
+    answer, a model that loads, a download, its start), the icon blinks between its frame at
+    rest and its lit frame, unless the animations of Windows are turned off.  Its menu opens
+    the web application, the windows of the models, of this computer and the About window,
+    chooses the accelerator, checks for updates and manages the service: restarts it, stops
+    it, which turns its start with Windows off until the icon starts it again, and starts
+    it, which turns that start back on.
 
     While the service does not answer, the icon asks the service manager of Windows what
     the service does.  A service that starts (the delayed start after the system starts,
@@ -352,12 +352,33 @@ namespace albireo
             tray.version4 = Shell_NotifyIconW(NIM_SETVERSION, &tray.nid) != FALSE;
         }
 
-        std::string model_name(const std::string& id)
+        /*
+            The line of the engine of the inference in the tooltip: its name with the device it
+            computes on, "engine OpenVINO (GPU)", then its state, the requests it answers or the
+            model it loads, and its speed.  The name of the model stays out: the engine gives the
+            name written in the file of the model, which the windows replace with the one of the
+            catalog.
+        */
+        std::wstring engine_tip(const json& s, bool loading)
         {
-            for (const auto& m : tray.status["loaded_models"].elements())
-                if (m["id"].as_string() == id && m["name"].is_string() && !m["name"].as_string().empty())
-                    return m["name"].as_string();
-            return id;
+            const json& e = s["engine"];
+            const std::string variant = e["variant"].as_string();
+            if (variant.empty()) return tr("tip_no_engine");
+            std::wstring line = tr("tip_engine", { { "e", engine_name(variant) } });
+            std::string device = e["device"].as_string();
+            // The NPU and the graphics processor of OpenVINO together, "NPU,GPU".
+            for (size_t at = device.find(','); at != std::string::npos; at = device.find(',', at + 2))
+                device.replace(at, 1, ", ");
+            if (!device.empty()) line += L" (" + widen(device) + L")";
+            const json& stats = e["stats"];
+            const long long active = stats["active"].as_int(0);
+            const double tps = stats["generation_tokens_per_second"].as_double(0);
+            if (loading) line += L" · " + tr("tip_loading");
+            else if (active > 0) line += L" · " + tr("tip_active", { { "n", std::to_string(active) } });
+            else if (s["active"]["general"].as_string().empty()) line += L" · " + tr("tip_no_model");
+            else line += L" · " + tr("tip_idle");
+            if (tps > 0.05) line += L" · " + tr("tokens_s", { { "n", ui::format_decimal(tps, 1) } });
+            return line;
         }
 
         // The error of the updates: the text of its code, else the English text of the service.
@@ -627,13 +648,11 @@ namespace albireo
                 tray.updated_from.clear();
             }
 
-            // Tooltip: the product and its version, the model, the engine with its state and its speed.
-            const std::string general = s["active"]["general"].as_string();
+            // Tooltip: the product and its version, then the engine of the inference, an update ready.
             const json& stats = s["engine"]["stats"];
             bool loading = false;
             for (const auto& kv : s["models_state"].items()) loading = loading || kv.second.as_string() == "loading";
             const long long active = stats["active"].as_int(0);
-            const double tps = stats["generation_tokens_per_second"].as_double(0);
             const json& up = s["updates"];
             const std::string state = up["state"].as_string();
             const bool ready = state == "ready";
@@ -641,20 +660,7 @@ namespace albireo
             const bool starting = s["state"].as_string() == "starting";
             std::wstring tip = tip_title();
             if (s["offline"].as_bool(false)) tip += L" · " + tr("tip_offline");
-            if (starting)
-            {
-                tip += L"\n" + tr("tip_starting");
-            }
-            else
-            {
-                tip += L"\n" + (general.empty() ? tr("tip_no_model") : widen(model_name(general)));
-                std::wstring line = widen(s["engine"]["variant"].as_string());
-                if (loading) line += L" · " + tr("tip_loading");
-                else if (active > 0) line += L" · " + tr("tip_active", { { "n", std::to_string(active) } });
-                else if (!general.empty()) line += L" · " + tr("tip_idle");
-                if (tps > 0.05) line += L" · " + tr("tokens_s", { { "n", ui::format_decimal(tps, 1) } });
-                tip += L"\n" + line;
-            }
+            tip += L"\n" + (starting ? tr("tip_starting") : engine_tip(s, loading));
             if (ready) tip += L"\n" + tr("tip_update_ready", { { "v", up["latest"].as_string() } });
             set_tooltip(tip);
 

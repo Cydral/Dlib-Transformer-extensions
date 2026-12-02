@@ -97,8 +97,10 @@ namespace albireo
         ensures
             - Gives in m the model that r names, with its traits: those relay.cpp knows for
               "chatgpt", "claude" and "ollama", those of the settings for "openai", those of the
-              latest list of the account for "copilot", else those of the settings, its model
-              "auto" being the model that the account names by default once listed.
+              latest list of the account for "copilot", else those of the settings.  The model
+              "auto" of "copilot", which the versions before 1.1.2 wrote in place of a model
+              and which GitHub does not list, stands for the model that the account names by
+              default once listed, until the settings take that model (model_sink).
             - Returns false when r names no model, or a model its provider does not offer here.
     !*/
     bool relay_model_of(const relay_settings& r, relay_model& m);
@@ -163,8 +165,16 @@ namespace albireo
         */
         typedef std::function<bool(const std::string& token, const std::string& account, const std::string& base,
             const std::string& client)> token_sink;
+        /*
+            Gives the settings the model that the account of a token of GitHub Copilot names as
+            its default one, once the list of its models came: the profiles of the provider
+            "copilot" that hold that token and name no model, or "auto", which the versions
+            before 1.1.2 wrote in place of a model, take it.
+        */
+        typedef std::function<void(const std::string& token, const std::string& model)> model_sink;
 
-        relay_service(settings_source settings, image_describer describe, token_sink store_token = token_sink());
+        relay_service(settings_source settings, image_describer describe, token_sink store_token = token_sink(),
+            model_sink settle_model = model_sink());
         ~relay_service();
         relay_service(const relay_service&) = delete;
         relay_service& operator=(const relay_service&) = delete;
@@ -205,6 +215,9 @@ namespace albireo
                   "relay_http_key", ...), with "args": {"s": status} and "detail", the message
                   of the engine, for an HTTP status.  The settings of r stand as they are, the
                   mask of the secret excepted, which the caller replaces by the stored secret.
+                - For "copilot", gives also the traits of the models of the account ("details",
+                  its default model marked "default") and the account of the token ("user");
+                  the profiles of that token without a model take the default one (model_sink).
         !*/
         json test(const relay_settings& r);
 
@@ -217,7 +230,9 @@ namespace albireo
                   asks GitHub for the token at the pace GitHub sets, until the user grants it,
                   refuses it or the code expires (copilot_sign_in_state()).  The token granted
                   goes to the settings with its account and the base of its interface
-                  (token_sink), never to an answer or a log.
+                  (token_sink), never to an answer or a log; the list of the models of the
+                  account follows, whose default model a profile without one takes
+                  (model_sink).
                 - Returns {"ok": false, "error", "code"} when the sign-in cannot start: no
                   application ("copilot_no_application"), the offline mode, GitHub out of
                   reach, or an application that GitHub refuses or whose device flow is off.  A
@@ -251,12 +266,15 @@ namespace albireo
         void sign_in_run(const std::shared_ptr<sign_in>& s);
         /*
             The model of a request to GitHub Copilot: the one of r, or the default one of the
-            account for "auto", with its traits and the interface that serves it (endpoint), from
-            the list of the account, asked again once older than copilot_list_seconds.  Returns
-            false with failure, {"error", "code"}, when the list cannot be had.
+            account for "auto" of the earlier versions, with its traits and the interface that
+            serves it (endpoint), from the list of the account, asked again once older than
+            copilot_list_seconds.  Returns false with failure, {"error", "code"}, when the list
+            cannot be had.
         */
         bool copilot_resolve(const relay_settings& r, bool offline, cancellable* control, relay_model& m,
             std::string& endpoint, json& failure);
+        // Gives the default model of a list of the account of the token of r to the settings (model_sink).
+        void settle_copilot_model(const relay_settings& r, const std::string& model);
         /*
             The base of the interface of the provider of r: for "openai", the address typed, or
             the same with /v1 when only there a list of models answers, found once per address
@@ -273,6 +291,7 @@ namespace albireo
         settings_source settings_;
         image_describer describe_;
         token_sink store_token_;
+        model_sink settle_model_;
         pseudalis_client pseudalis_;
         pseudonym_memory memory_;
 

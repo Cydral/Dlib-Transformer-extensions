@@ -2194,7 +2194,7 @@ int main(int argc, char** argv)
             github.secret = "gho_kept";
             github.user = "octocat";
             github.url = "https://api.individual.githubcopilot.com";
-            github.model = "auto";
+            github.model = "claude-test";
             const bool account_kept = change(base, "{\"profiles\": {\"copilot\": {\"model\": \"gpt-test\", "
                 "\"secret\": \"********\", \"user\": \"mallory\", \"url\": \"https://evil.example\"}}}", kept)
                 && kept.saved.at("copilot").secret == "gho_kept" && kept.saved.at("copilot").user == "octocat"
@@ -2202,7 +2202,7 @@ int main(int argc, char** argv)
                 && kept.saved.at("copilot").model == "gpt-test"
                 && change(base, "{\"provider\": \"copilot\", \"secret\": \"github_pat_typed\"}", replaced)
                 && replaced.secret == "github_pat_typed" && replaced.user.empty() && replaced.url.empty()
-                && replaced.model == "auto" && replaced.saved.at("chatgpt").secret == "sk-c";
+                && replaced.model == "claude-test" && replaced.saved.at("chatgpt").secret == "sk-c";
             {
                 albireo::settings_store store(profiles_file);
                 store.update([&](albireo::host_settings& s) { s.relay = kept; });
@@ -2782,6 +2782,16 @@ int main(int argc, char** argv)
                 p.url = base;
                 p.client_id = client;
                 return true;
+            },
+            // The default model of the account, which the profiles of its token without a model take.
+            [&](const std::string& token, const std::string& model) {
+                std::lock_guard<std::mutex> lock(settings_m);
+                auto settle = [&](albireo::relay_profile& p) {
+                    if (p.secret == token && (p.model.empty() || p.model == "auto")) p.model = model;
+                };
+                if (hs.relay.provider == "copilot") settle(hs.relay);
+                const auto saved = hs.relay.saved.find("copilot");
+                if (saved != hs.relay.saved.end()) settle(saved->second);
             });
         auto ask = [&](const json& request, std::shared_ptr<answer>& a, int& status, std::string& code) {
             a = std::make_shared<answer>();
@@ -3405,9 +3415,10 @@ int main(int argc, char** argv)
             check(state["state"].as_string() == "done" && state["user"].as_string() == "octocat"
                 && state.dump().find(github_token) == std::string::npos && kept_profile.secret == github_token
                 && kept_profile.user == "octocat" && kept_profile.url == "https://api.individual.githubcopilot.com"
-                && kept_profile.client_id == "Iv23test",
-                "the token of the sign-in goes to the settings with its account and its base, never to its state ("
-                + state.dump() + ")");
+                && kept_profile.client_id == "Iv23test" && kept_profile.model == "claude-test",
+                "the token of the sign-in goes to the settings with its account and its base, never to its state, "
+                "and the profile takes the default model of the account (" + state.dump() + " | "
+                + kept_profile.model + ")");
             const json denied_start = relay.copilot_sign_in("Iv23deny");
             json denied;
             for (int i = 0; i < 100; ++i)
@@ -3426,7 +3437,7 @@ int main(int argc, char** argv)
             albireo::relay_settings listing;
             listing.provider = "copilot";
             listing.secret = github_token;
-            listing.model = "auto";
+            listing.model = "gpt-test";
             const json listed = relay.test(listing);
             const json& details = listed["details"];
             bool traits = details.size() == 3;
@@ -3460,7 +3471,11 @@ int main(int argc, char** argv)
                 "a token that GitHub Copilot refuses leaves the relay waiting for a new sign-in, which another token "
                 "ends (" + refused_state.dump() + ")");
 
-            // Automatic: the default model of the account, through its chat completions; a model of responses alone.
+            /*
+                "auto", which the versions before 1.1.2 wrote in place of a model: the default model of
+                the account, through its chat completions, which the settings then take; a model of
+                responses alone.
+            */
             set_relay([&](albireo::relay_settings& r) {
                 r.provider = "copilot";
                 r.model = "auto";
@@ -3474,12 +3489,16 @@ int main(int argc, char** argv)
             int s1 = 0, s2 = 0;
             std::string c1, c2;
             const bool auto_answered = ask(question, automatic, s1, c1);
-            std::string auto_model, auto_path, integration;
+            std::string auto_model, auto_path, integration, settled;
             {
                 std::lock_guard<std::mutex> lock(copilot.m);
                 auto_model = copilot.model;
                 auto_path = copilot.path;
                 integration = copilot.integration;
+            }
+            {
+                std::lock_guard<std::mutex> lock(settings_m);
+                settled = hs.relay.model;
             }
             set_relay([&](albireo::relay_settings& r) {
                 r.provider = "copilot";
@@ -3494,9 +3513,10 @@ int main(int argc, char** argv)
             }
             check(auto_answered && automatic->content == "Bonjour Copilot" && automatic->error.empty()
                 && auto_model == "claude-test" && auto_path == "/copilot/chat/completions"
-                && integration == "copilot-developer-cli",
-                "Automatic sends a question to the default model of the account of GitHub Copilot, the token as "
-                "its bearer and the integration named (" + automatic->error + ")");
+                && integration == "copilot-developer-cli" && settled == "claude-test",
+                "\"auto\" of the earlier versions sends a question to the default model of the account of GitHub "
+                "Copilot, which the settings then take, the token as its bearer and the integration named ("
+                + automatic->error + " | " + settled + ")");
             check(responses_answered && responses->content == "R\u00e9ponse" && responses_path == "/copilot/responses",
                 "a model of GitHub Copilot served by its responses alone goes there (" + responses->error + ")");
             const json description = albireo::relay_description(hs.relay);
@@ -3507,7 +3527,7 @@ int main(int argc, char** argv)
             // An answer whose token GitHub Copilot refuses names the refusal, and the relay then waits for a sign-in.
             set_relay([&](albireo::relay_settings& r) {
                 r.provider = "copilot";
-                r.model = "auto";
+                r.model = "gpt-test";
                 r.secret = "gho_revoked";
             });
             std::shared_ptr<answer> revoked;

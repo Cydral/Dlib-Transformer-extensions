@@ -32,8 +32,10 @@ namespace albireo
     // Why an engine of the list of the service (GET /albireo/v1/engines) cannot run here.
     std::wstring reason_text(const json& engine);
 
-    // The runtime of an engine variant, "CUDA" or "OpenVINO", and the name of the variant
-    // ("OpenVINO AVX-VNNI"); the variant itself for the processor engines.
+    /*
+        The runtime of an engine variant, "CUDA" or "OpenVINO", the variant itself for the
+        processor engines, and the name of the variant ("OpenVINO AVX-VNNI", "CPU AVX2").
+    */
     std::string runtime_name(const std::string& variant);
     std::string engine_name(const std::string& variant);
 

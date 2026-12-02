@@ -510,8 +510,7 @@ namespace albireo
             std::lock_guard<std::mutex> lock(server_m_);
             /*
                 The token of a sign-in to GitHub Copilot goes to the profile of the provider
-                "copilot", the one of the relay or the one saved beside it, which then names
-                the model that its account gives by default until the tray chooses another one.
+                "copilot", the one of the relay or the one saved beside it.
             */
             auto keep_token = [this](const std::string& token, const std::string& account, const std::string& base,
                 const std::string& client) {
@@ -523,14 +522,46 @@ namespace albireo
                     p.user = account;
                     p.url = base;
                     if (!client.empty() && client != ALBIREO_GITHUB_CLIENT_ID) p.client_id = client;
-                    if (p.model.empty()) p.model = "auto";
                 });
                 return true;
+            };
+            /*
+                The model that the account of a token names by default, once its list came, goes to
+                the profiles of "copilot" that hold that token without a model, or with "auto",
+                which the versions before 1.1.2 wrote and GitHub does not list.  The settings are
+                written only when a profile takes it.
+            */
+            auto settle_model = [this](const std::string& token, const std::string& model) {
+                auto lacks = [&token](const relay_profile& p) {
+                    return p.secret == token && (p.model.empty() || p.model == "auto");
+                };
+                auto settle = [&](host_settings& s) {
+                    bool changed = false;
+                    if (s.relay.provider == "copilot" && lacks(s.relay))
+                    {
+                        s.relay.model = model;
+                        changed = true;
+                    }
+                    const auto saved = s.relay.saved.find("copilot");
+                    if (saved != s.relay.saved.end() && lacks(saved->second))
+                    {
+                        saved->second.model = model;
+                        changed = true;
+                    }
+                    return changed;
+                };
+                host_settings now = settings_->get();
+                const bool lacking = settle(now);
+                wipe_secret(now.relay.secret);
+                for (auto& kv : now.relay.saved) wipe_secret(kv.second.secret);
+                if (!lacking) return;
+                settings_->update([&](host_settings& s) { settle(s); });
+                log_info("relay: GitHub Copilot answers with the default model of its account (" + model + ")");
             };
             relay_.reset(new relay_service([this]() { return settings_->get(); },
                 [this](const std::string& data_url, const std::atomic<bool>& cancelled, std::string& description,
                     std::string& error) { return describe_image(data_url, cancelled, description, error); },
-                keep_token));
+                keep_token, settle_model));
         }
         const host_settings st = settings_->get();
         if (first_run) settings_->set(st);

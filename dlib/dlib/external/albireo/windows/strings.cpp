@@ -148,6 +148,10 @@ namespace albireo
                 "instalando la versión {v}: inicio del nuevo servicio" } },
             { "tip_update_ready", { "update {v} ready", "mise à jour {v} prête", "Update {v} bereit",
                 "aggiornamento {v} pronto", "actualización {v} lista" } },
+            // The engine of the inference that runs ({e} its name) and its state.
+            { "tip_engine", { "engine {e}", "moteur {e}", "Engine {e}", "motore {e}", "motor {e}" } },
+            { "tip_no_engine", { "no engine started", "aucun moteur démarré", "keine Engine gestartet",
+                "nessun motore avviato", "ningún motor iniciado" } },
             { "tip_no_model", { "no active model", "aucun modèle actif", "kein aktives Modell", "nessun modello attivo",
                 "ningún modelo activo" } },
             { "tip_loading", { "loading the model", "chargement du modèle", "Modell wird geladen",
@@ -323,10 +327,17 @@ namespace albireo
             { "relay_copilot_token", { "Token (instead of signing in)", "Jeton (à la place de la connexion)",
                 "Token (statt der Anmeldung)", "Token (al posto dell'accesso)",
                 "Token (en lugar de iniciar sesión)" } },
-            { "relay_copilot_auto", { "Automatic (the default model of the account)",
-                "Automatique (le modèle par défaut du compte)", "Automatisch (das Standardmodell des Kontos)",
-                "Automatico (il modello predefinito dell'account)",
-                "Automático (el modelo predeterminado de la cuenta)" } },
+            // The model of the settings ({m}) that the list of the account no longer gives.
+            { "relay_copilot_unlisted", { "{m} is no longer among the models of the account: the model selected "
+                "replaces it when the relay is saved.",
+                "{m} ne figure plus parmi les modèles du compte : le modèle sélectionné le remplace à "
+                "l'enregistrement du relais.",
+                "{m} ist nicht mehr unter den Modellen des Kontos: Das ausgewählte Modell ersetzt es beim Speichern "
+                "des Relais.",
+                "{m} non è più tra i modelli dell'account: il modello selezionato lo sostituisce al salvataggio "
+                "dell'inoltro.",
+                "{m} ya no figura entre los modelos de la cuenta: el modelo seleccionado lo sustituye al guardar el "
+                "relé." } },
             { "relay_copilot_note", { "The requests count against the Copilot plan of the account, at the rate GitHub "
                 "sets for each model.",
                 "Les requêtes sont décomptées sur l'abonnement Copilot du compte, au taux que GitHub fixe pour chaque "

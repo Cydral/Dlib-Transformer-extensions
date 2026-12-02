@@ -142,6 +142,9 @@ namespace albireo
     std::string engine_name(const std::string& variant)
     {
         if (variant == "openvino-avxvnni") return "OpenVINO AVX-VNNI";
+        if (variant == "cpu-avxvnni") return "CPU AVX-VNNI";
+        if (variant == "cpu-avx2") return "CPU AVX2";
+        if (variant == "cpu") return "CPU";
         return runtime_name(variant);
     }
 
@@ -682,6 +685,11 @@ namespace albireo
             */
             json copilot_models = json::array();
             std::string copilot_user;
+            /*
+                The model of the profile of GitHub Copilot that the form shows, which a saving keeps
+                while the list is empty: before the list of the account comes, or when it fails.
+            */
+            std::string copilot_kept;
             bool signing_in = false;
             // Whether GitHub Copilot refused the token the service keeps: the account then waits for a new sign-in.
             bool copilot_refused = false;
@@ -875,12 +883,12 @@ namespace albireo
                 return p && (*p)["application"].as_bool(false);
             }
 
-            // The model of the list of the account of GitHub Copilot that id names, "auto" its default one.
+            // The model of the list of the account of GitHub Copilot that id names.
             const json* copilot_model(const std::string& id) const
             {
                 for (const auto& m : copilot_models.elements())
-                    if (id == "auto" ? m["default"].as_bool(false) : m["id"].as_string() == id) return &m;
-                return id == "auto" && copilot_models.size() > 0 ? &copilot_models[0] : nullptr;
+                    if (m["id"].as_string() == id) return &m;
+                return nullptr;
             }
 
             std::string relay_auth() const { return relay_auth(relay_provider()); }
@@ -896,8 +904,8 @@ namespace albireo
             std::string relay_model(const std::string& provider) const
             {
                 if (provider == "openai") return field_text(relay.model_edit);
-                // GitHub Copilot: its first entry, Automatic, until the list of the account comes.
-                if (provider == "copilot" && relay_models.empty()) return "auto";
+                // GitHub Copilot with an empty list: the model of its settings, which a saving keeps.
+                if (provider == "copilot" && relay_models.empty()) return copilot_kept;
                 const LRESULT i = SendMessageW(relay.model_list, CB_GETCURSEL, 0, 0);
                 return i >= 0 && static_cast<size_t>(i) < relay_models.size() ? relay_models[static_cast<size_t>(i)]
                     : std::string();
@@ -1103,23 +1111,32 @@ namespace albireo
                 };
                 if (relay_provider() == "copilot")
                 {
-                    // Automatic first, then the models of the account, the one of the settings until they come.
-                    offer("auto", tr("relay_copilot_auto"));
-                    bool listed = model == "auto" || model.empty();
+                    /*
+                        GitHub names the models of an account to its token alone: no model without a
+                        token, then the models that the list of the account gives, model selected when
+                        it is one of them, else the default one of the account.  Before that list, or
+                        when it fails, the model of the settings alone stays.
+                    */
+                    copilot_kept = model;
+                    const bool token = !field_text(relay.secret).empty();
+                    int fallback = -1;
+                    bool listed = false;
                     for (const auto& m : copilot_models.elements())
                     {
-                        if (m["id"].as_string() == model)
+                        if (!token) break;
+                        const std::string id = m["id"].as_string();
+                        if (id == model)
                         {
                             chosen = static_cast<int>(relay_models.size());
                             listed = true;
                         }
-                        offer(m["id"].as_string(), widen(m["name"].str(m["id"].as_string())));
+                        if (fallback < 0 && m["default"].as_bool(false))
+                            fallback = static_cast<int>(relay_models.size());
+                        offer(id, widen(m["name"].str(id)));
                     }
-                    if (!listed)
-                    {
-                        chosen = static_cast<int>(relay_models.size());
-                        offer(model, widen(model));
-                    }
+                    if (!listed && !relay_models.empty()) chosen = std::max(fallback, 0);
+                    // "auto", the default model that the versions before 1.1.2 wrote, is no model to show.
+                    if (token && relay_models.empty() && !model.empty() && model != "auto") offer(model, widen(model));
                     p = nullptr;
                 }
                 if (p)
@@ -1164,12 +1181,7 @@ namespace albireo
                     // What a request costs with the providers that bill each of them.
                     if (relay_provider() == "ollama") text += L"\n" + tr("relay_ollama_note");
                     if (relay_provider() == "chatgpt") text += L"\n" + tr("relay_chatgpt_note");
-                    if (copilot)
-                    {
-                        // The model that Automatic stands for, then what the requests cost.
-                        if (relay_model() == "auto") text = widen(m["name"].str(m["id"].as_string())) + L" · " + text;
-                        text += L"\n" + tr("relay_copilot_note");
-                    }
+                    if (copilot) text += L"\n" + tr("relay_copilot_note");
                     return text;
                 }
                 return L"";
@@ -1318,6 +1330,15 @@ namespace albireo
             void list_relay_models()
             {
                 const std::string key = relay_listing_key();
+                // GitHub Copilot whose token was erased: its list empties until a sign-in or a token typed.
+                if (key.empty() && relay_provider() == "copilot" && !relay_list_key.empty())
+                {
+                    relay_list_key.clear();
+                    ++relay_list_seq;
+                    copilot_models = json::array();
+                    fill_relay_models(copilot_kept);
+                    return;
+                }
                 if (key.empty() || key == relay_list_key) return;
                 relay_list_key = key;
                 const long long seq = ++relay_list_seq;
@@ -1416,7 +1437,7 @@ namespace albireo
                         copilot_user.clear();
                         copilot_models = json::array();
                         relay_drafts.erase("copilot");
-                        if (relay_provider() == "copilot") fill_relay_models("auto");
+                        if (relay_provider() == "copilot") fill_relay_models(copilot_kept);
                         ui::set_text(relay.status, tr("relay_copilot_out"));
                         load_relay(true);
                     }
@@ -2116,17 +2137,24 @@ namespace albireo
                         fill_relay_proposals(r["ok"].as_bool(false) ? r["models"] : json::array());
                     if (relay_provider() == "copilot")
                     {
-                        // The models of the account with their traits, the model chosen kept; a failure says why.
+                        /*
+                            The models of the account with their traits, the model chosen kept when the
+                            account lists it; a failure says why, and a token refused lists none.
+                        */
                         const std::string chosen = relay_model();
                         if (r["ok"].as_bool(false))
                         {
                             copilot_models = r["details"];
                             if (r["user"].is_string()) copilot_user = r["user"].as_string();
                             copilot_refused = false;
+                            const bool unlisted = !chosen.empty() && chosen != "auto" && copilot_models.size() > 0
+                                && !copilot_model(chosen);
+                            if (unlisted) ui::set_text(relay.status, tr("relay_copilot_unlisted", { { "m", chosen } }));
                         }
                         else if (!signing_in)
                         {
                             copilot_refused = r["code"].as_string() == "copilot_token_refused";
+                            if (copilot_refused) copilot_models = json::array();
                             ui::set_text(relay.status, relay_failure(r));
                         }
                         fill_relay_models(chosen);

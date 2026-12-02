@@ -423,14 +423,17 @@ schemas = {
                       "keeps them in saved and takes those saved for the provider named, before the other "
                       "members of the change apply.", "properties": {
         "enabled": {"type": "boolean", "default": False},
-        "provider": {"type": "string", "enum": ["openai", "chatgpt", "claude", "ollama"], "default": "openai",
+        "provider": {"type": "string", "enum": ["openai", "chatgpt", "claude", "ollama", "copilot"],
+                     "default": "openai",
                      "description": "openai: an engine of the interface of OpenAI at url; chatgpt: the interface "
                                     "of OpenAI itself; claude: the interface of Anthropic; ollama: the cloud of "
-                                    "Ollama."},
+                                    "Ollama; copilot: GitHub Copilot, with the token of a sign-in."},
         "url": {"type": "string", "maxLength": 2048, "description": "openai: the base of its interface, http:// or "
                 "https://, without query, where /chat/completions and /models lie; without /v1, the relay adds it "
                 "when the models answer there only."},
-        "model": {"type": "string", "maxLength": 256},
+        "model": {"type": "string", "maxLength": 256,
+                  "description": "The model of the provider; copilot: a model of the list of the account, the "
+                                 "default one of the account after the sign-in."},
         "auth": {"type": "string", "enum": ["key", "basic", "none"], "default": "key",
                  "description": "openai: a bearer key, a user and a password, or none; the others take a key."},
         "user": {"type": "string", "maxLength": 256, "description": "basic: the user, without ':'."},

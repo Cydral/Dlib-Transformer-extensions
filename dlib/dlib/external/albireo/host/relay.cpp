@@ -901,6 +901,14 @@ namespace albireo
             return true;
         }
 
+        // The model that a list of an account names as its default one for chat, else its first model.
+        std::string copilot_default(const std::vector<copilot_entry>& models)
+        {
+            for (const copilot_entry& e : models)
+                if (e.chosen) return e.model.id;
+            return models.empty() ? std::string() : models.front().model.id;
+        }
+
         // A value of a form of the device flow, percent-encoded beyond the letters, digits and "-._~".
         std::string form_value(const std::string& v)
         {
@@ -1679,7 +1687,10 @@ namespace albireo
         if (r.model.empty()) return false;
         if (r.provider == "copilot")
         {
-            // The model in the latest list of the account, "auto" being the one it names by default.
+            /*
+                The model in the latest list of the account; "auto", which the versions before
+                1.1.2 wrote in place of a model, stands for the one it names by default.
+            */
             {
                 std::lock_guard<std::mutex> lock(copilot_m);
                 if (!r.secret.empty() && copilot_models.account == sha256_hex(r.secret))
@@ -1854,8 +1865,10 @@ namespace albireo
         std::thread thread;
     };
 
-    relay_service::relay_service(settings_source settings, image_describer describe, token_sink store_token)
-        : settings_(std::move(settings)), describe_(std::move(describe)), store_token_(std::move(store_token))
+    relay_service::relay_service(settings_source settings, image_describer describe, token_sink store_token,
+        model_sink settle_model)
+        : settings_(std::move(settings)), describe_(std::move(describe)), store_token_(std::move(store_token)),
+          settle_model_(std::move(settle_model))
     {
     }
 
@@ -2136,6 +2149,19 @@ namespace albireo
         const std::string account = github_account(token, &s->control);
         const std::string base = copilot_base_of(token, &s->control);
         const bool kept = store_token_ && store_token_(token, account, base, s->client);
+        // The models of the account, whose default one goes to a profile of the token that names no model.
+        if (kept)
+        {
+            relay_settings listing;
+            listing.provider = "copilot";
+            listing.secret = token;
+            listing.url = base;
+            std::vector<copilot_entry> models;
+            json failure;
+            if (copilot_fetch(listing, settings_().offline, 30, &s->control, models, failure))
+                settle_copilot_model(listing, copilot_default(models));
+            wipe_secret(listing.secret);
+        }
         wipe_secret(token);
         if (!kept) return finish("failed", "the settings could not keep the token of the sign-in", "copilot_store");
         {
@@ -2187,6 +2213,11 @@ namespace albireo
             if (copilot_models.account == sha256_hex(r.secret) && recent) models = copilot_models.models;
         }
         if (models.empty() && !copilot_fetch(r, offline, 30, control, models, failure)) return false;
+        /*
+            "auto", which the versions before 1.1.2 wrote in place of a model, is the default model
+            of the account, which the settings then take.
+        */
+        if (r.model == "auto") settle_copilot_model(r, copilot_default(models));
         const copilot_entry* chosen = nullptr;
         for (const copilot_entry& e : models)
             if (r.model == "auto" ? e.chosen : e.model.id == r.model)
@@ -2211,6 +2242,11 @@ namespace albireo
         // A model the list does not name keeps the traits of the settings and goes to the chat completions.
         endpoint = "/chat/completions";
         return true;
+    }
+
+    void relay_service::settle_copilot_model(const relay_settings& r, const std::string& model)
+    {
+        if (settle_model_ && !r.secret.empty() && !model.empty()) settle_model_(r.secret, model);
     }
 
     json relay_service::pseudonymization_status()
@@ -2872,6 +2908,7 @@ namespace albireo
             std::vector<copilot_entry> models;
             json failure;
             if (!copilot_fetch(r, false, 30, nullptr, models, failure)) return failure;
+            settle_copilot_model(r, copilot_default(models));
             json ids = json::array(), details = json::array();
             for (const copilot_entry& e : models)
             {
