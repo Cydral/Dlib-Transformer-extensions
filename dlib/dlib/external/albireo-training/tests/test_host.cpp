@@ -5,18 +5,19 @@
         test_host <address of the relay> <worker program> <scratch folder>
     Three hosts, each with the folder of its state, its workspace and its journal: a master and two
     students, whose models two workers compute as child processes, each on the corpus its host builds
-    from a folder of documents of its own. The master creates a session of
-    its organization, under a name of its own and a key the students then type; each student finds
-    the session by that key, opens its description and subscribes. The session trains the small form
+    from a folder of documents of its own. The master takes the lead of its infrastructure, whose
+    fingerprint the students pin, and creates a session under a name of its own; each student finds
+    the session under the lookup that fingerprint derives, opens its description signed by the
+    identity of the master and subscribes, admitted by its master. The session trains the small form
     of Cygnus for six rounds through the relay. The host of the master and the host of a student go
     down in the middle of the session, and hosts started again on their folders go on from their
     checkpoints. Every student ends on the state of the master, its subscription purged (record,
     checkpoint and files of the workspace); the master exports its model and its report, then purges
-    the area of the workspace that holds its checkpoint. A second key of organization finds no session,
-    and a student joined twice is refused. A third student that joins without documents, so that
+    the area of the workspace that holds its checkpoint. A session the directory does not list is not
+    joined, and a student joined twice is refused. A third student that joins without documents, so that
     nothing of its subscription leaves the computer, then leaves, its host going down before the
     request is applied: the host started again ends the subscription at once, purges it, and the master
-    never hears of it. A public session on the data of its master splits them between two students,
+    never hears of it. A session on the data of its master splits them between two students,
     and a distillation brings the dialogues of its master, refused without them. In a second session of
     the master, the third student subscribes with its
     documents; its checkpoint, unreadable for a while at a restart, is read again and the subscription
@@ -169,7 +170,7 @@ namespace
                 s.policy.pseudonymize = false;
             }
             // The data of a master: the texts of the files of its folder, as the collector would read them.
-            s.master_documents = [](const std::string& folder, bool) {
+            s.master_documents = [](const std::string& folder) {
                 std::vector<std::string> documents;
                 for (int d = 0; d < 16; ++d)
                 {
@@ -244,33 +245,59 @@ int main(int argc, char** argv)
         master_request r;
         r.title = "Session of the test of the hosts";
         r.architecture = "cygnus-test";
+        // The sessions of this test take the requests that meet their rules at once; the block below
+        // checks the master that decides on each of them.
+        r.automatic = true;
         r.rounds = 6;
         r.inner_steps = 4;
         r.round_seconds = 90;
         r.min_students = 2;
+        /*
+            An infrastructure has one master: it draws the identity whose fingerprint its students pin,
+            and a computer that pinned another identity, or none, leads no session and joins none of its
+            sessions.
+        */
+        const std::string identity = master.host->become_master();
+        bool twice_master = false;
+        try { master.host->become_master(); }
+        catch (const std::runtime_error&) { twice_master = true; }
+        bool leads_without_identity = false;
+        try { first.host->create_session(r); }
+        catch (const std::runtime_error&) { leads_without_identity = true; }
+        check(identity.size() == 64 && master.host->is_master() && twice_master && !first.host->is_master() &&
+              leads_without_identity,
+            "the master of the infrastructure draws its identity once, and a computer without one leads no "
+            "session");
+        for (computer* c : {&first, &second, &third})
+            c->host->pin_master(identity, std::vector<std::string>());
+        bool both = false;
+        try { first.host->become_master(); }
+        catch (const std::runtime_error&) { both = true; }
+        check(both && first.host->master_fingerprint() == identity && !first.host->is_master(),
+            "a computer that pinned a master does not become one");
+
         const json created = master.host->create_session(r);
         const std::string session = created["session"].as_string();
-        const std::string key = created["organization_key"].as_string();
-        check(session.size() == 32 && key.size() == 64, "the master creates the session of its organization");
+        check(session.size() == 32 && created.size() == 1,
+            "the master creates the session of its infrastructure, with no secret to hand to anyone");
         bool twice = false;
         try { master.host->create_session(r); }
         catch (const std::runtime_error&) { twice = true; }
         check(twice, "a master holds one session at a time");
 
         student_request wrong;
-        wrong.organization_key = to_hex(random_bytes(32));
+        wrong.session = to_hex(random_bytes(16));
         bool none = false;
         try { first.host->join_session(wrong); }
         catch (const std::runtime_error&) { none = true; }
-        check(none, "another key of organization finds no session");
+        check(none, "a session the directory does not list is not joined");
 
         student_request join;
-        join.organization_key = key;
         join.offer.memory_mb = 4096;
         join.offer.tokens_per_second = 100;
         check(first.host->join_session(join)["session"].as_string() == session &&
               second.host->join_session(join)["session"].as_string() == session,
-            "each student finds the session by the key of its organization and subscribes");
+            "each student finds the session of the master it pinned and subscribes");
         const corpus_builder::counts c1 = first.inventory(), c2 = second.inventory();
         check(c1.used == 3 && c2.used == 3, "each student builds the corpus of the session from its documents (" +
             std::to_string(c1.used) + " and " + std::to_string(c2.used) + ")");
@@ -342,18 +369,124 @@ int main(int argc, char** argv)
               master.purged == std::vector<std::string>{master_area(session)} &&
               !file_exists(join_path(master.folder, "state/master.checkpoint")),
             "the master purges its session, the area of its checkpoint alone");
+        /*
+            A session of fine tuning takes up the model that was exported: the parameters of the export,
+            of the same architecture and with the tokenizer they were learned for, in place of a model
+            drawn from a seed.  A file that is no export, a file that is not there, an export of another
+            architecture, one whose size does not fit the architecture and an objective that names no
+            model are refused, each before anything of the session is written.
+        */
+        {
+            const std::string taken = join_path(out, "parameters.bin");
+            master_request tuning = r;
+            tuning.title = "Fine tuning on the model exported";
+            tuning.objective = "fine_tuning";
+            tuning.start_from = taken;
+            tuning.rounds = 1;
+            std::vector<std::string> refused;
+            auto refuse = [&](const master_request& bad, const std::string& what) {
+                try
+                {
+                    master.host->create_session(bad);
+                    refused.push_back("opened: " + what);
+                }
+                catch (const std::runtime_error& e)
+                {
+                    refused.push_back(std::string(e.what()));
+                }
+            };
+            const std::string other = join_path(out, "other.bin");
+            write_file_atomic(other, std::string("not an export of this component"));
+            master_request wrong = tuning;
+            wrong.start_from = other;
+            refuse(wrong, "a file that is no export");
+            master_request missing = tuning;
+            missing.start_from = join_path(out, "nowhere.bin");
+            refuse(missing, "a file that is not there");
+            // An export of this architecture whose parameters are one short of it.
+            const std::string short_export = join_path(out, "short.bin");
+            {
+                std::string bytes;
+                check(read_file(taken, bytes, 1 << 26), "the export of the model is read back");
+                std::string magic, form, tokenizer;
+                std::vector<float> state;
+                std::istringstream in(bytes);
+                dlib::deserialize(magic, in);
+                dlib::deserialize(form, in);
+                dlib::deserialize(state, in);
+                dlib::deserialize(tokenizer, in);
+                check(magic == "albireo-training parameters" && form == r.architecture && !state.empty(),
+                    "the export names the component and the architecture of its parameters");
+                state.pop_back();
+                std::ostringstream shorter;
+                dlib::serialize(magic, shorter);
+                dlib::serialize(form, shorter);
+                dlib::serialize(state, shorter);
+                dlib::serialize(tokenizer, shorter);
+                write_file_atomic(short_export, shorter.str());
+                // The same parameters under the name of another architecture.
+                std::ostringstream elsewhere;
+                dlib::serialize(magic, elsewhere);
+                dlib::serialize(std::string("cygnus-s"), elsewhere);
+                dlib::serialize(state, elsewhere);
+                dlib::serialize(tokenizer, elsewhere);
+                write_file_atomic(join_path(out, "elsewhere.bin"), elsewhere.str());
+            }
+            master_request shorter = tuning;
+            shorter.start_from = short_export;
+            refuse(shorter, "an export of another size");
+            master_request elsewhere = tuning;
+            elsewhere.start_from = join_path(out, "elsewhere.bin");
+            refuse(elsewhere, "an export of another architecture");
+            master_request unnamed = tuning;
+            unnamed.start_from.clear();
+            refuse(unnamed, "a fine tuning that names no model");
+            master_request uncalled = r;
+            uncalled.start_from = taken;
+            refuse(uncalled, "a foundation that names a model");
+            bool every_one = refused.size() == 6;
+            for (const std::string& why : refused)
+                every_one = every_one && why.find("opened:") == std::string::npos;
+            check(every_one && !master.host->status().contains("master"),
+                "a file that is no export, one that is not there, an export of another size or of another "
+                "architecture, and an objective that does not match open no session");
+            if (!every_one)
+                for (const std::string& why : refused)
+                    std::printf("     refusal: %s\n", why.c_str());
+            // The session opened on that model holds the state the export left: the same digest.
+            std::string report_text;
+            check(read_file(join_path(out, "report.json"), report_text, 1 << 20), "the report is read back");
+            const json report = json::parse_or_null(report_text);
+            master.host->create_session(tuning);
+            // The session is told to the relay and its engine starts behind the request: its state is
+            // read once its master runs.
+            const bool holds_it = wait_until([&] {
+                const json m = master.host->status()["master"];
+                return m.contains("digest") && !m["digest"].as_string().empty();
+            }, 120, std::vector<computer*>{&master});
+            const json opened_on = master.host->status()["master"];
+            check(holds_it && opened_on["digest"].as_string() == report["digest"].as_string() &&
+                  opened_on["objective"].as_string() == "fine_tuning",
+                "a session of fine tuning starts at the state of the model it takes up");
+            const std::string tuned = opened_on["session"].as_string();
+            master.host->dissolve();
+            const bool tuned_ended = wait_until([&] {
+                const json m = master.host->status()["master"];
+                return m.contains("finished") && m["finished"].as_bool();
+            }, 300, std::vector<computer*>{&master});
+            master.host->purge_master(!tuned_ended);
+            check(!master.host->status().contains("master") && !master.purged.empty() &&
+                  master.purged.back() == master_area(tuned),
+                "and leaves nothing of it once purged");
+        }
         // The events of a host tell the window what happened.
         check(master.host->status()["events"].size() >= 4, "the host keeps the events of its roles");
 
-        // A public session brings the data of its master, which it splits between its students: they read none of
+        // A session that brings the data of its master splits it between its students: they read none of
         // their documents, each trains on its share, and the session reaches its last round.
         master_request open_request = r;
-        open_request.title = "Public session on the data of its master";
-        open_request.visibility = "public";
+        open_request.title = "Session on the data of its master";
         open_request.rounds = 2;
-        bool without_data = false;
-        try { master.host->create_session(open_request); }
-        catch (const std::runtime_error&) { without_data = true; }
         const std::string data_folder = join_path(master.folder, "data");
         make_dirs(data_folder);
         for (int d = 0; d < 4; ++d)
@@ -367,9 +500,9 @@ int main(int argc, char** argv)
         open_request.data_folder = data_folder;
         const json opened = master.host->create_session(open_request);
         const std::string open_session = opened["session"].as_string();
-        check(without_data && opened["organization_key"].as_string().empty() &&
+        check(opened.size() == 1 &&
               master.host->status()["master"]["data_shares"].as_int() == 2,
-            "a public session brings the data of its master, in two shares");
+            "a session brings the data of its master, in two shares");
         student_request open_join;
         open_join.session = open_session;
         open_join.offer.memory_mb = 4096;
@@ -399,11 +532,10 @@ int main(int argc, char** argv)
             "the session on the data of its master reaches its last round, and both students end on its state");
         master.host->purge_master();
 
-        // A distillation brings the dialogues the generation of its master wrote, a public session too; without them
-        // it is refused.
+        // A distillation brings the dialogues the generation of its master wrote; without them it is
+        // refused.
         master_request distilled = r;
         distilled.title = "Distillation of the test of the hosts";
-        distilled.visibility = "public";
         distilled.objective = "distillation";
         distilled.rounds = 2;
         bool without_dialogues = false;
@@ -426,7 +558,7 @@ int main(int argc, char** argv)
         master.host->create_session(distilled);
         const json distilled_status = master.host->status()["master"];
         check(without_dialogues && distilled_status["objective"].as_string() == "distillation" &&
-              distilled_status["data_shares"].as_int() == 2 && distilled_status["kind"].as_string() == "public" &&
+              distilled_status["data_shares"].as_int() == 2 &&
               distilled_status["data_bytes"].as_int() == generated_bytes + 2 * common_bytes,
             "a distillation brings the dialogues of its master in two shares, those written beforehand in each, and "
             "is refused without them");
@@ -446,7 +578,6 @@ int main(int argc, char** argv)
         const json second_session = master.host->create_session(again);
         const std::string session2 = second_session["session"].as_string();
         student_request join2;
-        join2.organization_key = second_session["organization_key"].as_string();
         join2.offer.memory_mb = 4096;
         third.host->join_session(join2);
         check(third.host->has_subscription() && !first.host->has_subscription(),

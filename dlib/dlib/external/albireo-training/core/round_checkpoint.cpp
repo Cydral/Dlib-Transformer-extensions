@@ -94,9 +94,9 @@ namespace training
         }
 
         const std::string record_magic = "albireo-training checkpoint";
-        // Version 3 adds the data of the master, version 4 the tokenizer of the session; a record of version 2 or
-        // 3, written before, is read without them.
-        const int record_version = 4;
+        // Version 3 adds the data of the master, version 4 the tokenizer of the session, version 5 the
+        // clipping norm that follows the updates; a record of an earlier version is read without them.
+        const int record_version = 7;
 
         // The values of a record, written and read in the same order.
         // Unqualified, so that the serializations a class of dlib declares as its friends are found.
@@ -183,10 +183,13 @@ namespace training
             put(out, s.max_cohort);
             put(out, s.round_memory_bytes);
             put(out, s.relay_requests_per_second);
+            put(out, s.clip_quantile);
+            put(out, s.clip_step);
+            put(out, s.clip_noise);
             put_json(out, s.stop.to_json(s.rounds));
         }
 
-        session_settings get_settings(std::istream& in)
+        session_settings get_settings(std::istream& in, int version)
         {
             session_settings s;
             read_into(in, s.consolidation);
@@ -201,6 +204,12 @@ namespace training
             s.max_cohort = get<long long>(in);
             s.round_memory_bytes = get<long long>(in);
             s.relay_requests_per_second = get<double>(in);
+            if (version >= 5)
+            {
+                s.clip_quantile = get<double>(in);
+                s.clip_step = get<double>(in);
+                s.clip_noise = get<double>(in);
+            }
             s.stop = stop_conditions::from_json(get_json(in));
             s.check();
             return s;
@@ -247,9 +256,10 @@ namespace training
             put(out, r.gain);
             put(out, r.rise);
             put(out, r.diverging);
+            put(out, r.clip_norm);
         }
 
-        round_record get_record(std::istream& in)
+        round_record get_record(std::istream& in, int version)
         {
             round_record r;
             r.round = get<long long>(in);
@@ -265,6 +275,8 @@ namespace training
             r.gain = get<double>(in);
             r.rise = get<double>(in);
             r.diverging = get<bool>(in);
+            if (version >= 5)
+                r.clip_norm = get<double>(in);
             return r;
         }
 
@@ -425,6 +437,9 @@ namespace training
         put(out, session_);
         put(out, layout_);
         put_settings(out, settings_);
+        // The norm the session opened with, which its bounds come from: a master restored keeps the bounds
+        // of its session and not those of the norm of the moment.
+        put(out, opening_clip_norm_);
         {
             std::string sign = sign_.private_pem(), agree = agree_.private_pem();
             put(out, sign);
@@ -452,7 +467,6 @@ namespace training
         }
         put(out, resyncing_);
         put(out, removed_);
-        put(out, rules_.proof_key);
         put(out, rules_.automatic);
         put(out, static_cast<unsigned long long>(rules_.max_students));
         put(out, static_cast<unsigned long long>(rules_.max_pending));
@@ -590,7 +604,10 @@ namespace training
             const int version = check_record(in, "master");
             e->session_ = get<std::string>(in);
             read_into(in, e->layout_);
-            e->settings_ = get_settings(in);
+            e->settings_ = get_settings(in, version);
+            // A record written before the opening norm was kept gives the norm of its moment, the closest
+            // to the bounds of its session this version can read.
+            e->set_clip_bounds(version >= 6 ? get<double>(in) : e->settings_.clip_norm);
             {
                 std::string sign = get<std::string>(in), agree = get<std::string>(in);
                 e->sign_ = key_pair::from_private_pem(sign);
@@ -621,7 +638,9 @@ namespace training
             }
             read_into(in, e->resyncing_);
             read_into(in, e->removed_);
-            e->rules_.proof_key = get<std::string>(in);
+            // A record written when a subscription carried the proof of an organization: read and left.
+            if (version < 7)
+                get<std::string>(in);
             e->rules_.automatic = get<bool>(in);
             e->rules_.max_students = static_cast<size_t>(get<unsigned long long>(in));
             e->rules_.max_pending = static_cast<size_t>(get<unsigned long long>(in));
@@ -718,7 +737,7 @@ namespace training
             read_into(in, e->steps_);
             const long long history = get<long long>(in);
             for (long long k = 0; k < history; ++k)
-                e->history_.push_back(get_record(in));
+                e->history_.push_back(get_record(in, version));
             read_into(in, e->refusals_);
             e->tag_ = get<std::string>(in);
             const std::vector<unsigned long long> revisions = get<std::vector<unsigned long long>>(in);
@@ -899,7 +918,9 @@ namespace training
             e->session_ = get<std::string>(in);
             e->master_sign_ = get<std::string>(in);
             e->master_agree_ = get<std::string>(in);
-            e->settings_ = get_settings(in);
+            e->settings_ = get_settings(in, version);
+            // The norm of the checkpoint is what a restored student measures the rounds to come against.
+            e->opening_clip_norm_ = e->settings_.clip_norm;
             read_into(in, e->layout_);
             {
                 std::string sign = get<std::string>(in), agree = get<std::string>(in);

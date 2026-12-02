@@ -30,11 +30,10 @@ namespace training
         {
             session_entry e;
             e.session = j["session"].as_string();
-            e.kind = j["kind"].as_string();
             e.state = j["state"].as_string();
             e.created = j["created"].as_int();
             e.description = base64_decode(j["description"].as_string());
-            if (!hex_text(e.session, 32) || (e.kind != "public" && e.kind != "organization"))
+            if (!hex_text(e.session, 32))
                 throw relay_failure(0, "answer", "the relay answered a session outside its form");
             return e;
         }
@@ -146,14 +145,13 @@ namespace training
         return id;
     }
 
-    std::string http_relay::create_session(const std::string& kind, const std::string& lookup,
+    std::string http_relay::create_session(const std::string& lookup,
         const std::string& description, const std::string& id, const std::string& join_key, const std::string& grant)
     {
         if (!id.empty() && !hex_text(id, 32))
             throw std::invalid_argument("http_relay: a session is named by 32 hexadecimal digits");
         json body = json::object();
-        body["kind"] = kind;
-        if (!lookup.empty()) body["lookup"] = lookup;
+        body["lookup"] = lookup;
         if (!id.empty()) body["id"] = id;
         // The relay keeps the hash of the key of admission only, which the members show to join.
         if (!join_key.empty()) body["join"] = sha256_hex(join_key);

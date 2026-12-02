@@ -369,7 +369,7 @@ namespace
             c.add(relay, session, master, s, p, 40 + k);
         subscription_offer offer;
         for (auto& st : c.students)
-            st->subscribe(offer, std::string());
+            st->subscribe(offer);
         relay.fail = [&](const std::string& op, const std::string& box) {
             return op == "deposit" && box.compare(0, 2, "s.") == 0 && relay.fired == 0;
         };
@@ -394,8 +394,8 @@ namespace
         for (int k = 0; k < 4; ++k)
             c.add(relay, session, master, s, p, 50 + k);
         subscription_offer offer;
-        c.students[0]->subscribe(offer, std::string());
-        c.students[1]->subscribe(offer, std::string());
+        c.students[0]->subscribe(offer);
+        c.students[1]->subscribe(offer);
         long long now = 1000;
         int pass = 0;
         drive(master, c, now, 20000, [&] {
@@ -404,8 +404,8 @@ namespace
                 c.students[0]->unsubscribe("student_left");
             if (pass == 10)
             {
-                c.students[2]->subscribe(offer, std::string());
-                c.students[3]->subscribe(offer, std::string());
+                c.students[2]->subscribe(offer);
+                c.students[3]->subscribe(offer);
             }
         });
         size_t refusals = 0;
@@ -427,7 +427,7 @@ namespace
         cohort c;
         student_engine* st = c.add(relay, session, master, s, p, 60);
         subscription_offer offer;
-        st->subscribe(offer, std::string());
+        st->subscribe(offer);
         // The request as the relay holds it, which a relay could deposit again.
         const auto request = relay.collect(session, "master", 0);
         long long now = 1000;

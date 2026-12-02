@@ -6,9 +6,14 @@
                                                     component does, the license, the folders, the
                                                     options, then the installation; over an
                                                     installation in place, its update
-        albireo-training-setup /silent              installs, or updates an installation in place,
+        albireo-training-setup /silent [/dir <folder>] [/workspace <folder>]
+                                                    installs, or updates an installation in place,
                                                     without a window: the chain of the website and
-                                                    the service of the component use this
+                                                    the service of the component use this; the folder
+                                                    of the programs and the one that holds the
+                                                    workspace are those of the installation in place
+                                                    when it is one, and the folders of Windows when
+                                                    neither is named
         albireo-training-setup /update /silent      the same, with the return to the previous files
                                                     when the service does not answer in two minutes
         albireo-training-setup /uninstall [/silent] purges, then removes the component: the service ends
@@ -36,8 +41,12 @@
     the uninstaller that the list of the installed programs of Windows names. Albireo and Pseudalis are
     never touched. The folders of the programs and of the data are made folders that only SYSTEM and the
     administrators change (secure_folder()) before anything is written in them, and the libraries the
-    installer loads come from System32 only, wherever it was started from. Return codes: 0 done,
-    1 failure, 3 update reverted, 5 elevation missing.
+    installer loads come from System32 only, wherever it was started from. Return codes: 0 done, which
+    covers an installation that found a newer version in place and did nothing, 1 failure, 3 update
+    reverted, 5 elevation missing. A shell does not wait for a program of the windowed subsystem: a caller
+    that reads these codes waits for the process itself (Start-Process -Wait, start /wait, CreateProcess
+    and WaitForSingleObject). An uninstallation started from the folder of the programs answers 0 as soon
+    as it has handed the work to its copy, whose own code no caller sees.
     The wizard draws itself on the layer of interface that Albireo and Pseudalis share, which scales its
     sizes to the resolution of the monitor and takes the fonts of the system; windows/ui_language.cpp
     gives that layer the language chosen here. A silent installation opens no window at all, and writes
@@ -55,6 +64,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cwchar>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -139,6 +149,10 @@ namespace
     // What an installation puts in place beyond the programs, which the pages of the wizard ask for.
     struct options
     {
+        // Where the programs go; empty for the folder of the programs of Windows.
+        std::string program_dir;
+        // The folder that holds the workspace; empty for the folder of the state of the component.
+        std::string workspace;
         // The icon of the component started in every session, by the Run key of the machine.
         bool autostart = true;
         // Albireo-Training in the Start menu, for all the users.
@@ -514,23 +528,58 @@ namespace
             {"folder_programs", {"Programs", "Programmes", "Programme", "Programmi", "Programas"}},
             {"folder_data", {"State and settings", "\xC3\x89tat et r\xC3\xA9glages", "Status und Einstellungen",
                              "Stato e impostazioni", "Estado y ajustes"}},
-            {"folder_note", {"These two folders are fixed, and only SYSTEM and the administrators write in them. The "
-                             "workspace, where the models and the corpora of a session are kept, is chosen in the "
-                             "window of the component, and can be put on another drive.",
-                             "Ces deux dossiers sont fixes et seuls SYSTEM et les administrateurs y "
-                             "\xC3\xA9" "crivent. L'espace de travail, o\xC3\xB9 sont gard\xC3\xA9s les "
-                             "mod\xC3\xA8les et les corpus d'une session, se choisit dans la fen\xC3\xAAtre du "
-                             "composant et peut \xC3\xAAtre plac\xC3\xA9 sur un autre disque.",
-                             "Diese beiden Ordner liegen fest, und nur SYSTEM und die Administratoren schreiben "
-                             "darin. Der Arbeitsbereich, in dem die Modelle und die Korpora einer Sitzung liegen, "
-                             "wird im Fenster der Komponente gew\xC3\xA4hlt und kann auf einem anderen Laufwerk "
-                             "liegen.",
-                             "Queste due cartelle sono fisse e vi scrivono soltanto SYSTEM e gli amministratori. Lo "
-                             "spazio di lavoro, dove sono tenuti i modelli e i corpora di una sessione, si sceglie "
-                             "nella finestra del componente e pu\xC3\xB2 stare su un altro disco.",
-                             "Estas dos carpetas son fijas y solo SYSTEM y los administradores escriben en ellas. El "
-                             "espacio de trabajo, donde se guardan los modelos y los corpus de una sesi\xC3\xB3n, se "
-                             "elige en la ventana del componente y puede estar en otro disco."}},
+            {"folder_note", {"The folder of the state and of the settings is fixed. The workspace holds the models "
+                             "and the corpora of a session, in a subfolder of its own, and can go on another drive. "
+                             "Only SYSTEM and the administrators write in these folders.",
+                             "Le dossier de l'\xC3\xA9tat et des r\xC3\xA9glages est fixe. L'espace de travail porte "
+                             "les mod\xC3\xA8les et les corpus d'une session, dans un sous-dossier qui lui "
+                             "appartient, et peut aller sur un autre disque. Seuls SYSTEM et les administrateurs "
+                             "\xC3\xA9" "crivent dans ces dossiers.",
+                             "Der Ordner f\xC3\xBCr Status und Einstellungen liegt fest. Der Arbeitsbereich "
+                             "h\xC3\xA4lt die Modelle und die Korpora einer Sitzung in einem eigenen Unterordner und "
+                             "darf auf einem anderen Laufwerk liegen. Nur SYSTEM und die Administratoren schreiben in "
+                             "diese Ordner.",
+                             "La cartella dello stato e delle impostazioni \xC3\xA8 fissa. Lo spazio di lavoro porta "
+                             "i modelli e i corpora di una sessione, in una sottocartella propria, e pu\xC3\xB2 stare "
+                             "su un altro disco. Soltanto SYSTEM e gli amministratori scrivono in queste cartelle.",
+                             "La carpeta del estado y de los ajustes es fija. El espacio de trabajo lleva los modelos "
+                             "y los corpus de una sesi\xC3\xB3n, en una subcarpeta propia, y puede ir en otro disco. "
+                             "Solo SYSTEM y los administradores escriben en estas carpetas."}},
+            {"folder_workspace", {"Workspace", "Espace de travail", "Arbeitsbereich", "Spazio di lavoro",
+                                  "Espacio de trabajo"}},
+            {"browse", {"Browse", "Parcourir", "Durchsuchen", "Sfoglia", "Examinar"}},
+            {"folder_letter", {"{d} is not a folder of a local drive named by its letter (C:\\...).",
+                               "{d} n'est pas un dossier d'un disque local nomm\xC3\xA9 par sa lettre (C:\\...).",
+                               "{d} ist kein Ordner eines lokalen Laufwerks mit Laufwerksbuchstaben (C:\\...).",
+                               "{d} non \xC3\xA8 una cartella di un disco locale indicato dalla sua lettera "
+                               "(C:\\...).",
+                               "{d} no es una carpeta de un disco local nombrado por su letra (C:\\...)."}},
+            {"folder_fixed", {"{d} is not on a fixed drive.", "{d} n'est pas sur un disque fixe.",
+                              "{d} liegt nicht auf einem festen Laufwerk.", "{d} non si trova su un disco fisso.",
+                              "{d} no est\xC3\xA1 en un disco fijo."}},
+            {"folder_permissions", {"The drive of {d} keeps no permissions: another account could read what the "
+                                    "component writes there.",
+                                    "Le disque de {d} ne garde pas les permissions : un autre compte pourrait lire ce "
+                                    "que le composant y \xC3\xA9" "crit.",
+                                    "Das Laufwerk von {d} beh\xC3\xA4lt keine Berechtigungen: ein anderes Konto "
+                                    "k\xC3\xB6nnte lesen, was die Komponente dort schreibt.",
+                                    "Il disco di {d} non conserva i permessi: un altro account potrebbe leggere "
+                                    "quello che il componente vi scrive.",
+                                    "El disco de {d} no conserva los permisos: otra cuenta podr\xC3\xAD" "a leer lo "
+                                    "que el componente escribe all\xC3\xAD."}},
+            {"folder_same", {"The programs and the workspace cannot share a folder.",
+                             "Les programmes et l'espace de travail ne peuvent pas partager un dossier.",
+                             "Die Programme und der Arbeitsbereich k\xC3\xB6nnen keinen Ordner teilen.",
+                             "I programmi e lo spazio di lavoro non possono condividere una cartella.",
+                             "Los programas y el espacio de trabajo no pueden compartir una carpeta."}},
+            {"folder_moved", {"The programs of the installation in place stay in {d}: an update does not move them.",
+                              "Les programmes de l'installation en place restent dans {d} : une mise \xC3\xA0 jour ne "
+                              "les d\xC3\xA9place pas.",
+                              "Die Programme der vorhandenen Installation bleiben in {d}: eine Aktualisierung "
+                              "verschiebt sie nicht.",
+                              "I programmi dell'installazione in corso restano in {d}: un aggiornamento non li "
+                              "sposta.", "Los programas de la instalaci\xC3\xB3n existente se quedan en {d}: una "
+                              "actualizaci\xC3\xB3n no los mueve."}},
             {"space_required", {"Space the programs take: {s}", "Place que prennent les programmes : {s}",
                                 "Platz der Programme: {s}", "Spazio occupato dai programmi: {s}",
                                 "Espacio que ocupan los programas: {s}"}},
@@ -783,6 +832,24 @@ namespace
         return path.empty() ? std::string(fallback) : path;
     }
 
+    /*
+        Whether a folder can hold the programs or the workspace: a folder of a local drive named by its
+        letter, fixed, whose file system keeps permissions.  The service applies the same rule to the
+        workspace it is given, and falls back to its own folder when it cannot.
+    */
+    std::wstring folder_problem(const std::string& folder)
+    {
+        const std::vector<std::pair<std::wstring, std::wstring>> named = {{L"d", widen(folder)}};
+        const std::wstring w = widen(folder);
+        if (w.size() < 3 || !iswalpha(w[0]) || w[1] != L':' || (w[2] != L'\\' && w[2] != L'/'))
+            return fill(tr("folder_letter"), named);
+        const std::wstring root = w.substr(0, 3);
+        if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) return fill(tr("folder_fixed"), named);
+        std::string file_system;
+        if (!drive_keeps_permissions(folder, file_system)) return fill(tr("folder_permissions"), named);
+        return std::wstring();
+    }
+
     // The shortcut of the Start menu, which every user of the computer sees.
     std::string start_menu_link()
     {
@@ -859,6 +926,27 @@ namespace
         RegCloseKey(key);
     }
 
+    // The folder the registry records for the installation in place.
+    std::string folder_in_place()
+    {
+        return narrow(registry_text(L"Software\\Albireo-Training", L"InstallDir"));
+    }
+
+    /*
+        The version of the installation in place, empty when the component is not installed: the registry
+        names it and its programs must be where it says, a registration left by a removal that could not
+        empty its folders naming nothing.
+    */
+    std::string version_in_place()
+    {
+        const std::string version = narrow(registry_text(L"Software\\Albireo-Training", L"Version"));
+        const std::string folder = folder_in_place();
+        if (version.empty() || folder.empty() ||
+            !file_exists(join_path(folder, "albireo-training-service.exe")))
+            return std::string();
+        return version;
+    }
+
     /*
         The options an installation in place already has, which an update keeps: the icon of the sessions
         and the shortcut of the Start menu are read where they are written, nothing else being recorded.
@@ -866,6 +954,14 @@ namespace
     options installed_options()
     {
         options current;
+        current.program_dir = folder_in_place();
+        std::string text;
+        if (read_file(join_path(data_dir(), "settings.json"), text, 1 << 20))
+        {
+            const json settings = json::parse_or_null(text);
+            if (settings.is_object() && settings["workspace"].is_string())
+                current.workspace = settings["workspace"].as_string();
+        }
         current.autostart = !registry_text(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
             L"Albireo-Training").empty();
         current.shortcut = file_exists(start_menu_link());
@@ -874,10 +970,26 @@ namespace
         return current;
     }
 
-    // The version of the installation in place, empty when the component is not installed.
-    std::string version_in_place()
+    /*
+        The workspace written in the settings of the component, the rest of them kept as it is: the service
+        reads them when it starts, so an installation that names another folder is followed at once.  A
+        settings file that cannot be read is replaced, since the service would read none either.
+    */
+    void write_workspace(const std::string& folder, bool take_part)
     {
-        return narrow(registry_text(L"Software\\Albireo-Training", L"Version"));
+        const std::string path = join_path(data_dir(), "settings.json");
+        json settings = json::object();
+        std::string text;
+        if (read_file(path, text, 1 << 20))
+        {
+            const json kept = json::parse_or_null(text);
+            if (kept.is_object()) settings = kept;
+        }
+        if (!settings.contains("enabled")) settings["enabled"] = take_part;
+        settings["workspace"] = folder;
+        if (!write_file_restricted(path, settings.dump()))
+            say("the workspace could not be written in the settings: the component holds it in " +
+                data_dir(), true);
     }
 
     void unregister_uninstall()
@@ -899,17 +1011,19 @@ namespace
             error = "cannot copy the uninstaller (error " + std::to_string(GetLastError()) + ")";
             return false;
         }
+        bool stripped = false;
         HANDLE update = BeginUpdateResourceW(beside.c_str(), FALSE);
-        if (update == nullptr)
+        if (update != nullptr)
         {
-            say("the uninstaller keeps the programs it carries: it takes the room of the installer");
-            return true;
+            if (!UpdateResourceW(update, MAKEINTRESOURCEW(10), L"PAYLOAD",
+                    MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL), nullptr, 0))
+                EndUpdateResourceW(update, TRUE);
+            else
+                stripped = EndUpdateResourceW(update, FALSE) != FALSE;
         }
-        if (!UpdateResourceW(update, MAKEINTRESOURCEW(10), L"PAYLOAD",
-                MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL), nullptr, 0))
-            EndUpdateResourceW(update, TRUE);
-        else
-            EndUpdateResourceW(update, FALSE);
+        if (!stripped)
+            tell("the uninstaller keeps the programs it carries: it takes the room of an installer in the "
+                "folder of the programs");
         return true;
     }
 
@@ -923,13 +1037,24 @@ namespace
         }
         // A newer version in place is left as it is, the wizard and the silent installation alike.
         const std::string in_place = version_in_place();
-        if (!in_place.empty() && file_exists(join_path(install_dir(), "albireo-training-service.exe")) &&
-            compare_versions(in_place, ALBIREO_TRAINING_VERSION) > 0)
+        if (!in_place.empty() && compare_versions(in_place, ALBIREO_TRAINING_VERSION) > 0)
         {
             say("Albireo-Training " + in_place + " is newer than this installer: nothing is done");
             return 0;
         }
-        const std::string dir = install_dir();
+        // An update keeps the folder of the installation in place, whatever the options carry.
+        const std::string dir = !in_place.empty() ? folder_in_place()
+            : chosen.program_dir.empty() ? install_dir() : chosen.program_dir;
+        for (const std::string& folder : {dir, chosen.workspace})
+        {
+            if (folder.empty()) continue;
+            const std::wstring problem = folder_problem(folder);
+            if (!problem.empty())
+            {
+                say("installation: " + narrow(problem), true);
+                return 1;
+            }
+        }
         std::string error;
         step(20, tr("step_folders"));
         if (!secure_folder(dir, error, true) || !secure_folder(data_dir(), error, true))
@@ -937,6 +1062,16 @@ namespace
             say("installation: " + error, true);
             return 1;
         }
+        /*
+            The workspace the installation names, written before the service starts: it holds the models and
+            the corpora of a session, in a subfolder of its own, and the service makes it when it opens.
+        */
+        if (!chosen.workspace.empty() && !secure_folder(chosen.workspace, error, true))
+        {
+            say("installation: " + error, true);
+            return 1;
+        }
+        write_workspace(chosen.workspace, chosen.take_part);
         const std::string manifest_path = join_path(dir, "training-files.json");
         std::string previous_manifest;
         const bool had_manifest = read_file(manifest_path, previous_manifest, 1 << 20);
@@ -1101,7 +1236,9 @@ namespace
 
     int uninstall()
     {
-        const std::string dir = install_dir();
+        // The folder the installation recorded, which is not the default one when it was chosen.
+        const std::string recorded = folder_in_place();
+        const std::string dir = recorded.empty() ? install_dir() : recorded;
         json request = json::object(), reply;
         request["type"] = "uninstall";
         step(30, tr("step_roles"));
@@ -1247,8 +1384,9 @@ namespace
     enum
     {
         IDC_TITLE = 100, IDC_TEXT, IDC_LANG_LABEL, IDC_LANG, IDC_LICENSE, IDC_ACCEPT, IDC_DIR_LABEL, IDC_DIR,
-        IDC_DATA_LABEL, IDC_DATA, IDC_SPACE, IDC_FOLDER_NOTE, IDC_AUTOSTART, IDC_SHORTCUT, IDC_TAKE_PART,
-        IDC_OPT_NOTE, IDC_STEP, IDC_PROGRESS, IDC_DETAIL, IDC_LAUNCH, IDC_NOTICES, IDC_BACK, IDC_NEXT, IDC_CANCEL
+        IDC_DIR_BROWSE, IDC_DATA_LABEL, IDC_DATA, IDC_WORK_LABEL, IDC_WORK, IDC_WORK_BROWSE, IDC_SPACE,
+        IDC_FOLDER_NOTE, IDC_AUTOSTART, IDC_SHORTCUT, IDC_TAKE_PART, IDC_OPT_NOTE, IDC_STEP, IDC_PROGRESS,
+        IDC_DETAIL, IDC_LAUNCH, IDC_NOTICES, IDC_BACK, IDC_NEXT, IDC_CANCEL
     };
 
     const UINT WM_STEP = WM_APP + 1;
@@ -1310,15 +1448,40 @@ namespace
         return std::wstring();
     }
 
+    // The folder of the programs as the page holds it, the folder in place while an update runs.
+    std::string chosen_programs()
+    {
+        return wz.update ? wz.folder : narrow(ui::text_of(ctl(IDC_DIR)));
+    }
+
     void update_space()
     {
-        const unsigned long long free = free_space(wz.folder);
+        const unsigned long long free = free_space(chosen_programs());
         std::wstring text = fill(tr("space_required"), {{L"s", widen(ui::format_size(wz.required))}}) + L"\n" +
             fill(tr("space_available"), {{L"s", widen(ui::format_size(free))}});
         const bool enough = free > wz.required + (64ull << 20);
         if (!enough) text += L"\n" + tr("space_short");
         ui::set_text(ctl(IDC_SPACE), text);
         ui::enable(ctl(IDC_NEXT), enough);
+    }
+
+    /*
+        Whether the folders the page holds can serve: each is weighed by the rule of the component, and the
+        two cannot be the same folder, the workspace living inside the one the programs would be removed
+        with.
+    */
+    bool folders_accepted()
+    {
+        const std::string programs = chosen_programs();
+        const std::string work = narrow(ui::text_of(ctl(IDC_WORK)));
+        std::wstring problem = wz.update ? std::wstring() : folder_problem(programs);
+        if (problem.empty() && !work.empty()) problem = folder_problem(work);
+        if (problem.empty() && !work.empty() &&
+            (path_inside(work, programs) || path_inside(programs, work)))
+            problem = tr("folder_same");
+        if (problem.empty()) return true;
+        ask(wz.window, problem, MB_OK | MB_ICONWARNING);
+        return false;
     }
 
     void apply_texts()
@@ -1329,7 +1492,12 @@ namespace
         ui::set_text(ctl(IDC_ACCEPT), tr("license_accept"));
         ui::set_text(ctl(IDC_DIR_LABEL), tr("folder_programs"));
         ui::set_text(ctl(IDC_DATA_LABEL), tr("folder_data"));
-        ui::set_text(ctl(IDC_FOLDER_NOTE), tr("folder_note"));
+        ui::set_text(ctl(IDC_WORK_LABEL), tr("folder_workspace"));
+        ui::set_text(ctl(IDC_DIR_BROWSE), tr("browse"));
+        ui::set_text(ctl(IDC_WORK_BROWSE), tr("browse"));
+        ui::set_text(ctl(IDC_FOLDER_NOTE), wz.update
+            ? fill(tr("folder_moved"), {{L"d", widen(wz.folder)}}) + L"\n\n" + tr("folder_note")
+            : tr("folder_note"));
         ui::set_text(ctl(IDC_AUTOSTART), tr("opt_autostart"));
         ui::set_text(ctl(IDC_SHORTCUT), tr("opt_shortcut"));
         ui::set_text(ctl(IDC_TAKE_PART), tr("opt_take_part"));
@@ -1393,8 +1561,9 @@ namespace
     {
         wz.current = which;
         static const int every[] = {IDC_TEXT, IDC_LANG_LABEL, IDC_LANG, IDC_LICENSE, IDC_ACCEPT, IDC_DIR_LABEL,
-            IDC_DIR, IDC_DATA_LABEL, IDC_DATA, IDC_SPACE, IDC_FOLDER_NOTE, IDC_AUTOSTART, IDC_SHORTCUT,
-            IDC_TAKE_PART, IDC_OPT_NOTE, IDC_STEP, IDC_PROGRESS, IDC_DETAIL, IDC_LAUNCH, IDC_NOTICES};
+            IDC_DIR, IDC_DIR_BROWSE, IDC_DATA_LABEL, IDC_DATA, IDC_WORK_LABEL, IDC_WORK, IDC_WORK_BROWSE,
+            IDC_SPACE, IDC_FOLDER_NOTE, IDC_AUTOSTART, IDC_SHORTCUT, IDC_TAKE_PART, IDC_OPT_NOTE, IDC_STEP,
+            IDC_PROGRESS, IDC_DETAIL, IDC_LAUNCH, IDC_NOTICES};
         std::vector<int> shown;
         std::wstring title, text;
         page_words(which, title, text);
@@ -1403,7 +1572,8 @@ namespace
         case P_WELCOME: shown = {IDC_TEXT, IDC_LANG_LABEL, IDC_LANG}; break;
         case P_LICENSE: shown = {IDC_LICENSE, IDC_ACCEPT}; break;
         case P_FOLDERS:
-            shown = {IDC_DIR_LABEL, IDC_DIR, IDC_DATA_LABEL, IDC_DATA, IDC_SPACE, IDC_FOLDER_NOTE};
+            shown = {IDC_DIR_LABEL, IDC_DIR, IDC_DIR_BROWSE, IDC_DATA_LABEL, IDC_DATA, IDC_WORK_LABEL,
+                IDC_WORK, IDC_WORK_BROWSE, IDC_SPACE, IDC_FOLDER_NOTE};
             break;
         case P_OPTIONS: shown = {IDC_AUTOSTART, IDC_SHORTCUT, IDC_TAKE_PART, IDC_OPT_NOTE}; break;
         case P_PROGRESS: shown = {IDC_STEP, IDC_PROGRESS, IDC_DETAIL}; break;
@@ -1466,12 +1636,17 @@ namespace
         ui::place(ctl(IDC_LANG), x + px(126), y + px(232), px(200), px(200));
         ui::place(ctl(IDC_LICENSE), x, y, cw, by - px(56) - y);
         ui::place(ctl(IDC_ACCEPT), x, by - px(44), cw, px(24));
+        const int browse = px(104), field = cw - browse - px(8);
         ui::place(ctl(IDC_DIR_LABEL), x, y, cw, px(20));
-        ui::place(ctl(IDC_DIR), x, y + px(22), cw, px(26));
-        ui::place(ctl(IDC_DATA_LABEL), x, y + px(62), cw, px(20));
-        ui::place(ctl(IDC_DATA), x, y + px(84), cw, px(26));
-        ui::place(ctl(IDC_SPACE), x, y + px(126), cw, px(64));
-        ui::place(ctl(IDC_FOLDER_NOTE), x, y + px(196), cw, px(80));
+        ui::place(ctl(IDC_DIR), x, y + px(22), field, px(26));
+        ui::place(ctl(IDC_DIR_BROWSE), x + field + px(8), y + px(21), browse, px(28));
+        ui::place(ctl(IDC_DATA_LABEL), x, y + px(60), cw, px(20));
+        ui::place(ctl(IDC_DATA), x, y + px(82), field, px(26));
+        ui::place(ctl(IDC_WORK_LABEL), x, y + px(120), cw, px(20));
+        ui::place(ctl(IDC_WORK), x, y + px(142), field, px(26));
+        ui::place(ctl(IDC_WORK_BROWSE), x + field + px(8), y + px(141), browse, px(28));
+        ui::place(ctl(IDC_SPACE), x, y + px(182), cw, px(58));
+        ui::place(ctl(IDC_FOLDER_NOTE), x, y + px(244), cw, by - px(60) - y - px(244));
         int oy = y;
         for (int id : {IDC_AUTOSTART, IDC_SHORTCUT, IDC_TAKE_PART})
         {
@@ -1514,10 +1689,19 @@ namespace
         add(IDC_ACCEPT, ui::checkbox(wz.window, L"", IDC_ACCEPT, false));
         add(IDC_DIR_LABEL, ui::label(wz.window, L"", IDC_DIR_LABEL, 0, ui::font_kind::bold),
             ui::font_kind::bold);
-        add(IDC_DIR, ui::edit(wz.window, widen(wz.folder), IDC_DIR, ES_READONLY));
+        add(IDC_DIR, ui::edit(wz.window, widen(wz.folder), IDC_DIR, wz.update ? ES_READONLY : 0));
+        add(IDC_DIR_BROWSE, ui::button(wz.window, L"", IDC_DIR_BROWSE));
+        ui::enable(ctl(IDC_DIR_BROWSE), !wz.update);
         add(IDC_DATA_LABEL, ui::label(wz.window, L"", IDC_DATA_LABEL, 0, ui::font_kind::bold),
             ui::font_kind::bold);
         add(IDC_DATA, ui::edit(wz.window, widen(data_dir()), IDC_DATA, ES_READONLY));
+        add(IDC_WORK_LABEL, ui::label(wz.window, L"", IDC_WORK_LABEL, 0, ui::font_kind::bold),
+            ui::font_kind::bold);
+        // The workspace of the installation in place, or the folder of the state, which holds it by default.
+        const options current = installed_options();
+        add(IDC_WORK, ui::edit(wz.window,
+            widen(current.workspace.empty() ? data_dir() : current.workspace), IDC_WORK));
+        add(IDC_WORK_BROWSE, ui::button(wz.window, L"", IDC_WORK_BROWSE));
         add(IDC_SPACE, ui::label(wz.window, L"", IDC_SPACE));
         add(IDC_FOLDER_NOTE, ui::label(wz.window, L"", IDC_FOLDER_NOTE), ui::font_kind::note);
         add(IDC_AUTOSTART, ui::checkbox(wz.window, L"", IDC_AUTOSTART, true));
@@ -1535,7 +1719,6 @@ namespace
         apply_texts();
         layout();
         show_page(wz.removing ? P_UNINSTALL : P_WELCOME);
-        SetFocus(ctl(IDC_NEXT));
     }
 
     void start_work()
@@ -1553,6 +1736,9 @@ namespace
         const bool removing = wz.removing;
         if (!removing && !wz.update)
         {
+            chosen.program_dir = chosen_programs();
+            chosen.workspace = narrow(ui::text_of(ctl(IDC_WORK)));
+            if (chosen.workspace == data_dir()) chosen.workspace.clear();
             chosen.autostart = ui::checked(ctl(IDC_AUTOSTART));
             chosen.shortcut = ui::checked(ctl(IDC_SHORTCUT));
             chosen.take_part = ui::checked(ctl(IDC_TAKE_PART));
@@ -1560,6 +1746,7 @@ namespace
         // The window opens from the last page, once the user asked for it.
         chosen.open_window = false;
         const bool update = wz.update;
+        if (wz.worker.joinable()) wz.worker.join();
         wz.worker = std::thread([target, removing, update, chosen]() {
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             const int code = removing ? uninstall() : install(update, chosen);
@@ -1599,6 +1786,8 @@ namespace
             InvalidateRect(w, nullptr, TRUE);
             return 0;
         }
+        case DM_GETDEFID:
+            return MAKELONG(IDC_NEXT, DC_HASDEFID);
         case WM_ERASEBKGND:
         {
             RECT rc;
@@ -1657,17 +1846,34 @@ namespace
             case IDC_ACCEPT:
                 ui::enable(ctl(IDC_NEXT), ui::checked(ctl(IDC_ACCEPT)));
                 return 0;
+            case IDC_DIR_BROWSE:
+            case IDC_WORK_BROWSE:
+            {
+                const int which = LOWORD(wp) == IDC_DIR_BROWSE ? IDC_DIR : IDC_WORK;
+                const std::wstring folder = ui::choose_folder(w, ui::text_of(ctl(which)));
+                if (!folder.empty()) ui::set_text(ctl(which), folder);
+                if (which == IDC_DIR) update_space();
+                return 0;
+            }
+            case IDC_DIR:
+                if (HIWORD(wp) == EN_CHANGE && wz.current == P_FOLDERS) update_space();
+                return 0;
             case IDC_BACK:
                 if (wz.current > P_WELCOME && wz.current <= P_OPTIONS)
                     show_page(static_cast<page>(wz.current - 1));
                 return 0;
+            // The dialog manager sends IDOK for the Enter key, whichever control holds the focus.
+            case IDOK:
             case IDC_NEXT:
+                if (!IsWindowEnabled(ctl(IDC_NEXT)) || !IsWindowVisible(ctl(IDC_NEXT))) return 0;
                 switch (wz.current)
                 {
                 case P_WELCOME: show_page(P_LICENSE); break;
                 // An update keeps the folders and the options of the installation in place.
                 case P_LICENSE: wz.update ? start_work() : show_page(P_FOLDERS); break;
-                case P_FOLDERS: show_page(P_OPTIONS); break;
+                case P_FOLDERS:
+                    if (folders_accepted()) show_page(P_OPTIONS);
+                    break;
                 case P_OPTIONS:
                 case P_UNINSTALL: start_work(); break;
                 case P_FINISH:
@@ -1675,6 +1881,7 @@ namespace
                 default: break;
                 }
                 return 0;
+            case IDCANCEL:
             case IDC_CANCEL:
                 if (!wz.working && ask(w, tr("cancel_confirm"), MB_YESNO | MB_ICONQUESTION) == IDYES)
                     DestroyWindow(w);
@@ -1723,12 +1930,8 @@ namespace
         wizard_shown = true;
         wz.removing = removing;
         wz.folder = install_dir();
-        wz.installed = narrow(registry_text(L"Software\\Albireo-Training", L"Version"));
-        const std::string in_place = narrow(registry_text(L"Software\\Albireo-Training", L"InstallDir"));
-        if (!in_place.empty() && file_exists(join_path(in_place, "albireo-training-service.exe")))
-            wz.folder = in_place;
-        else
-            wz.installed.clear();
+        wz.installed = version_in_place();
+        if (!wz.installed.empty()) wz.folder = folder_in_place();
         if (removing && wz.installed.empty())
         {
             ask(nullptr, tr("not_installed"), MB_OK | MB_ICONINFORMATION);
@@ -1762,6 +1965,8 @@ namespace
         if (w == nullptr) return 1;
         ShowWindow(w, SW_SHOWNORMAL);
         SetForegroundWindow(w);
+        // The focus once the window is active, so that the keyboard alone goes through the pages.
+        SetFocus(ctl(IDC_NEXT));
         MSG message;
         while (GetMessageW(&message, nullptr, 0, 0) > 0)
         {
@@ -1789,31 +1994,49 @@ namespace
         const DWORD length = GetTempPathW(MAX_PATH + 1, base);
         if (length == 0 || length > MAX_PATH) return false;
         std::string folder;
-        for (int attempt = 0; attempt < 8 && folder.empty(); ++attempt)
+        try
         {
-            const std::string drawn = join_path(narrow(base),
-                "albireo-training-uninstall-" + to_hex(random_bytes(8)));
-            if (dir_exists(drawn) || file_exists(drawn)) continue;
-            if (CreateDirectoryW(widen(drawn).c_str(), nullptr)) folder = drawn;
+            for (int attempt = 0; attempt < 8 && folder.empty(); ++attempt)
+            {
+                const std::string drawn = join_path(narrow(base),
+                    "albireo-training-uninstall-" + to_hex(random_bytes(8)));
+                if (dir_exists(drawn) || file_exists(drawn)) continue;
+                if (CreateDirectoryW(widen(drawn).c_str(), nullptr)) folder = drawn;
+            }
+        }
+        catch (const std::exception&)
+        {
+            return false;
         }
         std::string error;
-        if (folder.empty() || !secure_folder(folder, error, true)) return false;
+        if (folder.empty()) return false;
         const std::wstring copy = widen(join_path(folder, "albireo-training-setup.exe"));
-        if (!CopyFileW(widen(executable_path()).c_str(), copy.c_str(), TRUE)) return false;
-        // The copy waits for this program to end before it removes the file it runs from.
-        std::wstring line = L"\"" + copy + L"\" /from-temp /parent " +
+        if (!secure_folder(folder, error, true) ||
+            !CopyFileW(widen(executable_path()).c_str(), copy.c_str(), TRUE))
+        {
+            RemoveDirectoryW(widen(folder).c_str());
+            return false;
+        }
+        // The copy uninstalls, and waits for this program to end before it removes the file it runs from.
+        std::wstring line = L"\"" + copy + L"\" /uninstall /from-temp /parent " +
             std::to_wstring(static_cast<unsigned long>(GetCurrentProcessId()));
-        for (const std::wstring& a : args)
-            if (_wcsicmp(a.c_str(), L"/from-temp") != 0) line += L" " + a;
+        for (size_t i = 0; i < args.size(); ++i)
+        {
+            // What this line already carries is not repeated, and the value of /parent goes with it.
+            if (_wcsicmp(args[i].c_str(), L"/parent") == 0) { ++i; continue; }
+            if (_wcsicmp(args[i].c_str(), L"/from-temp") == 0 || _wcsicmp(args[i].c_str(), L"/uninstall") == 0)
+                continue;
+            line += L" " + args[i];
+        }
         STARTUPINFOW start = {sizeof(start)};
         PROCESS_INFORMATION process = {};
         std::vector<wchar_t> buffer(line.begin(), line.end());
         buffer.push_back(L'\0');
         // Outside the job of whoever started the uninstallation, which could end with it.
         const DWORD flags = CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS;
-        if (!CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE, flags, nullptr,
+        if (!CreateProcessW(copy.c_str(), buffer.data(), nullptr, nullptr, FALSE, flags, nullptr,
                 widen(folder).c_str(), &start, &process) &&
-            !CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr,
+            !CreateProcessW(copy.c_str(), buffer.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr,
                 widen(folder).c_str(), &start, &process))
         {
             DeleteFileW(copy.c_str());
@@ -1863,6 +2086,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool update = false, remove = false, from_temp = false;
     int language = -1;
     unsigned long parent = 0;
+    std::string program_dir, workspace;
     for (size_t i = 0; i < args.size(); ++i)
     {
         const std::wstring& a = args[i];
@@ -1872,12 +2096,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         else if (_wcsicmp(a.c_str(), L"/from-temp") == 0) from_temp = true;
         else if (_wcsicmp(a.c_str(), L"/parent") == 0 && i + 1 < args.size())
             parent = std::wcstoul(args[i + 1].c_str(), nullptr, 10);
+        else if (_wcsicmp(a.c_str(), L"/dir") == 0 && i + 1 < args.size()) program_dir = narrow(args[i + 1]);
+        else if (_wcsicmp(a.c_str(), L"/workspace") == 0 && i + 1 < args.size())
+            workspace = narrow(args[i + 1]);
         else if (_wcsicmp(a.c_str(), L"/lang") == 0 && i + 1 < args.size())
         {
             for (int k = 0; k < 5; ++k)
                 if (narrow(args[i + 1]) == language_codes[k]) language = k;
         }
     }
+    // The copy under the temporary files is there to remove, and nothing else.
+    if (from_temp) remove = true;
     /*
         A line of the installation reaches the console of the shell that started it.  A program of the
         windowed subsystem is given no console of its own: it takes the one of its caller, unless that
@@ -1934,6 +2163,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         // An update keeps the options of the installation in place; a new one takes the defaults.
         options chosen = version_in_place().empty() ? options() : installed_options();
+        // The folders a silent installation names, which an installation in place keeps otherwise.
+        if (!program_dir.empty()) chosen.program_dir = program_dir;
+        if (!workspace.empty()) chosen.workspace = workspace;
         // A silent installation leaves the window closed.
         chosen.open_window = false;
         code = remove ? uninstall() : install(update, chosen);

@@ -50,7 +50,7 @@ namespace training
     public:
         // secret: 32 bytes of the computer; rules: the rules the description of the session gives.
         student_corpus(journal& j, workspace& ws, const std::string& session, const std::string& secret,
-            const local_policy& local, const master_rules& rules, bool public_master);
+            const local_policy& local, const master_rules& rules);
 
         corpus_builder::counts update(const corpus_builder::walker& walk, int64_t now,
             const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo,

@@ -16,6 +16,7 @@
 #include "compute.h"
 #include "http_relay.h"
 #include "journal.h"
+#include "identity.h"
 #include "round.h"
 #include "session_runner.h"
 #include "student_corpus.h"
@@ -27,12 +28,12 @@
     service.
 
     A master creates its session in this order, each step written before the next: the engine and its
-    keys, checkpointed; the record of the host, which names the session and holds the key of its
-    organization; the session on the relay, under a name the master chose, so that a creation cut short
-    is made again under the same name, by tick() while the relay does not answer; then its runner. A
-    student finds the session of its organization by the lookup identifier the key of the organization
-    derives, opens its description with that key, takes from it the keys of the master and the settings
-    of the session, and subscribes through its runner, the keys of its engine checkpointed before its
+    keys, checkpointed; the record of the host, which names the session; the session on the relay, under
+    a name the master chose, so that a creation cut short is made again under the same name, by tick()
+    while the relay does not answer; then its runner. A student finds the session of the master it
+    pinned under the lookup identifier the fingerprint of that master derives, opens its description
+    against that identity, takes from it the keys of the master and the settings of the session, and
+    subscribes through its runner, the keys of its engine checkpointed before its
     subscription leaves. The privacy of a student is the intersection of the local policy of the
     computer and of the rules of its master (intersect()): the larger noise, the smaller budget.
 
@@ -50,7 +51,7 @@
     that holds no session. The master keeps its checkpoint in an area of the workspace of its own
     (master_area()), so that this computer may also be a student of its own session.
 
-    The secrets kept on disk (tokens, keys of organizations, records of the engines) go sealed by
+    The secrets kept on disk (tokens, the identity of the master, records of the engines) go sealed by
     seal(), DPAPI for LocalSystem on Windows, in the folder of the state. No network request is made
     under the lock of the host: the window and the status never wait for the relay.
 */
@@ -142,9 +143,9 @@ namespace training
         // the corpus of Pseudalis: its files of the workspace and its documents.
         std::function<void(const std::string& area)> purge;
         // The documents of a folder of the master computer, as texts read and pseudonymized as the local policy
-        // asks, and always for a public session, for a session that brings the data of its master; empty when
+        // asks, for a session that brings the data of its master; empty when
         // this computer offers none.
-        std::function<std::vector<std::string>(const std::string& folder, bool public_session)> master_documents;
+        std::function<std::vector<std::string>(const std::string& folder)> master_documents;
         // The dialogues the generation of this computer wrote for the session of its master (dialogue.h), split
         // between the shares, and the dialogues written beforehand (identity and policy of the models), which every
         // share carries; common_documents may stay empty.
@@ -164,32 +165,53 @@ namespace training
     {
         std::string title = "Albireo-Training";
         std::string architecture = "cygnus-test";
-        std::string visibility = "organization";   // or "public"
         std::string grant;                         // of the operator of the relay for this installation
         std::string terms;
         long long rounds = 10;
         long long inner_steps = 20;
         long long round_seconds = 3600;
         long long min_students = 1;
-        bool automatic = true;                     // accepts at once every request that meets the rules
+        /*
+            Whether the requests of subscription are taken at once. The master of an infrastructure sees
+            its students come and assigns each one to its session: nothing takes part in a session that
+            its master did not admit.
+        */
+        bool automatic = false;
         unsigned long seed = 1;
         // A folder of documents of this computer: the session brings them, split into shares that its students
         // train on, and the students read none of their own. Empty for a session on the documents of its
-        // students; a public session needs one while the secure aggregation of the updates is missing.
+        // students.
         std::string data_folder;
         long long data_shares = 0;                 // 0: as many as min_students, within the documents
         // "foundation", or "distillation": the session then brings the dialogues that the generation of this
         // computer wrote with the generative models of Albireo (generated_documents of the services), beside
         // the documents of data_folder if one is given.
+        /*
+            "foundation" trains a form of the series from nothing, "distillation" on the dialogues that the
+            generation of this computer wrote, and "fine_tuning" takes up a model a session exported
+            (start_from, the parameters.bin of an export of the same architecture) and goes on training it,
+            which adapts it to the documents of the session.
+        */
         std::string objective = "foundation";
+        std::string start_from;
+        /*
+            The clipping norm of the session follows the updates of its students: each says whether its
+            update stayed under the norm, and the master moves the norm towards the median of what they
+            send.  A fixed norm clips too much at the start of a session and too little later.  A round
+            moves the norm only once it has heard three answers or more, so a session that waits for fewer
+            students than that keeps the norm it opened with whatever this asks.  On the documents of its
+            computer a student noises that answer and counts it in its privacy budget, which such a session
+            then spends about twice as fast per round.
+        */
+        bool adaptive_clipping = true;
         // Throws schema_error on a value out of its bounds.
         static master_request from_json(const json& value);
     };
 
     struct student_request
     {
-        std::string organization_key;   // 64 hexadecimal digits for a session of an organization
-        std::string session;            // the session of the public directory, or one of the organization
+        // The session to join, or empty for the last one the master of this infrastructure opened.
+        std::string session;
         subscription_offer offer;
         training_options training;
         static student_request from_json(const json& value);
@@ -213,11 +235,35 @@ namespace training
         // Stops the runners; their checkpoints stay for the next start().
         void stop();
 
-        // Creates the session of the master; returns its name and, for an organization, the key the students
-        // need (64 hexadecimal digits), which the window shows to the administrator. A relay that does not
-        // answer fails the request, and tick() creates the session once it answers; a relay that refuses it
-        // leaves it to be purged.
+        /*!
+            ensures
+                - Creates the session of the master and returns its name. A relay that does not answer
+                  fails the request, and tick() creates the session once it answers; a relay that
+                  refuses it leaves it to be purged.
+            throws
+                - std::runtime_error when this computer holds no identity of a master (is_master()).
+        !*/
         json create_session(const master_request& r);
+
+        /*!
+            ensures
+                - is_master() tells whether this computer holds the identity of the master of its
+                  infrastructure, which alone leads sessions; master_fingerprint() names that identity,
+                  or the one this computer pinned when it was installed, in 64 hexadecimal digits.
+                - become_master() draws the identity of a master on this computer, once: the private
+                  half never leaves it, and the fingerprint returned is what the students of this
+                  infrastructure pin. It throws when this computer already holds an identity or pinned
+                  another one.
+                - pin_master() records the identity a student takes its sessions from, and the acts of
+                  succession and revocation published for it; it throws when this computer leads
+                  sessions of its own, and replaces what was pinned otherwise.
+        !*/
+        bool is_master() const;
+        // The identity in force for this computer, followed from what it pinned through the acts it holds.
+        identity_state identity_in_force() const;
+        std::string master_fingerprint() const;
+        std::string become_master();
+        void pin_master(const std::string& fingerprint, const std::vector<std::string>& acts);
         void accept(const std::string& key_id);
         void decline(const std::string& key_id);
         void exclude(const std::string& key_id);
@@ -302,9 +348,9 @@ namespace training
 
         host_services services_;
         std::string folder_;
-        std::recursive_mutex m_;
+        mutable std::recursive_mutex m_;
         std::unique_ptr<installation> master_role_, student_role_;
-        json record_ = json::object();   // master: session, kind, organization key...; student: session, keys...
+        json record_ = json::object();   // identity; master: session, title...; student: session, keys...
         std::unique_ptr<workspace_checkpoint_store> master_store_, student_store_;
         std::unique_ptr<master_engine> pending_master_;   // restored, its session not yet on the relay
         std::unique_ptr<master_runner> master_runner_;

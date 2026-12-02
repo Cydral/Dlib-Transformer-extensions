@@ -16,6 +16,7 @@
 #include <dlib/uintn.h>
 
 #include "channel.h"
+#include "adapters.h"
 #include "model.h"
 
 /*
@@ -143,6 +144,8 @@ namespace training
         !*/
     public:
         remote_trainable(worker_client& client, const std::string& architecture_id, const training_options& options);
+        // The adapters of the container the session took up, which send_tokenizer() named ("model").
+        remote_trainable(worker_client& client, const adapter_settings& adapters, const training_options& options);
 
         dlib::parameter_layout layout() override { return layout_; }
         void get_parameters(std::vector<float>& out) override;
@@ -153,6 +156,8 @@ namespace training
         double tokens_per_step() override { return tokens_per_step_; }
 
     private:
+        remote_trainable(worker_client& client, const std::string& architecture_id,
+            const adapter_settings* adapters, const training_options& options);
         std::vector<float> read_vector(const json& answer, std::vector<std::string>& data) const;
 
         worker_client& client_;

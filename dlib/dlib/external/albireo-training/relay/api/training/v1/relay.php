@@ -3,12 +3,12 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 //
 // The relay of Albireo-Training: boxes of sealed messages and chunks of sealed objects per session,
-// the public directory and the lookup by organization identifier. It reads nothing it relays: every
+// the lookup of the sessions of an infrastructure. It reads nothing it relays: every
 // message and every chunk is sealed end to end by its sender. It keeps no address in its tables,
 // authenticates installations by the hash of a 256-bit token, bounds every size before reading,
 // limits the rate of each installation and erases what its retention rules expire.
-// A session of an organization admits only the members that show its key of admission, whose hash
-// it keeps; a key its owner removed joins no more; an installation joins a session with a few keys
+// A session admits only the installations that show the key of its infrastructure, whose hash it
+// keeps; a key its owner removed joins no more; an installation joins a session with a few keys
 // at a time and a few more over its life, and holds a few open sessions. Every byte stored counts
 // against the quota of its session, of the installation that wrote it and of the relay until it is
 // erased, and every byte held in the rows of the database (messages and descriptions) against the
@@ -29,10 +29,10 @@
 //
 // Routes, under index.php/ (PATH_INFO), the token in the header X-Training-Token:
 //   POST   installations                               register the token of an installation
-//   POST   sessions                                    create a session {kind, lookup?, join?, id?, description,
+//   POST   sessions                                    create a session {lookup, join, id?, description,
 //                                                      grant}
 //   GET    status                                      counts of the relay, for its operator (X-Training-Operator)
-//   GET    sessions?lookup=<hex32> | sessions          organization sessions | the public directory
+//   GET    sessions?lookup=<hex32>                      the open sessions of an infrastructure
 //   GET    sessions/<s>                                state and description of a session
 //   GET    sessions/<s>/space                          the room the caller still has in a session
 //   DELETE sessions/<s>                                close a session (its owner)
@@ -313,13 +313,13 @@ final class training_relay
             if ($this->table_exists('tr_members') && !$this->index_exists('tr_members', 'tr_members_by_installation')) {
                 $this->db->exec('ALTER TABLE tr_members ADD INDEX tr_members_by_installation (installation)');
             }
-            // The comments go first, then the statements separated by semicolons.
+            // The comments go first, those that end a line included, then the statements separated by semicolons.
             $lines = array_filter(explode("\n", (string)file_get_contents(__DIR__ . '/schema.sql')), function ($l) {
                 return strpos(ltrim($l), '--') !== 0;
             });
-            foreach (explode(';', implode("\n", $lines)) as $statement) {
-                $statement = preg_replace('/\s+--.*$/m', '', $statement);
-                if (trim((string)$statement) !== '') {
+            $text = (string)preg_replace('/\s+--.*$/m', '', implode("\n", $lines));
+            foreach (explode(';', $text) as $statement) {
+                if (trim($statement) !== '') {
                     $this->db->exec((string)$statement);
                 }
             }
@@ -968,29 +968,26 @@ final class training_relay
     private function create_session(string $me): array
     {
         $j = $this->json_body();
-        $kind = $j['kind'] ?? '';
         $lookup = $j['lookup'] ?? null;
         $join = $j['join'] ?? null;
         $text = $j['description'] ?? '';
         $description = is_string($text) ? base64_decode($text, true) : false;
-        if (!in_array($kind, ['public', 'organization'], true)) {
-            throw new relay_error(400, 'kind', 'kind is public or organization');
+        /*
+            An infrastructure has one master, whose identity its students pinned: the lookup under which
+            its sessions are listed and the key that writes a subscription to them are both derived from
+            the fingerprint of that identity, so every session carries them and no session declares a
+            kind of its own any more.
+        */
+        if (!is_string($lookup) || !self::hex($lookup, 32)) {
+            throw new relay_error(400, 'lookup', 'a session needs the lookup identifier of its infrastructure');
         }
-        if ($kind === 'organization' && (!is_string($lookup) || !self::hex($lookup, 32))) {
-            throw new relay_error(400, 'lookup', 'an organization session needs its lookup identifier');
-        }
-        // A session of an organization admits only the installations that show its key of admission.
-        if ($kind === 'organization' && (!is_string($join) || !self::hex($join, 64))) {
-            throw new relay_error(400, 'join', 'an organization session needs the hash of its key of admission');
-        }
-        if ($kind === 'public') {
-            $lookup = null;
-            $join = null;
+        if (!is_string($join) || !self::hex($join, 64)) {
+            throw new relay_error(400, 'join', 'a session needs the hash of the key that writes to it');
         }
         if ($description === false || $description === '' || strlen($description) > 65536) {
             throw new relay_error(400, 'description', 'the description holds 1 to 65536 bytes');
         }
-        $grant = $this->cfg['require_grant'] ? $this->grant($j['grant'] ?? null, $me, $kind) : null;
+        $grant = $this->cfg['require_grant'] ? $this->grant($j['grant'] ?? null, $me) : null;
         $this->check_database(strlen($description), false);
         // The master may name its session, so that its signed description can name it too.
         $id = $j['id'] ?? null;
@@ -999,7 +996,7 @@ final class training_relay
         } elseif (!is_string($id) || !self::hex($id, 32)) {
             throw new relay_error(400, 'id', 'a session is named by 32 hexadecimal digits');
         }
-        return $this->transaction(function () use ($me, $kind, $lookup, $join, $description, $id, $grant) {
+        return $this->transaction(function () use ($me, $lookup, $join, $description, $id, $grant) {
             // The creations of one installation take turns on its row, which a forgetting may have taken since.
             $row = $this->db->prepare('SELECT id FROM tr_installations WHERE id = ? FOR UPDATE');
             $row->execute([$me]);
@@ -1023,7 +1020,7 @@ final class training_relay
             try {
                 $this->db->prepare('INSERT INTO tr_sessions (id, owner, kind, lookup, join_hash, description, state, '
                     . "created, grant_id) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)")
-                    ->execute([$id, $me, $kind, $lookup, $join, $description, time(),
+                    ->execute([$id, $me, 'session', $lookup, $join, $description, time(),
                         $grant !== null ? $grant['id'] : null]);
             } catch (PDOException $e) {
                 if ((string)$e->getCode() === '23000') {
@@ -1049,12 +1046,12 @@ final class training_relay
     /*
         Checks the grant of a creation of a session: "<payload>.<signature>", both in base64url, the
         payload a JSON object that one of the authority keys signed (ECDSA P-256, SHA-256, DER):
-            version 1, relay (relay_name), installation (the caller), kinds (public, organization),
+            version 1, relay (relay_name), installation (the caller),
             sessions (open sessions at most), issued and expires (seconds since 1970), id (32
             hexadecimal digits, which a revocation names), name (whom the operator granted, 64 bytes).
         Returns the payload, or refuses the creation (403 grant, or 503 when the relay holds no key).
     */
-    private function grant($text, string $me, string $kind): array
+    private function grant($text, string $me): array
     {
         if ($this->cfg['relay_name'] === '' || count($this->cfg['authority_keys']) === 0) {
             throw new relay_error(503, 'configuration', 'the relay holds no key of its operator', 3600);
@@ -1084,11 +1081,10 @@ final class training_relay
             throw new relay_error(403, 'grant', 'the grant is not signed by the operator of the relay');
         }
         $g = json_decode($payload, true, 4);
-        $kinds = is_array($g) ? ($g['kinds'] ?? null) : null;
         $now = time();
         if (!is_array($g) || ($g['version'] ?? null) !== 1 || !is_string($g['id'] ?? null) || !self::hex($g['id'], 32)
             || !is_int($g['issued'] ?? null) || !is_int($g['expires'] ?? null) || !is_int($g['sessions'] ?? null)
-            || !is_array($kinds) || !is_string($g['relay'] ?? null) || !is_string($g['installation'] ?? null)) {
+            || !is_string($g['relay'] ?? null) || !is_string($g['installation'] ?? null)) {
             throw new relay_error(403, 'grant', 'the grant is not in its form');
         }
         if (!hash_equals((string)$this->cfg['relay_name'], $g['relay'])) {
@@ -1101,8 +1097,8 @@ final class training_relay
             || $g['expires'] - $g['issued'] > 86400 * (int)$this->cfg['max_grant_days']) {
             throw new relay_error(403, 'grant', 'the grant has expired or is not valid yet');
         }
-        if (!in_array($kind, $kinds, true) || $g['sessions'] < 1) {
-            throw new relay_error(403, 'grant', 'the grant does not allow this kind of session');
+        if ($g['sessions'] < 1) {
+            throw new relay_error(403, 'grant', 'the grant allows no open session');
         }
         if (in_array($g['id'], $this->cfg['revoked_grants'], true)) {
             throw new relay_error(403, 'grant', 'the grant was revoked');
@@ -1148,30 +1144,28 @@ final class training_relay
 
     private static function session_view(array $s): array
     {
-        return ['session' => $s['id'], 'kind' => $s['kind'], 'state' => $s['state'],
+        return ['session' => $s['id'], 'state' => $s['state'],
                 'created' => (int)$s['created'], 'description' => base64_encode($s['description'])];
     }
 
     private function directory(): array
     {
+        /*
+            The sessions of one infrastructure, under the lookup identifier the fingerprint of its master
+            derives: a student holds that fingerprint from its installation, so it always names the
+            lookup it asks for. Without one the relay lists nothing, so that the sessions of an
+            infrastructure are not enumerated by whoever registers an installation.
+        */
         $lookup = $_GET['lookup'] ?? null;
-        if ($lookup !== null) {
-            if (!is_string($lookup) || !self::hex($lookup, 32)) {
-                throw new relay_error(400, 'lookup', 'a lookup identifier holds 32 hexadecimal digits');
-            }
-            $q = $this->db->prepare("SELECT * FROM tr_sessions WHERE kind = 'organization' AND lookup = ? "
-                . "AND state = 'open' ORDER BY created DESC LIMIT 100");
-            $q->execute([$lookup]);
-        } else {
-            // The latest open session of each owner registered for directory_owner_age seconds at least,
-            // so that neither one installation nor installations registered for the purpose fill it.
-            $q = $this->db->prepare("SELECT s.* FROM tr_sessions s JOIN tr_installations i ON i.id = s.owner "
-                . "WHERE s.kind = 'public' AND s.state = 'open' AND i.created <= ? "
-                . 'AND s.id = (SELECT t.id FROM tr_sessions t WHERE t.owner = s.owner AND '
-                . "t.kind = 'public' AND t.state = 'open' ORDER BY t.created DESC, t.id DESC LIMIT 1) "
-                . 'ORDER BY s.created DESC LIMIT 100');
-            $q->execute([time() - (int)$this->cfg['directory_owner_age']]);
+        if ($lookup === null) {
+            return ['sessions' => []];
         }
+        if (!is_string($lookup) || !self::hex($lookup, 32)) {
+            throw new relay_error(400, 'lookup', 'a lookup identifier holds 32 hexadecimal digits');
+        }
+        $q = $this->db->prepare('SELECT * FROM tr_sessions WHERE lookup = ? '
+            . "AND state = 'open' ORDER BY created DESC LIMIT 100");
+        $q->execute([$lookup]);
         // Beyond the bound of an answer, a session comes with the size of its description, which
         // GET sessions/<s> gives: thousands of students browsing the directory stay within it.
         $out = [];
@@ -1244,9 +1238,10 @@ final class training_relay
             if ($s['owner'] === $me) {
                 throw new relay_error(409, 'owner', 'the owner of a session is not one of its members');
             }
-            if ($s['join_hash'] !== null && (!is_string($shown) || !self::hex($shown, 64) ||
-                    !hash_equals($s['join_hash'], hash('sha256', (string)hex2bin($shown))))) {
-                throw new relay_error(403, 'join', 'this session admits the members of its organization only');
+            // A session of an earlier relay may lack the hash: it admits nobody.
+            if (!is_string($s['join_hash']) || !is_string($shown) || !self::hex($shown, 64) ||
+                    !hash_equals($s['join_hash'], hash('sha256', (string)hex2bin($shown)))) {
+                throw new relay_error(403, 'join', 'this session admits the installations of its infrastructure only');
             }
             $banned = $this->db->prepare('SELECT COUNT(*) FROM tr_bans WHERE session = ? AND key_id = ?');
             $banned->execute([$id, $key]);

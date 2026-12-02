@@ -136,8 +136,8 @@ def main():
               "check_hosted.py registers an installation")
         command = [CHECK_TOOL, url, "--allow-http", "--token-file", tokens, "--operator-token-file",
                    os.path.join(scratch, "operator.token")]
-        issued = subprocess.run([tool, "issue", private, installation, "127.0.0.1", "--kinds", "organization",
-                                 "--sessions", "1", "--days", "1", "--name", "check"], capture_output=True, text=True)
+        issued = subprocess.run([tool, "issue", private, installation, "127.0.0.1", "--sessions", "1", "--days", "1",
+                                 "--name", "check"], capture_output=True, text=True)
         check(issued.returncode == 0 and issued.stdout.strip() != "", "the tool of the grants issues the grant")
         secret_file(os.path.join(scratch, "check.grant"), issued.stdout.strip())
         r = run(command + ["--grant-file", os.path.join(scratch, "check.grant")])

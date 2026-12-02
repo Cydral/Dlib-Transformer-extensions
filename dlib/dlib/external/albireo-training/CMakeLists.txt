@@ -82,6 +82,8 @@ add_subdirectory(${TRAINING_DLIB_DIR} dlib_build EXCLUDE_FROM_ALL)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
    set(TRAINING_WARNINGS -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 endif()
+# Under Visual Studio every target takes /W3 and /permissive- from the options above, the level Albireo
+# builds at, so TRAINING_WARNINGS stays empty there.
 
 # SQLite of dlib/external, compiled into the programs.
 add_library(training_sqlite STATIC ${TRAINING_DLIB_DIR}/external/sqlite/sqlite3.c)
@@ -112,7 +114,7 @@ endif()
 
 # The core: policy, journal, workspace, messages, objects and keys; then the rounds on dlib.
 add_library(training_core STATIC core/schema.cpp core/policy.cpp core/keys.cpp core/wire.cpp core/journal.cpp
-   core/workspace.cpp core/protection.cpp core/inventory.cpp core/grant.cpp)
+   core/workspace.cpp core/protection.cpp core/inventory.cpp core/grant.cpp core/identity.cpp)
 target_include_directories(training_core PUBLIC ${TRAINING_INCLUDE_DIR})
 target_link_libraries(training_core PUBLIC training_albireo_shared training_sqlite)
 target_compile_options(training_core PRIVATE ${TRAINING_WARNINGS})
@@ -120,7 +122,7 @@ target_compile_options(training_core PRIVATE ${TRAINING_WARNINGS})
 # Cygnus-M takes several gigabytes of memory to compile; the option leaves it out on a small machine.
 option(ALBIREO_TRAINING_CYGNUS_M "Compile the architecture Cygnus-M into the component" ON)
 add_library(training_round STATIC core/round.cpp core/round_checkpoint.cpp core/model.cpp core/model_cygnus_s.cpp
-   core/model_cygnus_test.cpp core/compute.cpp core/session_runner.cpp)
+   core/model_cygnus_test.cpp core/adapters.cpp core/compute.cpp core/session_runner.cpp)
 if (ALBIREO_TRAINING_CYGNUS_M)
    target_sources(training_round PRIVATE core/model_cygnus_m.cpp)
 else()
@@ -246,7 +248,8 @@ if (WIN32)
    add_executable(albireo-training WIN32 windows/tray.cpp windows/ui_language.cpp
       ${TRAINING_ALBIREO_DIR}/windows/ui.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
    target_link_libraries(albireo-training PRIVATE training_programs comctl32 windowscodecs ole32 oleaut32 shell32
-      uuid advapi32)
+      comdlg32 uuid advapi32)
+   target_compile_options(albireo-training PRIVATE ${TRAINING_WARNINGS})
    if (MINGW)
       target_link_options(albireo-training-service PRIVATE -municode)
       target_link_options(albireo-training PRIVATE -municode)
@@ -266,6 +269,7 @@ if (WIN32)
       ${TRAINING_ALBIREO_DIR}/windows/ui.cpp ${CMAKE_BINARY_DIR}/payload/setup.rc)
    target_link_libraries(albireo-training-setup PRIVATE training_windows training_programs comctl32 windowscodecs
       shell32 ole32 oleaut32 uuid gdi32)
+   target_compile_options(albireo-training-setup PRIVATE ${TRAINING_WARNINGS})
    if (MINGW)
       target_link_options(albireo-training-setup PRIVATE -municode)
    endif()
@@ -314,6 +318,10 @@ if (ALBIREO_TRAINING_TESTS)
    add_executable(test_round tests/test_round.cpp)
    target_link_libraries(test_round PRIVATE training_round)
    target_compile_options(test_round PRIVATE ${TRAINING_WARNINGS})
+
+   add_executable(test_adapters tests/test_adapters.cpp)
+   target_link_libraries(test_adapters PRIVATE training_round)
+   target_compile_options(test_adapters PRIVATE ${TRAINING_WARNINGS})
 
    add_executable(test_model tests/test_model.cpp)
    target_link_libraries(test_model PRIVATE training_round)

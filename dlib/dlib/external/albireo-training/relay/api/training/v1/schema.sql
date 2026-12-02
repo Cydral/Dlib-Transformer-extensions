@@ -18,10 +18,10 @@ CREATE TABLE IF NOT EXISTS tr_installations (
 CREATE TABLE IF NOT EXISTS tr_sessions (
     id CHAR(32) NOT NULL PRIMARY KEY,
     owner CHAR(32) NOT NULL,
-    kind VARCHAR(16) NOT NULL,              -- public or organization
-    lookup CHAR(32) NULL,                   -- the lookup identifier of an organization
-    join_hash CHAR(64) NULL,                -- the hash of the key of admission of an organization
-    description MEDIUMBLOB NOT NULL,        -- signed, sealed for an organization
+    kind VARCHAR(16) NOT NULL,              -- session (public or organization before the infrastructures)
+    lookup CHAR(32) NULL,                   -- the lookup identifier of its infrastructure
+    join_hash CHAR(64) NULL,                -- the hash of the key of its infrastructure, none admitting nobody
+    description MEDIUMBLOB NOT NULL,        -- signed by the identity of its master
     state VARCHAR(8) NOT NULL,              -- open or closed
     created BIGINT NOT NULL,
     closed BIGINT NULL,

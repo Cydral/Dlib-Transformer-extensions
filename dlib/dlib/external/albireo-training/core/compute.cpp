@@ -13,6 +13,8 @@
 #include <dlib/general_hash/murmur_hash3.h>
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
+#include "adapters.h"
+
 #include "dialogue.h"
 #include "schema.h"
 
@@ -24,6 +26,8 @@ namespace training
     {
         // Bounds of what a request may announce; the tokenizer has max_session_tokenizer_bytes of schema.h.
         const long long max_text_bytes = 256ll << 20;
+        // The path of the container of a session of adapters, which the service names.
+        const long long max_container_path_bytes = 4096;
         const long long max_parameters = 1ll << 30;
         const long long max_steps = 1000000;
         const long long max_identifier = 1ll << 53;
@@ -251,13 +255,38 @@ namespace training
 
     remote_trainable::remote_trainable(worker_client& client, const std::string& architecture_id,
         const training_options& options)
+        : remote_trainable(client, architecture_id, nullptr, options)
+    {
+    }
+
+    remote_trainable::remote_trainable(worker_client& client, const adapter_settings& adapters,
+        const training_options& options)
+        : remote_trainable(client, std::string(), &adapters, options)
+    {
+    }
+
+    remote_trainable::remote_trainable(worker_client& client, const std::string& architecture_id,
+        const adapter_settings* adapters, const training_options& options)
         : client_(client)
     {
         std::random_device device;
         seed_ = (static_cast<dlib::uint64>(device()) << 32) ^ device();
         json head = json::object();
         head["type"] = "load";
-        head["architecture"] = architecture_id;
+        if (adapters != nullptr)
+        {
+            json plan = json::object();
+            plan["method"] = adapters->method;
+            plan["rank"] = static_cast<long long>(adapters->rank);
+            plan["alpha"] = adapters->alpha;
+            plan["feed_forward"] = adapters->feed_forward;
+            plan["max_width"] = static_cast<long long>(adapters->max_width);
+            head["adapters"] = plan;
+        }
+        else
+        {
+            head["architecture"] = architecture_id;
+        }
         head["batch"] = static_cast<long long>(options.batch);
         head["learning_rate"] = options.learning_rate;
         head["weight_decay"] = options.weight_decay;
@@ -406,6 +435,9 @@ namespace training
     {
         std::string kind;
         dlib::bpe_tokenizer bpe;
+        // A session of adapters: the container of this computer the master named, and its tokenizer.
+        std::unique_ptr<base_tokenizer> base;
+        std::string base_path;
         // The special tokens of the turns of a dialogue: <question>, <answer>, <text> and </text>.
         int question = -1, answer = -1, text_open = -1, text_close = -1;
         std::vector<std::vector<int>> documents;
@@ -433,6 +465,13 @@ namespace training
             const long long n = request["bytes"].as_int(-1);
             if (n < 1 || n > max_session_tokenizer_bytes)
                 throw schema_error("request.bytes: a tokenizer of a size out of bounds");
+            expected = static_cast<long long>(frames_for(static_cast<size_t>(n)));
+        }
+        else if (type == "tokenizer" && request["kind"].as_string() == "model")
+        {
+            const long long n = request["bytes"].as_int(-1);
+            if (n < 1 || n > max_container_path_bytes)
+                throw schema_error("request.bytes: a path of a size out of bounds");
             expected = static_cast<long long>(frames_for(static_cast<size_t>(n)));
         }
         else if (type == "text")
@@ -500,12 +539,17 @@ namespace training
         state* s = s_.get();
         if (type == "tokenizer")
         {
-            const std::string kind = r.choice("kind", {"bytes", "bpe"});
+            const std::string kind = r.choice("kind", {"bytes", "bpe", "model"});
             long long n = 0;
             if (kind == "bpe")
             {
                 n = r.integer("bytes", 1, max_session_tokenizer_bytes);
                 r.integer("frames", 1, max_session_tokenizer_bytes);
+            }
+            else if (kind == "model")
+            {
+                n = r.integer("bytes", 1, max_container_path_bytes);
+                r.integer("frames", 1, max_container_path_bytes);
             }
             r.done();
             s_.reset(new state());
@@ -553,6 +597,31 @@ namespace training
                 }
                 answer["vocabulary"] = static_cast<long long>(s->bpe.get_vocab_size());
             }
+            else if (kind == "model")
+            {
+                /*
+                    The tokenizer of a container of this computer, which the service found among the models
+                    of Albireo and whose digest it checked: the worker holds it open for the documents to
+                    come, and reads that file and no other.
+                */
+                const std::string path = joined(data);
+                if (path.size() != static_cast<size_t>(n))
+                    return failed("a path of another size than announced");
+                if (path.find('\0') != std::string::npos)
+                    return failed("a path that holds no name");
+                if (!may_compute())
+                    return failed("cancelled");
+                try
+                {
+                    s->base.reset(new base_tokenizer(path));
+                }
+                catch (const std::exception& e)
+                {
+                    return failed(std::string("the model of the session cannot be read: ") + e.what());
+                }
+                s->base_path = path;
+                answer["vocabulary"] = static_cast<long long>(s->base->vocabulary());
+            }
             else
             {
                 answer["vocabulary"] = 256ll;
@@ -575,7 +644,19 @@ namespace training
             if (!may_compute())
                 return failed("cancelled");
             std::vector<int> tokens;
-            if (s->kind == "bytes")
+            if (s->kind == "model")
+            {
+                // The tokenizer of the container of the session, which a document reaches as it reads.
+                try
+                {
+                    tokens = s->base->tokens_of(text);
+                }
+                catch (const std::exception& e)
+                {
+                    return failed(std::string("the document cannot be split: ") + e.what());
+                }
+            }
+            else if (s->kind == "bytes")
             {
                 tokens.reserve(text.size());
                 for (char c : text)
@@ -609,7 +690,20 @@ namespace training
         }
         else if (type == "load")
         {
-            const std::string architecture_id = r.token("architecture", 64);
+            // A session of adapters names no architecture: its plan is that of the container it took up.
+            adapter_settings adapters;
+            const bool low_rank = r.has("adapters");
+            const std::string architecture_id = low_rank ? std::string() : r.token("architecture", 64);
+            if (low_rank)
+            {
+                strict_object a = r.object("adapters");
+                adapters.method = a.choice("method", {"lora", "dora"});
+                adapters.rank = static_cast<long>(a.integer("rank", 1, 256));
+                adapters.alpha = a.number("alpha", 0, 4096, 0);
+                adapters.feed_forward = a.boolean("feed_forward", false);
+                adapters.max_width = static_cast<long>(a.integer("max_width", 0, 1 << 20, 0));
+                a.done();
+            }
             training_options o;
             o.batch = static_cast<long>(r.integer("batch", 1, 4096));
             o.learning_rate = r.number("learning_rate", 1e-9, 1);
@@ -623,17 +717,23 @@ namespace training
                 return unloaded("a load before the tokenizer");
             if (s->model)
                 return failed("a second load");
-            const architecture* a = find_architecture(architecture_id);
-            if (!a)
-                return failed("an architecture this worker does not hold");
-            const long vocabulary = s->kind == "bpe" ? static_cast<long>(s->bpe.get_vocab_size()) : 256;
-            if (vocabulary > a->vocabulary)
-                return failed("a tokenizer of more tokens than the architecture");
+            if (low_rank != (s->kind == "model"))
+                return failed("a plan of adapters without the model of the session, or the opposite");
+            if (!low_rank)
+            {
+                const architecture* a = find_architecture(architecture_id);
+                if (!a)
+                    return failed("an architecture this worker does not hold");
+                const long vocabulary = s->kind == "bpe" ? static_cast<long>(s->bpe.get_vocab_size()) : 256;
+                if (vocabulary > a->vocabulary)
+                    return failed("a tokenizer of more tokens than the architecture");
+            }
             if (!may_compute())
                 return failed("cancelled");
             try
             {
-                s->model = make_trainable(architecture_id, s->documents, o);
+                s->model = low_rank ? make_adapter_trainable(s->base_path, adapters, s->documents, o)
+                                    : make_trainable(architecture_id, s->documents, o);
             }
             catch (const std::exception& e)
             {

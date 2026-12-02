@@ -180,13 +180,11 @@ namespace training
         p.import_pseudonymize = o.boolean("import_pseudonymize", true);
         p.keep_cities = o.boolean("keep_cities", true);
         p.date_shift_days = o.integer("date_shift_days", 7, 3650, 180);
-        p.public_master_local_documents = o.boolean("public_master_local_documents", false);
+        p.local_documents = o.boolean("local_documents", true);
         p.accept_master_data = o.boolean("accept_master_data", true);
         p.master_data_mb = o.integer("master_data_mb", 0, 1 << 24, 4096);
         p.noise_floor = o.number("noise_floor", 0, 100, 0);
         p.max_epsilon = o.number("max_epsilon", 0, 1000, 0);
-        p.public_noise_floor = o.number("public_noise_floor", 0, 100, 1);
-        p.public_max_epsilon = o.number("public_max_epsilon", 0, 1000, 10);
         p.delta = o.number("delta", 1e-12, 1e-2, 1e-6);
         o.done();
         return p;
@@ -206,13 +204,11 @@ namespace training
         o["import_pseudonymize"] = import_pseudonymize;
         o["keep_cities"] = keep_cities;
         o["date_shift_days"] = date_shift_days;
-        o["public_master_local_documents"] = public_master_local_documents;
+        o["local_documents"] = local_documents;
         o["accept_master_data"] = accept_master_data;
         o["master_data_mb"] = master_data_mb;
         o["noise_floor"] = noise_floor;
         o["max_epsilon"] = max_epsilon;
-        o["public_noise_floor"] = public_noise_floor;
-        o["public_max_epsilon"] = public_max_epsilon;
         o["delta"] = delta;
         return o;
     }
@@ -289,11 +285,11 @@ namespace training
         return sha256_hex(to_json().dump());
     }
 
-    effective_policy intersect(const local_policy& local, const master_rules& rules, bool public_master)
+    effective_policy intersect(const local_policy& local, const master_rules& rules)
     {
         effective_policy e;
         e.master_data = rules.master_data;
-        e.local_documents = !rules.master_data && (!public_master || local.public_master_local_documents);
+        e.local_documents = !rules.master_data && local.local_documents;
         if (e.local_documents)
         {
             e.families = rules.families.empty() ? local.families : common(local.families, rules.families);
@@ -332,15 +328,6 @@ namespace training
         else
             e.privacy.max_epsilon = std::max(local.max_epsilon, rules.privacy.max_epsilon);
         e.privacy.delta = std::min(local.delta, rules.privacy.delta);
-        // A public master that the computer lets read its documents gets noise and a budget by
-        // default (decisions D2 and D13).
-        if (public_master && e.local_documents)
-        {
-            e.privacy.noise_multiplier = std::max(e.privacy.noise_multiplier, local.public_noise_floor);
-            if (local.public_max_epsilon > 0)
-                e.privacy.max_epsilon = e.privacy.max_epsilon > 0 ?
-                    std::min(e.privacy.max_epsilon, local.public_max_epsilon) : local.public_max_epsilon;
-        }
         return e;
     }
 

@@ -15,8 +15,8 @@
     operator signed for the installation of the master, "<payload>.<signature>", both in base64url:
     the payload is a JSON object, the signature its ECDSA P-256 signature with SHA-256 (DER) by a key
     whose public half the relay holds (relay/api/training/v1/config.sample.php). A grant names its
-    relay, its installation, the kinds of sessions it allows, the open sessions it bounds, its dates,
-    and its identifier, which a revocation names. A grant is no secret: without the token of its
+    relay, its installation, the open sessions it bounds, its dates, and its identifier, which a
+    revocation names. A grant is no secret: without the token of its
     installation it creates nothing. A computer that only joins sessions needs none.
 */
 
@@ -33,7 +33,6 @@ namespace training
     {
         std::string relay;                    // the name of the relay, the host of its address
         std::string installation;             // the identifier the relay gave the installation, 32 hex digits
-        std::vector<std::string> kinds;       // among public and organization
         long long sessions = 1;               // open sessions of the installation at most, 1 to 64
         long long issued = 0, expires = 0;    // seconds since 1970
         std::string id;                       // 32 hexadecimal digits

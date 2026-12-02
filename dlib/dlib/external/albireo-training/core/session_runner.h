@@ -86,7 +86,6 @@ namespace training
         std::string architecture;
         training_options training;
         subscription_offer offer;
-        std::string proof_key;                 // empty for a public session
         unsigned long seed = 1;
         double poll_seconds = 600;             // between two steps with nothing to do, before the master tells
         double retry_seconds = 60;             // first bound of the backoff after a failure
@@ -157,6 +156,10 @@ namespace training
             long long round = 0;
             std::string digest;                // of the state the student holds
             double epsilon = 0;
+            // The budget of this subscription, from its frozen policy, and the clipping norm of the
+            // session as the student knows it: what the window shows of the privacy of the computer.
+            double epsilon_max = 0;
+            double clip_norm = 0;
             size_t queued = 0;
             std::string last_error;
             double local_loss = std::numeric_limits<double>::quiet_NaN();   // see student_engine::local_loss()
@@ -236,6 +239,8 @@ namespace training
             std::string end_reason;
             long long rounds = 0;              // rounds decided
             size_t members = 0;
+            // The pool of the session, for the window that lists it and revokes one of its members.
+            std::vector<master_engine::member_state> pool;
             std::vector<subscription_request> pending;
             std::vector<round_record> last_rounds;   // the last twenty
             std::string digest;
@@ -246,6 +251,8 @@ namespace training
         status snapshot() const;
         // The state the session reached, for the export of the model.
         std::vector<float> state() const;
+        // The tokenizer of the session, which its export carries beside the parameters.
+        std::string tokenizer() const;
 
     private:
         struct order
@@ -271,6 +278,7 @@ namespace training
         std::vector<order> orders_;
         status status_;
         std::vector<float> state_;
+        std::string tokenizer_;      // of the session, kept beside its state for the export
     };
 }
 }

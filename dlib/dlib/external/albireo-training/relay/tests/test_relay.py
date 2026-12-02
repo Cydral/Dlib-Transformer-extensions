@@ -5,20 +5,20 @@ Checks the rights and the bounds of the relay of Albireo-Training against a runn
     python3 test_relay.py http://127.0.0.1:8099/api/training/v1/ [scratch folder of serve.sh]
 The owner of a session alone deposits in "all" and in the boxes of its members and reads "master";
 a member deposits in "master" and reads "all" and its own box; an installation that takes no part
-reads and writes nothing; a session of an organization admits only the installations that show its
-key of admission, and a key its owner removed joins no more; an installation holds a few keys per
+reads and writes nothing; a session admits only the installations that show the key of its
+infrastructure, and a key its owner removed joins no more; an installation holds a few keys per
 session at a time and a few more over its life, and a few open sessions; a member stores a bounded
 share of a session, given back when its objects go, and members together the quota of a session, its
-owner still writing; members writing at once in sessions of their own all get through; the public
-directory lists the latest session of
-each owner; positions count within each session; tokens are checked, sizes bounded, and a closed
+owner still writing; members writing at once in sessions of their own all get through; the
+directory lists the sessions of an infrastructure under its lookup identifier and nothing without
+one; positions count within each session; tokens are checked, sizes bounded, and a closed
 session takes nothing more while its messages stay readable. A participant learns the room it has
 left; a refusal for lack of room, for the rate or for a busy database gives the pause before a new
 attempt; the owner acknowledges the messages read, deposits several messages at once and members drop
 several objects at once. The object of a member goes to the owner alone; a page of a
 browser, a method or a type of body the programs do not use are refused, and no answer can be framed
 or run. With its scratch folder, the grants of the operator are checked (signature, relay, installation,
-kind, validity, revocation, bound of sessions), a grant revoked or an installation banned closes their
+validity, revocation, bound of sessions), a grant revoked or an installation banned closes their
 sessions, the operator reads the counts of the relay with its token, the installations are bounded, and with
 TRAINING_GRANT_TOOL naming
 the program albireo-training-grant, a grant it issues creates a session. The relay under test runs with the configuration of serve.sh, whose share of
@@ -133,41 +133,57 @@ check(call(None, "GET", "sessions")[0] == 401, "a request without token is refus
 check(call(secrets.token_hex(32), "GET", "sessions")[0] == 401, "an unknown token is refused")
 check(call("A" * 64, "POST", "installations")[0] == 401, "a token in upper case is refused")
 
+# The infrastructure of the test: where its sessions are listed and the key that writes to them, both
+# derived from the fingerprint of its master in the component.
 join_key = secrets.token_bytes(32)
 join_hash = hashlib.sha256(join_key).hexdigest()
 lookup = secrets.token_hex(16)
-check(call(master, "POST", "sessions", {"kind": "organization", "lookup": lookup,
-                                        "description": base64.b64encode(b"x").decode()})[0] == 400,
-      "an organization session needs the hash of its key of admission")
-status, j = call(master, "POST", "sessions", {"kind": "organization", "lookup": lookup, "join": join_hash,
-                                               "description": base64.b64encode(b"sealed description").decode()})
-check(status == 200 and len(j["session"]) == 32, "an organization session is created")
+JOIN = join_key.hex()
+
+
+def body(**extra):
+    b = {"lookup": lookup, "join": join_hash, "description": "eA=="}
+    b.update(extra)
+    return b
+
+
+def joining(key):
+    return {"key_id": key, "join_key": JOIN}
+
+
+check(call(master, "POST", "sessions", {"lookup": lookup, "description": base64.b64encode(b"x").decode()})[0] == 400,
+      "a session needs the hash of the key that writes to it")
+status, j = call(master, "POST", "sessions", body(description=base64.b64encode(b"signed description").decode()))
+check(status == 200 and len(j["session"]) == 32, "a session is created")
 s = j["session"]
-check(call(master, "POST", "sessions", {"kind": "organization", "description": "eA=="})[0] == 400,
-      "an organization session needs its lookup identifier")
-check(call(master, "POST", "sessions", {"kind": "public", "description": ["not", "text"]})[0] == 400,
+check(call(master, "POST", "sessions", {"join": join_hash, "description": "eA=="})[0] == 400,
+      "a session needs the lookup identifier of its infrastructure")
+check(call(master, "POST", "sessions", body(description=["not", "text"]))[0] == 400,
       "a description that is not text is refused")
-check(call(master, "POST", "sessions", {"kind": "secret", "description": "eA=="})[0] == 400, "kinds are closed")
 named = secrets.token_hex(16)
-status, j = call(master, "POST", "sessions", {"kind": "public", "id": named, "description": "eA=="})
+status, j = call(master, "POST", "sessions", body(id=named))
 check(status == 200 and j["session"] == named, "a master names its session")
-check(call(outsider, "POST", "sessions", {"kind": "public", "id": named, "description": "eA=="})[0] == 409,
-      "a name already taken is refused")
-check(call(master, "POST", "sessions", {"kind": "public", "id": named.upper(), "description": "eA=="})[0] == 400 and
-      call(master, "POST", "sessions", {"kind": "public", "id": "../x", "description": "eA=="})[0] == 400,
+check(call(outsider, "POST", "sessions", body(id=named))[0] == 409, "a name already taken is refused")
+check(call(master, "POST", "sessions", body(id=named.upper()))[0] == 400 and
+      call(master, "POST", "sessions", body(id="../x"))[0] == 400,
       "a name outside the form is refused")
 check(call(master, "DELETE", "sessions/%s" % named)[0] == 200, "the named session closes")
 status, j = call(outsider, "GET", "sessions?lookup=" + lookup)
-check(status == 200 and [x["session"] for x in j["sessions"]] == [s], "the lookup identifier finds the session")
+check(status == 200 and s in [x["session"] for x in j["sessions"]], "the lookup identifier finds the session")
 status, j = call(outsider, "GET", "sessions")
-check(status == 200 and all(x["session"] != s for x in j["sessions"]), "an organization session is not public")
+check(status == 200 and j["sessions"] == [], "without a lookup identifier the relay lists nothing")
+status, j = call(outsider, "GET", "sessions?lookup=" + secrets.token_hex(16))
+check(status == 200 and j["sessions"] == [], "another infrastructure lists none of these sessions")
+for extra in call(master, "GET", "sessions?lookup=" + lookup)[1]["sessions"]:
+    if extra["session"] != s:
+        call(master, "DELETE", "sessions/%s" % extra["session"])
 
 key = secrets.token_hex(16)
 check(call(student, "POST", "sessions/%s/members" % s, {"key_id": key})[0] == 403 and
       call(student, "POST", "sessions/%s/members" % s, {"key_id": key, "join_key": secrets.token_hex(32)})[0] == 403,
-      "without the key of admission of the organization nobody joins")
+      "without the key of its infrastructure nobody joins")
 check(call(student, "POST", "sessions/%s/members" % s, {"key_id": key, "join_key": join_key.hex()})[0] == 200,
-      "a student joins with its key and the key of admission")
+      "a student joins with its key and the key of its infrastructure")
 check(call(outsider, "POST", "sessions/%s/members" % s, {"key_id": key, "join_key": join_key.hex()})[0] == 409,
       "another installation cannot take its key")
 check(call(master, "POST", "sessions/%s/members" % s, {"key_id": secrets.token_hex(16), "join_key": join_key.hex()})[0]
@@ -220,21 +236,18 @@ check(call(student, "PUT", "sessions/%s/objects/%s/chunks/512" % (s, secrets.tok
 
 # Positions count within each session.
 other = installation()
-status, j = call(other, "POST", "sessions", {"kind": "public", "description": "eA=="})
+status, j = call(other, "POST", "sessions", body())
 p = j["session"]
 first = call(other, "POST", "sessions/%s/boxes/all" % p, b"one", True)[1]["position"]
 second = call(other, "POST", "sessions/%s/boxes/all" % p, b"two", True)[1]["position"]
 check(first == 1 and second == 2, "positions count within each session")
 
 # A few keys per installation and a few open sessions per installation.
-taken = [call(student, "POST", "sessions/%s/members" % p, {"key_id": secrets.token_hex(16)})[0] for _ in range(5)]
+taken = [call(student, "POST", "sessions/%s/members" % p, joining(secrets.token_hex(16)))[0] for _ in range(5)]
 check(taken[:4] == [200] * 4 and taken[4] == 409, "an installation holds four keys of a session at most")
-opened = [call(other, "POST", "sessions", {"kind": "public", "description": "eA=="}) for _ in range(8)]
+opened = [call(other, "POST", "sessions", body()) for _ in range(8)]
 check([o[0] for o in opened[:7]] == [200] * 7 and opened[7][0] == 409,
       "an installation holds eight open sessions at most, a limit that waiting does not lift")
-status, j = call(outsider, "GET", "sessions")
-mine = [x["session"] for x in j["sessions"] if x["session"] in [p] + [o[1]["session"] for o in opened[:7]]]
-check(status == 200 and len(mine) == 1, "the directory lists one session of each owner, its latest")
 for o in opened[:7]:
     call(other, "DELETE", "sessions/%s" % o[1]["session"])
 
@@ -244,7 +257,7 @@ used = 0
 refused = None
 for round_ in range(5):
     keys = [secrets.token_hex(16) for _ in range(4)]
-    codes = [call(cycler, "POST", "sessions/%s/members" % p, {"key_id": k})[0] for k in keys]
+    codes = [call(cycler, "POST", "sessions/%s/members" % p, joining(k))[0] for k in keys]
     used += codes.count(200)
     if 403 in codes:
         refused = used
@@ -257,7 +270,7 @@ check(refused == 16, "an installation joins a session with sixteen keys over its
 # nothing else of the session.
 removed = installation()
 removed_key = secrets.token_hex(16)
-call(removed, "POST", "sessions/%s/members" % p, {"key_id": removed_key})
+call(removed, "POST", "sessions/%s/members" % p, joining(removed_key))
 call(removed, "POST", "sessions/%s/boxes/master" % p, b"request", True)
 excluded_at = call(other, "POST", "sessions/%s/boxes/s.%s" % (p, removed_key), b"exclusion", True)[1]["position"]
 check(call(other, "DELETE", "sessions/%s/members/%s" % (p, removed_key))[0] == 200, "the owner removes a key")
@@ -268,14 +281,14 @@ check(call(removed, "DELETE", "sessions/%s/boxes/s.%s?through=%d" % (p, removed_
       "and removes it once read")
 check(call(removed, "GET", "sessions/%s/boxes/all?after=0" % p)[0] == 403 and
       call(removed, "POST", "sessions/%s/boxes/master" % p, b"more", True)[0] == 403 and
-      call(removed, "POST", "sessions/%s/members" % p, {"key_id": removed_key})[0] == 403,
+      call(removed, "POST", "sessions/%s/members" % p, joining(removed_key))[0] == 403,
       "a key removed reads nothing else, writes nothing and joins no more")
 check(call(outsider, "GET", "sessions/%s/boxes/s.%s?after=0" % (p, removed_key))[0] == 403,
       "the box of a key removed stays closed to the other installations")
 
 # A member stores at most its share of a session, given back when its objects go.
 member = installation()
-call(member, "POST", "sessions/%s/members" % p, {"key_id": secrets.token_hex(16)})
+call(member, "POST", "sessions/%s/members" % p, joining(secrets.token_hex(16)))
 big = secrets.token_hex(16)
 chunk = b"z" * (8 << 20)
 codes = [call(member, "PUT", "sessions/%s/objects/%s/chunks/%d" % (p, big, n), chunk, True)[0] for n in range(9)]
@@ -291,13 +304,13 @@ call(other, "DELETE", "sessions/%s" % p)
 # Members together store at most the quota of a session, the bytes of its owner apart: members that fill
 # it leave its owner able to write, and what the owner drops gives the room back.
 owner = installation()
-q = call(owner, "POST", "sessions", {"kind": "public", "description": "eA=="})[1]["session"]
+q = call(owner, "POST", "sessions", body())[1]["session"]
 fillers = [installation() for _ in range(3)]
 objects = [secrets.token_hex(16) for _ in fillers]
 filler_keys = [secrets.token_hex(16) for _ in fillers]
 refused = []
 for f, o, k in zip(fillers, objects, filler_keys):
-    call(f, "POST", "sessions/%s/members" % q, {"key_id": k})
+    call(f, "POST", "sessions/%s/members" % q, joining(k))
     for n in range(7):
         status = call(f, "PUT", "sessions/%s/objects/%s/chunks/%d" % (q, o, n), chunk, True)
         if status[0] != 200:
@@ -312,7 +325,7 @@ check(call(fillers[2], "PUT", "sessions/%s/objects/%s/chunks/0" % (q, secrets.to
 # Members that fill the session with messages, one of them then removed by the owner: what it stored goes
 # with it.
 writer = installation()
-call(writer, "POST", "sessions/%s/members" % q, {"key_id": secrets.token_hex(16)})
+call(writer, "POST", "sessions/%s/members" % q, joining(secrets.token_hex(16)))
 for f in fillers:
     for _ in range(400):
         if call(f, "POST", "sessions/%s/boxes/master" % q, b"w" * (1 << 19), True)[0] != 200:
@@ -326,7 +339,7 @@ call(owner, "DELETE", "sessions/%s" % q)
 # Members that join and write for the first time at once, each in a session of its own, all get through: a
 # transaction that a deadlock of the database rolls back runs again.
 owners = [installation() for _ in range(12)]
-spread = [call(o, "POST", "sessions", {"kind": "public", "description": "eA=="})[1]["session"] for o in owners]
+spread = [call(o, "POST", "sessions", body())[1]["session"] for o in owners]
 failed = []
 for round_ in range(5):
     newcomers = [installation() for _ in owners]
@@ -334,7 +347,7 @@ for round_ in range(5):
 
     def first_writes(i):
         barrier.wait()
-        codes = (call(newcomers[i], "POST", "sessions/%s/members" % spread[i], {"key_id": secrets.token_hex(16)})[0],
+        codes = (call(newcomers[i], "POST", "sessions/%s/members" % spread[i], joining(secrets.token_hex(16)))[0],
                  call(newcomers[i], "POST", "sessions/%s/boxes/master" % spread[i], b"m" * 100, True)[0],
                  call(newcomers[i], "PUT", "sessions/%s/objects/%s/chunks/0" % (spread[i], secrets.token_hex(16)),
                       b"c" * 5000, True)[0])
@@ -352,9 +365,9 @@ for o, q in zip(owners, spread):
 
 # The room a participant has left, the acknowledgments and the batches of a master.
 space_owner, space_member, space_outsider = installation(), installation(), installation()
-sp = call(space_owner, "POST", "sessions", {"kind": "public", "description": "eA=="})[1]["session"]
+sp = call(space_owner, "POST", "sessions", body())[1]["session"]
 space_key = secrets.token_hex(16)
-call(space_member, "POST", "sessions/%s/members" % sp, {"key_id": space_key})
+call(space_member, "POST", "sessions/%s/members" % sp, joining(space_key))
 status, room = call(space_member, "GET", "sessions/%s/space" % sp)
 check(status == 200 and room["objects"] == 64 << 20 and room["messages"] <= 64 << 20 and
       room["member_limit"] == 64 << 20 and room["members"] == 150 << 20, "a member learns the room of its share")
@@ -424,7 +437,7 @@ if WORK:
               call(space_member, "GET", "sessions/%s/space" % sp)[1]["messages"] == 0,
               "a member keeps a few MiB of messages in the rows of a session, its owner more")
         override({"members_per_session": 0})
-        status, j = call(outsider, "POST", "sessions/%s/members" % sp, {"key_id": secrets.token_hex(16)})
+        status, j = call(outsider, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))
         check(status == 507 and j.get("error") == "members" and last_headers.get("Retry-After") == "120",
               "a session that holds its members gives the pause before a new attempt")
         override({"max_database_bytes": 1, "database_owner_margin": 1 << 40})
@@ -441,7 +454,7 @@ if WORK:
               call(space_member, "GET", "sessions/%s/space" % sp)[1]["objects"] == 0,
               "the storage folder keeps its reserve of free space")
         override({"directory_bytes": 1})
-        status, j = call(space_outsider, "GET", "sessions")
+        status, j = call(space_outsider, "GET", "sessions?lookup=" + lookup)
         check(status == 200 and j["sessions"] and
               all(x["description"] == "" and x["bytes"] > 0 for x in j["sessions"]),
               "beyond the bound of an answer, the directory gives the size of each description")
@@ -457,7 +470,7 @@ if WORK:
 # The objects of a member go to the owner and back to their uploader: members share nothing through them.
 other_member = installation()
 other_key = secrets.token_hex(16)
-call(other_member, "POST", "sessions/%s/members" % sp, {"key_id": other_key})
+call(other_member, "POST", "sessions/%s/members" % sp, joining(other_key))
 private = secrets.token_hex(16)
 check(call(space_member, "PUT", "sessions/%s/objects/%s/chunks/0" % (sp, private), b"p" * 100, True)[0] == 200,
       "a member uploads an object for the owner")
@@ -495,10 +508,9 @@ def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def grant_for(installation_id, kinds=("public", "organization"), sessions=4, relay="127.0.0.1", issued=None,
-              expires=None, grant_id=None, key=None):
+def grant_for(installation_id, sessions=4, relay="127.0.0.1", issued=None, expires=None, grant_id=None, key=None):
     issued = int(time.time()) if issued is None else issued
-    payload = json.dumps({"version": 1, "relay": relay, "installation": installation_id, "kinds": list(kinds),
+    payload = json.dumps({"version": 1, "relay": relay, "installation": installation_id,
                           "sessions": sessions, "issued": issued,
                           "expires": issued + 86400 if expires is None else expires,
                           "id": grant_id or secrets.token_hex(16), "name": "test"}).encode()
@@ -513,7 +525,7 @@ if WORK:
         owner_token = secrets.token_hex(32)
         status, j = call(owner_token, "POST", "installations")
         me = j["installation"]
-        public = {"kind": "public", "description": "eA=="}
+        public = body()
         status, j = call(owner_token, "POST", "sessions", public)
         check(status == 403 and j.get("error") == "grant", "a session is created with a grant of the operator alone")
         stranger = os.path.join(WORK, "stranger.pem")
@@ -522,7 +534,6 @@ if WORK:
             grant_for(me, key=stranger),
             grant_for(me, relay="relay.example"),
             grant_for(secrets.token_hex(16)),
-            grant_for(me, kinds=("organization",)),
             grant_for(me, issued=int(time.time()) - 3 * 86400, expires=int(time.time()) - 86400),
             grant_for(me, issued=int(time.time()), expires=int(time.time()) + 500 * 86400),
             grant_for(me) + "x",
@@ -530,7 +541,7 @@ if WORK:
         ]
         codes = [call(owner_token, "POST", "sessions", dict(public, grant=g)) for g in refused]
         check(all(c[0] == 403 and c[1].get("error") == "grant" for c in codes),
-              "a grant of another key, relay, installation or kind, expired, too long or altered is refused")
+              "a grant of another key, relay or installation, expired, too long or altered is refused")
         granted_id = secrets.token_hex(16)
         g = grant_for(me, sessions=2, grant_id=granted_id)
         status, j = call(owner_token, "POST", "sessions", dict(public, grant=g))
@@ -544,28 +555,28 @@ if WORK:
         if tool:
             call(owner_token, "DELETE", "sessions/%s" % second)
             issued = subprocess.run([tool, "issue", os.path.join(WORK, "authority.pem"), me, "127.0.0.1",
-                                     "--kinds", "public", "--days", "1", "--name", "test"],
+                                     "--days", "1", "--name", "test"],
                                     capture_output=True, check=True, text=True).stdout.strip()
             status, j = call(owner_token, "POST", "sessions", dict(public, grant=issued))
             check(status == 200, "a grant that albireo-training-grant issues creates a session")
             second = j.get("session", second)
         joiner = installation()
-        call(joiner, "POST", "sessions/%s/members" % first, {"key_id": secrets.token_hex(16)})
+        call(joiner, "POST", "sessions/%s/members" % first, joining(secrets.token_hex(16)))
         override({"require_grant": True, "revoked_grants": [granted_id]})
         status, j = call(joiner, "GET", "sessions/%s" % first)
         check(status == 200 and j["state"] == "closed" and
               call(joiner, "POST", "sessions/%s/boxes/master" % first, b"x", True)[0] == 410,
               "a grant revoked closes its session at its next request, whatever the route")
-        check(all(x["session"] != first for x in call(joiner, "GET", "sessions")[1]["sessions"]),
+        check(all(x["session"] != first for x in call(joiner, "GET", "sessions?lookup=" + lookup)[1]["sessions"]),
               "and the directory shows it no more")
         check(call(owner_token, "POST", "sessions", dict(public, grant=g))[1].get("error") == "grant",
               "a grant revoked creates nothing more")
         override({"require_grant": True, "banned_installations": [me]})
-        status, j = call(owner_token, "GET", "sessions")
+        status, j = call(owner_token, "GET", "sessions?lookup=" + lookup)
         check(status == 403 and j.get("error") == "banned", "an installation banned is refused")
         if second:
             check(call(joiner, "GET", "sessions/%s/space" % second)[0] in (403, 410) and
-                  call(joiner, "POST", "sessions/%s/members" % second, {"key_id": secrets.token_hex(16)})[0] == 410,
+                  call(joiner, "POST", "sessions/%s/members" % second, joining(secrets.token_hex(16)))[0] == 410,
                   "and its sessions close")
         operator = secrets.token_hex(32)
         override({"operator_token_hash": hashlib.sha256(operator.encode()).hexdigest()})
@@ -634,7 +645,7 @@ if WORK:
             # keys stay counted against its identifier.
             left = installation()
             left_key = secrets.token_hex(16)
-            call(left, "POST", "sessions/%s/members" % sp, {"key_id": left_key})
+            call(left, "POST", "sessions/%s/members" % sp, joining(left_key))
             call(left, "DELETE", "sessions/%s/members/%s" % (sp, left_key))
             sql("UPDATE tr_installations SET last_seen = 1 WHERE id = '%s'" % derived(left))
             count = int(sql("SELECT COUNT(*) FROM tr_installations"))

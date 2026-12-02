@@ -11,12 +11,12 @@
                                          elevated requests of the roles and of the settings, a JSON
                                          array that the window writes in the pipe it named, which
                                          SYSTEM and the elevated administrators alone open, once it
-                                         checked that the client is the copy it started: the key of
-                                         an organization and the grant of an operator never reach
-                                         a command line. The copy shows what the requests do and
-                                         sends them once the administrator confirms, then shows
-                                         their answers (the key of an organization copied to the
-                                         clipboard, kept out of its history and of its cloud)
+                                         checked that the client is the copy it started: the grant
+                                         of an operator never reaches a command line. The copy
+                                         shows what the requests do and sends them once the
+                                         administrator confirms, then shows their answers (the
+                                         fingerprint of the master copied to the clipboard, kept
+                                         out of its history and of its cloud)
     The agent reports to the service, every 500 ms, the age of the last input of the session
     (GetLastInputInfo) and whether a program runs in full screen or a presentation is shown
     (SHQueryUserNotificationState). Closing the icon ends the agent: the service then counts the
@@ -24,15 +24,17 @@
     The window shows the tabs State, Workspace, Resources, Master, Student, Observation and Settings in
     the language of Windows among English, French, German, Italian and Spanish, refreshed every second
     while it is visible, a text being replaced only when it changes. The tabs of the roles carry the
-    fields and the buttons of their requests: create a session, accept its requests, give the key of
-    its organization, dissolve it, export its model and purge it; join a session by the key of its
-    organization, leave it, take an inventory; the address of the relay and the grant of its operator.
+    fields and the buttons of their requests: create a session, accept its requests, copy the fingerprint
+    of the master, dissolve the session, export its model and purge it; join the session of the master,
+    leave it, take an inventory; the address of the relay, the grant of its operator and the identity of
+    the master this computer leads or follows.
 */
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -74,8 +76,10 @@ namespace
     const UINT open_message = WM_APP + 2;
     const wchar_t* const tray_class = L"AlbireoTrainingTray";
     const UINT_PTR refresh_timer = 1;
+    // The moving parts of the page of observation, while that page is the one shown.
+    const UINT_PTR motion_timer = 2;
     enum { id_open = 100, id_quit, id_tab, id_text, id_enable, id_disable, id_selftest,
-           id_field0 = 200, id_action0 = 300 };
+           id_field0 = 200, id_action0 = 300, id_pick0 = 400 };
     enum { tab_state, tab_workspace, tab_resources, tab_data, tab_master, tab_student, tab_observation, tab_settings,
            tab_count };
 
@@ -161,8 +165,8 @@ namespace
             {"role_master", {"Master", "Ma\xC3\xAEtre", "Meister", "Maestro", "Maestro"}},
             {"role_student", {"Student", "\xC3\x89l\xC3\xA8ve", "Sch\xC3\xBCler", "Allievo", "Alumno"}},
             {"field_session", {"Session", "Session", "Sitzung", "Sessione", "Sesi\xC3\xB3n"}},
-            {"field_visibility", {"Visibility", "Visibilit\xC3\xA9", "Sichtbarkeit", "Visibilit\xC3\xA0",
-                               "Visibilidad"}},
+            {"field_identity", {"Identity", "Identit\xC3\xA9", "Identit\xC3\xA4t", "Identit\xC3\xA0",
+                                "Identidad"}},
             {"field_objective", {"Objective", "Objectif", "Ziel", "Obiettivo", "Objetivo"}},
             {"field_iteration", {"Iteration", "It\xC3\xA9ration", "Iteration", "Iterazione", "Iteraci\xC3\xB3n"}},
             {"field_students", {"Students", "\xC3\x89l\xC3\xA8ves", "Sch\xC3\xBCler", "Allievi", "Alumnos"}},
@@ -273,9 +277,6 @@ namespace
             {"min_students", {"Students per iteration", "\xC3\x89l\xC3\xA8ves par it\xC3\xA9ration",
                               "Sch\xC3\xBCler pro Iteration", "Studenti per iterazione",
                               "Alumnos por iteraci\xC3\xB3n"}},
-            {"organization_key", {"Key of the organization", "Cl\xC3\xA9 de l'organisation",
-                                  "Schl\xC3\xBCssel der Organisation", "Chiave dell'organizzazione",
-                                  "Clave de la organizaci\xC3\xB3n"}},
             {"relay_url", {"Address of the relay", "Adresse du relais", "Adresse des Relais", "Indirizzo del relay",
                            "Direcci\xC3\xB3n del relevo"}},
             {"grant", {"Grant of the operator", "Autorisation de l'op\xC3\xA9rateur", "Berechtigung des Betreibers",
@@ -284,8 +285,8 @@ namespace
                         "Crear la sesi\xC3\xB3n"}},
             {"accept", {"Accept the requests", "Accepter les demandes", "Anfragen annehmen", "Accetta le richieste",
                         "Aceptar las solicitudes"}},
-            {"show_key", {"Copy the key", "Copier la cl\xC3\xA9", "Schl\xC3\xBCssel kopieren", "Copia la chiave",
-                          "Copiar la clave"}},
+            {"show_key", {"Copy the fingerprint", "Copier l'empreinte", "Fingerabdruck kopieren",
+                          "Copia l'impronta", "Copiar la huella"}},
             {"dissolve", {"Dissolve", "Dissoudre", "Aufl\xC3\xB6sen", "Sciogli", "Disolver"}},
             {"export", {"Export the model", "Exporter le mod\xC3\xA8le", "Modell exportieren", "Esporta il modello",
                         "Exportar el modelo"}},
@@ -295,16 +296,13 @@ namespace
             {"inventory", {"Take an inventory", "Faire l'inventaire", "Inventur starten", "Fai l'inventario",
                            "Hacer el inventario"}},
             {"save", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
-            {"key_copied", {"The key of the organization is in the clipboard; give it to the students of the "
-                            "session.",
-                            "La cl\xC3\xA9 de l'organisation est dans le presse-papiers ; donnez-la aux "
-                            "\xC3\xA9l\xC3\xA8ves de la session.",
-                            "Der Schl\xC3\xBCssel der Organisation ist in der Zwischenablage; geben Sie ihn den "
-                            "Sch\xC3\xBClern.",
-                            "La chiave dell'organizzazione \xC3\xA8 negli appunti; datela agli studenti della "
-                            "sessione.",
-                            "La clave de la organizaci\xC3\xB3n est\xC3\xA1 en el portapapeles; d\xC3\xA9sela a los "
-                            "alumnos."}},
+            {"key_copied", {"The fingerprint of the master is in the clipboard: it is what each student pins.",
+                            "L'empreinte du ma\xC3\xAEtre est dans le presse-papiers : chaque \xC3\xA9l\xC3\xA8ve "
+                            "l'\xC3\xA9pingle.",
+                            "Der Fingerabdruck des Meisters ist in der Zwischenablage: jeder Sch\xC3\xBCler heftet "
+                            "ihn an.",
+                            "L'impronta del maestro \xC3\xA8 negli appunti: ogni studente la fissa.",
+                            "La huella del maestro est\xC3\xA1 en el portapapeles: cada alumno la fija."}},
             {"done", {"Done.", "Fait.", "Erledigt.", "Fatto.", "Hecho."}},
             {"confirm", {"Albireo-Training will do the following as an administrator:",
                          "Albireo-Training va effectuer en administrateur :",
@@ -321,9 +319,10 @@ namespace
                         "fictives.", "Antworten Sie ja oder nein f\xC3\xBCr die fiktiven Werte.",
                         "Rispondete s\xC3\xAC o no per i valori fittizi.",
                         "Responda s\xC3\xAD o no para los valores ficticios."}},
-            {"key_not_copied", {"The key could not be copied; here it is:", "La cl\xC3\xA9 n'a pas pu \xC3\xAA"
-                                "tre copi\xC3\xA9" "e ; la voici :", "Der Schl\xC3\xBCssel konnte nicht kopiert "
-                                "werden:", "Impossibile copiare la chiave:", "No se pudo copiar la clave:"}},
+            {"key_not_copied", {"The fingerprint could not be copied; here it is:",
+                                "L'empreinte n'a pas pu \xC3\xAAtre copi\xC3\xA9" "e ; la voici :",
+                                "Der Fingerabdruck konnte nicht kopiert werden:",
+                                "Impossibile copiare l'impronta:", "No se pudo copiar la huella:"}},
             {"policy_changed", {"The policy changed since the window read it: check the fields, then save again.",
                                 "La politique a chang\xC3\xA9 depuis sa lecture par la fen\xC3\xAAtre : "
                                 "v\xC3\xA9rifiez les champs, puis enregistrez de nouveau.",
@@ -337,11 +336,6 @@ namespace
                               "Architektur (cygnus-test, -s, -m)",
                               "Architettura (cygnus-test, -s, -m)",
                               "Arquitectura (cygnus-test, -s, -m)"}},
-            {"visibility", {"Visibility (organization, public)",
-                            "Visibilit\xC3\xA9 (organization, public)",
-                            "Sichtbarkeit (organization, public)",
-                            "Visibilit\xC3\xA0 (organization, public)",
-                            "Visibilidad (organization, public)"}},
             {"objective", {"Objective (foundation, distillation)",
                            "Objectif (foundation, distillation)",
                            "Ziel (foundation, distillation)",
@@ -411,16 +405,16 @@ namespace
                             "Geben Sie mindestens einen Lehrer mit seiner Kennung unter den Modellen von Albireo an.",
                             "Indicate almeno un insegnante con il suo identificativo tra i modelli di Albireo.",
                             "Indique al menos un profesor por su identificador entre los modelos de Albireo."}},
-            {"bad_choice", {"Check the fields: visibility is organization or public, objective foundation or "
-                            "distillation, and the weights of the teachers are numbers.",
-                            "V\xC3\xA9rifiez les champs : la visibilit\xC3\xA9 vaut organization ou public, "
-                            "l'objectif foundation ou distillation, et les poids des enseignants sont des nombres.",
-                            "Pr\xC3\xBC" "fen Sie die Felder: Sichtbarkeit organization oder public, Ziel foundation "
-                            "oder distillation, Gewichte der Lehrer als Zahlen.",
-                            "Controllate i campi: visibilit\xC3\xA0 organization o public, obiettivo foundation o "
-                            "distillation, pesi degli insegnanti numerici.",
-                            "Revise los campos: visibilidad organization o public, objetivo foundation o "
-                            "distillation, y los pesos de los profesores son n\xC3\xBAmeros."}},
+            {"bad_choice", {"Check the fields: the objective is foundation, distillation or fine_tuning, and the "
+                            "weights of the teachers are numbers.",
+                            "V\xC3\xA9rifiez les champs : l'objectif vaut foundation, distillation ou fine_tuning, "
+                            "et les poids des enseignants sont des nombres.",
+                            "Pr\xC3\xBC" "fen Sie die Felder: Ziel foundation, distillation oder fine_tuning, "
+                            "Gewichte der Lehrer als Zahlen.",
+                            "Controllate i campi: obiettivo foundation, distillation o fine_tuning, pesi degli "
+                            "insegnanti numerici.",
+                            "Revise los campos: objetivo foundation, distillation o fine_tuning, y los pesos de los "
+                            "profesores son n\xC3\xBAmeros."}},
             {"generation", {"Dialogues of the distillation",
                             "Dialogues de la distillation",
                             "Dialoge der Destillation",
@@ -470,6 +464,221 @@ namespace
                         "Das Abonnement beh\xC3\xA4lt die Richtlinie seines Beitritts bis zu seinem Ende.",
                         "L'abbonamento mantiene la politica della sua adesione fino alla fine.",
                         "La suscripci\xC3\xB3n conserva la pol\xC3\xADtica de su adhesi\xC3\xB3n hasta su fin."}},
+            {"group_documents", {"Documents read", "Documents lus", "Gelesene Dokumente", "Documenti letti",
+                                 "Documentos le\xC3\xAD" "dos"}},
+            {"group_fictive", {"Fictive values", "Valeurs fictives", "Fiktive Werte", "Valori fittizi",
+                               "Valores ficticios"}},
+            {"group_session", {"The session", "La session", "Die Sitzung", "La sessione", "La sesi\xC3\xB3n"}},
+            {"group_rounds", {"The rounds", "Les tours", "Die Runden", "I turni", "Los turnos"}},
+            {"group_distillation", {"The distillation", "La distillation", "Die Destillation", "La distillazione",
+                                    "La destilaci\xC3\xB3n"}},
+            {"group_join", {"Joining a session", "Rejoindre une session", "Einer Sitzung beitreten",
+                            "Aderire a una sessione", "Unirse a una sesi\xC3\xB3n"}},
+            {"group_identity", {"The master of this infrastructure", "Le ma\xC3\xAEtre de cette infrastructure",
+                "Der Meister dieser Infrastruktur", "Il maestro di questa infrastruttura",
+                "El maestro de esta infraestructura"}},
+            {"master_fingerprint", {"Fingerprint of its identity", "Empreinte de son identit\xC3\xA9",
+                "Fingerabdruck seiner Identit\xC3\xA4t", "Impronta della sua identit\xC3\xA0",
+                "Huella de su identidad"}},
+            {"lead", {"Lead this infrastructure", "Diriger cette infrastructure",
+                "Diese Infrastruktur leiten", "Dirigere questa infrastruttura",
+                "Dirigir esta infraestructura"}},
+            {"follow", {"Follow this master", "Suivre ce ma\xC3\xAEtre", "Diesem Meister folgen",
+                "Seguire questo maestro", "Seguir a este maestro"}},
+            {"lead_warning", {"This computer becomes the master of the infrastructure. The identity it draws "
+                "stays on it, and its fingerprint is what the other computers pin. It is drawn once.",
+                "Cet ordinateur devient le ma\xC3\xAEtre de l'infrastructure. L'identit\xC3\xA9 qu'il tire y "
+                "reste, et son empreinte est ce que les autres ordinateurs \xC3\xA9pinglent. Elle est tir\xC3\xA9" "e "
+                "une seule fois.",
+                "Dieser Computer wird der Meister der Infrastruktur. Die gezogene Identit\xC3\xA4t bleibt auf "
+                "ihm, und ihr Fingerabdruck ist das, was die anderen Computer anheften. Sie wird einmal gezogen.",
+                "Questo computer diventa il maestro dell'infrastruttura. L'identit\xC3\xA0 che estrae resta su "
+                "di esso, e la sua impronta \xC3\xA8 ci\xC3\xB2 che gli altri computer fissano. \xC3\x88 estratta "
+                "una sola volta.",
+                "Este ordenador se convierte en el maestro de la infraestructura. La identidad que extrae "
+                "permanece en \xC3\xA9l, y su huella es lo que los dem\xC3\xA1s ordenadores fijan. Se extrae una "
+                "sola vez."}},
+            {"fingerprint_form", {"A fingerprint holds 64 hexadecimal digits.",
+                "Une empreinte compte 64 chiffres hexad\xC3\xA9" "cimaux.",
+                "Ein Fingerabdruck umfasst 64 hexadezimale Zeichen.",
+                "Un'impronta conta 64 cifre esadecimali.",
+                "Una huella tiene 64 cifras hexadecimales."}},
+            {"group_relay", {"The relay", "Le relais", "Das Relais", "Il rel\xC3\xA8", "El rel\xC3\xA9"}},
+            {"choose", {"Choose", "Choisir", "W\xC3\xA4hlen", "Scegli", "Elegir"}},
+            {"unsaved", {"changed, not saved", "modifi\xC3\xA9" "e, non enregistr\xC3\xA9" "e",
+                         "ge\xC3\xA4ndert, nicht gespeichert", "modificata, non salvata", "modificada, sin guardar"}},
+            {"unit_mb", {"MB", "Mo", "MB", "MB", "MB"}},
+            {"unit_rounds", {"rounds", "tours", "Runden", "turni", "turnos"}},
+            {"unit_minutes", {"minutes", "minutes", "Minuten", "minuti", "minutos"}},
+            {"unit_students", {"students", "\xC3\xA9l\xC3\xA8ves", "Sch\xC3\xBCler", "allievi", "alumnos"}},
+            {"unit_dialogues", {"dialogues", "dialogues", "Dialoge", "dialoghi", "di\xC3\xA1logos"}},
+            {"included_folders_hint", {"Empty: the document folders of the account.",
+                                       "Vide : les dossiers de documents du compte.",
+                                       "Leer: die Dokumentordner des Kontos.",
+                                       "Vuoto: le cartelle dei documenti dell'account.",
+                                       "Vac\xC3\xADo: las carpetas de documentos de la cuenta."}},
+            {"excluded_folders_hint", {"Never walked, even under a folder that is read.",
+                                       "Jamais parcourus, m\xC3\xAAme sous un dossier lu.",
+                                       "Nie durchlaufen, auch unter einem gelesenen Ordner.",
+                                       "Mai percorse, nemmeno sotto una cartella letta.",
+                                       "Nunca recorridas, ni siquiera bajo una carpeta le\xC3\xAD" "da."}},
+            {"max_file_mb_hint", {"Beyond this size a document is left out.",
+                                  "Au-del\xC3\xA0 de cette taille, un document est \xC3\xA9" "cart\xC3\xA9.",
+                                  "\xC3\x9C" "ber dieser Gr\xC3\xB6\xC3\x9F" "e bleibt ein Dokument "
+                                  "drau\xC3\x9F" "en.",
+                                  "Oltre questa dimensione un documento \xC3\xA8 lasciato da parte.",
+                                  "Por encima de este tama\xC3\xB1o, un documento queda fuera."}},
+            {"pseudonymize_hint", {"Pseudalis writes fictive values before anything leaves this computer.",
+                                   "Pseudalis \xC3\xA9" "crit des valeurs fictives avant que rien ne quitte cet "
+                                   "ordinateur.",
+                                   "Pseudalis schreibt fiktive Werte, bevor etwas diesen Rechner verl\xC3\xA4sst.",
+                                   "Pseudalis scrive valori fittizi prima che qualcosa lasci questo computer.",
+                                   "Pseudalis escribe valores ficticios antes de que nada salga de este ordenador."}},
+            {"import_folder_hint", {"Follows a rule of its own, apart from the walk of the computer.",
+                                    "Suit sa propre r\xC3\xA8gle, \xC3\xA0 part du parcours de l'ordinateur.",
+                                    "Folgt einer eigenen Regel, abseits des Durchlaufs des Rechners.",
+                                    "Segue una regola propria, a parte il percorso del computer.",
+                                    "Sigue una regla propia, aparte del recorrido del ordenador."}},
+            {"import_pseudonymize_hint", {"The documents of that folder are written with fictive values too.",
+                                          "Les documents de ce dossier sont eux aussi \xC3\xA9" "crits en valeurs "
+                                          "fictives.",
+                                          "Die Dokumente dieses Ordners werden ebenfalls mit fiktiven Werten "
+                                          "geschrieben.",
+                                          "Anche i documenti di quella cartella sono scritti con valori fittizi.",
+                                          "Los documentos de esa carpeta tambi\xC3\xA9n se escriben con valores "
+                                          "ficticios."}},
+            {"title_hint", {"The name the students read in the directory.",
+                            "Le nom que les \xC3\xA9l\xC3\xA8ves lisent dans l'annuaire.",
+                            "Der Name, den die Sch\xC3\xBCler im Verzeichnis lesen.",
+                            "Il nome che gli allievi leggono nell'elenco.",
+                            "El nombre que los alumnos leen en el directorio."}},
+            {"architecture_hint", {"The form of the model the session trains.",
+                                   "La forme du mod\xC3\xA8le que la session entra\xC3\xAEne.",
+                                   "Die Form des Modells, das die Sitzung trainiert.",
+                                   "La forma del modello che la sessione addestra.",
+                                   "La forma del modelo que la sesi\xC3\xB3n entrena."}},
+            {"objective_hint", {"A foundation learns from texts, a distillation from a teacher.",
+                                "Une fondation apprend de textes, une distillation d'un enseignant.",
+                                "Eine Grundlage lernt aus Texten, eine Destillation von einem Lehrer.",
+                                "Una fondazione impara dai testi, una distillazione da un insegnante.",
+                                "Una fundaci\xC3\xB3n aprende de textos, una destilaci\xC3\xB3n de un maestro."}},
+            {"rounds_hint", {"The session closes once they are done.", "La session se ferme une fois faits.",
+                             "Die Sitzung schlie\xC3\x9Ft, sobald sie getan sind.",
+                             "La sessione si chiude una volta fatti.", "La sesi\xC3\xB3n se cierra una vez hechos."}},
+            {"round_minutes_hint", {"What a round leaves to the students that joined it.",
+                                    "Ce qu'un tour laisse aux \xC3\xA9l\xC3\xA8ves qui l'ont rejoint.",
+                                    "Was eine Runde den Sch\xC3\xBClern l\xC3\xA4sst, die ihr beigetreten sind.",
+                                    "Quello che un turno lascia agli allievi che vi hanno aderito.",
+                                    "Lo que un turno deja a los alumnos que se unieron."}},
+            {"min_students_hint", {"Under this number a round waits.", "En dessous de ce nombre, un tour attend.",
+                                   "Unter dieser Zahl wartet eine Runde.", "Sotto questo numero un turno aspetta.",
+                                   "Por debajo de este n\xC3\xBAmero, un turno espera."}},
+            {"teachers_hint", {"The models of Albireo that answer, by their identifier.",
+                               "Les mod\xC3\xA8les d'Albireo qui r\xC3\xA9pondent, par leur identifiant.",
+                               "Die Modelle von Albireo, die antworten, mit ihrer Kennung.",
+                               "I modelli di Albireo che rispondono, con il loro identificativo.",
+                               "Los modelos de Albireo que responden, por su identificador."}},
+            {"dialogues_hint", {"How many the teachers write for the session.",
+                                "Combien les enseignants en \xC3\xA9" "crivent pour la session.",
+                                "Wie viele die Lehrer f\xC3\xBCr die Sitzung schreiben.",
+                                "Quanti ne scrivono gli insegnanti per la sessione.",
+                                "Cu\xC3\xA1ntos escriben los maestros para la sesi\xC3\xB3n."}},
+            {"languages_hint", {"The languages of the dialogues, separated by a semicolon.",
+                                "Les langues des dialogues, s\xC3\xA9par\xC3\xA9" "es par un point-virgule.",
+                                "Die Sprachen der Dialoge, durch Semikolon getrennt.",
+                                "Le lingue dei dialoghi, separate da un punto e virgola.",
+                                "Los idiomas de los di\xC3\xA1logos, separados por punto y coma."}},
+            {"data_folder_hint", {"The documents the master shares out in parts; empty, the students learn on their "
+                                  "own.", "Les documents que le ma\xC3\xAEtre r\xC3\xA9partit en parts ; vide, les "
+                                  "\xC3\xA9l\xC3\xA8ves apprennent sur les leurs.",
+                                  "Die Dokumente, die der Meister in Teile aufteilt; leer, lernen die Sch\xC3\xBCler "
+                                  "mit ihren eigenen.",
+                                  "I documenti che il maestro ripartisce in parti; vuoto, gli allievi imparano sui "
+                                  "propri.",
+                                  "Los documentos que el maestro reparte en partes; vac\xC3\xADo, los alumnos "
+                                  "aprenden con los suyos."}},
+            {"relay_url_hint", {"Where the sessions of this computer pass.",
+                                "Par o\xC3\xB9 passent les sessions de cet ordinateur.",
+                                "Wor\xC3\xBC" "ber die Sitzungen dieses Rechners laufen.",
+                                "Dove passano le sessioni di questo computer.",
+                                "Por d\xC3\xB3nde pasan las sesiones de este ordenador."}},
+            {"grant_hint", {"The authorization of the operator of the relay, which a master needs.",
+                            "L'autorisation de l'op\xC3\xA9rateur du relais, dont un ma\xC3\xAEtre a besoin.",
+                            "Die Genehmigung des Betreibers des Relais, die ein Meister braucht.",
+                            "L'autorizzazione dell'operatore del rel\xC3\xA8, di cui un maestro ha bisogno.",
+                            "La autorizaci\xC3\xB3n del operador del rel\xC3\xA9, que un maestro necesita."}},
+            {"card_session", {"The session", "La session", "Die Sitzung", "La sessione", "La sesi\xC3\xB3n"}},
+            {"card_loss", {"Validated loss", "Perte valid\xC3\xA9" "e", "Gepr\xC3\xBC" "fter Verlust",
+                           "Perdita validata", "P\xC3\xA9rdida validada"}},
+            {"card_generation", {"Generation of the dialogues", "G\xC3\xA9n\xC3\xA9ration des dialogues",
+                                 "Erzeugung der Dialoge", "Generazione dei dialoghi",
+                                 "Generaci\xC3\xB3n de los di\xC3\xA1logos"}},
+            {"card_gauges", {"This computer", "Cet ordinateur", "Dieser Rechner", "Questo computer",
+                             "Este ordenador"}},
+            {"card_events", {"Last events", "Derniers \xC3\xA9v\xC3\xA9nements", "Letzte Ereignisse", "Ultimi eventi",
+                             "\xC3\x9Altimos sucesos"}},
+            {"no_session_yet", {"No session on this computer: the Master page opens one, the Student page joins one.",
+                                "Aucune session sur cet ordinateur : la page Ma\xC3\xAEtre en ouvre une, la page "
+                                "\xC3\x89l\xC3\xA8ve en rejoint une.",
+                                "Keine Sitzung auf diesem Rechner: die Seite Meister \xC3\xB6" "ffnet eine, die Seite "
+                                "Sch\xC3\xBCler tritt einer bei.",
+                                "Nessuna sessione su questo computer: la pagina Maestro ne apre una, la pagina "
+                                "Allievo ne raggiunge una.",
+                                "Ninguna sesi\xC3\xB3n en este ordenador: la p\xC3\xA1gina Maestro abre una, la "
+                                "p\xC3\xA1gina Alumno se une a una."}},
+            {"pool_at_work", {"students at work", "\xC3\xA9" "l\xC3\xA8ves au travail", "", "", ""}},
+            {"pool_waiting", {"waiting to join", "en attente d'entr\xC3\xA9" "e", "", "", ""}},
+            {"pool_drawn", {"drawn", "tir\xC3\xA9s", "", "", ""}},
+            {"pool_sent", {"have sent", "ont envoy\xC3\xA9", "", "", ""}},
+            {"label_their_master", {"their master", "leur ma\xC3\xAEtre", "", "", ""}},
+            {"label_master", {"master", "ma\xC3\xAEtre", "Meister", "maestro", "maestro"}},
+            {"label_student", {"student", "\xC3\xA9l\xC3\xA8ve", "Sch\xC3\xBCler", "allievo", "alumno"}},
+            {"label_waiting", {"waiting", "en attente", "wartend", "in attesa", "en espera"}},
+            {"label_here", {"this computer", "cet ordinateur", "dieser Rechner", "questo computer",
+                            "este ordenador"}},
+            {"word_members", {"members", "membres", "Mitglieder", "membri", "miembros"}},
+            {"word_queued", {"sendings waiting", "envois en attente", "wartende Sendungen", "invii in attesa",
+                             "env\xC3\xADos en espera"}},
+            {"word_iterations", {"iterations", "it\xC3\xA9rations", "Runden", "turni", "turnos"}},
+            {"word_accepted", {"accepted", "accept\xC3\xA9" "es", "angenommen", "accettati", "aceptados"}},
+            {"word_intensity", {"Computation", "Calcul", "Rechnen", "Calcolo", "C\xC3\xA1lculo"}},
+            {"word_processor", {"Processor", "Processeur", "Prozessor", "Processore", "Procesador"}},
+            {"word_card", {"Graphics card", "Carte graphique", "Grafikkarte", "Scheda grafica",
+                           "Tarjeta gr\xC3\xA1" "fica"}},
+            {"word_memory", {"Memory free", "M\xC3\xA9moire libre", "Freier Speicher", "Memoria libera",
+                             "Memoria libre"}},
+            {"no_loss_yet", {"No iteration has been validated yet.",
+                             "Aucune it\xC3\xA9ration n'a encore \xC3\xA9t\xC3\xA9 valid\xC3\xA9" "e.",
+                             "Noch wurde keine Runde gepr\xC3\xBC" "ft.",
+                             "Nessun turno \xC3\xA8 ancora stato validato.",
+                             "Ning\xC3\xBAn turno ha sido validado todav\xC3\xAD" "a."}},
+            {"no_generation", {"No generation of dialogues is under way.",
+                               "Aucune g\xC3\xA9n\xC3\xA9ration de dialogues n'est en cours.",
+                               "Es l\xC3\xA4uft keine Erzeugung von Dialogen.",
+                               "Nessuna generazione di dialoghi \xC3\xA8 in corso.",
+                               "No hay ninguna generaci\xC3\xB3n de di\xC3\xA1logos en curso."}},
+            {"no_events", {"Nothing has happened yet.", "Il ne s'est encore rien pass\xC3\xA9.",
+                           "Es ist noch nichts geschehen.", "Non \xC3\xA8 ancora successo nulla.",
+                           "Todav\xC3\xAD" "a no ha pasado nada."}},
+            {"since_last", {"at the last iteration", "\xC3\xA0 la derni\xC3\xA8re it\xC3\xA9ration",
+                            "in der letzten Runde", "all'ultimo turno", "en el \xC3\xBAltimo turno"}},
+            {"iteration", {"Iteration", "It\xC3\xA9ration", "Runde", "Turno", "Turno"}},
+            {"word_budget", {"Privacy budget", "Budget de confidentialit\xC3\xA9", "Datenschutzbudget",
+                             "Budget di riservatezza", "Presupuesto de privacidad"}},
+            {"word_norm", {"Clipping norm", "Norme d'\xC3\xA9" "cr\xC3\xAAtage", "Begrenzungsnorm", "Norma di taglio",
+                           "Norma de recorte"}},
+            {"start_from", {"Model taken up", "Mod\xC3\xA8le repris", "\xC3\x9C" "bernommenes Modell",
+                            "Modello ripreso", "Modelo retomado"}},
+            {"start_from_hint", {"The parameters.bin of a session exported, of the same architecture; empty, the "
+                                 "session starts from nothing.",
+                                 "Le parameters.bin d'une session export\xC3\xA9" "e, de la m\xC3\xAAme architecture "
+                                 "; vide, la session part de rien.",
+                                 "Die Datei parameters.bin einer ausgef\xC3\xBChrten Sitzung derselben Architektur; "
+                                 "leer, beginnt die Sitzung bei null.",
+                                 "Il parameters.bin di una sessione esportata, della stessa architettura; vuoto, la "
+                                 "sessione parte da zero.",
+                                 "El parameters.bin de una sesi\xC3\xB3n exportada, de la misma arquitectura; "
+                                 "vac\xC3\xADo, la sesi\xC3\xB3n empieza de cero."}},
         };
         const auto it = texts.find(key);
         if (it == texts.end()) return widen(key);
@@ -549,14 +758,52 @@ namespace
     const COLORREF color_student = RGB(96, 165, 255);
     const COLORREF color_good = RGB(47, 163, 96);
 
-    // The fields and the buttons of the tabs of the roles: each belongs to one tab, and shows with it.
+    /*
+        The rows of the pages: each belongs to one page and to one card of that page, and carries what it
+        shows beside its value.  A row keeps a control that holds its text, which the requests read by name:
+        a field, a list of values, or, for a switch, a field that stays hidden behind what the window paints.
+    */
+    enum class row_kind { text, number, choice, folder, file, toggle };
+    /*
+        The role this computer holds of its infrastructure, which the service tells: the one that leads it
+        holds the private half of the identity of the master, every other one the fingerprint it pinned.
+        A computer that leads no infrastructure opens no page of a master, since it creates no session,
+        and the one that leads it keeps the pages of a student as well, training for its own sessions.
+    */
+    bool leads = false;
+
+    std::vector<int> shown_tabs()
+    {
+        std::vector<int> out;
+        for (int i = 0; i < tab_count; ++i)
+            if (i != tab_master || leads)
+                out.push_back(i);
+        return out;
+    }
+
+    // Where a page sits in the rail, by its rank among the pages shown; -1 for a page not shown.
+    int rank_of_tab(int tab)
+    {
+        const std::vector<int> tabs = shown_tabs();
+        for (size_t k = 0; k < tabs.size(); ++k)
+            if (tabs[k] == tab) return static_cast<int>(k);
+        return -1;
+    }
+
     struct field
     {
         int tab;
         const char* label;
         const char* initial;
-        HWND caption = nullptr, edit = nullptr;
-        std::wstring filled;    // the value of the policy last written in the field
+        row_kind kind = row_kind::text;
+        const char* group = "";     // the heading of the card the row sits in
+        const char* unit = "";      // what a number counts, written after it
+        const char* values = "";    // the values of a list, separated by semicolons
+        bool single = false;        // a folder row that names one folder, not a list of them
+        HWND edit = nullptr;        // the control that holds the text of the row
+        HWND pick = nullptr;        // the button that opens a folder or turns a switch over
+        RECT box = {0, 0, 0, 0};    // the row as it is painted, for the switch it carries
+        std::wstring filled;        // the value of the policy last written in the row
     };
     struct action
     {
@@ -565,15 +812,29 @@ namespace
         HWND button = nullptr;
     };
     std::vector<field> fields = {
-        {tab_data, "included_folders", ""}, {tab_data, "excluded_folders", ""}, {tab_data, "import_folder", ""},
-        {tab_data, "max_file_mb", "64"}, {tab_data, "pseudonymize", "yes"}, {tab_data, "import_pseudonymize", "yes"},
-        {tab_master, "title", "Albireo-Training"}, {tab_master, "rounds", "40"},
-        {tab_master, "round_minutes", "60"}, {tab_master, "min_students", "2"},
-        {tab_master, "architecture", "cygnus-s"}, {tab_master, "visibility", "organization"},
-        {tab_master, "objective", "foundation"}, {tab_master, "data_folder", ""},
-        {tab_master, "teachers", ""}, {tab_master, "dialogues", "500"}, {tab_master, "languages", "fr;en"},
-        {tab_student, "organization_key", ""},
-        {tab_settings, "relay_url", "https://cydral-technology.eu/api/training/v1/"}, {tab_settings, "grant", ""},
+        {tab_data, "included_folders", "", row_kind::folder, "group_documents"},
+        {tab_data, "excluded_folders", "", row_kind::folder, "group_documents"},
+        {tab_data, "max_file_mb", "64", row_kind::number, "group_documents", "unit_mb"},
+        {tab_data, "pseudonymize", "yes", row_kind::toggle, "group_fictive"},
+        {tab_data, "import_folder", "", row_kind::folder, "group_fictive", "", "", true},
+        {tab_data, "import_pseudonymize", "yes", row_kind::toggle, "group_fictive"},
+        {tab_master, "title", "Albireo-Training", row_kind::text, "group_session"},
+        {tab_master, "architecture", "cygnus-s", row_kind::choice, "group_session", "", ""},
+        {tab_master, "objective", "foundation", row_kind::choice, "group_session", "",
+            "foundation;distillation;fine_tuning"},
+        {tab_master, "start_from", "", row_kind::file, "group_session", "", "", true},
+        {tab_master, "rounds", "40", row_kind::number, "group_rounds", "unit_rounds"},
+        {tab_master, "round_minutes", "60", row_kind::number, "group_rounds", "unit_minutes"},
+        {tab_master, "min_students", "2", row_kind::number, "group_rounds", "unit_students"},
+        {tab_master, "teachers", "", row_kind::text, "group_distillation"},
+        {tab_master, "dialogues", "500", row_kind::number, "group_distillation", "unit_dialogues"},
+        {tab_master, "languages", "fr;en", row_kind::text, "group_distillation"},
+        {tab_master, "data_folder", "", row_kind::folder, "group_distillation", "", "", true},
+        {tab_settings, "relay_url", "https://cydral-technology.eu/api/training/v1/", row_kind::text,
+            "group_relay"},
+        {tab_settings, "grant", "", row_kind::text, "group_relay"},
+        // The identity of the master of the infrastructure: its fingerprint, which this computer pins.
+        {tab_settings, "master_fingerprint", "", row_kind::text, "group_identity"},
     };
     std::vector<action> actions = {
         {tab_data, "save_policy"},
@@ -581,7 +842,7 @@ namespace
         {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "teachers_list"}, {tab_master, "generate"},
         {tab_master, "stop_generation"}, {tab_master, "clear_generation"},
         {tab_student, "join"}, {tab_student, "leave"}, {tab_student, "inventory"},
-        {tab_settings, "save"},
+        {tab_settings, "save"}, {tab_settings, "lead"}, {tab_settings, "follow"},
     };
     json last_status;
 
@@ -677,8 +938,8 @@ namespace
                 if (!roles.contains("master"))
                     return tr("no_master") + distillation_text(s["distillation"]);
                 const json& m = roles["master"];
-                for (const char* name : {"title", "session", "kind", "architecture", "objective", "data_shares",
-                                         "data_bytes", "created", "create_error", "ended", "end_reason", "rounds",
+                for (const char* name : {"title", "session", "architecture", "objective", "data_shares", "data_bytes",
+                                         "created", "create_error", "ended", "end_reason", "rounds",
                                          "rounds_planned", "members", "queued", "orders", "digest", "last_error"})
                     t += line(m, name);
                 const json& pending = m["pending"];
@@ -799,8 +1060,10 @@ namespace
     {
         for (const field& f : fields)
         {
-            ShowWindow(f.caption, f.tab == tab ? SW_SHOW : SW_HIDE);
-            ShowWindow(f.edit, f.tab == tab ? SW_SHOW : SW_HIDE);
+            // A switch is painted by the window: the field that holds its value stays hidden.
+            const bool shown_here = f.tab == tab && f.kind != row_kind::toggle;
+            ShowWindow(f.edit, shown_here ? SW_SHOW : SW_HIDE);
+            if (f.pick) ShowWindow(f.pick, f.tab == tab ? SW_SHOW : SW_HIDE);
         }
         for (const action& a : actions)
             ShowWindow(a.button, a.tab == tab ? SW_SHOW : SW_HIDE);
@@ -821,6 +1084,13 @@ namespace
         {
             if (std::string(f.label) != label || !f.edit)
                 continue;
+            if (f.kind == row_kind::choice)
+            {
+                SendMessageW(f.edit, CB_SELECTSTRING, static_cast<WPARAM>(-1),
+                    reinterpret_cast<LPARAM>(value.c_str()));
+                f.filled = value;
+                continue;
+            }
             if (SendMessageW(f.edit, EM_GETMODIFY, 0, 0))
             {
                 const int length = GetWindowTextLengthW(f.edit);
@@ -832,6 +1102,33 @@ namespace
             SetWindowTextW(f.edit, value.c_str());
             SendMessageW(f.edit, EM_SETMODIFY, FALSE, 0);
             f.filled = value;
+        }
+    }
+
+    /*
+        The architectures the service says it holds, in the list of the page of the master: a component
+        built without one of them does not offer it, and the choice already made is kept when it stays.
+    */
+    void fill_architectures(const json& forms)
+    {
+        if (!forms.is_array() || forms.size() == 0) return;
+        for (field& f : fields)
+        {
+            if (std::string(f.label) != "architecture" || !f.edit) continue;
+            std::wstring listed;
+            for (const json& a : forms.elements())
+                listed += (listed.empty() ? L"" : L";") + widen(a.as_string());
+            if (listed == f.filled) return;
+            const std::wstring chosen = field_text(f.label);
+            SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
+            for (const json& a : forms.elements())
+                SendMessageW(f.edit, CB_ADDSTRING, 0,
+                    reinterpret_cast<LPARAM>(widen(a.as_string()).c_str()));
+            if (SendMessageW(f.edit, CB_SELECTSTRING, static_cast<WPARAM>(-1),
+                    reinterpret_cast<LPARAM>(chosen.c_str())) == CB_ERR)
+                SendMessageW(f.edit, CB_SETCURSEL, 0, 0);
+            f.filled = listed;
+            return;
         }
     }
 
@@ -859,6 +1156,8 @@ namespace
         policy_filled = true;
     }
 
+    void select_page(HWND h, int which);
+
     void refresh()
     {
         if (!window || !IsWindowVisible(window)) return;
@@ -866,8 +1165,24 @@ namespace
         request["type"] = "status";
         if (!ask_service(request, s)) s = json();
         last_status = s;
+        /*
+            The role this computer holds: a computer that stops leading its infrastructure, or that pinned
+            a master after leading none, loses or gains the page of the master between two readings, and
+            the page shown gives way when it is the one that goes.
+        */
+        const bool led = s["role"]["master"].as_bool(false);
+        if (led != leads)
+        {
+            leads = led;
+            if (current_page == tab_master && !leads)
+                select_page(window, tab_state);
+            show_tab_controls(current_page);
+            RECT all = {0, 0, 10000, 10000};
+            InvalidateRect(window, &all, FALSE);
+        }
         if (!policy_filled || (s["policy"].is_object() && sha256_hex(s["policy"].dump()) != policy_read))
             fill_policy_fields(s["policy"]);
+        fill_architectures(s["architectures"]);
         const std::wstring t = tab_text(current_page, s);
         if (t != shown)
         {
@@ -1081,20 +1396,21 @@ namespace
         {
             json m = json::object();
             const std::string title = narrow(field_text("title"));
-            const std::string architecture = typed_choice("architecture"), visibility = typed_choice("visibility"),
-                objective = typed_choice("objective"), folder = narrow(field_text("data_folder"));
-            if ((visibility != "organization" && visibility != "public") ||
-                (objective != "foundation" && objective != "distillation"))
+            const std::string architecture = typed_choice("architecture"), objective = typed_choice("objective"),
+                folder = narrow(field_text("data_folder"));
+            if (objective != "foundation" && objective != "distillation" && objective != "fine_tuning")
             {
                 MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
                 return;
             }
             m["title"] = title.empty() ? std::string("Albireo-Training") : title;
             m["architecture"] = architecture.empty() ? std::string("cygnus-s") : architecture;
-            m["visibility"] = visibility;
             m["objective"] = objective;
             if (!folder.empty())
                 m["data_folder"] = folder;
+            const std::string taken_up = narrow(field_text("start_from"));
+            if (!taken_up.empty())
+                m["start_from"] = taken_up;
             m["rounds"] = std::max<long long>(1, field_number("rounds", 40));
             m["round_seconds"] = std::max<long long>(60, 60 * field_number("round_minutes", 60));
             m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
@@ -1192,7 +1508,6 @@ namespace
         else if (label == "join")
         {
             json st = json::object();
-            st["organization_key"] = narrow(field_text("organization_key"));
             q["type"] = "student_join";
             q["student"] = st;
             requests.push_back(q);
@@ -1206,6 +1521,31 @@ namespace
             r["grant"] = narrow(field_text("grant"));
             q["type"] = "relay";
             q["settings"] = r;
+            requests.push_back(q);
+        }
+        else if (label == "lead")
+        {
+            /*
+                This computer becomes the master of its infrastructure: the identity it draws here is the
+                one its students pin, and its private half never leaves this computer. It is drawn once,
+                and a computer that follows a master draws none.
+            */
+            if (MessageBoxW(window, tr("lead_warning").c_str(), L"Albireo-Training",
+                    MB_ICONQUESTION | MB_OKCANCEL) != IDOK)
+                return;
+            q["type"] = "master_become";
+            requests.push_back(q);
+        }
+        else if (label == "follow")
+        {
+            const std::wstring named = field_text("master_fingerprint");
+            if (named.size() != 64)
+            {
+                MessageBoxW(window, tr("fingerprint_form").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            q["type"] = "master_pin";
+            q["fingerprint"] = narrow(named);
             requests.push_back(q);
         }
         if (requests.size() > 0)
@@ -1222,7 +1562,8 @@ namespace
 
     RECT rail_item(HWND h, int i)
     {
-        const int top = sc(h, 78) + i * sc(h, 34);
+        const int rank = rank_of_tab(i);
+        const int top = sc(h, 78) + (rank < 0 ? 0 : rank) * sc(h, 34);
         RECT r = {sc(h, 10), top, rail_width(h) - sc(h, 10), top + sc(h, 30)};
         return r;
     }
@@ -1308,7 +1649,7 @@ namespace
 
         static const char* names[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
                                       "tab_student", "tab_observation", "tab_settings"};
-        for (int i = 0; i < tab_count; ++i)
+        for (int i : shown_tabs())
         {
             const RECT item = rail_item(h, i);
             if (i == current_page)
@@ -1362,7 +1703,8 @@ namespace
         if (master)
         {
             card_line(dc, h, box, 0, tr("field_session"), value_of(role, "title"));
-            card_line(dc, h, box, 1, tr("field_visibility"), value_of(role, "kind"));
+            card_line(dc, h, box, 1, tr("field_identity"),
+                widen(last_status["role"]["fingerprint"].as_string().substr(0, 16)));
             card_line(dc, h, box, 2, tr("field_objective"), value_of(role, "objective"));
             card_line(dc, h, box, 3, tr("field_iteration"), value_of(role, "rounds") + L" / " +
                 value_of(role, "rounds_planned"));
@@ -1380,8 +1722,15 @@ namespace
         }
     }
 
+    int state_footer(HWND h, const RECT& c);
+
     void paint_state_page(HDC dc, HWND h, const RECT& c, int top)
     {
+        const int footer = state_footer(h, c);
+        const RECT line = {c.left, c.bottom - footer, c.right, c.bottom - footer + 1};
+        HBRUSH bar = CreateSolidBrush(RGB(228, 231, 238));
+        FillRect(dc, &line, bar);
+        DeleteObject(bar);
         const json& s = last_status;
         if (!s.is_object() || !s.contains("compute"))
         {
@@ -1437,6 +1786,704 @@ namespace
         }
     }
 
+    // The height a row takes: a folder carries its field under its name, the others beside it.
+    int row_height(HWND h, const field& f)
+    {
+        return sc(h, f.kind == row_kind::folder || f.kind == row_kind::file ? 76 : 52);
+    }
+
+    /*
+        The height the status of a page takes above its cards: what the service says of the roles on the
+        pages that lead them, of the policy and of the relay on the others.  A page without rows gives it
+        everything it has.
+    */
+    // How far the cards of the page are scrolled, and what they take in all; a page change starts over.
+    int scroll = 0, page_height = 0;
+
+    /*
+        What a page gives to each of its parts: the status of the service on its card, the cards of the
+        settings between it and the bar of the actions, and that bar.  A window too short for all three
+        takes from the status first, and leaves the cards nothing rather than a band turned inside out.
+    */
+    struct page_space
+    {
+        int status = 0;         // the height of the card of the status
+        int footer = 0;         // the height of the bar of the actions
+        int cards_top = 0;      // the band the cards of the settings are drawn and placed in
+        int cards_bottom = 0;
+    };
+
+    int footer_height(HWND h, const RECT& c);
+
+    page_space space_of_page(HWND h, const RECT& c, int top, bool has_rows)
+    {
+        page_space p;
+        p.footer = footer_height(h, c);
+        const int whole = std::max(0, static_cast<int>(c.bottom - top) - p.footer);
+        const bool roles = current_page == tab_master || current_page == tab_student;
+        // The status takes a share of the page, between a floor and a ceiling: the roles say the most.
+        const int wanted = std::max<int>(sc(h, roles ? 150 : 96),
+            std::min<int>(sc(h, roles ? 300 : 190), whole * (roles ? 38 : 28) / 100));
+        if (!has_rows)
+        {
+            p.status = whole;
+            p.cards_top = p.cards_bottom = c.bottom - p.footer;
+            return p;
+        }
+        // The cards keep room for one of them at least; what is left over goes to the status.
+        p.status = std::max(sc(h, 60), std::min(wanted, whole - sc(h, 120)));
+        p.cards_top = top + p.status + sc(h, 16);
+        p.cards_bottom = c.bottom - p.footer;
+        if (p.cards_bottom - p.cards_top < sc(h, 60))
+        {
+            // A window too short for both: the status keeps what the cards cannot use.
+            p.cards_top = p.cards_bottom = c.bottom - p.footer;
+            p.status = whole;
+        }
+        return p;
+    }
+
+    /*
+        The actions of the page in their bar: each takes the width of its text, and the bar wraps onto
+        another row when the next one would leave the page.  The places are given from the top of the bar.
+    */
+    std::vector<RECT> wrapped_places(HWND h, const RECT& c, const std::vector<HWND>& buttons, int& rows);
+
+    std::vector<RECT> action_places(HWND h, const RECT& c, int& rows)
+    {
+        std::vector<HWND> buttons;
+        for (const action& a : actions)
+            if (a.tab == current_page) buttons.push_back(a.button);
+        return wrapped_places(h, c, buttons, rows);
+    }
+
+
+    // The card a group of rows makes: its heading, its rows and the place it takes.
+    struct group_box
+    {
+        const char* heading;
+        std::vector<size_t> rows;   // the rows of the page, by their rank among the fields
+        RECT box;                   // the card itself, under its heading
+    };
+
+    /*
+        The cards of a page: the rows of the page gathered by their heading, in the order they are
+        declared, laid out in one or two columns according to the width, the shorter column taking the
+        next card.  The place of each row is kept in the field it belongs to.
+    */
+    std::vector<group_box> page_groups(HWND h, const RECT& c, const page_space& room)
+    {
+        std::vector<group_box> groups;
+        for (size_t i = 0; i < fields.size(); ++i)
+        {
+            if (fields[i].tab != current_page) continue;
+            if (groups.empty() || std::string(groups.back().heading) != fields[i].group)
+            {
+                group_box g;
+                g.heading = fields[i].group;
+                g.box = RECT{0, 0, 0, 0};
+                groups.push_back(g);
+            }
+            groups.back().rows.push_back(i);
+        }
+        if (groups.empty())
+        {
+            // A page without rows scrolls nothing: the wheel is left to what it holds.
+            page_height = 0;
+            return groups;
+        }
+        const int pad = sc(h, 14), head = sc(h, 26);
+        const int inner = c.right - c.left;
+        const int columns = inner >= sc(h, 620) ? 2 : 1;
+        const int width = (inner - (columns - 1) * pad) / columns;
+        std::vector<int> height(static_cast<size_t>(columns), room.cards_top);
+        const int started = room.cards_top;
+        for (group_box& g : groups)
+        {
+            size_t column = 0;
+            for (size_t k = 1; k < height.size(); ++k)
+                if (height[k] < height[column]) column = k;
+            int rows_height = sc(h, 10);
+            for (size_t i : g.rows) rows_height += row_height(h, fields[i]);
+            const int left = c.left + static_cast<int>(column) * (width + pad);
+            g.box = RECT{left, height[column] + head, left + width, height[column] + head + rows_height};
+            int y = g.box.top + sc(h, 5);
+            for (size_t i : g.rows)
+            {
+                fields[i].box = RECT{g.box.left, y, g.box.right, y + row_height(h, fields[i])};
+                y = fields[i].box.bottom;
+            }
+            height[column] = g.box.bottom + sc(h, 16);
+        }
+        int lowest = started;
+        for (size_t k = 0; k < height.size(); ++k) lowest = std::max(lowest, height[k]);
+        page_height = lowest - started;
+        // What the window shows of the cards, once the page is scrolled.
+        for (group_box& g : groups)
+        {
+            g.box.top -= scroll;
+            g.box.bottom -= scroll;
+            for (size_t i : g.rows)
+            {
+                fields[i].box.top -= scroll;
+                fields[i].box.bottom -= scroll;
+            }
+        }
+        return groups;
+    }
+
+    // The places of a bar of buttons, wrapped onto as many rows as the width of the page needs.
+    std::vector<RECT> wrapped_places(HWND h, const RECT& c, const std::vector<HWND>& buttons, int& rows)
+    {
+        std::vector<RECT> places;
+        const int height = sc(h, 32), gap = sc(h, 8);
+        int x = c.left, y = 0;
+        rows = 0;
+        for (HWND b : buttons)
+        {
+            const int width = ui::button_width(b, sc(h, 104));
+            if (rows == 0) rows = 1;
+            else if (x + width > c.right)
+            {
+                x = c.left;
+                y += height + gap;
+                ++rows;
+            }
+            places.push_back(RECT{x, y, x + width, y + height});
+            x += width + gap;
+        }
+        return places;
+    }
+
+    int bar_height(HWND h, int rows)
+    {
+        return rows == 0 ? 0 : rows * sc(h, 32) + (rows - 1) * sc(h, 8) + sc(h, 26);
+    }
+
+    int footer_height(HWND h, const RECT& c)
+    {
+        int rows = 0;
+        action_places(h, c, rows);
+        return bar_height(h, rows);
+    }
+
+    std::vector<RECT> state_places(HWND h, const RECT& c, int& rows)
+    {
+        return wrapped_places(h, c, {enable_button, disable_button, selftest_button}, rows);
+    }
+
+    int state_footer(HWND h, const RECT& c)
+    {
+        int rows = 0;
+        state_places(h, c, rows);
+        return bar_height(h, rows);
+    }
+
+    // A switch: the navy of the component when it is on, grey when it is off, with its knob.
+    void paint_switch(HDC dc, HWND h, const RECT& where, bool on)
+    {
+        const int width = sc(h, 38), height = sc(h, 21);
+        const RECT box = {where.right - width, (where.top + where.bottom) / 2 - height / 2, where.right,
+            (where.top + where.bottom) / 2 + height - height / 2};
+        card(dc, box, on ? RGB(22, 36, 79) : RGB(201, 206, 219), on ? RGB(22, 36, 79) : RGB(201, 206, 219),
+            12);
+        const int knob = sc(h, 16), margin = sc(h, 3);
+        const int left = on ? box.right - knob - margin : box.left + margin;
+        const RECT round = {left, box.top + margin, left + knob, box.top + margin + knob};
+        card(dc, round, RGB(255, 255, 255), RGB(255, 255, 255), 10);
+    }
+
+    // The cards of a page of rows, each row with its name, the line that explains it and its value.
+    void paint_form_page(HDC dc, HWND h, const RECT& c, int top)
+    {
+        int rows_here = 0;
+        for (const field& f : fields)
+            if (f.tab == current_page) ++rows_here;
+        const page_space room = space_of_page(h, c, top, rows_here > 0);
+        const std::vector<group_box> groups = page_groups(h, c, room);
+        RECT status = {c.left, top, c.right, top + room.status};
+        card(dc, status, color_card, color_edge);
+        if (groups.empty() || room.cards_bottom - room.cards_top <= 0)
+        {
+            if (room.footer == 0) return;
+            const RECT only = {c.left, c.bottom - room.footer, c.right, c.bottom - room.footer + 1};
+            HBRUSH line = CreateSolidBrush(RGB(228, 231, 238));
+            FillRect(dc, &only, line);
+            DeleteObject(line);
+            return;
+        }
+        // Nothing of the cards is drawn over the status of the page or over the bar of its actions.
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, c.left, room.cards_top, c.right, room.cards_bottom);
+        for (const group_box& g : groups)
+        {
+            RECT heading = {g.box.left + sc(h, 2), g.box.top - sc(h, 22), g.box.right, g.box.top - sc(h, 2)};
+            write(dc, tr(g.heading), heading, color_ink, ui::font_kind::bold, DT_SINGLELINE | DT_BOTTOM);
+            card(dc, g.box, color_card, color_edge);
+            bool first = true;
+            for (size_t i : g.rows)
+            {
+                const field& f = fields[i];
+                if (!first)
+                {
+                    const RECT line = {f.box.left + sc(h, 1), f.box.top, f.box.right - sc(h, 1),
+                        f.box.top + 1};
+                    HBRUSH edge = CreateSolidBrush(RGB(240, 241, 245));
+                    FillRect(dc, &line, edge);
+                    DeleteObject(edge);
+                }
+                first = false;
+                // What the value of the row takes on the right, which its name and its line stop at.
+                const int value = f.kind == row_kind::folder || f.kind == row_kind::file ? 0
+                    : f.kind == row_kind::number ? sc(h, 150)
+                    : f.kind == row_kind::choice ? sc(h, 170)
+                    : f.kind == row_kind::toggle ? sc(h, 60) : sc(h, 200);
+                const int wide = f.box.right - f.box.left - sc(h, 28) - value;
+                RECT name = {f.box.left + sc(h, 14), f.box.top + sc(h, 11),
+                    f.box.left + sc(h, 14) + std::max(sc(h, 60), wide), f.box.top + sc(h, 29)};
+                write(dc, tr(f.label), name, color_ink, ui::font_kind::normal, DT_SINGLELINE);
+                RECT hint = {name.left, name.bottom, name.right, name.bottom + sc(h, 18)};
+                write(dc, tr(std::string(f.label) + "_hint"), hint, color_dim, ui::font_kind::note,
+                    DT_SINGLELINE | DT_END_ELLIPSIS);
+                if (f.kind == row_kind::toggle)
+                {
+                    RECT where = {f.box.left, f.box.top, f.box.right - sc(h, 14), f.box.bottom};
+                    paint_switch(dc, h, where, typed_choice(f.label) != "no");
+                }
+                else if (f.kind == row_kind::number && *f.unit)
+                {
+                    RECT where = {f.box.right - sc(h, 68), f.box.top, f.box.right - sc(h, 14), f.box.bottom};
+                    write(dc, tr(f.unit), where, color_dim, ui::font_kind::note,
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+                }
+            }
+        }
+        RestoreDC(dc, saved);
+        if (room.footer == 0) return;
+        const RECT line = {c.left, c.bottom - room.footer, c.right, c.bottom - room.footer + 1};
+        HBRUSH edge = CreateSolidBrush(RGB(228, 231, 238));
+        FillRect(dc, &line, edge);
+        DeleteObject(edge);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // The page of observation, which the window draws whole.
+
+    // Where the moving parts of the page stand: one step every fiftieth of a second.
+    int phase = 0;
+
+    void bar(HDC dc, HWND h, const RECT& where, double part, COLORREF color)
+    {
+        card(dc, where, RGB(236, 238, 242), RGB(236, 238, 242), 3);
+        const int width = static_cast<int>((where.right - where.left) *
+            std::max(0.0, std::min(1.0, part)));
+        if (width <= 0) return;
+        const RECT filled = {where.left, where.top, where.left + width, where.bottom};
+        card(dc, filled, color, color, 3);
+        (void)h;
+    }
+
+    void line_between(HDC dc, int x1, int y1, int x2, int y2, COLORREF color, int width, bool dashed)
+    {
+        HPEN pen = CreatePen(dashed ? PS_DOT : PS_SOLID, width, color);
+        const HGDIOBJ old = SelectObject(dc, pen);
+        MoveToEx(dc, x1, y1, nullptr);
+        LineTo(dc, x2, y2);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+
+    // A node of the session drawn as a rounded box: a count, what it counts, and its own figures under it.
+    void pool_node(HDC dc, HWND h, const RECT& box, const std::wstring& count, const std::wstring& what,
+        COLORREF ink, COLORREF fill, COLORREF edge, bool dashed)
+    {
+        const int radius = sc(h, 10);
+        if (dashed)
+        {
+            HPEN pen = CreatePen(PS_DOT, sc(h, 2), edge);
+            const HGDIOBJ old_pen = SelectObject(dc, pen);
+            const HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            RoundRect(dc, box.left, box.top, box.right, box.bottom, radius, radius);
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            DeleteObject(pen);
+        }
+        else
+        {
+            card(dc, box, fill, edge, 10);
+        }
+        RECT figure = {box.left, box.top + sc(h, 8), box.right, box.top + sc(h, 34)};
+        write(dc, count, figure, ink, ui::font_kind::title, DT_SINGLELINE | DT_CENTER);
+        RECT under = {box.left + sc(h, 4), box.top + sc(h, 34), box.right - sc(h, 4), box.bottom - sc(h, 4)};
+        write(dc, what, under, color_dim, ui::font_kind::note, DT_CENTER | DT_WORDBREAK);
+    }
+
+    /*
+        The session: its master, then its students gathered in one node of their own and those waiting to
+        join in another, so that a session of two students and a session of two hundred read the same.
+        The node of the students carries what the round under way heard of them, which is what a master
+        watches: how many it drew for the round and how many have already sent their update.  With a
+        subscription alone, this computer is the one student of a master it does not lead.
+    */
+    void paint_session_card(HDC dc, HWND h, const RECT& box, const json& s)
+    {
+        card(dc, box, color_card, color_edge);
+        RECT heading = {box.left + sc(h, 16), box.top + sc(h, 12), box.right - sc(h, 16), box.top + sc(h, 32)};
+        write(dc, tr("card_session"), heading, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+        const json& roles = s["roles"];
+        const bool leads = roles.is_object() && roles.contains("master");
+        const bool joined = roles.is_object() && roles.contains("student");
+        if (!leads && !joined)
+        {
+            RECT where = {box.left + sc(h, 16), box.top + sc(h, 44), box.right - sc(h, 16),
+                box.bottom - sc(h, 16)};
+            write(dc, tr("no_session_yet"), where, color_dim, ui::font_kind::note, DT_WORDBREAK);
+            return;
+        }
+        // What the pool of the session holds, from the members the master reports one by one.
+        int at_work = 0, waiting = 0, in_cohort = 0, contributed = 0;
+        if (leads)
+        {
+            const json& master = roles["master"];
+            if (master["pool"].is_array())
+                for (const json& m : master["pool"].elements())
+                {
+                    if (m["joining"].as_bool(false)) { ++waiting; continue; }
+                    ++at_work;
+                    if (m["in_cohort"].as_bool(false)) ++in_cohort;
+                    if (m["contributed"].as_bool(false)) ++contributed;
+                }
+            else
+            {
+                at_work = static_cast<int>(master["members"].as_int(0));
+            }
+            if (master["pending"].is_array())
+                waiting += static_cast<int>(master["pending"].size());
+        }
+        else
+        {
+            at_work = 1;
+        }
+        const int cx = (box.left + box.right) / 2;
+        const int top = box.top + sc(h, 48);
+        const int master_y = top + sc(h, 24);
+        // The master breathes while the session runs, at the top of the drawing.
+        const int breath = sc(h, 15) + static_cast<int>(sc(h, 3) * (1.0 + std::sin(phase / 24.0)) / 2.0);
+        const int node_width = std::min<int>(box.right - box.left - sc(h, 64), sc(h, 212));
+        const int node_left = cx - node_width / 2, node_right = cx + node_width / 2;
+        const RECT work = {node_left, master_y + sc(h, 58), node_right, master_y + sc(h, 126)};
+        const RECT wait = {node_left + sc(h, 30), work.bottom + sc(h, 16), node_right - sc(h, 30),
+            work.bottom + sc(h, 62)};
+        // The link from the master to the node of its students, with the pulse of what travels it.
+        line_between(dc, cx, master_y + breath, cx, work.top, RGB(207, 224, 247), sc(h, 3), false);
+        if (at_work > 0)
+            for (int i = 0; i < 2; ++i)
+            {
+                const double at = std::fmod(phase / 90.0 + i * 0.5, 1.0);
+                const int y = work.top - static_cast<int>((work.top - master_y - breath) * at);
+                dot(dc, cx, y, sc(h, 3), color_student);
+            }
+        if (waiting > 0)
+            line_between(dc, cx, work.bottom, cx, wait.top, RGB(201, 206, 219), sc(h, 2), true);
+        dot(dc, cx, master_y, breath, leads ? color_master : color_student);
+        dot(dc, cx, master_y, sc(h, 6), RGB(255, 255, 255));
+        RECT named = {cx - sc(h, 70), master_y + breath + sc(h, 4), cx + sc(h, 70), master_y + breath + sc(h, 22)};
+        write(dc, leads ? tr("label_master") : tr("label_their_master"), named, color_dim,
+            ui::font_kind::note, DT_SINGLELINE | DT_CENTER);
+        // The students, gathered: their number, and what the round under way heard of them.
+        pool_node(dc, h, work, std::to_wstring(at_work),
+            leads ? tr("pool_at_work") : tr("label_here"), color_ink, RGB(246, 249, 254),
+            RGB(207, 224, 247), false);
+        if (leads)
+        {
+            RECT figures = {work.left + sc(h, 10), work.bottom - sc(h, 22), work.right - sc(h, 10),
+                work.bottom - sc(h, 4)};
+            write(dc, std::to_wstring(in_cohort) + L" " + tr("pool_drawn") + L"   " +
+                std::to_wstring(contributed) + L" " + tr("pool_sent"), figures, color_dim,
+                ui::font_kind::note, DT_SINGLELINE | DT_CENTER);
+        }
+        if (waiting > 0)
+            pool_node(dc, h, wait, std::to_wstring(waiting), tr("pool_waiting"), color_dim,
+                color_card, RGB(201, 206, 219), true);
+        // What the session counts, under a line.
+        const RECT rule = {box.left + sc(h, 16), box.bottom - sc(h, 48), box.right - sc(h, 16),
+            box.bottom - sc(h, 47)};
+        HBRUSH edge = CreateSolidBrush(RGB(240, 241, 245));
+        FillRect(dc, &rule, edge);
+        DeleteObject(edge);
+        const int third = (box.right - box.left - sc(h, 32)) / 3;
+        const std::wstring values[3] = {
+            std::to_wstring(at_work + waiting) + L" " + tr("word_members"),
+            std::to_wstring(leads ? roles["master"]["queued"].as_int(0)
+                : roles["student"]["queued"].as_int(0)) + L" " + tr("word_queued"),
+            tr("iteration") + L" " + std::to_wstring(leads ? roles["master"]["rounds"].as_int(0)
+                : roles["student"]["round"].as_int(0))};
+        for (int i = 0; i < 3; ++i)
+        {
+            RECT where = {box.left + sc(h, 16) + i * third, box.bottom - sc(h, 38),
+                box.left + sc(h, 16) + (i + 1) * third, box.bottom - sc(h, 16)};
+            write(dc, values[i], where, i == 2 ? color_ink : color_dim, ui::font_kind::note, DT_WORDBREAK);
+        }
+    }
+
+    // The validated loss of the iterations, its curve, and the strip that says how each one went.
+    void paint_loss_card(HDC dc, HWND h, const RECT& box, const json& roles)
+    {
+        card(dc, box, color_card, color_edge);
+        RECT heading = {box.left + sc(h, 16), box.top + sc(h, 12), box.right - sc(h, 16), box.top + sc(h, 32)};
+        write(dc, tr("card_loss"), heading, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+        std::vector<double> losses;
+        std::vector<bool> accepted;
+        if (roles.is_object() && roles.contains("master"))
+            for (const json& r : roles["master"]["last_rounds"].elements())
+            {
+                accepted.push_back(r["accepted"].as_bool(false));
+                if (r.contains("validated")) losses.push_back(r["validated"].as_double());
+            }
+        else if (roles.is_object() && roles.contains("student") && roles["student"].contains("local_loss"))
+        {
+            losses.push_back(roles["student"]["local_loss"].as_double());
+            accepted.push_back(true);
+        }
+        if (losses.empty())
+        {
+            RECT where = {box.left + sc(h, 16), box.top + sc(h, 40), box.right - sc(h, 16),
+                box.bottom - sc(h, 16)};
+            write(dc, tr("no_loss_yet"), where, color_dim, ui::font_kind::note, DT_WORDBREAK);
+            return;
+        }
+        const double last = losses.back();
+        RECT value = {box.left + sc(h, 16), box.top + sc(h, 32), box.right - sc(h, 16), box.top + sc(h, 62)};
+        write(dc, widen(ui::format_decimal(last, 3)), value, color_ink, ui::font_kind::subtitle,
+            DT_SINGLELINE);
+        if (losses.size() > 1)
+        {
+            const double delta = last - losses[losses.size() - 2];
+            RECT where = {box.left + sc(h, 90), box.top + sc(h, 40), box.right - sc(h, 16),
+                box.top + sc(h, 60)};
+            write(dc, (delta <= 0 ? std::wstring(L"\x2212 ") : std::wstring(L"+ ")) +
+                widen(ui::format_decimal(std::fabs(delta), 3)) + L" " + tr("since_last"), where,
+                delta <= 0 ? color_good : color_dim, ui::font_kind::note, DT_SINGLELINE);
+        }
+        // The curve, from the oldest iteration to the newest, over the room the card leaves.
+        const RECT plot = {box.left + sc(h, 16), box.top + sc(h, 68), box.right - sc(h, 16),
+            box.bottom - sc(h, 44)};
+        double low = losses[0], high = losses[0];
+        for (double v : losses)
+        {
+            low = std::min(low, v);
+            high = std::max(high, v);
+        }
+        if (high - low < 1e-6) high = low + 1.0;
+        for (int i = 0; i < 3; ++i)
+        {
+            const int y = plot.top + (plot.bottom - plot.top) * i / 2;
+            const RECT rule = {plot.left, y, plot.right, y + 1};
+            HBRUSH grid = CreateSolidBrush(i == 2 ? RGB(236, 238, 242) : RGB(244, 245, 247));
+            FillRect(dc, &rule, grid);
+            DeleteObject(grid);
+        }
+        std::vector<POINT> points;
+        for (size_t i = 0; i < losses.size(); ++i)
+        {
+            POINT p;
+            p.x = plot.left + static_cast<int>((plot.right - plot.left) *
+                (losses.size() == 1 ? 0.5 : static_cast<double>(i) / static_cast<double>(losses.size() - 1)));
+            p.y = plot.bottom - static_cast<int>((plot.bottom - plot.top) * (losses[i] - low) / (high - low));
+            points.push_back(p);
+        }
+        HPEN pen = CreatePen(PS_SOLID, sc(h, 2), RGB(22, 36, 79));
+        const HGDIOBJ old = SelectObject(dc, pen);
+        if (points.size() > 1) Polyline(dc, &points[0], static_cast<int>(points.size()));
+        SelectObject(dc, old);
+        DeleteObject(pen);
+        dot(dc, points.back().x, points.back().y, sc(h, 4), RGB(22, 36, 79));
+        // The strip of the iterations: one mark each, green when it was accepted.
+        const int strip = box.bottom - sc(h, 34), wide = box.right - box.left - sc(h, 32);
+        const size_t marks = std::max<size_t>(accepted.size(), 1);
+        int taken = 0;
+        for (size_t i = 0; i < accepted.size(); ++i)
+        {
+            const int width = wide / static_cast<int>(marks) - sc(h, 3);
+            const RECT mark = {box.left + sc(h, 16) + taken, strip, box.left + sc(h, 16) + taken + width,
+                strip + sc(h, 8)};
+            card(dc, mark, accepted[i] ? color_good : RGB(217, 178, 58),
+                accepted[i] ? color_good : RGB(217, 178, 58), 2);
+            taken += width + sc(h, 3);
+        }
+        int kept = 0;
+        for (size_t i = 0; i < accepted.size(); ++i)
+            if (accepted[i]) ++kept;
+        RECT caption = {box.left + sc(h, 16), box.bottom - sc(h, 22), box.right - sc(h, 16),
+            box.bottom - sc(h, 6)};
+        write(dc, std::to_wstring(accepted.size()) + L" " + tr("word_iterations") + L", " +
+            std::to_wstring(kept) + L" " + tr("word_accepted"), caption, color_dim, ui::font_kind::note,
+            DT_SINGLELINE);
+    }
+
+    // What the generation of the dialogues of a distillation has done, and where it stands.
+    void paint_generation_card(HDC dc, HWND h, const RECT& box, const json& d)
+    {
+        card(dc, box, color_card, color_edge);
+        RECT heading = {box.left + sc(h, 16), box.top + sc(h, 12), box.right - sc(h, 16), box.top + sc(h, 32)};
+        write(dc, tr("card_generation"), heading, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+        if (!d.is_object() || !d.contains("step"))
+        {
+            RECT where = {box.left + sc(h, 16), box.top + sc(h, 36), box.right - sc(h, 16),
+                box.bottom - sc(h, 12)};
+            write(dc, tr("no_generation"), where, color_dim, ui::font_kind::note, DT_WORDBREAK);
+            return;
+        }
+        const std::string step = d["step"].as_string();
+        static const std::vector<std::string> steps = {"preparing", "reading", "downloading", "loading",
+            "generating", "done", "stopped", "failed"};
+        std::wstring where_it_is = std::find(steps.begin(), steps.end(), step) != steps.end()
+            ? tr("step_" + step) : widen(step);
+        if (d["teacher"].as_int(0) > 0)
+            where_it_is += L", " + tr("teacher_rank") + L" " + std::to_wstring(d["teacher"].as_int()) +
+                L" " + tr("of") + L" " + std::to_wstring(d["teachers"].as_int());
+        RECT line = {box.left + sc(h, 16), box.top + sc(h, 34), box.right - sc(h, 16), box.top + sc(h, 52)};
+        write(dc, where_it_is, line, color_ink, ui::font_kind::normal, DT_SINGLELINE | DT_END_ELLIPSIS);
+        const int kept = d["counts"].is_object() ? static_cast<int>(d["counts"]["kept"].as_int(0)) : 0;
+        const int target = std::max<int>(1, static_cast<int>(d["target"].as_int(0)));
+        const RECT gauge = {box.left + sc(h, 16), box.top + sc(h, 58), box.right - sc(h, 16),
+            box.top + sc(h, 64)};
+        bar(dc, h, gauge, static_cast<double>(kept) / target, color_master);
+        RECT counts = {box.left + sc(h, 16), box.top + sc(h, 68), box.right - sc(h, 16), box.top + sc(h, 86)};
+        write(dc, tr("kept") + L" " + std::to_wstring(kept) + L" " + tr("of") + L" " +
+            std::to_wstring(d["target"].as_int(0)) + L", " + std::to_wstring(d["held"].as_int(0)) + L" " +
+            tr("held"), counts, color_dim, ui::font_kind::note, DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    /*
+        What a subscription has spent of its privacy budget: the epsilon the student counts against the
+        bound its policy set, which stops its contribution when it is reached.  Nothing is drawn where
+        this computer leads alone or where the policy sets no bound.
+    */
+    // Whether a subscription of this computer counts a budget, which gives it a column of the readings.
+    bool roles_hold_budget(const json& roles)
+    {
+        if (!roles.is_object() || !roles.contains("student")) return false;
+        const json& st = roles["student"];
+        return st["epsilon_max"].as_double(0) > 0 && st["epsilon"].as_double(-1) >= 0;
+    }
+
+    bool paint_budget(HDC dc, HWND h, const RECT& box, const json& roles)
+    {
+        if (!roles.is_object() || !roles.contains("student")) return false;
+        const json& st = roles["student"];
+        const double max = st["epsilon_max"].as_double(0), spent = st["epsilon"].as_double(-1);
+        if (!(max > 0) || spent < 0) return false;
+        RECT name = {box.left, box.top, box.right, box.top + sc(h, 16)};
+        write(dc, tr("word_budget"), name, color_dim, ui::font_kind::note, DT_SINGLELINE);
+        RECT value = {box.left, box.top + sc(h, 16), box.right, box.top + sc(h, 38)};
+        write(dc, widen(ui::format_decimal(spent, 2)) + L" " + tr("of") + L" " +
+            widen(ui::format_decimal(max, 2)), value, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+        const RECT gauge = {box.left, box.top + sc(h, 42), box.right, box.top + sc(h, 48)};
+        const double part = spent / max;
+        bar(dc, h, gauge, part, part > 0.8 ? RGB(217, 178, 58) : color_student);
+        return true;
+    }
+
+    // What this computer gives to the session: its computation and the readings that bound it.
+    void paint_gauges_card(HDC dc, HWND h, const RECT& box, const json& s)
+    {
+        card(dc, box, color_card, color_edge);
+        RECT heading = {box.left + sc(h, 16), box.top + sc(h, 12), box.right - sc(h, 16), box.top + sc(h, 32)};
+        write(dc, tr("card_gauges"), heading, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+        const json& r = s["readings"];
+        const double cpu = r["cpu_celsius"].as_double(-1), gpu = r["gpu_celsius"].as_double(-1);
+        const double memory = r["memory_available"].as_double(-1);
+        const int cap = static_cast<int>(s["cpu_cap"].as_int(0));
+        const std::wstring names[3] = {tr("word_intensity"), tr("word_processor"),
+            gpu > 0 ? tr("word_card") : tr("word_memory")};
+        const std::wstring values[3] = {std::to_wstring(cap) + L" %",
+            cpu > 0 ? widen(ui::format_decimal(cpu, 0)) + L"\x00B0" L"C" : L"-",
+            gpu > 0 ? widen(ui::format_decimal(gpu, 0)) + L"\x00B0" L"C"
+                : (memory >= 0 ? widen(ui::format_decimal(memory * 100, 0)) + L" %" : L"-")};
+        const double parts[3] = {cap / 100.0, cpu > 0 ? cpu / 100.0 : 0.0,
+            gpu > 0 ? gpu / 100.0 : (memory >= 0 ? memory : 0.0)};
+        const COLORREF colors[3] = {color_student, cpu > 75 ? RGB(217, 178, 58) : color_good,
+            gpu > 75 ? RGB(217, 178, 58) : color_good};
+        // The budget of a subscription takes a column of its own, beside the readings.
+        const int columns = roles_hold_budget(s["roles"]) ? 4 : 3;
+        const int third = (box.right - box.left - sc(h, 32)) / columns;
+        if (columns == 4)
+        {
+            const RECT where = {box.left + sc(h, 16) + 3 * third, box.top + sc(h, 36),
+                box.right - sc(h, 16), box.top + sc(h, 90)};
+            paint_budget(dc, h, where, s["roles"]);
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            const int left = box.left + sc(h, 16) + i * third;
+            RECT name = {left, box.top + sc(h, 36), left + third - sc(h, 10), box.top + sc(h, 52)};
+            write(dc, names[i], name, color_dim, ui::font_kind::note, DT_SINGLELINE);
+            RECT value = {left, box.top + sc(h, 52), left + third - sc(h, 10), box.top + sc(h, 74)};
+            write(dc, values[i], value, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+            const RECT gauge = {left, box.top + sc(h, 78), left + third - sc(h, 10), box.top + sc(h, 84)};
+            bar(dc, h, gauge, parts[i], colors[i]);
+        }
+    }
+
+    // What the roles did, the newest first.
+    void paint_events_card(HDC dc, HWND h, const RECT& box, const json& roles)
+    {
+        card(dc, box, color_card, color_edge);
+        RECT heading = {box.left + sc(h, 16), box.top + sc(h, 12), box.right - sc(h, 16), box.top + sc(h, 32)};
+        write(dc, tr("card_events"), heading, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+        const json& events = roles.is_object() ? roles["events"] : json();
+        int y = box.top + sc(h, 38);
+        int shown_here = 0;
+        for (size_t k = events.size(); k > 0 && y + sc(h, 20) < box.bottom; --k)
+        {
+            RECT where = {box.left + sc(h, 16), y, box.right - sc(h, 16), y + sc(h, 20)};
+            write(dc, widen(events[k - 1].as_string()), where, color_ink, ui::font_kind::note,
+                DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += sc(h, 20);
+            ++shown_here;
+        }
+        if (shown_here == 0)
+        {
+            RECT where = {box.left + sc(h, 16), box.top + sc(h, 38), box.right - sc(h, 16),
+                box.bottom - sc(h, 12)};
+            write(dc, tr("no_events"), where, color_dim, ui::font_kind::note, DT_WORDBREAK);
+        }
+    }
+
+    void paint_observation_page(HDC dc, HWND h, const RECT& c, int top)
+    {
+        const json& s = last_status;
+        if (!s.is_object() || !s.contains("compute"))
+        {
+            RECT box = {c.left, top, c.right, c.bottom};
+            card(dc, box, color_card, color_edge);
+            RECT where = {c.left + sc(h, 16), top + sc(h, 16), c.right - sc(h, 16), top + sc(h, 60)};
+            write(dc, tr("no_service"), where, color_dim, ui::font_kind::normal, DT_WORDBREAK);
+            return;
+        }
+        const int gap = sc(h, 14);
+        const int left_width = std::min<int>((c.right - c.left) * 45 / 100, sc(h, 360));
+        /*
+            The upper row takes what it needs and leaves the events the rest, a short window giving the
+            row less: the three cards of the right column share its height, and the session faces them.
+        */
+        const int tall = std::max<int>(sc(h, 290),
+            std::min<int>(sc(h, 404), static_cast<int>(c.bottom - top - sc(h, 120))));
+        const RECT session = {c.left, top, c.left + left_width, top + tall};
+        const int right = c.left + left_width + gap;
+        const int loss_tall = (tall - 2 * gap) * 42 / 100, generation_tall = (tall - 2 * gap) * 24 / 100;
+        const RECT loss = {right, top, c.right, top + loss_tall};
+        const RECT generation = {right, loss.bottom + gap, c.right, loss.bottom + gap + generation_tall};
+        const RECT gauges = {right, generation.bottom + gap, c.right, session.bottom};
+        const RECT events = {c.left, session.bottom + gap, c.right, c.bottom};
+        paint_session_card(dc, h, session, s);
+        paint_loss_card(dc, h, loss, s["roles"]);
+        paint_generation_card(dc, h, generation, s["distillation"]);
+        paint_gauges_card(dc, h, gauges, s);
+        paint_events_card(dc, h, events, s["roles"]);
+    }
+
     void paint_window(HDC dc, HWND h)
     {
         RECT c = {};
@@ -1450,12 +2497,10 @@ namespace
         const int top = paint_header(dc, h, area);
         if (current_page == tab_state)
             paint_state_page(dc, h, area, top);
+        else if (current_page == tab_observation)
+            paint_observation_page(dc, h, area, top);
         else
-        {
-            // The pages that keep their text and their fields: one card holds them.
-            RECT box = {area.left, top, area.right, area.bottom};
-            card(dc, box, color_card, color_edge);
-        }
+            paint_form_page(dc, h, area, top);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1470,61 +2515,136 @@ namespace
         const RECT c = content_rect(h);
         const int top = c.top + sc(h, 62), pad = sc(h, 12);
         const bool state = current_page == tab_state;
-        ShowWindow(text, state ? SW_HIDE : SW_SHOW);
         for (HWND b : {enable_button, disable_button, selftest_button})
             ShowWindow(b, state ? SW_SHOW : SW_HIDE);
         const WPARAM normal = reinterpret_cast<WPARAM>(ui::font(h, ui::font_kind::normal));
-        const WPARAM note = reinterpret_cast<WPARAM>(ui::font(h, ui::font_kind::note));
         const WPARAM mono = reinterpret_cast<WPARAM>(ui::font(h, ui::font_kind::mono));
-        SendMessageW(text, WM_SETFONT, mono, TRUE);
+        // The fonts first: what measures a button reads the font it carries.
+        for (HWND b : {enable_button, disable_button, selftest_button})
+            SendMessageW(b, WM_SETFONT, normal, TRUE);
+        for (action& a : actions)
+            if (a.tab == current_page) SendMessageW(a.button, WM_SETFONT, normal, TRUE);
         if (state)
         {
-            const int bw = sc(h, 150), bh = sc(h, 32), bottom = c.bottom - bh;
-            ui::place(enable_button, c.left, bottom, bw, bh);
-            ui::place(disable_button, c.left + bw + sc(h, 8), bottom, bw, bh);
-            ui::place(selftest_button, c.left + 2 * (bw + sc(h, 8)), bottom, sc(h, 190), bh);
+            // The State page has its own cards: the text of the other pages stays out of it.
+            ShowWindow(text, SW_HIDE);
+            int rows = 0;
+            const std::vector<RECT> places = state_places(h, c, rows);
+            const int bar = c.bottom - state_footer(h, c) + sc(h, 16);
+            size_t at = 0;
+            for (HWND b : {enable_button, disable_button, selftest_button})
+            {
+                if (at >= places.size()) break;
+                const RECT& where = places[at++];
+                ui::place(b, where.left, bar + where.top, where.right - where.left,
+                    where.bottom - where.top);
+            }
             return;
         }
-        int fields_here = 0, actions_here = 0;
+        int fields_here = 0;
         for (const field& f : fields)
             if (f.tab == current_page) ++fields_here;
-        for (const action& a : actions)
-            if (a.tab == current_page) ++actions_here;
-        const int inner = c.right - c.left - 2 * pad;
-        const int columns = std::max(1, std::min(3, inner / sc(h, 230)));
-        const int cell = inner / columns;
-        const int field_rows = (fields_here + columns - 1) / columns;
-        const int action_rows = actions_here > 0 ? 1 : 0;
-        const int form = field_rows * sc(h, 50) + action_rows * sc(h, 40) + (fields_here + actions_here ? pad : 0);
-        ui::place(text, c.left + pad, top + pad, inner,
-            std::max<int>(sc(h, 60), static_cast<int>(c.bottom - top - 2 * pad - form)));
-        int k = 0;
+        const page_space room = space_of_page(h, c, top, fields_here > 0);
+        const int footer = room.footer;
+        /*
+            What the service says of the page: on a card of its own above the cards of the settings, or
+            over the whole page when it has none.
+        */
+        // The State page has its cards and the page of observation is drawn whole: neither keeps a text.
+        ShowWindow(text, current_page == tab_observation ? SW_HIDE : SW_SHOW);
+        SendMessageW(text, WM_SETFONT, current_page == tab_resources ? mono : normal, TRUE);
+        ui::place(text, c.left + pad, top + pad, c.right - c.left - 2 * pad,
+            std::max<int>(sc(h, 40), room.status - 2 * pad));
+        const int cards_top = room.cards_top, cards_bottom = room.cards_bottom;
+        /*
+            The cards are laid out once to know what the page takes, which bounds the scrolling; a scroll
+            that the bound moved lays them out again, so that what is placed is what is painted.
+        */
+        const int band = std::max(0, cards_bottom - cards_top);
+        std::vector<group_box> groups = page_groups(h, c, room);
+        const int reach = std::max(0, page_height - band);
+        const int wanted = std::max(0, std::min(scroll, reach));
+        if (wanted != scroll)
+        {
+            scroll = wanted;
+            groups = page_groups(h, c, room);
+        }
         for (field& f : fields)
         {
             if (f.tab != current_page) continue;
-            const int x = c.left + pad + (k % columns) * cell;
-            const int y = c.bottom - pad - form + (k / columns) * sc(h, 50);
-            SendMessageW(f.caption, WM_SETFONT, note, TRUE);
+            // A row shows its controls once it is whole inside the band: half a row would place them
+            // over the status of the page or over its actions, which no clipping of the painting holds.
+            const bool seen = band > 0 && f.box.top >= cards_top && f.box.bottom <= cards_bottom;
+            ShowWindow(f.edit, seen && f.kind != row_kind::toggle ? SW_SHOW : SW_HIDE);
+            if (f.pick) ShowWindow(f.pick, seen ? SW_SHOW : SW_HIDE);
+            if (!seen) continue;
+            if (f.kind == row_kind::toggle)
+            {
+                // The switch is a button the window draws: the keyboard reaches it like any other.
+                const int wide = sc(h, 38), high = sc(h, 21);
+                ui::place(f.pick, f.box.right - sc(h, 14) - wide,
+                    (f.box.top + f.box.bottom) / 2 - high / 2, wide, high);
+                continue;
+            }
             SendMessageW(f.edit, WM_SETFONT, normal, TRUE);
-            ui::place(f.caption, x, y, cell - sc(h, 10), sc(h, 16));
-            ui::place(f.edit, x, y + sc(h, 18), cell - sc(h, 10), sc(h, 26));
-            ++k;
+            const int right = f.box.right - sc(h, 14), height = sc(h, 26);
+            if (f.kind == row_kind::folder || f.kind == row_kind::file)
+            {
+                const int button = sc(h, 92), y = f.box.bottom - sc(h, 36);
+                ui::place(f.edit, f.box.left + sc(h, 14), y,
+                    right - f.box.left - sc(h, 28) - button - sc(h, 8), height);
+                ui::place(f.pick, right - button, y - sc(h, 1), button, sc(h, 28));
+            }
+            else
+            {
+                const int width = f.kind == row_kind::number ? sc(h, 82)
+                    : f.kind == row_kind::choice ? sc(h, 156) : sc(h, 186);
+                const int unit = f.kind == row_kind::number && *f.unit ? sc(h, 54) : 0;
+                const int y = (f.box.top + f.box.bottom) / 2 - height / 2;
+                // A list opens downwards: the height given to it is the one of its list.
+                ui::place(f.edit, right - width - unit, y, width,
+                    f.kind == row_kind::choice ? sc(h, 140) : height);
+            }
         }
-        int b = 0;
+        int rows = 0;
+        const std::vector<RECT> places = action_places(h, c, rows);
+        const int bar = c.bottom - footer + sc(h, 16);
+        size_t at = 0;
         for (action& a : actions)
         {
-            if (a.tab != current_page) continue;
-            const int bw = sc(h, 150);
-            SendMessageW(a.button, WM_SETFONT, normal, TRUE);
-            ui::place(a.button, c.left + pad + b * (bw + sc(h, 8)), c.bottom - pad - sc(h, 32), bw, sc(h, 32));
-            ++b;
+            if (a.tab != current_page || at >= places.size()) continue;
+            const RECT& where = places[at++];
+            ui::place(a.button, where.left, bar + where.top, where.right - where.left,
+                where.bottom - where.top);
         }
+        /*
+            The bar of the scrolling at the end: showing or hiding it changes the frame of the window,
+            which lays the page out again from inside this call, and whatever follows would work from a
+            client rectangle that no longer holds.
+        */
+        SCROLLINFO info = {sizeof(info)};
+        info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        info.nMin = 0;
+        info.nMax = std::max(0, page_height - 1);
+        info.nPage = static_cast<UINT>(std::max(1, band));
+        info.nPos = scroll;
+        SetScrollInfo(h, SB_VERT, &info, TRUE);
+        ShowScrollBar(h, SB_VERT, fields_here > 0 && band > 0 && page_height > band);
+    }
+
+    // The timer of the moving parts: on with the page of observation shown, off everywhere else.
+    void set_motion(HWND h)
+    {
+        if (current_page == tab_observation && IsWindowVisible(h)) SetTimer(h, motion_timer, 50, nullptr);
+        else KillTimer(h, motion_timer);
     }
 
     void select_page(HWND h, int which)
     {
         if (which < 0 || which >= tab_count || which == current_page) return;
         current_page = which;
+        scroll = 0;
+        set_motion(h);
         show_tab_controls(current_page);
         RECT c = {};
         GetClientRect(h, &c);
@@ -1544,22 +2664,38 @@ namespace
                 text = CreateWindowExW(0, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY, 0, 0, 0, 0, h,
                     reinterpret_cast<HMENU>(id_text), nullptr, nullptr);
-                enable_button = ui::button(h, tr("enable"), id_enable);
-                disable_button = ui::button(h, tr("disable"), id_disable);
-                selftest_button = ui::button(h, tr("selftest"), id_selftest);
+                enable_button = ui::button(h, tr("enable"), id_enable, BS_OWNERDRAW);
+                disable_button = ui::button(h, tr("disable"), id_disable, BS_OWNERDRAW);
+                selftest_button = ui::button(h, tr("selftest"), id_selftest, BS_OWNERDRAW);
                 for (size_t i = 0; i < fields.size(); ++i)
                 {
                     field& f = fields[i];
-                    f.caption = ui::label(h, tr(f.label), 0, 0, ui::font_kind::note);
-                    f.edit = ui::edit(h, widen(f.initial),
-                        static_cast<int>(id_field0 + static_cast<int>(i)));
-                    ShowWindow(f.caption, SW_HIDE);
+                    const int id = static_cast<int>(id_field0 + static_cast<int>(i));
+                    if (f.kind == row_kind::choice)
+                    {
+                        f.edit = ui::combo(h, id);
+                        for (const std::wstring& value : typed_list(widen(f.values)))
+                            SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(value.c_str()));
+                        SendMessageW(f.edit, CB_SELECTSTRING, static_cast<WPARAM>(-1),
+                            reinterpret_cast<LPARAM>(widen(f.initial).c_str()));
+                    }
+                    else
+                    {
+                        f.edit = ui::edit(h, widen(f.initial), id);
+                    }
+                    if (f.kind == row_kind::folder || f.kind == row_kind::file || f.kind == row_kind::toggle)
+                    {
+                        f.pick = ui::button(h, f.kind == row_kind::toggle ? L"" : tr("choose"),
+                            static_cast<int>(id_pick0 + static_cast<int>(i)), BS_OWNERDRAW);
+                        ShowWindow(f.pick, SW_HIDE);
+                    }
                     ShowWindow(f.edit, SW_HIDE);
                 }
                 for (size_t i = 0; i < actions.size(); ++i)
                 {
                     action& a = actions[i];
-                    a.button = ui::button(h, tr(a.label), static_cast<int>(id_action0 + static_cast<int>(i)));
+                    a.button = ui::button(h, tr(a.label), static_cast<int>(id_action0 + static_cast<int>(i)),
+                        BS_OWNERDRAW);
                     ShowWindow(a.button, SW_HIDE);
                 }
                 show_tab_controls(current_page);
@@ -1594,11 +2730,49 @@ namespace
             {
                 const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
                 if (x < rail_width(h))
-                    for (int i = 0; i < tab_count; ++i)
+                {
+                    for (int i : shown_tabs())
                     {
                         const RECT r = rail_item(h, i);
                         if (y >= r.top && y < r.bottom) { select_page(h, i); break; }
                     }
+                    return 0;
+                }
+                return 0;
+            }
+            case WM_MOUSEWHEEL:
+            {
+                // A page that scrolls nothing leaves the wheel to the text it holds.
+                if (page_height <= 0) break;
+                scroll -= GET_WHEEL_DELTA_WPARAM(wp) * sc(h, 48) / WHEEL_DELTA;
+                RECT c = {};
+                GetClientRect(h, &c);
+                layout(c.right, c.bottom);
+                InvalidateRect(h, nullptr, FALSE);
+                return 0;
+            }
+            case WM_VSCROLL:
+            {
+                SCROLLINFO info = {sizeof(info)};
+                info.fMask = SIF_ALL;
+                GetScrollInfo(h, SB_VERT, &info);
+                const int step = static_cast<int>(info.nPage) / 8;
+                switch (LOWORD(wp))
+                {
+                    case SB_LINEUP: scroll -= step; break;
+                    case SB_LINEDOWN: scroll += step; break;
+                    case SB_PAGEUP: scroll -= static_cast<int>(info.nPage); break;
+                    case SB_PAGEDOWN: scroll += static_cast<int>(info.nPage); break;
+                    case SB_TOP: scroll = 0; break;
+                    case SB_BOTTOM: scroll = page_height; break;
+                    case SB_THUMBTRACK:
+                    case SB_THUMBPOSITION: scroll = info.nTrackPos; break;
+                    default: return 0;
+                }
+                RECT c = {};
+                GetClientRect(h, &c);
+                layout(c.right, c.bottom);
+                InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
             case WM_MOUSEMOVE:
@@ -1606,7 +2780,7 @@ namespace
                 const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
                 int over = -1;
                 if (x < rail_width(h))
-                    for (int i = 0; i < tab_count; ++i)
+                    for (int i : shown_tabs())
                     {
                         const RECT r = rail_item(h, i);
                         if (y >= r.top && y < r.bottom) { over = i; break; }
@@ -1633,14 +2807,20 @@ namespace
                     InvalidateRect(h, &rail, FALSE);
                 }
                 return 0;
+            case WM_CTLCOLORBTN:
+            {
+                // What a drawn button erases with, outside the rounded face the window paints.
+                if (!card_brush) card_brush = CreateSolidBrush(color_card);
+                SetBkColor(reinterpret_cast<HDC>(wp), color_card);
+                return reinterpret_cast<LRESULT>(card_brush);
+            }
             case WM_CTLCOLORSTATIC:
             case WM_CTLCOLOREDIT:
             {
                 // The fields and the texts sit on the card of their page.
                 if (!card_brush) card_brush = CreateSolidBrush(color_card);
                 SetBkColor(reinterpret_cast<HDC>(wp), color_card);
-                SetTextColor(reinterpret_cast<HDC>(wp),
-                    reinterpret_cast<HWND>(lp) == text ? color_ink : color_dim);
+                SetTextColor(reinterpret_cast<HDC>(wp), color_ink);
                 return reinterpret_cast<LRESULT>(card_brush);
             }
             case WM_COMMAND:
@@ -1650,7 +2830,140 @@ namespace
                 else if (LOWORD(wp) >= id_action0 && LOWORD(wp) < id_action0 + static_cast<int>(actions.size()) &&
                          HIWORD(wp) == BN_CLICKED)
                     on_action(actions[static_cast<size_t>(LOWORD(wp) - id_action0)].label);
+                else if (LOWORD(wp) >= id_pick0 && LOWORD(wp) < id_pick0 + static_cast<int>(fields.size()) &&
+                         HIWORD(wp) == BN_CLICKED &&
+                         fields[static_cast<size_t>(LOWORD(wp) - id_pick0)].kind == row_kind::toggle)
+                {
+                    // The switch of the row: its field holds the value the requests read.
+                    field& f = fields[static_cast<size_t>(LOWORD(wp) - id_pick0)];
+                    const bool on = typed_choice(f.label) != "no";
+                    SetWindowTextW(f.edit, on ? L"no" : L"yes");
+                    SendMessageW(f.edit, EM_SETMODIFY, TRUE, 0);
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                else if (LOWORD(wp) >= id_pick0 && LOWORD(wp) < id_pick0 + static_cast<int>(fields.size()) &&
+                         HIWORD(wp) == BN_CLICKED)
+                {
+                    /*
+                        A folder chosen is added to what the row holds: a row that names one folder takes
+                        its place, a row that names a list keeps the folders it already has.
+                    */
+                    field& f = fields[static_cast<size_t>(LOWORD(wp) - id_pick0)];
+                    if (f.kind == row_kind::file)
+                    {
+                        // The file of a model taken up: the dialog of Windows, under the folder it holds.
+                        wchar_t chosen[1024] = L"";
+                        const std::wstring held = field_text(f.label);
+                        if (held.size() < 1000) wcscpy_s(chosen, 1024, held.c_str());
+                        OPENFILENAMEW open = {};
+                        open.lStructSize = sizeof(open);
+                        open.hwndOwner = h;
+                        open.lpstrFilter = L"parameters.bin\0parameters.bin\0*.bin\0*.bin\0\0";
+                        open.lpstrFile = chosen;
+                        open.nMaxFile = 1024;
+                        open.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                        if (GetOpenFileNameW(&open))
+                        {
+                            SetWindowTextW(f.edit, chosen);
+                            SendMessageW(f.edit, EM_SETMODIFY, TRUE, 0);
+                        }
+                        return 0;
+                    }
+                    const std::wstring current = field_text(f.label);
+                    const std::wstring picked = ui::choose_folder(h, typed_list(current).empty()
+                        ? std::wstring() : typed_list(current).front());
+                    if (picked.empty()) return 0;
+                    const bool one = f.single;
+                    std::wstring value = picked;
+                    if (!one && !current.empty())
+                    {
+                        value = current;
+                        bool already = false;
+                        for (const std::wstring& folder : typed_list(current))
+                            if (_wcsicmp(folder.c_str(), picked.c_str()) == 0) already = true;
+                        if (!already) value += L"; " + picked;
+                    }
+                    SetWindowTextW(f.edit, value.c_str());
+                    SendMessageW(f.edit, EM_SETMODIFY, TRUE, 0);
+                }
                 return 0;
+            case WM_DRAWITEM:
+            {
+                const DRAWITEMSTRUCT* d = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+                if (d->CtlType != ODT_BUTTON) break;
+                // The button of a switch is the switch: the window paints it from the value of its row.
+                if (d->CtlID >= static_cast<UINT>(id_pick0) &&
+                    d->CtlID < static_cast<UINT>(id_pick0) + fields.size() &&
+                    fields[d->CtlID - static_cast<UINT>(id_pick0)].kind == row_kind::toggle)
+                {
+                    const field& f = fields[d->CtlID - static_cast<UINT>(id_pick0)];
+                    RECT where = d->rcItem;
+                    HBRUSH page = CreateSolidBrush(color_card);
+                    FillRect(d->hDC, &where, page);
+                    DeleteObject(page);
+                    paint_switch(d->hDC, h, where, typed_choice(f.label) != "no");
+                    if ((d->itemState & ODS_FOCUS) != 0)
+                    {
+                        RECT ring = {where.left - sc(h, 3), where.top - sc(h, 3), where.right + sc(h, 3),
+                            where.bottom + sc(h, 3)};
+                        DrawFocusRect(d->hDC, &ring);
+                    }
+                    return TRUE;
+                }
+                /*
+                    The first action of a page is the one it is there for: it carries the navy of the
+                    component, the others a white face and a thin edge.  A button pressed or under the
+                    mouse darkens.
+                */
+                // The action a page is there for: the first of its own, and the computation on the State page.
+                const bool first = d->CtlID == static_cast<UINT>(id_enable) ||
+                    d->CtlID == static_cast<UINT>(id_action0) ||
+                    (d->CtlID > static_cast<UINT>(id_action0) &&
+                     d->CtlID < static_cast<UINT>(id_action0 + static_cast<int>(actions.size())) &&
+                     actions[d->CtlID - static_cast<UINT>(id_action0)].tab !=
+                         actions[d->CtlID - static_cast<UINT>(id_action0) - 1].tab);
+                const bool pressed = (d->itemState & ODS_SELECTED) != 0;
+                const bool off = (d->itemState & ODS_DISABLED) != 0;
+                COLORREF face = first ? RGB(22, 36, 79) : RGB(253, 253, 254);
+                COLORREF edge = first ? RGB(22, 36, 79) : RGB(211, 215, 224);
+                COLORREF ink = first ? RGB(255, 255, 255) : RGB(31, 36, 48);
+                if (pressed)
+                {
+                    face = first ? RGB(14, 25, 58) : RGB(240, 242, 246);
+                    edge = first ? RGB(14, 25, 58) : RGB(190, 196, 208);
+                }
+                if (off)
+                {
+                    face = first ? RGB(148, 157, 177) : RGB(248, 249, 251);
+                    edge = RGB(219, 223, 231);
+                    ink = first ? RGB(255, 255, 255) : RGB(146, 154, 169);
+                }
+                card(d->hDC, d->rcItem, face, edge, 7);
+                const int length = GetWindowTextLengthW(d->hwndItem);
+                std::wstring label(static_cast<size_t>(length) + 1, L'\0');
+                label.resize(static_cast<size_t>(GetWindowTextW(d->hwndItem, &label[0], length + 1)));
+                RECT where = d->rcItem;
+                write(d->hDC, label, where, ink, ui::font_kind::normal,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                if ((d->itemState & ODS_FOCUS) != 0)
+                {
+                    RECT ring = {d->rcItem.left + sc(h, 3), d->rcItem.top + sc(h, 3),
+                        d->rcItem.right - sc(h, 3), d->rcItem.bottom - sc(h, 3)};
+                    DrawFocusRect(d->hDC, &ring);
+                }
+                return TRUE;
+            }
+            case WM_GETMINMAXINFO:
+            {
+                // Under this size a page has no room for its status, its cards and its actions at once.
+                MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
+                RECT want = {0, 0, sc(h, 820), sc(h, 560)};
+                AdjustWindowRectEx(&want, static_cast<DWORD>(GetWindowLongPtrW(h, GWL_STYLE)), FALSE,
+                    static_cast<DWORD>(GetWindowLongPtrW(h, GWL_EXSTYLE)));
+                mm->ptMinTrackSize.x = want.right - want.left;
+                mm->ptMinTrackSize.y = want.bottom - want.top;
+                return 0;
+            }
             case WM_DPICHANGED:
             {
                 const RECT* r = reinterpret_cast<const RECT*>(lp);
@@ -1659,10 +2972,25 @@ namespace
                 return 0;
             }
             case WM_TIMER:
+                if (wp == motion_timer)
+                {
+                    ++phase;
+                    if (current_page == tab_observation && IsWindowVisible(h))
+                    {
+                        const RECT area = content_rect(h);
+                        RECT moving = {area.left, area.top, area.right, area.bottom};
+                        InvalidateRect(h, &moving, FALSE);
+                    }
+                    return 0;
+                }
                 refresh();
+                return 0;
+            case WM_SHOWWINDOW:
+                set_motion(h);
                 return 0;
             case WM_CLOSE:
                 ShowWindow(h, SW_HIDE);
+                KillTimer(h, motion_timer);
                 return 0;
         }
         return DefWindowProcW(h, msg, wp, lp);
@@ -1809,14 +3137,14 @@ namespace
             if (!q.is_object() || !label_of(type) || (requests.size() > 1 && type != "master_accept"))
                 return 2;
             summary += L"\r\n\r\n" + tr(label_of(type));
-            // What the request carries: the key of an organization by its beginning alone, and what a grant names.
+            // What the request carries, and what a grant names.
             json shown_values = json::object();
             if (type == "policy")
                 shown_values = q["fields"];
             else if (type == "master_create")
                 shown_values = q["master"];
-            else if (type == "student_join")
-                shown_values["organization_key"] = q["student"]["organization_key"].as_string().substr(0, 8) + "...";
+            else if (type == "master_pin")
+                shown_values["master_fingerprint"] = q["fingerprint"].as_string();
             else if (type == "relay")
             {
                 shown_values["url"] = q["settings"]["url"].as_string();
@@ -1917,11 +3245,13 @@ namespace
                 message += widen(reply["error"].as_string()) + L"\r\n";
                 code = 1;
             }
-            else if (reply.contains("organization_key") && !reply["organization_key"].as_string().empty())
+            else if (reply.contains("fingerprint") && !reply["fingerprint"].as_string().empty())
             {
-                const std::string key = reply["organization_key"].as_string();
-                message += to_clipboard(key) ? tr("key_copied") + L"\r\n" :
-                    tr("key_not_copied") + L"\r\n" + widen(key) + L"\r\n";
+                // The fingerprint of the identity just drawn: what every student of this infrastructure
+                // pins, and what the master publishes beside its component.
+                const std::string named = reply["fingerprint"].as_string();
+                message += to_clipboard(named) ? tr("key_copied") + L"\r\n" :
+                    tr("key_not_copied") + L"\r\n" + widen(named) + L"\r\n";
             }
         }
         MessageBoxW(nullptr, (message.empty() ? tr("done") : message).c_str(), L"Albireo-Training",
@@ -2013,6 +3343,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
+        // The keyboard goes through the pages: the tabulation moves from one control to the next, the
+        // space turns a switch over and presses a button.
+        if (window != nullptr && IsDialogMessageW(window, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

@@ -29,9 +29,8 @@
     service calls it between two polls of the relay, the simulations of the tests in a loop.
 
     A student enters a session by a "subscribe" to the box of the master: its public keys, its
-    hardware, its volumes and, in a session of an organization, the proof that it holds the key of
-    the organization (membership_proof()). The master checks the signature with the key the request
-    gives, the proof and the requirements of its description, then accepts the request at once or
+    hardware and its volumes. The master checks the signature with the key the request gives and the
+    requirements of its description, then accepts the request at once or
     when accept() is called. Every member accepted between two rounds receives, in its own box and
     before the next round, the content key of the epoch, the position of the box of all from which
     to read, and the state of the model at that round: a member joins at a round boundary, or at the
@@ -389,6 +388,12 @@ namespace training
         virtual double tokens_per_step() = 0;
     };
 
+    // What a round message carries of the clipping norm (wire.cpp), so that a norm at a bound is one a
+    // master can publish, and the fewest students of a round whose answers move it.
+    const double min_clip_norm = 1e-9;
+    const double max_clip_norm = 1e9;
+    const long long least_under_reports = 3;
+
     struct stop_conditions
     {
         /*!
@@ -464,6 +469,26 @@ namespace training
         long long rounds = 10;
         long long min_students = 1;            // members a round waits for before it starts
         double clip_norm = 10;                 // bound of the Euclidean norm of an update
+        /*
+            The clipping norm that follows the updates of a session: each student says whether its update
+            stayed under the norm, noised by clip_noise when it trains on the documents of its computer,
+            and the master moves the norm after every round, by the median of the answers of the round,
+            so that the fraction of updates under it reaches clip_quantile.  A quantile of 0 keeps the
+            norm where the master set it.  The norm stays between a hundredth and a hundred times the one
+            the session opened with, and one round moves it by a factor of exp(clip_step) at most.
+
+            A student that trains on the documents of its computer counts that answer in its privacy
+            budget as it counts its update, so a session on local documents spends about twice as much per
+            round as one that leaves the norm fixed: clip_noise is a multiplier of the same shape as the
+            noise of the policy, and a noise below it costs far more than the update itself.  A noise of 0
+            leaves the budget of such a student unbounded, which stops it before its first round rather
+            than release an exact answer about its documents.  On the data of a master nothing is noised
+            and nothing is counted, since the answer tells that master about its own documents.  The
+            clamp of an answer, [-4, 5], is centred on a quantile of 0.5, the only one the component sets.
+        */
+        double clip_quantile = 0;
+        double clip_step = 0.2;
+        double clip_noise = 1;
         // The master alone reads the three that follow: the members a round draws at most (0: no
         // bound), the memory the updates of a round may take, and the requests per second the polls
         // of the cohort may cost the relay, from which it publishes the pause between two polls.
@@ -484,13 +509,13 @@ namespace training
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                How a master takes the requests of subscription: the proof key of its organization
-                (32 bytes; empty for a public session, whose requests carry no proof), whether it
-                accepts at once every request that meets the rules or keeps them for accept() and
-                decline(), the bounds of its cohort and of the requests it keeps, and the
-                requirements of its description.
+                How a master takes the requests of subscription: whether it accepts at once every
+                request that meets the rules or keeps them for accept() and decline(), the bounds of
+                its cohort and of the requests it keeps, and the requirements of its description.
+                A request carries no secret: what admits a student is the decision of the master,
+                which takes every request that meets the rules at once when automatic is set, and keeps
+                them for accept() and decline() otherwise.
         !*/
-        std::string proof_key;
         bool automatic = true;
         size_t max_students = 1000;
         size_t max_pending = 1000;
@@ -574,6 +599,9 @@ namespace training
         // the lowest it measured before, when enough students sent losses.
         double rise = std::numeric_limits<double>::quiet_NaN();
         bool diverging = false;     // most losses at the state of the round were not finite
+        // The clipping norm the round clipped its updates to, in a session that moves it; 0 in one that
+        // does not.
+        double clip_norm = 0;
     };
 
     class master_engine
@@ -608,10 +636,30 @@ namespace training
         std::string agree_public() const { return agree_.public_der(); }
         std::string key_id() const { return sign_.key_id(); }
 
-        // The description of the session, signed, sealed under description_key for an organization.
-        std::string description(const session_description& d, const std::string& description_key) const;
+        /*!
+            requires
+                - set_identity() was called with the identity of the master of this infrastructure.
+            ensures
+                - Returns the description of the session, signed by the key of the session and carrying
+                  the identity of the master with its signature over the keys of the session, which is
+                  what a student checks against the fingerprint it pinned.
+            throws
+                - std::runtime_error when no identity was given.
+        !*/
+        std::string description(const session_description& d) const;
 
-        // How the requests of subscription are taken; by default at once, without proof.
+        /*!
+            ensures
+                - Gives the engine the identity of the master, a PEM private key whose public half the
+                  students of this infrastructure know by its fingerprint. The identity signs the
+                  descriptions of the sessions, and nothing else: the rounds and the states carry the
+                  keys of the session alone, so that the identity is used as little as a root is.
+            throws
+                - std::runtime_error when the key cannot be read.
+        !*/
+        void set_identity(const std::string& identity_private_pem);
+
+        // How the requests of subscription are taken; by default kept for the decision of the master.
         void set_subscription_rules(const subscription_rules& rules) { rules_ = rules; }
 
         // Accepts a student without a request: it joins at the next round boundary or extension.
@@ -625,6 +673,21 @@ namespace training
         // Removes a member: it receives an exclusion with the reason, the others a new epoch.
         bool exclude(const std::string& key_id, const std::string& reason = "excluded");
         size_t members() const { return members_.size(); }
+
+        // What a master knows of one of its members, for the window that lists its pool.
+        struct member_state
+        {
+            std::string key_id;
+            long long heard_at = 0;      // when it joined or last sent a message
+            long long share = -1;        // its share of the data of the master, -1 for none
+            int resyncs = 0;             // states sent again since its last update taken
+            bool joining = false;        // accepted, waiting for the next round or extension to enter
+            bool in_cohort = false;      // drawn for the round under way
+            bool contributed = false;    // its update of the round under way has arrived
+        };
+
+        // Its members and those joining, by their key, oldest first.
+        std::vector<member_state> pool() const;
 
         // Ends the session before its last round: every member stops and purges what it produced.
         void dissolve(const std::string& reason = "master_stopped");
@@ -656,6 +719,9 @@ namespace training
         !*/
         void set_tokenizer(std::string serialized);
         const std::string& tokenizer_digest() const { return tokenizer_digest_; }
+        // The tokenizer itself, which an export carries so that a session taking the parameters up holds
+        // the tokenizer their rows were learned for; empty for a session of byte tokens.
+        const std::string& tokenizer() const { return tokenizer_; }
 
         // Advances the session as far as the messages received allow; false when nothing moved.
         bool step(long long now);
@@ -802,6 +868,22 @@ namespace training
         std::deque<std::pair<long long, long long>> floors_;    // round, last position to all before it
         long long started_ = 0;                   // the first step of this master
         long long contributions_ = 0;             // updates taken over the session
+        /*
+            What the students of the round said of their updates against the clipping norm, one value per
+            student, and the bounds that norm stays between, a hundredth and a hundred times the one the
+            session opened with.  The median of the values decides, and a round of fewer than
+            least_under_reports of them moves nothing: a mean would let one student of a small cohort
+            drive the norm to either bound, which either stops the session learning (the floor) or voids
+            the clipping and multiplies the noise of every update (the ceiling).
+        */
+        // The identity of the master, which signs the descriptions of its sessions.
+        std::string identity_pem_, identity_der_;
+        std::vector<double> under_;
+        double opening_clip_norm_ = 0;            // what the session opened with, which its checkpoint keeps
+        double clip_norm_floor_ = 0;
+        double clip_norm_ceiling_ = 0;
+        // The bounds the clipping norm stays between, from the norm the session opened with.
+        void set_clip_bounds(double opening);
         long long below_quorum_since_ = 0;        // since when the members are fewer than the quorum
         long long last_taken_at_ = 0;             // when a round last took an update, or the first started
         bool blocked_ = false;                    // the first sending waits for room on the relay
@@ -850,11 +932,11 @@ namespace training
         std::string key_id() const { return sign_.key_id(); }
 
         // Joins the session on the relay, at once and throwing the failure of the relay, and asks the
-        // master for a subscription, with the proof of membership when a proof key is given (a session
-        // of an organization). The request then belongs to the sendings of the engine, checkpointed
+        // master for a subscription, which that master attaches or declines. The request then belongs
+        // to the sendings of the engine, checkpointed
         // before it leaves; subscribed() tells it, after a restore too, and a relay that failed the
         // membership leaves it false, so that the subscription is asked again.
-        void subscribe(const subscription_offer& offer, const std::string& proof_key);
+        void subscribe(const subscription_offer& offer);
         bool subscribed() const { return subscribed_; }
         // Leaves the session: the master receives the reason, the relay forgets the membership.
         void unsubscribe(const std::string& reason);
@@ -880,6 +962,8 @@ namespace training
         const std::vector<std::string>& refusals() const { return refusals_; }
         // The privacy spent so far, infinite once a release without noise left the computer.
         double epsilon_spent() const;
+        // The clipping norm of the session as this student knows it, which the master moves.
+        double clip_norm() const;
         // Whether the student stopped contributing at the bound of its budget.
         bool exhausted() const { return exhausted_; }
         // The loss of its held-out data at the state of the last round it trained, and that round (-1 for
@@ -950,6 +1034,9 @@ namespace training
         std::string master_sign_, master_agree_;
         trainable& model_;
         session_settings settings_;
+        // The clipping norm this student first read of the session: the norm a round tells it stays within
+        // a hundredth and a hundred times that one, as it does for the master that moves it.
+        double opening_clip_norm_ = 0;
         key_pair sign_, agree_;
         std::map<long long, std::string> keys_;   // content keys by epoch
         long long seq_ = 0, master_seq_ = 0, master_seq_own_ = 0, after_all_ = 0, after_own_ = 0;

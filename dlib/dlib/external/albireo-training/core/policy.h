@@ -83,16 +83,18 @@ namespace training
         // code (every other place replaced), and the bound of the shift of the dates of a document, in days.
         bool keep_cities = true;
         long long date_shift_days = 180;
-        bool public_master_local_documents = false;    // decision D2: off by default
         bool accept_master_data = true;
         long long master_data_mb = 4096;
+        /*
+            What this computer gives of its own documents, and what it asks of a session that reads
+            them. An infrastructure has one master, which this computer pinned when it was installed,
+            so a session is one of trust by default: the documents are given, with no least noise and
+            no bound on the budget. Each of the three is changed here at any moment, and the session
+            then gets the stricter of what it asks and what this says.
+        */
+        bool local_documents = true;                   // false: the computer gives no document of its own
         double noise_floor = 0;                        // the least noise multiplier
-        double max_epsilon = 0;                        // the largest budget, 0 for no bound (by default:
-                                                       // a session of trust, whose master may require one)
-        // What a public master that the computer lets read its documents gets at least: the trust of a
-        // subscription holds within an organization. 0 for none.
-        double public_noise_floor = 1;
-        double public_max_epsilon = 10;
+        double max_epsilon = 0;                        // the largest budget, 0 for no bound
         double delta = 1e-6;
 
         static local_policy from_json(const json& value, const std::string& path = "policy");
@@ -130,10 +132,10 @@ namespace training
             - Returns what a student applies to a session: the families both allow, the criteria
               of the master, the stricter of the two pseudonymizations, the larger noise, the
               smaller budget and the smaller delta.
-            - A public master gets no local document unless the local policy allows it, and a
-              session that brings the data of its master gets none.
+            - A master gets no local document unless the local policy allows it
+              (local_documents), and a session that brings the data of its master gets none.
     !*/
-    effective_policy intersect(const local_policy& local, const master_rules& rules, bool public_master);
+    effective_policy intersect(const local_policy& local, const master_rules& rules);
 
     /*!
         requires

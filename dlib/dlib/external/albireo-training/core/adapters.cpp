@@ -1,0 +1,373 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+
+#include "adapters.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+#include <dlib/data_io/gguf_weight_loader.h>
+#include <dlib/data_io/language_model_data.h>
+#include <dlib/dnn.h>
+#include <dlib/tokenizer/hf_tokenizer.h>
+
+#include "../../albireo/common/platform.h"
+#include "../../albireo/host/crypto.h"
+
+namespace albireo
+{
+namespace training
+{
+    namespace
+    {
+        dlib::adapter_method method_of(const std::string& name)
+        {
+            if (name == "lora") return dlib::adapter_method::lora;
+            if (name == "dora") return dlib::adapter_method::dora;
+            throw std::invalid_argument("adapters: an unknown method, " + name);
+        }
+
+        dlib::adapter_plan plan_of(const adapter_settings& s)
+        {
+            if (s.rank < 1 || s.rank > 256)
+                throw std::invalid_argument("adapters: a rank out of its bounds");
+            if (s.alpha < 0 || s.alpha > 4096)
+                throw std::invalid_argument("adapters: a scale out of its bounds");
+            if (s.max_width < 0)
+                throw std::invalid_argument("adapters: a width out of its bounds");
+            dlib::adapter_plan plan;
+            plan.rank = s.rank;
+            plan.method = method_of(s.method);
+            plan.alpha = s.alpha > 0 ? s.alpha : static_cast<double>(s.rank);
+            plan.attention_query = true;
+            plan.attention_value = true;
+            plan.projection = s.feed_forward;
+            plan.max_width = s.max_width;
+            return plan;
+        }
+
+        // The container at path, read as a file of this computer and not through a link.
+        void open_container(const std::string& path, std::unique_ptr<dlib::gguf_reader>& reader,
+            dlib::model_spec& spec)
+        {
+            if (path.empty())
+                throw std::invalid_argument("adapters: no container given");
+            if (is_link(path))
+                throw std::invalid_argument("adapters: the container is a link");
+            try
+            {
+                reader.reset(new dlib::gguf_reader(path));
+            }
+            catch (const std::exception& e)
+            {
+                throw std::invalid_argument(std::string("adapters: the container cannot be read, ") + e.what());
+            }
+            spec = dlib::detect_model(*reader);
+            const dlib::compat_result c = dlib::check_compatibility(spec, false);
+            if (!c.blockers.empty())
+                throw std::invalid_argument("adapters: the engine cannot run this model, " + c.blockers.front());
+            if (spec.hybrid() || spec.n_experts > 0)
+                throw std::invalid_argument("adapters: a dense decoder is needed to train adapters");
+            if (spec.embedding_model)
+                throw std::invalid_argument("adapters: this container holds no decoder");
+            if (spec.vocab_size <= 0)
+                throw std::invalid_argument("adapters: this container declares no vocabulary");
+        }
+
+        // The container loaded into an engine, its weights left as the file stores them.
+        void load_engine(dlib::runtime_transformer& rt, dlib::gguf_reader& reader, const dlib::model_spec& spec)
+        {
+            dlib::gguf_load_options options;
+            options.verbose = false;
+            rt.set_quantized_at_rest(true);
+            rt.load(reader, spec, options);
+            rt.set_context(0);
+        }
+
+        /* The precision a merged container is written in: that of a container of floats, which keeps
+           the adapted weights as the engine computed them, and eight bits for a quantized one. */
+        dlib::ggml_type merged_type(const dlib::gguf_reader& reader)
+        {
+            const dlib::gguf_tensor_info* t = reader.find_tensor("blk.0.attn_q.weight");
+            if (t != nullptr && (t->type == dlib::ggml_type::F32 || t->type == dlib::ggml_type::F16 ||
+                t->type == dlib::ggml_type::BF16))
+                return t->type;
+            return dlib::ggml_type::Q8_0;
+        }
+
+        size_t configure(dlib::runtime_transformer& rt, const adapter_settings& settings, unsigned long seed)
+        {
+            const size_t count = rt.configure_adapters(plan_of(settings), seed);
+            if (count == 0)
+                throw std::invalid_argument("adapters: the plan adapts no projection of this model");
+            return count;
+        }
+
+        /*
+            The adapters of a container, trained on the windows of a corpus: the parameters of the
+            trainable are the packed matrices of the adapters, and the weights of the model stay as
+            its container holds them, quantized when it stores them so.
+        */
+        class adapter_trainable : public trainable
+        {
+        public:
+            adapter_trainable(const std::string& path, const adapter_settings& settings,
+                const std::vector<std::vector<int>>& documents, const training_options& o)
+                : path_(path), settings_(settings), options_(o), rnd_(o.seed)
+            {
+                std::unique_ptr<dlib::gguf_reader> reader;
+                dlib::model_spec spec;
+                open_container(path, reader, spec);
+                for (const std::vector<int>& d : documents)
+                    for (int t : d)
+                        if (t < 0 || t >= spec.vocab_size)
+                            throw std::invalid_argument("adapters: a token out of the vocabulary of the model");
+                const long window = o.window > 0 ? o.window : 256;
+                std::vector<dlib::matrix<int, 0, 1>> x;
+                std::vector<dlib::matrix<unsigned long, 0, 1>> y;
+                const unsigned long ignored = static_cast<unsigned long>(spec.vocab_size);
+                dlib::build_causal_lm_dataset(documents, window, window, 0, ignored, true, x, y);
+                std::vector<dlib::matrix<int, 0, 1>> train_x, eval_x;
+                std::vector<dlib::matrix<unsigned long, 0, 1>> train_y, eval_y;
+                dlib::split_training_dataset(x, y, o.held_out, o.seed, train_x, train_y, eval_x, eval_y);
+                if (train_x.empty() || eval_x.empty())
+                    throw std::invalid_argument("adapters: a corpus too short for one window to train on and one "
+                        "to evaluate");
+                if (eval_x.size() > o.max_evaluation_windows)
+                {
+                    eval_x.resize(o.max_evaluation_windows);
+                    eval_y.resize(o.max_evaluation_windows);
+                }
+                for (size_t k = 0; k < train_x.size(); ++k)
+                    training_.push_back(sequence_of(train_x[k], train_y[k], ignored));
+                for (size_t k = 0; k < eval_x.size(); ++k)
+                    evaluation_.push_back(sequence_of(eval_x[k], eval_y[k], ignored));
+                load_engine(rt_, *reader, spec);
+                configure(rt_, settings_, o.seed);
+                moment_.copy_size(rt_.adapter_parameters());
+                moment_ = 0;
+                variance_.copy_size(moment_);
+                variance_ = 0;
+                update_.copy_size(moment_);
+                update_ = 0;
+            }
+
+            dlib::parameter_layout layout() override { return rt_.adapter_layout(); }
+
+            void get_parameters(std::vector<float>& out) override
+            {
+                const dlib::tensor& t = rt_.adapter_parameters();
+                out.assign(t.host(), t.host() + t.size());
+            }
+
+            void set_parameters(const std::vector<float>& in) override
+            {
+                dlib::tensor& t = rt_.adapter_parameters();
+                if (in.size() != t.size())
+                    throw std::invalid_argument("adapters: parameters of another geometry");
+                std::copy(in.begin(), in.end(), t.host_write_only());
+            }
+
+            double tokens_per_step() override
+            {
+                return static_cast<double>(options_.batch) * static_cast<double>(training_[0].tokens.size());
+            }
+
+            double train_step(std::vector<float>* squares) override
+            {
+                std::vector<const window*> batch;
+                long supervised = 0;
+                for (long b = 0; b < options_.batch; ++b)
+                {
+                    const size_t k = static_cast<size_t>(rnd_.get_random_64bit_number() % training_.size());
+                    batch.push_back(&training_[k]);
+                    supervised += training_[k].supervised;
+                }
+                rt_.zero_adapter_gradients();
+                const double scale = 1.0 / std::max<long>(1, supervised);
+                double loss = 0;
+                for (const window* w : batch)
+                {
+                    long counted = 0;
+                    loss += rt_.accumulate_adapter_gradients(w->tokens, w->targets, counted, scale);
+                }
+                // AdamW on the adapters alone, the gradient bounded by its norm as the engine does.
+                dlib::tensor& parameters = rt_.adapter_parameters();
+                const dlib::tensor& gradients = rt_.adapter_gradients();
+                const float* g = gradients.host();
+                double norm = 0;
+                for (size_t i = 0; i < gradients.size(); ++i)
+                    norm += static_cast<double>(g[i]) * static_cast<double>(g[i]);
+                norm = std::sqrt(norm);
+                bounded_.copy_size(gradients);
+                dlib::tt::affine_transform(bounded_, gradients,
+                    norm > 1.0 ? static_cast<float>(1.0 / norm) : 1.0f, 0.0f);
+                if (squares)
+                {
+                    const float* b = bounded_.host();
+                    if (squares->size() != bounded_.size())
+                        squares->assign(bounded_.size(), 0.0f);
+                    for (size_t i = 0; i < bounded_.size(); ++i)
+                        (*squares)[i] += b[i] * b[i];
+                }
+                ++steps_;
+                dlib::tt::compute_adam_update(0, parameters.size(), update_, moment_, variance_,
+                    static_cast<float>(steps_), static_cast<float>(options_.learning_rate),
+                    static_cast<float>(options_.weight_decay), 0.9f, 0.99f, parameters, bounded_);
+                dlib::tt::add(parameters, parameters, update_);
+                return loss * scale;
+            }
+
+            double evaluation_loss() override
+            {
+                double total = 0;
+                long count = 0;
+                for (const window& w : evaluation_)
+                {
+                    long counted = 0;
+                    total += rt_.evaluate_loss(w.tokens, w.targets, counted);
+                    count += counted;
+                }
+                return count > 0 ? total / static_cast<double>(count) : 0;
+            }
+
+        private:
+            // A window as the engine takes it: its tokens, and -1 at every position left out of the loss.
+            struct window
+            {
+                std::vector<int> tokens, targets;
+                long supervised = 0;
+            };
+
+            static window sequence_of(const dlib::matrix<int, 0, 1>& x, const dlib::matrix<unsigned long, 0, 1>& y,
+                unsigned long ignored)
+            {
+                window w;
+                for (long t = 0; t < x.size(); ++t)
+                {
+                    w.tokens.push_back(x(t));
+                    const bool scored = y(t) != ignored;
+                    w.targets.push_back(scored ? static_cast<int>(y(t)) : -1);
+                    if (scored)
+                        ++w.supervised;
+                }
+                return w;
+            }
+
+            std::string path_;
+            adapter_settings settings_;
+            training_options options_;
+            dlib::rand rnd_;
+            dlib::runtime_transformer rt_;
+            dlib::resizable_tensor moment_, variance_, update_, bounded_;
+            long long steps_ = 0;
+            std::vector<window> training_, evaluation_;
+        };
+    }
+
+    base_model read_base_model(const std::string& path)
+    {
+        std::unique_ptr<dlib::gguf_reader> reader;
+        dlib::model_spec spec;
+        open_container(path, reader, spec);
+        base_model out;
+        out.name = spec.model_name;
+        out.vocabulary = spec.vocab_size;
+        out.bytes = static_cast<long long>(file_size(path));
+        out.digest = sha256_file(path);
+        if (out.digest.empty())
+            throw std::invalid_argument("adapters: the container cannot be read whole");
+        return out;
+    }
+
+    bool base_model_matches(const std::string& path, const base_model& named)
+    {
+        if (named.digest.size() != 64 || is_link(path) || !file_exists(path))
+            return false;
+        if (named.bytes > 0 && static_cast<long long>(file_size(path)) != named.bytes)
+            return false;
+        return sha256_file(path) == named.digest;
+    }
+
+    void initial_adapters(const std::string& path, const adapter_settings& settings, unsigned long seed,
+        dlib::parameter_layout& layout, std::vector<float>& parameters)
+    {
+        std::unique_ptr<dlib::gguf_reader> reader;
+        dlib::model_spec spec;
+        open_container(path, reader, spec);
+        dlib::runtime_transformer rt;
+        load_engine(rt, *reader, spec);
+        configure(rt, settings, seed);
+        layout = rt.adapter_layout();
+        const dlib::tensor& t = rt.adapter_parameters();
+        parameters.assign(t.host(), t.host() + t.size());
+    }
+
+    std::unique_ptr<trainable> make_adapter_trainable(const std::string& path, const adapter_settings& settings,
+        const std::vector<std::vector<int>>& documents, const training_options& options)
+    {
+        if (options.batch < 1 || options.batch > 1024 || options.held_out <= 0 || options.held_out >= 1 ||
+            options.learning_rate <= 0 || options.learning_rate > 1 || options.weight_decay < 0 ||
+            options.weight_decay > 1 || options.max_evaluation_windows == 0)
+            throw std::invalid_argument("adapters: options out of range");
+        return std::unique_ptr<trainable>(new adapter_trainable(path, settings, documents, options));
+    }
+
+    void write_merged_model(const std::string& base_path, const adapter_settings& settings,
+        const std::vector<float>& parameters, const std::string& path_out)
+    {
+        std::unique_ptr<dlib::gguf_reader> reader;
+        dlib::model_spec spec;
+        open_container(base_path, reader, spec);
+        dlib::runtime_transformer rt;
+        load_engine(rt, *reader, spec);
+        configure(rt, settings, 1);
+        dlib::tensor& t = rt.adapter_parameters();
+        if (parameters.size() != t.size())
+            throw std::invalid_argument("adapters: parameters of another geometry");
+        std::copy(parameters.begin(), parameters.end(), t.host_write_only());
+        rt.merge_adapters();
+        rt.write_merged_gguf(*reader, path_out, merged_type(*reader));
+    }
+
+    struct base_tokenizer::impl
+    {
+        dlib::hf_tokenizer tokenizer;
+        long vocabulary = 0;
+    };
+
+    base_tokenizer::base_tokenizer(const std::string& path) : p_(new impl())
+    {
+        std::unique_ptr<dlib::gguf_reader> reader;
+        dlib::model_spec spec;
+        open_container(path, reader, spec);
+        try
+        {
+            p_->tokenizer.load_from_gguf(*reader);
+        }
+        catch (const std::exception& e)
+        {
+            throw std::invalid_argument(std::string("adapters: this container holds no tokenizer the engine "
+                "reads, ") + e.what());
+        }
+        p_->vocabulary = spec.vocab_size;
+    }
+
+    base_tokenizer::~base_tokenizer()
+    {
+    }
+
+    std::vector<int> base_tokenizer::tokens_of(const std::string& text) const
+    {
+        std::vector<int> tokens = p_->tokenizer.encode(text);
+        // A token the model has no row for would stop the training: a forged container is refused here.
+        for (int t : tokens)
+            if (t < 0 || t >= p_->vocabulary)
+                throw std::invalid_argument("adapters: the tokenizer of the container gave a token out of its "
+                    "vocabulary");
+        return tokens;
+    }
+
+    long base_tokenizer::vocabulary() const { return p_->vocabulary; }
+}
+}

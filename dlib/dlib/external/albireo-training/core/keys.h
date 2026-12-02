@@ -105,16 +105,26 @@ namespace training
     bool unwrap_with(const key_pair& recipient, const std::string& wrapped, const std::string& context,
         std::string& secret);
 
-    struct organization_keys
+    struct infrastructure_keys
     {
-        std::string lookup_id;        // hexadecimal; the only value the relay ever holds
-        std::string proof_key;        // 32 bytes; proves the membership to a master
-        std::string description_key;  // 32 bytes; encrypts the description of the session
-        std::string join_key;         // 32 bytes; admits a member on the relay, which keeps its hash only
+        std::string lookup_id;        // hexadecimal; under which the relay lists the sessions of the master
+        std::string join_key;         // 32 bytes; writes a subscription on the relay, whose hash it keeps
     };
 
-    // What a 32-byte organization key derives, each value under its own label of HKDF.
-    organization_keys derive_organization_keys(const std::string& organization_key);
+    /*!
+        requires
+            - fingerprint holds 64 hexadecimal digits: the identity of the master of the infrastructure.
+        ensures
+            - Returns what that fingerprint derives, each value under its own label of HKDF: where the
+              relay lists the sessions of this master, and what writes a subscription to one of them.
+            - Neither value is a secret, the fingerprint being published: they say which infrastructure
+              a message belongs to, and the quotas of the relay, with the master that attaches its
+              students one by one, are what bounds who writes to it. Nothing of a session is kept from
+              the relay by them, and no secret is carried to a student to be typed there.
+        throws
+            - crypto_error when fingerprint is not 64 hexadecimal digits.
+    !*/
+    infrastructure_keys derive_infrastructure_keys(const std::string& fingerprint);
 
 }
 }

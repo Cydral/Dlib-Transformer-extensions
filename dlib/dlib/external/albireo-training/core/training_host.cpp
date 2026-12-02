@@ -26,6 +26,39 @@ namespace training
 {
     namespace
     {
+        /*
+            The root of a path, which read_file_link_free() opens before it walks the names below it, so
+            that every folder of the way is checked and not the last name alone. Empty for a path this
+            service does not read: a relative one, and a share of the network, which can block on open.
+        */
+        std::string path_root(const std::string& path)
+        {
+#if defined(_WIN32)
+            if (path.size() >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
+                return path.substr(0, 3);
+            return std::string();
+#else
+            return path.empty() || path[0] != '/' ? std::string() : std::string("/");
+#endif
+        }
+
+        // Bytes of a file in a message for the window: the first ones, their own punctuation left out.
+        std::string readable(const std::string& text, size_t most)
+        {
+            std::string out;
+            for (char c : text)
+            {
+                if (out.size() >= most)
+                {
+                    out += "...";
+                    break;
+                }
+                const unsigned char u = static_cast<unsigned char>(c);
+                out += (u >= 0x20 && u < 0x7f && c != '"') ? c : '?';
+            }
+            return out;
+        }
+
         // The tokenizer of a session: a dlib::bpe_tokenizer that the master trains on the texts of its data, the
         // marks of the dialogues set aside, on 64 MiB of them at most, serialized as the worker reads it.
         std::string train_session_tokenizer(const std::vector<std::string>& common,
@@ -127,11 +160,10 @@ namespace training
     master_request master_request::from_json(const json& value)
     {
         master_request r;
-        strict_object o(value, "master", 17);
+        strict_object o(value, "master", 19);
         r.title = o.text("title", 200, r.title);
         if (o.has("architecture"))
             r.architecture = o.token("architecture", 32, "-");
-        r.visibility = o.choice("visibility", {"organization", "public"}, r.visibility);
         r.grant = o.text("grant", 4096, r.grant);
         r.terms = o.text("terms", 4000, r.terms);
         r.rounds = o.integer("rounds", 1, 1000000, r.rounds);
@@ -147,7 +179,14 @@ namespace training
                 throw schema_error("master.data_folder: a folder is expected");
         }
         r.data_shares = o.integer("data_shares", 0, 100000, r.data_shares);
-        r.objective = o.choice("objective", {"foundation", "distillation"}, r.objective);
+        r.objective = o.choice("objective", {"foundation", "distillation", "fine_tuning"}, r.objective);
+        if (o.has("start_from"))
+        {
+            r.start_from = o.text("start_from", 1024, std::string());
+            if (r.start_from.empty() || r.start_from.find('\0') != std::string::npos)
+                throw schema_error("master.start_from: a file is expected");
+        }
+        r.adaptive_clipping = o.boolean("adaptive_clipping", r.adaptive_clipping);
         o.done();
         return r;
     }
@@ -156,11 +195,6 @@ namespace training
     {
         student_request r;
         strict_object o(value, "student", 12);
-        if (o.has("organization_key"))
-            r.organization_key = o.token("organization_key", 64, "");
-        if (!r.organization_key.empty() && (r.organization_key.size() != 64 ||
-                r.organization_key.find_first_not_of("0123456789abcdef") != std::string::npos))
-            throw schema_error("student.organization_key: 64 hexadecimal digits are expected");
         if (o.has("session"))
             r.session = o.token("session", 32, "");
         r.offer.memory_mb = o.integer("memory_mb", 0, 1LL << 30, r.offer.memory_mb);
@@ -169,8 +203,6 @@ namespace training
         r.training.batch = static_cast<long>(o.integer("batch", 1, 4096, r.training.batch));
         r.training.learning_rate = o.number("learning_rate", 1e-7, 1, r.training.learning_rate);
         o.done();
-        if (r.organization_key.empty() && r.session.empty())
-            throw schema_error("student: the key of an organization or a session of the directory is expected");
         return r;
     }
 
@@ -239,6 +271,87 @@ namespace training
         slot->relay.reset(new registering_relay(services_.connect(token)));
         wipe_secret(token);
         return *slot;
+    }
+
+    /*
+        The identity of the master of this infrastructure. The computer that leads holds its private
+        half, drawn once and never sent anywhere; every other computer holds the fingerprint it pinned
+        when it was installed and the acts published for it. The record keeps both outside the session,
+        so that purging a session leaves the identity of the infrastructure where it was.
+    */
+    bool training_host::is_master() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        return record_["identity"]["private"].as_string().size() > 0;
+    }
+
+    std::string training_host::master_fingerprint() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        return record_["identity"]["fingerprint"].as_string();
+    }
+
+    identity_state training_host::identity_in_force() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const std::string pinned = record_["identity"]["fingerprint"].as_string();
+        if (pinned.empty())
+            throw std::runtime_error("this computer holds no master of an infrastructure");
+        std::vector<std::string> acts;
+        if (record_["identity"]["acts"].is_array())
+            for (const json& a : record_["identity"]["acts"].elements())
+                acts.push_back(a.as_string());
+        return follow_acts(pinned, acts);
+    }
+
+    std::string training_host::become_master()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!record_["identity"]["fingerprint"].as_string().empty())
+            throw std::runtime_error(is_master() ? "this computer already leads this infrastructure"
+                : "this computer follows a master already: it cannot lead one");
+        const key_pair identity = key_pair::generate();
+        json held = json::object();
+        held["private"] = identity.private_pem();
+        held["fingerprint"] = fingerprint_of(identity.public_der());
+        held["acts"] = json::array();
+        record_["identity"] = held;
+        save_record();
+        event("the identity of the master of this infrastructure is drawn on this computer (" +
+            held["fingerprint"].as_string() + ")");
+        return held["fingerprint"].as_string();
+    }
+
+    void training_host::pin_master(const std::string& fingerprint, const std::vector<std::string>& acts)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (is_master())
+            throw std::runtime_error("this computer leads this infrastructure: it follows no master");
+        if (fingerprint.size() != 64 ||
+                fingerprint.find_first_not_of("0123456789abcdef") != std::string::npos)
+            throw std::runtime_error("an identity is named by 64 hexadecimal digits");
+        if (acts.size() > 64)
+            throw std::runtime_error("more acts than an infrastructure publishes");
+        // Read before it is kept: an act out of its form is left out, and a revocation is told now.
+        std::vector<std::string> keep;
+        for (const std::string& a : acts)
+            if (a.size() <= 4096)
+                keep.push_back(a);
+        const identity_state state = follow_acts(fingerprint, keep);
+        json held = json::object();
+        held["private"] = std::string();
+        held["fingerprint"] = fingerprint;
+        json list = json::array();
+        for (const std::string& a : keep)
+            list.push_back(a);
+        held["acts"] = list;
+        record_["identity"] = held;
+        save_record();
+        event(std::string("this computer follows the master ") + state.fingerprint +
+            (state.revoked ? ", whose identity is revoked" : "") +
+            (state.successions > 0 ? ", after " + std::to_string(state.successions) + " succession(s)" : ""));
     }
 
     void training_host::save_record()
@@ -381,7 +494,7 @@ namespace training
 
     void training_host::publish_master()
     {
-        std::string session, kind, lookup, description, join_key, grant;
+        std::string session, lookup, description, join_key, grant;
         installation* r = nullptr;
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
@@ -408,15 +521,16 @@ namespace training
                 pending_master_ = master_engine::restore(*r->relay, *master_store_);
             }
             // A creation cut short is made again under the same name; a name the relay holds already is ours.
-            std::string org = from_hex(m["organization_key"].as_string());
-            const organization_keys keys = org.empty() ? organization_keys() : derive_organization_keys(org);
-            wipe_secret(org);
+            const infrastructure_keys keys =
+                derive_infrastructure_keys(record_["identity"]["fingerprint"].as_string());
+            // A master taken up from its checkpoint describes its session with the identity of the
+            // infrastructure, which the record holds and a checkpoint never carries.
+            pending_master_->set_identity(record_["identity"]["private"].as_string());
             session_description d;
             d.title = m["title"].as_string();
             d.objective = m["objective"].str("foundation");
             d.architecture = m["architecture"].as_string();
-            description = pending_master_->description(d, keys.description_key);
-            kind = m["kind"].as_string();
+            description = pending_master_->description(d);
             lookup = keys.lookup_id;
             join_key = keys.join_key;
             grant = m["grant"].as_string();
@@ -425,7 +539,7 @@ namespace training
         try
         {
             r->relay->with_registration([&] {
-                return r->relay->http().create_session(kind, lookup, description, session, join_key, grant);
+                return r->relay->http().create_session(lookup, description, session, join_key, grant);
             });
         }
         catch (const relay_failure& f)
@@ -473,19 +587,80 @@ namespace training
 
     json training_host::create_session(const master_request& req)
     {
-        std::string session, org_hex;
-        // While the updates of the students are not aggregated in secret, a public session trains on the data of
-        // its master alone: the documents of a folder, or the dialogues of a distillation.
+        std::string session;
+        if (!is_master())
+            throw std::runtime_error("this computer holds no identity of a master: it joins sessions, it leads none");
+        /*
+            A session brings the data of its master, the documents of a folder or the dialogues of a
+            distillation, or it trains on the documents of its students, each giving what its own policy
+            says it gives. An infrastructure has one master, which every student pinned, so nothing of
+            the session decides that any more.
+        */
         const bool generated = req.objective == "distillation";
-        if (req.visibility != "organization" && req.data_folder.empty() && !generated)
-            throw std::runtime_error("a public session brings the data of its master: choose the folder of its data, "
-                "or a distillation on dialogues");
         const struct architecture* arch = find_architecture(req.architecture);
         if (!arch)
             throw std::runtime_error("this component does not hold the architecture " + req.architecture);
+        if (req.start_from.empty() != (req.objective != "fine_tuning"))
+            throw std::runtime_error(req.start_from.empty()
+                ? "a session of fine tuning takes up a model a session exported: name its parameters"
+                : "only a session of fine tuning takes up a model that a session exported");
         // An architecture of more than 256 tokens learns with the tokenizer of the session, which the master trains
-        // on its data.
+        // on its data, or which the export it takes up carries.
         const bool needs_tokenizer = arch->vocabulary != 256;
+        /*
+            A session of fine tuning takes up a model that a session exported: the parameters of an export
+            of the same architecture, with the tokenizer they were learned for, read as they were written
+            and in place of a model drawn from a seed. The file is named by an administrator through the
+            elevated pipe, as the folder of an export is. It is read here, before anything is decided and
+            outside the lock, through no link of any folder of its way, since a path that blocks on open
+            would otherwise hold the host for as long as it takes.
+        */
+        std::vector<float> taken;
+        std::string taken_tokenizer;
+        if (!req.start_from.empty())
+        {
+            const std::string root = path_root(req.start_from);
+            if (root.empty())
+                throw std::runtime_error("the model to take up is named by no path of this computer: " +
+                    req.start_from);
+            std::string bytes;
+            const long long bound = 4LL * static_cast<long long>(parameter_count(req.architecture)) +
+                static_cast<long long>(max_session_tokenizer_bytes) + (1LL << 20);
+            if (!read_file_link_free(req.start_from, root, bytes, static_cast<uint64_t>(bound)))
+                throw std::runtime_error("the model to take up cannot be read: " + req.start_from);
+            std::string magic, form;
+            try
+            {
+                std::istringstream in(bytes);
+                dlib::deserialize(magic, in);
+                dlib::deserialize(form, in);
+                dlib::deserialize(taken, in);
+                // An export of a session of byte tokens carries an empty tokenizer.
+                dlib::deserialize(taken_tokenizer, in);
+            }
+            catch (const std::exception&)
+            {
+                throw std::runtime_error("the model to take up is not an export of Albireo-Training");
+            }
+            if (magic != "albireo-training parameters")
+                throw std::runtime_error("the model to take up is not an export of Albireo-Training");
+            if (form != req.architecture)
+                throw std::runtime_error("the model to take up is of the architecture " + readable(form, 32) +
+                    ", and this session trains " + req.architecture);
+            if (taken.size() != parameter_count(req.architecture))
+                throw std::runtime_error("the model to take up holds " + std::to_string(taken.size()) +
+                    " parameters, and this architecture " + std::to_string(parameter_count(req.architecture)));
+            if (needs_tokenizer && taken_tokenizer.empty())
+                throw std::runtime_error("the model to take up carries no tokenizer, and the architecture " +
+                    req.architecture + " holds a row of its embeddings for each token of one: export it again "
+                    "with this version");
+            if (!needs_tokenizer && !taken_tokenizer.empty())
+                throw std::runtime_error("the model to take up carries a tokenizer, and the architecture " +
+                    req.architecture + " learns on bytes");
+            if (taken_tokenizer.size() > static_cast<size_t>(max_session_tokenizer_bytes))
+                throw std::runtime_error("the model to take up carries a tokenizer of " +
+                    std::to_string(taken_tokenizer.size()) + " bytes, beyond what a session carries");
+        }
         // The data of the master, read before anything is decided, outside the lock: an inventory and a tokenizer
         // take their time, so that the cheap checks go first.
         std::vector<std::vector<std::string>> shares;
@@ -510,7 +685,7 @@ namespace training
             {
                 if (!services_.master_documents)
                     throw std::runtime_error("the data of a master is not available on this computer");
-                documents = services_.master_documents(req.data_folder, req.visibility != "organization");
+                documents = services_.master_documents(req.data_folder);
                 if (documents.empty())
                     throw std::runtime_error("the folder of the data of the master gives no document");
             }
@@ -526,7 +701,12 @@ namespace training
                 documents.insert(documents.end(), std::make_move_iterator(dialogues.begin()),
                     std::make_move_iterator(dialogues.end()));
             }
-            if (needs_tokenizer)
+            if (needs_tokenizer && !taken_tokenizer.empty())
+            {
+                // The tokenizer the parameters were learned for, and never another trained on this data.
+                tokenizer = taken_tokenizer;
+            }
+            else if (needs_tokenizer)
             {
                 if (documents.empty())
                     throw std::runtime_error("the architecture " + req.architecture + " learns with the tokenizer "
@@ -560,6 +740,14 @@ namespace training
             dlib::parameter_layout layout;
             std::vector<float> initial;
             services_.initial_model(req.architecture, req.seed, layout, initial);
+            // The parameters of the export read above, of this architecture and of this many values.
+            if (!taken.empty())
+            {
+                if (taken.size() != layout.size())
+                    throw std::runtime_error("the model to take up holds " + std::to_string(taken.size()) +
+                        " parameters, and this architecture " + std::to_string(layout.size()));
+                initial = taken;
+            }
             // The checkpoint holds the state, the direction, the consolidator and the downlinks of the session,
             // and a new one is written before the former goes: the workspace holds both, with room to spare.
             // The shares go into parts of the checkpoint, and their objects wait in its outbox until they leave.
@@ -574,16 +762,21 @@ namespace training
             settings.rounds = req.rounds;
             settings.round_seconds = req.round_seconds;
             settings.min_students = req.min_students;
+            /*
+                The clipping norm follows the updates when the master asks for it: the median of what the
+                students send, which no student can read of another. A round that hears fewer answers than
+                a cohort moves nothing, so a session that waits for fewer students than that keeps the norm
+                it opened with, and asking for it there would promise what it cannot do.
+            */
+            settings.clip_quantile = req.adaptive_clipping && req.min_students >= least_under_reports ? 0.5 : 0;
             settings.check();
 
             session = new_identifier();
-            const bool organization = req.visibility == "organization";
-            std::string org = organization ? random_bytes(32) : std::string();
-            const organization_keys keys = organization ? derive_organization_keys(org) : organization_keys();
             installation& r = role("master");
             std::unique_ptr<master_engine> engine(new master_engine(*r.relay, session, layout, initial, settings));
+            // The identity of the infrastructure signs the description of the session, and nothing else.
+            engine->set_identity(record_["identity"]["private"].as_string());
             subscription_rules rules;
-            rules.proof_key = keys.proof_key;
             rules.automatic = req.automatic;
             engine->set_subscription_rules(rules);
             const long long share_count = static_cast<long long>(shares.size());
@@ -596,12 +789,8 @@ namespace training
             store->erase();
             engine->checkpoint(*store);
             remove_file(join_path(folder_, "master.orders"));
-            org_hex = to_hex(org);
-            wipe_secret(org);
             json m = json::object();
             m["session"] = session;
-            m["kind"] = organization ? "organization" : "public";
-            m["organization_key"] = org_hex;
             m["title"] = req.title;
             m["architecture"] = req.architecture;
             m["objective"] = req.objective;
@@ -620,7 +809,6 @@ namespace training
         publish_master();
         json out = json::object();
         out["session"] = session;
-        out["organization_key"] = org_hex;
         return out;
     }
 
@@ -679,6 +867,13 @@ namespace training
         dlib::serialize(std::string("albireo-training parameters"), out);
         dlib::serialize(record_["master"]["architecture"].as_string(), out);
         dlib::serialize(state, out);
+        /*
+            The tokenizer of the session goes with its parameters: an architecture of more than 256 tokens
+            holds one row of its embeddings and of its output for each token of that tokenizer, so a
+            session that took these parameters up under another one would train a model whose rows no
+            longer stand for the tokens they were learned for. Empty for an architecture of bytes.
+        */
+        dlib::serialize(master_runner_->tokenizer(), out);
         json report = json::object();
         report["session"] = record_["master"]["session"].as_string();
         report["title"] = record_["master"]["title"].as_string();
@@ -807,15 +1002,13 @@ namespace training
         {
             std::string key = secret();
             corpus = std::make_shared<student_corpus>(*services_.j, *services_.ws, session, key, local,
-                master_rules::from_json(s["description"]["rules"]), s["organization_key"].as_string().empty());
+                master_rules::from_json(s["description"]["rules"]));
             wipe_secret(key);
         }
         installation& r = role("student");
-        std::string org = from_hex(s["organization_key"].as_string());
-        const organization_keys keys = org.empty() ? organization_keys() : derive_organization_keys(org);
-        wipe_secret(org);
-        if (!keys.join_key.empty())
-            r.relay->http().set_join_key(session, keys.join_key);
+        const infrastructure_keys keys =
+            derive_infrastructure_keys(record_["identity"]["fingerprint"].as_string());
+        r.relay->http().set_join_key(session, keys.join_key);
         std::unique_ptr<workspace_checkpoint_store> store = store_for("student", session);
         student_session ss;
         ss.session = session;
@@ -829,7 +1022,6 @@ namespace training
         ss.offer.memory_mb = s["memory_mb"].as_int(0);
         ss.offer.gpu_mb = s["gpu_mb"].as_int(0);
         ss.offer.tokens_per_second = s["tokens_per_second"].as_double(0);
-        ss.proof_key = keys.proof_key;
         ss.seed = static_cast<unsigned long>(services_.clock());
         ss.poll_seconds = services_.student_poll_seconds;
         ss.retry_seconds = services_.retry_seconds;
@@ -936,24 +1128,29 @@ namespace training
                 throw std::runtime_error("this computer is subscribed to a session already");
             r = &role("student");
         }
-        // The directory and the description, outside the lock.
-        std::string org = from_hex(req.organization_key);
-        const organization_keys keys = org.empty() ? organization_keys() : derive_organization_keys(org);
-        const bool organization = !org.empty();
-        wipe_secret(org);
+        /*
+            The sessions of the master this computer pinned, under the lookup its fingerprint derives,
+            and the description of the one to join, which that identity has to have signed: a host able
+            to write to the relay cannot pass a session of its own for one of this master.
+        */
+        const identity_state identity = identity_in_force();
+        if (identity.revoked)
+            throw std::runtime_error("the identity of the master of this infrastructure is revoked: pin the "
+                "one that follows it before joining a session");
+        const infrastructure_keys keys = derive_infrastructure_keys(identity.fingerprint);
         const std::vector<session_entry> entries = r->relay->with_registration([&] {
             return r->relay->http().directory(keys.lookup_id);
         });
-        // The session named, or the latest open one of the organization.
+        // The session named, or the last one its master opened.
         const session_entry* found = nullptr;
         for (const session_entry& e : entries)
             if (e.state == "open" &&
                     (req.session.empty() ? (!found || e.created > found->created) : e.session == req.session))
                 found = &e;
         if (!found)
-            throw std::runtime_error(organization ? "no open session of this organization on the relay" :
-                "the directory lists no such open session");
-        const envelope desc = open_description(found->description, keys.description_key, found->session);
+            throw std::runtime_error(req.session.empty() ? "the master of this infrastructure has no open session"
+                : "the directory lists no such open session");
+        const envelope desc = open_description(found->description, found->session, identity);
         const std::string architecture = desc.body["architecture"]["id"].as_string();
         if (!find_architecture(architecture))
             throw std::runtime_error("this component does not hold the architecture " + architecture);
@@ -970,7 +1167,7 @@ namespace training
             local = services_.policy;
         }
         {
-            const effective_policy e = intersect(local, master_rules::from_json(desc.body["rules"]), !organization);
+            const effective_policy e = intersect(local, master_rules::from_json(desc.body["rules"]));
             if (e.master_data)
             {
                 if (e.master_data_mb <= 0)
@@ -993,7 +1190,6 @@ namespace training
         }
         json s = json::object();
         s["session"] = found->session;
-        s["organization_key"] = req.organization_key;
         s["master_sign"] = desc.body["keys"]["sign"].as_string();
         s["master_agree"] = desc.body["keys"]["agree"].as_string();
         s["description"] = desc.body;
@@ -1314,6 +1510,25 @@ namespace training
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         json out = json::object();
+        /*
+            The role this computer holds of its infrastructure: the one that leads it holds the private
+            half of its identity, every other one the fingerprint it pinned. The window opens the pages
+            of the master on the first and only those of a student on the others.
+        */
+        json role_held = json::object();
+        const std::string pinned = record_["identity"]["fingerprint"].as_string();
+        role_held["master"] = !record_["identity"]["private"].as_string().empty();
+        role_held["fingerprint"] = pinned;
+        if (!pinned.empty())
+        {
+            const identity_state state = identity_in_force();
+            role_held["identity"] = state.fingerprint;
+            role_held["revoked"] = state.revoked;
+            role_held["successions"] = state.successions;
+            if (state.revoked && !state.reason.empty())
+                role_held["reason"] = state.reason;
+        }
+        out["role"] = role_held;
         json installations = json::object();
         for (const char* name : {"master", "student"})
         {
@@ -1325,15 +1540,18 @@ namespace training
                 installations[name] = slot->id;
         }
         out["installations"] = installations;
+        // What this component can train: the window reads them rather than naming them itself.
+        json forms = json::array();
+        for (const architecture& a : architectures())
+            forms.push_back(a.id);
+        out["architectures"] = forms;
         if (record_.contains("master"))
         {
             const json& m = record_["master"];
             json o = json::object();
             o["session"] = m["session"].as_string();
-            o["kind"] = m["kind"].as_string();
             o["title"] = m["title"].as_string();
             o["architecture"] = m["architecture"].as_string();
-            o["organization_key"] = m["organization_key"].as_string();
             o["created"] = m["created"].as_bool(false);
             o["closed"] = m["closed"].as_bool(false);
             if (m.contains("create_error"))
@@ -1355,6 +1573,25 @@ namespace training
                 o["orders"] = static_cast<long long>(s.orders);
                 o["digest"] = s.digest;
                 o["last_error"] = s.last_error;
+                /*
+                    The pool of the session: a line per member and per member joining, named by its key
+                    alone, with what the round under way has heard of it. The window lists them and asks
+                    for the revocation of one of them.
+                */
+                json pool = json::array();
+                for (const master_engine::member_state& m : s.pool)
+                {
+                    json one = json::object();
+                    one["key"] = m.key_id;
+                    one["heard_at"] = m.heard_at;
+                    one["share"] = m.share;
+                    one["resyncs"] = static_cast<long long>(m.resyncs);
+                    one["joining"] = m.joining;
+                    one["in_cohort"] = m.in_cohort;
+                    one["contributed"] = m.contributed;
+                    pool.push_back(one);
+                }
+                o["pool"] = pool;
                 json pending = json::array();
                 for (const subscription_request& q : s.pending)
                 {
@@ -1410,6 +1647,9 @@ namespace training
                 o["round"] = st.round;
                 o["digest"] = st.digest;
                 o["epsilon"] = std::isfinite(st.epsilon) ? st.epsilon : -1.0;
+                // What the subscription may spend, and the norm its updates are clipped to.
+                o["epsilon_max"] = st.epsilon_max;
+                o["clip_norm"] = st.clip_norm;
                 o["queued"] = static_cast<long long>(st.queued);
                 o["last_error"] = st.last_error;
                 if (std::isfinite(st.local_loss)) o["local_loss"] = st.local_loss;

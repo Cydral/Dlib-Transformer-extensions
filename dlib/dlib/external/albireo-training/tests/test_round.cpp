@@ -62,7 +62,7 @@ namespace
 
     // A relay that also lets the test play an intruder.
     run_result run(consolidation_method method, long long rounds, bool attack, const student_privacy& privacy,
-        std::vector<double>* spent = nullptr)
+        std::vector<double>* spent = nullptr, double clip_quantile = 0, double clip_noise = 1)
     {
         memory_relay relay;
         const std::string session = new_identifier();
@@ -82,6 +82,9 @@ namespace
         settings.stop.divergence_rounds = 0;
         settings.stop.empty_days = 0;
         settings.stop.quorum_days = 0;
+        // A session that moves its clipping norm: its students answer on it, noised on their documents.
+        settings.clip_quantile = clip_quantile;
+        settings.clip_noise = clip_noise;
 
         std::vector<std::unique_ptr<cygnus_student>> models;
         for (int k = 0; k < 3; ++k)
@@ -186,13 +189,17 @@ namespace
         return r;
     }
 
-    // Students that enter and leave a session of an organization through their requests.
+    // Students that enter and leave the session of their master through their requests.
     void subscriptions()
     {
         memory_relay relay;
         const std::string session = new_identifier();
-        const organization_keys org = derive_organization_keys(random_bytes(32));
-        const organization_keys other = derive_organization_keys(random_bytes(32));
+        // The identity of the master of this infrastructure, and one of another infrastructure.
+        const key_pair identity = key_pair::generate(), stranger = key_pair::generate();
+        const identity_state pinned = follow_acts(fingerprint_of(identity.public_der()),
+            std::vector<std::string>());
+        const identity_state elsewhere_pinned = follow_acts(fingerprint_of(stranger.public_der()),
+            std::vector<std::string>());
         session_settings settings;
         settings.uplink.bits = 8;
         settings.uplink.keep_fraction = 1;
@@ -206,35 +213,45 @@ namespace
         cygnus_student seed_model(texts[0], 99);
         seed_model.get_parameters(initial);
         master_engine master(relay, session, seed_model.layout(), initial, settings);
+        master.set_identity(identity.private_pem());
         subscription_rules rules;
-        rules.proof_key = org.proof_key;
+        rules.automatic = true;
         rules.min_memory_mb = 1024;
         master.set_subscription_rules(rules);
 
-        // The description opens with the key of the organization only, a public one without key.
+        /*
+            The description carries the keys of the session and the identity that signed them: a student
+            opens it against the fingerprint it pinned, and against nothing else.
+        */
         session_description d;
         d.title = "Session of the test";
-        const std::string stored = master.description(d, org.description_key);
-        const envelope desc = open_description(stored, org.description_key, session);
+        const std::string stored = master.description(d);
+        const envelope desc = open_description(stored, session, pinned);
         check(desc.session == session && base64_decode(desc.body["keys"]["sign"].as_string()) == master.sign_public() &&
               base64_decode(desc.body["keys"]["agree"].as_string()) == master.agree_public() &&
-              desc.body["visibility"].as_string() == "organization",
-            "the description gives the keys of the master to its organization");
-        bool closed = false;
-        try { open_description(stored, other.description_key, session); }
-        catch (const schema_error&) { closed = true; }
+              fingerprint_of(base64_decode(desc.body["identity"]["key"].as_string())) == pinned.fingerprint,
+            "the description gives the keys of the session, signed by the identity of its master");
+        bool another = false;
+        try { open_description(stored, session, elsewhere_pinned); }
+        catch (const schema_error&) { another = true; }
         std::string altered = stored;
         altered[altered.size() / 2] ^= 1;
         bool refused = false;
-        try { open_description(altered, org.description_key, session); }
+        try { open_description(altered, session, pinned); }
         catch (const schema_error&) { refused = true; }
-        const envelope open = open_description(master.description(d, std::string()), std::string(), session);
         bool elsewhere = false;
-        try { open_description(stored, org.description_key, new_identifier()); }
+        try { open_description(stored, new_identifier(), pinned); }
         catch (const schema_error&) { elsewhere = true; }
-        check(closed && refused && elsewhere && open.body["visibility"].as_string() == "public",
-            "another organization opens nothing, an altered description or one served for another session is "
-            "refused, a public one opens without key");
+        // A master that signs with another identity than the one this student pinned.
+        const std::string theirs_session = new_identifier();
+        master_engine impostor(relay, theirs_session, seed_model.layout(), initial, settings);
+        impostor.set_identity(stranger.private_pem());
+        bool forged = false;
+        try { open_description(impostor.description(d), theirs_session, pinned); }
+        catch (const schema_error&) { forged = true; }
+        check(another && refused && elsewhere && forged,
+            "a description of another identity, an altered one, one served for another session and one a "
+            "stranger signed are each refused");
         // A student reads from the description the settings it needs, as the master set them.
         const session_settings read = session_settings::from_description(desc.body);
         check(read.inner_steps == settings.inner_steps && read.rounds == settings.rounds &&
@@ -261,37 +278,13 @@ namespace
         offer.tokens_per_second = 100;
         student_engine* first = add(0);
         student_engine* second = add(1);
-        student_engine* outsider = add(2);
         student_engine* weak = add(2);
         student_engine* late = add(2);
-        first->subscribe(offer, org.proof_key);
-        second->subscribe(offer, org.proof_key);
-        outsider->subscribe(offer, other.proof_key);
-        subscription_offer small = offer;
-        small.memory_mb = 512;
-        weak->subscribe(small, org.proof_key);
-        // A proof of the organization made for another session.
-        {
-            const key_pair k = key_pair::generate();
-            envelope e;
-            e.session = session;
-            e.type = "subscribe";
-            e.seq = 1;
-            e.to = master.key_id();
-            e.time = 1000;
-            e.body = json::object();
-            e.body["sign"] = base64_encode(k.public_der());
-            e.body["agree"] = base64_encode(key_pair::generate().public_der());
-            e.body["hardware"] = json::object();
-            e.body["hardware"]["memory_mb"] = 4096;
-            e.body["hardware"]["gpu_mb"] = 0;
-            e.body["hardware"]["tokens_per_second"] = 100.0;
-            e.body["volumes"] = json::object();
-            e.body["volumes"]["documents"] = 0;
-            e.body["volumes"]["tokens"] = 0;
-            e.body["proof"] = membership_proof(org.proof_key, new_identifier(), master.key_id(), k.key_id());
-            relay.deposit(session, "master", seal_for_key(sign_envelope(e, k), master.agree_public(), session));
-        }
+        first->subscribe(offer);
+        second->subscribe(offer);
+        subscription_offer band = offer;
+        band.memory_mb = 512;
+        weak->subscribe(band);
 
         long long now = 1000;
         bool late_sent = false, left = false;
@@ -302,7 +295,7 @@ namespace
                 moved = s->step(now) || moved;
             if (!late_sent && master.history().size() >= 2)
             {
-                late->subscribe(offer, org.proof_key);
+                late->subscribe(offer);
                 late_sent = true;
             }
             if (!left && master.history().size() >= 4)
@@ -313,12 +306,7 @@ namespace
             if (!moved)
                 now += 60;
         }
-        size_t without_proof = 0;
-        for (const std::string& why : master.refusals())
-            without_proof += why.find("without the proof") != std::string::npos ? 1 : 0;
-        check(master.finished() && master.history().size() == 6, "the session of the organization runs its rounds");
-        check(without_proof == 2 && !outsider->accepted() && !outsider->stopped(),
-            "a request without the proof of the organization, or with the proof of another session, gets no answer");
+        check(master.finished() && master.history().size() == 6, "the session of the master runs its rounds");
         check(weak->stopped() && weak->end_reason() == "excluded" && !weak->accepted(),
             "a request below the requirements is declined");
         check(first->state() == master.state() && late->state() == master.state() && late->accepted(),
@@ -354,8 +342,8 @@ namespace
         cygnus_student m1(texts[0], 31), m2(texts[1], 32);
         student_engine s1(relay2, session2, judge.sign_public(), judge.agree_public(), m1, two, privacy, 41);
         student_engine s2(relay2, session2, judge.sign_public(), judge.agree_public(), m2, two, privacy, 42);
-        s1.subscribe(offer, std::string());
-        s2.subscribe(offer, std::string());
+        s1.subscribe(offer);
+        s2.subscribe(offer);
         judge.step(now);
         check(judge.pending().size() == 2 && judge.members() == 0 && judge.history().empty(),
             "the requests wait for the decision of the master");
@@ -488,7 +476,7 @@ namespace
         cygnus_student lost_model(texts[0], 21), again_model(texts[1], 22);
         student_engine lost(relay, session, master.sign_public(), master.agree_public(), lost_model, settings,
             privacy, 7);
-        lost.subscribe(offer, std::string());
+        lost.subscribe(offer);
         student_engine again(relay, session, master.sign_public(), master.agree_public(), again_model, settings,
             privacy, 8);
         long long now = 1000;
@@ -500,7 +488,7 @@ namespace
             // back once it is admitted.
             if (!sent && master.members() == 1 && !master.history().empty())
             {
-                again.subscribe(offer, std::string());
+                again.subscribe(offer);
                 sent = true;
                 relay.tight = tight;
             }
@@ -555,7 +543,7 @@ namespace
             privacy, 8);
         student_engine second(relay, session, master.sign_public(), master.agree_public(), second_model, settings,
             privacy, 9);
-        silent.subscribe(offer, std::string());
+        silent.subscribe(offer);
         long long now = 1000;
         bool sent = false;
         for (int iteration = 0; iteration < 40000 && !master.finished(); ++iteration)
@@ -563,8 +551,8 @@ namespace
             bool moved = master.step(now);
             if (!sent && master.members() == 1 && !master.history().empty())
             {
-                first.subscribe(offer, std::string());
-                second.subscribe(offer, std::string());
+                first.subscribe(offer);
+                second.subscribe(offer);
                 sent = true;
                 relay.tight = true;
             }
@@ -605,7 +593,7 @@ namespace
         std::string written;
     };
 
-    // A public session on the data of its master: each student receives a share of its own, sealed for it, trains
+    // A session on the data of its master: each student receives a share of its own, sealed for it, trains
     // on it alone, and the session reaches its last round; the relay holds none of the texts in clear.
     void master_data_session()
     {
@@ -636,7 +624,10 @@ namespace
         catch (const std::logic_error&) { twice = true; }
         session_description d;
         d.title = "Session on the data of its master";
-        const envelope desc = open_description(master.description(d, std::string()), std::string(), session);
+        const key_pair who = key_pair::generate();
+        master.set_identity(who.private_pem());
+        const envelope desc = open_description(master.description(d), session,
+            follow_acts(fingerprint_of(who.public_der()), std::vector<std::string>()));
         check(twice && desc.body["rules"]["master_data"].as_bool(false) && desc.body["data"]["shares"].as_int() == 2 &&
               desc.body["data"]["largest_mb"].as_int() == 1,
             "the description tells that the session brings its data, and the size of its largest share");
@@ -666,7 +657,7 @@ namespace
                 m.set_text(text);
                 received[k] = text;
             });
-            students.back()->subscribe(offer, std::string());
+            students.back()->subscribe(offer);
         }
         long long now = 1000;
         for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
@@ -704,6 +695,321 @@ namespace
             "a master and a student restored from their checkpoints keep the shares of the data");
     }
 
+    /*
+        What a session gives its students: each of the two learns on its share of the data of their
+        master and on nothing else, and the model the session consolidates is measured on the whole of
+        that data.  It has to come out ahead of a student that learned alone on one share for as many
+        steps, since reaching the data of the others without seeing it is what the federation is for.
+        The measure against a student that learned alone on the whole of the data is reported as well:
+        the release criterion of five per cent is measured on the models of the series and on a real
+        corpus, out of reach of a model of this size with the uplink held at eight bits.
+    */
+    void federated_against_alone()
+    {
+        const std::string whole = std::string(texts[0]) + " " + texts[1] + " " + texts[2];
+        watching_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 8;
+        settings.rounds = 8;
+        settings.min_students = 2;
+        settings.round_seconds = 600;
+        std::vector<float> initial;
+        cygnus_student seed_model(whole, 123);
+        seed_model.get_parameters(initial);
+        // The student that learns alone on the whole of the data, for as many steps as the session takes.
+        cygnus_student alone(whole, 456);
+        alone.set_parameters(initial);
+        for (long long i = 0; i < settings.rounds * settings.inner_steps * settings.min_students; ++i)
+            alone.train_step(nullptr);
+        const double learned_alone = alone.evaluation_loss();
+        // The student that learns on its share only, for as many steps as it takes inside the session,
+        // and that is measured, like the session, on the whole of the data.
+        cygnus_student on_its_own(std::string(texts[0]), 456);
+        on_its_own.set_parameters(initial);
+        for (long long i = 0; i < settings.rounds * settings.inner_steps; ++i)
+            on_its_own.train_step(nullptr);
+        on_its_own.set_text(whole);
+        const double learned_on_one_share = on_its_own.evaluation_loss();
+
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::string> documents = {texts[0], std::string(texts[1]) + " " + texts[2]};
+        master.set_data(split_documents(documents, 2));
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (int k = 0; k < 2; ++k)
+        {
+            models.emplace_back(new cygnus_student(std::string(), 51 + k));
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models.back(), seed_model.layout(), settings, privacy, 21 + k));
+            cygnus_student& m = *models.back();
+            students.back()->set_data_limit(1 << 20);
+            students.back()->set_expects_data(true);
+            students.back()->set_data_receiver([&m](student_engine::documents_ptr share) {
+                std::string text;
+                for (const std::string& document : *share)
+                    text += document + "\n";
+                m.set_text(text);
+            });
+            students.back()->subscribe(offer);
+        }
+        long long now = 1000;
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& s : students)
+                moved = s->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        // The model of the session, measured on the whole of the data its shares came from.
+        cygnus_student consolidated(whole, 789);
+        consolidated.set_parameters(master.state());
+        const double learned_together = consolidated.evaluation_loss();
+        const double ratio = learned_alone > 0 ? learned_together / learned_alone : 0;
+        check(master.finished() && std::isfinite(learned_together) && learned_together < learned_on_one_share,
+            "the model of the session comes out ahead of a student that learned on one share (" +
+            std::to_string(learned_together) + " against " + std::to_string(learned_on_one_share) +
+            "), and against a student that learned alone on the whole of the data (" +
+            std::to_string(learned_alone) + ") it stands at a ratio of " + std::to_string(ratio));
+    }
+
+    /*
+        The clipping norm that follows the updates: with a norm far above what the students send, every
+        answer says the update stayed under it and the norm comes down by exp(clip_step / 2) a round,
+        the quantile of the session being one half; with a norm far below, it goes up by as much. The
+        norm a round clipped to is the one its record keeps and the one its students held, the bounds of
+        the session stop it, and a master taken up from its checkpoint goes on moving it.
+    */
+    void adaptive_clipping(bool too_high, long long rounds, double step, bool restart)
+    {
+        watching_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 2;
+        settings.rounds = rounds;
+        settings.min_students = 3;
+        settings.round_seconds = 600;
+        settings.clip_norm = too_high ? 1e4 : 1e-4;
+        settings.clip_quantile = 0.5;
+        settings.clip_step = step;
+        // The students train on the data of their master: their answers carry no noise.
+        settings.clip_noise = 0;
+        const double opened_with = settings.clip_norm;
+        const double factor = std::exp(too_high ? -step / 2 : step / 2);
+        const double floor_of = opened_with / 100, ceiling_of = opened_with * 100;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 77);
+        seed_model.get_parameters(initial);
+        std::unique_ptr<master_engine> master(new master_engine(relay, session, seed_model.layout(), initial,
+            settings));
+        std::vector<std::string> documents = {texts[0], texts[1], texts[2]};
+        master->set_data(split_documents(documents, 3));
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (int k = 0; k < 3; ++k)
+        {
+            models.emplace_back(new cygnus_student(std::string(), 31 + k));
+            students.emplace_back(new student_engine(relay, session, master->sign_public(),
+                master->agree_public(), *models.back(), seed_model.layout(), settings, privacy, 9 + k));
+            cygnus_student& m = *models.back();
+            students.back()->set_data_limit(1 << 20);
+            students.back()->set_expects_data(true);
+            students.back()->set_data_receiver([&m](student_engine::documents_ptr share) {
+                std::string text;
+                for (const std::string& document : *share)
+                    text += document + "\n";
+                m.set_text(text);
+            });
+            students.back()->subscribe(offer);
+        }
+        long long now = 1000;
+        // A master taken up from its checkpoint halfway through, which goes on with the session: its
+        // bounds come from the norm the session opened with and not from the norm of the moment.
+        memory_checkpoint_store store;
+        bool taken_up = false;
+        for (int iteration = 0; iteration < 100000 && !master->finished(); ++iteration)
+        {
+            bool moved = master->step(now);
+            for (auto& s : students)
+                moved = s->step(now) || moved;
+            if (restart && !taken_up && master->history().size() >= 2)
+            {
+                master->checkpoint(store);
+                master = master_engine::restore(relay, store);
+                master->set_checkpoint_store(&store);
+                taken_up = true;
+                moved = true;
+            }
+            if (!moved)
+                now += 60;
+        }
+        const std::vector<round_record>& h = master->history();
+        bool each_round = static_cast<long long>(h.size()) == rounds && (!restart || taken_up);
+        double expected = opened_with;
+        for (const round_record& r : h)
+        {
+            // The record of a round holds the norm that round clipped to, and the next round holds the
+            // norm the move of this one reached, inside the bounds of the session.
+            each_round = each_round && r.updates == 3 &&
+                std::fabs(r.clip_norm - expected) <= 1e-9 * expected;
+            expected = std::max(floor_of, std::min(ceiling_of, expected * factor));
+        }
+        const double reached = h.empty() ? opened_with : h.back().clip_norm;
+        check(master->finished() && each_round,
+            std::string("the clipping norm follows the updates, ") + (too_high ? "down" : "up") + " from " +
+            std::to_string(opened_with) + " to " + std::to_string(reached) + " in " +
+            std::to_string(h.size()) + " rounds" + (restart ? ", its master taken up halfway" : ""));
+        check(students[0]->clip_norm() == reached && students[2]->clip_norm() == reached,
+            "the students clip to the norm the round they trained for carried (" +
+            std::to_string(students[0]->clip_norm()) + " and " + std::to_string(students[2]->clip_norm()) +
+            " against " + std::to_string(reached) + ")");
+        // A norm that moved is kept with the session: a master taken up again clips as it left off.
+        memory_checkpoint_store last;
+        master->checkpoint(last);
+        const std::unique_ptr<master_engine> again = master_engine::restore(relay, last);
+        check(again->history().size() == h.size() && again->history().back().clip_norm == reached,
+            "the checkpoint of the master keeps the norm its rounds reached");
+        if (step >= 1)
+            check(std::fabs(reached - (too_high ? floor_of : ceiling_of)) < 1e-12 * ceiling_of,
+                "a norm that runs reaches the bound of its session and stops there (" +
+                std::to_string(reached) + ")");
+    }
+
+    /*
+        A round that heard fewer answers than a cohort moves nothing: with two students of the three a
+        session of this size waits for, no answer carries the norm on its own.
+    */
+    void clipping_needs_a_cohort()
+    {
+        watching_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 2;
+        settings.rounds = 3;
+        settings.min_students = 2;
+        settings.round_seconds = 600;
+        settings.clip_norm = 1e4;
+        settings.clip_quantile = 0.5;
+        settings.clip_noise = 0;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 77);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::string> documents = {texts[0], texts[1]};
+        master.set_data(split_documents(documents, 2));
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (int k = 0; k < 2; ++k)
+        {
+            models.emplace_back(new cygnus_student(std::string(), 61 + k));
+            students.emplace_back(new student_engine(relay, session, master.sign_public(),
+                master.agree_public(), *models.back(), seed_model.layout(), settings, privacy, 71 + k));
+            cygnus_student& m = *models.back();
+            students.back()->set_data_limit(1 << 20);
+            students.back()->set_expects_data(true);
+            students.back()->set_data_receiver([&m](student_engine::documents_ptr share) {
+                std::string text;
+                for (const std::string& document : *share)
+                    text += document + "\n";
+                m.set_text(text);
+            });
+            students.back()->subscribe(offer);
+        }
+        long long now = 1000;
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& s : students)
+                moved = s->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        bool held = master.history().size() == 3;
+        for (const round_record& r : master.history())
+            held = held && r.updates == 2 && r.clip_norm == 1e4;
+        check(master.finished() && held && students[0]->clip_norm() == 1e4,
+            "a session whose rounds hear fewer answers than a cohort keeps the norm it opened with");
+    }
+
+    /*
+        A session that moves its norm on the documents of its students costs them a release more per round:
+        the answer each sends on the norm is noised and counted before it leaves, so a budget that held two
+        rounds of a fixed norm holds one of a moving one, and the spending of a student never passes the
+        bound its policy sets. A session whose answers carry no noise leaves such a student unbounded,
+        which stops it before its first round rather than release an exact answer about its documents.
+    */
+    void clipping_on_local_documents()
+    {
+        student_privacy bounded;
+        bounded.noise_multiplier = 1.0;
+        bounded.vote_epsilon = 1.0;
+        // What one round of a session that moves its norm spends: the update, the answer and the vote.
+        dlib::privacy_accountant one, two;
+        one.add_gaussian(1.0);
+        one.add_gaussian(1.0);
+        one.add_pure(1.0);
+        two = one;
+        two.add_gaussian(1.0);
+        two.add_gaussian(1.0);
+        two.add_pure(1.0);
+        bounded.max_epsilon = (one.epsilon(bounded.delta) + two.epsilon(bounded.delta)) / 2;
+        std::vector<double> spent;
+        const run_result moving = run(consolidation_method::curvature_consensus, 4, false, bounded, &spent,
+            0.5, 1.0);
+        bool within = spent.size() == 3 && !moving.history.empty();
+        for (double value : spent)
+            within = within && value < 0 && -value <= bounded.max_epsilon &&
+                std::fabs(-value - one.epsilon(bounded.delta)) < 1e-9;
+        for (const std::string& why : moving.end_reasons)
+            within = within && why == "privacy_budget";
+        check(within && moving.history[0].updates == 3,
+            "a student on its documents answers on the norm once, counts it, and stops at the bound of its "
+            "budget (" + std::to_string(spent.empty() ? 0 : -spent[0]) + " of " +
+            std::to_string(bounded.max_epsilon) + ")");
+
+        // The same session with no noise on the answers: nothing is released and no round takes an update.
+        std::vector<double> exact;
+        const run_result unbounded = run(consolidation_method::curvature_consensus, 4, false, bounded, &exact,
+            0.5, 0.0);
+        bool released_nothing = exact.size() == 3 && !unbounded.history.empty() &&
+            unbounded.history[0].updates == 0;
+        for (double value : exact)
+            released_nothing = released_nothing && value == 0;
+        for (const std::string& why : unbounded.end_reasons)
+            released_nothing = released_nothing && why == "privacy_budget";
+        check(released_nothing,
+            "a session whose answers on the norm carry no noise takes no update from a student on its "
+            "documents");
+    }
+
     // The tokenizer of a session: the master gives it beside the state, the description names it, a student that
     // expects another one refuses the state, and the checkpoints keep it.
     void session_tokenizer()
@@ -730,7 +1036,10 @@ namespace
         catch (const std::logic_error&) { twice = true; }
         session_description d;
         d.title = "Session with a tokenizer";
-        const envelope desc = open_description(master.description(d, std::string()), std::string(), session);
+        const key_pair who = key_pair::generate();
+        master.set_identity(who.private_pem());
+        const envelope desc = open_description(master.description(d), session,
+            follow_acts(fingerprint_of(who.public_der()), std::vector<std::string>()));
         const std::string digest = desc.body["tokenizer"]["digest"].as_string();
         check(twice && digest == sha256_hex(serialized) && desc.body["tokenizer"]["bytes"].as_int() ==
               static_cast<long long>(serialized.size()) && master.tokenizer_digest() == digest,
@@ -751,7 +1060,7 @@ namespace
             // The second student expects another tokenizer than the one its master gives.
             students.back()->set_expected_tokenizer(k == 0 ? digest : std::string(64, '0'));
             students.back()->set_tokenizer_receiver([&received, k](student_engine::tokenizer_ptr) { ++received[k]; });
-            students.back()->subscribe(offer, std::string());
+            students.back()->subscribe(offer);
         }
         long long now = 1000;
         for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
@@ -1078,6 +1387,13 @@ int main()
         silent_cohort(true, 1);
         bounded_extension();
         master_data_session();
+        adaptive_clipping(true, 4, 0.4, false);
+        adaptive_clipping(false, 4, 0.4, false);
+        adaptive_clipping(false, 12, 1.0, false);
+        adaptive_clipping(true, 4, 0.4, true);
+        clipping_needs_a_cohort();
+        clipping_on_local_documents();
+        federated_against_alone();
         session_tokenizer();
         flaky_network();
     }

@@ -426,16 +426,15 @@ namespace training
         }
     }
 
-    organization_keys derive_organization_keys(const std::string& organization_key)
+    infrastructure_keys derive_infrastructure_keys(const std::string& fingerprint)
     {
-        if (organization_key.size() != 32)
-            throw crypto_error("an organization key holds 32 bytes");
-        organization_keys k;
-        const std::string salt = "albireo-training organization";
-        k.lookup_id = to_hex(hkdf_sha256(organization_key, salt, "lookup", 16));
-        k.proof_key = hkdf_sha256(organization_key, salt, "proof", 32);
-        k.description_key = hkdf_sha256(organization_key, salt, "description", 32);
-        k.join_key = hkdf_sha256(organization_key, salt, "join", 32);
+        if (fingerprint.size() != 64 ||
+                fingerprint.find_first_not_of("0123456789abcdef") != std::string::npos)
+            throw crypto_error("an identity is named by 64 hexadecimal digits");
+        infrastructure_keys k;
+        const std::string salt = "albireo-training infrastructure";
+        k.lookup_id = to_hex(hkdf_sha256(fingerprint, salt, "lookup", 16));
+        k.join_key = hkdf_sha256(fingerprint, salt, "join", 32);
         return k;
     }
 

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../../albireo/common/json.h"
+#include "identity.h"
 #include "keys.h"
 #include "schema.h"
 
@@ -20,7 +21,8 @@
         - under the content key of its epoch for what a master sends to all its students;
         - for one key, with an ephemeral agreement, for what goes to one participant (the updates
           of a student to its master, the acceptance of a student with its content key);
-        - in clear, signed only, for the description of a public session, which the relay lists.
+        - in clear, signed by the identity of the master, for the description of a session, which
+          the relay lists under the lookup identifier of its infrastructure.
     The relay sees opaque blobs and the identifiers that route them.
 
     Large values (states of models, updates, summaries of curvature) travel as objects: chunks of
@@ -90,29 +92,20 @@ namespace training
 
     /*!
         ensures
-            - Returns, in hexadecimal, the proof that a student belongs to the organization of a
-              session: the HMAC-SHA-256, under the proof key of the organization, of the session,
-              of the key_id() of the signing key of the master and of the one of the student, so
-              that a proof serves one subscription to one session only.
+            - description_attestation() returns what the identity of a master signs to bind the keys of
+              one of its sessions to itself: the session, then its signing and agreement keys.
+            - open_description() opens the description the relay served, checks its signature with the
+              signing key its body gives, that it names session, the one the relay served it for, and
+              that the identity it carries is the one this computer pinned, or the one a chain of
+              successions led to from it, and that this identity signed the keys of the session. It
+              returns the envelope.
+            - Throw schema_error when the description is malformed, altered, of another session, or of
+              a master other than the one the computer holds.
     !*/
-    std::string membership_proof(const std::string& proof_key, const std::string& session,
-        const std::string& master_key_id, const std::string& student_key_id);
-
-    /*!
-        ensures
-            - seal_description() returns the signed description as the relay keeps it: in clear for
-              a public session (empty description_key), sealed with AES-256-GCM under the
-              description key of its organization otherwise.
-            - open_description() opens it, checks its signature with the signing key its body gives
-              and that it names session, the one the relay served it for, and returns the envelope;
-              a description proves only that its signer holds that key, and, sealed, that it comes
-              from a member of the organization.
-            - Throw schema_error when the description is malformed, altered, sealed under another key
-              or of another session.
-    !*/
-    std::string seal_description(const std::string& signed_blob, const std::string& description_key);
-    envelope open_description(const std::string& stored, const std::string& description_key,
-        const std::string& session);
+    std::string description_attestation(const std::string& session, const std::string& sign_der,
+        const std::string& agree_der);
+    envelope open_description(const std::string& stored, const std::string& session,
+        const identity_state& identity);
 
     /*!
         ensures

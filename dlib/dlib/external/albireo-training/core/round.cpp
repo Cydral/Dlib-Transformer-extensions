@@ -750,6 +750,9 @@ namespace training
             s.downlink.keep_fraction = t["downlink"]["keep_fraction"].as_double();
             s.downlink.bits = static_cast<int>(t["downlink"]["bits"].as_int());
             s.clip_norm = t["clip_norm"].as_double();
+            s.clip_quantile = t["clip_quantile"].as_double(0);
+            s.clip_step = t["clip_step"].as_double(s.clip_step);
+            s.clip_noise = t["clip_noise"].as_double(s.clip_noise);
             s.curvature_every = t["curvature_every"].as_int();
             s.consolidation.step_multipliers.clear();
             for (const json& v : t["steps"].elements())
@@ -780,6 +783,9 @@ namespace training
         // The stop conditions within the bounds of their schema.
         stop_conditions::from_json(stop.to_json(rounds));
         if (!(clip_norm > 0) || !std::isfinite(clip_norm)) fail("clip_norm must be positive");
+        if (!(clip_quantile >= 0 && clip_quantile <= 1)) fail("clip_quantile out of [0, 1]");
+        if (!(clip_step > 0 && clip_step <= 1)) fail("clip_step out of (0, 1]");
+        if (!(clip_noise >= 0 && clip_noise <= 100)) fail("clip_noise out of [0, 100]");
         if (c.step_multipliers.size() > 8) fail("more than 8 step multipliers");
         if (!(c.trust_ratio >= 0 && c.trust_ratio <= 1000)) fail("trust_ratio out of [0, 1000]");
         if (!(c.trim_fraction >= 0 && c.trim_fraction < 0.5)) fail("trim_fraction out of [0, 0.5)");
@@ -802,17 +808,6 @@ namespace training
             const std::string h = sha256_hex(seed + "\n" + key_id);
             return static_cast<long long>(std::strtoull(h.substr(0, 16).c_str(), nullptr, 16) >> 11);
         }
-
-        bool same_text(const std::string& a, const std::string& b)
-        {
-            // In a time that does not depend on where the two texts differ.
-            if (a.size() != b.size())
-                return false;
-            unsigned char d = 0;
-            for (size_t i = 0; i < a.size(); ++i)
-                d |= static_cast<unsigned char>(a[i] ^ b[i]);
-            return d == 0;
-        }
     }
 
     master_engine::master_engine(relay& r, const std::string& session, const dlib::parameter_layout& layout,
@@ -824,11 +819,34 @@ namespace training
     {
         DLIB_CASSERT(initial.size() == layout.size());
         settings_.check();
+        set_clip_bounds(settings_.clip_norm);
         tag_ = to_hex(random_bytes(4));
     }
 
-    std::string master_engine::description(const session_description& d, const std::string& description_key) const
+    /*
+        The bounds the clipping norm of a session stays between: a hundredth and a hundred times the norm
+        the session opened with, inside what a round message carries, so that a norm at a bound is one the
+        master can publish. The opening norm goes into the checkpoint: bounds taken from the norm of the
+        moment would travel with it, and a master restored again and again would let its norm walk away.
+    */
+    void master_engine::set_clip_bounds(double opening)
     {
+        opening_clip_norm_ = opening > 0 ? opening : 0;
+        clip_norm_floor_ = std::max(min_clip_norm, opening_clip_norm_ / 100);
+        clip_norm_ceiling_ = std::max(clip_norm_floor_, std::min(max_clip_norm, opening_clip_norm_ * 100));
+    }
+
+    void master_engine::set_identity(const std::string& identity_private_pem)
+    {
+        const key_pair identity = key_pair::from_private_pem(identity_private_pem);
+        identity_pem_ = identity_private_pem;
+        identity_der_ = identity.public_der();
+    }
+
+    std::string master_engine::description(const session_description& d) const
+    {
+        if (identity_pem_.empty())
+            throw std::runtime_error("a session is described by the identity of its master, which is not set");
         json body = json::object();
         body["title"] = d.title;
         body["objective"] = d.objective;
@@ -884,20 +902,35 @@ namespace training
         training["uplink"] = codec(settings_.uplink);
         training["downlink"] = codec(settings_.downlink);
         training["clip_norm"] = settings_.clip_norm;
+        if (settings_.clip_quantile > 0)
+        {
+            training["clip_quantile"] = settings_.clip_quantile;
+            training["clip_step"] = settings_.clip_step;
+            training["clip_noise"] = settings_.clip_noise;
+        }
         training["curvature_every"] = settings_.curvature_every;
         training["steps"] = number_array(settings_.consolidation.step_multipliers);
         body["training"] = training;
         body["stop"] = settings_.stop.to_json(settings_.rounds);
-        body["visibility"] = description_key.empty() ? "public" : "organization";
         json keys = json::object();
         keys["sign"] = base64_encode(sign_.public_der());
         keys["agree"] = base64_encode(agree_.public_der());
         body["keys"] = keys;
+        /*
+            The identity of the master signs the keys of the session, and the description carries that
+            signature with the public half of the identity: a student checks the fingerprint of that half
+            against the one it pinned, then the signature, so that a host able to write to the relay
+            cannot publish a session of its own in the name of this master.
+        */
+        const key_pair identity = key_pair::from_private_pem(identity_pem_);
+        json named = json::object();
+        named["key"] = base64_encode(identity_der_);
+        named["signature"] = base64_encode(identity.sign(description_attestation(session_,
+            sign_.public_der(), agree_.public_der())));
+        body["identity"] = named;
         if (!d.terms.empty())
             body["terms"] = d.terms;
-        const std::string blob = sign_envelope(new_envelope(session_, "description", epoch_, 1, "*", now_, body),
-            sign_);
-        return seal_description(blob, description_key);
+        return sign_envelope(new_envelope(session_, "description", epoch_, 1, "*", now_, body), sign_);
     }
 
     void master_engine::refuse(const std::string& why)
@@ -1184,6 +1217,41 @@ namespace training
             return true;
         }
         return false;
+    }
+
+    /*
+        The pool of a master: the members of its session and those it has accepted, oldest first, with
+        what the round under way has heard of each. The window lists them and asks the master to revoke
+        one of them; nothing of a member but its key leaves this computer.
+    */
+    std::vector<master_engine::member_state> master_engine::pool() const
+    {
+        std::vector<member_state> out;
+        out.reserve(members_.size() + joining_.size());
+        for (const auto& entry : members_)
+        {
+            member_state m;
+            m.key_id = entry.first;
+            m.heard_at = entry.second.heard_at;
+            m.share = entry.second.share;
+            m.resyncs = entry.second.resyncs;
+            m.in_cohort = cohort_all_ || cohort_rank(cohort_seed_, entry.first) < cohort_below_;
+            m.contributed = heard_.count(entry.first) != 0;
+            out.push_back(m);
+        }
+        for (const auto& entry : joining_)
+        {
+            member_state m;
+            m.key_id = entry.first;
+            m.heard_at = entry.second.heard_at;
+            m.share = entry.second.share;
+            m.joining = true;
+            out.push_back(m);
+        }
+        std::stable_sort(out.begin(), out.end(), [](const member_state& a, const member_state& b) {
+            return a.heard_at < b.heard_at;
+        });
+        return out;
     }
 
     bool master_engine::exclude(const std::string& key_id_given, const std::string& reason)
@@ -1560,10 +1628,6 @@ namespace training
             return;
         if (removed_.count(id))
             throw schema_error("request of subscription of a key removed from the session");
-        // Without the proof of the organization, the request receives no answer.
-        if (!rules_.proof_key.empty() && (!e.body.contains("proof") || !same_text(e.body["proof"].as_string(),
-                membership_proof(rules_.proof_key, session_, sign_.key_id(), id))))
-            throw schema_error("request of subscription without the proof of the organization");
         subscription_request r;
         r.key_id = id;
         r.sign_der = der;
@@ -1813,6 +1877,9 @@ namespace training
             body["cohort"] = cohort;
         }
         body["poll"] = poll_seconds();
+        // The norm of this round, which the students clip their updates to; it moves with the rounds.
+        if (settings_.clip_quantile > 0)
+            body["clip_norm"] = settings_.clip_norm;
         publish("round", body);
         expected_ = selected_;
         for (const std::string& id : resyncing_)
@@ -1927,6 +1994,13 @@ namespace training
                     dlib::serialize(curvature_plain, taken);
                     taken_.push_back(std::make_pair(round_, taken.str()));
                 }
+                /*
+                    What the student said of its update against the norm, which moves the norm.  A
+                    session that does not move it reads nothing: the answer of a student of another
+                    version then changes nothing here.
+                */
+                if (settings_.clip_quantile > 0 && e.body.contains("under"))
+                    under_.push_back(e.body["under"].as_double());
                 heard_[id] = true;
                 contributed(id);
                 members_[id].resyncs = 0;
@@ -2025,6 +2099,29 @@ namespace training
 
         round_record& rec = history_.back();
         rec.updates = heard_.size();
+        /*
+            The clipping norm of the next round: the students that stayed under it, against the quantile
+            the session targets, move it by a step of its own size.  The median of their answers decides,
+            and a round that heard fewer than least_under_reports of them moves nothing, so that no
+            student carries the norm on its own.  One round moves it by a factor of exp(clip_step) at
+            most, and the norm is held between a hundredth and a hundred times the one the session
+            opened with.
+        */
+        if (settings_.clip_quantile > 0)
+        {
+            // What this round clipped its updates to, kept before the norm moves for the next one.
+            rec.clip_norm = settings_.clip_norm;
+            if (static_cast<long long>(under_.size()) >= least_under_reports)
+            {
+                std::sort(under_.begin(), under_.end());
+                const double under = under_[under_.size() / 2];
+                const double distance = std::max(-1.0, std::min(1.0, under - settings_.clip_quantile));
+                const double target = settings_.clip_norm * std::exp(-settings_.clip_step * distance);
+                if (std::isfinite(target))
+                    settings_.clip_norm = std::max(clip_norm_floor_, std::min(clip_norm_ceiling_, target));
+            }
+        }
+        under_.clear();
         contributions_ += static_cast<long long>(heard_.size());
         last_taken_at_ = now;
         // The losses the students measured at the state of the round: their median, their rise against the
@@ -2305,6 +2402,7 @@ namespace training
           layout_(layout), uplink_(settings.uplink), privacy_(privacy)
     {
         settings_.check();
+        opening_clip_norm_ = settings_.clip_norm;
         outbox_ = relay_outbox(false, system_seed(seed));
         // The noise of the updates comes from the seed and from the system, so that two students
         // seeded alike never draw the same noise.
@@ -2317,6 +2415,11 @@ namespace training
     double student_engine::epsilon_spent() const
     {
         return spent_.epsilon(privacy_.delta);
+    }
+
+    double student_engine::clip_norm() const
+    {
+        return settings_.clip_norm;
     }
 
     std::string student_engine::digest() const
@@ -2403,7 +2506,7 @@ namespace training
         outbox_.deposit("master", seal_for_key(blob, master_agree_, session_), tag);
     }
 
-    void student_engine::subscribe(const subscription_offer& offer, const std::string& proof_key)
+    void student_engine::subscribe(const subscription_offer& offer)
     {
         // The membership on the relay is taken at once: a relay that refuses it tells the caller, which
         // may try again later; the request then follows the sendings of the engine.
@@ -2421,8 +2524,6 @@ namespace training
         volumes["documents"] = magnitude(offer.documents);
         volumes["tokens"] = magnitude(offer.tokens);
         body["volumes"] = volumes;
-        if (!proof_key.empty())
-            body["proof"] = membership_proof(proof_key, session_, key_id_of(master_sign_), sign_.key_id());
         send("subscribe", body);
         subscribed_ = true;
         flush_quietly();
@@ -2749,8 +2850,8 @@ namespace training
             return moved;
         if (keys_.empty())
         {
-            // A request that its master leaves without an answer for the length of the lease is withdrawn:
-            // a request without the proof of the organization receives none.
+            // A request that its master leaves without an answer for the length of the lease is
+            // withdrawn: a master attaches its students one by one, and may attach none.
             if (now_ - subscribed_at_ > lease_days * 86400)
             {
                 refusals_.push_back("the master did not answer the request of subscription");
@@ -2914,6 +3015,21 @@ namespace training
             ask_resync("a round on a state this student does not hold");
             return;
         }
+        /*
+            The clipping norm of this round, which the master moves from one round to the next, taken
+            after the round is one this student holds the state of and inside the bounds the session
+            opened with: a master that sends another norm clips nothing, or clips everything, and the
+            noise of every update follows that norm.
+        */
+        if (e.body.contains("clip_norm") && settings_.clip_quantile > 0)
+        {
+            const double told = e.body["clip_norm"].as_double();
+            if (told >= opening_clip_norm_ / 100 && told <= opening_clip_norm_ * 100)
+                settings_.clip_norm = told;
+            else
+                refusals_.push_back("round " + std::to_string(round_) + ": a clipping norm outside the "
+                    "bounds of this session");
+        }
         // A session on the data of its master: a member without its share asks for it with the state.
         if (expects_data_ && !data_)
         {
@@ -2947,12 +3063,14 @@ namespace training
             }
             if (exhausted_)
                 return;
-            // What this round releases must fit the budget: the update and, on local documents,
-            // the vote of its evaluation.
+            // What this round releases must fit the budget: the update, the answer on the clipping norm
+            // when the session moves it, and, on local documents, the vote of its evaluation.
             if (privacy_.local_data && privacy_.max_epsilon > 0)
             {
                 dlib::privacy_accountant next = spent_;
                 next.add_gaussian(privacy_.noise_multiplier);
+                if (settings_.clip_quantile > 0)
+                    next.add_gaussian(settings_.clip_noise);
                 if (!settings_.consolidation.step_multipliers.empty())
                     next.add_pure(privacy_.vote_epsilon);
                 if (next.epsilon(privacy_.delta) > privacy_.max_epsilon)
@@ -2983,10 +3101,29 @@ namespace training
                     delta[i] = state_[i] - local[i];
                 // Clipped always, noised as the policy asks, before compression: what leaves the
                 // computer, the residual of the compression included, derives from the noisy update.
-                dlib::privatize_delta(delta, settings_.clip_norm,
+                const double norm = dlib::privatize_delta(delta, settings_.clip_norm,
                     privacy_.local_data ? privacy_.noise_multiplier : 0.0, rnd_);
                 if (privacy_.local_data)
                     spent_.add_gaussian(privacy_.noise_multiplier);
+                /*
+                    What this update says of the norm of the session, so that the master can move it: one
+                    when it stayed under the norm, nothing else, noised on the documents of this computer
+                    and counted in what this student spends.
+                */
+                const bool answers_on_the_norm = settings_.clip_quantile > 0;
+                double under = 0;
+                if (answers_on_the_norm)
+                {
+                    under = norm <= settings_.clip_norm ? 1.0 : 0.0;
+                    if (privacy_.local_data)
+                    {
+                        under += settings_.clip_noise * rnd_.get_random_gaussian();
+                        // Counted as the update is, and a noise of zero leaves the budget unbounded, so
+                        // that an exact answer on the documents of this computer never passes for free.
+                        spent_.add_gaussian(settings_.clip_noise);
+                    }
+                    under = std::max(-4.0, std::min(5.0, under));
+                }
                 local_loss_ = measured;
                 local_round_ = round_;
                 trained_tokens_ += static_cast<long long>(tokens_per_step) * steps;
@@ -2999,6 +3136,10 @@ namespace training
                 // The master weighs every student alike: on local documents nothing else is sent.
                 if (!privacy_.local_data)
                     body["weight"] = tokens_per_step * static_cast<double>(steps);
+                // Only a session that moves its norm carries an answer on it: a peer of another version
+                // reads a body it knows.
+                if (answers_on_the_norm)
+                    body["under"] = under;
                 {
                     // The chunks of the update and its message go as one operation, until the deadline
                     // of the round: refused for good in part, or not stored in time, the update goes

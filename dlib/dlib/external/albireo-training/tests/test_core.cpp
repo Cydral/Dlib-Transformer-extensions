@@ -33,6 +33,7 @@
 #include "../../albireo/host/crypto.h"
 #include "../core/feed.h"
 #include "../core/grant.h"
+#include "../core/identity.h"
 #include "../core/journal.h"
 #include "../core/keys.h"
 #include "../core/policy.h"
@@ -123,8 +124,8 @@ namespace
             // By default the computer bounds no budget and adds no noise: the updates of a student are
             // exact unless its master or its administrator asks for noise.
             master_rules none;
-            const effective_policy d = intersect(local, none, false);
-            const effective_policy m = intersect(local, r, false);
+            const effective_policy d = intersect(local, none);
+            const effective_policy m = intersect(local, r);
             check(d.privacy.noise_multiplier == 0 && d.privacy.max_epsilon == 0 && m.privacy.noise_multiplier == 0.5 &&
                   m.privacy.max_epsilon == 8, "no budget by default, the noise and the budget a master requires");
         }
@@ -133,7 +134,7 @@ namespace
             local_policy mine;
             mine.keep_cities = false;
             mine.date_shift_days = 30;
-            const effective_policy p = intersect(mine, master_rules(), false);
+            const effective_policy p = intersect(mine, master_rules());
             const effective_policy back = effective_policy::from_json(p.to_json());
             bool refused = false;
             try
@@ -148,21 +149,22 @@ namespace
             }
             check(!back.keep_cities && back.date_shift_days == 30 &&
                 local_policy::from_json(mine.to_json()).date_shift_days == 30 && refused &&
-                p.fingerprint() != intersect(local_policy(), master_rules(), false).fingerprint(),
+                p.fingerprint() != intersect(local_policy(), master_rules()).fingerprint(),
                 "the settings of the fictive values are frozen with the policy and bounded");
         }
         local.families = { "word", "excel", "text" };
         local.noise_floor = 1.0;
         local.max_epsilon = 4;
         local.pseudonymize = false;
-        effective_policy e = intersect(local, r, false);
+        effective_policy e = intersect(local, r);
         check(e.local_documents && e.families == std::vector<std::string>({ "word" }),
             "the families both sides allow, in the order of the computer");
         check(e.pseudonymize, "a master that requires the pseudonymization gets it");
         check(e.privacy.noise_multiplier == 1.0 && e.privacy.max_epsilon == 4, "the larger noise, the smaller budget");
-        check(!intersect(local, r, true).local_documents, "a public master gets no local document");
-        local.public_master_local_documents = true;
-        check(intersect(local, r, true).local_documents, "unless the computer allows it");
+        local.local_documents = false;
+        check(!intersect(local, r).local_documents, "a computer that gives no document of its own gives none");
+        local.local_documents = true;
+        check(intersect(local, r).local_documents, "and gives them again as soon as it says so");
         {
             // The import folder of the user: never walked with the computer, and its own
             // pseudonymization prevails over the rules of the master.
@@ -172,11 +174,11 @@ namespace
             mine.import_pseudonymize = false;
             master_rules strict;
             strict.pseudonymize = true;
-            const effective_policy p = intersect(mine, strict, false);
+            const effective_policy p = intersect(mine, strict);
             const bool excluded = std::find(p.excluded_folders.begin(), p.excluded_folders.end(),
                 mine.import_folder) != p.excluded_folders.end();
-            mine.public_master_local_documents = false;
-            const effective_policy pub = intersect(mine, strict, true);
+            mine.local_documents = false;
+            const effective_policy shut = intersect(mine, strict);
             local_policy again;
             bool read_back = false;
             try
@@ -186,26 +188,37 @@ namespace
             }
             catch (const std::exception&) {}
             check(p.pseudonymize && p.import_folder == mine.import_folder && !p.import_pseudonymize && excluded &&
-                  pub.import_folder.empty() && read_back,
+                  shut.import_folder.empty() && read_back,
                 "the import folder keeps its own pseudonymization, apart from the walk of the computer");
         }
         {
-            // Then with noise and a budget by default, which the computer may lift.
-            local_policy open;
-            open.public_master_local_documents = true;
-            master_rules none;
-            const effective_policy p = intersect(open, none, true), o = intersect(open, none, false);
-            open.public_noise_floor = 0;
-            open.public_max_epsilon = 0;
-            const effective_policy lifted = intersect(open, none, true);
-            check(p.local_documents && p.privacy.noise_multiplier == 1 && p.privacy.max_epsilon == 10 &&
-                  o.privacy.noise_multiplier == 0 && o.privacy.max_epsilon == 0 &&
-                  lifted.privacy.noise_multiplier == 0 && lifted.privacy.max_epsilon == 0,
-                "a public master reading local documents gets noise and a budget unless the computer lifts them");
+            /*
+                An infrastructure has one master, which every computer pinned, so a session is one of
+                trust: by default the documents of a computer are given, with no least noise and no bound
+                on the budget. Each of the three is changed at any moment, and a session that asks for
+                more than the computer says gets the stricter of the two.
+            */
+            local_policy trusting;
+            master_rules none, demanding;
+            demanding.privacy.noise_multiplier = 2;
+            demanding.privacy.max_epsilon = 3;
+            const effective_policy open = intersect(trusting, none);
+            const effective_policy asked = intersect(trusting, demanding);
+            local_policy careful;
+            careful.noise_floor = 1;
+            careful.max_epsilon = 6;
+            const effective_policy its_own = intersect(careful, none);
+            const effective_policy both = intersect(careful, demanding);
+            check(open.local_documents && open.privacy.noise_multiplier == 0 && open.privacy.max_epsilon == 0 &&
+                  asked.privacy.noise_multiplier == 2 && asked.privacy.max_epsilon == 3 &&
+                  its_own.privacy.noise_multiplier == 1 && its_own.privacy.max_epsilon == 6 &&
+                  both.privacy.noise_multiplier == 2 && both.privacy.max_epsilon == 3,
+                "a session of trust gives the documents of a computer with no noise, and the stricter of "
+                "what the computer and the session ask prevails");
         }
         master_rules other;
         other.families = { "pdf" };
-        check(!intersect(local, other, false).local_documents, "no common family, no local document");
+        check(!intersect(local, other).local_documents, "no common family, no local document");
 
         const std::string f1 = e.fingerprint();
         effective_policy e2 = e;
@@ -275,10 +288,14 @@ namespace
         check(!aead_open(key, nonce, "other", sealed, out), "not with other associated data");
         check(hkdf_sha256("k", "s", "i", 32) == hkdf_sha256("k", "s", "i", 32) &&
             hkdf_sha256("k", "s", "i", 32) != hkdf_sha256("k", "s", "j", 32), "HKDF is a function of its inputs");
-        const organization_keys o1 = derive_organization_keys(std::string(32, 'x'));
-        const organization_keys o2 = derive_organization_keys(std::string(32, 'x'));
-        check(o1.lookup_id == o2.lookup_id && o1.proof_key == o2.proof_key && o1.proof_key != o1.description_key &&
-            o1.lookup_id.size() == 32, "an organization key derives the same three values, each its own");
+        const std::string named = std::string(64, 'a'), other = std::string(63, 'a') + "b";
+        const infrastructure_keys i1 = derive_infrastructure_keys(named);
+        const infrastructure_keys i2 = derive_infrastructure_keys(named);
+        const infrastructure_keys i3 = derive_infrastructure_keys(other);
+        check(i1.lookup_id == i2.lookup_id && i1.join_key == i2.join_key && i1.lookup_id.size() == 32 &&
+            i1.join_key != i1.lookup_id && i3.lookup_id != i1.lookup_id &&
+            throws([] { derive_infrastructure_keys("not a fingerprint"); }),
+            "the identity of a master derives where its sessions are listed and what writes to them");
         check(from_hex(to_hex("\x01\xab")) == "\x01\xab" && throws([] { from_hex("0g"); }), "hexadecimal both ways");
     }
 
@@ -415,10 +432,15 @@ namespace
         d["quorum"]["min_students"] = 3;
         d["quorum"]["round_seconds"] = 3600;
         d["inner_steps"] = 100;
-        d["visibility"] = "organization";
         d["keys"] = json::object();
         d["keys"]["sign"] = base64_encode(master.public_der());
         d["keys"]["agree"] = base64_encode(master.public_der());
+        // The identity of the master, which signs the keys of the session.
+        const key_pair who = key_pair::generate();
+        d["identity"] = json::object();
+        d["identity"]["key"] = base64_encode(who.public_der());
+        d["identity"]["signature"] = base64_encode(who.sign(description_attestation(session,
+            master.public_der(), master.public_der())));
         d["terms"] = "Line one\nLine two";
         check(!throws([&] { open_signed(sign_envelope(make(session, "description", 1, d), master),
             master.public_der()); }), "a description of a session travels");
@@ -635,13 +657,142 @@ namespace
         check(!installer_matches(installer, e), "a changed installer does not");
     }
 
+    /*
+        The identity of a master: a student pins a fingerprint and nothing else, and takes up only what
+        that identity signed. A succession signed by the key in force moves the identity it takes up
+        without anything being handed to it again, a revocation stops it, and whatever else is published
+        beside the acts changes nothing: an act of another key, an act signed by no key of the chain, an
+        act out of its form, and a chain that would come back on itself.
+    */
+    void test_identity()
+    {
+        const key_pair first = key_pair::generate(), second = key_pair::generate(),
+            third = key_pair::generate(), stranger = key_pair::generate();
+        const std::string pinned = fingerprint_of(first.public_der());
+        check(pinned.size() == 64 && pinned.find_first_not_of("0123456789abcdef") == std::string::npos &&
+            pinned != fingerprint_of(second.public_der()),
+            "an identity is named in the open by the fingerprint of its key");
+
+        // A student that has read no act stays on what it pinned, and takes up what that key signs.
+        const identity_state alone = follow_acts(pinned, std::vector<std::string>());
+        const std::string description = "the description of a session";
+        check(alone.fingerprint == pinned && !alone.revoked && alone.successions == 0 &&
+            signed_by_identity(alone, first.public_der(), description, first.sign(description)) &&
+            !signed_by_identity(alone, second.public_der(), description, second.sign(description)),
+            "a student that pinned an identity takes up what it signs, and nothing of another key");
+
+        identity_act to_second;
+        to_second.kind = "succession";
+        to_second.by_public_der = first.public_der();
+        to_second.to_public_der = second.public_der();
+        to_second.issued = 1800000000;
+        const std::string first_act = sign_act(to_second, first.private_pem());
+        identity_act to_third;
+        to_third.kind = "succession";
+        to_third.by_public_der = second.public_der();
+        to_third.to_public_der = third.public_der();
+        to_third.issued = to_second.issued + 86400;
+        const std::string second_act = sign_act(to_third, second.private_pem());
+        // The acts come in any order, and what a chain reaches does not depend on it.
+        const identity_state rolled = follow_acts(pinned, {second_act, first_act});
+        check(rolled.fingerprint == fingerprint_of(third.public_der()) && rolled.successions == 2 &&
+            !rolled.revoked && rolled.issued == to_third.issued &&
+            signed_by_identity(rolled, third.public_der(), description, third.sign(description)) &&
+            !signed_by_identity(rolled, first.public_der(), description, first.sign(description)),
+            "a succession moves the identity a student takes up, and the former key signs nothing more");
+
+        // An act of an identity the chain never held, one signed by another key, and one out of its form.
+        identity_act forged;
+        forged.kind = "succession";
+        forged.by_public_der = stranger.public_der();
+        forged.to_public_der = stranger.public_der() == second.public_der() ? third.public_der()
+            : second.public_der();
+        forged.issued = to_second.issued;
+        const std::string by_a_stranger = sign_act(forged, stranger.private_pem());
+        std::string mis_signed = first_act;
+        mis_signed[mis_signed.size() - 3] = mis_signed[mis_signed.size() - 3] == 'A' ? 'B' : 'A';
+        const identity_state ignored = follow_acts(pinned, {by_a_stranger, mis_signed, "not an act at all",
+            std::string(), "a.b.c"});
+        check(ignored.fingerprint == pinned && ignored.successions == 0 && !ignored.revoked,
+            "what is published beside the acts of an identity moves nothing");
+
+        // A chain that would come back on itself stops where it is.
+        identity_act back_to_first;
+        back_to_first.kind = "succession";
+        back_to_first.by_public_der = second.public_der();
+        back_to_first.to_public_der = first.public_der();
+        back_to_first.issued = to_second.issued + 10;
+        const identity_state looped = follow_acts(pinned, {first_act,
+            sign_act(back_to_first, second.private_pem())});
+        check(looped.fingerprint == fingerprint_of(second.public_der()) && looped.successions == 1,
+            "a chain never comes back to an identity it left");
+
+        // A revocation of the identity in force stops a student, whatever order it is read in.
+        identity_act revoked;
+        revoked.kind = "revocation";
+        revoked.by_public_der = third.public_der();
+        revoked.issued = to_third.issued + 3600;
+        revoked.reason = "the key of the master is replaced";
+        const std::string revocation = sign_act(revoked, third.private_pem());
+        for (const std::vector<std::string>& order : std::vector<std::vector<std::string>>{
+                {first_act, second_act, revocation}, {revocation, first_act, second_act}})
+        {
+            const identity_state stopped = follow_acts(pinned, order);
+            check(stopped.revoked && stopped.reason == revoked.reason &&
+                !signed_by_identity(stopped, third.public_der(), description, third.sign(description)),
+                "a revocation stops what a student takes up of that identity");
+        }
+        // A revocation another key signs is none.
+        identity_act pretended = revoked;
+        pretended.by_public_der = stranger.public_der();
+        const identity_state standing = follow_acts(pinned, {first_act, second_act,
+            sign_act(pretended, stranger.private_pem())});
+        check(!standing.revoked && standing.fingerprint == fingerprint_of(third.public_der()),
+            "an identity is revoked by itself alone");
+
+        bool refused = false;
+        try
+        {
+            follow_acts("not a fingerprint", std::vector<std::string>());
+        }
+        catch (const std::invalid_argument&)
+        {
+            refused = true;
+        }
+        identity_act itself;
+        itself.kind = "succession";
+        itself.by_public_der = first.public_der();
+        itself.to_public_der = first.public_der();
+        itself.issued = to_second.issued;
+        bool itself_refused = false;
+        try
+        {
+            sign_act(itself, first.private_pem());
+        }
+        catch (const schema_error&)
+        {
+            itself_refused = true;
+        }
+        bool other_key_refused = false;
+        try
+        {
+            sign_act(to_second, second.private_pem());
+        }
+        catch (const std::runtime_error&)
+        {
+            other_key_refused = true;
+        }
+        check(refused && itself_refused && other_key_refused,
+            "a fingerprint out of its form, an identity that succeeds itself and an act signed by "
+            "another key than it names are refused");
+    }
+
     void test_grant()
     {
         const key_pair authority = key_pair::generate(), other = key_pair::generate();
         relay_grant g;
         g.relay = "cydral-technology.eu";
         g.installation = to_hex(random_bytes(16));
-        g.kinds = {"organization"};
         g.sessions = 2;
         g.issued = 1800000000;
         g.expires = g.issued + 86400;
@@ -649,7 +800,7 @@ namespace
         g.name = "Example";
         const std::string text = issue_grant(g, authority.private_pem());
         const relay_grant back = read_grant(text);
-        check(back.installation == g.installation && back.kinds == g.kinds && back.sessions == 2 &&
+        check(back.installation == g.installation && back.sessions == 2 &&
             back.expires == g.expires && back.id == g.id && back.name == "Example" &&
             text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.") ==
             std::string::npos, "a grant is signed and read back, in base64url");
@@ -666,7 +817,7 @@ namespace
             grant_problem("abc", g.installation, "cydral-technology.eu", g.issued) == "form",
             "what keeps a grant from creating a session is named");
         relay_grant bad = g;
-        bad.kinds = {"secret"};
+        bad.name = std::string(200, 'x');
         bool refused = false;
         try
         {
@@ -733,6 +884,7 @@ int main(int argc, char** argv)
         test_journal(work);
         test_workspace(work);
         test_feed(work);
+        test_identity();
         test_grant();
     }
     catch (const std::exception& e)

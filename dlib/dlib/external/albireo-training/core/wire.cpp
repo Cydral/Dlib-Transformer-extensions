@@ -3,6 +3,8 @@
 
 #include "wire.h"
 
+#include "identity.h"
+
 #include <algorithm>
 
 #include "../../albireo/host/crypto.h"
@@ -144,7 +146,7 @@ namespace training
             // the clipping norm, the pace of the curvature and the step lengths the students evaluate.
             if (b.has("training"))
             {
-                strict_object t = b.object("training", 8);
+                strict_object t = b.object("training", 12);
                 for (const char* name : { "uplink", "downlink" })
                 {
                     strict_object c = t.object(name, 4);
@@ -155,6 +157,14 @@ namespace training
                     c.done();
                 }
                 t.number("clip_norm", 0, 1e9);
+                // The norm that follows the updates: the quantile it aims at, its step and the noise of
+                // the answers; absent, the norm of the session stays where its master set it.
+                if (t.has("clip_quantile"))
+                {
+                    t.number("clip_quantile", 0, 1);
+                    t.number("clip_step", 1e-6, 1);
+                    t.number("clip_noise", 0, 100);
+                }
                 t.integer("curvature_every", 1, 1000000);
                 numbers_member(t, "steps", 8, 0, 1000);
                 t.done();
@@ -178,12 +188,22 @@ namespace training
                 c.number("quorum_days", 0, 3650, 0);
                 c.done();
             }
-            b.choice("visibility", { "public", "organization" });
             {
                 strict_object k = b.object("keys", 4);
                 base64_member(k, "sign", 256);
                 base64_member(k, "agree", 256);
                 k.done();
+            }
+            /*
+                The identity of the master, which binds the keys of this session to the fingerprint a
+                student pinned when it was installed: its public key, and its signature over the session
+                and those keys. A description that carries no identity is one no student takes up.
+            */
+            {
+                strict_object i = b.object("identity", 4);
+                base64_member(i, "key", 512);
+                base64_member(i, "signature", 128);
+                i.done();
             }
             if (b.has("generation"))
             {
@@ -253,6 +273,9 @@ namespace training
             b.hex("digest", 8);
             b.integer("inner_steps", 1, 1000000);
             b.integer("deadline", 0, 1LL << 40);
+            // The clipping norm of the round, in a session whose norm follows its updates.
+            if (b.has("clip_norm"))
+                b.number("clip_norm", 1e-9, 1e9);
             if (b.has("direction"))
             {
                 manifest_member(b, "direction");
@@ -328,8 +351,6 @@ namespace training
                 v.integer("tokens", 0, big);
                 v.done();
             }
-            if (b.has("proof"))
-                b.hex("proof", 32);
         }
         else if (type == "update")
         {
@@ -340,6 +361,9 @@ namespace training
                 b.number("weight", 0, 1e15);
             if (b.has("loss"))
                 b.number("loss", 0, 1e30);
+            // Whether the update stayed under the clipping norm, noised on the documents of a computer.
+            if (b.has("under"))
+                b.number("under", -4, 5);
             manifest_member(b, "delta");
             if (b.has("curvature"))
                 manifest_member(b, "curvature");
@@ -501,46 +525,40 @@ namespace training
         return self_named_key(signed_blob, "subscribe", [](const json& body) -> const json& { return body["sign"]; });
     }
 
-    std::string membership_proof(const std::string& proof_key, const std::string& session,
-        const std::string& master_key_id, const std::string& student_key_id)
+    std::string description_attestation(const std::string& session, const std::string& sign_der,
+        const std::string& agree_der)
     {
-        if (proof_key.size() != 32)
-            throw crypto_error("a proof key holds 32 bytes");
-        return to_hex(hmac_sha256(proof_key, "albireo-training membership\n" + session + "\n" + master_key_id + "\n" +
-            student_key_id));
+        return "albireo-training session\n" + session + "\n" + base64_encode(sign_der) + "\n" +
+            base64_encode(agree_der);
     }
 
-    std::string seal_description(const std::string& signed_blob, const std::string& description_key)
-    {
-        if (description_key.empty())
-            return signed_blob;
-        if (description_key.size() != 32)
-            throw crypto_error("a description key holds 32 bytes");
-        const std::string nonce = random_bytes(12);
-        return "ATD1" + nonce + aead_seal(description_key, nonce, "ATD1", signed_blob);
-    }
-
-    envelope open_description(const std::string& stored, const std::string& description_key,
-        const std::string& session)
+    envelope open_description(const std::string& stored, const std::string& session,
+        const identity_state& identity)
     {
         if (stored.size() > max_message_bytes + 512)
             throw schema_error("description of more than its bound");
-        std::string blob = stored;
-        if (!description_key.empty())
-        {
-            if (stored.size() < 4 + 12 + 16 || stored.compare(0, 4, "ATD1") != 0 ||
-                !aead_open(description_key, stored.substr(4, 12), "ATD1", stored.substr(16), blob))
-                throw schema_error("description that the key of the organization does not open");
-        }
-        const std::string der = self_named_key(blob, "description",
+        const std::string der = self_named_key(stored, "description",
             [](const json& body) -> const json& { return body["keys"]["sign"]; });
         if (der.empty())
             throw schema_error("description without the key that signs it");
-        envelope e = open_signed(blob, der);
+        envelope e = open_signed(stored, der);
         if (e.type != "description")
             throw schema_error("not a description");
         if (e.session != session)
             throw schema_error("description of another session");
+        /*
+            The identity of the master: the key the description carries is the one the student pinned,
+            or the one a chain of successions led to from it, and it signed the keys of this session.
+            Without this a description proves only that its signer holds the key it names, which any
+            host that can write to the relay could do.
+        */
+        const json& named = e.body["identity"];
+        const std::string identity_der = base64_decode(named["key"].as_string());
+        const std::string signature = base64_decode(named["signature"].as_string());
+        const std::string agree_der = base64_decode(e.body["keys"]["agree"].as_string());
+        if (!signed_by_identity(identity, identity_der,
+                description_attestation(session, der, agree_der), signature))
+            throw schema_error("description of a master other than the one this computer holds");
         return e;
     }
 

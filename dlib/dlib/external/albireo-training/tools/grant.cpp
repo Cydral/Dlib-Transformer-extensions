@@ -12,7 +12,7 @@
             (core/grant.cpp); the private key stays with the operator, off the website. A public key
             that cannot be written takes its private key away with it.
 
-        albireo-training-grant issue <private key> <installation> <relay> [--kinds public,organization]
+        albireo-training-grant issue <private key> <installation> <relay> 
                                      [--sessions 4] [--days 365] [--name <text>]
             Prints the grant of the installation (the identifier the relay gave it, which the status
             of the service of the component gives) for the relay named (the host of its address,
@@ -53,7 +53,7 @@ namespace
     int usage()
     {
         std::cerr << "usage: albireo-training-grant keygen <private key> <public key>\n"
-                     "       albireo-training-grant issue <private key> <installation> <relay> [--kinds public,organization]\n"
+                     "       albireo-training-grant issue <private key> <installation> <relay> \n"
                      "                                    [--sessions 4] [--days 365] [--name <text>]\n"
                      "       albireo-training-grant show <grant>\n"
                      "       albireo-training-grant verify <grant> <public key>\n";
@@ -159,24 +159,12 @@ int main(int argc, char** argv)
             relay_grant g;
             g.installation = argv[3];
             g.relay = argv[4];
-            g.kinds = {"public", "organization"};
             g.sessions = 4;
             long long days = 365;
             for (int i = 5; i + 1 < argc; i += 2)
             {
                 const std::string option = argv[i], value = argv[i + 1];
-                if (option == "--kinds")
-                {
-                    g.kinds.clear();
-                    for (size_t at = 0; at <= value.size();)
-                    {
-                        const size_t comma = value.find(',', at);
-                        g.kinds.push_back(value.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
-                        if (comma == std::string::npos) break;
-                        at = comma + 1;
-                    }
-                }
-                else if (option == "--sessions") g.sessions = std::atoll(value.c_str());
+                if (option == "--sessions") g.sessions = std::atoll(value.c_str());
                 else if (option == "--days") days = std::atoll(value.c_str());
                 else if (option == "--name") g.name = value;
                 else return usage();

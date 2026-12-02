@@ -11,7 +11,7 @@ namespace albireo
 namespace training
 {
     student_corpus::student_corpus(journal& j, workspace& ws, const std::string& session, const std::string& secret,
-        const local_policy& local, const master_rules& rules, bool public_master)
+        const local_policy& local, const master_rules& rules)
         : j_(j), ws_(ws), session_(session)
     {
         if (secret.size() != 32)
@@ -19,7 +19,7 @@ namespace training
         data_key_ = hkdf_sha256(secret, session, "albireo-training corpus data", 32);
         std::string journal_key = hkdf_sha256(secret, session, "albireo-training corpus journal", 32);
         builder_.reset(new corpus_builder(j, ws, session, data_key_, journal_key,
-            intersect(local, rules, public_master)));
+            intersect(local, rules)));
         wipe_secret(journal_key);
     }
 

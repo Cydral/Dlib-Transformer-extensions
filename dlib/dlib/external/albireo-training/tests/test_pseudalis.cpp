@@ -239,7 +239,7 @@ namespace
 
     void test_settings_and_pieces()
     {
-        effective_policy p = intersect(local_policy(), master_rules(), false);
+        effective_policy p = intersect(local_policy(), master_rules());
         fictive_settings s = fictive_settings_for(p, "it");
         check(s.languages == std::vector<std::string>({"it", "fr", "en", "de", "es"}) && s.keep_city &&
             s.date_shift_days == 180, "an open policy writes the five languages, the computer's first");
@@ -468,7 +468,7 @@ namespace
         workspace ws(wsroot, install, j, 64 << 20);
         const std::string session = new_identifier();
         const std::string data_key = random_bytes(32), journal_key = random_bytes(32);
-        effective_policy policy = intersect(local_policy(), master_rules(), false);
+        effective_policy policy = intersect(local_policy(), master_rules());
         policy.max_age_days = 3650;
         policy.pseudonymize = true;
         inventory_scope scope;

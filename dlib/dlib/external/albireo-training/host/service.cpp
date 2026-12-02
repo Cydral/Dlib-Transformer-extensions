@@ -19,7 +19,8 @@
                                           ("selftest"), leads the roles ("master_create",
                                           "master_accept", "master_decline", "master_exclude",
                                           "master_dissolve", "master_export", "master_purge",
-                                          "master_key", "student_join", "student_leave",
+                                          "master_key", "master_become", "master_pin",
+                                          "student_join", "student_leave",
                                           "inventory"), generates the dialogues of a distillation
                                           ("distillation_start", "distillation_stop",
                                           "distillation_clear") or purges before an uninstallation
@@ -34,7 +35,7 @@
     of the documents of its account for the corpus of the subscription, every six hours at most and
     while the computer computes, pseudonymized by Pseudalis as the policy of the session asks. A
     master that brings its data has the collector read the folder its administrator chose
-    (master_data()), under the local policy and pseudonymized for a public session, in an area of
+    (master_data()), under the local policy and pseudonymized as it asks, in an area of
     the workspace emptied before and after, and at the start of the service; a stop or an
     uninstallation of the roles ends that reading and waits for it. The export of the model is
     written as the client of the window, in a folder that is no link. The uninstallation ends both
@@ -202,12 +203,9 @@ namespace
         try
         {
             const relay_grant g = read_grant(r.grant);
-            json k = json::array();
-            for (const auto& kind : g.kinds) k.push_back(kind);
             json grant = json::object();
             grant["installation"] = g.installation;
             grant["relay"] = g.relay;
-            grant["kinds"] = k;
             grant["sessions"] = g.sessions;
             grant["expires"] = g.expires;
             grant["name"] = g.name;
@@ -339,7 +337,7 @@ namespace
         // Starts the collector of the console session, confined, and gives the profile of its account.
         bool start_collector(win::job& j, win::confined_process& p, std::string& profile, std::string& error);
         // The documents of a folder of this computer for a session of its master (host_services).
-        std::vector<std::string> master_data(const std::string& folder, bool public_session);
+        std::vector<std::string> master_data(const std::string& folder);
         // Ends the reading of the data of a master under way and waits for it, a minute at most; stop_master_data()
         // also refuses every reading until the roles start again.
         void end_master_data();
@@ -423,7 +421,7 @@ namespace
         {
             distillation_settings settings;
             std::vector<std::pair<std::string, double>> teachers;   // model, weight
-            std::string data_folder;        // its passages always pseudonymized: a public session may take them
+            std::string data_folder;        // its passages read under the local policy, pseudonymized as it asks
         };
         json distillation_models();
         json distillation_start(const json& request);
@@ -988,9 +986,9 @@ namespace
             std::vector<std::string> documents;
             if (!job.data_folder.empty())
             {
-                // Pseudonymized whatever the visibility of the session to come: its dialogues may go to a public one.
+                // Read under the policy of this computer, which says whether they are pseudonymized.
                 show("reading", 0);
-                documents = master_data(job.data_folder, true);
+                documents = master_data(job.data_folder);
                 if (documents.empty())
                     throw std::runtime_error("the folder of the data of the master gives no document");
             }
@@ -1504,8 +1502,8 @@ namespace
         };
         hs.worker = client_.get();
         hs.generation = &generation_;
-        hs.master_documents = [this](const std::string& folder, bool public_session) {
-            return master_data(folder, public_session);
+        hs.master_documents = [this](const std::string& folder) {
+            return master_data(folder);
         };
         // The dialogues a generation wrote, split between the shares, and those written beforehand, which every
         // share carries.
@@ -2034,11 +2032,11 @@ namespace
         return true;
     }
 
-    std::vector<std::string> training_service::master_data(const std::string& folder, bool public_session)
+    std::vector<std::string> training_service::master_data(const std::string& folder)
     {
         // The documents of the folder the administrator of the master chose, read by the collector of the console
         // session as an inventory reads them, under the local policy of this computer and pseudonymized as it asks,
-        // and always for a public session, in an area of the workspace of their own that the reading empties
+        // in an area of the workspace of their own that the reading empties
         // again: the session holds them, split into shares sealed for the students that receive them. A stop or
         // an uninstallation of the roles ends the reading and waits for it.
         std::unique_lock<std::mutex> one(master_data_m_, std::try_to_lock);
@@ -2055,12 +2053,11 @@ namespace
         effective_policy policy;
         {
             std::lock_guard<std::mutex> lock(m_);
-            policy = intersect(settings_.policy, master_rules(), false);
+            policy = intersect(settings_.policy, master_rules());
         }
         policy.included_folders = {folder};
         policy.import_folder.clear();
         policy.import_families.clear();
-        policy.pseudonymize = policy.pseudonymize || public_session;
         // One area for every reading, emptied before and after it: a reading cut short leaves nothing for long.
         const std::string area = "master-data";
         const auto purge = [&] {
@@ -2175,11 +2172,7 @@ namespace
 
     json training_service::roles_status(training_host& host)
     {
-        json r = host.status();
-        // The key of the organization goes to an elevated administrator alone (master_key).
-        if (r.contains("master"))
-            r["master"].erase("organization_key");
-        return r;
+        return host.status();
     }
 
     // Writes the files of an export as the client of the pipe, in a folder that holds no link: the service writes
@@ -2256,6 +2249,37 @@ namespace
             h->dissolve();
             reply["ok"] = true;
         }
+        else if (type == "master_become")
+        {
+            /*
+                This computer becomes the master of its infrastructure: it draws the identity whose
+                fingerprint its students pin, once and for good. The private half never leaves it.
+            */
+            o.done();
+            reply["fingerprint"] = h->become_master();
+            reply["master"] = true;
+        }
+        else if (type == "master_pin")
+        {
+            // The identity this computer follows, and the acts published for it.
+            const std::string fingerprint = o.hex("fingerprint", 32);
+            std::vector<std::string> acts;
+            if (o.has("acts"))
+            {
+                const json& list = o.raw("acts");
+                if (!list.is_array() || list.size() > 64)
+                    throw schema_error("acts: a list of 64 acts at most is expected");
+                for (const json& a : list.elements())
+                {
+                    if (!a.is_string() || a.as_string().size() > 4096)
+                        throw schema_error("acts: an act of 4096 bytes at most is expected");
+                    acts.push_back(a.as_string());
+                }
+            }
+            o.done();
+            h->pin_master(fingerprint, acts);
+            reply["ok"] = true;
+        }
         else if (type == "master_export")
         {
             const std::string folder = o.text("folder", 1024);
@@ -2275,9 +2299,9 @@ namespace
         }
         else if (type == "master_key")
         {
+            // The fingerprint of the identity of the infrastructure, which its students pin.
             o.done();
-            const json st = h->status();
-            reply["organization_key"] = st.contains("master") ? st["master"]["organization_key"] : json();
+            reply["fingerprint"] = h->master_fingerprint();
         }
         else if (type == "student_join")
         {
@@ -2799,7 +2823,8 @@ namespace
         {
             if (type != "master_create" && type != "master_accept" && type != "master_decline" &&
                 type != "master_exclude" && type != "master_dissolve" && type != "master_export" &&
-                type != "master_purge" && type != "master_key" && type != "student_join" &&
+                type != "master_purge" && type != "master_key" && type != "master_become" &&
+                type != "master_pin" && type != "student_join" &&
                 type != "student_leave" && type != "inventory")
                 throw schema_error("unknown request " + type);
             reply = role_request(type, request, pipe);

@@ -6,11 +6,11 @@ Checks the relay once the website publishes it, leaving only rows that the relay
     python3 check_hosted.py <url> --new-installation <token file>
         registers an installation under a token drawn here, kept in <token file> (mode 600, outside
         any repository of git), and prints its identifier, for which the operator issues a grant of
-        test (albireo-training-grant issue ... --kinds organization --sessions 1 --days 1);
+        test (albireo-training-grant issue ... --sessions 1 --days 1);
     python3 check_hosted.py <url> --token-file <token file> [--grant-file <grant file>]
                             [--operator-token-file <file>]
         checks the transport, the headers, the refusals and the files the relay never serves; with
-        the grant, a session of an organization (never listed in the directory) created, a chunk of
+        the grant, a session under a lookup drawn here (listed to nobody else) created, a chunk of
         the largest size written in it, read back and dropped, and the session closed whatever
         happens in between, which the relay then reports closed; with the token of the operator, its
         counts.
@@ -260,7 +260,7 @@ def main(argv):
               "the relay reports %s closed (%s, state %s)" % (what, r, r.json.get("state")))
 
     # Each session is named here, so that it is closed even when the answer of its creation is lost.
-    session = {"kind": "organization", "lookup": secrets.token_hex(16), "join": secrets.token_hex(32),
+    session = {"lookup": secrets.token_hex(16), "join": secrets.token_hex(32),
                "description": base64.b64encode(b"check of the relay").decode(), "id": secrets.token_hex(16)}
     r = call(api + "sessions", "POST", token, session)
     check(r.status == 403 and r.error() == "grant", "a session needs a grant of the operator (%s)" % r)

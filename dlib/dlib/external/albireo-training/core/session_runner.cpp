@@ -218,6 +218,8 @@ namespace training
         status_.end_reason = engine_->end_reason();
         status_.round = engine_->round();
         status_.epsilon = engine_->epsilon_spent();
+        status_.epsilon_max = session_.privacy.max_epsilon;
+        status_.clip_norm = engine_->clip_norm();
         status_.queued = engine_->queued();
         status_.digest = engine_->digest();
         status_.local_loss = engine_->local_loss();
@@ -292,7 +294,7 @@ namespace training
                 {
                     try
                     {
-                        engine_->subscribe(session_.offer, session_.proof_key);
+                        engine_->subscribe(session_.offer);
                     }
                     catch (const unavailable& e)
                     {
@@ -389,6 +391,7 @@ namespace training
     {
         engine_->set_checkpoint_store(&store_);
         state_ = engine_->state();
+        tokenizer_ = engine_->tokenizer();
         // The decisions a stop of the service left waiting.
         std::string text;
         if (!session_.orders_path.empty() && file_exists(session_.orders_path) &&
@@ -530,6 +533,12 @@ namespace training
         return state_;
     }
 
+    std::string master_runner::tokenizer() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return tokenizer_;
+    }
+
     bool master_runner::wait_for(double seconds)
     {
         std::unique_lock<std::mutex> lock(m_);
@@ -577,6 +586,7 @@ namespace training
                 status_.end_reason = engine_->end_reason();
                 status_.rounds = static_cast<long long>(history.size());
                 status_.members = engine_->members();
+                status_.pool = engine_->pool();
                 status_.pending = engine_->pending();
                 status_.last_rounds.assign(history.size() > 20 ? history.end() - 20 : history.begin(), history.end());
                 status_.digest = engine_->digest();

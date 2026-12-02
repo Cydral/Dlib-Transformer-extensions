@@ -422,14 +422,14 @@ namespace
             student.set_checkpoint_store(&store);
             student.checkpoint(store);
             bool failed = false;
-            try { student.subscribe(subscription_offer(), std::string()); }
+            try { student.subscribe(subscription_offer()); }
             catch (const unavailable&) { failed = true; }
             check(failed && !student.subscribed(), "a membership the relay fails leaves the student unsubscribed");
         }
         std::unique_ptr<student_engine> back = student_engine::restore(relay, model, store);
         back->set_checkpoint_store(&store);
         check(!back->subscribed(), "the student restored knows that its subscription did not leave");
-        back->subscribe(subscription_offer(), std::string());
+        back->subscribe(subscription_offer());
         master.step(1000);
         check(back->subscribed() && master.pending().size() == 1 && master.pending()[0].key_id == back->key_id(),
             "the subscription asked again reaches the master");
@@ -528,7 +528,7 @@ namespace
         privacy.local_data = false;
         student_engine student(relay, session, master->sign_public(), master->agree_public(), model, settings,
             privacy, 3);
-        student.subscribe(subscription_offer(), std::string());
+        student.subscribe(subscription_offer());
         master->step(1000);
         master->checkpoint(store);
         const std::string orders = "checkpoint-orders-" + to_hex(random_bytes(4)) + ".json";

@@ -53,7 +53,6 @@ namespace training
     struct session_entry
     {
         std::string session;
-        std::string kind;
         std::string state;
         long long created = 0;
         std::string description;   // the bytes the master published
@@ -68,14 +67,15 @@ namespace training
         std::string register_installation();
         /*
             id: 32 hexadecimal digits the master chooses, or empty for one the relay draws; join_key:
-            the key of admission of an organization (organization_keys::join_key), whose hash the relay
-            keeps and which every member then shows to join; grant: the grant of the operator of the
-            relay for this installation (core/grant.h), which a relay that requires grants checks.
+            the key that writes a subscription to the sessions of the infrastructure
+            (infrastructure_keys::join_key), whose hash the relay keeps and which every member then
+            shows to join; grant: the grant of the operator of the relay for this installation
+            (core/grant.h), which a relay that requires grants checks.
         */
-        std::string create_session(const std::string& kind, const std::string& lookup, const std::string& description,
+        std::string create_session(const std::string& lookup, const std::string& description,
             const std::string& id = std::string(), const std::string& join_key = std::string(),
             const std::string& grant = std::string());
-        // The key of admission that join() shows for a session of an organization.
+        // The key that join() shows for a session of the infrastructure.
         void set_join_key(const std::string& session, const std::string& join_key);
         std::vector<session_entry> directory(const std::string& lookup = std::string());
         session_entry describe(const std::string& session);

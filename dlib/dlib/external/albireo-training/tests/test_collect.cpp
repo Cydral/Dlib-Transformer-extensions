@@ -453,7 +453,7 @@ namespace
 
     effective_policy default_policy()
     {
-        return intersect(local_policy(), master_rules(), false);
+        return intersect(local_policy(), master_rules());
     }
 
     void test_filters()

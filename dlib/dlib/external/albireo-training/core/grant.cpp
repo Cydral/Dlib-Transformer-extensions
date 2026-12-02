@@ -94,9 +94,6 @@ namespace training
         j["version"] = 1;
         j["relay"] = relay;
         j["installation"] = installation;
-        json k = json::array();
-        for (const auto& s : kinds) k.push_back(s);
-        j["kinds"] = k;
         j["sessions"] = sessions;
         j["issued"] = issued;
         j["expires"] = expires;
@@ -112,8 +109,6 @@ namespace training
         o.integer("version", 1, 1);
         g.relay = o.token("relay", 253, "-.[]:");
         g.installation = o.hex("installation", 16);
-        g.kinds = o.choices("kinds", {"public", "organization"});
-        if (g.kinds.empty()) throw schema_error("grant.kinds: a grant allows one kind of session at least");
         g.sessions = o.integer("sessions", 1, 64);
         g.issued = o.integer("issued", 0, 1LL << 40);
         g.expires = o.integer("expires", 0, 1LL << 40);

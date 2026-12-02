@@ -5,12 +5,12 @@
     server of PHP and MySQL:
         test_relay_round <address of the relay>      e.g. http://127.0.0.1:8099/api/training/v1/
     A master and three students, each an installation of its own with its token, meet in a session of
-    an organization that the lookup identifier of the organization finds and the public directory
-    does not list. The master names its session and publishes its description sealed with the key of
-    the organization; each student finds the session by the lookup identifier, opens the description,
-    subscribes with the proof of the organization and runs in a thread of its own, speaking to the
-    relay over HTTP only. An installation without the key of admission of the organization cannot join
-    the session on the relay. The session
+    the infrastructure of the master, which the lookup identifier derived from the fingerprint of its
+    identity finds and a directory without that identifier does not list. The master names its session
+    and publishes its description signed by its identity; each student finds the session by the lookup
+    identifier, opens the description against the identity it pinned, subscribes and runs in a thread
+    of its own, speaking to the relay over HTTP only. An installation without the key of the
+    infrastructure cannot join the session on the relay. The session
     trains a small form of Cygnus for five rounds; one student leaves after the second, and the relay
     then refuses it the box of all. The two others end with the state of the master to the last bit,
     an installation that is no member reads nothing, and once the master closes the session the relay
@@ -26,6 +26,7 @@
 #include "../../albireo/host/crypto.h"
 #include "../core/http_relay.h"
 #include "../core/keys.h"
+#include "../core/identity.h"
 #include "../core/round.h"
 #include "../core/wire.h"
 #include "small_student.h"
@@ -63,7 +64,12 @@ int main(int argc, char** argv)
     {
         http_relay master_relay(base, to_hex(random_bytes(32)));
         check(master_relay.register_installation().size() == 32, "the master registers its installation");
-        const organization_keys org = derive_organization_keys(random_bytes(32));
+        // The identity of the master of this infrastructure: its fingerprint derives where the relay
+        // lists its sessions and what writes a subscription to them, and every student pins it.
+        const key_pair identity = key_pair::generate();
+        const identity_state pinned = follow_acts(fingerprint_of(identity.public_der()),
+            std::vector<std::string>());
+        const infrastructure_keys infra = derive_infrastructure_keys(pinned.fingerprint);
 
         session_settings settings;
         settings.uplink.bits = 8;
@@ -80,24 +86,21 @@ int main(int argc, char** argv)
         // The master names its session, so that its description names it too, then creates it.
         const std::string session = new_identifier();
         master_engine master(master_relay, session, seed_model.layout(), initial, settings);
+        master.set_identity(identity.private_pem());
         subscription_rules rules;
-        rules.proof_key = org.proof_key;
+        rules.automatic = true;
         master.set_subscription_rules(rules);
         session_description d;
         d.title = "Session of the relay test";
-        check(master_relay.create_session("organization", org.lookup_id, master.description(d, org.description_key),
-            session, org.join_key) == session, "the master creates the session it names");
+        check(master_relay.create_session(infra.lookup_id, master.description(d), session, infra.join_key) == session,
+            "the master creates the session it names");
         bool taken = false;
         try
         {
-            master_relay.create_session("organization", org.lookup_id, "another description", session, org.join_key);
+            master_relay.create_session(infra.lookup_id, "another description", session, infra.join_key);
         }
         catch (const relay_failure& f) { taken = f.status() == 409; }
         check(taken, "a name already taken is refused");
-        bool listed = false;
-        for (const auto& entry : master_relay.directory())
-            listed = listed || entry.session == session;
-        check(!listed, "the public directory does not list the session of the organization");
 
         student_privacy privacy;
         privacy.local_data = false;
@@ -114,23 +117,24 @@ int main(int argc, char** argv)
             relays.emplace_back(new http_relay(base, to_hex(random_bytes(32))));
             relays.back()->register_installation();
             std::string stored;
-            for (const auto& entry : relays.back()->directory(org.lookup_id))
+            for (const auto& entry : relays.back()->directory(infra.lookup_id))
                 if (entry.session == session)
                     stored = entry.description;
-            const envelope desc = open_description(stored, org.description_key, session);
+            const envelope desc = open_description(stored, session, pinned);
             described = described && desc.session == session;
             models.emplace_back(new cygnus_student(texts[k % 3], 11 + k));
             students.emplace_back(new student_engine(*relays.back(), session,
                 base64_decode(desc.body["keys"]["sign"].as_string()),
                 base64_decode(desc.body["keys"]["agree"].as_string()),
                 *models.back(), settings, privacy, 5 + k));
-            // The fourth holds the keys of another organization: the relay does not let it join. The fifth
-            // joins, and its master excludes it during the session.
-            const organization_keys keys = k != 3 ? org : derive_organization_keys(random_bytes(32));
+            // The fourth writes with the key of another infrastructure: the relay does not let it join.
+            // The fifth joins, and its master excludes it during the session.
+            const infrastructure_keys keys = k != 3 ? infra
+                : derive_infrastructure_keys(fingerprint_of(key_pair::generate().public_der()));
             relays.back()->set_join_key(session, keys.join_key);
             try
             {
-                students.back()->subscribe(offer, keys.proof_key);
+                students.back()->subscribe(offer);
             }
             catch (const relay_failure& f)
             {
@@ -139,8 +143,8 @@ int main(int argc, char** argv)
                 outsider_refused = outsider_refused || (k == 3 && f.status() == 403);
             }
         }
-        check(described, "every student finds the session and opens its description with the key of the organization");
-        check(outsider_refused, "an installation without the key of admission of the organization cannot join");
+        check(described, "every student finds the session of the master it pinned and opens its description");
+        check(outsider_refused, "an installation that writes with another key of infrastructure cannot join");
 
         http_relay outsider(base, to_hex(random_bytes(32)));
         outsider.register_installation();
