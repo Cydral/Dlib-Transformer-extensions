@@ -950,6 +950,109 @@ namespace pseudalis
         return 0;
     }
 
+    namespace
+    {
+        // The little-endian number of size bytes at offset at of data; false when they lie outside.
+        bool read_le(const std::string& data, uint64_t at, unsigned size, uint32_t& value)
+        {
+            if (at > data.size() || size > data.size() - at) return false;
+            value = 0;
+            for (unsigned i = 0; i < size; ++i)
+            {
+                const unsigned char byte = static_cast<unsigned char>(data[static_cast<size_t>(at) + i]);
+                value |= static_cast<uint32_t>(byte) << (8 * i);
+            }
+            return true;
+        }
+    }
+
+    std::string image_version(const std::string& image)
+    {
+        // The DOS header, the signature of the PE header, then the COFF and the optional headers.
+        uint32_t mz = 0, pe = 0, signature = 0, sections = 0, optional_size = 0, magic = 0;
+        if (!read_le(image, 0, 2, mz) || mz != 0x5A4D || !read_le(image, 0x3C, 4, pe) ||
+            !read_le(image, pe, 4, signature) || signature != 0x00004550 ||
+            !read_le(image, uint64_t(pe) + 6, 2, sections) || !read_le(image, uint64_t(pe) + 20, 2, optional_size))
+            return std::string();
+        const uint64_t optional = uint64_t(pe) + 24;
+        if (!read_le(image, optional, 2, magic) || (magic != 0x10B && magic != 0x20B)) return std::string();
+        // The data directories follow their count; the third one gives the address of the resources.
+        const uint64_t directories = optional + (magic == 0x20B ? 112 : 96);
+        uint32_t count = 0, resources = 0;
+        if (directories + 24 > optional + optional_size || !read_le(image, directories - 4, 4, count) || count < 3 ||
+            !read_le(image, directories + 16, 4, resources) || resources == 0)
+            return std::string();
+
+        // An address of the program in memory as an offset of its file, through the table of the sections.
+        const uint64_t table = optional + optional_size;
+        const auto offset_of = [&](uint32_t address, uint64_t& offset)
+        {
+            for (uint32_t i = 0; i < sections; ++i)
+            {
+                uint32_t size = 0, start = 0, raw_size = 0, raw = 0;
+                const uint64_t s = table + 40ull * i;
+                if (!read_le(image, s + 8, 4, size) || !read_le(image, s + 12, 4, start) ||
+                    !read_le(image, s + 16, 4, raw_size) || !read_le(image, s + 20, 4, raw))
+                    return false;
+                if (address < start || address - start >= std::max(size, raw_size)) continue;
+                if (address - start >= raw_size) return false;
+                offset = uint64_t(raw) + (address - start);
+                return offset < image.size();
+            }
+            return false;
+        };
+        uint64_t base = 0;
+        if (!offset_of(resources, base)) return std::string();
+
+        /*
+            The tree of the resources: the type RT_VERSION (16) among the entries of its root,
+            then the first entry of each of the two levels below it, its name and its language,
+            which leads to the entry that gives the address and the size of the data.
+        */
+        const auto first_entry = [&](uint64_t directory, bool version_type, uint32_t& target)
+        {
+            uint32_t named = 0, ids = 0;
+            if (!read_le(image, base + directory + 12, 2, named) || !read_le(image, base + directory + 14, 2, ids))
+                return false;
+            for (uint32_t i = 0; i < named + ids; ++i)
+            {
+                uint32_t name = 0;
+                const uint64_t e = base + directory + 16 + 8ull * i;
+                if (!read_le(image, e, 4, name) || !read_le(image, e + 4, 4, target)) return false;
+                if (!version_type || name == 16) return true;
+            }
+            return false;
+        };
+        uint32_t node = 0;
+        if (!first_entry(0, true, node)) return std::string();
+        for (int level = 0; level < 2; ++level)
+        {
+            if ((node & 0x80000000u) == 0 || !first_entry(node & 0x7FFFFFFFu, false, node)) return std::string();
+        }
+        uint32_t data = 0, data_size = 0;
+        uint64_t start = 0;
+        if ((node & 0x80000000u) != 0 || !read_le(image, base + node, 4, data) ||
+            !read_le(image, base + node + 4, 4, data_size) || !offset_of(data, start))
+            return std::string();
+
+        // The fixed part of the version starts with its signature, on a boundary of 4 bytes.
+        const uint64_t end = std::min<uint64_t>(image.size(), start + data_size);
+        for (uint64_t at = start; at + 16 <= end; at += 4)
+        {
+            uint32_t word = 0, high = 0, low = 0;
+            if (!read_le(image, at, 4, word) || word != 0xFEEF04BDu) continue;
+            if (!read_le(image, at + 8, 4, high) || !read_le(image, at + 12, 4, low)) break;
+            return std::to_string(high >> 16) + "." + std::to_string(high & 0xFFFFu) + "." + std::to_string(low >> 16);
+        }
+        return std::string();
+    }
+
+    std::string program_file_version(const std::string& path)
+    {
+        std::string image;
+        return read_file(path, image) ? image_version(image) : std::string();
+    }
+
     std::string peer_account(int remote_port, int local_port)
     {
 #if defined(_WIN32)

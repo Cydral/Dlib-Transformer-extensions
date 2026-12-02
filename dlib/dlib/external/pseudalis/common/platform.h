@@ -178,6 +178,20 @@ namespace pseudalis
     // Compares versions "1.2.3": negative, zero or positive as a is older, equal or newer.
     int compare_versions(const std::string& a, const std::string& b);
 
+    /*
+        The version "1.2.3" of the version resource of a Windows program or library, read from
+        the bytes of its file: its first resource of type RT_VERSION, in its first language.
+        Returns an empty string when the bytes hold none, or hold no Windows program.
+    */
+    std::string image_version(const std::string& image);
+
+    /*
+        The same for the file at path, read from the disk.  The loader of Windows is not used:
+        asked for the file of the program that runs, it answers with the resources of that
+        program as it was started, not with those of a file that an update put in its place.
+    */
+    std::string program_file_version(const std::string& path);
+
 }
 
 #endif // PSEUDALIS_COMMON_PLATFORM_H_

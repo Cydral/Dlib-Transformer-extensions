@@ -63,29 +63,27 @@ def program_with_version(version):
 
 
 SITE_SCRIPT = r"""#!/usr/bin/env bash
-# Plays the chain of the website: records the command, its options and the folder it runs in, and
-# asks a word on the terminal before it reaches the hosting.  publish copies the files of
+# Plays the chain of the website: records the command, its options and the folder it runs in.
+# publish asks a word on the terminal before it reaches the hosting, then copies the files of
 # releases/files, as they lie there, into the hosting, where the files of earlier publications
-# stay; deploy --prune removes from the hosting the files that left releases/files.
+# stay; with --prune, it then removes from the hosting the files that left releases/files.
 set -eu
 printf '%s %s\n' "$*" "$PWD" >> calls.log
 if [ -f "fail-$1" ]; then exit 3; fi
-if [ "$1" = publish ] || [ "$1" = deploy ]; then
+if [ "$1" = publish ]; then
   IFS= read -r word || word=""
   printf 'asked %s\n' "$word" >> calls.log
-fi
-if [ "$1" = publish ]; then
   echo "website: publishing"
   mkdir -p hosting/files
   cp -r releases/files/. hosting/files/
-fi
-if [ "$1" = deploy ] && [ "${2:-}" = --prune ]; then
-  (cd hosting/files && find . -type f) | while IFS= read -r f; do
-    if [ ! -e "releases/files/$f" ]; then
-      rm -f "hosting/files/$f"
-      echo "website: $f removed from the hosting"
-    fi
-  done
+  if [ "${2:-}" = --prune ]; then
+    (cd hosting/files && find . -type f) | while IFS= read -r f; do
+      if [ ! -e "releases/files/$f" ]; then
+        rm -f "hosting/files/$f"
+        echo "website: $f removed from the hosting"
+      fi
+    done
+  fi
 fi
 """
 
@@ -203,11 +201,11 @@ def main():
         code, out = run(common)
         check(code == 1 and "version unknown (no file VERSION)" in out and "tools/site.sh update" in out,
               "a chain without version stops the publication: %s" % out)
-        write(os.path.join(site, "VERSION"), b"1.0.4\n")
+        write(os.path.join(site, "VERSION"), b"1.0.7\n")
         code, out = run(common)
-        check(code == 1 and "is version 1.0.4" in out and "from version 1.0.5 on" in out,
+        check(code == 1 and "is version 1.0.7" in out and "from version 1.0.8 on" in out,
               "an earlier chain stops the publication: %s" % out)
-        check(publish_release.site_version(site) == (1, 0, 4), "the version of the chain is read")
+        check(publish_release.site_version(site) == (1, 0, 7), "the version of the chain is read")
         write(os.path.join(site, "VERSION"), b"1.0.10\n")
         code, out = run(common)
         check(code == 1 and "no folder releases/files" in out and "tools/site.sh setup" in out,
@@ -277,7 +275,7 @@ def main():
         check(code == 0 and called() == [], "the files are written without the chain: %s" % out)
         check(sorted(os.listdir(dist)) == ["feed.json", "feed.json.sig", name], "the folder holds the three files, "
               "the earlier installer gone: %s" % sorted(os.listdir(dist)))
-        check("(cd %s && tools/site.sh publish && tools/site.sh deploy --prune) && " % real_site in out and
+        check("(cd %s && tools/site.sh publish --prune) && " % real_site in out and
               "--check --site %s" % real_site in out, "the commands that end the publication are given: %s" % out)
         code, out = run(check_alone[:-1] + ["0"])
         check(code == 1 and "does not serve the feed" in out, "files that the chain has not published are not online")
@@ -298,15 +296,12 @@ def main():
         os.makedirs(hosted_other)
         write(os.path.join(hosted_other, "albireo-setup-online-9.9.8.exe"), b"an installer of another product")
         hosting.seen = []
-        code, out = run(common, terminal="word-of-the-terminal\nsecond-word\n")
+        code, out = run(common, terminal="word-of-the-terminal\n")
         check(code == 0 and "the website serves version %s" % version in out, "the publication ends well: %s" % out)
-        check(called() == ["status " + real_site, "publish " + real_site, "asked word-of-the-terminal",
-                           "deploy --prune " + real_site, "asked second-word"],
-              "the chain runs status, publish, then deploy --prune, in its folder, the terminal its own: %s" %
-              called())
+        check(called() == ["status " + real_site, "publish --prune " + real_site, "asked word-of-the-terminal"],
+              "the chain runs status, then publish --prune, in its folder, the terminal its own: %s" % called())
         check("website: publishing" in out, "the chain writes on the terminal of the publisher")
-        check("word-of-the-terminal" not in out and "second-word" not in out,
-              "the program shows nothing of what the chain is told")
+        check("word-of-the-terminal" not in out, "the program shows nothing of what the chain is told")
         check(sorted(os.listdir(hosted)) == ["feed.json", "feed.json.sig", name] and
               os.listdir(hosted_other) == ["albireo-setup-online-9.9.9.exe"],
               "the installers of the earlier versions leave the hosting, those of another product too, the files "
@@ -359,28 +354,18 @@ def main():
         os.remove(calls)
         write(os.path.join(site, "fail-publish"), b"")
         code, out = run(common)
-        check(code == 1 and "tools/site.sh publish ended with code 3" in out and
-              "the publication ends, once the cause is removed, with:" in out and "--check" in out and
-              "tools/site.sh publish && tools/site.sh deploy --prune" in out,
+        check(code == 1 and "tools/site.sh publish --prune ended with code 3" in out and
+              "the publication ends, once the cause is removed, with:" in out and
+              "(cd %s && tools/site.sh publish --prune) && " % real_site in out and "--check" in out,
               "a failure of the chain stops the publication: %s" % out)
-        check(called() == ["status " + real_site, "publish " + real_site], "a failure of publish prunes nothing: %s" %
-              called())
+        check(called() == ["status " + real_site, "publish --prune " + real_site],
+              "the publication stops at the failure of the chain: %s" % called())
         os.remove(os.path.join(site, "fail-publish"))
         os.remove(calls)
         write(os.path.join(site, "fail-status"), b"")
         code, out = run(common)
         check(code == 1 and called() == ["status " + real_site], "a failure of status runs no publish: %s" % called())
         os.remove(os.path.join(site, "fail-status"))
-        # A pruning that fails leaves the publication made, and says how it ends without publishing again.
-        os.remove(calls)
-        write(os.path.join(site, "fail-deploy"), b"")
-        code, out = run(common)
-        check(code == 1 and "tools/site.sh deploy --prune ended with code 3" in out and
-              "(cd %s && tools/site.sh deploy --prune) && " % real_site in out and "--check" in out and
-              "tools/site.sh publish &&" not in out, "a failure of the pruning stops before the check: %s" % out)
-        check(called()[:2] == ["status " + real_site, "publish " + real_site] and
-              called()[-1] == "deploy --prune " + real_site, "the pruning comes after publish: %s" % called())
-        os.remove(os.path.join(site, "fail-deploy"))
 
         # A feed that announces a later version is not replaced.
         saved = read(os.path.join(dist, "feed.json"))

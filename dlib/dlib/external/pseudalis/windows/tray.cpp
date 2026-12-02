@@ -9,6 +9,8 @@
         pseudalis-tray --about          opens the About window, starting the icon if needed
         pseudalis-tray --setup-result   started again by the installer after an installation
                                         made without its window: notifies its failure
+        pseudalis-tray --relaunched     started again after an update, by the icon or by the
+                                        installer: closes the icon in place and takes its place
 
     The icon follows the service: its state (running, stopped, update ready), its tooltip
     (the drive, the originals kept), the files the drive protects or refuses, the results of
@@ -34,7 +36,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -382,38 +383,31 @@ namespace pseudalis
         }
 
         /*
+            The program of the icon, by its name in its folder: an update sets the file of the
+            icon that runs aside, under another name, and puts the new program in its place.
+        */
+        std::string icon_program()
+        {
+            return join_path(executable_dir(), "pseudalis-tray.exe");
+        }
+
+        /*
             Whether the program file of the icon is newer than the icon that runs, read once
             a minute at most: an icon whose file an update did not replace keeps running.
+            The file is read from the disk, the loader of Windows answering for the file of
+            the program that runs with the resources of the icon as it started.
         */
         bool program_replaced()
         {
             const ULONGLONG now = GetTickCount64();
             if (tray.version_checked && now - tray.version_checked < 60000) return false;
             tray.version_checked = now;
-            const DWORD flags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
-            HMODULE m = LoadLibraryExW(widen(executable_path()).c_str(), nullptr, flags);
-            if (!m) return false;
-            HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION);
-            HGLOBAL g = r ? LoadResource(m, r) : nullptr;
-            const BYTE* data = g ? static_cast<const BYTE*>(LockResource(g)) : nullptr;
-            const DWORD size = r ? SizeofResource(m, r) : 0;
-            std::string version;
-            // The fixed part of the version starts with its signature, on a boundary of 4 bytes.
-            for (DWORD at = 0; data && at + sizeof(VS_FIXEDFILEINFO) <= size && version.empty(); at += 4)
-            {
-                VS_FIXEDFILEINFO info;
-                std::memcpy(&info, data + at, sizeof(info));
-                if (info.dwSignature != 0xFEEF04BD) continue;
-                version = std::to_string(HIWORD(info.dwFileVersionMS)) + "."
-                    + std::to_string(LOWORD(info.dwFileVersionMS)) + "." + std::to_string(HIWORD(info.dwFileVersionLS));
-            }
-            FreeLibrary(m);
-            return compare_versions(version, PSEUDALIS_VERSION) > 0;
+            return compare_versions(program_file_version(icon_program()), PSEUDALIS_VERSION) > 0;
         }
 
         void relaunch(const wchar_t* args)
         {
-            const std::wstring exe = widen(executable_path());
+            const std::wstring exe = widen(icon_program());
             std::wstring cmd = L"\"" + exe + L"\" " + args;
             STARTUPINFOW si = { sizeof(si) };
             PROCESS_INFORMATION pi = {};
@@ -1108,11 +1102,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     const bool open = args.find(L"--open") != std::wstring::npos;
     const bool about = args.find(L"--about") != std::wstring::npos;
 
-    // One icon per session: a second start passes its request to the first one, and a
-    // relaunch waits for the previous icon to close.
+    /*
+        One icon per session: a second start passes its request to the first one.  A relaunch,
+        by the icon itself or by the installer after an update, asks the icon in place to close
+        and takes its place once it has.
+    */
     const bool relaunched = args.find(L"--relaunched") != std::wstring::npos;
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\PseudalisTray");
-    const DWORD owned = mutex ? WaitForSingleObject(mutex, relaunched ? 15000 : 0) : WAIT_FAILED;
+    DWORD owned = mutex ? WaitForSingleObject(mutex, 0) : WAIT_FAILED;
+    if (relaunched && owned == WAIT_TIMEOUT)
+    {
+        HWND previous = FindWindowW(window_class, nullptr);
+        if (previous) PostMessageW(previous, WM_CLOSE, 0, 0);
+        owned = WaitForSingleObject(mutex, 15000);
+    }
     if (owned != WAIT_OBJECT_0 && owned != WAIT_ABANDONED)
     {
         HWND other = FindWindowW(window_class, nullptr);

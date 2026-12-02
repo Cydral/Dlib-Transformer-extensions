@@ -146,6 +146,14 @@ namespace setup
     bool close_trays(unsigned timeout_ms);
 
     /*
+        Starts the tray of folder again in each session where one runs, with the account of
+        the user of that session, which the installer started by the service holds as the
+        system: the new tray asks the one in place to close and takes its place.  Each start,
+        or its failure, goes to the log.
+    */
+    void restart_trays(const std::string& folder);
+
+    /*
         Waits until no process runs a program of folder, this one aside, for timeout_ms at
         most, then ends those that remain, in every session, and waits for their end: the
         trays of the other users, the commands of the Explorer, and the children of the
@@ -153,9 +161,6 @@ namespace setup
         processes of that file of folder count.  Returns false when one still runs.
     */
     bool end_processes(const std::string& folder, unsigned timeout_ms, const std::string& program = std::string());
-
-    // The version of a program file (its version resource, "1.2.3"), empty without one.
-    std::string program_version(const std::string& path);
 
     // Receives the successive pieces of a file; returns false to stop.
     typedef std::function<bool(const void* data, size_t size)> chunk_writer;

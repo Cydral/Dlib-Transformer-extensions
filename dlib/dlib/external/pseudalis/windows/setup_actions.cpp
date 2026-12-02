@@ -724,15 +724,19 @@ namespace setup
             return out;
         }
 
-        // The right of the administrators to end the processes of the other accounts.
-        void enable_debug_privilege()
+        /*
+            Enables a privilege that the account of this process holds: the right of the
+            administrators to end the processes of the other accounts, or the rights of the
+            system to start a program with the account of a user.
+        */
+        void enable_privilege(const wchar_t* name)
         {
             HANDLE token = nullptr;
             if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
             TOKEN_PRIVILEGES tp = {};
             tp.PrivilegeCount = 1;
             tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            if (LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &tp.Privileges[0].Luid))
+            if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
                 AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
             CloseHandle(token);
         }
@@ -749,7 +753,7 @@ namespace setup
             left = processes_in(dir, program);
         }
         if (left.empty()) return true;
-        enable_debug_privilege();
+        enable_privilege(L"SeDebugPrivilege");
         for (DWORD pid : left)
         {
             HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
@@ -764,27 +768,89 @@ namespace setup
         return left.empty();
     }
 
-    std::string program_version(const std::string& path)
+    void restart_trays(const std::string& folder)
     {
-        const DWORD flags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
-        HMODULE m = LoadLibraryExW(widen(path).c_str(), nullptr, flags);
-        if (!m) return std::string();
-        HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION);
-        HGLOBAL g = r ? LoadResource(m, r) : nullptr;
-        const BYTE* data = g ? static_cast<const BYTE*>(LockResource(g)) : nullptr;
-        const DWORD size = r ? SizeofResource(m, r) : 0;
-        std::string version;
-        // The fixed part of the version starts with its signature, on a boundary of 4 bytes.
-        for (DWORD at = 0; data && at + sizeof(VS_FIXEDFILEINFO) <= size && version.empty(); at += 4)
+        const std::wstring dir = full_folder(folder);
+        const std::wstring exe = dir + L"\\pseudalis-tray.exe";
+        /*
+            The account of each session where an icon of folder runs, taken from that icon.  Its
+            file may already lie aside under another name: the name it started with stays in
+            the list of the processes.
+        */
+        std::map<DWORD, HANDLE> accounts;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE)
         {
-            VS_FIXEDFILEINFO info;
-            std::memcpy(&info, data + at, sizeof(info));
-            if (info.dwSignature != 0xFEEF04BD) continue;
-            version = std::to_string(HIWORD(info.dwFileVersionMS)) + "." + std::to_string(LOWORD(info.dwFileVersionMS))
-                + "." + std::to_string(HIWORD(info.dwFileVersionLS));
+            PROCESSENTRY32W e = {};
+            e.dwSize = sizeof(e);
+            for (BOOL more = Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e))
+            {
+                DWORD session = 0;
+                if (_wcsicmp(e.szExeFile, L"pseudalis-tray.exe") != 0 ||
+                    !ProcessIdToSessionId(e.th32ProcessID, &session) || accounts.count(session) != 0)
+                    continue;
+                HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);
+                if (!p) continue;
+                std::wstring image(32768, L'\0');
+                DWORD n = static_cast<DWORD>(image.size());
+                HANDLE token = nullptr;
+                if (QueryFullProcessImageNameW(p, 0, &image[0], &n))
+                {
+                    image.resize(n);
+                    if (same_or_inside(image, dir) && OpenProcessToken(p, TOKEN_DUPLICATE | TOKEN_QUERY, &token))
+                        accounts[session] = token;
+                }
+                CloseHandle(p);
+            }
+            CloseHandle(snap);
         }
-        FreeLibrary(m);
-        return version;
+        if (accounts.empty()) return;
+
+        // The environment of the user, from the library of System32 alone.
+        typedef BOOL (WINAPI *create_environment_fn)(LPVOID*, HANDLE, BOOL);
+        typedef BOOL (WINAPI *destroy_environment_fn)(LPVOID);
+        HMODULE userenv = LoadLibraryExW(L"userenv.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const create_environment_fn create_environment = userenv ? reinterpret_cast<create_environment_fn>(
+            reinterpret_cast<void*>(GetProcAddress(userenv, "CreateEnvironmentBlock"))) : nullptr;
+        const destroy_environment_fn destroy_environment = userenv ? reinterpret_cast<destroy_environment_fn>(
+            reinterpret_cast<void*>(GetProcAddress(userenv, "DestroyEnvironmentBlock"))) : nullptr;
+        enable_privilege(L"SeAssignPrimaryTokenPrivilege");
+        enable_privilege(L"SeIncreaseQuotaPrivilege");
+        for (const auto& a : accounts)
+        {
+            const std::string session = "the icon of session " + std::to_string(a.first);
+            HANDLE primary = nullptr;
+            if (!DuplicateTokenEx(a.second, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &primary))
+            {
+                log(last_error((session + " cannot start again: no account").c_str()));
+                CloseHandle(a.second);
+                continue;
+            }
+            void* environment = nullptr;
+            if (!create_environment || !destroy_environment || !create_environment(&environment, primary, FALSE))
+                environment = nullptr;
+            std::wstring command = L"\"" + exe + L"\" --relaunched";
+            wchar_t desktop[] = L"winsta0\\default";
+            STARTUPINFOW si = {};
+            si.cb = sizeof(si);
+            si.lpDesktop = desktop;
+            PROCESS_INFORMATION pi = {};
+            if (CreateProcessAsUserW(primary, exe.c_str(), &command[0], nullptr, nullptr, FALSE,
+                    CREATE_UNICODE_ENVIRONMENT, environment, dir.c_str(), &si, &pi))
+            {
+                log(session + " starts again from its new program");
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            else
+            {
+                log(last_error((session + " cannot start again").c_str()));
+            }
+            if (environment) destroy_environment(environment);
+            CloseHandle(primary);
+            CloseHandle(a.second);
+        }
+        if (userenv) FreeLibrary(userenv);
     }
 
     namespace

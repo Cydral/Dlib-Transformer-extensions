@@ -329,9 +329,15 @@ menu opens Pseudalis (the web application), the drive and the folder of the file
 user, checks for updates and installs them, manages the service, opens the documentation of the interface
 and the About window. An update that failed says so in a few words under the command and in its
 notification (the site out of reach, a download cut, an update refused by its checks), the log of the
-service keeping the detail. Service management restarts the service, and stops it while it runs or starts it
-while it is stopped: a service stopped there stays stopped, without the warning of the icon, until the
-computer starts again, its start with the system unchanged, or until a user starts it.
+service keeping the detail. Service management restarts the service, and stops it while it runs or starts
+it while it is stopped: a service stopped there stays stopped, without the warning of the icon, until the
+computer starts again, its start with the system unchanged, or until a user starts it. After an update
+installed by the service, the icon starts again from its new program once it sees the new version of the
+service and reads a newer one in the file of its program on the disk. The icons of the versions up to
+1.1.1 asked the loader of Windows, which answered with the version of the program that runs, and kept
+their former program until their user closed them: the installer of version 1.1.2 and later starts the new
+icon in each session where one of them runs, with the account of its user, and the new icon takes its
+place.
 
 ### Imposed terms
 
@@ -725,8 +731,8 @@ Set-Location $env:USERPROFILE\work\Dlib-Transformer-extensions; git pull --ff-on
 
 ```
 git pull --ff-only &&
-python3 dlib/dlib/external/pseudalis/tools/publish_release.py --version 1.1.1 --key ~/keys/pseudalis-feed-signing.key \
-  --notes pseudalis-notes-1.1.1.json
+python3 dlib/dlib/external/pseudalis/tools/publish_release.py --version 1.1.2 --key ~/keys/pseudalis-feed-signing.key \
+  --notes pseudalis-notes-1.1.2.json
 ```
 
 Without an installer named, `publish_release.py` takes the one of the copy of the production chain,
@@ -734,12 +740,12 @@ Without an installer named, `publish_release.py` takes the one of the copy of th
 refuses an installer of another folder unless `--any-folder` is given.
 
 `publish_release.py` checks that the installer carries the version of
-[`common/version.h`](common/version.h), that `--version` names that version and that the name of the
-notes holds no other (`pseudalis-notes-<version>.json`), so that a publication run after a commit that
-stopped publishes nothing, that the feed announces no later one, that the key is the one of
-the public key of the sources, and that the chain of the website is there (`--site`,
-`~/work/cydral-website` by default), in version 1.0.5 at least, the first that takes the files of a
-product in `dist` (its file `VERSION`; `tools/site.sh update` installs a later package), with its folder
+[`common/version.h`](common/version.h), that `--version` names that version and that the name of the notes
+holds no other (`pseudalis-notes-<version>.json`), so that a publication run after a commit that stopped
+publishes nothing, that the feed announces no later one, that the key is the one of the public key of the
+sources, and that the chain of the website is there (`--site`, `~/work/cydral-website` by default), in
+version 1.0.8 at least, which takes the files of a product in `dist` and whose `publish --prune` has been
+tried (its file `VERSION`; `tools/site.sh update` installs a later package), with its folder
 `releases/files`, which `tools/site.sh setup` makes.
 It then copies the installer into `releases/files/pseudalis/dist` as
 `pseudalis-setup-<version>.exe`, writes the feed with its name, its size, its SHA-256 and the notes of
@@ -751,19 +757,18 @@ its pages: notes that hold one are refused before anything is written. A failure
 leaves the folder as it is, and the files being written bear names that start with a dot, which the chain
 of the website does not publish.
 
-The program then runs `tools/site.sh status`, `tools/site.sh publish`, then `tools/site.sh deploy --prune`
-from the folder of the website, on the terminal of the publisher, where the chain asks for the password of
-the hosting when it needs it, once for each of the last two commands: the program opens no session with
-the hosting, and it neither reads, keeps nor passes on that password. It stops when the chain ends with an
-error, so that the installers of the earlier versions leave the hosting only once the new files are
-online. The last command removes every installer that left the folders of the chain, those of the earlier
-versions of the other products too, which no feed online names. The program ends once the website serves
-the feed and its signature as they were written, and the installer by the size it announces, then by its
-size and its SHA-256, at the address the installed copies read; a redirection there is an error, the
-address being written without `www`. A step that fails prints the commands that end the publication,
-`--check` makes the last check again, and `--dry-run` checks everything without writing or publishing
-anything. `--deposit` stops once the three files are written and prints the same commands: the chain of
-the website then publishes them when the publisher runs it, with the files of another product for
+The program then runs `tools/site.sh status`, then `tools/site.sh publish --prune` from the folder of the
+website, on the terminal of the publisher, where the chain asks for the password of the hosting when it
+needs it: the program opens no session with the hosting, and it neither reads, keeps nor passes on that
+password. It stops when the chain ends with an error. With `--prune`, the chain removes from the hosting,
+in the session of the upload and once the new files are there, every installer that left its folders,
+those of the earlier versions of the other products too, which no feed online names. The program ends once
+the website serves the feed and its signature as they were written, and the installer by the size it
+announces, then by its size and its SHA-256, at the address the installed copies read; a redirection there
+is an error, the address being written without `www`. A step that fails prints the commands that end the
+publication, `--check` makes the last check again, and `--dry-run` checks everything without writing or
+publishing anything. `--deposit` stops once the three files are written and prints the same commands: the
+chain of the website then publishes them when the publisher runs it, with the files of another product for
 instance. A computer that did not publish the version receives the three files from the hosting with
 `tools/site.sh take online` of the chain of the website.
 

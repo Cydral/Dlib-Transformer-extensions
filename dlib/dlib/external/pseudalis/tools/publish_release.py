@@ -35,20 +35,19 @@ the sources, which the programs embed, and puts the installer, then the signatur
 in place of the former ones.  A failure before that leaves the folder as it is, and the files
 being written bear names that start with a dot, which the chain does not publish.
 
-The chain must be of version 1.0.5 at least (its file VERSION): an earlier one takes the files of
-a product elsewhere, and the program stops before it writes anything.
+The chain must be of version 1.0.8 at least (its file VERSION): an earlier one takes the files of
+a product elsewhere, or removes no installer as it publishes, and the program stops before it
+writes anything.
 
-The website alone carries the files to its hosting.  The program runs tools/site.sh status,
-tools/site.sh publish, then tools/site.sh deploy --prune from <site>, on the terminal of the
-publisher, where the chain may ask for the password of the hosting at each of the last two, and
-stops when one of the three ends with an error.  The last one removes from the hosting the
-installers that left the folders of the chain, those of the earlier versions of every product,
-which no feed online names; it runs once the publication has put the new files online, never
-after a publication that failed.  The program opens no session with the hosting, and it neither
-reads, keeps nor passes on its password.  --deposit stops once the three files are written: the
-chain of the website publishes them when the publisher runs it (tools/site.sh publish, then
-tools/site.sh deploy --prune, from <site>), with the files of another product for instance, and
---check then ends the publication.
+The website alone carries the files to its hosting.  The program runs tools/site.sh status, then
+tools/site.sh publish --prune from <site>, on the terminal of the publisher, where the chain may
+ask for the password of the hosting, and stops when one of the two ends with an error.  With
+--prune, the chain removes from the hosting, in the session of the upload and once the new files
+are there, the installers that left its folders, those of the earlier versions of every product,
+which no feed online names.  The program opens no session with the hosting, and it neither reads,
+keeps nor passes on its password.  --deposit stops once the three files are written: the chain
+of the website publishes them when the publisher runs it (tools/site.sh publish --prune from
+<site>), with the files of another product for instance, and --check then ends the publication.
 
 The publication ends once the website serves the feed and its signature as they were written,
 and the installer by its size and its SHA-256, at the address the installed copies read, that
@@ -96,8 +95,9 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", "..", ".."))
 # the publication: the chain serves releases/files/<path> as files/<path> of the website.
 SITE = os.path.join("~", "work", "cydral-website")
 PUBLICATION = ("releases", "files", "pseudalis", "dist")
-# The first version of the chain of the website that takes the files of a product in that folder.
-SITE_VERSION = (1, 0, 5)
+# The first version of the chain of the website that takes the files of a product in that folder,
+# and whose publish --prune has been tried.
+SITE_VERSION = (1, 0, 8)
 # The public key of the feed, which the programs embed when it is there at their configuration.
 PUBLIC_KEY = os.path.join(HERE, "..", "resources", "feed-public-key.pem")
 # The address of the feed that the programs read, in host/settings.cpp.
@@ -457,8 +457,7 @@ def main():
         print("version %s, installer of %d bytes, SHA-256 %s" % (version, size, sha))
         print("folder of the publication, %s: %s, feed.json, feed.json.sig" % (dist, name))
         print("chain of the website, %s: %s" % (site, "left to the publisher (--deposit)" if a.deposit else
-                                                "tools/site.sh status, tools/site.sh publish, then "
-                                                "tools/site.sh deploy --prune"))
+                                                "tools/site.sh status, then tools/site.sh publish --prune"))
         if a.dry_run:
             print("dry run: nothing written, nothing published")
             return 0
@@ -477,19 +476,16 @@ def main():
     if site != os.path.realpath(os.path.expanduser(SITE)):
         check += " --site %s" % shlex.quote(site)
     # What remains to run once the files of the folder are written, after --deposit or a step that fails.
-    prune = "tools/site.sh deploy --prune"
-    remaining = "(cd %s && tools/site.sh publish && %s) && %s" % (shlex.quote(site), prune, check)
+    remaining = "(cd %s && tools/site.sh publish --prune) && %s" % (shlex.quote(site), check)
     if a.deposit:
         print("the chain of the website publishes these files when it is run; the publication ends with: %s" %
               remaining)
         return 0
     try:
         site_chain(site, "status")
-        site_chain(site, "publish")
-        remaining = "(cd %s && %s) && %s" % (shlex.quote(site), prune, check)
-        # Once the new files are online, the installers that left the folders of the chain leave the hosting;
-        # the check that follows sees the installer of the version still served.
-        site_chain(site, "deploy", "--prune")
+        # The installers that left the folders of the chain leave the hosting in the session of the upload,
+        # once the new files are there; the check that follows sees the installer of the version still served.
+        site_chain(site, "publish", "--prune")
         remaining = check
         print()
         check_online(dist, a.wait)

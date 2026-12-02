@@ -269,7 +269,7 @@ namespace pseudalis
         {
             for (const char* name : { "pseudalis-service.exe", "pseudalis-tray.exe", "pseudalis.exe" })
             {
-                const std::string version = setup::program_version(join_path(dir, name));
+                const std::string version = program_file_version(join_path(dir, name));
                 if (version.empty() || version == PSEUDALIS_VERSION) continue;
                 error = std::string(name) + " of this installer is version " + version + ", not " + PSEUDALIS_VERSION
                     + ": the installer was built from other sources";
@@ -1330,9 +1330,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         }
         /*
             The icons stay open during this update: the programs they run are set aside and
-            go once each icon starts again from its new program, which it does when it sees
-            the new version of the service, within two minutes.
+            go once each icon starts again from its new program.  An icon of version 1.1.2 or
+            later does it when it sees the new version of the service, within a minute.  Those
+            of the earlier versions read the version of the icon that runs in place of the one
+            of their new file and keep running: the new icon starts in each of their sessions,
+            with the account of its user, and takes their place.
         */
+        if (compare_versions(version, "1.1.2") < 0) setup::restart_trays(o.program_dir);
         size_t left = setup::remove_old_files(o.program_dir, true);
         for (int i = 0; i < 120 && left > 0; ++i)
         {

@@ -31,6 +31,95 @@ namespace
         ++failures;
         std::cerr << "test_host.cpp:" << line << ": failed: " << what << std::endl;
     }
+
+    // Writes value as a little-endian number of size bytes, zeros past the fourth, at offset at of out.
+    void put(std::string& out, size_t at, uint32_t value, unsigned size)
+    {
+        if (out.size() < at + size) out.resize(at + size, '\0');
+        for (unsigned i = 0; i < size; ++i) out[at + i] = static_cast<char>(i < 4 ? (value >> (8 * i)) & 0xFFu : 0u);
+    }
+
+    void append(std::string& out, uint32_t value, unsigned size)
+    {
+        put(out, out.size(), value, size);
+    }
+
+    /*
+        The bytes of a Windows program that holds nothing but the version resource of version
+        a.b.c, behind the types of resources listed at the root of its tree (16 for RT_VERSION);
+        pe32 writes the optional header of a 32-bit program.
+    */
+    std::string program_with_version(uint32_t a, uint32_t b, uint32_t c, const std::vector<uint32_t>& types,
+        bool pe32)
+    {
+        // VS_VERSIONINFO: its lengths and type, its key with its end, a padding, then the fixed part.
+        std::string info;
+        append(info, 92, 2);
+        append(info, 52, 2);
+        append(info, 0, 2);
+        for (char ch : std::string("VS_VERSION_INFO")) append(info, static_cast<unsigned char>(ch), 2);
+        append(info, 0, 4);
+        const uint32_t fixed[13] = { 0xFEEF04BDu, 0x00010000u, (a << 16) | b, c << 16, (a << 16) | b, c << 16, 0x3Fu, 0,
+                                     0x40004u, 1, 0, 0, 0 };
+        for (uint32_t v : fixed) append(info, v, 4);
+
+        // The tree: the root and its types, the name and the language below them, the entry of the data.
+        const uint32_t rva = 0x1000, raw = 0x200;
+        const uint32_t names = 16 + 8 * static_cast<uint32_t>(types.size()), languages = names + 24;
+        const uint32_t entry = languages + 24, data = entry + 16;
+        std::string section;
+        const auto directory = [&](uint32_t ids)
+        {
+            append(section, 0, 4);
+            append(section, 0, 4);
+            append(section, 0, 4);
+            append(section, 0, 2);
+            append(section, ids, 2);
+        };
+        directory(static_cast<uint32_t>(types.size()));
+        for (uint32_t t : types)
+        {
+            append(section, t, 4);
+            append(section, 0x80000000u | names, 4);
+        }
+        directory(1);
+        append(section, 1, 4);
+        append(section, 0x80000000u | languages, 4);
+        directory(1);
+        append(section, 0x409, 4);
+        append(section, entry, 4);
+        append(section, rva + data, 4);
+        append(section, static_cast<uint32_t>(info.size()), 4);
+        append(section, 0, 8);
+        section += info;
+        section.resize((section.size() + 0x1FF) & ~static_cast<size_t>(0x1FF), '\0');
+
+        // The DOS header, the PE and COFF headers, the optional header, and the table of the section.
+        const uint32_t pe = 0x80, optional_size = pe32 ? 224 : 240, directories = pe32 ? 96 : 112;
+        std::string image = "MZ";
+        put(image, 0x3C, pe, 4);
+        image.resize(pe, '\0');
+        image += std::string("PE\0\0", 4);
+        append(image, pe32 ? 0x14C : 0x8664, 2);
+        append(image, 1, 2);
+        append(image, 0, 12);
+        append(image, optional_size, 2);
+        append(image, 0x22, 2);
+        std::string optional(optional_size, '\0');
+        put(optional, 0, pe32 ? 0x10B : 0x20B, 2);
+        put(optional, directories - 4, 16, 4);
+        put(optional, directories + 16, rva, 4);
+        put(optional, directories + 20, static_cast<uint32_t>(section.size()), 4);
+        image += optional;
+        image += std::string(".rsrc\0\0\0", 8);
+        append(image, static_cast<uint32_t>(section.size()), 4);
+        append(image, rva, 4);
+        append(image, static_cast<uint32_t>(section.size()), 4);
+        append(image, raw, 4);
+        append(image, 0, 16);
+        image.resize(raw, '\0');
+        return image + section;
+    }
 }
 
 int main()
@@ -508,6 +597,25 @@ int main()
         CHECK(db.events(0).size() == 1);
         db.set_value("k", "v");
         CHECK(db.value("k") == "v");
+    }
+
+    /*
+        The version of a program, read from the bytes of its file: 64 and 32-bit headers, the
+        type RT_VERSION among others or missing, a damaged or cut file, and a file on the disk.
+    */
+    {
+        const std::string program = program_with_version(1, 1, 2, { 16 }, false);
+        CHECK(image_version(program) == "1.1.2");
+        CHECK(image_version(program_with_version(3, 0, 10, { 3, 14, 16, 24 }, true)) == "3.0.10");
+        CHECK(image_version(program_with_version(1, 1, 2, { 3, 14 }, false)).empty());
+        CHECK(image_version(std::string()).empty() && image_version("MZ").empty());
+        std::string damaged = program;
+        damaged[0x80] = 'X';
+        CHECK(image_version(damaged).empty());
+        CHECK(image_version(program.substr(0, 0x260)).empty());
+        const std::string path = join_path(dir, "program.exe");
+        CHECK(write_file_atomic(path, program) && program_file_version(path) == "1.1.2");
+        CHECK(program_file_version(join_path(dir, "missing.exe")).empty());
     }
     remove_tree(dir);
     if (failures) std::cerr << failures << " failure(s)" << std::endl;
