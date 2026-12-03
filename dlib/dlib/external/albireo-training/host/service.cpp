@@ -16,8 +16,8 @@
         \\.\pipe\albireo-training         the window reads the state ("status"); an elevated
                                           administrator changes the settings ("enable",
                                           "resources", "relay", "policy"), runs the checks
-                                          ("selftest"), checks and installs the updates
-                                          ("update_check", "update_apply"), leads the roles ("master_create",
+                                          ("selftest"), installs the update staged
+                                          ("update_apply"), leads the roles ("master_create",
                                           "master_accept", "master_decline", "master_exclude",
                                           "master_readmit", "master_pause", "master_resume",
                                           "master_dissolve", "master_export", "master_purge",
@@ -27,9 +27,10 @@
                                           ("distillation_start", "distillation_stop",
                                           "distillation_clear") or purges before an uninstallation
                                           ("uninstall"); the status shows the folders of the
-                                          policy to the accounts of administrators alone, who
-                                          also read the generative models of Albireo
-                                          ("distillation_models").
+                                          policy to the accounts of administrators alone, and
+                                          the generative models of Albireo, read every five
+                                          minutes, which the window offers as teachers and as
+                                          the models a session of adapters fine-tunes.
     The roles live in training_host (core/training_host.h): the session of the master and the
     subscription of the student, kept across restarts by their checkpoints, their secrets sealed by
     DPAPI for LocalSystem in the folder state. The worker computes the model of the student, and
@@ -81,9 +82,14 @@ int main()
 #include <wtsapi32.h>
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include <cwctype>
+#include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -378,6 +384,8 @@ namespace
         bool albireo_present_ = false;
         double albireo_idle_ = -1;
         double albireo_checked_ = -100;
+        // The generative models of Albireo as its web application shows them to every user, without their files.
+        json albireo_models_ = json::array();
         // The roles: the worker client of the student, the generation of the worker of the moment, the
         // journal and the workspace of the sessions, the host of the roles and the corpora of Pseudalis.
         std::unique_ptr<worker_client> client_;
@@ -406,6 +414,7 @@ namespace
         win::job* collector_job_ = nullptr;
         win::job* master_job_ = nullptr;               // the collector reading the data of a master
         std::mutex master_data_m_;                     // one reading of the data of a master at a time
+        std::mutex export_m_;                          // one export at a time
         std::atomic<int> master_data_calls_{0};        // readings under way, which a stop of the roles waits for
         std::atomic<bool> master_data_stop_{false};    // the roles stop or uninstall: no reading runs or starts
         void end_collector();
@@ -428,7 +437,8 @@ namespace
             std::vector<std::pair<std::string, double>> teachers;   // model, weight
             std::string data_folder;        // its passages read under the local policy, pseudonymized as it asks
         };
-        json distillation_models();
+        // Reads the generative models of Albireo again into albireo_models_; false when Albireo does not answer.
+        bool read_albireo_models(const service_client& albireo);
         json distillation_start(const json& request);
         void distillation_run(const distillation_job& job);
         // Asks the generation to stop and waits for its end, seconds at most; false when it runs still.
@@ -443,6 +453,8 @@ namespace
         bool restore_albireo_model(service_client& albireo, bool from_prober = false);
         bool restore_locked(service_client& albireo, bool throttled = false);
         std::string albireo_restore_file() const { return join_path(folder_, "albireo-restore.json"); }
+        // The merged model of an export, written by the service before the client copies it.
+        std::string export_staging_file() const { return join_path(folder_, "export-model.gguf"); }
         double restore_logged_ = -1e9;         // the last error of a restore in the log, under albireo_model_m_
         double restore_tried_ = -1e9;          // the last request for the former model after the teacher left
         std::mutex distillation_m_;
@@ -491,7 +503,7 @@ namespace
     {
         // The requests to Albireo may wait seconds: they stay out of the loop of 500 ms.
         service_client albireo;
-        double reloaded = now();
+        double reloaded = now(), models_read = -1000;
         while (!stop)
         {
             if (now() - reloaded > 300)
@@ -499,6 +511,10 @@ namespace
                 albireo.reload();
                 reloaded = now();
             }
+            // The models the window offers, read again every five minutes, and every minute while Albireo does not
+            // answer.
+            if (now() - models_read > 300)
+                models_read = read_albireo_models(albireo) ? now() : now() - 240;
             json status;
             std::string error;
             const bool answered = albireo.poll("/albireo/v1/status", status, error, 2);
@@ -588,32 +604,45 @@ namespace
         }
     }
 
-    json training_service::distillation_models()
+    bool training_service::read_albireo_models(const service_client& albireo)
     {
-        // The generative models of Albireo the window offers as teachers: what the web application of Albireo
-        // shows to every user of this computer.
-        service_client albireo;
-        json overview, served, reply = json::object();
+        // The generative models of Albireo the window offers as teachers and as the models of a session of adapters:
+        // what the web application of Albireo shows to every user of this computer, 64 at most, without the files.
+        json overview, served;
         std::string error;
         if (!albireo.get("/albireo/v1/models", overview, error, 15))
-            throw std::runtime_error("Albireo does not answer (" + error + ")");
+            return false;
         albireo.get("/v1/models", served, error, 15);
+        // A text of 128 bytes at most, cut between two characters.
+        const auto bounded = [](std::string t) {
+            if (t.size() > 128)
+            {
+                size_t cut = 128;
+                while (cut > 0 && (static_cast<unsigned char>(t[cut]) & 0xC0) == 0x80)
+                    --cut;
+                t.resize(cut);
+            }
+            return t;
+        };
         json list = json::array();
         for (const json& m : overview["models"].elements())
         {
+            const std::string id = m["id"].as_string();
+            if (!model_identifier(id) || list.size() == 64)
+                continue;
             json e = json::object();
-            e["id"] = m["id"];
-            e["name"] = m["name"];
-            e["publisher"] = m["publisher"];
-            e["license"] = m["license"];
+            e["id"] = id;
+            e["name"] = bounded(m["name"].str());
+            e["publisher"] = bounded(m["publisher"].str());
+            e["license"] = bounded(m["license"].str());
             e["installed"] = m["installed"].as_bool(false);
-            e["size"] = m["total_size"];
-            e["served"] = served_by(served, m["id"].as_string());
+            e["size"] = m["total_size"].as_int(0);
+            e["served"] = served_by(served, id);
             list.push_back(e);
         }
-        reply["models"] = list;
-        reply["general"] = overview["selected"]["general"];
-        return reply;
+        std::lock_guard<std::mutex> lock(m_);
+        albireo_models_ = list;
+        return true;
     }
 
     json training_service::distillation_start(const json& request)
@@ -1512,6 +1541,36 @@ namespace
             layout = t->layout();
             t->get_parameters(parameters);
         };
+        /*
+            The models of Albireo a session of adapters fine-tunes, as its overview names them: the container
+            Albireo installed for an identifier, for a master, and the one of these bytes, for a student. The
+            overview comes from the service of Albireo, whose certificate the client checks.
+        */
+        hs.base_model_path = [](const std::string& id) {
+            service_client albireo;
+            json overview;
+            std::string error;
+            if (!albireo.get("/albireo/v1/models", overview, error, 15))
+                throw std::runtime_error("Albireo does not answer (" + error + ")");
+            const json* m = model_entry(overview, id);
+            const std::string file = m ? (*m)["file"].as_string() : std::string();
+            if (!m || !(*m)["installed"].as_bool(false) || file.empty() || !file_exists(file))
+                throw std::runtime_error("Albireo holds no installed model " + id + ": install it there first");
+            return file;
+        };
+        hs.find_base_model = [](const std::string& digest, long long bytes) {
+            service_client albireo;
+            json overview;
+            std::string error;
+            if (!albireo.get("/albireo/v1/models", overview, error, 15))
+                throw std::runtime_error("Albireo does not answer (" + error + ")");
+            for (const json& m : overview["models"].elements())
+                if (m["installed"].as_bool(false) && m["local_sha256"].as_string() == digest &&
+                        file_exists(m["file"].as_string()) &&
+                        file_size(m["file"].as_string()) == static_cast<uint64_t>(bytes))
+                    return m["file"].as_string();
+            return std::string();
+        };
         hs.worker = client_.get();
         hs.generation = &generation_;
         hs.master_documents = [this](const std::string& folder) {
@@ -1885,6 +1944,13 @@ namespace
             FindClose(walk);
         }
         RemoveDirectoryW(widen(state).c_str());
+        // The updates staged go too, a check under way ended first: no installer of the component stays behind.
+        if (updater_)
+        {
+            http_cancel_all("the uninstallation");
+            updater_->purge();
+            restore_requests(false);
+        }
         {
             // The workspace, emptied by the purges: its marker, then its folders, each removed only when empty.
             remove_file(join_path(workspace_root, ".albireo-training"));
@@ -2187,18 +2253,19 @@ namespace
         return host.status();
     }
 
-    // Writes the files of an export as the client of the pipe, in a folder that holds no link: the service writes
-    // nothing where the client could not.
-    void write_export_as_client(HANDLE pipe, const std::string& folder, const std::string& parameters,
-        const std::string& report)
+    // Set on a thread whose RevertToSelf() failed: it acts as the client still, and its connection ends.
+    thread_local bool identity_kept = false;
+
+    // Runs act as the client of the pipe, which opened it for impersonation (win::open_service_pipe): an
+    // identification alone opens no file. What act throws comes back once the service is itself again.
+    void as_client(HANDLE pipe, const std::function<void()>& act)
     {
         if (!ImpersonateNamedPipeClient(pipe))
             throw std::runtime_error("the export cannot be written as the client of the window");
+        bool failed = false;
         std::string error;
         try
         {
-            // The client opened the pipe for impersonation (win::open_service_pipe): an identification alone opens
-            // no file.
             HANDLE token = nullptr;
             SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
             DWORD size = 0;
@@ -2209,22 +2276,630 @@ namespace
             }
             if (level < SecurityImpersonation)
                 throw std::runtime_error("the window did not let the service write the export as itself");
-            const DWORD attributes = GetFileAttributesW(widen(folder).c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
-                error = "the folder " + folder + " does not exist";
-            else if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
-                error = "the folder " + folder + " is a link: choose the folder it leads to";
-            else if (!write_file_atomic(join_path(folder, "parameters.bin"), parameters) ||
-                     !write_file_atomic(join_path(folder, "report.json"), report))
-                error = "the export cannot be written in " + folder;
+            act();
         }
         catch (const std::exception& e)
         {
+            failed = true;
             error = e.what();
         }
-        RevertToSelf();
-        if (!error.empty())
-            throw std::runtime_error(error);
+        catch (...)
+        {
+            failed = true;
+        }
+        if (!RevertToSelf())
+        {
+            identity_kept = true;
+            throw std::runtime_error("the service could not take its own identity back (error " +
+                std::to_string(GetLastError()) + "): the connection of the window ends");
+        }
+        if (failed)
+            throw std::runtime_error(error.empty() ? std::string("the export failed") : error);
+    }
+
+    // A handle closed with its scope.
+    struct owned_handle
+    {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        owned_handle() = default;
+        explicit owned_handle(HANDLE given) : h(given) {}
+        ~owned_handle()
+        {
+            if (valid())
+                CloseHandle(h);
+        }
+        owned_handle(const owned_handle&) = delete;
+        owned_handle& operator=(const owned_handle&) = delete;
+        bool valid() const { return h != INVALID_HANDLE_VALUE && h != nullptr; }
+    };
+
+    // The path of an open file or folder as Windows resolved it, in the form \\?\..., or "".
+    std::wstring resolved_path(HANDLE h)
+    {
+        std::vector<wchar_t> buffer(MAX_PATH + 1);
+        DWORD n = GetFinalPathNameByHandleW(h, buffer.data(), static_cast<DWORD>(buffer.size()),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n >= buffer.size())
+        {
+            buffer.resize(n + 1);
+            n = GetFinalPathNameByHandleW(h, buffer.data(), static_cast<DWORD>(buffer.size()),
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        }
+        return n == 0 || n >= buffer.size() ? std::wstring() : std::wstring(buffer.data(), n);
+    }
+
+    // A path without separators at its end.
+    std::wstring without_end_separators(std::wstring p)
+    {
+        while (!p.empty() && (p.back() == L'\\' || p.back() == L'/'))
+            p.pop_back();
+        return p;
+    }
+
+    // A path without the prefix \\?\ (\\?\UNC\ giving \\) and without separators at its end.
+    std::wstring plain_path(std::wstring p)
+    {
+        if (p.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+            p = L"\\\\" + p.substr(8);
+        else if (p.compare(0, 4, L"\\\\?\\") == 0)
+            p = p.substr(4);
+        return without_end_separators(p);
+    }
+
+    bool same_path(const std::wstring& a, const std::wstring& b)
+    {
+        return a.size() == b.size() && CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(),
+            static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+    }
+
+    // Writes size bytes through a handle.
+    void write_all(HANDLE h, const char* data, size_t size)
+    {
+        while (size > 0)
+        {
+            const DWORD part = static_cast<DWORD>(std::min<size_t>(size, 1u << 20));
+            DWORD put = 0;
+            if (!WriteFile(h, data, part, &put, nullptr))
+                throw std::runtime_error("the export cannot be written (error " + std::to_string(GetLastError()) +
+                    ")");
+            if (put == 0)
+                throw std::runtime_error("the export cannot be written: the disk took no byte");
+            data += put;
+            size -= put;
+        }
+    }
+
+    // The room kept beside a bound of a merged model.
+    const unsigned long long merge_margin = 256ull << 20;
+
+    // Whether a file of that handle goes with its last handle.
+    bool set_deleted(HANDLE file, bool deleted)
+    {
+        FILE_DISPOSITION_INFO gone = { static_cast<BOOLEAN>(deleted ? TRUE : FALSE) };
+        return SetFileInformationByHandle(file, FileDispositionInfo, &gone, sizeof(gone)) != 0;
+    }
+
+    // Renames an open file to name, of MAX_PATH characters at most, within the folder of handle folder, replacing
+    // a file of that name or not; allocates nothing, so that an undo runs to its end.
+    bool rename_within(HANDLE file, HANDLE folder, const std::wstring& name, bool replace)
+    {
+        unsigned long long buffer[(sizeof(FILE_RENAME_INFO) + (MAX_PATH + 1) * sizeof(wchar_t)) /
+            sizeof(unsigned long long) + 1];
+        if (name.size() > MAX_PATH)
+        {
+            SetLastError(ERROR_FILENAME_EXCED_RANGE);
+            return false;
+        }
+        FILE_RENAME_INFO* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer);
+        std::memset(buffer, 0, sizeof(buffer));
+        info->ReplaceIfExists = replace ? TRUE : FALSE;
+        info->RootDirectory = folder;
+        info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+        std::memcpy(info->FileName, name.c_str(), (name.size() + 1) * sizeof(wchar_t));
+        return SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(sizeof(buffer))) != 0;
+    }
+
+    // The serial number of the volume of a folder, or 0.
+    unsigned long volume_of(const std::string& folder)
+    {
+        owned_handle h(CreateFileW(widen(folder).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+        DWORD serial = 0;
+        return h.valid() && GetVolumeInformationByHandleW(h.h, nullptr, 0, &serial, nullptr, nullptr, nullptr, 0) ?
+            serial : 0;
+    }
+
+    /*
+        A folder of the client of the pipe, opened as the client and held open, sharing no deletion, while an
+        export writes in it: a folder that is no link and that no link leads to. Its files are staged under names
+        drawn at random, checked to lie in it and deleted with their handles until commit() gives them their
+        names through their handles, within the folder held: a file or a link under any name is never written
+        through. Run as the client, but for its destruction, which deletes the files staged and not committed.
+    */
+    class client_folder
+    {
+    public:
+        explicit client_folder(const std::string& folder) : folder_(folder)
+        {
+            dir_.h = CreateFileW(widen(folder).c_str(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES |
+                SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (!dir_.valid())
+            {
+                const DWORD why = GetLastError();
+                throw std::runtime_error(why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND ?
+                    "the folder " + folder + " does not exist" :
+                    "the folder " + folder + " cannot be opened (error " + std::to_string(why) + ")");
+            }
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(dir_.h, &info))
+                throw std::runtime_error("the folder " + folder + " cannot be read (error " +
+                    std::to_string(GetLastError()) + ")");
+            if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                throw std::runtime_error(folder + " is a file, not a folder");
+            // A link is a reparse point that names another place; a folder of a storage in the cloud, whose
+            // reparse point names none, is a folder as any other. A volume without reparse points (FAT, exFAT)
+            // has no tag to read.
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            {
+                FILE_ATTRIBUTE_TAG_INFO tag;
+                if (!GetFileInformationByHandleEx(dir_.h, FileAttributeTagInfo, &tag, sizeof(tag)))
+                    throw std::runtime_error("the folder " + folder + " cannot be read (error " +
+                        std::to_string(GetLastError()) + ")");
+                if (IsReparseTagNameSurrogate(tag.ReparseTag))
+                    throw std::runtime_error("the folder " + folder + " is a link: choose the folder it leads to");
+            }
+            // The folder Windows resolved is the one the client named, in its long names: a link among its parents
+            // leads elsewhere.
+            dir_path_ = without_end_separators(resolved_path(dir_.h));
+            std::vector<wchar_t> full(32768), long_name(32768);
+            DWORD n = GetFullPathNameW(widen(folder).c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+            std::wstring named = n > 0 && n < full.size() ? std::wstring(full.data(), n) : std::wstring();
+            n = named.empty() ? 0 : GetLongPathNameW(named.c_str(), long_name.data(),
+                static_cast<DWORD>(long_name.size()));
+            if (n > 0 && n < long_name.size())
+                named.assign(long_name.data(), n);
+            if (dir_path_.empty() || named.empty() || !same_path(plain_path(dir_path_), plain_path(named)))
+                throw std::runtime_error("the folder " + folder + " is reached through a link" +
+                    (dir_path_.empty() ? std::string() : " (it leads to " + narrow(plain_path(dir_path_)) + ")") +
+                    ": choose the folder it leads to");
+            // A redirector may refuse the writes of a file deleted with its handle: a folder of the network takes
+            // that state only when its file fails.
+            remote_ = dir_path_.compare(0, 8, L"\\\\?\\UNC\\") == 0;
+            wchar_t system[MAX_PATH + 1] = {};
+            DWORD serial = 0;
+            if (GetVolumeInformationByHandleW(dir_.h, nullptr, 0, &serial, nullptr, nullptr, system, MAX_PATH + 1))
+            {
+                volume_ = serial;
+                fat_ = std::wstring(system).compare(0, 3, L"FAT") == 0;
+            }
+        }
+
+        ~client_folder()
+        {
+            for (const std::unique_ptr<staged_file>& staged : staged_)
+                if (staged->file.valid())
+                    set_deleted(staged->file.h, true);
+        }
+
+        client_folder(const client_folder&) = delete;
+        client_folder& operator=(const client_folder&) = delete;
+
+        const std::string& name() const { return folder_; }
+        unsigned long volume() const { return volume_; }
+        // Whether the volume holds files of 4 GiB at most (FAT32).
+        bool small_files() const { return fat_; }
+
+        // The bytes free on the volume of the folder.
+        unsigned long long free_space() const
+        {
+            ULARGE_INTEGER available;
+            return GetDiskFreeSpaceExW((plain_path(dir_path_) + L"\\").c_str(), &available, nullptr, nullptr) ?
+                available.QuadPart : 0;
+        }
+
+        // Whether the folder holds an entry of that name.
+        bool holds(const std::string& name) const
+        {
+            return GetFileAttributesW((dir_path_ + L"\\" + widen(name)).c_str()) != INVALID_FILE_ATTRIBUTES;
+        }
+
+        /*
+            Deletes the files an export cut short left in the folder under the names it draws for what it stages
+            or replaced, which no other program gives; those of an export under way are held by handles that share
+            their deletion with no other program, and do not open. A file set aside that a failed export could not
+            give its name again keeps a name that tells its own, which its error gave, and stays.
+        */
+        void sweep() const
+        {
+            struct search_handle
+            {
+                HANDLE h;
+                ~search_handle()
+                {
+                    if (h != INVALID_HANDLE_VALUE)
+                        FindClose(h);
+                }
+            };
+            WIN32_FIND_DATAW found;
+            const search_handle search = { FindFirstFileW((dir_path_ + L"\\.albireo-training-*").c_str(), &found) };
+            if (search.h == INVALID_HANDLE_VALUE)
+                return;
+            do
+            {
+                const std::wstring entry = found.cFileName;
+                if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !ours(entry))
+                    continue;
+                owned_handle stale(CreateFileW((dir_path_ + L"\\" + entry).c_str(), DELETE | SYNCHRONIZE, 0, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+                if (stale.valid() && same_path(resolved_path(stale.h), dir_path_ + L"\\" + entry))
+                    set_deleted(stale.h, true);
+            } while (FindNextFileW(search.h, &found));
+        }
+
+        // Stages the file of that name: fill writes its bytes through the handle of a file created under a name
+        // drawn at random, deleted with its handle until commit().
+        void stage(const std::string& name, const std::function<void(HANDLE)>& fill)
+        {
+            std::unique_ptr<staged_file> staged(new staged_file());
+            staged->name = name;
+            const std::wstring path = dir_path_ + L"\\" + drawn(L".partial");
+            staged->file.h = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE | SYNCHRONIZE, 0, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (!staged->file.valid())
+                throw std::runtime_error("no file can be created in " + folder_ + " (error " +
+                    std::to_string(GetLastError()) + ")");
+            try
+            {
+                if (!remote_ && !set_deleted(staged->file.h, true))
+                    throw std::runtime_error("no file can be created in " + folder_ + " (error " +
+                        std::to_string(GetLastError()) + ")");
+                if (!same_path(resolved_path(staged->file.h), path))
+                    throw std::runtime_error("the folder " + folder_ + " changed while the export wrote in it");
+                fill(staged->file.h);
+                if (!FlushFileBuffers(staged->file.h))
+                    throw std::runtime_error("the export cannot be written in " + folder_ + " (error " +
+                        std::to_string(GetLastError()) + ")");
+            }
+            catch (...)
+            {
+                set_deleted(staged->file.h, true);
+                throw;
+            }
+            staged_.push_back(std::move(staged));
+        }
+
+        /*
+            Gives the staged files their names, the last staged first, all or none: the files of those names go
+            aside first, under names that tell theirs, through handles that share their deletion with no other
+            program, then the staged files take the names; a step that fails puts everything back, and its error
+            names a file set aside that could not take its name again and a new file that could not leave the name
+            it took. Once all took their names, the files set aside go, a file whose deletion fails (a model that a
+            program maps) under a name that sweep() deletes; commit() returns those that kept a name set aside. A
+            read-only file is not replaced; a service ended within these steps may leave files set aside, which
+            stay for their owner.
+        */
+        std::string commit()
+        {
+            struct former
+            {
+                owned_handle file;
+                std::wstring name;
+                std::wstring aside_name;
+                std::wstring gone_name;
+                bool aside = false;
+            };
+            // Every name and every slot is drawn before the first rename: the undo allocates nothing.
+            const size_t count = staged_.size();
+            std::vector<std::unique_ptr<former>> formers;
+            std::vector<std::wstring> away;
+            formers.reserve(count);
+            away.reserve(count);
+            for (const std::unique_ptr<staged_file>& staged : staged_)
+            {
+                std::unique_ptr<former> f(new former());
+                f->name = widen(staged->name);
+                f->aside_name = drawn(L"." + f->name + L".former");
+                f->gone_name = drawn(L".partial");
+                formers.push_back(std::move(f));
+                away.push_back(drawn(L".partial"));
+            }
+            std::vector<char> placed(count, 0), back(count, 1), stays(count, 0), stuck(count, 0);
+            std::exception_ptr failure;
+            try
+            {
+                for (size_t k = count; k-- > 0;)
+                {
+                    former& f = *formers[k];
+                    const std::string name = staged_[k]->name;
+                    const std::wstring path = dir_path_ + L"\\" + f.name;
+                    f.file.h = CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                    if (!f.file.valid())
+                    {
+                        const DWORD why = GetLastError();
+                        if (why == ERROR_FILE_NOT_FOUND)
+                            continue;
+                        throw std::runtime_error(name + " cannot be replaced in " + folder_ + " (error " +
+                            std::to_string(why) + "): " + (why == ERROR_SHARING_VIOLATION ? "another program holds it" :
+                            why == ERROR_ACCESS_DENIED ? "the account of the window may not replace it" :
+                            "it cannot be opened"));
+                    }
+                    BY_HANDLE_FILE_INFORMATION info;
+                    const bool file = GetFileInformationByHandle(f.file.h, &info) &&
+                        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+                    if (!file || !same_path(resolved_path(f.file.h), path))
+                        throw std::runtime_error(name + " in " + folder_ + " is no file to replace");
+                    if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+                        throw std::runtime_error(name + " in " + folder_ + " is read-only: make it writable, or choose "
+                            "another folder");
+                    if (!rename_within(f.file.h, dir_.h, f.aside_name, false))
+                        throw std::runtime_error(name + " cannot be replaced in " + folder_ + " (error " +
+                            std::to_string(GetLastError()) + ")");
+                    f.aside = true;
+                }
+                for (size_t k = count; k-- > 0;)
+                {
+                    staged_file& staged = *staged_[k];
+                    if (!set_deleted(staged.file.h, false) ||
+                            !rename_within(staged.file.h, dir_.h, formers[k]->name, false))
+                    {
+                        const DWORD why = GetLastError();
+                        set_deleted(staged.file.h, true);
+                        throw std::runtime_error(staged.name + " cannot be written in " + folder_ + " (error " +
+                            std::to_string(why) + ")");
+                    }
+                    placed[k] = 1;
+                }
+            }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+            if (failure)
+            {
+                // The files placed leave their names and go, a file that cannot leave its name going with its
+                // handle at once, unless its deletion fails too; then the files set aside take their names again.
+                for (size_t k = 0; k < count; ++k)
+                {
+                    if (!placed[k])
+                        continue;
+                    staged_file& staged = *staged_[k];
+                    const bool left = rename_within(staged.file.h, dir_.h, away[k], false);
+                    const bool gone = set_deleted(staged.file.h, true);
+                    if (!left)
+                    {
+                        CloseHandle(staged.file.h);
+                        staged.file.h = INVALID_HANDLE_VALUE;
+                        stays[k] = gone ? 0 : 1;
+                    }
+                }
+                for (size_t k = 0; k < count; ++k)
+                    if (formers[k]->aside)
+                        back[k] = rename_within(formers[k]->file.h, dir_.h, formers[k]->name, false) ? 1 : 0;
+                std::string stayed, kept;
+                for (size_t k = 0; k < count; ++k)
+                {
+                    if (stays[k])
+                        stayed += (stayed.empty() ? std::string() : std::string(", ")) + staged_[k]->name;
+                    if (!back[k])
+                        kept += (kept.empty() ? std::string() : std::string(", ")) +
+                            narrow(formers[k]->aside_name) + " (" + staged_[k]->name + ")";
+                }
+                std::string why = "the export cannot be written in " + folder_;
+                try
+                {
+                    std::rethrow_exception(failure);
+                }
+                catch (const std::exception& e)
+                {
+                    why = e.what();
+                }
+                catch (...)
+                {
+                }
+                throw std::runtime_error(why +
+                    (stayed.empty() ? std::string() : "; the new " + stayed + " of this export could not be removed "
+                        "from " + folder_) +
+                    (kept.empty() ? std::string() : "; the former files stay in " + folder_ + " under " + kept +
+                        ": give them their names again"));
+            }
+            // All took their names, which the new files keep once their handles close; then the files set aside
+            // go, a file whose deletion fails (a model that a program maps, for instance) under a name that the
+            // next export deletes. Nothing allocates before the list of the files that kept a name set aside,
+            // which an allocation that fails leaves empty.
+            staged_.clear();
+            for (size_t k = 0; k < count; ++k)
+                if (formers[k]->aside)
+                {
+                    const bool renamed = rename_within(formers[k]->file.h, dir_.h, formers[k]->gone_name, false);
+                    stuck[k] = !set_deleted(formers[k]->file.h, true) && !renamed ? 1 : 0;
+                }
+            std::string left;
+            try
+            {
+                for (size_t k = 0; k < count; ++k)
+                    if (stuck[k])
+                        left += (left.empty() ? std::string() : std::string(", ")) + narrow(formers[k]->aside_name) +
+                            " (" + narrow(formers[k]->name) + ")";
+            }
+            catch (...)
+            {
+                left.clear();
+            }
+            return left;
+        }
+
+    private:
+        struct staged_file
+        {
+            owned_handle file;
+            std::string name;
+        };
+
+        // A name the export draws at random; sweep() deletes those that end in .partial.
+        static std::wstring drawn(const std::wstring& end)
+        {
+            return L".albireo-training-" + widen(random_hex(16)) + end;
+        }
+
+        // Whether entry is a name the export draws for what it stages or replaced: a file that may go.
+        static bool ours(const std::wstring& entry)
+        {
+            const size_t head = std::wcslen(L".albireo-training-");
+            if (entry.size() != head + 16 + std::wcslen(L".partial") ||
+                    entry.compare(0, head, L".albireo-training-") != 0)
+                return false;
+            for (size_t i = head; i < head + 16; ++i)
+                if (!((entry[i] >= L'0' && entry[i] <= L'9') || (entry[i] >= L'a' && entry[i] <= L'f')))
+                    return false;
+            return entry.compare(head + 16, std::wstring::npos, L".partial") == 0;
+        }
+
+        std::string folder_;
+        owned_handle dir_;
+        std::wstring dir_path_;   // as Windows resolved it, in the form \\?\..., without a separator at its end
+        bool remote_ = false;
+        bool fat_ = false;
+        unsigned long volume_ = 0;
+        std::vector<std::unique_ptr<staged_file>> staged_;
+    };
+
+    /*
+        Writes the files of an export as the client of the pipe, in a folder that holds no link: the service writes
+        nothing where the client could not, and the files of an export take their names together, once all are
+        written. The model of a session of adapters (merges) is merged by the service in its own data folder
+        (staging), from the model of Albireo that the client may read itself, then copied as the client: no file the
+        service writes as itself lies where the client could put a link. When that model cannot be written, the
+        parameters and the report are exported alone, which the error says, unless the folder holds a model.gguf
+        that would stay beside them; an export without that model refuses such a folder from the start. The journal
+        names the former files that kept a name set aside, their deletion failing.
+    */
+    void write_export_as_client(HANDLE pipe, const std::string& folder, const std::string& parameters,
+        const std::string& report, bool merges, const std::string& staging,
+        const std::function<bool(const std::string&,
+            const std::function<void(const std::string&, unsigned long long)>&)>& merged)
+    {
+        std::unique_ptr<client_folder> out;
+        as_client(pipe, [&] {
+            out.reset(new client_folder(folder));
+            out->sweep();
+            if (!merges && out->holds("model.gguf"))
+                throw std::runtime_error("the folder " + folder + " holds the model.gguf of another export, which "
+                    "would stay beside the parameters of this session: choose another folder");
+            out->stage("parameters.bin", [&parameters](HANDLE h) {
+                write_all(h, parameters.data(), parameters.size());
+            });
+            out->stage("report.json", [&report](HANDLE h) { write_all(h, report.data(), report.size()); });
+        });
+        // The model of Albireo, read by the service, is one the client may read itself, and the folder of the
+        // client has the room of its merged copy (a bound and a margin), twice when the data folder of the service
+        // shares its volume, in files of the size it takes.
+        const unsigned long staging_volume = volume_of(parent_path(staging));
+        const auto client_check = [pipe, &out, staging_volume](const std::string& path, unsigned long long bound) {
+            as_client(pipe, [&] {
+                owned_handle h(CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                    FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+                if (!h.valid())
+                    throw std::runtime_error("the model of Albireo the session adapted cannot be read by the account "
+                        "of the window");
+                if (out->small_files() && bound >= (4ull << 30))
+                    throw std::runtime_error("the folder " + out->name() + " lies on a volume whose files hold 4 GiB "
+                        "at most, and the adapted model may take " + std::to_string(bound >> 20) + " MiB");
+                const unsigned long long copy = bound + merge_margin;
+                const unsigned long long needed = out->volume() != 0 && out->volume() == staging_volume ?
+                    2 * copy : copy;
+                const unsigned long long room = out->free_space();
+                if (room < needed)
+                    throw std::runtime_error("the adapted model needs " + std::to_string(needed >> 20) + " MiB in " +
+                        out->name() + ", which leaves " + std::to_string(room >> 20) + " MiB");
+            });
+        };
+        const auto clear = [&staging] {
+            remove_file(staging);
+            remove_file(staging + ".part");
+        };
+        clear();
+        bool model_failed = false;
+        std::string model_error, left;
+        try
+        {
+            // A session of adapters gives its model whole too, the adapters merged into the weights they adapt; the
+            // model, staged last, takes its name first, the file another program may hold open.
+            if (merges)
+            {
+                try
+                {
+                    if (merged(staging, client_check))
+                    {
+                        owned_handle source(CreateFileW(widen(staging).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+                        LARGE_INTEGER size;
+                        if (!source.valid() || !GetFileSizeEx(source.h, &size))
+                            throw std::runtime_error("the adapted model written in " + staging +
+                                " cannot be read again");
+                        as_client(pipe, [&] {
+                            const unsigned long long room = out->free_space();
+                            if (room < static_cast<unsigned long long>(size.QuadPart))
+                                throw std::runtime_error("the adapted model takes " +
+                                    std::to_string(size.QuadPart >> 20) + " MiB, and the folder " + out->name() +
+                                    " leaves " + std::to_string(room >> 20) + " MiB");
+                            out->stage("model.gguf", [&source](HANDLE target) {
+                                std::vector<char> buffer(1 << 20);
+                                for (;;)
+                                {
+                                    DWORD got = 0;
+                                    if (!ReadFile(source.h, buffer.data(), static_cast<DWORD>(buffer.size()), &got,
+                                            nullptr))
+                                        throw std::runtime_error("the adapted model cannot be read again (error " +
+                                            std::to_string(GetLastError()) + ")");
+                                    if (got == 0)
+                                        break;
+                                    write_all(target, buffer.data(), got);
+                                }
+                            });
+                        });
+                    }
+                }
+                catch (const std::exception& e)
+                {
+                    // A thread that keeps the identity of its client goes no further.
+                    if (identity_kept)
+                        throw;
+                    model_failed = true;
+                    model_error = e.what();
+                }
+                clear();
+                if (model_failed)
+                {
+                    bool other_model = false;
+                    as_client(pipe, [&] { other_model = out->holds("model.gguf"); });
+                    if (other_model)
+                        throw std::runtime_error("the adapted model cannot be written (" + model_error + "), and the "
+                            "folder " + folder + " holds the model.gguf of another export, which would stay beside "
+                            "these parameters: nothing is exported; choose another folder");
+                }
+            }
+            as_client(pipe, [&] { left = out->commit(); });
+        }
+        catch (...)
+        {
+            clear();
+            throw;
+        }
+        clear();
+        // The export is done: a journal that cannot take its line leaves it done.
+        try
+        {
+            if (!left.empty())
+                log_error("master: the former files of the export stay in " + folder + " under " + left);
+        }
+        catch (...)
+        {
+        }
+        if (model_failed)
+            throw std::runtime_error("parameters.bin and report.json are exported in " + folder + ", without the "
+                "adapted model: " + model_error);
     }
 
     json training_service::role_request(const std::string& type, const json& request, HANDLE pipe)
@@ -2320,9 +2995,18 @@ namespace
         {
             const std::string folder = o.text("folder", 1024);
             o.done();
+            // One export at a time: the model of a session of adapters takes its file in the data folder.
+            std::unique_lock<std::mutex> exporting(export_m_, std::try_to_lock);
+            if (!exporting.owns_lock())
+                throw std::runtime_error("an export is under way");
             std::string parameters, report;
             h->export_bytes(parameters, report);
-            write_export_as_client(pipe, folder, parameters, report);
+            // A session of adapters, whose report names the model it adapted, gives that model merged too.
+            const bool merges = json::parse_or_null(report)["base_model"].is_object();
+            write_export_as_client(pipe, folder, parameters, report, merges, export_staging_file(),
+                [h](const std::string& path, const std::function<void(const std::string&, unsigned long long)>& check) {
+                    return h->export_merged_model(path, check);
+                });
             log_info("master: final model and report exported");
             reply["ok"] = true;
         }
@@ -2375,15 +3059,21 @@ namespace
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         log_file::instance().open(join_path(folder_, "service.log"));
         log_info(std::string("Albireo-Training ") + ALBIREO_TRAINING_VERSION + " starts");
+        // A merged model an export left when the service ended meanwhile.
+        remove_file(export_staging_file());
+        remove_file(export_staging_file() + ".part");
         // The version of the Albireo of this computer, which an update may need, from its entry of the installed
         // programs.
-        updater_.reset(new training_updater(ALBIREO_TRAINING_DISTRIBUTION_URL, join_path(folder_, "updates"), [] {
+        updater_.reset(new training_updater(ALBIREO_TRAINING_DISTRIBUTION_URL, join_path(folder_, "updates"),
+            join_path(folder_, "updates-newest.json"), [] {
             wchar_t v[64] = {};
             DWORD bytes = sizeof(v);
             return RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Albireo",
                 L"DisplayVersion", RRF_RT_REG_SZ, nullptr, v, &bytes) == ERROR_SUCCESS ? narrow(v) : std::string();
         }));
         auto next_update_check = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+        std::string last_update_error;
+        std::string last_install_error;
         std::string error;
         job_.reset(new win::job());
         desktop_.reset(new win::worker_desktop());
@@ -2508,7 +3198,23 @@ namespace
             }
             json s = json::object();
             s["version"] = ALBIREO_TRAINING_VERSION;
-            s["update"] = updater_->status();
+            const json update = updater_->status();
+            // What went wrong with the updates, logged once each time it changes.
+            const std::string update_error = update["error"].as_string();
+            if (update_error != last_update_error)
+            {
+                if (!update_error.empty())
+                    log_error("update: " + update_error);
+                last_update_error = update_error;
+            }
+            const std::string install_error = update["install_error"].as_string();
+            if (install_error != last_install_error)
+            {
+                if (!install_error.empty())
+                    log_error("update: " + install_error);
+                last_install_error = install_error;
+            }
+            s["update"] = update;
             s["enabled"] = applied.enabled;
             s["confined"] = confined;
             s["compute"] = d.compute;
@@ -2550,6 +3256,7 @@ namespace
             {
                 std::lock_guard<std::mutex> lock(m_);
                 s["roles"] = roles_;
+                s["albireo_models"] = albireo_models_;
                 s["relay"] = relay_status_;
                 s["policy"] = settings_.policy.to_json();
                 status_ = s;
@@ -2688,12 +3395,13 @@ namespace
         elevated = administrator_account = false;
         if (!ImpersonateNamedPipeClient(pipe)) return;
         HANDLE token = nullptr;
-        if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
+        PSID admins = nullptr;
+        try
         {
             SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
-            PSID admins = nullptr;
-            if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0,
-                    &admins))
+            if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
+                    AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0,
+                        0, 0, &admins))
             {
                 BOOL member = FALSE;
                 if (CheckTokenMembership(token, admins, &member) && member)
@@ -2708,11 +3416,24 @@ namespace
                         if (EqualSid(groups->Groups[i].Sid, admins))
                             administrator_account = true;
                 }
-                FreeSid(admins);
             }
-            CloseHandle(token);
         }
-        RevertToSelf();
+        catch (...)
+        {
+            // A buffer the system refused: no right is told.
+            elevated = administrator_account = false;
+        }
+        if (admins)
+            FreeSid(admins);
+        if (token)
+            CloseHandle(token);
+        if (!RevertToSelf())
+        {
+            // The thread keeps the identity of the client: no right is told, and its connection ends.
+            identity_kept = true;
+            elevated = administrator_account = false;
+            return;
+        }
         administrator_account = administrator_account || elevated;
     }
 
@@ -2762,6 +3483,8 @@ namespace
                 // The identity of the client is the one of the message just read.
                 client_rights rights;
                 client_rights_of(pipe, rights.elevated, rights.administrator_account);
+                if (identity_kept)
+                    throw std::runtime_error("the service could not take its own identity back: the connection ends");
                 reply = answer(parse_canonical(frame, 1 << 16, 6, 512), rights, pipe);
             }
             catch (const waiting_for_relay& e)
@@ -2777,6 +3500,12 @@ namespace
                 reply["error"] = e.what();
             }
             if (!ch.send(reply.dump())) break;
+            // A thread that kept the identity of its client serves nothing more: its connection ends with it.
+            if (identity_kept)
+            {
+                log_error("pipe of the window: the service could not take its own identity back; the connection ends");
+                break;
+            }
         }
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
@@ -2795,16 +3524,6 @@ namespace
             if (s.contains("policy"))
                 s["policy"] = policy_seen_by_accounts(s["policy"]);
             return s;
-        }
-        if (type == "distillation_models")
-        {
-            // What the web application of Albireo shows to every user: an administrator reads it without elevation.
-            if (!rights.administrator_account)
-                throw schema_error("this request needs the account of an administrator");
-            strict_object o(request, "request", 1);
-            o.choice("type", {"distillation_models"});
-            o.done();
-            return distillation_models();
         }
         if (!rights.elevated)
             throw schema_error("this request needs the rights of an administrator");
@@ -2917,23 +3636,19 @@ namespace
         {
             reply = selftest();
         }
-        else if (type == "update_check" || type == "update_apply")
+        else if (type == "update_apply")
         {
-            // A check of the feed at once, or the installation of the update it staged.
-            strict_object o(request, "request", 1);
-            o.choice("type", {type});
+            // The installation of the update staged, the version the administrator confirmed.
+            strict_object o(request, "request", 2);
+            o.choice("type", {"update_apply"});
+            const std::string version = o.token("version", 32, ".");
             o.done();
             if (!updater_)
                 throw std::runtime_error("the updates are not read yet");
-            if (type == "update_check")
-                updater_->check_async();
-            else
-            {
-                std::string why;
-                if (!updater_->apply(why))
-                    throw std::runtime_error(why);
-                log_info("update: the installer of the update starts");
-            }
+            std::string why;
+            if (!updater_->apply(version, why))
+                throw std::runtime_error(why);
+            log_info("update: the installer of version " + version + " starts");
             reply["ok"] = true;
         }
         else if (type == "uninstall")

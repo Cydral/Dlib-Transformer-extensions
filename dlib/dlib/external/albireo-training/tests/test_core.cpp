@@ -589,18 +589,24 @@ namespace
     void test_feed(const std::string& work)
     {
         const key_pair publisher = key_pair::generate(), other = key_pair::generate();
-        auto feed_text = [](const std::string& version, const std::string& file, const std::string& extra) {
+        const std::string until = std::to_string(now_unix() + 86400);
+        auto feed_text = [&until](const std::string& version, const std::string& file, const std::string& extra) {
             return "{\"channels\":{\"stable\":{" + extra + "\"installer\":{\"file\":\"" + file +
                    "\",\"sha256\":\"" + std::string(64, 'a') + "\",\"size\":12},\"integration\":1,"
                    "\"notes\":{\"en\":\"Fixes\",\"fr\":\"Corrections\"},\"version\":\"" + version +
-                   "\"}},\"product\":\"albireo-training\"}";
+                   "\"}},\"expires\":" + until + ",\"product\":\"albireo-training\"}";
         };
         const std::string body = feed_text("0.2.0", "albireo-training-setup-0.2.0.exe", "\"min_albireo\":\"1.0.30\",");
         std::string err;
         const std::string sig = sign_data(body, publisher.private_pem(), err);
         feed_entry e;
         check(read_feed(body, sig, publisher.public_pem(), e, err) && e.version == "0.2.0" && e.size == 12 &&
-              e.notes["fr"].as_string() == "Corrections", "a signed feed is read");
+              e.notes["fr"].as_string() == "Corrections" && std::to_string(e.expires) == until,
+            "a signed feed is read, with the time it holds until");
+        std::string timeless = body;
+        timeless.erase(timeless.find(",\"expires\""), std::string(",\"expires\":").size() + until.size());
+        check(!read_feed(timeless, sign_data(timeless, publisher.private_pem(), err), publisher.public_pem(), e,
+            err), "a feed that does not say until when it holds is refused");
         std::string changed = body;
         changed[changed.find("0.2.0")] = '9';
         check(!read_feed(changed, sig, publisher.public_pem(), e, err), "a changed feed is refused");

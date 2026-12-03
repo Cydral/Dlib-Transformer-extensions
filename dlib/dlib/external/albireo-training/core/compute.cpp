@@ -226,7 +226,8 @@ namespace training
         json head = json::object();
         head["type"] = "tokenizer";
         head["kind"] = kind;
-        if (kind == "bpe")
+        // A tokenizer of the session, or the path of the container of a session of adapters.
+        if (kind == "bpe" || kind == "model")
         {
             head["bytes"] = static_cast<long long>(serialized.size());
             client.request(head, split_data(serialized.data(), serialized.size()));

@@ -63,11 +63,11 @@ def program_with_version(version):
 
 
 SITE_SCRIPT = r"""#!/usr/bin/env bash
-# Plays the chain of the website: records the command and the folder it runs in, asks a word on
-# the terminal before it publishes, then copies the files of releases/files, as they lie there,
-# into the hosting.
+# Plays the chain of the website: records the command, its arguments and the folder it runs in,
+# asks a word on the terminal before it publishes, then copies the files of releases/files, as they
+# lie there, into the hosting, which keeps no other file.
 set -eu
-printf '%s %s\n' "$1" "$PWD" >> calls.log
+printf '%s %s\n' "$*" "$PWD" >> calls.log
 if [ -f "fail-$1" ]; then exit 3; fi
 if [ "$1" = publish ]; then
   IFS= read -r word || word=""
@@ -379,7 +379,8 @@ def main():
         check(code == 0 and called() == [], "the files are written without the chain: %s" % out)
         check(sorted(os.listdir(dist)) == ["albireo-training-setup-%s.exe" % version, "feed.json", "feed.json.sig"],
               "the folder holds the three files, the earlier installer gone: %s" % sorted(os.listdir(dist)))
-        check("(cd %s && tools/site.sh publish) && " % real_site in out and "--check --site %s" % real_site in out,
+        check("(cd %s && tools/site.sh publish --prune) && " % real_site in out and
+              "--check --site %s" % real_site in out,
               "the commands that end the publication are given: %s" % out)
         code, out = run(check_alone[:-1] + ["0"])
         check(code == 1 and "does not serve the feed" in out, "files that the chain has not published are not online")
@@ -391,7 +392,7 @@ def main():
         code, out = run(common, terminal="word-of-the-terminal\n")
         check(code == 0 and "the website serves version %s" % version in out, "the publication ends well: %s" % out)
         check("first version on the website" not in out, "a feed in place is no first version")
-        check(called() == ["status " + real_site, "publish " + real_site, "asked word-of-the-terminal"],
+        check(called() == ["status " + real_site, "publish --prune " + real_site, "asked word-of-the-terminal"],
               "the chain runs status, then publish, in its folder, the terminal its own: %s" % called())
         check("website: publishing" in out, "the chain writes on the terminal of the publisher")
         check("word-of-the-terminal" not in out, "the program shows nothing of what the chain is told")
@@ -421,13 +422,22 @@ def main():
         check(("HEAD", "/files/albireo-training/dist/" + name, "Albireo-Training/%s" % version) in hosting.seen,
               "the size the hosting announces is asked before the installer")
 
-        # The same version published again renews the feed, with a new signature.
+        # The same version published again for less time than the feed in place is refused, the installed copies
+        # refusing such a feed as a replay; for longer, it renews the feed, with a new signature.
+        saved_feed = read(os.path.join(dist, "feed.json"))
         saved_sig = read(os.path.join(dist, "feed.json.sig"))
         code, out = run(common + ["--deposit", "--valid-days", "30"])
+        check(code == 1 and "the installed copies would refuse it" in out and
+              read(os.path.join(dist, "feed.json")) == saved_feed and
+              read(os.path.join(dist, "feed.json.sig")) == saved_sig,
+              "the same version for less time leaves the feed in place: %s" % out)
+        renewing = common + ["--valid-days", "400"]
+        before = time.time()
+        code, out = run(renewing + ["--deposit"])
         renewed = json.loads(read(os.path.join(dist, "feed.json")).decode("utf-8"))
-        check(code == 0 and renewed["expires"] <= time.time() + 30 * 86400 + 5 and
+        check(code == 0 and before + 400 * 86400 - 5 <= renewed["expires"] <= time.time() + 400 * 86400 + 5 and
               read(os.path.join(dist, "feed.json.sig")) != saved_sig, "the same version renews its feed: %s" % out)
-        code, out = run(common, terminal="\n")
+        code, out = run(renewing, terminal="\n")
         check(code == 0, "the renewed feed is published: %s" % out)
 
         # The check alone, then against a hosting that serves something else.
@@ -456,14 +466,14 @@ def main():
         # A chain that fails stops the publication, which says how it ends.
         os.remove(calls)
         write(os.path.join(site, "fail-publish"), b"")
-        code, out = run(common)
-        check(code == 1 and "tools/site.sh publish ended with code 3" in out and
+        code, out = run(renewing)
+        check(code == 1 and "tools/site.sh publish --prune ended with code 3" in out and
               "the publication ends, once the cause is removed, with:" in out and "--check" in out,
               "a failure of the chain stops the publication: %s" % out)
         os.remove(os.path.join(site, "fail-publish"))
         os.remove(calls)
         write(os.path.join(site, "fail-status"), b"")
-        code, out = run(common)
+        code, out = run(renewing)
         check(code == 1 and called() == ["status " + real_site], "a failure of status runs no publish: %s" % called())
         os.remove(os.path.join(site, "fail-status"))
 
@@ -475,6 +485,25 @@ def main():
         code, out = run(common)
         check(code == 1 and "already announces 99.0.0" in out, "a later version announced stops the publication")
         write(os.path.join(dist, "feed.json"), saved)
+
+        # A folder of the chain made anew holds no feed: the feed the website serves is the baseline then, and a
+        # website out of reach leaves the folder alone, which the program says.
+        saved_hosted = read(os.path.join(hosted, "feed.json"))
+        later = json.loads(saved_hosted.decode("utf-8"))
+        later["channels"]["stable"]["version"] = "99.0.0"
+        write(os.path.join(hosted, "feed.json"), json.dumps(later).encode("utf-8"))
+        os.remove(os.path.join(dist, "feed.json"))
+        code, out = run(renewing + ["--dry-run"])
+        check(code == 1 and "the website already announces 99.0.0" in out,
+              "a later version the website serves stops the publication: %s" % out)
+        code, out = run(renewing + ["--dry-run"], base="http://127.0.0.1:9/files/albireo-training/dist")
+        check(code == 0 and "the feed the website serves cannot be read" in out and "dry run" in out,
+              "a website out of reach leaves the feed of the folder as the baseline: %s" % out)
+        code, out = run(renewing + ["--deposit"], base="http://127.0.0.1:9/files/albireo-training/dist")
+        check(code == 1 and "holds no feed" in out and not os.path.exists(os.path.join(dist, "feed.json")),
+              "a folder without feed and a website out of reach stop the publication: %s" % out)
+        write(os.path.join(dist, "feed.json"), saved)
+        write(os.path.join(hosted, "feed.json"), saved_hosted)
 
         # The address checked is that of the copies of the component, in the layout the website gives to the
         # files of each product, files/<product>/dist.

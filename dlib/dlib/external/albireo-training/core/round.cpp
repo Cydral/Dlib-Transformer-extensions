@@ -879,6 +879,11 @@ namespace training
             data["largest_mb"] = (largest + (1LL << 20) - 1) >> 20;
             body["data"] = data;
         }
+        if (d.base_model.is_object())
+        {
+            body["base_model"] = d.base_model;
+            body["adapters"] = d.adapters;
+        }
         if (!tokenizer_.empty())
         {
             // The tokenizer each member receives beside the state, named by its SHA-256.
@@ -930,6 +935,8 @@ namespace training
         body["identity"] = named;
         if (!d.terms.empty())
             body["terms"] = d.terms;
+        // The description every student checks, checked here first: a master publishes none they would refuse.
+        check_body("description", body);
         return sign_envelope(new_envelope(session_, "description", epoch_, 1, "*", now_, body), sign_);
     }
 
@@ -1776,9 +1783,13 @@ namespace training
             try
             {
                 const std::string inner = open_for_key(b.second, agree_, session_);
-                const auto m = members_.find(signer_of(inner));
+                const std::string signer = signer_of(inner);
+                const auto m = members_.find(signer);
                 if (m == members_.end())
                 {
+                    // A key the session removed may still have messages on their way, refused as its own.
+                    if (removed_.count(signer))
+                        throw schema_error("message of a key removed from the session");
                     on_subscription(inner);
                     continue;
                 }
@@ -2586,6 +2597,23 @@ namespace training
 
     // ---------------------------------------------------------------------------------------
 
+    namespace
+    {
+        /*
+            The epsilon of the vote of a student whose budget is bounded: what it was given, within what an
+            update of its noise spends, 1 / noise_multiplier, which randomized response of that epsilon spends
+            at every order as the Gaussian of the update does; 1 for an update without noise, which no budget
+            lets go anyway.
+        */
+        double bounded_vote_epsilon(const student_privacy& p)
+        {
+            if (!(p.max_epsilon > 0))
+                return p.vote_epsilon;
+            const double most = p.noise_multiplier > 0 ? 1.0 / p.noise_multiplier : 1.0;
+            return p.vote_epsilon > 0 && std::isfinite(p.vote_epsilon) ? std::min(p.vote_epsilon, most) : most;
+        }
+    }
+
     student_engine::student_engine(relay& r, const std::string& session, const std::string& master_sign_der,
         const std::string& master_agree_der, trainable& model, const session_settings& settings,
         const student_privacy& privacy, unsigned long seed)
@@ -2606,8 +2634,7 @@ namespace training
         // The noise of the updates comes from the seed and from the system, so that two students
         // seeded alike never draw the same noise.
         rnd_.set_seed(std::to_string(seed) + to_hex(random_bytes(16)));
-        if (privacy_.max_epsilon > 0 && !(privacy_.vote_epsilon > 0 && std::isfinite(privacy_.vote_epsilon)))
-            privacy_.vote_epsilon = 1;
+        privacy_.vote_epsilon = bounded_vote_epsilon(privacy_);
         tag_ = to_hex(random_bytes(4));
     }
 
@@ -2750,8 +2777,7 @@ namespace training
                 floor.max_epsilon;
         if (floor.delta > 0 && floor.delta < privacy_.delta)
             privacy_.delta = floor.delta;
-        if (privacy_.max_epsilon > 0 && !(privacy_.vote_epsilon > 0 && std::isfinite(privacy_.vote_epsilon)))
-            privacy_.vote_epsilon = 1;
+        privacy_.vote_epsilon = bounded_vote_epsilon(privacy_);
         // The next sending checkpoints the stricter privacy.
         if (privacy_.noise_multiplier != before.noise_multiplier || privacy_.max_epsilon != before.max_epsilon ||
             privacy_.delta != before.delta || privacy_.vote_epsilon != before.vote_epsilon)
@@ -3278,14 +3304,12 @@ namespace training
             }
             if (exhausted_)
                 return;
-            // What this round releases must fit the budget: the update, the answer on the clipping norm
-            // when the session moves it, and, on local documents, the vote of its evaluation.
+            // What this round releases must fit the budget: the update and, on local documents, the vote of its
+            // evaluation; a student whose budget is bounded gives no answer on the clipping norm.
             if (privacy_.local_data && privacy_.max_epsilon > 0)
             {
                 dlib::privacy_accountant next = spent_;
                 next.add_gaussian(privacy_.noise_multiplier);
-                if (settings_.clip_quantile > 0)
-                    next.add_gaussian(settings_.clip_noise);
                 if (!settings_.consolidation.step_multipliers.empty())
                     next.add_pure(privacy_.vote_epsilon);
                 if (next.epsilon(privacy_.delta) > privacy_.max_epsilon)
@@ -3323,9 +3347,12 @@ namespace training
                 /*
                     What this update says of the norm of the session, so that the master can move it: one
                     when it stayed under the norm, nothing else, noised on the documents of this computer
-                    and counted in what this student spends.
+                    and counted in what this student spends. A student whose budget is bounded spends it on
+                    its updates and its votes alone: an answer noised as the session asks would cost it more
+                    than an update does, and the master moves the norm with the answers of the others.
                 */
-                const bool answers_on_the_norm = settings_.clip_quantile > 0;
+                const bool answers_on_the_norm = settings_.clip_quantile > 0 &&
+                    !(privacy_.local_data && privacy_.max_epsilon > 0);
                 double under = 0;
                 if (answers_on_the_norm)
                 {

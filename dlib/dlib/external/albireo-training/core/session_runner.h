@@ -46,9 +46,11 @@ namespace training
                 model built anew.
         !*/
     public:
+        // adapters: the plan of a session of adapters, whose container the feed names; null for an architecture.
         worker_trainable(worker_client& client, const std::atomic<unsigned long>& generation,
             std::function<void(worker_client&)> feed, const std::string& architecture_id,
-            const training_options& options, std::function<unsigned long()> revision = nullptr);
+            const training_options& options, std::function<unsigned long()> revision = nullptr,
+            std::shared_ptr<const adapter_settings> adapters = nullptr);
 
         // Loads the model on the worker of the current generation if it does not hold it yet.
         void ensure();
@@ -70,6 +72,7 @@ namespace training
         std::string architecture_;
         training_options options_;
         std::function<unsigned long()> revision_;
+        std::shared_ptr<const adapter_settings> adapters_;
         std::unique_ptr<remote_trainable> remote_;
         unsigned long loaded_ = 0, fed_ = 0;
         dlib::parameter_layout layout_;
@@ -84,6 +87,8 @@ namespace training
         session_settings settings;
         student_privacy privacy;
         std::string architecture;
+        // The plan of a session of adapters (architecture "adapters"), null otherwise.
+        std::shared_ptr<const adapter_settings> adapters;
         training_options training;
         subscription_offer offer;
         unsigned long seed = 1;

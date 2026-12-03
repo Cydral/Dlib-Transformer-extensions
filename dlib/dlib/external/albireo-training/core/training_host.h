@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../../albireo/common/json.h"
+#include "adapters.h"
 #include "checkpoint_store.h"
 #include "compute.h"
 #include "http_relay.h"
@@ -131,6 +132,16 @@ namespace training
         // The layout and the initial parameters of an architecture, drawn from a seed, for a master.
         std::function<void(const std::string& architecture, unsigned long seed, dlib::parameter_layout& layout,
             std::vector<float>& parameters)> initial_model;
+        /*
+            The models of the Albireo of this computer that a session of adapters fine-tunes: the path of
+            the container of the model of an identifier among those Albireo installed, for a master
+            (base_model_path, which throws std::runtime_error with the reason otherwise), and the path of
+            the container of these bytes, found by their SHA-256 in hexadecimal and their size, or "", for
+            a student (find_base_model, which throws std::runtime_error when Albireo does not answer).
+            Absent where Albireo is not.
+        */
+        std::function<std::string(const std::string& id)> base_model_path;
+        std::function<std::string(const std::string& digest, long long bytes)> find_base_model;
         // The worker that computes the model of the student, and the generation of the worker of the moment.
         worker_client* worker = nullptr;
         const std::atomic<unsigned long>* generation = nullptr;
@@ -198,6 +209,15 @@ namespace training
         */
         std::string objective = "foundation";
         std::string start_from;
+        /*
+            A session of adapters, of the objective "fine_tuning": the identifier of a model the Albireo of
+            this computer installed, whose container the session leaves as it is while its students train
+            the adapters of its projections under the plan given, from the model as the container holds
+            it. The architecture is then that of the container, and the session takes up no export. Empty
+            for a session of an architecture of the component.
+        */
+        std::string base_model;
+        adapter_settings adapters;
         /*
             The clipping norm of the session follows the updates of its students: each says whether its
             update stayed under the norm, and the master moves the norm towards the median of what they
@@ -293,6 +313,20 @@ namespace training
         void dissolve();
         // The final state of an ended session and its report: parameters.bin, report.json.
         void export_bytes(std::string& parameters, std::string& report);
+        /*
+            ensures
+                - For an ended session of adapters, writes at path a copy of the container of its model whose
+                  weights carry the adapters of its final state, which Albireo imports as any model, and
+                  returns true; returns false for a session of another kind.
+                - source_check, when given, is called with the path of the container and a bound of the bytes
+                  of the merged copy (merged_model_bound), before the container is read whole: the service
+                  checks there that the client of the export may read it itself and has the room of the copy.
+            throws
+                - std::runtime_error when the container of the model is no longer the one the session took up,
+                  and what source_check throws.
+        */
+        bool export_merged_model(const std::string& path,
+            const std::function<void(const std::string&, unsigned long long)>& source_check = nullptr);
         // Writes them in folder.
         void export_model(const std::string& folder);
         // Purges the session of the master once it ended and its end reached the relay (waiting_for_relay
@@ -364,6 +398,9 @@ namespace training
         void publish_master();
         void start_student(bool resume);
         dlib::parameter_layout layout_of(const std::string& architecture);
+        // The layout of the adapters of a subscription of adapters (its record), as the description of its session
+        // gives it.
+        dlib::parameter_layout adapter_layout_of(const json& subscription);
         // Purges the subscription whose end the record holds, outside the lock; false when there is none to purge.
         bool finish_student();
         void close_master();
@@ -378,6 +415,9 @@ namespace training
         std::unique_ptr<master_runner> master_runner_;
         std::unique_ptr<student_runner> student_runner_;
         std::map<std::string, dlib::parameter_layout> layouts_;   // by architecture, under m_
+        // The containers of models of Albireo checked whole at a join, by path: digest, bytes and time of writing,
+        // under m_.
+        std::map<std::string, json> checked_models_;
         // The corpus of the subscription, whose inventories and feeds take turns under a lock of its own: the
         // host never waits for it under m_.
         std::shared_ptr<student_corpus> corpus_;

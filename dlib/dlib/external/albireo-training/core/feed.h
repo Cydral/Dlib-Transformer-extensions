@@ -18,8 +18,9 @@
                                                "size": 1234567, "sha256": "<64 hex>"},
                                  "min_albireo": "1.0.30", "integration": 1,
                                  "notes": {"en": "...", "fr": "..."}}}}
-    A feed is read only once its signature verifies; the installer it names is a plain file name of
-    the folder of the feed, checked against its size and its SHA-256 right before it starts. The
+    A feed is read only once its signature verifies and while the time it gives ("expires") has not
+    passed; the installer it names is a plain file name of the folder of the feed, checked against its
+    size and its SHA-256 right before it starts. The
     feed is written and signed by tools/publish_training.py; the website shows its version, its
     date, its notes and the minimal version of Albireo on its pages.
 */
@@ -42,13 +43,14 @@ namespace training
         std::string min_albireo;   // "" when any version of Albireo serves
         long long integration = 1; // level of the interface of Albireo the component needs
         json notes;                // texts by language code
+        long long expires = 0;     // the time the feed holds until, in seconds since 1970
     };
 
     /*!
         ensures
             - Returns true, with out filled, when signature verifies body with public_pem and body
-              describes the stable channel within its schema, and has not expired when it gives the
-              time it expires at ("expires", seconds since 1970); false with error otherwise.
+              describes the stable channel within its schema, with the time it expires at ("expires",
+              seconds since 1970), which has not passed; false with error otherwise.
     !*/
     bool read_feed(const std::string& body, const std::string& signature_base64, const std::string& public_pem,
         feed_entry& out, std::string& error);

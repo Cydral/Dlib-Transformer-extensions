@@ -17,9 +17,9 @@ namespace training
 {
     worker_trainable::worker_trainable(worker_client& client, const std::atomic<unsigned long>& generation,
         std::function<void(worker_client&)> feed, const std::string& architecture_id, const training_options& options,
-        std::function<unsigned long()> revision)
+        std::function<unsigned long()> revision, std::shared_ptr<const adapter_settings> adapters)
         : client_(client), generation_(generation), feed_(std::move(feed)), architecture_(architecture_id),
-          options_(options), revision_(std::move(revision))
+          options_(options), revision_(std::move(revision)), adapters_(std::move(adapters))
     {
     }
 
@@ -35,7 +35,8 @@ namespace training
         remote_.reset();
         primed_ = false;
         feed_(client_);
-        std::unique_ptr<remote_trainable> fresh(new remote_trainable(client_, architecture_, options_));
+        std::unique_ptr<remote_trainable> fresh(adapters_ ? new remote_trainable(client_, *adapters_, options_) :
+            new remote_trainable(client_, architecture_, options_));
         // The engine keeps the layout of the first model: every later one has to match it.
         if (built_ && fresh->layout() != layout_)
             throw worker_failure("the worker built another layout than before");
@@ -103,7 +104,8 @@ namespace training
     student_runner::student_runner(relay& r, worker_client& client, const std::atomic<unsigned long>& generation,
         std::function<void(worker_client&)> feed, const student_session& session, std::function<long long()> clock)
         : relay_(r), client_(client), session_(session), clock_(std::move(clock)),
-          model_(client, generation, std::move(feed), session.architecture, session.training, session.corpus_revision)
+          model_(client, generation, std::move(feed), session.architecture, session.training, session.corpus_revision,
+              session.adapters)
     {
     }
 

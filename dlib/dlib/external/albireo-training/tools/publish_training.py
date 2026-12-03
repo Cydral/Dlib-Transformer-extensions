@@ -34,18 +34,26 @@ albireo-training-setup-<version>.exe, and the installers of the other versions l
 (tools/make_feed.py) names the installer beside it, with its size and its SHA-256, the first
 version of Albireo the component needs, the day of the publication and the time until which the
 installed copies take it (--valid-days, 365 by default: publishing the same version again renews
-it).  The program writes it with LF ends of line, signs it with albireo-sign, checks the signature
-with the public key of the sources, which the programs embed, and puts the installer, then the
-signature and the feed in place of the former ones.  A failure before that leaves the folder as it
-is, and the files being written bear names that start with a dot, which the chain does not publish.
+it, and a feed taken for less time than the one in place is refused, since the installed copies
+would refuse it as the replay of a former feed; a version is withdrawn by publishing a later one,
+never an earlier one).  The feed in place is that of the folder of the publication and the one the
+website serves, which the program reads first; a website that cannot be read leaves the feed of the
+folder alone, which the program says, and stops a publication whose folder holds no feed, a dry run
+excepted.  The program writes the feed with LF ends of line, signs it
+with albireo-sign, checks the signature with the public key of the sources, which the programs
+embed, and puts the installer, then the signature and the feed in place of the former ones.  A
+failure before that leaves the folder as it is, and the files being written bear names that start
+with a dot, which the chain does not publish.
 
 The website alone carries the files to its hosting.  The program runs tools/site.sh status and
-tools/site.sh publish from <site>, on the terminal of the publisher, where the chain may ask for
-what it needs, and stops when one of the two ends with an error.  The program opens no session
-with the hosting, and it neither reads, keeps nor passes on anything of its access.  --deposit
-stops once the three files are written: the chain of the website publishes them when the publisher
-runs it (tools/site.sh publish from <site>), with the files of another product for instance, and
---check then ends the publication.
+tools/site.sh publish --prune from <site>, on the terminal of the publisher, where the chain may ask
+for what it needs, and stops when one of the two ends with an error: the publication removes from
+the hosting, in the same session, the installers that no feed names any more, those of the former
+versions of every product, and nothing else.  The program opens no session with the hosting, and it
+neither reads, keeps nor passes on anything of its access.  --deposit stops once the three files are
+written: the chain of the website publishes them when the publisher runs it (tools/site.sh publish
+--prune from <site>), with the files of another product for instance, and --check then ends the
+publication.
 
 The installer is published only when it embeds the public key of the sources: the build writes the SHA-256 of
 the key it embedded beside the programs (albireo-training-feed-key.sha256, "none" without key), its lines ended by
@@ -177,13 +185,20 @@ def remove_quietly(path):
         pass
 
 
-def published_version(feed_path):
-    """The version the feed at feed_path announces, or None when there is no readable feed."""
+def published_feed(feed_path):
+    """The version the feed at feed_path announces and the time until which the copies take it, or (None, None)
+    when there is no readable feed."""
     try:
         with open(feed_path, encoding="utf-8") as f:
-            return json.load(f)["channels"]["stable"]["version"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+            feed = json.load(f)
+        return feed["channels"]["stable"]["version"], int(feed.get("expires", 0))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, None
+
+
+def published_version(feed_path):
+    """The version the feed at feed_path announces, or None when there is no readable feed."""
+    return published_feed(feed_path)[0]
 
 
 def check_installer_key(installer):
@@ -207,11 +222,44 @@ def check_installer_key(installer):
                            "build it again")
 
 
-def check_newer(feed_path, version):
-    """Raises RuntimeError when the feed at feed_path already announces a later version."""
-    published = published_version(feed_path)
-    if published is not None and compare(version, published) < 0:
-        raise RuntimeError("the feed already announces %s, later than %s" % (published, version))
+def check_against(published, until, version, expires, where):
+    """Raises RuntimeError when the feed of where announces a later version than version, or the same version taken
+    longer than expires: the installed copies refuse such a feed as the replay of a former one, the one they read
+    last staying theirs.  A version is withdrawn by publishing a later one."""
+    if published is None:
+        return
+    if compare(version, published) < 0:
+        raise RuntimeError("%s already announces %s, later than %s: a version is withdrawn by publishing a later one" %
+                           (where, published, version))
+    if compare(version, published) == 0 and expires < until:
+        raise RuntimeError("%s announces %s until %s already, later than the %s this publication gives: the "
+                           "installed copies would refuse it; give --valid-days enough days, or publish a later "
+                           "version" % (where, version, time.strftime("%Y-%m-%d", time.gmtime(until)),
+                                        time.strftime("%Y-%m-%d", time.gmtime(expires))))
+
+
+def check_newer(feed_path, version, expires):
+    """check_against() for the feed of the folder of the publication."""
+    published, until = published_feed(feed_path)
+    check_against(published, until, version, expires, "the feed")
+
+
+def served_feed(agent):
+    """The version of the feed the website serves and the time until which the copies take it, (None, None) when
+    the website serves no feed (HTTP 404); raises RuntimeError when it cannot be read otherwise."""
+    try:
+        data = fetch(published_address() + "/feed.json", make_feed.FEED_BYTES, agent)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, None
+        raise RuntimeError("the feed the website serves cannot be read (HTTP %d)" % e.code)
+    except (OSError, http.client.HTTPException) as e:
+        raise RuntimeError("the feed the website serves cannot be read (%s)" % e)
+    try:
+        feed = json.loads(data.decode("utf-8"))
+        return feed["channels"]["stable"]["version"], int(feed.get("expires", 0))
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError):
+        raise RuntimeError("the website serves a feed that cannot be read")
 
 
 def write_release(installer, dist, name, sha, feed, signer, key):
@@ -322,15 +370,16 @@ def check_site(site):
     return site, os.path.join(site, *PUBLICATION)
 
 
-def site_chain(site, command):
-    """Runs tools/site.sh command from the folder of the website, on the terminal of the publisher:
-    nothing of it is read here, and the chain asks what it needs there.  Raises RuntimeError when
-    it ends with an error."""
+def site_chain(site, *command):
+    """Runs tools/site.sh with command from the folder of the website, on the terminal of the
+    publisher: nothing of it is read here, and the chain asks what it needs there.  Raises
+    RuntimeError when it ends with an error."""
+    named = " ".join(command)
     print()
-    print("== website: tools/site.sh %s (in %s)" % (command, site))
-    code = subprocess.run(["bash", "tools/site.sh", command], cwd=site).returncode
+    print("== website: tools/site.sh %s (in %s)" % (named, site))
+    code = subprocess.run(["bash", "tools/site.sh"] + list(command), cwd=site).returncode
     if code != 0:
-        raise RuntimeError("tools/site.sh %s ended with code %d: nothing more is published" % (command, code))
+        raise RuntimeError("tools/site.sh %s ended with code %d: nothing more is published" % (named, code))
 
 
 def published_address():
@@ -493,8 +542,25 @@ def main():
         size = os.path.getsize(a.installer)
         sha = make_feed.sha256_of(a.installer)
         feed = make_feed.make_feed(version, a.installer, notes, size, sha, a.valid_days)
-        check_newer(feed_path, version)
-        first = published_version(feed_path) is None
+        check_newer(feed_path, version, feed["expires"])
+        # The feed the website serves is the other baseline, which a folder of the chain made anew does not hold: a
+        # publication without either has nothing to compare with, and only a dry run goes on.
+        local = published_version(feed_path)
+        answered = True
+        try:
+            served, until = served_feed("Albireo-Training/%s" % version)
+        except RuntimeError as e:
+            served, until, answered = None, None, False
+            if local is None and not a.dry_run:
+                raise RuntimeError("%s, and the folder of the publication holds no feed: nothing tells which feed the "
+                                   "installed copies hold; publish once the website answers" % e)
+            if local is None:
+                print("note: %s, and the folder of the publication holds no feed: nothing is compared, and a "
+                      "publication would stop here" % e)
+            else:
+                print("note: %s; the feed of the folder alone is the baseline" % e)
+        check_against(served, until, version, feed["expires"], "the website")
+        first = local is None and served is None and answered
         stable = feed["channels"]["stable"]
         print("version %s of %s, installer of %d bytes, SHA-256 %s" % (version, stable["date"], size, sha))
         print("Albireo %s at least, interface of level %d; the copies take the feed for %d days" %
@@ -504,7 +570,7 @@ def main():
             print("first version on the website: its publication turns the announcement of the website into the page "
                   "of the product")
         print("chain of the website, %s: %s" % (site, "left to the publisher (--deposit)" if a.deposit else
-                                                "tools/site.sh status, then tools/site.sh publish"))
+                                                "tools/site.sh status, then tools/site.sh publish --prune"))
         if a.dry_run:
             print("dry run: nothing written, nothing published")
             return 0
@@ -523,14 +589,14 @@ def main():
     if site != os.path.realpath(os.path.expanduser(SITE)):
         check += " --site %s" % shlex.quote(site)
     # What remains to run once the files of the folder are written, after --deposit or a step that fails.
-    remaining = "(cd %s && tools/site.sh publish) && %s" % (shlex.quote(site), check)
+    remaining = "(cd %s && tools/site.sh publish --prune) && %s" % (shlex.quote(site), check)
     if a.deposit:
         print("the chain of the website publishes these files when it is run; the publication ends with: %s" %
               remaining)
         return 0
     try:
         site_chain(site, "status")
-        site_chain(site, "publish")
+        site_chain(site, "publish", "--prune")
         remaining = check
         print()
         check_online(dist, a.wait)

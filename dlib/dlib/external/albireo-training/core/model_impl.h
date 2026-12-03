@@ -41,6 +41,14 @@ namespace training
                 std::vector<dlib::matrix<unsigned long, 0, 1>> y;
                 dlib::build_causal_lm_dataset(documents, window, window, 0, 0, true, x, y);
                 dlib::split_training_dataset(x, y, o.held_out, o.seed, train_x_, train_y_, eval_x_, eval_y_);
+                // A small corpus keeps one window to evaluate on, as soon as it gives two.
+                if (eval_x_.empty() && train_x_.size() >= 2)
+                {
+                    eval_x_.push_back(std::move(train_x_.back()));
+                    eval_y_.push_back(std::move(train_y_.back()));
+                    train_x_.pop_back();
+                    train_y_.pop_back();
+                }
                 if (train_x_.empty() || eval_x_.empty())
                     throw std::invalid_argument("make_trainable: a corpus too short for one window to train on and "
                         "one to evaluate");

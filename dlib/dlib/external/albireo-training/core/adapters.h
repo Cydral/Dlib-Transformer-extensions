@@ -24,9 +24,8 @@
     on the tokens it was built on and no tokenizer of a session is published for it.
 
     The export of a master writes, beside the parameters of the adapters, a copy of the container
-    with every adapter merged into the weight it adapts, which Albireo imports as any other model.
-    The adapters of an export open a session of their own, which goes on training them on the
-    container they were trained for.
+    with every adapter merged into the weight it adapts, which Albireo imports as any other model:
+    a later session of adapters starts from that model as a container of its own.
 */
 
 namespace albireo
@@ -63,6 +62,35 @@ namespace training
     // Whether the container at path is the one named, its digest and its size both.
     bool base_model_matches(const std::string& path, const base_model& named);
 
+    // The time the file at path was last written, in the finest unit of the system (100 ns on Windows, 1 ns
+    // elsewhere), or -1 when it cannot be read, which tells nothing: with its size, what tells that a container
+    // checked whole is still the one checked.
+    long long base_model_written(const std::string& path);
+
+    // A bound of the bytes the merged copy of the container at path takes under settings (write_merged_model),
+    // every projection the plan may adapt counted as merged; throws std::invalid_argument when the file is not a
+    // container or settings are out of their bounds.
+    unsigned long long merged_model_bound(const std::string& path, const adapter_settings& settings);
+
+    class container_hold
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The container of a model held against writers while it is read, from its check to
+                its merge: on Windows, a handle that shares reading alone, so that the bytes merged
+                are those checked; nothing elsewhere. The constructor throws std::runtime_error when
+                the file is being written or cannot be opened.
+        !*/
+    public:
+        explicit container_hold(const std::string& path);
+        ~container_hold();
+        container_hold(const container_hold&) = delete;
+        container_hold& operator=(const container_hold&) = delete;
+
+    private:
+        void* handle_ = nullptr;
+    };
+
     /*!
         ensures
             - Gives the layout of the adapters of the container at path under settings, and the
@@ -91,7 +119,8 @@ namespace training
     /*!
         ensures
             - Writes at path_out a copy of the container at base_path whose adapted weights carry the
-              adapters of parameters, in the precision the container stores them in.
+              adapters of parameters, in the precision of the container when it stores them as
+              floating-point numbers, in Q8_0 when it stores them quantized.
             - Throws std::invalid_argument as initial_adapters does, and when parameters does not hold
               the adapters of the container under settings.
     !*/

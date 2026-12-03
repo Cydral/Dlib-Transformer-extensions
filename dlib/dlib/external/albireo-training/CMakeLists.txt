@@ -276,7 +276,8 @@ if (WIN32)
    endif()
    if (MSVC)
       # The manifests are resources of the programs; the libraries they import come from System32 only.
-      foreach (t albireo-training-service albireo-training albireo-training-setup)
+      foreach (t albireo-training-service albireo-training-worker albireo-training-collector albireo-training
+            albireo-training-setup)
          target_link_options(${t} PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0x800)
       endforeach()
    elseif (MINGW)

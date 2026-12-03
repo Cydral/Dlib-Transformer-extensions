@@ -562,6 +562,10 @@ namespace training
         double tokens_per_second = 0;
         master_rules rules;
         std::string terms;
+        // A session of adapters (architecture "adapters"): the container it fine-tunes, by the digest of its bytes,
+        // and the plan of its adapters (core/adapters.h); null otherwise.
+        json base_model;
+        json adapters;
     };
 
     struct student_privacy
@@ -573,13 +577,18 @@ namespace training
                 norm of the session and receives a Gaussian noise of noise_multiplier times that
                 norm, the vote of an evaluation is randomized with vote_epsilon when max_epsilon
                 bounds the session, and the student stops contributing before its spending, in
-                (epsilon, delta), would exceed max_epsilon (0: no bound). On the data of its
-                master, updates are clipped and the losses and the curvature are sent as well:
-                they tell nothing of the computer.
+                (epsilon, delta), would exceed max_epsilon (0: no bound). A vote spends at most
+                what an update spends: vote_epsilon is 1 / noise_multiplier at most, which it is
+                when left at 0, randomized response of that epsilon spending alpha/(2 z^2) at the
+                order alpha as the Gaussian of the update does. A student whose budget is bounded
+                gives no answer on the clipping norm of a session that moves it: the master moves
+                the norm with the answers of the others. On the data of its master, updates are
+                clipped and the losses and the curvature are sent as well: they tell nothing of
+                the computer.
         !*/
         bool local_data = true;
         double noise_multiplier = 0;
-        double vote_epsilon = 1;
+        double vote_epsilon = 0;
         double max_epsilon = 0;
         double delta = 1e-6;
     };

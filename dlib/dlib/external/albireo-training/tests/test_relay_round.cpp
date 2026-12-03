@@ -231,7 +231,12 @@ int main(int argc, char** argv)
         }
         check(master.finished() && accepted >= 3, "the session runs its rounds through the relay");
         check(master.history().back().loss < master.history().front().loss, "the loss goes down");
-        check(!students[3]->accepted() && master.refusals().empty(), "the master never heard of the outsider");
+        // The messages of the excluded student still on their way are refused as those of a key removed from the
+        // session, and the master refuses nothing else: no message reaches it from a key that never was a member.
+        bool other = false;
+        for (const std::string& r : master.refusals())
+            other = other || r.find("message of a key removed from the session") == std::string::npos;
+        check(!students[3]->accepted() && !other, "the master never heard of the outsider");
         check(students[0]->state() == master.state() && students[2]->state() == master.state(),
             "the students that stay end with the state of the master, to the last bit");
         check(left && students[1]->stopped() && master.members() == 2 && master.history().back().updates == 2,

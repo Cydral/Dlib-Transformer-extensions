@@ -48,6 +48,7 @@
 #include "../core/model.h"
 #include "../core/training_host.h"
 #include "../core/workspace.h"
+#include "small_container.h"
 #include "worker_process.h"
 
 using namespace albireo;
@@ -91,6 +92,7 @@ namespace
         std::vector<std::string> purged;
         std::vector<std::string> generated;     // the dialogues the generation of this computer wrote
         std::vector<std::string> common;        // the dialogues written beforehand, in every share
+        std::string albireo_model;              // the container the Albireo of this computer holds, if any
 
         computer(const std::string& root, const std::string& name, const std::string& worker_program,
             const std::string& relay, const std::string& text_)
@@ -186,6 +188,18 @@ namespace
             };
             s.generated_documents = [this] { return generated; };
             s.common_documents = [this] { return common; };
+            // The models of the Albireo of this computer: the container of the test, "test-model", when it holds it.
+            s.base_model_path = [this](const std::string& id) {
+                if (id != "test-model" || albireo_model.empty())
+                    throw std::runtime_error("Albireo holds no installed model " + id);
+                return albireo_model;
+            };
+            s.find_base_model = [this](const std::string& digest, long long bytes) {
+                if (albireo_model.empty())
+                    return std::string();
+                const base_model held = read_base_model(albireo_model);
+                return held.digest == digest && held.bytes == bytes ? albireo_model : std::string();
+            };
             // The purge of the service: the files of the area and the entries of its documents.
             s.purge = [this](const std::string& session) {
                 ws->purge(session);
@@ -652,6 +666,94 @@ int main(int argc, char** argv)
               open_last2["digest"].as_string() == open_last1["digest"].as_string(),
             "the session on the data of its master reaches its last round, and both students end on its state");
         master.host->purge_master();
+
+        /*
+            A session of adapters fine-tunes a model of Albireo, the container of the test: its master opens it
+            once its own Albireo holds the model, and each student once its Albireo holds the same bytes, found
+            by their digest. The session trains the adapters on the documents of the students, both end on its
+            state, and the export writes the container with the adapters merged, a model of the same vocabulary.
+        */
+        {
+            const std::string container = join_path(master.folder, "albireo-model.gguf");
+            test_support::write_container(container, 40);
+            master_request lora = r;
+            lora.title = "Adapters of the test of the hosts";
+            lora.objective = "fine_tuning";
+            lora.base_model = "test-model";
+            lora.adapters.rank = 4;
+            lora.rounds = 2;
+            bool not_held = false;
+            try { master.host->create_session(lora); }
+            catch (const std::runtime_error&) { not_held = true; }
+            master.albireo_model = container;
+            master_request taking_up = lora;
+            taking_up.start_from = join_path(master.folder, "export/parameters.bin");
+            bool no_take_up = false;
+            try { master.host->create_session(taking_up); }
+            catch (const std::runtime_error&) { no_take_up = true; }
+            const std::string lora_session = master.host->create_session(lora)["session"].as_string();
+            const json lora_master = master.host->status()["master"];
+            check(not_held && no_take_up && lora_master["architecture"].as_string() == "adapters" &&
+                  lora_master["base_model"].as_string() == "test-model" && lora_master["rank"].as_int() == 4,
+                "a session of adapters opens on a model its Albireo holds, and takes up no export");
+            // Each student holds its own copy of the model, the second one once a first join is refused.
+            const std::string copy1 = join_path(first.folder, "albireo-model.gguf");
+            const std::string copy2 = join_path(second.folder, "albireo-model.gguf");
+            std::string bytes;
+            read_file(container, bytes, 64u << 20);
+            write_file_atomic(copy1, bytes);
+            write_file_atomic(copy2, bytes);
+            first.albireo_model = copy1;
+            student_request lora_join;
+            lora_join.session = lora_session;
+            lora_join.offer.memory_mb = 4096;
+            lora_join.offer.tokens_per_second = 100;
+            first.host->join_session(lora_join);
+            bool without_model = false;
+            try { second.host->join_session(lora_join); }
+            catch (const std::runtime_error& e)
+            {
+                without_model = std::string(e.what()).find("does not hold") != std::string::npos;
+            }
+            second.albireo_model = copy2;
+            second.host->join_session(lora_join);
+            const corpus_builder::counts l1 = first.inventory(), l2 = second.inventory();
+            check(without_model && l1.used == 3 && l2.used == 3,
+                "a student whose Albireo holds the model joins, and one that does not is told to install it");
+            const bool lora_ended = wait_until([&] {
+                return master.host->status()["master"]["closed"].as_bool(false) &&
+                    !first.host->status().contains("student") && !second.host->status().contains("student");
+            }, 900, all);
+            const json lora_last1 = first.host->status()["last_student"];
+            const json lora_last2 = second.host->status()["last_student"];
+            check(lora_ended && lora_last1["end_reason"].as_string() == "objective_reached" &&
+                  lora_last2["end_reason"].as_string() == "objective_reached" &&
+                  lora_last1["digest"].as_string() == master.host->status()["master"]["digest"].as_string() &&
+                  lora_last2["digest"].as_string() == lora_last1["digest"].as_string(),
+                "the session of adapters reaches its last round, and both students end on its state");
+            const std::string lora_out = join_path(master.folder, "lora-export");
+            make_dirs(lora_out);
+            master.host->export_model(lora_out);
+            std::string lora_report;
+            read_file(join_path(lora_out, "report.json"), lora_report, 1 << 20);
+            const json lr = json::parse_or_null(lora_report);
+            bool merged_reads = false;
+            try
+            {
+                const base_model merged = read_base_model(join_path(lora_out, "model.gguf"));
+                merged_reads = merged.vocabulary == test_support::container_vocabulary &&
+                    merged.digest != read_base_model(container).digest;
+            }
+            catch (const std::exception&)
+            {
+            }
+            check(merged_reads && lr["base_model"]["id"].as_string() == "test-model" &&
+                  lr["adapters"]["rank"].as_int() == 4 && !file_exists(join_path(lora_out, "model.gguf.partial")),
+                "the export writes the model with its adapters merged, beside their parameters and the report");
+            master.host->purge_master();
+            for (computer* c : all)
+                c->albireo_model.clear();
+        }
 
         // A distillation brings the dialogues the generation of its master wrote; without them it is
         // refused.

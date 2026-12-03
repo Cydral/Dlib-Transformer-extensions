@@ -4,7 +4,9 @@
 #include "adapters.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
+#include <sys/stat.h>
 
 #include <dlib/data_io/gguf_weight_loader.h>
 #include <dlib/data_io/language_model_data.h>
@@ -13,6 +15,13 @@
 
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace albireo
 {
@@ -130,6 +139,14 @@ namespace training
                 std::vector<dlib::matrix<int, 0, 1>> train_x, eval_x;
                 std::vector<dlib::matrix<unsigned long, 0, 1>> train_y, eval_y;
                 dlib::split_training_dataset(x, y, o.held_out, o.seed, train_x, train_y, eval_x, eval_y);
+                // A small corpus keeps one window to evaluate on, as soon as it gives two.
+                if (eval_x.empty() && train_x.size() >= 2)
+                {
+                    eval_x.push_back(std::move(train_x.back()));
+                    eval_y.push_back(std::move(train_y.back()));
+                    train_x.pop_back();
+                    train_y.pop_back();
+                }
                 if (train_x.empty() || eval_x.empty())
                     throw std::invalid_argument("adapters: a corpus too short for one window to train on and one "
                         "to evaluate");
@@ -278,6 +295,100 @@ namespace training
         if (out.digest.empty())
             throw std::invalid_argument("adapters: the container cannot be read whole");
         return out;
+    }
+
+    long long base_model_written(const std::string& path)
+    {
+#if defined(_WIN32)
+        WIN32_FILE_ATTRIBUTE_DATA data;
+        if (!GetFileAttributesExW(widen(path).c_str(), GetFileExInfoStandard, &data))
+            return -1;
+        return static_cast<long long>((static_cast<unsigned long long>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+            data.ftLastWriteTime.dwLowDateTime);
+#else
+        struct stat st;
+        if (stat(path.c_str(), &st) != 0)
+            return -1;
+#if defined(__APPLE__)
+        return static_cast<long long>(st.st_mtimespec.tv_sec) * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+        return static_cast<long long>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+#endif
+    }
+
+    unsigned long long merged_model_bound(const std::string& path, const adapter_settings& settings)
+    {
+        const dlib::adapter_plan plan = plan_of(settings);
+        if (path.empty() || is_link(path))
+            throw std::invalid_argument("adapters: the container is no file of this computer");
+        std::unique_ptr<dlib::gguf_reader> reader;
+        try
+        {
+            reader.reset(new dlib::gguf_reader(path));
+        }
+        catch (const std::exception& e)
+        {
+            throw std::invalid_argument(std::string("adapters: the container cannot be read: ") + e.what());
+        }
+        const dlib::ggml_type as = merged_type(*reader);
+        // The container as it is, then what each projection the plan adapts may take more once merged (the query
+        // and the value, the other projections with the feed-forward ones, none wider than the plan takes): its
+        // values in the type of the merge, in F16 when its rows cannot hold whole blocks of Q8_0, and the alignment
+        // of each tensor. The other tensors are copied as they are.
+        static const char* const always[] = { ".attn_q.weight", ".attn_v.weight" };
+        static const char* const plain[] = { ".attn_k.weight", ".attn_output.weight", ".ffn_gate.weight",
+            ".ffn_up.weight", ".ffn_down.weight" };
+        const auto ends_with = [](const std::string& name, const char* suffix) {
+            const size_t n = std::strlen(suffix);
+            return name.size() > n && name.compare(name.size() - n, n, suffix) == 0;
+        };
+        unsigned long long bound = file_size(path);
+        for (const dlib::gguf_tensor_info& t : reader->tensors())
+        {
+            bound += 64;
+            if (t.dims.size() < 2 || t.name.compare(0, 4, "blk.") != 0)
+                continue;
+            bool adapted = false;
+            for (const char* suffix : always)
+                adapted = adapted || ends_with(t.name, suffix);
+            for (const char* suffix : plain)
+                adapted = adapted || (plan.projection && ends_with(t.name, suffix));
+            if (!adapted || (plan.max_width > 0 && static_cast<long long>(t.dims[1]) > plan.max_width))
+                continue;
+            const unsigned long long n = t.n_elements();
+            unsigned long long merged = 2 * n;
+            if (as == dlib::ggml_type::F32)
+                merged = 4 * n;
+            else if (as == dlib::ggml_type::Q8_0 && t.dims[0] % 32 == 0)
+                merged = n / 32 * 34;
+            if (merged > t.nbytes)
+                bound += merged - t.nbytes;
+        }
+        return bound;
+    }
+
+    container_hold::container_hold(const std::string& path)
+    {
+#if defined(_WIN32)
+        const HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            throw std::runtime_error(GetLastError() == ERROR_SHARING_VIOLATION ?
+                "the model of Albireo is being written: export again once Albireo is done with it" :
+                "the model of Albireo cannot be opened (error " + std::to_string(GetLastError()) + ")");
+        handle_ = h;
+#else
+        (void)path;
+#endif
+    }
+
+    container_hold::~container_hold()
+    {
+#if defined(_WIN32)
+        if (handle_)
+            CloseHandle(static_cast<HANDLE>(handle_));
+#endif
     }
 
     bool base_model_matches(const std::string& path, const base_model& named)

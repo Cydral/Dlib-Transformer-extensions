@@ -127,8 +127,9 @@ namespace training
         long long answer_bytes_ = 0;           // what the answer to the request sent last may carry
     };
 
-    // The tokenizer of the session ("bytes" or "bpe"), then each document of the corpus; send_text()
-    // returns the tokens the worker keeps.
+    // The tokenizer of the session ("bytes", "bpe" with its serialization, or "model" with the path of the
+    // container of a session of adapters), then each document of the corpus; send_text() returns the tokens
+    // the worker keeps.
     void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized);
     long long send_text(worker_client& client, const std::string& text);
 

@@ -57,8 +57,12 @@ namespace training
             const std::string& writer = std::string(), const corpus_builder::readiness& ready =
             corpus_builder::readiness());
 
-        // Throws worker_failure, transient while the corpus is empty or the tokenizer of the session has not come.
-        void feed(worker_client& client, const std::string& architecture);
+        /*
+            Throws worker_failure, transient while the corpus is empty or the tokenizer of the session has not
+            come. container: the path of the container of a session of adapters, whose tokenizer the worker
+            reads (architecture "adapters"); empty for an architecture of the component.
+        */
+        void feed(worker_client& client, const std::string& architecture, const std::string& container = std::string());
 
         // The share of the data of the master, which the engine received; the revision grows.
         void set_master_data(std::shared_ptr<const std::vector<std::string>> documents);

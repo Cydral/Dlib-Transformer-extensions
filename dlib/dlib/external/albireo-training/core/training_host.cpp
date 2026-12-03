@@ -43,6 +43,54 @@ namespace training
         }
 
         // Bytes of a file in a message for the window: the first ones, their own punctuation left out.
+        // The plan of the adapters of a session, as its record and its description keep it.
+        json adapters_json(const adapter_settings& a)
+        {
+            json o = json::object();
+            o["method"] = a.method;
+            o["rank"] = static_cast<long long>(a.rank);
+            o["alpha"] = a.alpha;
+            o["feed_forward"] = a.feed_forward;
+            o["max_width"] = static_cast<long long>(a.max_width);
+            return o;
+        }
+
+        // The layout of a plan of adapters, as its description gives it: the rows and the columns of each block.
+        json blocks_json(const dlib::parameter_layout& layout)
+        {
+            json blocks = json::array();
+            for (size_t b = 0; b < layout.num_blocks(); ++b)
+            {
+                json shape = json::array();
+                shape.push_back(static_cast<long long>(layout.block(b).rows));
+                shape.push_back(static_cast<long long>(layout.block(b).cols));
+                blocks.push_back(shape);
+            }
+            return blocks;
+        }
+
+        adapter_settings adapters_of(const json& o)
+        {
+            adapter_settings a;
+            a.method = o["method"].str(a.method);
+            a.rank = static_cast<long>(o["rank"].as_int(a.rank));
+            a.alpha = o["alpha"].as_double(a.alpha);
+            a.feed_forward = o["feed_forward"].as_bool(a.feed_forward);
+            a.max_width = static_cast<long>(o["max_width"].as_int(a.max_width));
+            return a;
+        }
+
+        // The container a description names, by the digest of its bytes and their count.
+        base_model named_model(const json& o)
+        {
+            base_model b;
+            b.name = o["name"].as_string();
+            b.digest = o["digest"].as_string();
+            b.bytes = o["bytes"].as_int(0);
+            b.vocabulary = static_cast<long>(o["vocabulary"].as_int(0));
+            return b;
+        }
+
         std::string readable(const std::string& text, size_t most)
         {
             std::string out;
@@ -160,7 +208,7 @@ namespace training
     master_request master_request::from_json(const json& value)
     {
         master_request r;
-        strict_object o(value, "master", 19);
+        strict_object o(value, "master", 21);
         r.title = o.text("title", 200, r.title);
         if (o.has("architecture"))
             r.architecture = o.token("architecture", 32, "-");
@@ -185,6 +233,18 @@ namespace training
             r.start_from = o.text("start_from", 1024, std::string());
             if (r.start_from.empty() || r.start_from.find('\0') != std::string::npos)
                 throw schema_error("master.start_from: a file is expected");
+        }
+        if (o.has("base_model"))
+            r.base_model = o.token("base_model", 128, "-_.");
+        if (o.has("adapters"))
+        {
+            strict_object a = o.object("adapters", 4);
+            r.adapters.method = a.choice("method", {"lora", "dora"}, r.adapters.method);
+            r.adapters.rank = static_cast<long>(a.integer("rank", 1, 256, r.adapters.rank));
+            r.adapters.feed_forward = a.boolean("feed_forward", r.adapters.feed_forward);
+            a.done();
+            if (r.base_model.empty())
+                throw schema_error("master.adapters: a plan of adapters goes with the model of Albireo they adapt");
         }
         r.adaptive_clipping = o.boolean("adaptive_clipping", r.adaptive_clipping);
         o.done();
@@ -624,6 +684,11 @@ namespace training
             d.title = m["title"].as_string();
             d.objective = m["objective"].str("foundation");
             d.architecture = m["architecture"].as_string();
+            if (m.contains("base_model"))
+            {
+                d.base_model = m["base_model"];
+                d.adapters = m["adapters"];
+            }
             description = pending_master_->description(d);
             lookup = keys.lookup_id;
             join_key = keys.join_key;
@@ -691,16 +756,56 @@ namespace training
             the session decides that any more.
         */
         const bool generated = req.objective == "distillation";
-        const struct architecture* arch = find_architecture(req.architecture);
-        if (!arch)
-            throw std::runtime_error("this component does not hold the architecture " + req.architecture);
-        if (req.start_from.empty() != (req.objective != "fine_tuning"))
-            throw std::runtime_error(req.start_from.empty()
-                ? "a session of fine tuning takes up a model a session exported: name its parameters"
-                : "only a session of fine tuning takes up a model that a session exported");
+        // A session of adapters fine-tunes a model of Albireo from that model as its container holds it.
+        const bool low_rank = !req.base_model.empty();
+        const struct architecture* arch = low_rank ? nullptr : find_architecture(req.architecture);
+        if (low_rank)
+        {
+            if (req.objective != "fine_tuning")
+                throw std::runtime_error("adapters train in a session of fine tuning");
+            if (!req.start_from.empty())
+                throw std::runtime_error("a session of adapters starts from the model of Albireo it names, and takes "
+                    "up no export");
+        }
+        else
+        {
+            if (!arch)
+                throw std::runtime_error("this component does not hold the architecture " + req.architecture);
+            if (req.start_from.empty() != (req.objective != "fine_tuning"))
+                throw std::runtime_error(req.start_from.empty()
+                    ? "a session of fine tuning takes up a model a session exported, or adapts a model of Albireo: "
+                      "name its parameters, or the model"
+                    : "only a session of fine tuning takes up a model that a session exported");
+        }
         // An architecture of more than 256 tokens learns with the tokenizer of the session, which the master trains
-        // on its data, or which the export it takes up carries.
-        const bool needs_tokenizer = arch->vocabulary != 256;
+        // on its data, or which the export it takes up carries; a container carries its own.
+        const bool needs_tokenizer = arch && arch->vocabulary != 256;
+        /*
+            The container of a session of adapters: the model of Albireo named, read where Albireo installed
+            it and named by the digest of its bytes, which the students find on their own computers, and the
+            adapters of its plan, which start the session at the model as the container holds it. Read
+            before anything is decided and outside the lock, the digest of a container taking its time.
+        */
+        std::string base_path;
+        base_model base;
+        dlib::parameter_layout adapter_layout;
+        std::vector<float> adapter_initial;
+        if (low_rank)
+        {
+            if (!services_.base_model_path)
+                throw std::runtime_error("the models of Albireo are not available on this computer");
+            base_path = services_.base_model_path(req.base_model);
+            try
+            {
+                base = read_base_model(base_path);
+                initial_adapters(base_path, req.adapters, req.seed, adapter_layout, adapter_initial);
+            }
+            catch (const std::invalid_argument& e)
+            {
+                throw std::runtime_error("the model " + req.base_model + " of Albireo trains no adapters: " +
+                    e.what());
+            }
+        }
         /*
             A session of fine tuning takes up a model that a session exported: the parameters of an export
             of the same architecture, with the tokenizer they were learned for, read as they were written
@@ -827,13 +932,21 @@ namespace training
             check_running();
             if (record_.contains("master"))
                 throw std::runtime_error("this computer holds a session of a master already");
-            if (!find_architecture(req.architecture))
-                throw std::runtime_error("this component does not hold the architecture " + req.architecture);
-            if (!services_.initial_model)
-                throw std::runtime_error("the models of the masters are not available here");
             dlib::parameter_layout layout;
             std::vector<float> initial;
-            services_.initial_model(req.architecture, req.seed, layout, initial);
+            if (low_rank)
+            {
+                layout = adapter_layout;
+                initial = std::move(adapter_initial);
+            }
+            else
+            {
+                if (!find_architecture(req.architecture))
+                    throw std::runtime_error("this component does not hold the architecture " + req.architecture);
+                if (!services_.initial_model)
+                    throw std::runtime_error("the models of the masters are not available here");
+                services_.initial_model(req.architecture, req.seed, layout, initial);
+            }
             // The parameters of the export read above, of this architecture and of this many values.
             if (!taken.empty())
             {
@@ -878,6 +991,31 @@ namespace training
                 engine->set_data(std::move(shares));
             if (!tokenizer.empty())
                 engine->set_tokenizer(std::move(tokenizer));
+            // What the description names of the container, and the plan of its adapters with the layout it gives.
+            json named = json::object(), plan = json::object();
+            if (low_rank)
+            {
+                named["id"] = req.base_model;
+                named["name"] = readable(base.name, 120);
+                named["digest"] = base.digest;
+                named["bytes"] = base.bytes;
+                named["vocabulary"] = static_cast<long long>(base.vocabulary);
+                plan = adapters_json(req.adapters);
+                plan["blocks"] = blocks_json(layout);
+            }
+            // The description the students check, checked here first: no session opens that every student refuses.
+            {
+                session_description d;
+                d.title = req.title;
+                d.objective = req.objective;
+                d.architecture = low_rank ? std::string("adapters") : req.architecture;
+                if (low_rank)
+                {
+                    d.base_model = named;
+                    d.adapters = plan;
+                }
+                engine->description(d);
+            }
             // The keys reach the disk first, then the record of the host, then the relay.
             std::unique_ptr<workspace_checkpoint_store> store = store_for("master", session);
             store->erase();
@@ -886,7 +1024,14 @@ namespace training
             json m = json::object();
             m["session"] = session;
             m["title"] = req.title;
-            m["architecture"] = req.architecture;
+            m["architecture"] = low_rank ? std::string("adapters") : req.architecture;
+            if (low_rank)
+            {
+                // Where this computer reads the container for the export, beside what the description names.
+                m["base_model"] = named;
+                m["adapters"] = plan;
+                m["base_path"] = base_path;
+            }
             m["objective"] = req.objective;
             m["created"] = false;
             m["grant"] = req.grant;
@@ -897,8 +1042,8 @@ namespace training
             save_record();
             master_store_ = std::move(store);
             pending_master_ = std::move(engine);
-            event("master: session " + session + " prepared (" + req.architecture + ", " + std::to_string(req.rounds) +
-                " rounds)");
+            event("master: session " + session + " prepared (" + (low_rank ? "adapters of " + req.base_model :
+                req.architecture) + ", " + std::to_string(req.rounds) + " rounds)");
         }
         publish_master();
         json out = json::object();
@@ -1121,6 +1266,12 @@ namespace training
         report["session"] = record_["master"]["session"].as_string();
         report["title"] = record_["master"]["title"].as_string();
         report["architecture"] = record_["master"]["architecture"].as_string();
+        // The model of Albireo a session of adapters fine-tuned, which the parameters adapt, and their plan.
+        if (record_["master"].contains("base_model"))
+        {
+            report["base_model"] = record_["master"]["base_model"];
+            report["adapters"] = record_["master"]["adapters"];
+        }
         report["end_reason"] = s.end_reason;
         report["digest"] = s.digest;
         report["rounds"] = s.rounds;
@@ -1141,6 +1292,56 @@ namespace training
         report_text = report.dump_formatted(2);
     }
 
+    bool training_host::export_merged_model(const std::string& path,
+        const std::function<void(const std::string&, unsigned long long)>& source_check)
+    {
+        std::string base_path;
+        base_model named;
+        adapter_settings settings;
+        std::vector<float> state;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            check_running();
+            if (!record_.contains("master") || !master_runner_)
+                throw std::runtime_error("no session of a master to export");
+            if (!record_["master"].contains("base_model"))
+                return false;
+            if (!master_runner_->snapshot().ended)
+                throw std::runtime_error("the session runs still: it is exported once it ended");
+            base_path = record_["master"]["base_path"].as_string();
+            named = named_model(record_["master"]["base_model"]);
+            settings = adapters_of(record_["master"]["adapters"]);
+            state = master_runner_->state();
+        }
+        try
+        {
+            // The room the merged copy takes at most, which the client of the export checks with its right to read
+            // the container; then the container stays as it is from its check to its merge, and the copy takes its
+            // room, with a margin, before it is written: a disk filled halfway gives no export.
+            const unsigned long long bound = merged_model_bound(base_path, settings);
+            if (source_check)
+                source_check(base_path, bound);
+            const unsigned long long needed = bound + (256ull << 20);
+            const container_hold hold(base_path);
+            const unsigned long long room = free_disk_space(path);
+            if (room < needed)
+                throw std::runtime_error("the adapted model needs " + std::to_string(needed >> 20) + " MiB free in " +
+                    parent_path(path) + ", which leaves " + std::to_string(room >> 20) + " MiB: free that room, then "
+                    "export again");
+            // The adapters go into the container they were trained on, and into no other: Albireo may have
+            // replaced its model since.
+            if (!base_model_matches(base_path, named))
+                throw std::runtime_error("the model of Albireo the session fine-tuned is no longer the one it took "
+                    "up");
+            write_merged_model(base_path, settings, state, path);
+        }
+        catch (const std::invalid_argument& e)
+        {
+            throw std::runtime_error(std::string("the adapted model cannot be written: ") + e.what());
+        }
+        return true;
+    }
+
     void training_host::export_model(const std::string& folder)
     {
         std::string parameters, report;
@@ -1150,6 +1351,10 @@ namespace training
         if (!write_file_atomic(join_path(folder, "parameters.bin"), parameters) ||
                 !write_file_atomic(join_path(folder, "report.json"), report))
             throw std::runtime_error("the export cannot be written in " + folder);
+        // A session of adapters also gives its model whole, the adapters merged into the weights they adapt.
+        const std::string merged = join_path(folder, "model.gguf");
+        if (export_merged_model(merged + ".partial") && !rename_file(merged + ".partial", merged))
+            throw std::runtime_error("the adapted model cannot be written in " + folder);
         std::lock_guard<std::recursive_mutex> lock(m_);
         event("master: final model and report exported to " + folder);
     }
@@ -1217,6 +1422,17 @@ namespace training
 
     // ---------------------------------------------------------------------------------------
 
+    dlib::parameter_layout training_host::adapter_layout_of(const json& subscription)
+    {
+        // The layout of the adapters of the plan, as the description its master signed gives it: a student on the data
+        // of its master subscribes with it before its share feeds the worker, which builds the same layout on the
+        // same container, a layout of another shape failing the session there. No model is read for it.
+        dlib::parameter_layout layout;
+        for (const json& block : subscription["description"]["adapters"]["blocks"].elements())
+            layout.add_block(static_cast<long>(block[0].as_int()), static_cast<long>(block[1].as_int()));
+        return layout;
+    }
+
     dlib::parameter_layout training_host::layout_of(const std::string& architecture)
     {
         // The layout of an architecture, built once by the model of a master: a student on the data of its master
@@ -1259,6 +1475,10 @@ namespace training
         ss.master_agree_der = base64_decode(s["master_agree"].as_string());
         ss.settings = session_settings::from_description(s["description"]);
         ss.architecture = s["architecture"].as_string();
+        // A session of adapters: the worker trains the adapters of the plan on the container of this computer.
+        const bool low_rank = ss.architecture == "adapters";
+        if (low_rank)
+            ss.adapters = std::make_shared<adapter_settings>(adapters_of(s["description"]["adapters"]));
         ss.training = training_options();
         ss.training.batch = static_cast<long>(s["batch"].as_int(ss.training.batch));
         ss.training.learning_rate = s["learning_rate"].as_double(ss.training.learning_rate);
@@ -1295,7 +1515,7 @@ namespace training
                 ss.data_limit = std::min(ss.data_limit, announced);
             ss.data_limit = std::min(ss.data_limit, max_master_data_bytes + (max_master_data_bytes >> 4));
             ss.data_receiver = [corpus](student_engine::documents_ptr share) { corpus->set_master_data(share); };
-            ss.layout = layout_of(s["architecture"].as_string());
+            ss.layout = low_rank ? adapter_layout_of(s) : layout_of(s["architecture"].as_string());
         }
         // The tokenizer of the session, which an architecture of more than 256 tokens learns with: it comes with
         // the state, the engine subscribes on the layout of the architecture, and the corpus receives it.
@@ -1310,12 +1530,44 @@ namespace training
         ss.corpus_revision = [corpus] { return corpus->revision(); };
         const auto feed = services_.feed;
         const std::string architecture = ss.architecture;
+        // The container of a session of adapters, which the worker reads for its tokenizer and its weights: still the
+        // one the join checked, by its size and its time of writing, or checked whole again before each feed.
+        const std::string container = low_rank ? s["base_path"].as_string() : std::string();
+        const base_model named = low_rank ? named_model(s["description"]["base_model"]) : base_model();
+        // The time of writing of the container when it was last checked whole, which each check moves; a time that
+        // cannot be read tells nothing.
+        struct checked_container
+        {
+            std::mutex m;
+            long long written = -1;
+        };
+        const std::shared_ptr<checked_container> checked = std::make_shared<checked_container>();
+        checked->written = s["base_written"].as_int(-1);
         std::function<void(worker_client&)> give;
         // The hook of the tests feeds the documents of the computer; the share of a master goes through the corpus.
         if (feed && !effective.master_data)
             give = [feed, session](worker_client& client) { feed(client, session); };
         else
-            give = [corpus, architecture](worker_client& client) { corpus->feed(client, architecture); };
+            give = [corpus, architecture, container, named, checked](worker_client& client) {
+                if (!container.empty())
+                {
+                    const long long written = base_model_written(container);
+                    bool same = static_cast<long long>(file_size(container)) == named.bytes && written >= 0;
+                    {
+                        std::lock_guard<std::mutex> lock(checked->m);
+                        same = same && written == checked->written;
+                    }
+                    if (!same)
+                    {
+                        if (!base_model_matches(container, named))
+                            throw worker_failure("the model of the session changed on this computer since it joined: "
+                                "its adapters wait for the model they train on");
+                        std::lock_guard<std::mutex> lock(checked->m);
+                        checked->written = written;
+                    }
+                }
+                corpus->feed(client, architecture, container);
+            };
         std::unique_ptr<student_runner> runner(new student_runner(*r.relay, *services_.worker, *services_.generation,
             give, ss, services_.clock));
         const bool resumed = resume && store->exists();
@@ -1415,12 +1667,19 @@ namespace training
                 : "the directory lists no such open session");
         const envelope desc = open_description(found->description, found->session, identity);
         const std::string architecture = desc.body["architecture"]["id"].as_string();
-        if (!find_architecture(architecture))
+        /*
+            A session of adapters fine-tunes a model of Albireo, which this computer holds when its own
+            Albireo installed the same bytes: found by their digest and their size, then read whole once
+            to check them. The master sends no model and reads no file of this computer.
+        */
+        const bool low_rank = architecture == "adapters";
+        if (!low_rank && !find_architecture(architecture))
             throw std::runtime_error("this component does not hold the architecture " + architecture);
         // The settings of the session are read now, so that a description out of its schema is refused here.
         session_settings::from_description(desc.body);
         // An architecture of more than 256 tokens needs the tokenizer of the session, which its description names.
-        if (find_architecture(architecture)->vocabulary != 256 && !desc.body["tokenizer"].contains("digest"))
+        if (!low_rank && find_architecture(architecture)->vocabulary != 256 &&
+                !desc.body["tokenizer"].contains("digest"))
             throw std::runtime_error("this session of " + architecture + " gives no tokenizer");
         // The data the session trains on: the documents of this computer, or a share of the data of its master,
         // as the policy of this computer allows; the subscription keeps that policy for its life.
@@ -1451,12 +1710,62 @@ namespace training
                 throw std::runtime_error("this session brings no data of its master, and the policy of this computer "
                     "gives it none of its documents");
         }
+        /*
+            A session of adapters fine-tunes a model of Albireo, which this computer holds when its own Albireo
+            installed the same bytes: found by their digest and their size, then read whole once to check them,
+            after the policy of this computer took the session, and again only once the file changed.
+        */
+        std::string base_path;
+        long long base_written = -1;
+        if (low_rank)
+        {
+            const base_model named = named_model(desc.body["base_model"]);
+            const std::string model = readable(desc.body["base_model"]["id"].as_string(), 128);
+            if (!services_.find_base_model)
+                throw std::runtime_error("this session fine-tunes the model " + model + " of Albireo, which is not "
+                    "available on this computer");
+            base_path = services_.find_base_model(named.digest, named.bytes);
+            if (base_path.empty())
+                throw std::runtime_error("this session fine-tunes the model " + model + " of Albireo, which this "
+                    "computer does not hold: install it in Albireo, then join");
+            base_written = base_model_written(base_path);
+            bool checked = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                const auto found_model = checked_models_.find(base_path);
+                if (found_model != checked_models_.end() && base_written >= 0)
+                {
+                    const json& known = found_model->second;
+                    checked = known["digest"].as_string() == named.digest && known["bytes"].as_int(-1) == named.bytes &&
+                        known["written"].as_int(-2) == base_written;
+                }
+            }
+            if (!checked)
+            {
+                if (!base_model_matches(base_path, named))
+                    throw std::runtime_error("the copy of the model " + model + " of this computer is not the one the "
+                        "session fine-tunes");
+                json known = json::object();
+                known["digest"] = named.digest;
+                known["bytes"] = named.bytes;
+                known["written"] = base_written;
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                if (checked_models_.size() >= 16)
+                    checked_models_.clear();
+                checked_models_[base_path] = known;
+            }
+        }
         json s = json::object();
         s["session"] = found->session;
         s["master_sign"] = desc.body["keys"]["sign"].as_string();
         s["master_agree"] = desc.body["keys"]["agree"].as_string();
         s["description"] = desc.body;
         s["architecture"] = architecture;
+        if (low_rank)
+        {
+            s["base_path"] = base_path;
+            s["base_written"] = base_written;
+        }
         s["title"] = desc.body["title"].as_string();
         s["memory_mb"] = req.offer.memory_mb;
         s["gpu_mb"] = req.offer.gpu_mb;
@@ -1866,6 +2175,12 @@ namespace training
             o["session"] = m["session"].as_string();
             o["title"] = m["title"].as_string();
             o["architecture"] = m["architecture"].as_string();
+            // The model of Albireo a session of adapters fine-tunes, by its identifier, and the rank of its adapters.
+            if (m.contains("base_model"))
+            {
+                o["base_model"] = m["base_model"]["id"].as_string();
+                o["rank"] = m["adapters"]["rank"].as_int(0);
+            }
             o["created"] = m["created"].as_bool(false);
             o["closed"] = m["closed"].as_bool(false);
             if (m.contains("create_error"))
@@ -1953,6 +2268,8 @@ namespace training
             o["session"] = s["session"].as_string();
             o["title"] = s["title"].as_string();
             o["architecture"] = s["architecture"].as_string();
+            if (s["description"].contains("base_model"))
+                o["base_model"] = s["description"]["base_model"]["id"].as_string();
             o["corpus_documents"] = s["corpus_documents"].as_int(-1);
             o["corpus_at"] = s["corpus_at"].as_int(0);
             // A session on the data of its master: the documents of its share, once it came.

@@ -81,16 +81,18 @@ namespace training
         ++revision_;
     }
 
-    void student_corpus::feed(worker_client& client, const std::string& architecture)
+    void student_corpus::feed(worker_client& client, const std::string& architecture, const std::string& container)
     {
-        const struct architecture* a = find_architecture(architecture);
-        if (!a)
+        const struct architecture* a = container.empty() ? find_architecture(architecture) : nullptr;
+        if (container.empty() && !a)
             throw worker_failure("the component does not hold the architecture " + architecture);
         // The tokens of the architecture: its bytes, or the tokenizer of the session, which comes from the master
-        // with the state.
-        std::string kind = "bytes";
+        // with the state; those of the container of a session of adapters, which the worker reads.
+        std::string kind = container.empty() ? "bytes" : "model";
         std::shared_ptr<const std::string> tokenizer;
-        if (a->vocabulary != 256)
+        if (!container.empty())
+            tokenizer = std::make_shared<const std::string>(container);
+        else if (a->vocabulary != 256)
         {
             {
                 std::lock_guard<std::mutex> lock(m_);

@@ -4,6 +4,13 @@
     albireo-training: the icon of the component in the notification area, its window and the agent of
     the session.
         albireo-training                 the icon, started in every session by the Run key
+        albireo-training --open          the icon with its window open, or the window of the icon
+                                         already at work in the session
+        albireo-training --replace --updated <version>
+                                         the icon of a program an update replaced, which the icon
+                                         at work starts once the service of the same version
+                                         answers: it takes the place of that icon and tells once
+                                         which version gave way
         albireo-training --admin <what>  an elevated action sent to the service: "enable on",
                                          "enable off" or "selftest"; started by the window through
                                          the elevation prompt of Windows
@@ -13,7 +20,8 @@
                                          SYSTEM and the elevated administrators alone open, once it
                                          checked that the client is the copy it started: the grant
                                          of an operator never reaches a command line. The copy
-                                         shows what the requests do and sends them once the
+                                         shows what the requests do, the computers they name read
+                                         from the service by their keys, and sends them once the
                                          administrator confirms, then shows their answers (the
                                          fingerprint of the master copied to the clipboard, kept
                                          out of its history and of its cloud)
@@ -24,10 +32,11 @@
     The window shows the tabs State, Workspace, Resources, Master, Student, Observation and Settings in
     the language of Windows among English, French, German, Italian and Spanish, refreshed every second
     while it is visible, a text being replaced only when it changes. The tabs of the roles carry the
-    fields and the buttons of their requests: create a session, accept its requests, copy the fingerprint
-    of the master, dissolve the session, export its model and purge it; join the session of the master,
-    leave it, take an inventory; the address of the relay, the grant of its operator and the identity of
-    the master this computer leads or follows.
+    fields and the buttons of their requests: create a session, assign the computers waiting, exclude and
+    readmit them, pause and resume the session, copy the fingerprint of the master, dissolve the session,
+    export its model and purge it; the name and the availability of this computer, join the session of
+    the master, leave it, take an inventory; the address of the relay, the grant of its operator and the
+    identity of the master this computer leads or follows.
 */
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -79,6 +88,14 @@ namespace
     // A new icon asks the one at work to leave its place to it (--replace), after an update of its program.
     const UINT replace_message = WM_APP + 3;
     const wchar_t* const tray_class = L"AlbireoTrainingTray";
+
+    // The window of the icon at work in the session: at the top level, or among the windows of messages alone,
+    // where the first builds of the icon made it.
+    HWND find_tray()
+    {
+        const HWND top = FindWindowW(tray_class, nullptr);
+        return top != nullptr ? top : FindWindowExW(HWND_MESSAGE, nullptr, tray_class, nullptr);
+    }
     const UINT_PTR refresh_timer = 1;
     // The moving parts of the page of observation, while that page is the one shown.
     const UINT_PTR motion_timer = 2;
@@ -125,7 +142,6 @@ namespace
             {"tab_workspace", {"Workspace", "Espace de travail", "Arbeitsbereich", "Spazio di lavoro",
                                "Espacio de trabajo"}},
             {"tab_resources", {"Resources", "Ressources", "Ressourcen", "Risorse", "Recursos"}},
-            {"tab_role", {"Role", "R\xC3\xB4le", "Rolle", "Ruolo", "Rol"}},
             {"note_state", {"The two roles of this computer, and what the service does with them.",
                          "Les deux r\xC3\xB4les de cet ordinateur et ce que le service en fait.",
                          "Die beiden Rollen dieses Rechners und was der Dienst damit macht.",
@@ -229,9 +245,224 @@ namespace
                 "La versi\xC3\xB3n {v} est\xC3\xA1 lista para instalarse"}},
             {"install_update", {"Install version {v}", "Installer la version {v}", "Version {v} installieren",
                 "Installa la versione {v}", "Instalar la versi\xC3\xB3n {v}"}},
+            {"update_installing", {"Version {v} is being installed", "La version {v} s'installe",
+                "Version {v} wird installiert", "La versione {v} \xC3\xA8 in installazione",
+                "La versi\xC3\xB3n {v} se est\xC3\xA1 instalando"}},
+            {"student_gone", {"The service no longer lists this computer; choose it again in the list of the window.",
+                "Le service ne liste plus ce poste ; choisissez-le de nouveau dans la liste de la fen\xC3\xAAtre.",
+                "Der Dienst f\xC3\xBChrt diesen Rechner nicht mehr auf; w\xC3\xA4hlen Sie ihn erneut in der Liste "
+                "des Fensters.",
+                "Il servizio non elenca pi\xC3\xB9 questo computer; sceglilo di nuovo nella lista della finestra.",
+                "El servicio ya no muestra este equipo; el\xC3\xADjalo de nuevo en la lista de la ventana."}},
             {"apply_update", {"Install the update that is ready", "Installer la mise \xC3\xA0 jour pr\xC3\xAAte",
                 "Die bereite Aktualisierung installieren", "Installa l'aggiornamento pronto",
                 "Instalar la actualizaci\xC3\xB3n lista"}},
+            {"group_protection", {"What this computer gives of its documents",
+                "Ce que cet ordinateur donne de ses documents", "Was dieser Computer von seinen Dokumenten gibt",
+                "Cosa d\xC3\xA0 questo computer dei suoi documenti", "Lo que este equipo da de sus documentos"}},
+            {"local_documents", {"Train on its documents", "Apprendre sur ses documents",
+                "Mit seinen Dokumenten lernen", "Imparare sui suoi documenti", "Aprender con sus documentos"}},
+            {"local_documents_hint", {"Off, this computer trains only on the data a master brings.",
+                "D\xC3\xA9sactiv\xC3\xA9, cet ordinateur n'apprend que sur les donn\xC3\xA9" "es qu'apporte un "
+                "ma\xC3\xAEtre.",
+                "Aus: Dieser Computer lernt nur mit den Daten, die ein Meister bringt.",
+                "Disattivato, questo computer impara solo sui dati che porta un maestro.",
+                "Desactivado, este equipo solo aprende con los datos que aporta un maestro."}},
+            {"protection", {"Protection of its documents", "Protection de ses documents", "Schutz seiner Dokumente",
+                "Protezione dei suoi documenti", "Protecci\xC3\xB3n de sus documentos"}},
+            {"protection_hint", {
+                "Noisy updates say less about the documents; each level holds about forty iterations of a session, "
+                "and the stronger it is, the more computers a session needs to learn from them.",
+                "Des mises \xC3\xA0 jour bruit\xC3\xA9" "es en disent moins sur les documents ; chaque niveau tient "
+                "une quarantaine d'it\xC3\xA9rations d'une session, et plus il est fort, plus une session a besoin "
+                "de postes pour en apprendre.",
+                "Verrauschte Aktualisierungen verraten weniger \xC3\xBC" "ber die Dokumente; jede Stufe reicht "
+                "f\xC3\xBCr etwa vierzig Iterationen einer Sitzung, und je st\xC3\xA4rker sie ist, desto mehr Rechner "
+                "braucht eine Sitzung, um daraus zu lernen.",
+                "Aggiornamenti rumorosi dicono meno dei documenti; ogni livello regge circa quaranta iterazioni di "
+                "una sessione, e pi\xC3\xB9 \xC3\xA8 forte, pi\xC3\xB9 computer servono a una sessione per imparare.",
+                "Las actualizaciones con ruido dicen menos de los documentos; cada nivel aguanta unas cuarenta "
+                "iteraciones de una sesi\xC3\xB3n y, cuanto m\xC3\xA1s fuerte, m\xC3\xA1s equipos necesita una "
+                "sesi\xC3\xB3n para aprender de ellas."}},
+            {"protection_0", {"None: a session of trust, exact updates",
+                "Aucune : session de confiance, mises \xC3\xA0 jour exactes",
+                "Keiner: Sitzung des Vertrauens, genaue Aktualisierungen",
+                "Nessuna: sessione di fiducia, aggiornamenti esatti",
+                "Ninguna: sesi\xC3\xB3n de confianza, actualizaciones exactas"}},
+            {"protection_1", {"Standard: noisy updates, budget 10, about forty iterations",
+                "Standard : mises \xC3\xA0 jour bruit\xC3\xA9" "es, budget 10, une quarantaine d'it\xC3\xA9rations",
+                "Standard: verrauschte Aktualisierungen, Budget 10, etwa vierzig Iterationen",
+                "Standard: aggiornamenti rumorosi, budget 10, circa quaranta iterazioni",
+                "Est\xC3\xA1ndar: actualizaciones con ruido, presupuesto 10, unas cuarenta iteraciones"}},
+            {"protection_2", {"Strong: noisier updates, budget 4, for sessions of many computers",
+                "Renforc\xC3\xA9" "e : mises \xC3\xA0 jour plus bruit\xC3\xA9" "es, budget 4, pour des sessions de "
+                "nombreux postes",
+                "Stark: st\xC3\xA4rker verrauscht, Budget 4, f\xC3\xBCr Sitzungen vieler Rechner",
+                "Forte: aggiornamenti pi\xC3\xB9 rumorosi, budget 4, per sessioni di molti computer",
+                "Reforzada: actualizaciones con m\xC3\xA1s ruido, presupuesto 4, para sesiones de muchos equipos"}},
+            {"protection_3", {"Maximum: very noisy updates, budget 1, for sessions of very many computers",
+                "Maximale : mises \xC3\xA0 jour tr\xC3\xA8s bruit\xC3\xA9" "es, budget 1, pour des sessions de "
+                "tr\xC3\xA8s nombreux postes",
+                "Maximal: sehr verrauscht, Budget 1, f\xC3\xBCr Sitzungen sehr vieler Rechner",
+                "Massima: aggiornamenti molto rumorosi, budget 1, per sessioni di moltissimi computer",
+                "M\xC3\xA1xima: actualizaciones con mucho ruido, presupuesto 1, para sesiones de much\xC3\xADsimos "
+                "equipos"}},
+            {"protection_own", {"Own values: noise {n}, budget {e}", "Valeurs propres : bruit {n}, budget {e}",
+                "Eigene Werte: Rauschen {n}, Budget {e}", "Valori propri: rumore {n}, budget {e}",
+                "Valores propios: ruido {n}, presupuesto {e}"}},
+            {"update_error", {"Updates", "Mises \xC3\xA0 jour", "Aktualisierungen", "Aggiornamenti",
+                "Actualizaciones"}},
+            {"base_model", {"Model of Albireo to adapt", "Mod\xC3\xA8le d'Albireo \xC3\xA0 adapter",
+                "Anzupassendes Modell von Albireo", "Modello di Albireo da adattare",
+                "Modelo de Albireo que adaptar"}},
+            {"base_model_hint", {
+                "Its adapters train on the data of the session, each student holding the same model in its "
+                "Albireo.",
+                "Ses adaptateurs s'entra\xC3\xAEnent sur les donn\xC3\xA9" "es de la session, chaque "
+                "\xC3\xA9l\xC3\xA8ve tenant le m\xC3\xAAme mod\xC3\xA8le dans son Albireo.",
+                "Seine Adapter lernen auf den Daten der Sitzung, jeder Sch\xC3\xBCler mit demselben Modell in seinem "
+                "Albireo.",
+                "I suoi adattatori si addestrano sui dati della sessione, ogni allievo con lo stesso modello nel "
+                "proprio Albireo.",
+                "Sus adaptadores se entrenan con los datos de la sesi\xC3\xB3n, cada alumno con el mismo modelo en su "
+                "Albireo."}},
+            {"adapter_rank", {"Rank of the adapters", "Rang des adaptateurs", "Rang der Adapter",
+                "Rango degli adattatori", "Rango de los adaptadores"}},
+            {"adapter_rank_hint", {"From 1 to 256; a higher rank learns more and weighs more in each round.",
+                "De 1 \xC3\xA0 256 ; un rang plus \xC3\xA9lev\xC3\xA9 apprend davantage et p\xC3\xA8se plus dans "
+                "chaque tour.",
+                "Von 1 bis 256; ein h\xC3\xB6herer Rang lernt mehr und wiegt in jeder Runde mehr.",
+                "Da 1 a 256; un rango pi\xC3\xB9 alto impara di pi\xC3\xB9 e pesa di pi\xC3\xB9 in ogni turno.",
+                "De 1 a 256; un rango m\xC3\xA1s alto aprende m\xC3\xA1s y pesa m\xC3\xA1s en cada turno."}},
+            {"teacher_pick", {"Add a teacher", "Ajouter un enseignant", "Lehrer hinzuf\xC3\xBCgen",
+                "Aggiungi un insegnante", "A\xC3\xB1" "adir un profesor"}},
+            {"teacher_pick_hint", {
+                "The generative models of Albireo; the one chosen joins the teachers, and Albireo downloads it "
+                "when it does not hold it.",
+                "Les mod\xC3\xA8les g\xC3\xA9n\xC3\xA9ratifs d'Albireo ; celui choisi rejoint les enseignants, et "
+                "Albireo le t\xC3\xA9l\xC3\xA9" "charge s'il ne le d\xC3\xA9tient pas.",
+                "Die generativen Modelle von Albireo; das gew\xC3\xA4hlte kommt zu den Lehrern, und Albireo "
+                "l\xC3\xA4" "dt es herunter, wenn es fehlt.",
+                "I modelli generativi di Albireo; quello scelto si aggiunge agli insegnanti, e Albireo lo scarica se "
+                "non lo ha.",
+                "Los modelos generativos de Albireo; el elegido se une a los profesores, y Albireo lo descarga si no "
+                "lo tiene."}},
+            {"pick_base_model", {"Choose the model of Albireo whose adapters the session trains.",
+                "Choisissez le mod\xC3\xA8le d'Albireo dont la session entra\xC3\xAEne les adaptateurs.",
+                "W\xC3\xA4hlen Sie das Modell von Albireo, dessen Adapter die Sitzung trainiert.",
+                "Scegli il modello di Albireo di cui la sessione addestra gli adattatori.",
+                "Elija el modelo de Albireo cuyos adaptadores entrena la sesi\xC3\xB3n."}},
+            {"say_preparing", {
+                "{t}: the session waits for the relay to take it.",
+                "{t} : la session attend que le relais la prenne.",
+                "{t}: Die Sitzung wartet, bis das Relais sie annimmt.",
+                "{t}: la sessione attende che il relay la prenda.",
+                "{t}: la sesi\xC3\xB3n espera a que el rel\xC3\xA9 la tome."}},
+            {"say_running", {"{t}: iteration {r} of {n}.", "{t} : it\xC3\xA9ration {r} sur {n}.",
+                "{t}: Iteration {r} von {n}.", "{t}: iterazione {r} su {n}.", "{t}: iteraci\xC3\xB3n {r} de {n}."}},
+            {"say_paused", {
+                "{t}: paused after iteration {r} of {n}.",
+                "{t} : en pause apr\xC3\xA8s l'it\xC3\xA9ration {r} sur {n}.",
+                "{t}: pausiert nach Iteration {r} von {n}.",
+                "{t}: in pausa dopo l'iterazione {r} su {n}.",
+                "{t}: en pausa tras la iteraci\xC3\xB3n {r} de {n}."}},
+            {"say_ended", {
+                "{t}: ended after {r} iterations, {e}.",
+                "{t} : termin\xC3\xA9" "e apr\xC3\xA8s {r} it\xC3\xA9rations, {e}.",
+                "{t}: beendet nach {r} Iterationen, {e}.",
+                "{t}: terminata dopo {r} iterazioni, {e}.",
+                "{t}: terminada tras {r} iteraciones, {e}."}},
+            {"say_people", {
+                "Students assigned: {m}; computers waiting: {p}.",
+                "\xC3\x89l\xC3\xA8ves affect\xC3\xA9s : {m} ; postes en attente : {p}.",
+                "Zugewiesene Sch\xC3\xBCler: {m}; wartende Rechner: {p}.",
+                "Studenti assegnati: {m}; computer in attesa: {p}.",
+                "Alumnos asignados: {m}; equipos en espera: {p}."}},
+            {"say_adapters", {
+                "Adapters of rank {k} on the model {b} of Albireo.",
+                "Adaptateurs de rang {k} sur le mod\xC3\xA8le {b} d'Albireo.",
+                "Adapter vom Rang {k} auf dem Modell {b} von Albireo.",
+                "Adattatori di rango {k} sul modello {b} di Albireo.",
+                "Adaptadores de rango {k} sobre el modelo {b} de Albireo."}},
+            {"say_student_adapters", {
+                "It trains adapters of the model {b} of its Albireo.",
+                "Il entra\xC3\xAEne des adaptateurs du mod\xC3\xA8le {b} de son Albireo.",
+                "Er trainiert Adapter des Modells {b} seines Albireo.",
+                "Addestra adattatori del modello {b} del suo Albireo.",
+                "Entrena adaptadores del modelo {b} de su Albireo."}},
+            {"say_last_loss", {"Last validated loss: {l}.", "Derni\xC3\xA8re perte valid\xC3\xA9" "e : {l}.",
+                "Letzter best\xC3\xA4tigter Verlust: {l}.", "Ultima perdita convalidata: {l}.",
+                "\xC3\x9Altima p\xC3\xA9rdida validada: {l}."}},
+            {"say_trouble", {"Last difficulty: {e}", "Derni\xC3\xA8re difficult\xC3\xA9 : {e}",
+                "Letzte Schwierigkeit: {e}", "Ultima difficolt\xC3\xA0: {e}", "\xC3\x9Altima dificultad: {e}"}},
+            {"say_joined", {
+                "Joined \"{t}\": the request leaves once the corpus of this computer holds documents.",
+                "\xC2\xAB {t} \xC2\xBB rejointe : la demande part d\xC3\xA8s que le corpus de ce poste tient "
+                "des documents.",
+                "\"{t}\" beigetreten: Die Anfrage geht ab, sobald der Korpus dieses Rechners Dokumente "
+                "enth\xC3\xA4lt.",
+                "\"{t}\" raggiunta: la richiesta parte appena il corpus di questo computer contiene documenti.",
+                "\"{t}\" unida: la solicitud sale en cuanto el corpus de este equipo contiene documentos."}},
+            {"say_waiting", {
+                "Request sent to \"{t}\": its master assigns this computer.",
+                "Demande envoy\xC3\xA9" "e \xC3\xA0 \xC2\xAB {t} \xC2\xBB : son ma\xC3\xAEtre affecte ce poste.",
+                "Anfrage an \"{t}\" gesendet: Ihr Meister weist diesen Rechner zu.",
+                "Richiesta inviata a \"{t}\": il suo maestro assegna questo computer.",
+                "Solicitud enviada a \"{t}\": su maestro asigna este equipo."}},
+            {"say_member", {
+                "Member of \"{t}\": iteration {r}; documents of its corpus: {d}.",
+                "Membre de \xC2\xAB {t} \xC2\xBB : it\xC3\xA9ration {r} ; documents de son corpus : {d}.",
+                "Mitglied von \"{t}\": Iteration {r}; Dokumente des Korpus: {d}.",
+                "Membro di \"{t}\": iterazione {r}; documenti del suo corpus: {d}.",
+                "Miembro de \"{t}\": iteraci\xC3\xB3n {r}; documentos de su corpus: {d}."}},
+            {"say_leaving", {
+                "Leaving \"{t}\": what it computed leaves first, then its data goes.",
+                "D\xC3\xA9part de \xC2\xAB {t} \xC2\xBB : ce qu'il a calcul\xC3\xA9 part d'abord, puis ses "
+                "donn\xC3\xA9" "es s'effacent.",
+                "Verl\xC3\xA4sst \"{t}\": Was er berechnet hat, geht zuerst, dann werden seine Daten "
+                "gel\xC3\xB6scht.",
+                "Uscita da \"{t}\": ci\xC3\xB2 che ha calcolato parte per primo, poi i suoi dati si cancellano.",
+                "Salida de \"{t}\": lo calculado sale primero, luego se borran sus datos."}},
+            {"say_last", {"Last subscription: \"{t}\", {e}.", "Dernier abonnement : \xC2\xAB {t} \xC2\xBB, {e}.",
+                "Letztes Abonnement: \"{t}\", {e}.", "Ultimo abbonamento: \"{t}\", {e}.",
+                "\xC3\x9Altima suscripci\xC3\xB3n: \"{t}\", {e}."}},
+            {"say_computer", {
+                "For its master this computer is {n}, fingerprint {f}.",
+                "Pour son ma\xC3\xAEtre, ce poste est {n}, empreinte {f}.",
+                "F\xC3\xBCr seinen Meister ist dieser Rechner {n}, Fingerabdruck {f}.",
+                "Per il suo maestro questo computer \xC3\xA8 {n}, impronta {f}.",
+                "Para su maestro este equipo es {n}, huella {f}."}},
+            {"say_on_its_own", {"It takes part on its own: {l}", "Il participe de lui-m\xC3\xAAme : {l}",
+                "Er nimmt selbst\xC3\xA4ndig teil: {l}", "Partecipa da s\xC3\xA9: {l}",
+                "Participa por s\xC3\xAD mismo: {l}"}},
+            {"say_on_its_own_alone", {"It takes part on its own.", "Il participe de lui-m\xC3\xAAme.",
+                "Er nimmt selbst\xC3\xA4ndig teil.", "Partecipa da s\xC3\xA9.", "Participa por s\xC3\xAD mismo."}},
+            {"say_asked_only", {
+                "It joins a session when its administrator asks it to.",
+                "Il rejoint une session quand son administrateur le lui demande.",
+                "Er tritt einer Sitzung bei, wenn sein Administrator es verlangt.",
+                "Si unisce a una sessione quando il suo amministratore lo chiede.",
+                "Se une a una sesi\xC3\xB3n cuando su administrador lo pide."}},
+            {"end_objective_reached", {"its objective reached", "objectif atteint", "Ziel erreicht",
+                "obiettivo raggiunto", "objetivo alcanzado"}},
+            {"end_excluded", {"excluded by its master", "exclu par son ma\xC3\xAEtre",
+                "von seinem Meister ausgeschlossen", "escluso dal suo maestro", "excluido por su maestro"}},
+            {"end_master_stopped", {"stopped by its master", "sur arr\xC3\xAAt de son ma\xC3\xAEtre",
+                "von seinem Meister beendet", "per arresto del suo maestro", "por orden de su maestro"}},
+            {"end_student_left", {"left by this computer", "sur d\xC3\xA9part de ce poste",
+                "von diesem Rechner verlassen", "per uscita di questo computer", "por salida de este equipo"}},
+            {"end_privacy_budget", {
+                "its protected participation used up",
+                "participation prot\xC3\xA9g\xC3\xA9" "e \xC3\xA9puis\xC3\xA9" "e",
+                "gesch\xC3\xBCtzte Teilnahme aufgebraucht",
+                "partecipazione protetta esaurita",
+                "participaci\xC3\xB3n protegida agotada"}},
+            {"end_converged", {"the model no longer improves", "le mod\xC3\xA8le ne progresse plus",
+                "das Modell verbessert sich nicht mehr", "il modello non migliora pi\xC3\xB9",
+                "el modelo ya no mejora"}},
+            {"end_time_limit", {"its time limit reached", "dur\xC3\xA9" "e \xC3\xA9" "coul\xC3\xA9" "e",
+                "Dauer abgelaufen",
+                "durata scaduta", "duraci\xC3\xB3n agotada"}},
             {"computing", {"Computing", "Calcul en cours", "Berechnung l\xC3\xA4uft", "Calcolo in corso",
                            "Calculando"}},
             {"paused", {"Paused", "En pause", "Pausiert", "In pausa", "En pausa"}},
@@ -431,11 +662,7 @@ namespace
                               "Architektur (cygnus-test, -s, -m)",
                               "Architettura (cygnus-test, -s, -m)",
                               "Arquitectura (cygnus-test, -s, -m)"}},
-            {"objective", {"Objective (foundation, distillation)",
-                           "Objectif (foundation, distillation)",
-                           "Ziel (foundation, distillation)",
-                           "Obiettivo (foundation, distillation)",
-                           "Objetivo (foundation, distillation)"}},
+            {"objective", {"Objective", "Objectif", "Ziel", "Obiettivo", "Objetivo"}},
             {"data_folder", {"Folder of the data of the master",
                              "Dossier des donn\xC3\xA9" "es du ma\xC3\xAEtre",
                              "Datenordner des Masters",
@@ -456,11 +683,6 @@ namespace
                            "Sprachen (fr;en;de;es;it)",
                            "Lingue (fr;en;de;es;it)",
                            "Idiomas (fr;en;de;es;it)"}},
-            {"teachers_list", {"Models of Albireo",
-                               "Mod\xC3\xA8les d'Albireo",
-                               "Modelle von Albireo",
-                               "Modelli di Albireo",
-                               "Modelos de Albireo"}},
             {"generate", {"Generate the dialogues",
                           "G\xC3\xA9n\xC3\xA9rer les dialogues",
                           "Dialoge erzeugen",
@@ -476,25 +698,6 @@ namespace
                                   "Dialoge l\xC3\xB6schen",
                                   "Cancella i dialoghi",
                                   "Borrar los di\xC3\xA1logos"}},
-            {"albireo_models", {"Generative models of Albireo, to name as teachers by their identifier:",
-                                "Mod\xC3\xA8les g\xC3\xA9n\xC3\xA9ratifs d'Albireo, \xC3\xA0 nommer comme "
-                                "enseignants par leur identifiant :",
-                                "Generative Modelle von Albireo, als Lehrer mit ihrer Kennung anzugeben:",
-                                "Modelli generativi di Albireo, da indicare come insegnanti con il loro "
-                                "identificativo:",
-                                "Modelos generativos de Albireo, que se indican como profesores por su "
-                                "identificador:"}},
-            {"general_note", {"During the generation, Albireo serves each teacher it does not serve yet as its "
-                              "general model, then takes back its own.",
-                              "Pendant la g\xC3\xA9n\xC3\xA9ration, Albireo sert comme mod\xC3\xA8le "
-                              "g\xC3\xA9n\xC3\xA9ral chaque enseignant qu'il ne sert pas d\xC3\xA9j\xC3\xA0, puis "
-                              "reprend le sien.",
-                              "W\xC3\xA4hrend der Erzeugung verwendet Albireo jeden Lehrer, den es noch nicht "
-                              "bereitstellt, als allgemeines Modell und danach wieder sein eigenes.",
-                              "Durante la generazione, Albireo usa come modello generale ogni insegnante che non "
-                              "serve gi\xC3\xA0, poi riprende il proprio.",
-                              "Durante la generaci\xC3\xB3n, Albireo usa como modelo general cada profesor que "
-                              "a\xC3\xBAn no sirve y luego recupera el suyo."}},
             {"no_teacher", {"Name one teacher at least, by its identifier among the models of Albireo.",
                             "Nommez au moins un enseignant, par son identifiant parmi les mod\xC3\xA8les d'Albireo.",
                             "Geben Sie mindestens einen Lehrer mit seiner Kennung unter den Modellen von Albireo an.",
@@ -567,8 +770,6 @@ namespace
             {"group_rounds", {"The rounds", "Les tours", "Die Runden", "I turni", "Los turnos"}},
             {"group_distillation", {"The distillation", "La distillation", "Die Destillation", "La distillazione",
                                     "La destilaci\xC3\xB3n"}},
-            {"group_join", {"Joining a session", "Rejoindre une session", "Einer Sitzung beitreten",
-                            "Aderire a una sessione", "Unirse a una sesi\xC3\xB3n"}},
             {"group_identity", {"The master of this infrastructure", "Le ma\xC3\xAEtre de cette infrastructure",
                 "Der Meister dieser Infrastruktur", "Il maestro di questa infrastruttura",
                 "El maestro de esta infraestructura"}},
@@ -600,8 +801,6 @@ namespace
                 "Una huella tiene 64 cifras hexadecimales."}},
             {"group_relay", {"The relay", "Le relais", "Das Relais", "Il rel\xC3\xA8", "El rel\xC3\xA9"}},
             {"choose", {"Choose", "Choisir", "W\xC3\xA4hlen", "Scegli", "Elegir"}},
-            {"unsaved", {"changed, not saved", "modifi\xC3\xA9" "e, non enregistr\xC3\xA9" "e",
-                         "ge\xC3\xA4ndert, nicht gespeichert", "modificata, non salvata", "modificada, sin guardar"}},
             {"unit_mb", {"MB", "Mo", "MB", "MB", "MB"}},
             {"unit_rounds", {"rounds", "tours", "Runden", "turni", "turnos"}},
             {"unit_minutes", {"minutes", "minutes", "Minuten", "minuti", "minutos"}},
@@ -652,11 +851,17 @@ namespace
                                    "Die Form des Modells, das die Sitzung trainiert.",
                                    "La forma del modello che la sessione addestra.",
                                    "La forma del modelo que la sesi\xC3\xB3n entrena."}},
-            {"objective_hint", {"A foundation learns from texts, a distillation from a teacher.",
-                                "Une fondation apprend de textes, une distillation d'un enseignant.",
-                                "Eine Grundlage lernt aus Texten, eine Destillation von einem Lehrer.",
-                                "Una fondazione impara dai testi, una distillazione da un insegnante.",
-                                "Una fundaci\xC3\xB3n aprende de textos, una destilaci\xC3\xB3n de un maestro."}},
+            {"objective_hint", {
+                "A foundation learns from texts, a distillation from a teacher, a fine tuning takes up an export, "
+                "and adapters fine-tune a model of Albireo.",
+                "Une fondation apprend de textes, une distillation d'un enseignant, un r\xC3\xA9glage fin reprend un "
+                "export, et des adaptateurs affinent un mod\xC3\xA8le d'Albireo.",
+                "Eine Grundlage lernt aus Texten, eine Destillation von einem Lehrer, eine Feinabstimmung setzt einen "
+                "Export fort, und Adapter verfeinern ein Modell von Albireo.",
+                "Una fondazione impara dai testi, una distillazione da un insegnante, una messa a punto riprende un "
+                "export, e gli adattatori affinano un modello di Albireo.",
+                "Una fundaci\xC3\xB3n aprende de textos, una destilaci\xC3\xB3n de un maestro, un ajuste fino "
+                "retoma una exportaci\xC3\xB3n, y los adaptadores afinan un modelo de Albireo."}},
             {"rounds_hint", {"The session closes once they are done.", "La session se ferme une fois faits.",
                              "Die Sitzung schlie\xC3\x9Ft, sobald sie getan sind.",
                              "La sessione si chiude una volta fatti.", "La sesi\xC3\xB3n se cierra una vez hechos."}},
@@ -721,14 +926,15 @@ namespace
                                 "Allievo ne raggiunge una.",
                                 "Ninguna sesi\xC3\xB3n en este ordenador: la p\xC3\xA1gina Maestro abre una, la "
                                 "p\xC3\xA1gina Alumno se une a una."}},
-            {"pool_at_work", {"students at work", "\xC3\xA9" "l\xC3\xA8ves au travail", "", "", ""}},
-            {"pool_waiting", {"waiting to join", "en attente d'entr\xC3\xA9" "e", "", "", ""}},
-            {"pool_drawn", {"drawn", "tir\xC3\xA9s", "", "", ""}},
-            {"pool_sent", {"have sent", "ont envoy\xC3\xA9", "", "", ""}},
-            {"label_their_master", {"their master", "leur ma\xC3\xAEtre", "", "", ""}},
+            {"pool_at_work", {"students at work", "\xC3\xA9" "l\xC3\xA8ves au travail", "Sch\xC3\xBCler bei der Arbeit",
+                "allievi al lavoro", "alumnos trabajando"}},
+            {"pool_waiting", {"waiting to join", "en attente d'entr\xC3\xA9" "e", "warten auf Aufnahme",
+                "in attesa di ingresso", "esperando entrar"}},
+            {"pool_drawn", {"drawn", "tir\xC3\xA9s", "gezogen", "estratti", "sorteados"}},
+            {"pool_sent", {"have sent", "ont envoy\xC3\xA9", "haben gesendet", "hanno inviato", "han enviado"}},
+            {"label_their_master", {"their master", "leur ma\xC3\xAEtre", "ihr Meister", "il loro maestro",
+                "su maestro"}},
             {"label_master", {"master", "ma\xC3\xAEtre", "Meister", "maestro", "maestro"}},
-            {"label_student", {"student", "\xC3\xA9l\xC3\xA8ve", "Sch\xC3\xBCler", "allievo", "alumno"}},
-            {"label_waiting", {"waiting", "en attente", "wartend", "in attesa", "en espera"}},
             {"label_here", {"this computer", "cet ordinateur", "dieser Rechner", "questo computer",
                             "este ordenador"}},
             {"word_members", {"members", "membres", "Mitglieder", "membri", "miembros"}},
@@ -758,10 +964,9 @@ namespace
             {"since_last", {"at the last iteration", "\xC3\xA0 la derni\xC3\xA8re it\xC3\xA9ration",
                             "in der letzten Runde", "all'ultimo turno", "en el \xC3\xBAltimo turno"}},
             {"iteration", {"Iteration", "It\xC3\xA9ration", "Runde", "Turno", "Turno"}},
-            {"word_budget", {"Privacy budget", "Budget de confidentialit\xC3\xA9", "Datenschutzbudget",
-                             "Budget di riservatezza", "Presupuesto de privacidad"}},
-            {"word_norm", {"Clipping norm", "Norme d'\xC3\xA9" "cr\xC3\xAAtage", "Begrenzungsnorm", "Norma di taglio",
-                           "Norma de recorte"}},
+            {"word_budget", {"Protected participation used",
+                "Participation prot\xC3\xA9g\xC3\xA9" "e utilis\xC3\xA9" "e", "Genutzte gesch\xC3\xBCtzte Teilnahme",
+                "Partecipazione protetta usata", "Participaci\xC3\xB3n protegida usada"}},
             {"start_from", {"Model taken up", "Mod\xC3\xA8le repris", "\xC3\x9C" "bernommenes Modell",
                             "Modello ripreso", "Modelo retomado"}},
             {"start_from_hint", {"The parameters.bin of a session exported, of the same architecture; empty, the "
@@ -913,17 +1118,25 @@ namespace
         {tab_data, "pseudonymize", "yes", row_kind::toggle, "group_fictive"},
         {tab_data, "import_folder", "", row_kind::folder, "group_fictive", "", "", true},
         {tab_data, "import_pseudonymize", "yes", row_kind::toggle, "group_fictive"},
+        // What this computer gives of its documents, and how blurred its updates on them are, in words.
+        {tab_data, "local_documents", "yes", row_kind::toggle, "group_protection"},
+        {tab_data, "protection", "", row_kind::choice, "group_protection", "", ""},
         {tab_master, "title", "Albireo-Training", row_kind::text, "group_session"},
         {tab_master, "architecture", "cygnus-s", row_kind::choice, "group_session", "", ""},
         {tab_master, "objective", "foundation", row_kind::choice, "group_session", "",
-            "foundation;distillation;fine_tuning"},
+            "foundation;distillation;fine_tuning;adapters"},
         {tab_master, "start_from", "", row_kind::file, "group_session", "", "", true},
+        // A session of adapters: the model of Albireo it adapts, among those Albireo installed, and their rank.
+        {tab_master, "base_model", "-", row_kind::choice, "group_session", "", "-"},
+        {tab_master, "adapter_rank", "16", row_kind::number, "group_session"},
         {tab_master, "rounds", "40", row_kind::number, "group_rounds", "unit_rounds"},
         {tab_master, "round_minutes", "60", row_kind::number, "group_rounds", "unit_minutes"},
         {tab_master, "min_students", "2", row_kind::number, "group_rounds", "unit_students"},
         // The computers of the infrastructure, which the service lists: those waiting, those of the session and
         // those set aside.
         {tab_master, "pool_student", "", row_kind::choice, "group_pool", "", ""},
+        // The generative models of Albireo, which the service lists: the one chosen joins the teachers.
+        {tab_master, "teacher_pick", "", row_kind::choice, "group_distillation", "", ""},
         {tab_master, "teachers", "", row_kind::text, "group_distillation"},
         {tab_master, "dialogues", "500", row_kind::number, "group_distillation", "unit_dialogues"},
         {tab_master, "languages", "fr;en", row_kind::text, "group_distillation"},
@@ -942,7 +1155,7 @@ namespace
         {tab_master, "create"}, {tab_master, "assign"}, {tab_master, "accept"}, {tab_master, "exclude"},
         {tab_master, "readmit"}, {tab_master, "pause"}, {tab_master, "resume"}, {tab_master, "show_key"},
         {tab_master, "dissolve"},
-        {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "teachers_list"}, {tab_master, "generate"},
+        {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "generate"},
         {tab_master, "stop_generation"}, {tab_master, "clear_generation"},
         {tab_student, "save_computer"}, {tab_student, "join"}, {tab_student, "leave"}, {tab_student, "inventory"},
         {tab_settings, "save"}, {tab_settings, "lead"}, {tab_settings, "follow"},
@@ -987,6 +1200,40 @@ namespace
         return t;
     }
 
+    // A text of the window with its marks replaced by their values.
+    std::wstring say(const char* key, std::initializer_list<std::pair<const wchar_t*, std::wstring>> values)
+    {
+        // The marks of the text replaced in one pass: a value that holds a mark stays as it is.
+        const std::wstring text = tr(key);
+        std::wstring out;
+        for (size_t i = 0; i < text.size();)
+        {
+            bool replaced = false;
+            for (const auto& v : values)
+            {
+                const size_t n = std::wcslen(v.first);
+                if (text.compare(i, n, v.first) == 0)
+                {
+                    out += v.second;
+                    i += n;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                out += text[i++];
+        }
+        return out;
+    }
+
+    // Why a session or a subscription ended, in words where the window has them, as the service says it otherwise.
+    std::wstring end_words(const std::string& reason)
+    {
+        static const std::set<std::string> told = {"objective_reached", "excluded", "master_stopped", "student_left",
+            "privacy_budget", "converged", "time_limit"};
+        return told.count(reason) ? tr(("end_" + reason).c_str()) : widen(reason.empty() ? std::string("-") : reason);
+    }
+
     std::wstring tab_text(int tab, const json& s)
     {
         std::wstring t;
@@ -1010,6 +1257,16 @@ namespace
             t += L"CPU: " + number(r["cpu_celsius"].as_double(-1), "C") + L"   GPU: " +
                  number(r["gpu_celsius"].as_double(-1), "C") + L"\r\n";
             t += L"Memory: " + number(r["memory_available"].as_double(-1) * 100, "%") + L"\r\n";
+            // The updates of the component: the version installing, or the one ready to install, and what went wrong.
+            const json& u = s["update"];
+            if (u.contains("installing"))
+                t += L"\r\n" + say("update_installing", {{L"{v}", widen(u["installing"].as_string())}}) + L"\r\n";
+            else if (u.contains("staged"))
+                t += L"\r\n" + say("update_ready", {{L"{v}", widen(u["staged"].as_string())}}) + L"\r\n";
+            if (!u["install_error"].as_string().empty())
+                t += L"\r\n" + tr("update_error") + L": " + widen(u["install_error"].as_string()) + L"\r\n";
+            if (!u["error"].as_string().empty())
+                t += L"\r\n" + tr("update_error") + L": " + widen(u["error"].as_string()) + L"\r\n";
         }
         else if (tab == 1)
         {
@@ -1027,70 +1284,83 @@ namespace
             const json& roles = s["roles"];
             if (!roles.is_object())
                 return tr("roles_off") + (tab == tab_master ? distillation_text(s["distillation"]) : std::wstring());
-            // A field of the status, a round of the session named an iteration, as the labels and the website say.
-            const auto line = [](const json& o, const char* name) {
-                std::string label = name;
-                const size_t round = label.find("round");
-                if (round != std::string::npos)
-                    label.replace(round, 5, "iteration");
-                return o.contains(name) ? widen(label + ": " +
-                    (o[name].is_string() ? o[name].as_string() : o[name].dump())) + L"\r\n" : std::wstring();
-            };
             if (tab == tab_master)
             {
                 if (!roles.contains("master"))
                     return tr("no_master") + distillation_text(s["distillation"]);
                 const json& m = roles["master"];
-                for (const char* name : {"title", "session", "architecture", "objective", "data_shares", "data_bytes",
-                                         "created", "create_error", "ended", "end_reason", "rounds",
-                                         "rounds_planned", "members", "paused", "queued", "orders", "digest",
-                                         "last_error"})
-                    t += line(m, name);
-                const json& pending = m["pending"];
-                if (pending.size() > 0)
-                {
-                    t += L"\r\nrequests:\r\n";
-                    for (const json& q : pending.elements())
-                        t += L"  " + widen(q["key"].as_string()) + L"  memory " +
-                             std::to_wstring(q["memory_mb"].as_int()) + L" MB\r\n";
-                }
-                t += L"\r\niterations:\r\n";
-                for (const json& r : m["last_rounds"].elements())
-                {
-                    wchar_t b[200];
-                    swprintf(b, 200, L"  %lld  %s  updates %lld  evaluations %lld  loss %s\r\n", r["round"].as_int(),
-                        r["accepted"].as_bool() ? L"accepted" : L"rejected", r["updates"].as_int(),
-                        r["evaluations"].as_int(), r.contains("validated") ?
-                            std::to_wstring(r["validated"].as_double()).c_str() : L"-");
-                    t += b;
-                }
+                // The session in sentences: where it stands, who takes part, how the model goes, what went wrong.
+                const std::wstring title = widen(m["title"].as_string());
+                const std::wstring r = std::to_wstring(m["rounds"].as_int(0));
+                const std::wstring n = std::to_wstring(m["rounds_planned"].as_int(0));
+                if (!m["created"].as_bool(false))
+                    t += say("say_preparing", {{L"{t}", title}});
+                else if (m["ended"].as_bool(false) || m["closed"].as_bool(false))
+                    t += say("say_ended", {{L"{t}", title}, {L"{r}", r},
+                        {L"{e}", end_words(m["end_reason"].as_string())}});
+                else if (m["paused"].as_bool(false))
+                    t += say("say_paused", {{L"{t}", title}, {L"{r}", r}, {L"{n}", n}});
+                else
+                    t += say("say_running", {{L"{t}", title}, {L"{r}", r}, {L"{n}", n}});
+                if (m.contains("base_model"))
+                    t += L"\r\n" + say("say_adapters", {{L"{k}", std::to_wstring(m["rank"].as_int(0))},
+                        {L"{b}", widen(m["base_model"].as_string())}});
+                t += L"\r\n" + say("say_people", {{L"{m}", std::to_wstring(m["members"].as_int(0))},
+                    {L"{p}", std::to_wstring(m["pending_count"].as_int(static_cast<long long>(m["pending"].size())))}});
+                // The last loss a round validated, which a round without one leaves to the rounds before.
+                const json& rounds = m["last_rounds"];
+                for (size_t k = rounds.size(); k > 0; --k)
+                    if (rounds[k - 1].contains("validated"))
+                    {
+                        t += L"\r\n" + say("say_last_loss",
+                            {{L"{l}", widen(ui::format_decimal(rounds[k - 1]["validated"].as_double(), 4))}});
+                        break;
+                    }
+                const std::string trouble = m["create_error"].as_string().empty() ? m["last_error"].as_string() :
+                    m["create_error"].as_string();
+                if (!trouble.empty())
+                    t += L"\r\n" + say("say_trouble", {{L"{e}", widen(trouble)}});
+                t += L"\r\n";
                 t += distillation_text(s["distillation"]);
             }
             else if (tab == tab_student)
             {
                 if (roles.contains("student"))
                 {
+                    // The subscription in a sentence: joined, waiting for its master, a member, or leaving.
                     const json& st = roles["student"];
-                    for (const char* name : {"title", "session", "architecture", "subscribed", "accepted", "round",
-                                             "local_loss", "corpus_documents", "epsilon", "queued", "digest",
-                                             "leaving", "ending", "end_reason", "last_error"})
-                        t += line(st, name);
+                    const std::wstring title = widen(st["title"].as_string());
+                    if (st["leaving"].as_bool(false) || st.contains("ending"))
+                        t += say("say_leaving", {{L"{t}", title}});
+                    else if (st["accepted"].as_bool(false))
+                        t += say("say_member", {{L"{t}", title}, {L"{r}", std::to_wstring(st["round"].as_int(0))},
+                            {L"{d}", std::to_wstring(std::max<long long>(0, st["corpus_documents"].as_int(0)))}});
+                    else if (st["subscribed"].as_bool(false))
+                        t += say("say_waiting", {{L"{t}", title}});
+                    else
+                        t += say("say_joined", {{L"{t}", title}});
+                    if (st.contains("base_model"))
+                        t += L"\r\n" + say("say_student_adapters", {{L"{b}", widen(st["base_model"].as_string())}});
+                    if (!st["last_error"].as_string().empty() && st["accepted"].as_bool(false))
+                        t += L"\r\n" + say("say_trouble", {{L"{e}", widen(st["last_error"].as_string())}});
+                    t += L"\r\n";
                 }
                 else
                     t = tr("no_student") + L"\r\n";
                 if (roles.contains("last_student"))
-                {
-                    t += L"\r\nlast subscription:\r\n";
-                    for (const char* name : {"title", "end_reason", "round", "digest", "local_loss"})
-                        t += L"  " + line(roles["last_student"], name);
-                }
+                    t += say("say_last", {{L"{t}", widen(roles["last_student"]["title"].as_string())},
+                        {L"{e}", end_words(roles["last_student"]["end_reason"].as_string())}}) + L"\r\n";
                 // This computer as its master sees it, and what its last look for a session found.
                 const json& computer = roles["role"]["computer"];
                 if (computer.is_object())
                 {
-                    t += L"\r\nthis computer:\r\n";
-                    for (const char* name : {"name", "fingerprint", "available", "look"})
-                        t += L"  " + line(computer, name);
+                    const std::string name = computer["name"].as_string();
+                    t += say("say_computer", {{L"{n}", widen(name.empty() ? std::string("-") : name)},
+                        {L"{f}", widen(computer["fingerprint"].as_string().substr(0, 16))}}) + L"\r\n";
+                    const std::string look = computer["look"].as_string();
+                    t += !computer["available"].as_bool(true) ? tr("say_asked_only") : look.empty() ?
+                        tr("say_on_its_own_alone") : say("say_on_its_own", {{L"{l}", widen(look)}});
+                    t += L"\r\n";
                 }
             }
             else
@@ -1331,6 +1601,28 @@ namespace
     // The name and the participation of this computer, written again only when the service changes them.
     std::string computer_read;
 
+    /*
+        The protection of the documents of this computer in four words (core/policy.h), the level whose floor of
+        noise and bound of the budget the policy holds; values of no level are shown as such after the four words,
+        and a saving that leaves the list where it was keeps them.
+    */
+    int protection_read = 0;
+
+    void show_protection(HWND list, double noise_floor, double max_epsilon)
+    {
+        protection_read = protection_level_of(noise_floor, max_epsilon);
+        while (SendMessageW(list, CB_GETCOUNT, 0, 0) > protection_level_count)
+            SendMessageW(list, CB_DELETESTRING, protection_level_count, 0);
+        if (protection_read < 0)
+        {
+            const std::wstring own = say("protection_own", {{L"{n}", widen(ui::format_decimal(noise_floor, 2))},
+                {L"{e}", max_epsilon > 0 ? widen(ui::format_decimal(max_epsilon, 2)) : std::wstring(L"-")}});
+            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(own.c_str()));
+        }
+        SendMessageW(list, CB_SETCURSEL, static_cast<WPARAM>(protection_read < 0 ? protection_level_count :
+            protection_read), 0);
+    }
+
     void fill_policy_fields(const json& p)
     {
         if (!p.is_object() || !p.contains("pseudonymize"))
@@ -1351,19 +1643,26 @@ namespace
         set_field("max_file_mb", std::to_wstring(p["max_file_mb"].as_int(64)));
         set_field("pseudonymize", p["pseudonymize"].as_bool(true) ? L"yes" : L"no");
         set_field("import_pseudonymize", p["import_pseudonymize"].as_bool(true) ? L"yes" : L"no");
+        set_field("local_documents", p["local_documents"].as_bool(true) ? L"yes" : L"no");
+        for (field& f : fields)
+            if (std::string(f.label) == "protection" && f.edit)
+                show_protection(f.edit, p["noise_floor"].as_double(0), p["max_epsilon"].as_double(0));
         policy_read = sha256_hex(p.dump());
         policy_filled = true;
     }
 
     void select_page(HWND h, int which);
+    void fill_models(const json& models);
 
     void refresh()
     {
         if (!window || !IsWindowVisible(window)) return;
-        json s, request = json::object();
+        json reply, request = json::object();
         request["type"] = "status";
-        if (!ask_service(request, s)) s = json();
-        last_status = s;
+        if (!ask_service(request, reply)) reply = json();
+        last_status = reply;
+        // Read through a constant: a member read adds nothing to the status, which stays as the service gave it.
+        const json& s = last_status;
         /*
             The role this computer holds: a computer that stops leading its infrastructure, or that pinned
             a master after leading none, loses or gains the page of the master between two readings, and
@@ -1383,6 +1682,7 @@ namespace
             fill_policy_fields(s["policy"]);
         fill_architectures(s["roles"]["architectures"]);
         fill_pool(s["roles"]);
+        fill_models(s["albireo_models"]);
         const json& computer = s["roles"]["role"]["computer"];
         if (computer.is_object() && computer.dump() != computer_read)
         {
@@ -1507,33 +1807,77 @@ namespace
         return narrow(w);
     }
 
-    // The generative models of Albireo, which an administrator reads without elevation, to name the teachers.
-    void show_teachers()
+    /*
+        The generative models of Albireo, which the service reads every five minutes: every one of them in the list
+        of the teachers, which Albireo downloads when it does not hold it, and those it installed in the list of the
+        models a session of adapters fine-tunes, "-" first for none. A list is written again only when the models
+        change, and the choice made stays while its model does.
+    */
+    std::vector<std::string> teacher_ids;
+
+    void fill_models(const json& models)
     {
-        json request = json::object(), reply;
-        request["type"] = "distillation_models";
-        if (!ask_service(request, reply))
-        {
-            MessageBoxW(window, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+        if (!models.is_array())
             return;
-        }
-        if (reply.contains("error"))
+        std::vector<std::wstring> teachers, installed;
+        std::vector<std::string> ids;
+        installed.push_back(L"-");
+        for (const json& m : models.elements())
         {
-            MessageBoxW(window, widen(reply["error"].as_string()).c_str(), L"Albireo-Training", MB_ICONERROR);
+            const std::string id = m["id"].as_string();
+            const bool held = m["installed"].as_bool(false);
+            ids.push_back(id);
+            teachers.push_back(widen(id) + L"   (" + tr(held ? "installed" : "to_download") +
+                (m["served"].as_bool(false) ? L", " + tr("served") : std::wstring()) + L")");
+            if (held)
+                installed.push_back(widen(id));
+        }
+        for (field& f : fields)
+        {
+            const std::string label = f.label;
+            if ((label != "teacher_pick" && label != "base_model") || !f.edit)
+                continue;
+            const std::vector<std::wstring>& lines = label == "teacher_pick" ? teachers : installed;
+            std::wstring listed;
+            for (const std::wstring& l : lines)
+                listed += l + L"\n";
+            if (listed == f.filled)
+                continue;
+            const std::wstring chosen = label == "base_model" ? field_text("base_model") : std::wstring();
+            SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
+            for (const std::wstring& l : lines)
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(l.c_str()));
+            if (label == "base_model")
+            {
+                // The model chosen stays chosen while it is listed, found by its whole identifier.
+                const LRESULT at = SendMessageW(f.edit, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
+                    reinterpret_cast<LPARAM>((chosen.empty() ? std::wstring(L"-") : chosen).c_str()));
+                SendMessageW(f.edit, CB_SETCURSEL, static_cast<WPARAM>(at == CB_ERR ? 0 : at), 0);
+            }
+            f.filled = listed;
+        }
+        teacher_ids = ids;
+    }
+
+    // A teacher chosen in the list joins the teachers of the field, with a weight of one, once.
+    void add_teacher(field& pick)
+    {
+        const LRESULT at = SendMessageW(pick.edit, CB_GETCURSEL, 0, 0);
+        SendMessageW(pick.edit, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+        if (at < 0 || static_cast<size_t>(at) >= teacher_ids.size())
             return;
-        }
-        std::wstring list = tr("albireo_models") + L"\r\n";
-        for (const json& m : reply["models"].elements())
-        {
-            wchar_t size[64];
-            swprintf(size, 64, L"%.1f GB", m["size"].as_double(0) / 1e9);
-            list += L"\r\n" + widen(m["id"].as_string()) + L"   (" + widen(m["publisher"].as_string()) + L", " +
-                widen(m["license"].as_string()) + L", " + size + L", " + tr(m["installed"].as_bool(false) ?
-                "installed" : "to_download") + (m["served"].as_bool(false) ? L", " + tr("served") : std::wstring()) +
-                L")";
-        }
-        list += L"\r\n\r\n" + tr("general_note");
-        MessageBoxW(window, list.c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+        const std::wstring id = widen(teacher_ids[static_cast<size_t>(at)]);
+        std::wstring teachers = field_text("teachers");
+        for (const std::wstring& item : typed_list(teachers))
+            if (item.substr(0, item.rfind(L':')) == id)
+                return;
+        teachers += (typed_list(teachers).empty() ? std::wstring() : std::wstring(L"; ")) + id;
+        for (field& f : fields)
+            if (std::string(f.label) == "teachers" && f.edit)
+            {
+                SetWindowTextW(f.edit, teachers.c_str());
+                SendMessageW(f.edit, EM_SETMODIFY, TRUE, 0);
+            }
     }
 
     void on_action(const std::string& label)
@@ -1594,6 +1938,24 @@ namespace
             p["max_file_mb"] = std::max<long long>(1, std::min<long long>(4096, field_number("max_file_mb", 64)));
             p["pseudonymize"] = pseudonymize == 1;
             p["import_pseudonymize"] = import_pseudonymize == 1;
+            int local_documents = 1;
+            if (!answer(field_text("local_documents"), local_documents))
+            {
+                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            p["local_documents"] = local_documents == 1;
+            // A level chosen anew sets its floor and its bound; the elevated copy keeps those of the policy otherwise.
+            for (const field& f : fields)
+                if (std::string(f.label) == "protection" && f.edit)
+                {
+                    const LRESULT level = SendMessageW(f.edit, CB_GETCURSEL, 0, 0);
+                    if (level >= 0 && level < protection_level_count && level != protection_read)
+                    {
+                        p["noise_floor"] = protection_levels[level].noise_floor;
+                        p["max_epsilon"] = protection_levels[level].max_epsilon;
+                    }
+                }
             q["type"] = "policy";
             q["fields"] = p;
             q["read"] = policy_read;
@@ -1605,14 +1967,29 @@ namespace
             const std::string title = narrow(field_text("title"));
             const std::string architecture = typed_choice("architecture"), objective = typed_choice("objective"),
                 folder = narrow(field_text("data_folder"));
-            if (objective != "foundation" && objective != "distillation" && objective != "fine_tuning")
+            if (objective != "foundation" && objective != "distillation" && objective != "fine_tuning" &&
+                    objective != "adapters")
             {
                 MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
                 return;
             }
             m["title"] = title.empty() ? std::string("Albireo-Training") : title;
             m["architecture"] = architecture.empty() ? std::string("cygnus-s") : architecture;
-            m["objective"] = objective;
+            // Adapters fine-tune the model of Albireo chosen in its list, at the rank given.
+            if (objective == "adapters")
+            {
+                const std::string model = narrow(field_text("base_model"));
+                if (model.empty() || model == "-")
+                {
+                    MessageBoxW(window, tr("pick_base_model").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return;
+                }
+                json adapters = json::object();
+                adapters["rank"] = std::max<long long>(1, std::min<long long>(256, field_number("adapter_rank", 16)));
+                m["base_model"] = model;
+                m["adapters"] = adapters;
+            }
+            m["objective"] = objective == "adapters" ? std::string("fine_tuning") : objective;
             if (!folder.empty())
                 m["data_folder"] = folder;
             const std::string taken_up = narrow(field_text("start_from"));
@@ -1641,10 +2018,6 @@ namespace
                     json a = json::object();
                     a["type"] = "master_accept";
                     a["key"] = p["key"].as_string();
-                    json shown = json::object();
-                    shown["name"] = p["name"].as_string();
-                    shown["identity"] = p["identity"].as_string();
-                    a["display"] = shown;
                     requests.push_back(a);
                 }
         }
@@ -1670,11 +2043,6 @@ namespace
                 q["type"] = label == "assign" ? "master_accept" : "master_exclude";
                 q["key"] = c->key;
             }
-            // What the confirmation shows of the computer, which the elevated copy takes off before it sends.
-            json shown = json::object();
-            shown["name"] = c->name;
-            shown["identity"] = c->identity;
-            q["display"] = shown;
             requests.push_back(q);
         }
         else if (label == "pause" || label == "resume")
@@ -1697,11 +2065,6 @@ namespace
             q["name"] = name;
             q["available"] = field_text("available") != L"no";
             requests.push_back(q);
-        }
-        else if (label == "teachers_list")
-        {
-            show_teachers();
-            return;
         }
         else if (label == "generate")
         {
@@ -2643,8 +3006,8 @@ namespace
         RECT name = {box.left, box.top, box.right, box.top + sc(h, 16)};
         write(dc, tr("word_budget"), name, color_dim, ui::font_kind::note, DT_SINGLELINE);
         RECT value = {box.left, box.top + sc(h, 16), box.right, box.top + sc(h, 38)};
-        write(dc, widen(ui::format_decimal(spent, 2)) + L" " + tr("of") + L" " +
-            widen(ui::format_decimal(max, 2)), value, color_ink, ui::font_kind::bold, DT_SINGLELINE);
+        write(dc, std::to_wstring(static_cast<int>(std::lround(std::min(100.0, 100 * spent / max)))) + L" %", value,
+            color_ink, ui::font_kind::bold, DT_SINGLELINE);
         const RECT gauge = {box.left, box.top + sc(h, 42), box.right, box.top + sc(h, 48)};
         const double part = spent / max;
         bar(dc, h, gauge, part, part > 0.8 ? RGB(217, 178, 58) : color_student);
@@ -2940,6 +3303,9 @@ namespace
                     if (f.kind == row_kind::choice)
                     {
                         f.edit = ui::combo(h, id);
+                        if (std::string(f.label) == "protection")
+                            for (const char* level : {"protection_0", "protection_1", "protection_2", "protection_3"})
+                                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tr(level).c_str()));
                         for (const std::wstring& value : typed_list(widen(f.values)))
                             SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(value.c_str()));
                         SendMessageW(f.edit, CB_SELECTSTRING, static_cast<WPARAM>(-1),
@@ -3096,6 +3462,17 @@ namespace
                 else if (LOWORD(wp) >= id_action0 && LOWORD(wp) < id_action0 + static_cast<int>(actions.size()) &&
                          HIWORD(wp) == BN_CLICKED)
                     on_action(actions[static_cast<size_t>(LOWORD(wp) - id_action0)].label);
+                // A teacher is taken when its list closes on it, never while the arrows go through a closed list.
+                else if (LOWORD(wp) >= id_field0 && LOWORD(wp) < id_field0 + static_cast<int>(fields.size()) &&
+                         HIWORD(wp) == CBN_CLOSEUP &&
+                         std::string(fields[static_cast<size_t>(LOWORD(wp) - id_field0)].label) == "teacher_pick")
+                    add_teacher(fields[static_cast<size_t>(LOWORD(wp) - id_field0)]);
+                // The arrows going through the closed list leave it showing no teacher, which none was taken.
+                else if (LOWORD(wp) >= id_field0 && LOWORD(wp) < id_field0 + static_cast<int>(fields.size()) &&
+                         HIWORD(wp) == CBN_SELCHANGE &&
+                         std::string(fields[static_cast<size_t>(LOWORD(wp) - id_field0)].label) == "teacher_pick" &&
+                         !SendMessageW(reinterpret_cast<HWND>(lp), CB_GETDROPPEDSTATE, 0, 0))
+                    SendMessageW(reinterpret_cast<HWND>(lp), CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
                 else if (LOWORD(wp) >= id_pick0 && LOWORD(wp) < id_pick0 + static_cast<int>(fields.size()) &&
                          HIWORD(wp) == BN_CLICKED &&
                          fields[static_cast<size_t>(LOWORD(wp) - id_pick0)].kind == row_kind::toggle)
@@ -3294,11 +3671,14 @@ namespace
 
     /*
         The icon of the notification area, drawn as Albireo draws its own: its frame at rest, lit while the
-        component computes, gray while the service does not answer or the component is off. While it computes,
-        the icon shows its frame at rest and its lit frame in turn, 600 ms each, when Windows plays its
-        animations; its tooltip names the product, its version and what it does. The icon reads the service
-        every five seconds, and its program file once a minute: an icon whose program an update replaced
-        starts the new one, which takes its place (--replace) and tells the user once (--updated).
+        component computes, gray while the service does not answer or the component is off, marked while an
+        update is ready to install or installs, the component off or not. While it computes, the icon shows its
+        frame at rest and its lit frame in turn, 600 ms each, when Windows plays its animations; its tooltip
+        names the product, its version and what it does. The icon reads the service every five seconds, and
+        the size and the time of writing of its program file once a minute, the version in its bytes when
+        they changed: once an update replaced the program and the service of that version answers, the
+        installation completed, and the icon starts the new program once, which takes its place (--replace)
+        and tells the user once (--updated). An icon the shell did not take is added again at each reading.
     */
     enum { frame_rest, frame_busy, frame_off, frame_update, frame_count };
     const int frame_ids[frame_count] = {IDI_TRAY, IDI_TRAY_BUSY, IDI_TRAY_OFF, IDI_TRAY_UPDATE};
@@ -3311,10 +3691,15 @@ namespace
         HICON frames[frame_count] = {};
         int frames_size = 0, shown = -1, rest = frame_off, lit = frame_off;
         bool blinking = false, lit_now = false;
+        bool added = false;           // the shell took the icon
+        bool version_4 = false;       // the shell sends the events of the version 4 (WM_CONTEXTMENU)
         std::wstring tip;
         ULONGLONG version_checked = 0;
-        std::string updated_from;   // the version an update replaced, told once the service answers
-        std::string ready;          // the version of an update ready to install
+        unsigned long long file_size = 0, file_time = 0;
+        std::string file_version;     // the version of the program file, as its size and its time last read it
+        std::string relaunched;       // the version whose program this icon started
+        std::string updated_from;     // the version an update replaced, told once the service answers
+        std::string ready;            // the version of an update ready to install
     } icon;
 
     HICON frame_icon(int f)
@@ -3395,9 +3780,11 @@ namespace
         modify_icon(0);
     }
 
-    // Adds the icon to the notification area, at the start and when Explorer starts again, as it stands.
+    // Adds the icon to the notification area, at the start, when Explorer starts again and while the shell did not
+    // take it, as it stands; an icon the shell took without saying so goes first.
     void add_icon(HWND h)
     {
+        Shell_NotifyIconW(NIM_DELETE, &icon.nid);
         icon.nid = NOTIFYICONDATAW();
         icon.nid.cbSize = sizeof(icon.nid);
         icon.nid.hWnd = h;
@@ -3409,33 +3796,66 @@ namespace
         if (icon.tip.empty()) icon.tip = L"Albireo-Training " + widen(ALBIREO_TRAINING_VERSION);
         wcsncpy(icon.nid.szTip, icon.tip.c_str(), 127);
         icon.nid.szTip[127] = 0;
-        Shell_NotifyIconW(NIM_ADD, &icon.nid);
+        icon.added = Shell_NotifyIconW(NIM_ADD, &icon.nid) != FALSE;
         icon.nid.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &icon.nid);
+        icon.version_4 = icon.added && Shell_NotifyIconW(NIM_SETVERSION, &icon.nid) != FALSE;
+    }
+
+    // The program file of the icon in its folder, whatever name an update set the one that runs aside under.
+    std::string program_file()
+    {
+        return join_path(parent_path(executable_path()), "albireo-training.exe");
     }
 
     /*
-        Whether the program file of the icon is newer than the icon that runs, read once a minute at most. The
-        version comes from the bytes of the file: the loader of Windows answers for the program that runs, under
-        the path an update gave the new file.
+        The version of the program file of the icon, read once a minute at most, and from the bytes of the file
+        only when its size or its time of writing changed: the loader of Windows answers for the program that
+        runs, under the path an update gave the new file. The file read first is the program that runs.
     */
-    std::string replaced_by()
+    std::string program_file_version()
     {
         const ULONGLONG now = GetTickCount64();
-        if (icon.version_checked && now - icon.version_checked < 60000) return std::string();
+        if (icon.version_checked && now - icon.version_checked < 60000) return icon.file_version;
         icon.version_checked = now;
+        WIN32_FILE_ATTRIBUTE_DATA a = {};
+        if (!GetFileAttributesExW(widen(program_file()).c_str(), GetFileExInfoStandard, &a))
+            return icon.file_version;
+        const unsigned long long size = static_cast<unsigned long long>(a.nFileSizeHigh) << 32 | a.nFileSizeLow,
+            written = static_cast<unsigned long long>(a.ftLastWriteTime.dwHighDateTime) << 32 |
+                a.ftLastWriteTime.dwLowDateTime;
+        if (size == icon.file_size && written == icon.file_time) return icon.file_version;
+        // A file that cannot be read now (held by a scanner) is read again at the next minute.
         std::string bytes;
-        if (!read_file(executable_path(), bytes, 64u << 20)) return std::string();
-        const std::string version = albireo::pe_file_version(bytes);
-        return compare_versions(version, ALBIREO_TRAINING_VERSION) > 0 ? version : std::string();
+        const bool first = icon.file_time == 0;
+        if (!first && !read_file(program_file(), bytes, 64u << 20)) return icon.file_version;
+        icon.file_size = size;
+        icon.file_time = written;
+        icon.file_version = first ? std::string(ALBIREO_TRAINING_VERSION) : albireo::pe_file_version(bytes);
+        return icon.file_version;
     }
 
     // The service as the icon tells it, and an update of the program, which the new icon takes over.
     void read_state()
     {
-        if (!replaced_by().empty())
+        if (!icon.added)
+            add_icon(icon.nid.hWnd);
+        json request = json::object(), s;
+        request["type"] = "status";
+        if (!ask_service(request, s))
         {
-            const std::wstring exe = widen(executable_path());
+            icon.ready.clear();
+            set_icon(frame_off, frame_off, false);
+            set_tooltip(tr("tip_absent"));
+            return;
+        }
+        // A program an update replaced takes over once the service of its version answers, which says that the
+        // installation completed: an installation that puts the former version back finds its file free.
+        const std::string replaced = program_file_version();
+        if (compare_versions(replaced, ALBIREO_TRAINING_VERSION) > 0 &&
+                compare_versions(s["version"].as_string(), replaced) == 0 && icon.relaunched != replaced)
+        {
+            icon.relaunched = replaced;
+            const std::wstring exe = widen(program_file());
             std::wstring line = L"\"" + exe + L"\" --replace --updated " + widen(ALBIREO_TRAINING_VERSION);
             STARTUPINFOW si = {};
             si.cb = sizeof(si);
@@ -3445,14 +3865,6 @@ namespace
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
             }
-        }
-        json request = json::object(), s;
-        request["type"] = "status";
-        if (!ask_service(request, s))
-        {
-            set_icon(frame_off, frame_off, false);
-            set_tooltip(tr("tip_absent"));
-            return;
         }
         if (!icon.updated_from.empty())
         {
@@ -3474,20 +3886,22 @@ namespace
             icon.updated_from.clear();
         }
         const bool leads = s["roles"]["master"]["running"].as_bool(false) && !s["roles"]["master"]["ended"].as_bool();
-        // An update ready to install marks the frame at rest, and the tooltip names its version.
-        icon.ready = s["update"]["state"].as_string() == "ready" ? s["update"]["available"].as_string() :
-            std::string();
+        // An update staged, ready to install, or installing marks the frame at rest, and the tooltip names its
+        // version.
+        icon.ready = s["update"]["staged"].as_string();
+        const std::string installing = s["update"]["installing"].as_string();
         std::wstring ready_line;
-        if (!icon.ready.empty())
+        const std::string named = installing.empty() ? icon.ready : installing;
+        if (!named.empty())
         {
-            ready_line = L"\n" + tr("update_ready");
+            ready_line = L"\n" + tr(installing.empty() ? "update_ready" : "update_installing");
             const size_t at = ready_line.find(L"{v}");
-            if (at != std::wstring::npos) ready_line.replace(at, 3, widen(icon.ready));
+            if (at != std::wstring::npos) ready_line.replace(at, 3, widen(named));
         }
-        const int rest = icon.ready.empty() ? frame_rest : frame_update;
+        const int rest = ready_line.empty() ? frame_rest : frame_update;
         if (!s["enabled"].as_bool())
         {
-            const int off = icon.ready.empty() ? frame_off : frame_update;
+            const int off = ready_line.empty() ? frame_off : frame_update;
             set_icon(off, off, false);
             set_tooltip(tr("disabled") + ready_line);
         }
@@ -3532,31 +3946,40 @@ namespace
             show_window(GetModuleHandleW(nullptr));
             return 0;
         }
-        if (msg == tray_message && (event == WM_CONTEXTMENU || event == WM_RBUTTONUP))
+        // The shell of the version 4 sends WM_CONTEXTMENU after the buttons of the mouse: the menu opens once.
+        if (msg == tray_message && event == (icon.version_4 ? WM_CONTEXTMENU : WM_RBUTTONUP))
         {
+            // The version the menu offers, which the readings of the service during the menu leave as it is.
+            const std::string offered = icon.ready;
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, id_open, tr("open").c_str());
-            if (!icon.ready.empty())
+            if (!offered.empty())
             {
                 std::wstring install = tr("install_update");
                 const size_t at = install.find(L"{v}");
-                if (at != std::wstring::npos) install.replace(at, 3, widen(icon.ready));
+                if (at != std::wstring::npos) install.replace(at, 3, widen(offered));
                 AppendMenuW(menu, MF_STRING, id_update, install.c_str());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, id_quit, tr("quit").c_str());
-            POINT p;
-            GetCursorPos(&p);
+            // The shell of the version 4 gives where the menu opens, under the icon when the keyboard opens it.
+            POINT p = {GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
+            if (!icon.version_4)
+                GetCursorPos(&p);
             SetForegroundWindow(h);
             const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
+            // The menu of an icon closes at a click elsewhere once its window received a message.
+            PostMessageW(h, WM_NULL, 0, 0);
             DestroyMenu(menu);
             if (cmd == id_open) show_window(GetModuleHandleW(nullptr));
             else if (cmd == id_quit) PostQuitMessage(0);
             else if (cmd == id_update)
             {
-                // Through the elevated copy, which shows the request and sends it once confirmed.
+                // Through the elevated copy, which shows the request and sends it once confirmed: the service
+                // installs the version named, if it is the one staged.
                 json requests = json::array(), q = json::object();
                 q["type"] = "update_apply";
+                q["version"] = offered;
                 requests.push_back(q);
                 elevated(requests);
             }
@@ -3605,20 +4028,59 @@ namespace
     }
 
     // The button of the window that makes each request, which the confirmation names.
+    /*
+        The requests the window sends through the elevated copy, the label of their button and the members each
+        one carries besides its type, and no other: what the confirmation shows is all that is sent, a request
+        whose button never sends a member, as "force", being refused.
+    */
+    struct request_form
+    {
+        const char* label;
+        std::set<std::string> members;
+    };
+
+    const request_form* form_of(const std::string& type)
+    {
+        static const std::map<std::string, request_form> forms = {
+            {"policy", {"save_policy", {"fields", "read"}}}, {"master_create", {"create", {"master"}}},
+            {"master_accept", {"assign", {"key"}}}, {"master_exclude", {"exclude", {"key"}}},
+            {"master_readmit", {"readmit", {"identity"}}}, {"master_pause", {"pause", {}}},
+            {"master_resume", {"resume", {}}}, {"master_become", {"lead", {}}},
+            {"master_pin", {"follow", {"fingerprint"}}}, {"student_computer", {"save_computer", {"name", "available"}}},
+            {"update_apply", {"apply_update", {"version"}}}, {"master_key", {"show_key", {}}},
+            {"master_dissolve", {"dissolve", {}}}, {"master_export", {"export", {"folder"}}},
+            {"master_purge", {"purge", {}}}, {"student_join", {"join", {"student"}}}, {"student_leave", {"leave", {}}},
+            {"inventory", {"inventory", {}}}, {"relay", {"save", {"settings"}}},
+            {"distillation_start", {"generate", {"teachers", "settings", "data_folder"}}},
+            {"distillation_stop", {"stop_generation", {}}}, {"distillation_clear", {"clear_generation", {}}},
+        };
+        const auto it = forms.find(type);
+        return it == forms.end() ? nullptr : &it->second;
+    }
+
     const char* label_of(const std::string& type)
     {
-        static const std::map<std::string, const char*> labels = {
-            {"policy", "save_policy"}, {"master_create", "create"}, {"master_accept", "assign"},
-            {"master_exclude", "exclude"}, {"master_readmit", "readmit"}, {"master_pause", "pause"},
-            {"master_resume", "resume"}, {"master_become", "lead"}, {"master_pin", "follow"},
-            {"student_computer", "save_computer"}, {"update_apply", "apply_update"},
-            {"master_key", "show_key"}, {"master_dissolve", "dissolve"}, {"master_export", "export"},
-            {"master_purge", "purge"}, {"student_join", "join"}, {"student_leave", "leave"},
-            {"inventory", "inventory"}, {"relay", "save"}, {"distillation_start", "generate"},
-            {"distillation_stop", "stop_generation"}, {"distillation_clear", "clear_generation"},
-        };
-        const auto it = labels.find(type);
-        return it == labels.end() ? nullptr : it->second;
+        const request_form* form = form_of(type);
+        return form ? form->label : nullptr;
+    }
+
+    // Whether a request carries the members of its form alone, a subscription asked without any setting and the
+    // settings of a relay its address and its grant alone.
+    bool in_form(const json& q)
+    {
+        const request_form* form = form_of(q["type"].as_string());
+        if (!form)
+            return false;
+        for (const auto& kv : q.items())
+            if (kv.first != "type" && !form->members.count(kv.first))
+                return false;
+        if (q.contains("student") && !(q["student"].is_object() && q["student"].size() == 0))
+            return false;
+        if (q.contains("settings") && q["type"].as_string() == "relay")
+            for (const auto& kv : q["settings"].items())
+                if (kv.first != "url" && kv.first != "grant")
+                    return false;
+        return true;
     }
 
     int run_requests(const std::wstring& name)
@@ -3638,15 +4100,52 @@ namespace
         while (payload.size() < (1u << 20) && ReadFile(pipe, buffer, sizeof(buffer), &n, nullptr) && n > 0)
             payload.append(buffer, n);
         CloseHandle(pipe);
-        json requests = json::parse_or_null(payload);
+        const json requests = json::parse_or_null(payload);
         // One request of a button, or the acceptances of the requests a master keeps.
         if (!requests.is_array() || requests.size() == 0 || requests.size() > 64)
             return 2;
+        /*
+            The computers the requests name, by their keys or their identities, as the service lists them to this
+            administrator: what the confirmation shows of them comes from there, never from the window that wrote
+            the requests. A computer the service no longer lists is refused.
+        */
+        json listing;
+        for (const json& q : requests.elements())
+        {
+            const std::string type = q["type"].as_string();
+            if (listing.is_null() && (type == "master_accept" || type == "master_exclude" || type == "master_readmit"))
+            {
+                json status = json::object();
+                status["type"] = "status";
+                if (!ask_service(status, listing))
+                {
+                    MessageBoxW(nullptr, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return 1;
+                }
+            }
+        }
+        const json& read = listing;
+        const json& roles = read["roles"];
+        const auto listed = [&roles](const json& q) -> const json* {
+            if (q["type"].as_string() == "master_readmit")
+            {
+                for (const json& k : roles["students"].elements())
+                    if (k["excluded"].as_bool(false) && k["identity"].as_string() == q["identity"].as_string())
+                        return &k;
+                return nullptr;
+            }
+            const std::string key = q["key"].as_string();
+            for (const char* list : {"pending", "pool"})
+                for (const json& p : roles["master"][list].elements())
+                    if (!key.empty() && p["key"].as_string() == key)
+                        return &p;
+            return nullptr;
+        };
         std::wstring summary;
         for (const json& q : requests.elements())
         {
             const std::string type = q["type"].as_string();
-            if (!q.is_object() || !label_of(type) || (requests.size() > 1 && type != "master_accept"))
+            if (!q.is_object() || !in_form(q) || (requests.size() > 1 && type != "master_accept"))
                 return 2;
             summary += L"\r\n\r\n" + tr(label_of(type));
             // What the request carries, and what a grant names.
@@ -3659,12 +4158,19 @@ namespace
                 shown_values["master_fingerprint"] = q["fingerprint"].as_string();
             else if (type == "master_accept" || type == "master_exclude" || type == "master_readmit")
             {
-                const json& shown = q["display"];
-                shown_values["name"] = shown["name"].as_string();
-                shown_values["identity"] = shown["identity"].as_string();
+                const json* who = listed(q);
+                if (who == nullptr)
+                {
+                    MessageBoxW(nullptr, tr("student_gone").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return 1;
+                }
+                shown_values["name"] = (*who)["name"].as_string();
+                shown_values["identity"] = (*who)["identity"].as_string();
                 if (type != "master_readmit")
                     shown_values["key"] = q["key"].as_string();
             }
+            else if (type == "update_apply")
+                shown_values["version"] = q["version"].as_string();
             else if (type == "student_computer")
             {
                 shown_values["name"] = q["name"].as_string();
@@ -3746,7 +4252,6 @@ namespace
                 request["policy"] = policy;
                 q = request;
             }
-            q.erase("display");
             json reply;
             if (!ask_service(q, reply))
             {
@@ -3832,7 +4337,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     if (single != nullptr && GetLastError() == ERROR_ALREADY_EXISTS && args.find(L"--replace") != std::wstring::npos)
     {
         // The icon of the former program leaves its place: it ends at this message, and its mutex comes here.
-        const HWND running = FindWindowW(tray_class, nullptr);
+        const HWND running = find_tray();
         if (running != nullptr)
             PostMessageW(running, replace_message, 0, 0);
         const DWORD taken = WaitForSingleObject(single, 15000);
@@ -3853,7 +4358,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
         if (single != nullptr) CloseHandle(single);
         for (int wait = 0; open && wait < 30; ++wait)
         {
-            const HWND running = FindWindowW(tray_class, nullptr);
+            const HWND running = find_tray();
             if (running != nullptr)
             {
                 AllowSetForegroundWindow(ASFW_ANY);

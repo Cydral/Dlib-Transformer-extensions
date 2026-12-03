@@ -101,6 +101,24 @@ namespace training
         json to_json() const;
     };
 
+    /*
+        The protection of the documents of a computer in four words, as the window offers it: none, a
+        session of trust with exact updates; standard; strong; maximum. Each bounded level is a floor of
+        noise and a bound of the privacy budget that hold about forty iterations of a session, each
+        spending an update and a vote (student_privacy of round.h), at a budget of 10, 4 and 1 for a delta
+        of 1e-6. The stronger the level, the more the noise weighs on what one computer brings: a session
+        learns from such updates as many computers send them.
+    */
+    struct protection_level
+    {
+        double noise_floor;
+        double max_epsilon;
+    };
+    const int protection_level_count = 4;
+    const protection_level protection_levels[protection_level_count] = {{0, 0}, {5.5, 10}, {13, 4}, {48, 1}};
+    // The level a floor and a bound make, or -1 when they are those of no level.
+    int protection_level_of(double noise_floor, double max_epsilon);
+
     struct effective_policy
     {
         bool local_documents = true;           // false: the computer gives the session none of its documents

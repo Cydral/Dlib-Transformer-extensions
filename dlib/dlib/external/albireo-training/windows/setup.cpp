@@ -174,6 +174,18 @@ namespace
         return ok;
     }
 
+    // The build of Windows as the system tells it, which no manifest of compatibility changes; 0 when unknown.
+    unsigned long windows_build()
+    {
+        typedef LONG(WINAPI * get_version)(OSVERSIONINFOW*);
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        const get_version f = ntdll ?
+            reinterpret_cast<get_version>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion"))) : nullptr;
+        OSVERSIONINFOW v = {};
+        v.dwOSVersionInfoSize = sizeof(v);
+        return f && f(&v) == 0 ? v.dwBuildNumber : 0;
+    }
+
     std::string known_folder(REFKNOWNFOLDERID id)
     {
         PWSTR path = nullptr;
@@ -410,7 +422,10 @@ namespace
     {
         for (int wait = 0; wait < 50; ++wait)
         {
-            const HWND running = FindWindowW(L"AlbireoTrainingTray", nullptr);
+            // At the top level, or among the windows of messages alone, where the first builds of the icon made it.
+            HWND running = FindWindowW(L"AlbireoTrainingTray", nullptr);
+            if (running == nullptr)
+                running = FindWindowExW(HWND_MESSAGE, nullptr, L"AlbireoTrainingTray", nullptr);
             if (running == nullptr)
                 return;
             DWORD process = 0;
@@ -731,6 +746,11 @@ namespace
                                "Albireo-Training ist auf diesem Rechner nicht eingerichtet.",
                                "Albireo-Training non \xC3\xA8 installato su questo computer.",
                                "Albireo-Training no est\xC3\xA1 instalado en este ordenador."}},
+            {"need_windows", {"Albireo-Training needs Windows 10 version 1903 or later, or Windows 11.",
+                              "Albireo-Training demande Windows 10 version 1903 ou ult\xC3\xA9rieure, ou Windows 11.",
+                              "Albireo-Training braucht Windows 10 Version 1903 oder neuer, oder Windows 11.",
+                              "Albireo-Training richiede Windows 10 versione 1903 o successiva, oppure Windows 11.",
+                              "Albireo-Training necesita Windows 10 versi\xC3\xB3n 1903 o posterior, o Windows 11."}},
             {"need_admin", {"The installation needs the rights of an administrator.",
                             "L'installation demande les droits d'un administrateur.",
                             "Die Installation braucht die Rechte eines Administrators.",
@@ -1079,15 +1099,27 @@ namespace
         const bool was_running = stop_service();
         std::vector<std::string> written, kept;
         json files = json::array();
-        // Puts back the files set aside and removes the new ones; says which could not be put back.
+        // Puts back the files set aside and removes the new ones; says which could not be put back. A new file that
+        // a program still runs from goes aside first, removed at the next start of Windows.
         const auto restore = [&]() {
             bool all = true;
             for (const auto& t : kept)
-                if (!MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                if (MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), MOVEFILE_REPLACE_EXISTING))
+                    continue;
+                const std::string held = t + ".failed";
+                remove_file(held);
+                const bool aside = MoveFileExW(widen(t).c_str(), widen(held).c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+                if (aside && MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), MOVEFILE_REPLACE_EXISTING))
                 {
-                    say("cannot put back " + t, true);
-                    all = false;
+                    MoveFileExW(widen(held).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    continue;
                 }
+                if (aside)
+                    MoveFileExW(widen(held).c_str(), widen(t).c_str(), 0);
+                say("cannot put back " + t, true);
+                all = false;
+            }
             for (const auto& t : written)
                 if (std::find(kept.begin(), kept.end(), t) == kept.end())
                     remove_file(t);
@@ -1228,6 +1260,10 @@ namespace
         */
         const std::string window = join_path(dir, "albireo-training.exe");
         end_window_of_user();
+        // The file set aside that the icon of the former version ran from goes now, or at the next start of Windows.
+        for (const auto& t : kept)
+            if (file_exists(t + ".old") && !remove_file(t + ".old"))
+                MoveFileExW(widen(t + ".old").c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         if (!open_window_for_user(window, chosen.open_window ? "--open" : ""))
             tell("the window of the component opens at your next logon, or now by starting " + window);
         step(1000, tr("finish_title"));
@@ -2130,6 +2166,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     {
         say(narrow(tr("need_admin")), true);
         return 5;
+    }
+    // The programs read their paths as UTF-8, the code page their manifest gives them, which Windows takes from
+    // Windows 10 version 1903 (build 18362) on; an uninstallation runs anywhere.
+    const unsigned long build = windows_build();
+    if (!remove && build != 0 && build < 18362)
+    {
+        say(narrow(tr("need_windows")), true);
+        return 1;
     }
     /*
         The copy left in the folder of the programs carries no payload: it uninstalls, started with

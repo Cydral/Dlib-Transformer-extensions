@@ -103,13 +103,64 @@ namespace training
         void check_description(strict_object& b)
         {
             b.text("title", 120);
-            b.choice("objective", objectives());
+            const std::string objective = b.choice("objective", objectives());
+            std::string architecture;
             {
                 strict_object a = b.object("architecture", 4);
-                a.token("id", 64);
+                architecture = a.token("id", 64);
                 a.hex("fingerprint", 32);
                 a.done();
             }
+            /*
+                A session of adapters fine-tunes a model of the catalogue of Albireo, which every student
+                finds on its own computer by the digest of its bytes and its size: the description names
+                it and the plan of its adapters, and the architecture it gives is "adapters", whose
+                fingerprint is that of the layout of the plan. Its tokens are those of the container,
+                which carries its own tokenizer: such a session gives none.
+            */
+            const bool low_rank = b.has("base_model") || b.has("adapters");
+            if (low_rank)
+            {
+                if (objective != "fine_tuning" || architecture != "adapters")
+                    throw schema_error("body.base_model: a session of adapters fine-tunes, on the architecture "
+                        "\"adapters\"");
+                if (b.has("tokenizer"))
+                    throw schema_error("body.tokenizer: a session of adapters reads the tokenizer of its model");
+                strict_object m = b.object("base_model", 8);
+                m.token("id", 128, "-_.:");
+                m.text("name", 128, std::string());
+                m.hex("digest", 32);
+                m.integer("bytes", 1, 1LL << 42);
+                m.integer("vocabulary", 1, 1 << 24);
+                m.done();
+                strict_object a = b.object("adapters", 8);
+                a.choice("method", {"lora", "dora"});
+                a.integer("rank", 1, 256);
+                a.number("alpha", 0, 4096);
+                a.boolean("feed_forward");
+                a.integer("max_width", 0, 1 << 20);
+                // The layout of the plan on the container, block by block, which a student on the data of its
+                // master subscribes with before its share reaches its worker: rows and columns of each matrix.
+                const json& blocks = a.raw("blocks");
+                if (!blocks.is_array() || blocks.size() == 0 || blocks.size() > 65536)
+                    throw schema_error("body.adapters.blocks: 1 to 65536 blocks expected");
+                long long values = 0;
+                for (const json& block : blocks.elements())
+                {
+                    if (!block.is_array() || block.size() != 2)
+                        throw schema_error("body.adapters.blocks: pairs of rows and columns expected");
+                    const long long rows = block[0].as_int(0), cols = block[1].as_int(0);
+                    if (!block[0].is_integer() || !block[1].is_integer() || rows < 1 || cols < 1 ||
+                            rows > (1 << 20) || cols > (1 << 20))
+                        throw schema_error("body.adapters.blocks: rows and columns from 1 to 2^20 expected");
+                    values += rows * cols;
+                    if (values > (1LL << 30))
+                        throw schema_error("body.adapters.blocks: more values than a session carries");
+                }
+                a.done();
+            }
+            else if (architecture == "adapters")
+                throw schema_error("body.architecture: the architecture \"adapters\" needs a model and a plan");
             {
                 strict_object r = b.object("requirements", 8);
                 r.integer("memory_mb", 0, 1 << 24);

@@ -64,16 +64,14 @@ namespace training
             const json feed = json::parse_or_null(body);
             strict_object o(feed, "feed", 4);
             o.choice("product", {"albireo-training"});
-            // A feed may say until when it holds: a copy replayed after that date is refused.
-            if (o.has("expires"))
-            {
-                const long long expires = o.integer("expires", 0, 1LL << 40);
-                if (now_unix() > expires)
-                    throw schema_error("feed: expired");
-            }
+            // A feed says until when it holds: a copy replayed after that date is refused.
+            const long long expires = o.integer("expires", 0, 1LL << 40);
+            if (now_unix() > expires)
+                throw schema_error("feed: expired");
             strict_object channels = o.object("channels", 4);
             strict_object stable = channels.object("stable", 8);
             feed_entry e;
+            e.expires = expires;
             e.notes = json::object();
             e.version = stable.text("version", 32);
             // The day of the publication, which the website shows beside the version.

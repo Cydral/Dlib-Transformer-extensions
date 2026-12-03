@@ -1,13 +1,17 @@
 // Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 // License: Boost Software License   See LICENSE.txt for the full license.
-// The version resource of @TRAINING_PROGRAM@.exe (generated from windows/program.rc.in for the service, the
-// worker and the collector), with the version of common/version.h.
+// The resources of @TRAINING_PROGRAM@.exe (generated from windows/program.rc.in for the service, the worker and
+// the collector): its manifest, whose code page UTF-8 makes the paths these programs open by narrow names (the
+// containers of GGUF models among them) the UTF-8 paths they hold, its icon, and its version resource, with the
+// version of common/version.h.
 
 #include <winver.h>
 #include "@TRAINING_SOURCE_DIR@/windows/resource.h"
 #include "@TRAINING_SOURCE_DIR@/common/version.h"
 
 LANGUAGE 0, 0
+
+1 24 "@TRAINING_SOURCE_DIR@/windows/program.manifest"
 
 IDI_APP ICON "@TRAINING_SOURCE_DIR@/resources/albireo-training.ico"
 

@@ -29,6 +29,7 @@
 
 #include "../../albireo/host/crypto.h"
 #include "../core/keys.h"
+#include "../core/policy.h"
 #include "../core/round.h"
 #include "small_student.h"
 
@@ -1109,54 +1110,80 @@ namespace
     }
 
     /*
-        A session that moves its norm on the documents of its students costs them a release more per round:
-        the answer each sends on the norm is noised and counted before it leaves, so a budget that held two
-        rounds of a fixed norm holds one of a moving one, and the spending of a student never passes the
-        bound its policy sets. A session whose answers carry no noise leaves such a student unbounded,
-        which stops it before its first round rather than release an exact answer about its documents.
+        A student whose budget is bounded spends it on its updates and its votes alone: in a session that
+        moves its norm, it gives no answer on the norm, which would cost it a release more per round, so a
+        budget that holds two rounds holds two whatever the noise of the answers, none of them exact, and
+        the norm of the session stays where it opened, heard from no student.
     */
     void clipping_on_local_documents()
     {
         student_privacy bounded;
         bounded.noise_multiplier = 1.0;
         bounded.vote_epsilon = 1.0;
-        // What one round of a session that moves its norm spends: the update, the answer and the vote.
-        dlib::privacy_accountant one, two;
-        one.add_gaussian(1.0);
-        one.add_gaussian(1.0);
-        one.add_pure(1.0);
-        two = one;
-        two.add_gaussian(1.0);
-        two.add_gaussian(1.0);
-        two.add_pure(1.0);
-        bounded.max_epsilon = (one.epsilon(bounded.delta) + two.epsilon(bounded.delta)) / 2;
-        std::vector<double> spent;
-        const run_result moving = run(consolidation_method::curvature_consensus, 4, false, bounded, &spent,
-            0.5, 1.0);
-        bool within = spent.size() == 3 && !moving.history.empty();
-        for (double value : spent)
-            within = within && value < 0 && -value <= bounded.max_epsilon &&
-                std::fabs(-value - one.epsilon(bounded.delta)) < 1e-9;
-        for (const std::string& why : moving.end_reasons)
-            within = within && why == "privacy_budget";
-        check(within && moving.history[0].updates == 3,
-            "a student on its documents answers on the norm once, counts it, and stops at the bound of its "
-            "budget (" + std::to_string(spent.empty() ? 0 : -spent[0]) + " of " +
-            std::to_string(bounded.max_epsilon) + ")");
+        // What two rounds and three rounds spend: the update and the vote of each.
+        dlib::privacy_accountant two, three;
+        for (int k = 0; k < 2; ++k)
+        {
+            two.add_gaussian(1.0);
+            two.add_pure(1.0);
+        }
+        three = two;
+        three.add_gaussian(1.0);
+        three.add_pure(1.0);
+        bounded.max_epsilon = (two.epsilon(bounded.delta) + three.epsilon(bounded.delta)) / 2;
+        for (const double answers_noise : {1.0, 0.0})
+        {
+            std::vector<double> spent;
+            const run_result moving = run(consolidation_method::curvature_consensus, 4, false, bounded, &spent,
+                0.5, answers_noise);
+            bool within = spent.size() == 3 && moving.history.size() >= 2;
+            for (double value : spent)
+                within = within && value < 0 && std::fabs(-value - two.epsilon(bounded.delta)) < 1e-9;
+            for (const std::string& why : moving.end_reasons)
+                within = within && why == "privacy_budget";
+            bool norm_kept = !moving.history.empty();
+            for (const round_record& r : moving.history)
+                norm_kept = norm_kept && (r.clip_norm == 0 || r.clip_norm == moving.history[0].clip_norm);
+            check(within && norm_kept && moving.history[0].updates == 3 && moving.history[1].updates == 3,
+                "a student on its documents gives no answer on the norm, spends its budget on two rounds of "
+                "updates and votes, answers noised by " + std::to_string(answers_noise) + ", and the norm stays (" +
+                std::to_string(spent.empty() ? 0 : -spent[0]) + " of " + std::to_string(bounded.max_epsilon) + ")");
+        }
+    }
 
-        // The same session with no noise on the answers: nothing is released and no round takes an update.
-        std::vector<double> exact;
-        const run_result unbounded = run(consolidation_method::curvature_consensus, 4, false, bounded, &exact,
-            0.5, 0.0);
-        bool released_nothing = exact.size() == 3 && !unbounded.history.empty() &&
-            unbounded.history[0].updates == 0;
-        for (double value : exact)
-            released_nothing = released_nothing && value == 0;
-        for (const std::string& why : unbounded.end_reasons)
-            released_nothing = released_nothing && why == "privacy_budget";
-        check(released_nothing,
-            "a session whose answers on the norm carry no noise takes no update from a student on its "
-            "documents");
+    /*
+        The four words of the protection of the documents of a computer: each bounded level holds forty
+        iterations of a session at least, an update and a vote each, the vote at the epsilon a student takes
+        when its policy names none, and stops before a hundred; none bounds nothing.
+    */
+    void protection_levels_hold_a_session()
+    {
+        bool none = protection_levels[0].noise_floor == 0 && protection_levels[0].max_epsilon == 0 &&
+            protection_level_of(0, 0) == 0 && protection_level_of(1, 10) == -1;
+        std::string held;
+        bool each = true;
+        for (int k = 1; k < protection_level_count; ++k)
+        {
+            const protection_level& level = protection_levels[k];
+            const double vote = 1.0 / level.noise_floor;
+            dlib::privacy_accountant spent;
+            int rounds = 0;
+            while (rounds < 100)
+            {
+                dlib::privacy_accountant next = spent;
+                next.add_gaussian(level.noise_floor);
+                next.add_pure(vote);
+                if (next.epsilon(1e-6) > level.max_epsilon)
+                    break;
+                spent = next;
+                ++rounds;
+            }
+            held += (held.empty() ? "" : ", ") + std::to_string(rounds);
+            each = each && rounds >= 40 && rounds < 100 && protection_level_of(level.noise_floor,
+                level.max_epsilon) == k;
+        }
+        check(none && each, "each level of protection holds a session of forty iterations, and none bounds nothing (" +
+            held + ")");
     }
 
     // The tokenizer of a session: the master gives it beside the state, the description names it, a student that
@@ -1543,6 +1570,7 @@ int main()
         adaptive_clipping(true, 4, 0.4, true);
         clipping_needs_a_cohort();
         clipping_on_local_documents();
+        protection_levels_hold_a_session();
         federated_against_alone();
         session_tokenizer();
         flaky_network();
