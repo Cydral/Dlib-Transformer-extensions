@@ -28,9 +28,20 @@
     it. The third student subscribes again, then uninstalls: its unsubscription reaches the relay and
     its files go. The master then uninstalls: its dissolution reaches the relay, the session closes, and
     its records, tokens and files go.
+    In the pool of the master, the default schema and a schema of its own name run side by side: the
+    computers that take part ask the default schema, each joins the schema its master assigns, moved there
+    without its administrator; a computer moved back joins the default schema again, the computer of a
+    schema the master destroys comes back to it a day later, a computer the master never admitted waits
+    there a day and more, a computer whose administrator leaves a schema is assigned there no more and
+    follows neither its master sending it back nor a move to a later version of that schema, the budget
+    of a schema goes on across its sessions on a computer and refuses a join once spent, and a new
+    version of the default schema starts from its state, its members moving to it while the former
+    version ends and goes.
 */
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -93,6 +104,8 @@ namespace
         std::vector<std::string> generated;     // the dialogues the generation of this computer wrote
         std::vector<std::string> common;        // the dialogues written beforehand, in every share
         std::string albireo_model;              // the container the Albireo of this computer holds, if any
+        std::atomic<long long> offset{0};       // seconds the clock of this computer runs ahead
+        std::string inventoried;                // the session of the last inventory
 
         computer(const std::string& root, const std::string& name, const std::string& worker_program,
             const std::string& relay, const std::string& text_)
@@ -154,7 +167,7 @@ namespace
             s.connect = [relay](const std::string& token) {
                 return std::unique_ptr<http_relay>(new http_relay(relay, token));
             };
-            s.clock = seconds;
+            s.clock = [this] { return seconds() + offset.load(); };
             s.initial_model = [](const std::string& architecture, unsigned long seed, dlib::parameter_layout& layout,
                 std::vector<float>& parameters) {
                 // The network of the architecture, built on a corpus of its own just long enough.
@@ -410,6 +423,349 @@ int main(int argc, char** argv)
         // The purges of these sessions are behind; the blocks that follow count their own.
         for (computer* c : all)
             c->purged.clear();
+
+        /*
+            The pool and its schemas (D23, D24): the default schema and a schema of its own name run side by
+            side; the computers that take part ask the default schema, and their master assigns one to each
+            schema, which moves it there without its administrator. A computer moved back joins the default
+            schema again, and one sent to a schema the master destroys comes back to it a day later. A new
+            version of the default schema starts from its state, and its members move to it on their own while
+            the former version ends and goes.
+        */
+        {
+            master_request pooled = r;
+            pooled.title = "Default schema of the pool";
+            pooled.automatic = false;
+            pooled.rounds = 1000;
+            pooled.min_students = 1;
+            const std::string def = master.host->create_session(pooled)["session"].as_string();
+            master_request special = pooled;
+            special.title = "Specific schema";
+            special.schema = "Specific schema";
+            const std::string spec = master.host->create_session(special)["session"].as_string();
+            bool unnamed = false;
+            try { master.host->create_session(pooled); }
+            catch (const std::runtime_error&) { unnamed = true; }
+            const json pool = master.host->status();
+            check(pool["schemas"].size() == 2 && pool["master"]["session"].as_string() == def &&
+                  pool["master"]["default"].as_bool(false) && unnamed,
+                "the first session opens the default schema of the pool, and a named one another schema beside it");
+            // Each subscription builds its corpus once its session is known: a move starts a new one, and so does a
+            // computer that asks the same session again, its former corpus purged.
+            const auto follow = [&](computer& c) {
+                const json st = c.host->status();
+                const std::string now_in = st["student"]["session"].as_string();
+                if (!now_in.empty() && (now_in != c.inventoried || st["student"]["corpus_documents"].as_int(0) <= 0))
+                {
+                    c.inventory();
+                    c.inventoried = now_in;
+                }
+            };
+            const auto in_session = [&](computer& c, const std::string& s) {
+                follow(c);
+                const json st = c.host->status();
+                return st["student"]["session"].as_string() == s && st["student"]["accepted"].as_bool(false);
+            };
+            first.host->set_computer("PC-first", true);
+            second.host->set_computer("PC-second", true);
+            const bool asked = wait_until([&] {
+                follow(first);
+                follow(second);
+                return pending_names() == std::vector<std::string>{"PC-first", "PC-second"};
+            }, 180, all);
+            const std::string first_identity = first.host->status()["role"]["computer"]["fingerprint"].as_string();
+            master.host->assign(first_identity, spec);
+            master.host->assign(second_identity, def);
+            const bool placed = wait_until([&] { return in_session(first, spec) && in_session(second, def); },
+                300, all);
+            check(asked && placed && first.host->status()["last_student"]["end_reason"].as_string() == "moved",
+                "the computers ask the default schema, and each joins the schema its master assigns, moved there "
+                "without its administrator");
+            if (!placed)
+                std::printf("     first: %s, second: %s\n", first.host->status().dump().substr(0, 600).c_str(),
+                    second.host->status()["student"].dump().c_str());
+            master.host->assign(first_identity, def);
+            const bool back = wait_until([&] { return in_session(first, def); }, 300, all);
+            master.host->assign(second_identity, spec);
+            const bool second_moved = wait_until([&] { return in_session(second, spec); }, 300, all);
+            // A computer its master never admitted asks the default schema too, and waits there for its decision
+            // whatever the time: anyone holding the published fingerprint may ask.
+            third.host->set_computer("PC-third", true);
+            const auto waits_in_default = [&](const std::string& name) {
+                const std::vector<std::string> names = pending_names();
+                return std::find(names.begin(), names.end(), name) != names.end();
+            };
+            const bool third_asks = wait_until([&] {
+                follow(third);
+                return waits_in_default("PC-third");
+            }, 300, all);
+            master.host->destroy_schema(spec);
+            bool kept_default = false;
+            try { master.host->destroy_schema(def); }
+            catch (const std::runtime_error&) { kept_default = true; }
+            // Out of the destroyed schema, the computer waits in the default schema until a day passed.
+            const bool held = wait_until([&] {
+                follow(second);
+                return pending_names() == std::vector<std::string>{"PC-second", "PC-third"};
+            }, 300, all) && !in_session(second, def);
+            for (computer* c : all)
+                c->offset += 86400 + 60;
+            const bool day_later = wait_until([&] { return in_session(second, def); }, 300, all);
+            // The ticks of the day after the stranger came, which never admit it.
+            wait_until([&] { follow(third); return false; }, 10, all);
+            const bool stranger_waits = third_asks && waits_in_default("PC-third") && !in_session(third, def);
+            check(back && second_moved && held && day_later && kept_default,
+                "a computer moved back joins the default schema again, the computers of a destroyed schema join it "
+                "a day later, and the default schema is never destroyed");
+            check(stranger_waits, "a computer its master never admitted waits in the default schema for its "
+                "decision, a day and more");
+            /*
+                Admitted to a schema of its own name, the computer its administrator takes out of it is assigned
+                there no more, and does not follow its master sending it back: a schema its administrator left is
+                joined again on request only.
+            */
+            master_request other = pooled;
+            other.title = "Other schema";
+            other.schema = "Other schema";
+            const std::string other_session = master.host->create_session(other)["session"].as_string();
+            const std::string third_identity = third.host->status()["role"]["computer"]["fingerprint"].as_string();
+            master.host->assign(third_identity, other_session);
+            const bool third_in = wait_until([&] { return in_session(third, other_session); }, 300, all);
+            third.host->leave();
+            const bool released = wait_until([&] {
+                follow(third);
+                const json st = master.host->status();
+                for (const json& k : st["students"].elements())
+                    if (k["identity"].as_string() == third_identity)
+                        return k["assigned"].as_bool(false) && k["schema"].as_string().empty();
+                return false;
+            }, 300, all);
+            const bool third_back = wait_until([&] {
+                follow(third);
+                return waits_in_default("PC-third");
+            }, 300, all);
+            master.host->assign(third_identity, other_session);
+            const auto refused_move = [&] {
+                const json st = third.host->status();
+                for (const json& e : st["events"].elements())
+                    if (e.as_string().find("which it does not join: a session it left for good") != std::string::npos)
+                        return true;
+                return false;
+            };
+            const bool not_followed = wait_until([&] {
+                follow(third);
+                return refused_move();
+            }, 300, all);
+            wait_until([&] { follow(third); return false; }, 10, all);
+            check(third_in && released && third_back && not_followed && !in_session(third, other_session),
+                "the computer its administrator takes out of a schema is assigned there no more, and does not follow "
+                "its master sending it back");
+            if (!(third_in && released && third_back && not_followed))
+                std::printf("     in %d released %d back %d refused %d; third: %s\n", third_in, released, third_back,
+                    not_followed, third.host->status().dump().substr(0, 1500).c_str());
+            // A later version of that schema is no way back either: the computer tries the session its master
+            // moves it to, refuses the schema its administrator left, then asks the default schema again.
+            const std::string other_next = master.host->new_version(other_session, other)["session"].as_string();
+            const bool next_runs = wait_until([&] {
+                const json st = master.host->status();
+                for (const json& one : st["schemas"].elements())
+                    if (one["session"].as_string() == other_next)
+                        return one["running"].as_bool(false);
+                return false;
+            }, 120, all);
+            master.host->assign(third_identity, other_next);
+            const auto told = [&](const std::string& part) {
+                const json st = third.host->status();
+                for (const json& e : st["events"].elements())
+                    if (e.as_string().find(part) != std::string::npos)
+                        return true;
+                return false;
+            };
+            const bool version_refused = wait_until([&] {
+                follow(third);
+                return told("the administrator of this computer left the schema of this session");
+            }, 300, all);
+            const bool asks_default_again = wait_until([&] {
+                follow(third);
+                return waits_in_default("PC-third");
+            }, 300, all);
+            const bool kept_out = !in_session(third, other_next);
+            check(next_runs && version_refused && asks_default_again && kept_out,
+                "nor does it follow its master to a later version of the schema its administrator left");
+            if (!(next_runs && version_refused && asks_default_again && kept_out))
+            {
+                const json t = third.host->status(), m = master.host->status();
+                std::printf("     runs %d refused %d default %d out %d; third student %s look %s\n", next_runs,
+                    version_refused, asks_default_again, kept_out, t["student"].dump().substr(0, 600).c_str(),
+                    t["role"]["computer"]["look"].as_string().c_str());
+                for (const json& e : t["events"].elements())
+                    std::printf("       third: %s\n", e.as_string().c_str());
+                for (const json& e : m["events"].elements())
+                    std::printf("       master: %s\n", e.as_string().c_str());
+            }
+            /*
+                On the documents of the computer, the budget of a schema goes on from what its sessions spent: under
+                a budget that holds one iteration, the computer leaves the schema at its second one, its spending
+                kept, starts again on that spending when its administrator joins the schema again, and is refused
+                once its budget falls below it.
+            */
+            dlib::privacy_accountant one_round, two_rounds;
+            one_round.add_gaussian(1.0);
+            one_round.add_pure(1.0);
+            two_rounds = one_round;
+            two_rounds.compose(one_round);
+            const double one_spent = one_round.epsilon(1e-6);
+            // The policy of the test computers (their folder of documents, without Pseudalis), under a budget.
+            local_policy usual;
+            usual.included_folders = {join_path(third.folder, "documents")};
+            usual.pseudonymize = false;
+            local_policy bounded = usual;
+            bounded.noise_floor = 1.0;
+            bounded.max_epsilon = (one_spent + two_rounds.epsilon(1e-6)) / 2;
+            third.host->set_policy(bounded);
+            master_request budgeted = pooled;
+            budgeted.title = "Budget schema";
+            budgeted.schema = "Budget schema";
+            const std::string budget_session = master.host->create_session(budgeted)["session"].as_string();
+            master.host->assign(third_identity, budget_session);
+            const bool budget_spent = wait_until([&] {
+                follow(third);
+                const json st = third.host->status();
+                return st["last_student"]["session"].as_string() == budget_session &&
+                    st["last_student"]["end_reason"].as_string() == "privacy_budget";
+            }, 300, all);
+            // Its administrator keeps it out, so that it asks no other schema on its own, and leaves the default one.
+            third.host->set_computer("PC-third", false);
+            if (third.host->status().contains("student"))
+                third.host->leave();
+            const bool third_free = wait_until([&] { return !third.host->status().contains("student"); }, 120, all);
+            student_request again_budget;
+            again_budget.session = budget_session;
+            bool rejoined = false;
+            try
+            {
+                third.host->join_session(again_budget);
+                rejoined = true;
+            }
+            catch (const std::exception& e)
+            {
+                std::printf("     the budget schema is not joined again: %s\n", e.what());
+            }
+            // Its master released the computer when it left: the request waits for an assignment.
+            master.host->assign(third_identity, budget_session);
+            double carried = 0;
+            const bool started_on_spending = rejoined && wait_until([&] {
+                follow(third);
+                const json st = third.host->status();
+                carried = st["student"]["epsilon"].as_double(0);
+                return carried > 0 || !st.contains("student");
+            }, 300, all) && std::fabs(carried - one_spent) < 1e-9;
+            const bool left_again = wait_until([&] {
+                follow(third);
+                const json st = third.host->status();
+                return !st.contains("student") && st["last_student"]["end_reason"].as_string() == "privacy_budget";
+            }, 300, all);
+            local_policy lowered = bounded;
+            lowered.max_epsilon = one_spent / 2;
+            third.host->set_policy(lowered);
+            bool refused_below = false;
+            try { third.host->join_session(again_budget); }
+            catch (const std::runtime_error& e)
+            {
+                refused_below = std::string(e.what()).find("spent the privacy budget") != std::string::npos;
+            }
+            check(budget_spent && third_free && started_on_spending && left_again && refused_below,
+                "the budget of a schema goes on across its sessions on the computer, and a schema whose budget is "
+                "spent is joined no more");
+            if (!(budget_spent && third_free && started_on_spending && left_again && refused_below))
+                std::printf("     spent %d free %d carried %.6f of %.6f left %d refused %d; third: %s\n", budget_spent,
+                    third_free, carried, one_spent, left_again, refused_below,
+                    third.host->status().dump().substr(0, 1500).c_str());
+            third.host->set_policy(usual);
+            third.host->set_computer("PC-third", false);
+            if (third.host->status().contains("student"))
+                third.host->leave();
+            master.host->destroy_schema(other_next);
+            master.host->destroy_schema(budget_session);
+            // The next version of the default schema, from its state, under the rules of a fine tuning: the schema
+            // paused, its state stays the same before the version and after it.
+            master.host->pause_master(def);
+            // The status is kept while its lists are read: a range over a part of a temporary would outlive it.
+            const auto digest_of = [&](const std::string& s) {
+                const json st = master.host->status();
+                for (const json& one : st["schemas"].elements())
+                    if (one["session"].as_string() == s)
+                        return one["digest"].as_string();
+                return std::string();
+            };
+            std::string reached;
+            int same_reads = 0;
+            const bool still = wait_until([&] {
+                const std::string now_digest = digest_of(def);
+                same_reads = !now_digest.empty() && now_digest == reached ? same_reads + 1 : 0;
+                reached = now_digest;
+                return same_reads >= 20;
+            }, 300, all);
+            master_request tuned = pooled;
+            tuned.objective = "fine_tuning";
+            tuned.title = "Default schema, fine tuning";
+            const std::string v2 = master.host->new_version(def, tuned)["session"].as_string();
+            const std::string after_version = digest_of(def);
+            std::string v2_digest;
+            const bool started = wait_until([&] {
+                v2_digest = digest_of(v2);
+                return !v2_digest.empty();
+            }, 120, all);
+            const bool followed = wait_until([&] { return in_session(first, v2) && in_session(second, v2); },
+                300, all);
+            const bool former_gone = wait_until([&] {
+                const json st = master.host->status();
+                for (const json& s : st["schemas"].elements())
+                    if (s["session"].as_string() == def)
+                        return false;
+                return true;
+            }, 300, all);
+            const json after = master.host->status();
+            if (!(still && started && v2_digest == reached && reached == after_version && followed && former_gone))
+                std::printf("     still %d started %d digests %s %s %s followed %d gone %d; first %s; second %s\n",
+                    still, started, reached.c_str(), after_version.c_str(), v2_digest.c_str(), followed, former_gone,
+                    first.host->status()["student"].dump().c_str(), second.host->status()["student"].dump().c_str());
+            if (!followed || !former_gone)
+                std::printf("     pool: %s\n", master.host->status()["schemas"].dump().substr(0, 3000).c_str());
+            check(still && started && v2_digest == reached && reached == after_version && followed && former_gone &&
+                  after["master"]["session"].as_string() == v2 && after["master"]["version"].as_int(0) == 2 &&
+                  after["master"]["default"].as_bool(false) &&
+                  after["master"]["objective"].as_string() == "fine_tuning",
+                "a new version of the default schema starts from its state, its members are moved to it without their "
+                "administrators, and the former version ends and goes");
+            first.host->set_computer("PC-first", false);
+            second.host->set_computer("PC-second", false);
+            master.host->dissolve(v2);
+            const bool pool_closed = wait_until([&] {
+                const json st = master.host->status();
+                bool closed = true;
+                for (const json& s : st["schemas"].elements())
+                    closed = closed && s["closed"].as_bool(false);
+                return closed && !first.host->status().contains("student") &&
+                    !second.host->status().contains("student");
+            }, 300, all);
+            // Each session purges on its own; a version replaced since goes by itself once its successor ran.
+            std::vector<std::string> remaining;
+            {
+                const json st = master.host->status();
+                for (const json& one : st["schemas"].elements())
+                    remaining.push_back(one["session"].as_string());
+            }
+            for (const std::string& left_over : remaining)
+            {
+                try { master.host->purge_master(false, left_over); }
+                catch (const std::exception&) {}
+            }
+            const bool pool_purged = wait_until([&] { return !master.host->status().contains("schemas"); }, 120, all);
+            check(pool_closed && pool_purged, "the sessions of the pool close and purge one by one");
+            for (computer* c : all)
+                c->purged.clear();
+        }
 
 
         const json created = master.host->create_session(r);

@@ -624,6 +624,9 @@ namespace training
         // and the plan of its adapters (core/adapters.h); null otherwise.
         json base_model;
         json adapters;
+        // The schema of the pool the session runs (D23): its name, whether it is the default schema of the pool,
+        // the version of its rules and its lineage, the session of its first version; null outside a pool.
+        json schema;
     };
 
     struct student_privacy
@@ -752,6 +755,17 @@ namespace training
                 - A key that only asked to join, or that waits for the next boundary, is turned away.
         !*/
         bool exclude(const std::string& key_id, const std::string& reason = "excluded");
+        /*!
+            requires
+                - session names another session of the pool of this master, 32 hexadecimal digits.
+            ensures
+                - Moves a member, or a computer that asked to join, to that session: it is excluded with the
+                  reason "moved" and the session named, which its computer joins at once, its master having
+                  assigned it there. A member drawn for the round under way leaves with its update.
+                - The session named is kept until the exclusion leaves, and by no checkpoint: the host of the
+                  master moves again a computer that its pool assigns elsewhere.
+        !*/
+        bool move(const std::string& key_id, const std::string& session);
         size_t members() const { return members_.size(); }
 
         /*!
@@ -790,6 +804,20 @@ namespace training
 
         // Its members and those joining, by their key, oldest first.
         std::vector<member_state> pool() const;
+
+        /*
+            The members that left of their own will, an unsubscription and its reason, by the identity of
+            their computer: the last 64, oldest first, each numbered from 1 since the engine was made or
+            restored, so that the host of the master releases the assignment of each computer once. A move or
+            an exclusion of the master is no departure.
+        */
+        struct departure
+        {
+            long long number = 0;
+            std::string identity, reason;
+            long long at = 0;
+        };
+        const std::deque<departure>& departures() const { return departures_; }
 
         // Ends the session before its last round: every member stops and purges what it produced.
         void dissolve(const std::string& reason = "master_stopped");
@@ -916,6 +944,8 @@ namespace training
         void on_subscription(const std::string& inner);
         void join_members();
         void remove_member(const std::string id, const std::string& reason, bool notify);
+        // Removes a member whose unsubscription came, noting a departure of its own will (departures()).
+        void member_left(const std::string id, const envelope& e);
         void contributed(const std::string& id);
         bool all_heard() const;
         bool take_updates(long long now);
@@ -954,6 +984,11 @@ namespace training
         std::set<std::string> resyncing_;         // members receiving the state at the next one
         std::set<std::string> removed_;           // keys excluded, declined or gone, never taken again
         std::map<std::string, std::string> leaving_;   // members asked to leave with their update, and why
+        std::map<std::string, std::string> moved_to_;  // keys moved to another session of the pool, by session
+        std::deque<departure> departures_;        // the last members that left of their own will
+        long long departures_count_ = 0;
+        // The body of an exclusion of key, which names the session a move sends it to.
+        json exclusion_body(const std::string& key, const std::string& reason) const;
         std::set<std::string> barred_;            // identities of the computers turned away
         bool paused_ = false;                     // no round opens until the administrator resumes
         long long paused_since_ = 0;              // when the pause began
@@ -1111,11 +1146,22 @@ namespace training
         // Whether the student left, or the master declined or excluded it, and why.
         bool stopped() const { return stopped_; }
         const std::string& end_reason() const { return end_reason_; }
+        // The session of the pool its master moved this student to (end reason "moved"), empty otherwise.
+        const std::string& moved_to() const { return moved_to_; }
         const std::vector<float>& state() const { return state_; }
         std::string digest() const;
         const std::vector<std::string>& refusals() const { return refusals_; }
         // The privacy spent so far, infinite once a release without noise left the computer.
         double epsilon_spent() const;
+        /*
+            The privacy this computer spent on the documents it gave earlier sessions of the same schema, a
+            dlib::privacy_accountant serialized, which the budget of this subscription goes on from: a move or a
+            version of the schema starts no new budget on the same documents. Called before the first step;
+            throws schema_error for bytes that are no accountant. spending() gives what the subscription spent,
+            that prior spending included, serialized.
+        */
+        void set_prior_spending(const std::string& serialized);
+        std::string spending() const;
         // The clipping norm of the session as this student knows it, which the master moves.
         double clip_norm() const;
         // Whether the student stopped contributing at the bound of its budget.
@@ -1162,6 +1208,13 @@ namespace training
         // The engine of the last checkpoint of store, on the relay r and training model, whose parameters it
         // sets before it trains or evaluates.
         static std::unique_ptr<student_engine> restore(relay& r, trainable& model, checkpoint_store& store);
+        /*
+            What the subscription of the last checkpoint of store spent of its privacy (spending()), read
+            without a model and without a step, with whether a budget bounded it: the host of a student keeps
+            it for the next session of the schema when the subscription ends without its runner. Throws as
+            restore() does.
+        */
+        static std::string spending_of(relay& r, checkpoint_store& store, bool& bounded);
 
     private:
         struct restore_tag {};
@@ -1204,6 +1257,7 @@ namespace training
         long long seq_ = 0, master_seq_ = 0, master_seq_own_ = 0, after_all_ = 0, after_own_ = 0;
         bool stopped_ = false;
         std::string end_reason_;
+        std::string moved_to_;                    // the session a move named, kept by no checkpoint
         long long heard_at_ = 0;                  // when the master last signed a message to all
         long long reported_at_ = 0;               // when this member last reported to its master
         long long trained_tokens_ = 0;

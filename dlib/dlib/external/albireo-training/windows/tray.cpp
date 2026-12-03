@@ -470,6 +470,10 @@ namespace
                 "von seinem Meister beendet", "per arresto del suo maestro", "por orden de su maestro"}},
             {"end_student_left", {"left by this computer", "sur d\xC3\xA9part de ce poste",
                 "von diesem Rechner verlassen", "per uscita di questo computer", "por salida de este equipo"}},
+            {"end_moved", {"moved by its master to another schema",
+                "d\xC3\xA9plac\xC3\xA9 par son ma\xC3\xAEtre vers un autre sch\xC3\xA9ma",
+                "von seinem Meister in ein anderes Schema verschoben",
+                "spostato dal suo maestro in un altro schema", "trasladado por su maestro a otro esquema"}},
             {"end_policy_changed", {"left by the policy of this computer", "sur la politique de ce poste",
                 "durch die Richtlinie dieses Rechners verlassen", "per la politica di questo computer",
                 "por la pol\xC3\xADtica de este equipo"}},
@@ -593,6 +597,52 @@ namespace
                 "sigan el protocolo, en una sesi\xC3\xB3n sobre los documentos de los alumnos, tres por "
                 "iteraci\xC3\xB3n como m\xC3\xADnimo; un equipo con protecci\xC3\xB3n m\xC3\xA1xima no se une a "
                 "ella."}},
+            {"schema", {"Schema", "Sch\xC3\xA9ma", "Schema", "Schema", "Esquema"}},
+            {"schema_hint", {
+                "The schema of the pool this page shows and acts on; the last entry opens another one.",
+                "Le sch\xC3\xA9ma du pool que montre cette page et sur lequel elle agit ; la derni\xC3\xA8re "
+                "entr\xC3\xA9" "e en ouvre un autre.",
+                "Das Schema des Pools, das diese Seite zeigt und bearbeitet; der letzte Eintrag \xC3\xB6" "ffnet ein "
+                "weiteres.",
+                "Lo schema del pool che questa pagina mostra e su cui agisce; l'ultima voce ne apre un altro.",
+                "El esquema del grupo que muestra esta p\xC3\xA1gina y sobre el que act\xC3\xBA" "a; la \xC3\xBAltima "
+                "entrada abre otro."}},
+            {"schema_name", {"Name of a new schema", "Nom d'un nouveau sch\xC3\xA9ma", "Name eines neuen Schemas",
+                "Nome di un nuovo schema", "Nombre de un nuevo esquema"}},
+            {"schema_name_hint", {
+                "Given with the entry New schema, beside the default schema of the pool.",
+                "Donn\xC3\xA9 avec l'entr\xC3\xA9" "e Nouveau sch\xC3\xA9ma, \xC3\xA0 c\xC3\xB4t\xC3\xA9 du "
+                "sch\xC3\xA9ma par d\xC3\xA9" "faut du pool.",
+                "Mit dem Eintrag Neues Schema, neben dem Standardschema des Pools.",
+                "Con la voce Nuovo schema, accanto allo schema predefinito del pool.",
+                "Con la entrada Nuevo esquema, junto al esquema predeterminado del grupo."}},
+            {"schema_new", {"New schema", "Nouveau sch\xC3\xA9ma", "Neues Schema", "Nuovo schema", "Nuevo esquema"}},
+            {"schema_default", {"default", "par d\xC3\xA9" "faut", "Standard", "predefinito", "predeterminado"}},
+            {"schema_version", {"version {n}", "version {n}", "Version {n}", "versione {n}", "versi\xC3\xB3n {n}"}},
+            {"schema_destroyed", {"destroyed", "d\xC3\xA9truit", "zerst\xC3\xB6rt", "distrutto", "destruido"}},
+            {"schema_pick", {
+                "Choose the schema this action applies to in the list of schemas.",
+                "Choisissez dans la liste des sch\xC3\xA9mas celui auquel s'applique cette action.",
+                "W\xC3\xA4hlen Sie in der Liste der Schemas das Schema, f\xC3\xBCr das diese Aktion gilt.",
+                "Scegli nell'elenco degli schemi quello a cui si applica questa azione.",
+                "Elija en la lista de esquemas aquel al que se aplica esta acci\xC3\xB3n."}},
+            {"schema_pick_new", {
+                "The pool has its default schema: choose New schema and give it a name to open another schema.",
+                "Le pool a son sch\xC3\xA9ma par d\xC3\xA9" "faut : choisissez Nouveau sch\xC3\xA9ma et donnez-lui un "
+                "nom pour en ouvrir un autre.",
+                "Der Pool hat sein Standardschema: W\xC3\xA4hlen Sie Neues Schema und geben Sie ihm einen Namen, um "
+                "ein weiteres zu \xC3\xB6" "ffnen.",
+                "Il pool ha il suo schema predefinito: scegli Nuovo schema e dagli un nome per aprirne un altro.",
+                "El grupo tiene su esquema predeterminado: elija Nuevo esquema y dele un nombre para abrir otro."}},
+            {"schema_gone", {"The service no longer lists this schema.", "Le service ne liste plus ce sch\xC3\xA9ma.",
+                "Der Dienst listet dieses Schema nicht mehr.", "Il servizio non elenca pi\xC3\xB9 questo schema.",
+                "El servicio ya no muestra este esquema."}},
+            {"new_version", {"New version of the schema", "Nouvelle version du sch\xC3\xA9ma",
+                "Neue Version des Schemas", "Nuova versione dello schema", "Nueva versi\xC3\xB3n del esquema"}},
+            {"destroy_schema", {"Destroy the schema", "D\xC3\xA9truire le sch\xC3\xA9ma", "Schema zerst\xC3\xB6ren",
+                "Distruggi lo schema", "Destruir el esquema"}},
+            {"say_schema", {"Schema {s}, version {n}.", "Sch\xC3\xA9ma {s}, version {n}.", "Schema {s}, Version {n}.",
+                "Schema {s}, versione {n}.", "Esquema {s}, versi\xC3\xB3n {n}."}},
             {"relay_url", {"Address of the relay", "Adresse du relais", "Adresse des Relais", "Indirizzo del relay",
                            "Direcci\xC3\xB3n del relevo"}},
             {"grant", {"Grant of the operator", "Autorisation de l'op\xC3\xA9rateur", "Berechtigung des Betreibers",
@@ -1163,6 +1213,9 @@ namespace
         // What this computer gives of its documents, and how blurred its updates on them are, in words.
         {tab_data, "local_documents", "yes", row_kind::toggle, "group_protection"},
         {tab_data, "protection", "", row_kind::choice, "group_protection", "", ""},
+        // The schema of the pool the page shows and acts on, or a new schema of the name given (D23).
+        {tab_master, "schema", "", row_kind::choice, "group_session", "", ""},
+        {tab_master, "schema_name", "", row_kind::text, "group_session"},
         {tab_master, "title", "Albireo-Training", row_kind::text, "group_session"},
         {tab_master, "architecture", "cygnus-s", row_kind::choice, "group_session", "", ""},
         {tab_master, "objective", "foundation", row_kind::choice, "group_session", "",
@@ -1196,7 +1249,8 @@ namespace
     };
     std::vector<action> actions = {
         {tab_data, "save_policy"},
-        {tab_master, "create"}, {tab_master, "assign"}, {tab_master, "accept"}, {tab_master, "exclude"},
+        {tab_master, "create"}, {tab_master, "new_version"}, {tab_master, "destroy_schema"},
+        {tab_master, "assign"}, {tab_master, "accept"}, {tab_master, "exclude"},
         {tab_master, "readmit"}, {tab_master, "pause"}, {tab_master, "resume"}, {tab_master, "show_key"},
         {tab_master, "dissolve"},
         {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "generate"},
@@ -1274,9 +1328,12 @@ namespace
     std::wstring end_words(const std::string& reason)
     {
         static const std::set<std::string> told = {"objective_reached", "excluded", "master_stopped", "student_left",
-            "policy_changed", "privacy_budget", "converged", "time_limit"};
+            "policy_changed", "privacy_budget", "converged", "time_limit", "moved"};
         return told.count(reason) ? tr(("end_" + reason).c_str()) : widen(reason.empty() ? std::string("-") : reason);
     }
+
+    // The session of the pool the page of the master shows (below).
+    const json& shown_master(const json& roles);
 
     std::wstring tab_text(int tab, const json& s)
     {
@@ -1330,9 +1387,12 @@ namespace
                 return tr("roles_off") + (tab == tab_master ? distillation_text(s["distillation"]) : std::wstring());
             if (tab == tab_master)
             {
-                if (!roles.contains("master"))
+                const json& m = shown_master(roles);
+                if (!m.is_object() || !m.contains("session"))
                     return tr("no_master") + distillation_text(s["distillation"]);
-                const json& m = roles["master"];
+                // The schema of the pool the page shows, and its version.
+                t += say("say_schema", {{L"{s}", widen(m["schema"].as_string())},
+                    {L"{n}", std::to_wstring(m["version"].as_int(1))}}) + L"\r\n";
                 // The session in sentences: where it stands, who takes part, how the model goes, what went wrong.
                 const std::wstring title = widen(m["title"].as_string());
                 const std::wstring r = std::to_wstring(m["rounds"].as_int(0));
@@ -1559,13 +1619,95 @@ namespace
     }
 
     /*
-        The computers of the list of the page of the master, in its order: those that wait for their master,
-        those of the session and those set aside, each with the key of its request or membership and where it
-        stands. The choice made stays on its computer while the list moves.
+        The sessions of the pool in the list of schemas, in its order, the default schema first, then a last
+        entry for a new schema; the choice made stays on its session while the list moves.
+    */
+    std::vector<std::string> schema_choices;
+
+    std::string selected_schema()
+    {
+        for (const field& f : fields)
+            if (std::string(f.label) == "schema" && f.edit)
+            {
+                const LRESULT at = SendMessageW(f.edit, CB_GETCURSEL, 0, 0);
+                if (at >= 0 && static_cast<size_t>(at) < schema_choices.size())
+                    return schema_choices[static_cast<size_t>(at)];
+            }
+        return std::string();
+    }
+
+    // The session of the pool the page shows: the schema chosen, or else the current one of the default schema.
+    const json& shown_master(const json& roles)
+    {
+        const std::string chosen = selected_schema();
+        if (!chosen.empty())
+            for (const json& s : roles["schemas"].elements())
+                if (s["session"].as_string() == chosen)
+                    return s;
+        // The current session of the default schema, or else the first session of a pool without one.
+        if (roles.contains("master"))
+            return roles["master"];
+        for (const json& s : roles["schemas"].elements())
+            return s;
+        return roles["master"];
+    }
+
+    void fill_schemas(const json& roles)
+    {
+        std::vector<std::string> list;
+        std::vector<std::wstring> lines;
+        const auto add = [&](const json& s) {
+            std::wstring line = widen(s["schema"].as_string()) + L"   " +
+                say("schema_version", {{L"{n}", std::to_wstring(s["version"].as_int(1))}});
+            if (s["default"].as_bool(false))
+                line += L"   (" + tr("schema_default") + L")";
+            if (s["ended"].as_bool(false) || s["closed"].as_bool(false))
+                line += L"   - " + end_words(s["end_reason"].as_string());
+            list.push_back(s["session"].as_string());
+            lines.push_back(line);
+        };
+        for (const json& s : roles["schemas"].elements())
+            if (s["default"].as_bool(false))
+                add(s);
+        for (const json& s : roles["schemas"].elements())
+            if (!s["default"].as_bool(false))
+                add(s);
+        list.push_back(std::string());
+        lines.push_back(tr("schema_new"));
+        // The lines and the sessions they stand for: two schemas that read the same fill the list again when either
+        // changes, and the choice follows its session.
+        std::wstring listed;
+        for (size_t i = 0; i < lines.size(); ++i)
+            listed += lines[i] + L"\t" + widen(list[i]) + L"\n";
+        for (field& f : fields)
+        {
+            if (std::string(f.label) != "schema" || !f.edit || listed == f.filled)
+                continue;
+            const std::string chosen = selected_schema();
+            SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
+            size_t at = 0;
+            for (size_t i = 0; i < lines.size(); ++i)
+            {
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lines[i].c_str()));
+                if (!chosen.empty() && list[i] == chosen)
+                    at = i;
+            }
+            SendMessageW(f.edit, CB_SETCURSEL, at, 0);
+            f.filled = listed;
+        }
+        schema_choices = list;
+    }
+
+    /*
+        The computers of the list of the page of the master, in its order: those that wait for their master and
+        those that take part, schema by schema, the default one first, then those set aside, each with the key of
+        its request or membership, where it stands and the schema it is in. The list does not follow the schema
+        chosen above it, which is where an assignment sends the computer chosen: the choice made stays on its
+        computer while the list moves.
     */
     struct pool_choice
     {
-        std::string key, identity, state, name;
+        std::string key, identity, state, name, session;
     };
     std::vector<pool_choice> pool_choices;
 
@@ -1573,33 +1715,47 @@ namespace
     {
         std::vector<pool_choice> list;
         std::vector<std::wstring> lines;
-        const auto add = [&](const json& who, const std::string& key, const std::string& state) {
+        const auto add = [&](const json& who, const std::string& key, const std::string& state, const json& schema) {
             pool_choice c;
             c.key = key;
             c.identity = who["identity"].as_string();
             c.state = state;
+            c.session = schema["session"].as_string();
             for (const pool_choice& known : list)
                 if (!c.identity.empty() && known.identity == c.identity)
                     return;
             const std::string name = who["name"].as_string();
             c.name = name;
-            lines.push_back(widen(name.empty() ? std::string("-") : name) + L"   " +
-                widen(c.identity.substr(0, 16)) + L"   " + tr(("state_" + state).c_str()));
+            std::wstring line = widen(name.empty() ? std::string("-") : name) + L"   " +
+                widen(c.identity.substr(0, 16)) + L"   " + tr(("state_" + state).c_str());
+            if (!c.session.empty())
+                line += L"   " + widen(schema["schema"].as_string()) + L" " +
+                    say("schema_version", {{L"{n}", std::to_wstring(schema["version"].as_int(1))}});
+            lines.push_back(line);
             list.push_back(c);
         };
-        const json& m = roles["master"];
         std::set<std::string> assigned_before;
         for (const json& k : roles["students"].elements())
             if (k["assigned"].as_bool(false))
                 assigned_before.insert(k["identity"].as_string());
-        for (const json& p : m["pending"].elements())
-            add(p, p["key"].as_string(), assigned_before.count(p["identity"].as_string()) ? "returning" : "waiting");
-        for (const json& p : m["pool"].elements())
-            add(p, p["key"].as_string(), p["leaving"].as_bool(false) ? "leaving" :
-                p["joining"].as_bool(false) ? "joining" : "assigned");
+        std::vector<const json*> schemas;
+        for (const json& s : roles["schemas"].elements())
+            if (s["default"].as_bool(false))
+                schemas.push_back(&s);
+        for (const json& s : roles["schemas"].elements())
+            if (!s["default"].as_bool(false))
+                schemas.push_back(&s);
+        for (const json* s : schemas)
+            for (const json& p : (*s)["pending"].elements())
+                add(p, p["key"].as_string(), assigned_before.count(p["identity"].as_string()) ? "returning" :
+                    "waiting", *s);
+        for (const json* s : schemas)
+            for (const json& p : (*s)["pool"].elements())
+                add(p, p["key"].as_string(), p["leaving"].as_bool(false) ? "leaving" :
+                    p["joining"].as_bool(false) ? "joining" : "assigned", *s);
         for (const json& k : roles["students"].elements())
             if (k["excluded"].as_bool(false))
-                add(k, std::string(), "excluded");
+                add(k, std::string(), "excluded", json());
         // A name several computers give, which their fingerprints tell apart.
         for (size_t i = 0; i < list.size(); ++i)
             for (size_t j = 0; j < list.size(); ++j)
@@ -1608,9 +1764,10 @@ namespace
                     lines[i] += L"   (" + tr("same_name") + L")";
                     break;
                 }
+        // The lines and what they stand for: the same text for another computer or another key fills the list again.
         std::wstring listed;
-        for (const std::wstring& l : lines)
-            listed += l + L"\n";
+        for (size_t i = 0; i < lines.size(); ++i)
+            listed += lines[i] + L"\t" + widen(list[i].key + list[i].identity) + L"\n";
         for (field& f : fields)
         {
             if (std::string(f.label) != "pool_student" || !f.edit || listed == f.filled)
@@ -1725,6 +1882,7 @@ namespace
         if (!policy_filled || (s["policy"].is_object() && sha256_hex(s["policy"].dump()) != policy_read))
             fill_policy_fields(s["policy"]);
         fill_architectures(s["roles"]["architectures"]);
+        fill_schemas(s["roles"]);
         fill_pool(s["roles"]);
         fill_models(s["albireo_models"]);
         const json& computer = s["roles"]["role"]["computer"];
@@ -2005,9 +2163,29 @@ namespace
             q["read"] = policy_read;
             requests.push_back(q);
         }
-        else if (label == "create")
+        else if (label == "create" || label == "new_version")
         {
+            /*
+                A new schema of the pool opens from the entry "new schema" with its name, the first session of the
+                pool opening its default schema; the next version of the schema chosen takes the rules of the page
+                and starts from the state of that schema (D23, D24).
+            */
+            const std::string chosen = selected_schema();
+            const bool pooled = last_status["roles"]["schemas"].size() > 0;
+            const std::string schema_name = narrow(field_text("schema_name"));
+            if (label == "new_version" && chosen.empty())
+            {
+                MessageBoxW(window, tr("schema_pick").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+                return;
+            }
+            if (label == "create" && pooled && (!chosen.empty() || schema_name.empty()))
+            {
+                MessageBoxW(window, tr("schema_pick_new").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+                return;
+            }
             json m = json::object();
+            if (label == "create" && !schema_name.empty())
+                m["schema"] = schema_name;
             const std::string title = narrow(field_text("title"));
             const std::string architecture = typed_choice("architecture"), objective = typed_choice("objective"),
                 folder = narrow(field_text("data_folder"));
@@ -2045,16 +2223,22 @@ namespace
             m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
             m["secure_aggregation"] = field_text("secure_aggregation") == L"yes";
             m["inner_steps"] = 20;
-            q["type"] = "master_create";
+            q["type"] = label == "create" ? "master_create" : "master_version";
+            if (label == "new_version")
+            {
+                // A version goes on from the state of its schema, and takes up no export.
+                m.erase("start_from");
+                q["session"] = chosen;
+            }
             q["master"] = m;
             requests.push_back(q);
         }
         else if (label == "accept")
         {
-            // The requests the master keeps for a decision, 64 at a time, which one confirmation takes.
+            // The requests the schema shown keeps for a decision, 64 at a time, which one confirmation takes.
             const json& roles = last_status["roles"];
-            if (roles.is_object() && roles.contains("master"))
-                for (const json& p : roles["master"]["pending"].elements())
+            if (roles.is_object())
+                for (const json& p : shown_master(roles)["pending"].elements())
                 {
                     if (requests.size() == 64)
                     {
@@ -2069,11 +2253,14 @@ namespace
         }
         else if (label == "assign" || label == "exclude" || label == "readmit")
         {
-            // The computer chosen in the list, when the action applies to where it stands.
+            // The computer chosen in the list, when the action applies to where it stands: a schema chosen takes any
+            // computer of the pool that is not excluded, moved there at once.
             const pool_choice* c = chosen_student();
+            const std::string chosen = selected_schema();
             const bool waiting = c && (c->state == "waiting" || c->state == "returning");
-            const bool fits = c && (label == "assign" ? waiting : label == "readmit" ? c->state == "excluded" :
-                (c->state != "excluded" && c->state != "leaving"));
+            const bool assignable = c && !c->identity.empty() && c->state != "excluded";
+            const bool fits = c && (label == "assign" ? (chosen.empty() ? waiting : assignable) :
+                label == "readmit" ? c->state == "excluded" : (c->state != "excluded" && c->state != "leaving"));
             if (!fits)
             {
                 MessageBoxW(window, tr("pick_student").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
@@ -2083,6 +2270,12 @@ namespace
             {
                 q["type"] = "master_readmit";
                 q["identity"] = c->identity;
+            }
+            else if (label == "assign" && !chosen.empty())
+            {
+                q["type"] = "master_assign";
+                q["identity"] = c->identity;
+                q["session"] = chosen;
             }
             else
             {
@@ -2094,6 +2287,19 @@ namespace
         else if (label == "pause" || label == "resume")
         {
             q["type"] = label == "pause" ? "master_pause" : "master_resume";
+            if (!selected_schema().empty())
+                q["session"] = selected_schema();
+            requests.push_back(q);
+        }
+        else if (label == "destroy_schema")
+        {
+            if (selected_schema().empty())
+            {
+                MessageBoxW(window, tr("schema_pick").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+                return;
+            }
+            q["type"] = "master_destroy";
+            q["session"] = selected_schema();
             requests.push_back(q);
         }
         else if (label == "save_computer")
@@ -2164,8 +2370,13 @@ namespace
         else if (label == "stop_generation") { q["type"] = "distillation_stop"; requests.push_back(q); }
         else if (label == "clear_generation") { q["type"] = "distillation_clear"; requests.push_back(q); }
         else if (label == "show_key") { q["type"] = "master_key"; requests.push_back(q); }
-        else if (label == "dissolve") { q["type"] = "master_dissolve"; requests.push_back(q); }
-        else if (label == "purge") { q["type"] = "master_purge"; requests.push_back(q); }
+        else if (label == "dissolve" || label == "purge")
+        {
+            q["type"] = label == "dissolve" ? "master_dissolve" : "master_purge";
+            if (!selected_schema().empty())
+                q["session"] = selected_schema();
+            requests.push_back(q);
+        }
         else if (label == "export")
         {
             BROWSEINFOW bi = {};
@@ -2178,6 +2389,8 @@ namespace
             CoTaskMemFree(list);
             q["type"] = "master_export";
             q["folder"] = narrow(path);
+            if (!selected_schema().empty())
+                q["session"] = selected_schema();
             requests.push_back(q);
         }
         else if (label == "join")
@@ -4090,12 +4303,15 @@ namespace
         static const std::map<std::string, request_form> forms = {
             {"policy", {"save_policy", {"fields", "read"}}}, {"master_create", {"create", {"master"}}},
             {"master_accept", {"assign", {"key"}}}, {"master_exclude", {"exclude", {"key"}}},
-            {"master_readmit", {"readmit", {"identity"}}}, {"master_pause", {"pause", {}}},
-            {"master_resume", {"resume", {}}}, {"master_become", {"lead", {}}},
+            {"master_readmit", {"readmit", {"identity"}}}, {"master_pause", {"pause", {"session"}}},
+            {"master_resume", {"resume", {"session"}}}, {"master_become", {"lead", {}}},
+            {"master_version", {"new_version", {"session", "master"}}},
+            {"master_assign", {"assign", {"identity", "session"}}}, {"master_destroy", {"destroy_schema", {"session"}}},
             {"master_pin", {"follow", {"fingerprint"}}}, {"student_computer", {"save_computer", {"name", "available"}}},
             {"update_apply", {"apply_update", {"version"}}}, {"master_key", {"show_key", {}}},
-            {"master_dissolve", {"dissolve", {}}}, {"master_export", {"export", {"folder"}}},
-            {"master_purge", {"purge", {}}}, {"student_join", {"join", {"student"}}}, {"student_leave", {"leave", {}}},
+            {"master_dissolve", {"dissolve", {"session"}}}, {"master_export", {"export", {"folder", "session"}}},
+            {"master_purge", {"purge", {"session"}}}, {"student_join", {"join", {"student"}}},
+            {"student_leave", {"leave", {}}},
             {"inventory", {"inventory", {}}}, {"relay", {"save", {"settings"}}},
             {"distillation_start", {"generate", {"teachers", "settings", "data_folder"}}},
             {"distillation_stop", {"stop_generation", {}}}, {"distillation_clear", {"clear_generation", {}}},
@@ -4159,7 +4375,8 @@ namespace
         for (const json& q : requests.elements())
         {
             const std::string type = q["type"].as_string();
-            if (listing.is_null() && (type == "master_accept" || type == "master_exclude" || type == "master_readmit"))
+            if (listing.is_null() && (type == "master_accept" || type == "master_exclude" || type == "master_readmit" ||
+                    type == "master_assign" || q.contains("session")))
             {
                 json status = json::object();
                 status["type"] = "status";
@@ -4180,12 +4397,35 @@ namespace
                         return &k;
                 return nullptr;
             }
+            // A computer assigned to a schema: one the pool knows, or one whose request waits in a session of it.
+            if (q["type"].as_string() == "master_assign")
+            {
+                for (const json& k : roles["students"].elements())
+                    if (!k["excluded"].as_bool(false) && k["identity"].as_string() == q["identity"].as_string())
+                        return &k;
+                for (const json& s : roles["schemas"].elements())
+                    for (const json& p : s["pending"].elements())
+                        if (p["identity"].as_string() == q["identity"].as_string())
+                            return &p;
+                return nullptr;
+            }
             const std::string key = q["key"].as_string();
-            for (const char* list : {"pending", "pool"})
-                for (const json& p : roles["master"][list].elements())
-                    if (!key.empty() && p["key"].as_string() == key)
-                        return &p;
+            for (const json& s : roles["schemas"].elements())
+                for (const char* list : {"pending", "pool"})
+                    for (const json& p : s[list].elements())
+                        if (!key.empty() && p["key"].as_string() == key)
+                            return &p;
             return nullptr;
+        };
+        // The schema a request names by its session, as the service lists it.
+        const auto schema_named = [&roles](const json& q) -> std::string {
+            for (const json& s : roles["schemas"].elements())
+                if (s["session"].as_string() == q["session"].as_string())
+                    return s["schema"].as_string() + ", " +
+                        narrow(say("schema_version", {{L"{n}", std::to_wstring(s["version"].as_int(1))}})) + ", " +
+                        s["session"].as_string().substr(0, 8) +
+                        (s["destroyed"].as_bool(false) ? ", " + narrow(tr("schema_destroyed")) : std::string());
+            return std::string();
         };
         std::wstring summary;
         for (const json& q : requests.elements())
@@ -4198,11 +4438,12 @@ namespace
             json shown_values = json::object();
             if (type == "policy")
                 shown_values = q["fields"];
-            else if (type == "master_create")
+            else if (type == "master_create" || type == "master_version")
                 shown_values = q["master"];
             else if (type == "master_pin")
                 shown_values["master_fingerprint"] = q["fingerprint"].as_string();
-            else if (type == "master_accept" || type == "master_exclude" || type == "master_readmit")
+            else if (type == "master_accept" || type == "master_exclude" || type == "master_readmit" ||
+                     type == "master_assign")
             {
                 const json* who = listed(q);
                 if (who == nullptr)
@@ -4212,10 +4453,21 @@ namespace
                 }
                 shown_values["name"] = (*who)["name"].as_string();
                 shown_values["identity"] = (*who)["identity"].as_string();
-                if (type != "master_readmit")
+                if (type != "master_readmit" && type != "master_assign")
                     shown_values["key"] = q["key"].as_string();
             }
-            else if (type == "update_apply")
+            // The schema a request acts on, which the service has to list, beside what the request shows besides.
+            if (q.contains("session"))
+            {
+                const std::string named = schema_named(q);
+                if (named.empty())
+                {
+                    MessageBoxW(nullptr, tr("schema_gone").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return 1;
+                }
+                shown_values["schema"] = named;
+            }
+            if (type == "update_apply")
                 shown_values["version"] = q["version"].as_string();
             else if (type == "student_computer")
             {

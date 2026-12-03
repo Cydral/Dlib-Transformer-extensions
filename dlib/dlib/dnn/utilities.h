@@ -593,6 +593,16 @@ namespace dlib
             return releases_ ? best : 0.0;
         }
 
+        void compose (
+            const privacy_accountant& other
+        )
+        {
+            for (size_t i = 0; i < orders_.size(); ++i)
+                rdp_[i] += other.rdp_[i];
+            unbounded_ = unbounded_ || other.unbounded_;
+            releases_ += other.releases_;
+        }
+
         bool unbounded () const { return unbounded_; }
         size_t releases () const { return releases_; }
 

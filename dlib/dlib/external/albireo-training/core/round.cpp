@@ -1049,6 +1049,8 @@ namespace training
             body["base_model"] = d.base_model;
             body["adapters"] = d.adapters;
         }
+        if (d.schema.is_object())
+            body["schema"] = d.schema;
         if (!tokenizer_.empty())
         {
             // The tokenizer each member receives beside the state, named by its SHA-256.
@@ -1391,10 +1393,10 @@ namespace training
         {
             if (pending_[i].key_id != key_id)
                 continue;
-            json body = json::object();
-            body["student"] = key_id;
-            body["reason"] = "excluded";
-            send_to(key_id, pending_[i].agree_der, "exclusion", body);
+            // A request moved to another session of the pool is told where to go.
+            send_to(key_id, pending_[i].agree_der, "exclusion",
+                exclusion_body(key_id, moved_to_.count(key_id) ? "moved" : "excluded"));
+            moved_to_.erase(key_id);
             outbox_.leave(key_id);
             removed_.insert(key_id);
             pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -1453,10 +1455,8 @@ namespace training
         if (j != joining_.end())
         {
             // Not a member yet: it never held the content key, the epoch stays.
-            json body = json::object();
-            body["student"] = key_id;
-            body["reason"] = reason;
-            send_to(key_id, j->second.agree_der, "exclusion", body);
+            send_to(key_id, j->second.agree_der, "exclusion", exclusion_body(key_id, reason));
+            moved_to_.erase(key_id);
             outbox_.leave(key_id);
             removed_.insert(key_id);
             joining_.erase(j);
@@ -1479,9 +1479,7 @@ namespace training
             */
             if (!leaving_.count(key_id))
             {
-                json body = json::object();
-                body["student"] = key_id;
-                body["reason"] = reason;
+                json body = exclusion_body(key_id, reason);
                 body["results"] = true;
                 send_to(key_id, m->second.agree_der, "exclusion", body);
                 leaving_[key_id] = reason;
@@ -1494,6 +1492,31 @@ namespace training
         return true;
     }
 
+    json master_engine::exclusion_body(const std::string& key, const std::string& reason) const
+    {
+        json body = json::object();
+        body["student"] = key;
+        body["reason"] = reason;
+        const auto to = moved_to_.find(key);
+        if (reason == "moved" && to != moved_to_.end())
+            body["to"] = to->second;
+        return body;
+    }
+
+    bool master_engine::move(const std::string& key_id_given, const std::string& session)
+    {
+        // A copy: the caller may pass the key of an entry exclude() erases.
+        const std::string key_id = key_id_given;
+        if (session.size() != 32 || session.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                session == session_)
+            throw std::invalid_argument("a move names another session of the pool");
+        moved_to_[key_id] = session;
+        if (exclude(key_id, "moved"))
+            return true;
+        moved_to_.erase(key_id);
+        return false;
+    }
+
     void master_engine::remove_member(const std::string id, const std::string& reason, bool notify)
     {
         // id is a copy: the caller may pass the key of the entry this function erases.
@@ -1501,14 +1524,10 @@ namespace training
         if (it == members_.end())
             return;
         if (notify)
-        {
-            json body = json::object();
-            body["student"] = id;
-            body["reason"] = reason;
-            send_to(id, it->second.agree_der, "exclusion", body);
-        }
+            send_to(id, it->second.agree_der, "exclusion", exclusion_body(id, reason));
         members_.erase(it);
         leaving_.erase(id);
+        moved_to_.erase(id);
         lowest_loss_.erase(id);
         removed_.insert(id);
         // A stage of secure aggregation waits no more for it.
@@ -1521,6 +1540,26 @@ namespace training
         contributed(std::string());
         // A new epoch before the next content sent to all, which stays closed to the member that left.
         rekey_ = true;
+    }
+
+    void master_engine::member_left(const std::string id, const envelope& e)
+    {
+        // id is a copy, as for remove_member(). A member that its master asked to leave, moved or excluded,
+        // leaves at its request: no departure of its own will.
+        const auto it = members_.find(id);
+        const std::string reason = e.body["reason"].as_string();
+        if (it != members_.end() && !leaving_.count(id) && reason != "moved" && reason != "excluded")
+        {
+            departure d;
+            d.number = ++departures_count_;
+            d.identity = it->second.identity;
+            d.reason = reason;
+            d.at = now_;
+            departures_.push_back(d);
+            while (departures_.size() > 64)
+                departures_.pop_front();
+        }
+        remove_member(id, std::string(), false);
     }
 
     void master_engine::rekey()
@@ -2018,7 +2057,7 @@ namespace training
                     if (update_waiting)
                         inbox_.push_back(std::make_pair(m->first, e));
                     else
-                        remove_member(m->first, std::string(), false);
+                        member_left(m->first, e);
                 }
                 else if (e.type == "resync")
                     resync(m->first);
@@ -2115,7 +2154,7 @@ namespace training
                 // What members sent for a round already decided; a member that left after it goes.
                 for (const auto& item : inbox_)
                     if (item.second.type == "unsubscribe")
-                        remove_member(item.first, std::string(), false);
+                        member_left(item.first, item.second);
                     else
                         discard(item.first, item.second);
                 inbox_.clear();
@@ -2179,7 +2218,7 @@ namespace training
                 const bool moved = read_inbox();
                 for (const auto& item : inbox_)
                     if (item.second.type == "unsubscribe")
-                        remove_member(item.first, std::string(), false);
+                        member_left(item.first, item.second);
                     else
                         discard(item.first, item.second);
                 inbox_.clear();
@@ -2469,7 +2508,7 @@ namespace training
                     continue;
                 if (e.type == "unsubscribe")
                 {
-                    remove_member(id, std::string(), false);
+                    member_left(id, e);
                     continue;
                 }
                 const auto at = secure_rank_.find(id);
@@ -2730,7 +2769,7 @@ namespace training
                     continue;   // of an earlier round
                 if (e.type == "unsubscribe")
                 {
-                    remove_member(id, std::string(), false);
+                    member_left(id, e);
                     continue;   // after its update, read before
                 }
                 if (e.type != "update")
@@ -3067,7 +3106,7 @@ namespace training
                 }
                 if (e.type == "unsubscribe")
                 {
-                    remove_member(id, std::string(), false);
+                    member_left(id, e);
                     continue;
                 }
                 if (e.type != "evaluation" || e.body["round"].as_int() != round_)
@@ -3265,6 +3304,30 @@ namespace training
     double student_engine::epsilon_spent() const
     {
         return spent_.epsilon(privacy_.delta);
+    }
+
+    void student_engine::set_prior_spending(const std::string& serialized)
+    {
+        if (serialized.empty())
+            return;
+        dlib::privacy_accountant prior;
+        try
+        {
+            std::istringstream in(serialized);
+            deserialize(prior, in);   // found with the class, where dlib declares it
+        }
+        catch (const std::exception&)
+        {
+            throw schema_error("the privacy spent earlier on this schema cannot be read");
+        }
+        spent_ = prior;
+    }
+
+    std::string student_engine::spending() const
+    {
+        std::ostringstream out;
+        serialize(spent_, out);   // found with the class, where dlib declares it
+        return out.str();
     }
 
     double student_engine::clip_norm() const
@@ -3527,6 +3590,9 @@ namespace training
                         unsubscribe(e.body["reason"].as_string());
                     stopped_ = true;
                     end_reason_ = e.body["reason"].as_string();
+                    // Moved to another session of the pool of its master, which its host joins next.
+                    if (end_reason_ == "moved")
+                        moved_to_ = e.body["to"].as_string();
                     return true;
                 }
                 else

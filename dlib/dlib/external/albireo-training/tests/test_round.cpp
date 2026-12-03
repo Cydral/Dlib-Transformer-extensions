@@ -12,7 +12,8 @@
     are each refused, and the rounds go on without them. The method of the plain mean, which
     evaluates no step, takes the same path through the decision alone.
     Students on the documents of their computer send neither loss nor curvature, only clipped
-    updates and votes, and stop at the bound of their privacy budget. A rogue master that sends a
+    updates and votes, and stop at the bound of their privacy budget, which goes on from what earlier
+    sessions of the same schema spent. A rogue master that sends a
     second state, an evaluation without training, another number of local steps or of step
     lengths, or a second evaluation of a round gets no answer to any of them.
     Sessions of secure aggregation sum the updates of their survivors when students are away or drop
@@ -66,7 +67,8 @@ namespace
 
     // A relay that also lets the test play an intruder.
     run_result run(consolidation_method method, long long rounds, bool attack, const student_privacy& privacy,
-        std::vector<double>* spent = nullptr, double clip_quantile = 0, double clip_noise = 1)
+        std::vector<double>* spent = nullptr, double clip_quantile = 0, double clip_noise = 1,
+        const std::string& prior_spending = std::string())
     {
         memory_relay relay;
         const std::string session = new_identifier();
@@ -103,6 +105,7 @@ namespace
         {
             students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
                 *models[static_cast<size_t>(k)], settings, privacy, 5 + k));
+            students.back()->set_prior_spending(prior_spending);
             master.admit(students.back()->sign_public(), students.back()->agree_public());
         }
 
@@ -1155,6 +1158,54 @@ namespace
     }
 
     /*
+        The budget of a schema goes on from what the earlier sessions of the computer spent on it: under a
+        budget that holds two rounds, a student that spent two rounds on the schema before gives the next
+        session no update, leaving at its first round, and what it spent reads back whole.
+    */
+    void budget_of_a_schema()
+    {
+        student_privacy bounded;
+        bounded.noise_multiplier = 1.0;
+        bounded.vote_epsilon = 1.0;
+        dlib::privacy_accountant two, three;
+        for (int k = 0; k < 2; ++k)
+        {
+            two.add_gaussian(1.0);
+            two.add_pure(1.0);
+        }
+        three = two;
+        three.add_gaussian(1.0);
+        three.add_pure(1.0);
+        bounded.max_epsilon = (two.epsilon(bounded.delta) + three.epsilon(bounded.delta)) / 2;
+        std::ostringstream earlier;
+        serialize(two, earlier);   // found with the class, where dlib declares it
+        std::vector<double> spent;
+        const run_result r = run(consolidation_method::curvature_consensus, 3, false, bounded, &spent, 0, 1,
+            earlier.str());
+        bool went_on = spent.size() == 3;
+        for (double value : spent)
+            went_on = went_on && value < 0 && std::fabs(-value - two.epsilon(bounded.delta)) < 1e-9;
+        for (const std::string& why : r.end_reasons)
+            went_on = went_on && why == "privacy_budget";
+        bool none_taken = true;
+        for (const round_record& rec : r.history)
+            none_taken = none_taken && rec.updates == 0;
+        // A spending that is no accountant is refused, rather than read as nothing spent.
+        bool refused = false;
+        memory_relay relay;
+        cygnus_student model(texts[0], 3);
+        session_settings settings;
+        student_engine lone(relay, new_identifier(), key_pair::generate().public_der(),
+            key_pair::generate().public_der(), model, settings, bounded, 1);
+        try { lone.set_prior_spending("not an accountant"); }
+        catch (const schema_error&) { refused = true; }
+        lone.set_prior_spending(earlier.str());
+        check(went_on && none_taken && refused && lone.spending() == earlier.str(),
+            "the budget of a schema goes on from what earlier sessions spent: a student that spent it gives the "
+            "next session nothing and leaves");
+    }
+
+    /*
         A session of secure aggregation of ten students on their documents: three of them are away from the
         second round before they send anything, three others drop out of the third once their boxes are
         sent, and both rounds sum the updates of the seven that stay, the master revealing the masks of the
@@ -1764,6 +1815,7 @@ int main()
         adaptive_clipping(true, 4, 0.4, true);
         clipping_needs_a_cohort();
         clipping_on_local_documents();
+        budget_of_a_schema();
         protection_levels_hold_a_session();
         federated_against_alone();
         session_tokenizer();

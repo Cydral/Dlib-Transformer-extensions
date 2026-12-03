@@ -117,7 +117,7 @@ namespace training
             static const std::vector<std::string> v = { "objective_reached", "master_stopped", "role_changed",
                 "uninstalled", "abandoned", "student_left", "policy_changed", "lease_expired", "excluded",
                 "harmful_updates", "inactive", "privacy_budget", "out_of_sync", "target_reached", "converged",
-                "diverged", "quorum_lost", "no_contributions", "time_limit" };
+                "diverged", "quorum_lost", "no_contributions", "time_limit", "moved" };
             return v;
         }
 
@@ -304,6 +304,17 @@ namespace training
                 base64_member(i, "signature", 128);
                 i.done();
             }
+            // The schema of the pool the session runs: its name, whether it is the default one, the version of
+            // its rules and the session of its first version.
+            if (b.has("schema"))
+            {
+                strict_object s = b.object("schema", 4);
+                s.text("name", 120);
+                s.boolean("default");
+                s.integer("version", 1, 1000000);
+                s.hex("lineage", 16);
+                s.done();
+            }
             if (b.has("generation"))
             {
                 strict_object g = b.object("generation", 4);
@@ -350,10 +361,13 @@ namespace training
         else if (type == "exclusion")
         {
             b.hex("student", 16);
-            b.choice("reason", end_reasons());
+            const std::string reason = b.choice("reason", end_reasons());
             // The member is asked to leave with what it computed: its update of the round under way goes first.
             if (b.has("results"))
                 b.boolean("results");
+            // A move names the session of the pool its computer joins next, and only a move does.
+            if (reason == "moved")
+                b.hex("to", 16);
         }
         else if (type == "epoch")
         {

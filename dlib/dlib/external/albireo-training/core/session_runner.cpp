@@ -222,11 +222,18 @@ namespace training
         return woken;
     }
 
+    std::string student_runner::spending() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return engine_ ? engine_->spending() : std::string();
+    }
+
     void student_runner::read_engine()
     {
         status_.accepted = engine_->accepted();
         status_.stopped = engine_->stopped();
         status_.end_reason = engine_->end_reason();
+        status_.moved_to = engine_->moved_to();
         status_.round = engine_->round();
         status_.epsilon = engine_->epsilon_spent();
         status_.epsilon_max = session_.privacy.max_epsilon;
@@ -293,6 +300,7 @@ namespace training
                     e->set_data_receiver(session_.data_receiver);
                     e->set_expected_tokenizer(session_.tokenizer_digest);
                     e->set_tokenizer_receiver(session_.tokenizer_receiver);
+                    e->set_prior_spending(session_.prior_spending);
                     if (session_.store)
                     {
                         e->set_checkpoint_store(session_.store);
@@ -410,6 +418,9 @@ namespace training
         engine_->set_checkpoint_store(&store_);
         state_ = engine_->state();
         tokenizer_ = engine_->tokenizer();
+        // A session restored says where it stands before its first step: its members, its requests, its pause and
+        // its end, which the host reads at once.
+        read_engine();
         // The decisions a stop of the service left waiting.
         std::string text;
         if (!session_.orders_path.empty() && file_exists(session_.orders_path) &&
@@ -422,8 +433,8 @@ namespace training
                 d.type = o["type"].as_string();
                 d.key = o["key"].as_string();
                 d.reason = o["reason"].as_string();
-                static const std::set<std::string> known = {"accept", "decline", "exclude", "bar", "unbar", "pause",
-                    "resume", "dissolve"};
+                static const std::set<std::string> known = {"accept", "decline", "exclude", "move", "bar", "unbar",
+                    "pause", "resume", "dissolve"};
                 if (known.count(d.type))
                     orders_.push_back(d);
             }
@@ -517,6 +528,12 @@ namespace training
             engine_->decline(o.key);
         else if (o.type == "exclude")
             engine_->exclude(o.key, o.reason.empty() ? std::string("excluded") : o.reason);
+        else if (o.type == "move")
+        {
+            // A move that names no other session of the pool goes, rather than hold the decisions after it.
+            try { engine_->move(o.key, o.reason); }
+            catch (const std::invalid_argument&) {}
+        }
         else if (o.type == "bar")
             engine_->bar(o.key);
         else if (o.type == "unbar")
@@ -544,6 +561,11 @@ namespace training
         add(order{"exclude", key_id, reason});
     }
 
+    void master_runner::move(const std::string& key_id, const std::string& session)
+    {
+        add(order{"move", key_id, session});
+    }
+
     void master_runner::bar(const std::string& identity)
     {
         add(order{"bar", identity, std::string()});
@@ -567,6 +589,31 @@ namespace training
     void master_runner::dissolve(const std::string& reason)
     {
         add(order{"dissolve", std::string(), reason});
+    }
+
+    void master_runner::read_engine()
+    {
+        const auto& history = engine_->history();
+        status_.ended = engine_->finished() || !engine_->end_reason().empty();
+        status_.end_reason = engine_->end_reason();
+        status_.rounds = static_cast<long long>(history.size());
+        status_.members = engine_->members();
+        status_.pool = engine_->pool();
+        status_.departures = engine_->departures();
+        status_.pending = engine_->pending();
+        status_.paused = engine_->paused();
+        status_.last_rounds.assign(history.size() > 20 ? history.end() - 20 : history.begin(), history.end());
+        status_.digest = engine_->digest();
+        status_.queued = engine_->queued();
+    }
+
+    bool master_runner::pause_asked() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        for (auto it = orders_.rbegin(); it != orders_.rend(); ++it)
+            if (it->type == "pause" || it->type == "resume")
+                return it->type == "pause";
+        return status_.paused;
     }
 
     master_runner::status master_runner::snapshot() const
@@ -623,23 +670,15 @@ namespace training
                     engine_->checkpoint(store_);
                     std::lock_guard<std::mutex> lock(m_);
                     orders_.erase(orders_.begin(), orders_.begin() + static_cast<std::ptrdiff_t>(orders.size()));
+                    // The pause the orders left, which pause_asked() reads before the step that follows.
+                    status_.paused = engine_->paused();
                     save_orders();
                 }
                 const bool moved = engine_->step(clock_()) || !orders.empty();
                 pacing.succeeded();
                 wait = moved ? 0 : pacing.poll(session_.poll_seconds);
                 std::lock_guard<std::mutex> lock(m_);
-                const auto& history = engine_->history();
-                status_.ended = engine_->finished() || !engine_->end_reason().empty();
-                status_.end_reason = engine_->end_reason();
-                status_.rounds = static_cast<long long>(history.size());
-                status_.members = engine_->members();
-                status_.pool = engine_->pool();
-                status_.pending = engine_->pending();
-                status_.paused = engine_->paused();
-                status_.last_rounds.assign(history.size() > 20 ? history.end() - 20 : history.begin(), history.end());
-                status_.digest = engine_->digest();
-                status_.queued = engine_->queued();
+                read_engine();
                 status_.last_error.clear();
                 if (moved)
                     state_ = engine_->state();

@@ -21,6 +21,7 @@
                                           "master_accept", "master_decline", "master_exclude",
                                           "master_readmit", "master_pause", "master_resume",
                                           "master_dissolve", "master_export", "master_purge",
+                                          "master_version", "master_assign", "master_destroy",
                                           "master_key", "master_become", "master_pin",
                                           "student_join", "student_leave", "student_computer",
                                           "inventory"), generates the dialogues of a distillation
@@ -2911,15 +2912,35 @@ namespace
         json reply = json::object();
         strict_object o(request, "request", 4);
         o.choice("type", {type});
-        if (type == "master_create")
+        // The session of the pool a request of the master names, the current session of the default schema without.
+        const auto session_of = [&o]() { return o.has("session") ? o.hex("session", 16) : std::string(); };
+        if (type == "master_create" || type == "master_version")
         {
+            // A new schema of the pool, or the next version of the schema of the session named (D23, D24).
+            const std::string session = type == "master_version" ? o.hex("session", 16) : std::string();
             master_request r = master_request::from_json(o.raw("master"));
             {
                 std::lock_guard<std::mutex> lock(m_);
                 r.grant = settings_.relay.grant;
             }
             o.done();
-            reply = h->create_session(r);
+            reply = type == "master_create" ? h->create_session(r) : h->new_version(session, r);
+        }
+        else if (type == "master_assign")
+        {
+            // A computer of the pool sent to the schema of the session named, moved there at once.
+            const std::string identity = o.hex("identity", 32);
+            const std::string session = o.hex("session", 16);
+            o.done();
+            h->assign(identity, session);
+            reply["ok"] = true;
+        }
+        else if (type == "master_destroy")
+        {
+            const std::string session = o.hex("session", 16);
+            o.done();
+            h->destroy_schema(session);
+            reply["ok"] = true;
         }
         else if (type == "master_accept" || type == "master_decline" || type == "master_exclude")
         {
@@ -2940,9 +2961,10 @@ namespace
         }
         else if (type == "master_pause" || type == "master_resume")
         {
+            const std::string session = session_of();
             o.done();
-            if (type == "master_pause") h->pause_master();
-            else h->resume_master();
+            if (type == "master_pause") h->pause_master(session);
+            else h->resume_master(session);
             reply["ok"] = true;
         }
         else if (type == "student_computer")
@@ -2956,8 +2978,9 @@ namespace
         }
         else if (type == "master_dissolve")
         {
+            const std::string session = session_of();
             o.done();
-            h->dissolve();
+            h->dissolve(session);
             reply["ok"] = true;
         }
         else if (type == "master_become")
@@ -2994,18 +3017,20 @@ namespace
         else if (type == "master_export")
         {
             const std::string folder = o.text("folder", 1024);
+            const std::string session = session_of();
             o.done();
             // One export at a time: the model of a session of adapters takes its file in the data folder.
             std::unique_lock<std::mutex> exporting(export_m_, std::try_to_lock);
             if (!exporting.owns_lock())
                 throw std::runtime_error("an export is under way");
             std::string parameters, report;
-            h->export_bytes(parameters, report);
+            h->export_bytes(parameters, report, session);
             // A session of adapters, whose report names the model it adapted, gives that model merged too.
             const bool merges = json::parse_or_null(report)["base_model"].is_object();
             write_export_as_client(pipe, folder, parameters, report, merges, export_staging_file(),
-                [h](const std::string& path, const std::function<void(const std::string&, unsigned long long)>& check) {
-                    return h->export_merged_model(path, check);
+                [h, session](const std::string& path,
+                    const std::function<void(const std::string&, unsigned long long)>& check) {
+                    return h->export_merged_model(path, check, session);
                 });
             log_info("master: final model and report exported");
             reply["ok"] = true;
@@ -3013,8 +3038,9 @@ namespace
         else if (type == "master_purge")
         {
             const bool force = o.boolean("force", false);
+            const std::string session = session_of();
             o.done();
-            h->purge_master(force);
+            h->purge_master(force, session);
             reply["ok"] = true;
         }
         else if (type == "master_key")
@@ -3595,8 +3621,8 @@ namespace
         {
             static const std::set<std::string> known = {"master_create", "master_accept", "master_decline",
                 "master_exclude", "master_readmit", "master_pause", "master_resume", "master_dissolve",
-                "master_export", "master_purge", "master_key", "master_become", "master_pin", "student_join",
-                "student_leave", "student_computer", "inventory"};
+                "master_export", "master_purge", "master_version", "master_assign", "master_destroy", "master_key",
+                "master_become", "master_pin", "student_join", "student_leave", "student_computer", "inventory"};
             if (!known.count(type))
                 throw schema_error("unknown request " + type);
             reply = role_request(type, request, pipe);

@@ -459,6 +459,17 @@ namespace dlib
                   when unbounded().
         !*/
 
+        void compose (
+            const privacy_accountant& other
+        );
+        /*!
+            ensures
+                - counts every release other counted besides those of *this, order by order:
+                  the spending of two series of releases on the same data, such as two
+                  sessions trained on the documents of one computer. #unbounded() is true
+                  when either was, and #releases() == releases() + other.releases().
+        !*/
+
         bool unbounded () const;
         size_t releases () const;
     };

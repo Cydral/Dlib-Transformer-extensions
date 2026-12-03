@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -240,6 +241,13 @@ namespace training
         */
         bool secure_aggregation = false;
         double secure_noise_limit = 13;
+        /*
+            The schema of the pool of this master the session runs (D23): its first session opens the default
+            schema, which every computer of the pool joins unless its master assigns it elsewhere; a name opens
+            another schema beside it, up to the sessions the grant of the operator allows. Empty for the default
+            schema, or for the name of the title.
+        */
+        std::string schema;
         // Throws schema_error on a value out of its bounds.
         static master_request from_json(const json& value);
     };
@@ -253,6 +261,9 @@ namespace training
         // A look of the computer on its own, which leaves aside the sessions that turned it away lately and
         // those its administrator left; never read from a request.
         bool automatic = false;
+        // The session its master moved it to (D23), which leaves aside the sessions its administrator left or
+        // whose budget it spent, and asks the computer to take part on its own; never read from a request.
+        bool moved = false;
         static student_request from_json(const json& value);
     };
 
@@ -283,6 +294,27 @@ namespace training
                 - std::runtime_error when this computer holds no identity of a master (is_master()).
         !*/
         json create_session(const master_request& r);
+
+        /*!
+            ensures
+                - The pool of this master (D23): every computer it heard of, assigned to a schema, each schema a
+                  line of sessions, the default schema opened by the first session, the others by a name.
+                - new_version() opens the next version of the schema of session under the rules of r (D24): a
+                  session that starts from the state the schema reached, the former version paused, and keeps its
+                  tokenizer; every member of the schema is moved to it once it runs, its computer subscribing
+                  again without its administrator, its local policy deciding again and its privacy budget going
+                  on from what it spent on the schema; a computer whose policy refuses the version stays in the
+                  pool, which the window shows. The architecture, or the model of a session of adapters, stays
+                  that of the schema, the same bytes. Returns the new session.
+                - assign() sends the computer of that identity to the schema of session: a member or a request
+                  of another schema is moved there at once, its computer joining without its administrator.
+                - destroy_schema() ends a schema other than the default one: its members stop and purge, and
+                  their computers join the default schema a day later.
+                - An empty session names the current session of the default schema.
+        !*/
+        json new_version(const std::string& session, const master_request& r);
+        void assign(const std::string& identity, const std::string& session);
+        void destroy_schema(const std::string& session);
 
         /*!
             ensures
@@ -319,12 +351,12 @@ namespace training
         void exclude(const std::string& key_id);
         void readmit(const std::string& identity);
         void set_computer(const std::string& name, bool available);
-        void pause_master();
-        void resume_master();
+        void pause_master(const std::string& session = std::string());
+        void resume_master(const std::string& session = std::string());
         // Ends the session before its last round: every member stops and purges.
-        void dissolve();
+        void dissolve(const std::string& session = std::string());
         // The final state of an ended session and its report: parameters.bin, report.json.
-        void export_bytes(std::string& parameters, std::string& report);
+        void export_bytes(std::string& parameters, std::string& report, const std::string& session = std::string());
         /*
             ensures
                 - For an ended session of adapters, writes at path a copy of the container of its model whose
@@ -338,12 +370,13 @@ namespace training
                   and what source_check throws.
         */
         bool export_merged_model(const std::string& path,
-            const std::function<void(const std::string&, unsigned long long)>& source_check = nullptr);
+            const std::function<void(const std::string&, unsigned long long)>& source_check = nullptr,
+            const std::string& session = std::string());
         // Writes them in folder.
-        void export_model(const std::string& folder);
+        void export_model(const std::string& folder, const std::string& session = std::string());
         // Purges the session of the master once it ended and its end reached the relay (waiting_for_relay
         // before); with force, at once, the relay told nothing (a relay gone for good).
-        void purge_master(bool force = false);
+        void purge_master(bool force = false, const std::string& session = std::string());
 
         // Subscribes the student; returns the session and its title.
         json join_session(const student_request& r);
@@ -404,10 +437,61 @@ namespace training
         void load_record();
         void check_running() const;
         std::unique_ptr<workspace_checkpoint_store> store_for(const std::string& role, const std::string& session);
+        /*
+            A session of the master, one by schema and version of the pool (record_["masters"], by session): its
+            checkpoint store, the engine restored before its session reaches the relay, its runner, and what is
+            under way outside the lock. The caller holds m_.
+        */
+        struct master_slot
+        {
+            std::unique_ptr<workspace_checkpoint_store> store;
+            std::unique_ptr<master_engine> pending;
+            std::unique_ptr<master_runner> runner;
+            bool publishing = false, closing = false;
+            long long publish_retry_at = 0, close_retry_at = 0;
+            bool ended = false;                 // as the last tick read it
+            bool dissolving = false;            // a superseded version asked to end
+            long long departures_seen = 0;      // the last departure of the engine whose assignment was released
+        };
+        std::map<std::string, std::unique_ptr<master_slot>> slots_;
+        master_slot& slot(const std::string& session);
+        json& masters();
+        // The session a request names, the current session of the default schema for an empty one; throws when
+        // this master holds no such session.
+        std::string session_named(const std::string& named);
+        // The session of a schema that runs, by its lineage: created on the relay, not ended, neither replaced nor
+        // destroyed; empty for none. lineage_alive() tells whether a version of the schema remains, ended or not.
+        std::string current_of(const std::string& lineage);
+        bool lineage_alive(const std::string& lineage);
+        /*
+            Opens a session of the pool: a new schema, or the next version of the session supersedes from its
+            state and tokenizer, on the container of digest base_digest for a schema of adapters. The checks of
+            the pool are made again where the session is recorded, under the lock, and a version replaces its
+            former one there.
+        */
+        json open_session(const master_request& r, const json& schema, const std::vector<float>* from_state,
+            const std::string* from_tokenizer, const std::string& supersedes = std::string(),
+            const std::string& base_digest = std::string());
+        // Throws when the pool no longer takes the schema given (a name taken, a default schema already there, a
+        // version replaced meanwhile); the caller holds m_.
+        void check_schema(const json& schema, const std::string& supersedes);
+        /*
+            Applies the assignments of the pool to the requests and members of every session, from their
+            snapshots when given; the caller holds m_. Kept in memory: a restart of the service starts again
+            the day of waiting and the throttle of the moves, which only delays them.
+        */
+        void reconcile_pool(const std::map<std::string, master_runner::status>* snapshots = nullptr);
+        std::map<std::string, long long> waiting_since_;   // requests by key, when first seen, under m_
+        std::map<std::string, long long> moved_at_;        // moves asked, by key or identity and session
+        std::set<std::string> tick_errors_;                // failures of the last tick, told once while they repeat
+        // Gives the schema of a version that never ran back to the version it was to replace; the caller holds m_.
+        void release_former(const std::string& version);
+        // Removes the mark of a pause a version asked of session, from the record on disk first; the caller holds m_.
+        void clear_version_mark(const std::string& session);
         // Starts the runner of a session the relay holds; the caller holds m_.
-        void start_master_runner(bool resume);
+        void start_master_runner(const std::string& session, bool resume);
         // Creates on the relay the session the record names, outside the lock, then starts its runner.
-        void publish_master();
+        void publish_master(const std::string& session);
         void start_student(bool resume);
         dlib::parameter_layout layout_of(const std::string& architecture);
         // The layout of the adapters of a subscription of adapters (its record), as the description of its session
@@ -415,16 +499,24 @@ namespace training
         dlib::parameter_layout adapter_layout_of(const json& subscription);
         // Purges the subscription whose end the record holds, outside the lock; false when there is none to purge.
         bool finish_student();
-        void close_master();
+        // Records what a subscription spent of its budget for the schema of lineage, joined under the identity
+        // pinned; the caller holds m_.
+        void keep_spending(const std::string& lineage, const std::string& spending, const std::string& pinned);
+        /*
+            Why this computer does not join the session of a description, empty when it may: a schema whose budget
+            it spent, and on its own accord (a look, a move) a schema its administrator left or a master whose
+            schemas spent four budgets. Takes m_.
+        */
+        std::string schema_refusal(const json& description, const std::string& session, const local_policy& local,
+            bool own_accord);
+        void close_master(const std::string& session);
 
         host_services services_;
         std::string folder_;
         mutable std::recursive_mutex m_;
         std::unique_ptr<installation> master_role_, student_role_;
-        json record_ = json::object();   // identity; master: session, title...; student: session, keys...
-        std::unique_ptr<workspace_checkpoint_store> master_store_, student_store_;
-        std::unique_ptr<master_engine> pending_master_;   // restored, its session not yet on the relay
-        std::unique_ptr<master_runner> master_runner_;
+        json record_ = json::object();   // identity; masters: by session; student: session, keys...
+        std::unique_ptr<workspace_checkpoint_store> student_store_;
         std::unique_ptr<student_runner> student_runner_;
         std::map<std::string, dlib::parameter_layout> layouts_;   // by architecture, under m_
         // The containers of models of Albireo checked whole at a join, by path: digest, bytes and time of writing,
@@ -438,15 +530,15 @@ namespace training
         // The durable identity of this computer, drawn once, with the name and the availability its master sees.
         void ensure_computer();
         // The computers the session of this master heard of, kept across its sessions.
-        void track_students(const master_runner::status& s);
+        void track_students(const std::string& session, const master_runner::status& s);
         // A computer that takes part on its own asks to join the open session of its master.
         void look_for_session();
         // Why a subscription of this computer ended, for its next looks.
         void note_end(const std::string& session, const std::string& reason, bool left);
         long long next_look_at_ = 0;
         std::string last_look_;                    // what the last look found, for the window
-        bool finishing_ = false, publishing_ = false, closing_ = false;   // under way outside the lock
-        long long finish_retry_at_ = 0, publish_retry_at_ = 0, close_retry_at_ = 0, restart_student_at_ = 0;
+        bool finishing_ = false;   // under way outside the lock
+        long long finish_retry_at_ = 0, restart_student_at_ = 0;
         std::string secret();
         std::vector<std::string> events_;   // the last actions, for the window
         void event(const std::string& what);

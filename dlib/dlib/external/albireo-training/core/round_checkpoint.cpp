@@ -988,6 +988,25 @@ namespace training
         saved_revision_ = outbox_.revision();
     }
 
+    std::string student_engine::spending_of(relay& r, checkpoint_store& store, bool& bounded)
+    {
+        // A restore with no model behind it: the engine only reads the checkpoint, and nothing trains.
+        class no_model : public trainable
+        {
+        public:
+            dlib::parameter_layout layout() override { return dlib::parameter_layout(); }
+            void get_parameters(std::vector<float>& out) override { out.clear(); }
+            void set_parameters(const std::vector<float>&) override {}
+            double train_step(std::vector<float>*) override { throw std::logic_error("no model to train"); }
+            double evaluation_loss() override { throw std::logic_error("no model to evaluate"); }
+            double tokens_per_step() override { return 0; }
+        };
+        no_model model;
+        const std::unique_ptr<student_engine> e = restore(r, model, store);
+        bounded = e->privacy_.local_data && e->privacy_.max_epsilon > 0;
+        return e->spending();
+    }
+
     std::unique_ptr<student_engine> student_engine::restore(relay& r, trainable& model, checkpoint_store& store)
     {
         std::unique_ptr<student_engine> e(new student_engine(r, model, restore_tag()));

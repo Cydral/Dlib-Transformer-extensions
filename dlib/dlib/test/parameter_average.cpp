@@ -1102,6 +1102,21 @@ namespace
         p.add_pure(1.0);
         DLIB_TEST(p.epsilon(1e-5) >= 1.0 && p.epsilon(1e-5) < 1.05);
 
+        // Two series of releases composed spend what one series of all of them spends.
+        privacy_accountant six, four, all;
+        six.add_gaussian(2.0, 6);
+        four.add_gaussian(2.0, 4);
+        four.add_pure(1.0);
+        all.add_gaussian(2.0, 10);
+        all.add_pure(1.0);
+        six.compose(four);
+        DLIB_TEST(std::abs(six.epsilon(1e-5) - all.epsilon(1e-5)) < 1e-12 && six.releases() == 11 &&
+                  !six.unbounded());
+        privacy_accountant exact;
+        exact.add_gaussian(0.0);
+        six.compose(exact);
+        DLIB_TEST(six.unbounded() && six.releases() == 12);
+
         // A release without noise is unbounded, and serialization keeps the spending.
         privacy_accountant u = a;
         u.add_gaussian(0.0);

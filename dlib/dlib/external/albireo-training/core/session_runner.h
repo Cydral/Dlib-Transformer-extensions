@@ -115,6 +115,9 @@ namespace training
         // The layout of the architecture, given for a student that subscribes before its corpus exists (the share
         // of the data of its master); empty to take the layout of the model the worker builds on the corpus.
         dlib::parameter_layout layout;
+        // The privacy this computer spent on earlier sessions of the same schema, serialized, which a new engine
+        // goes on from (student_engine::set_prior_spending()); an engine restored holds it in its checkpoint.
+        std::string prior_spending;
     };
 
     class student_runner
@@ -161,6 +164,7 @@ namespace training
             bool stopped = false;              // the membership ended
             bool finished = false;             // ended, and nothing left to send
             std::string end_reason;
+            std::string moved_to;              // the session of the pool a move sends this computer to
             long long round = 0;
             std::string digest;                // of the state the student holds
             double epsilon = 0;
@@ -175,6 +179,13 @@ namespace training
             bool subscribed = false;           // the request of subscription is decided, and leaves or left
         };
         status snapshot() const;
+        /*
+            What the engine spent of its privacy, read from the engine itself, which the host calls once
+            stop() returned so that the last step counts; empty without an engine. bounded() tells whether
+            the budget of the subscription bounds the documents of the computer.
+        */
+        std::string spending() const;
+        bool bounded() const { return session_.privacy.local_data && session_.privacy.max_epsilon > 0; }
 
     private:
         void run();
@@ -238,6 +249,8 @@ namespace training
         void accept(const std::string& key_id);
         void decline(const std::string& key_id);
         void exclude(const std::string& key_id, const std::string& reason = "excluded");
+        // Moves a member, or a computer that asked to join, to another session of the pool (master_engine::move).
+        void move(const std::string& key_id, const std::string& session);
         // The computer of that identity is turned away from the session, or no more.
         void bar(const std::string& identity);
         void unbar(const std::string& identity);
@@ -257,6 +270,8 @@ namespace training
             // The pool of the session, for the window that lists it and revokes one of its members.
             std::vector<master_engine::member_state> pool;
             std::vector<subscription_request> pending;
+            // The members that left of their own will (master_engine::departures()).
+            std::deque<master_engine::departure> departures;
             std::vector<round_record> last_rounds;   // the last twenty
             std::string digest;
             size_t queued = 0;
@@ -264,6 +279,8 @@ namespace training
             std::string last_error;
         };
         status snapshot() const;
+        // Whether the session is paused or its last order of pause or resumption not yet applied asks a pause.
+        bool pause_asked() const;
         // The state the session reached, for the export of the model.
         std::vector<float> state() const;
         // The tokenizer of the session, which its export carries beside the parameters.
@@ -272,8 +289,8 @@ namespace training
     private:
         struct order
         {
-            std::string type;   // accept, decline, exclude, bar, unbar, pause, resume or dissolve
-            std::string key, reason;
+            std::string type;   // accept, decline, exclude, move, bar, unbar, pause, resume or dissolve
+            std::string key, reason;   // the reason of an exclusion or a dissolution, the session of a move
         };
         void run();
         bool wait_for(double seconds);
@@ -281,6 +298,8 @@ namespace training
         // Writes the queue in orders_path; the caller holds m_.
         void save_orders();
         void apply(const order& o);
+        // What the snapshot shows of the engine; the caller holds m_, or the thread is not started yet.
+        void read_engine();
 
         std::unique_ptr<master_engine> engine_;
         checkpoint_store& store_;
