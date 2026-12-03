@@ -15,6 +15,9 @@
     updates and votes, and stop at the bound of their privacy budget. A rogue master that sends a
     second state, an evaluation without training, another number of local steps or of step
     lengths, or a second evaluation of a round gets no answer to any of them.
+    Sessions of secure aggregation sum the updates of their survivors when students are away or drop
+    out after their boxes, with and without noise; a student whose policy asks more noise than the
+    limit of such a session leaves it, and a master describes none whose rules ask more of all.
 */
 
 #include <cmath>
@@ -1152,6 +1155,193 @@ namespace
     }
 
     /*
+        A session of secure aggregation of ten students on their documents: three of them are away from the
+        second round before they send anything, three others drop out of the third once their boxes are
+        sent, and both rounds sum the updates of the seven that stay, the master revealing the masks of the
+        pairs the dropped leave unmatched. Without noise the rounds take their steps, every student ends on
+        the state of the master, and nothing is refused but the inputs the dropped mask once they come back;
+        with the noise of a policy, of a multiplier of one, every sum stays within what its survivors declare.
+    */
+    void secure_aggregation_session(double noise)
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.secure_aggregation = true;
+        settings.secure_stage_seconds = 600;
+        settings.uplink.keep_fraction = 0.25;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 6;
+        settings.rounds = 4;
+        settings.min_students = 5;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        settings.stop.empty_days = 0;
+        settings.stop.quorum_days = 0;
+        settings.check();
+        student_privacy privacy;
+        privacy.noise_multiplier = noise;
+        const size_t count = 10;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (size_t k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(21 + k)));
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < count; ++k)
+        {
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models[k], settings, privacy, static_cast<unsigned long>(40 + k)));
+            master.admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        long long now = 1000;
+        int late_steps = 0;
+        for (int iteration = 0; iteration < 200000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            // The round under way: its record is the last of the history.
+            const long long round = master.history().empty() ? -1 : master.history().back().round;
+            for (size_t k = 0; k < count; ++k)
+            {
+                // Students 7 to 9 are away from round 1; students 4 to 6 take one step of round 2, which sends
+                // their boxes, then go silent until it is decided.
+                if (round == 1 && k >= 7)
+                    continue;
+                if (round == 2 && k >= 4 && k <= 6)
+                {
+                    if (late_steps >= 3)
+                        continue;
+                    ++late_steps;
+                }
+                moved = students[k]->step(now) || moved;
+            }
+            if (!moved)
+                now += 60;
+        }
+        bool same = true;
+        size_t refused = 0;
+        for (auto& st : students)
+        {
+            same = same && st->state() == master.state();
+            refused += st->refusals().size();
+        }
+        if (std::getenv("TEST_ROUND_VERBOSE"))
+        {
+            for (const std::string& why : master.refusals())
+                std::printf("     master refused: %s\n", why.c_str());
+            for (auto& st : students)
+                for (const std::string& why : st->refusals())
+                    std::printf("     student refused: %s\n", why.c_str());
+        }
+        const std::vector<round_record>& h = master.history();
+        for (const round_record& r : h)
+            std::printf("     secure round %lld  %s  step %.2f  updates %zu  evaluations %zu\n", r.round,
+                r.accepted ? "accepted" : "rejected", r.step, r.updates, r.evaluations);
+        const std::string kind = noise > 0 ? " with noise" : "";
+        check(master.finished() && h.size() >= 4 && h[0].updates == count && h[1].updates == 7 && h[2].updates == 7,
+            "secure rounds" + kind + " sum the updates of all ten students, then of the seven that stay when three "
+            "are away and when three drop out after their boxes");
+        // The inputs that the three dropped members mask once they come back reach a master that decided their round.
+        bool late_only = master.refusals().size() <= 3;
+        for (const std::string& why : master.refusals())
+            late_only = late_only && why.find("of another round") != std::string::npos;
+        size_t accepted = 0;
+        for (const round_record& r : h)
+            accepted += r.accepted ? 1 : 0;
+        if (noise > 0)
+            check(same && late_only && refused == 0, "every student of the secure session with noise ends on the "
+                "state of its master, whose sums stay within what their survivors declare");
+        else
+            check(same && late_only && refused == 0 && accepted >= 3, "every student of the secure session ends on "
+                "the state of its master, which takes steps, and nothing is refused but the late inputs of the "
+                "dropped");
+    }
+
+    /*
+        A session of secure aggregation that allows a noise multiplier of one at most: a student whose policy
+        asks two leaves at the first round that names it, under the reason of its policy, and the three others
+        sum their updates without it. A master refuses to describe a session whose rules ask every student a
+        noise beyond its limit.
+    */
+    void secure_noise_limit()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.secure_aggregation = true;
+        settings.secure_stage_seconds = 600;
+        settings.secure_noise_limit = 1;
+        settings.uplink.keep_fraction = 0.25;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 2;
+        settings.min_students = 3;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        settings.stop.empty_days = 0;
+        settings.stop.quorum_days = 0;
+        settings.check();
+        const size_t count = 4;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (size_t k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(61 + k)));
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 98);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < count; ++k)
+        {
+            student_privacy privacy;
+            privacy.noise_multiplier = k + 1 == count ? 2.0 : 1.0;
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models[k], settings, privacy, static_cast<unsigned long>(70 + k)));
+            master.admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        long long now = 1000;
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& st : students)
+                moved = st->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        const std::vector<round_record>& h = master.history();
+        bool three = h.size() >= 2;
+        for (const round_record& r : h)
+            three = three && r.updates == 3;
+        const student_engine& noisy = *students.back();
+        bool told = false;
+        for (const std::string& why : noisy.refusals())
+            told = told || why.find("beyond the limit") != std::string::npos;
+        check(master.finished() && three && noisy.stopped() && noisy.end_reason() == "policy_changed" && told,
+            "a student whose policy asks more noise than the secure session allows leaves it, and the others sum "
+            "their updates without it");
+        // Rules that ask every student a noise beyond the limit describe no session.
+        master_engine other(relay, new_identifier(), seed_model.layout(), initial, settings);
+        other.set_identity(key_pair::generate().private_pem());
+        session_description d;
+        d.title = "Session of the test";
+        d.rules.privacy.noise_multiplier = 2;
+        bool refused = false;
+        try { other.description(d); }
+        catch (const std::runtime_error&) { refused = true; }
+        d.rules.privacy.noise_multiplier = 1;
+        bool described = false;
+        try { described = !other.description(d).empty(); }
+        catch (const std::exception&) {}
+        check(refused && described, "a master describes no secure session whose rules ask every student a noise "
+            "beyond its limit");
+    }
+
+    /*
         The four words of the protection of the documents of a computer: each bounded level holds forty
         iterations of a session at least, an update and a vote each, the vote at the epsilon a student takes
         when its policy names none, and stops before a hundred; none bounds nothing.
@@ -1508,6 +1698,10 @@ int main()
         for (const round_record& r : cc.history)
             if (r.updates != 3)
                 check(false, "round " + std::to_string(r.round) + " missed an update");
+
+        secure_aggregation_session(0);
+        secure_aggregation_session(1);
+        secure_noise_limit();
 
         const run_result avg = run(consolidation_method::average, 4, false, master_data);
         check(avg.finished && avg.history.size() == 4 && avg.history.back().loss < avg.history.front().loss &&

@@ -62,6 +62,8 @@ namespace training
         double train_steps(long long count, long long curvature_every, std::vector<float>* squares) override;
         double evaluation_loss() override;
         double tokens_per_step() override;
+        // Kept here and given to the model of every worker, so that a worker started again trains the same blocks.
+        void select_blocks(const std::vector<bool>& trained) override;
 
     private:
         void ensure_primed();
@@ -74,6 +76,7 @@ namespace training
         std::function<unsigned long()> revision_;
         std::shared_ptr<const adapter_settings> adapters_;
         std::unique_ptr<remote_trainable> remote_;
+        std::vector<bool> trained_;     // the blocks the steps train, empty for all of them
         unsigned long loaded_ = 0, fed_ = 0;
         dlib::parameter_layout layout_;
         bool built_ = false;

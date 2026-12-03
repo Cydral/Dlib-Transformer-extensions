@@ -42,7 +42,6 @@ namespace training
 #endif
         }
 
-        // Bytes of a file in a message for the window: the first ones, their own punctuation left out.
         // The plan of the adapters of a session, as its record and its description keep it.
         json adapters_json(const adapter_settings& a)
         {
@@ -52,6 +51,10 @@ namespace training
             o["alpha"] = a.alpha;
             o["feed_forward"] = a.feed_forward;
             o["max_width"] = static_cast<long long>(a.max_width);
+            // Written only when set: a plan without it trains both factors every round, as a peer of an
+            // earlier version reads it.
+            if (a.alternate)
+                o["alternate"] = true;
             return o;
         }
 
@@ -77,6 +80,8 @@ namespace training
             a.alpha = o["alpha"].as_double(a.alpha);
             a.feed_forward = o["feed_forward"].as_bool(a.feed_forward);
             a.max_width = static_cast<long>(o["max_width"].as_int(a.max_width));
+            // A plan written without it trains both factors every round.
+            a.alternate = o["alternate"].as_bool(false);
             return a;
         }
 
@@ -208,7 +213,7 @@ namespace training
     master_request master_request::from_json(const json& value)
     {
         master_request r;
-        strict_object o(value, "master", 21);
+        strict_object o(value, "master", 23);
         r.title = o.text("title", 200, r.title);
         if (o.has("architecture"))
             r.architecture = o.token("architecture", 32, "-");
@@ -242,11 +247,14 @@ namespace training
             r.adapters.method = a.choice("method", {"lora", "dora"}, r.adapters.method);
             r.adapters.rank = static_cast<long>(a.integer("rank", 1, 256, r.adapters.rank));
             r.adapters.feed_forward = a.boolean("feed_forward", r.adapters.feed_forward);
+            r.adapters.alternate = a.boolean("alternate", r.adapters.alternate);
             a.done();
             if (r.base_model.empty())
                 throw schema_error("master.adapters: a plan of adapters goes with the model of Albireo they adapt");
         }
         r.adaptive_clipping = o.boolean("adaptive_clipping", r.adaptive_clipping);
+        r.secure_aggregation = o.boolean("secure_aggregation", r.secure_aggregation);
+        r.secure_noise_limit = o.number("secure_noise_limit", 0, 100, r.secure_noise_limit);
         o.done();
         return r;
     }
@@ -976,6 +984,29 @@ namespace training
                 it opened with, and asking for it there would promise what it cannot do.
             */
             settings.clip_quantile = req.adaptive_clipping && req.min_students >= least_under_reports ? 0.5 : 0;
+            /*
+                The secure aggregation hides the updates of students on their own documents, three a round at
+                least. Its clipping norm stays where the session opens it: the answers on the norm would be read
+                within the sum alone, where one student could move the norm of all.
+            */
+            if (req.secure_aggregation)
+            {
+                if (!shares.empty() || generated)
+                    throw std::runtime_error("the secure aggregation applies to a session on the documents of its "
+                        "students, not on the data of its master");
+                if (req.min_students < 3)
+                    throw std::runtime_error("the secure aggregation needs three students a round at least");
+                settings.secure_aggregation = true;
+                settings.secure_noise_limit = req.secure_noise_limit;
+                settings.clip_quantile = 0;
+            }
+            // The rounds of an exact aggregation train the factors of the adapters in turn.
+            if (low_rank && req.adapters.alternate)
+            {
+                json groups_of = adapters_json(req.adapters);
+                groups_of["blocks"] = blocks_json(layout);
+                settings.block_groups = alternating_groups(groups_of);
+            }
             settings.check();
 
             session = new_identifier();
@@ -1709,6 +1740,13 @@ namespace training
             else if (!e.local_documents)
                 throw std::runtime_error("this session brings no data of its master, and the policy of this computer "
                     "gives it none of its documents");
+            // The secure aggregation of a session bounds the noise of its students, which the protection of this
+            // computer may exceed.
+            const session_settings settings = session_settings::from_description(desc.body);
+            if (!e.master_data && settings.secure_aggregation &&
+                    e.privacy.noise_multiplier > settings.secure_noise_limit)
+                throw std::runtime_error("the protection of this computer adds a noise beyond the limit that the "
+                    "secure aggregation of this session allows its students: lower it, or join another session");
         }
         /*
             A session of adapters fine-tunes a model of Albireo, which this computer holds when its own Albireo

@@ -722,9 +722,13 @@ namespace training
     long long expected_update_bytes(const dlib::parameter_layout& layout, const session_settings& settings,
         bool curvature)
     {
-        // The delta under the codec of the students, then the sealing of each chunk of 8 MiB, which the
-        // relay counts as 4 KiB at least, and the message of the update.
-        const double bytes = delta_bytes(layout, settings.uplink);
+        // The delta under the codec of the students, or the masked input of a secure aggregation, four bytes for each
+        // value it sends, then the sealing of each chunk of 8 MiB, which the relay counts as 4 KiB at least, and the
+        // message of the update.
+        const double stride = settings.uplink.keep_fraction > 0 && settings.uplink.keep_fraction < 1 ?
+            std::max(1.0, std::round(1.0 / settings.uplink.keep_fraction)) : 1.0;
+        const double bytes = settings.secure_aggregation ?
+            4.0 * std::ceil(static_cast<double>(layout.size()) / stride) : delta_bytes(layout, settings.uplink);
         const auto stored = [](double object) {
             const double chunks = std::max(1.0, std::ceil(object / (8 << 20)));
             return std::max(object + 64 * chunks, 4096 * chunks);
@@ -733,6 +737,95 @@ namespace training
         if (curvature)
             total += stored(static_cast<double>(curvature_bound(layout)) / 4);
         return static_cast<long long>(std::ceil(1.25 * total));
+    }
+
+    namespace
+    {
+        // The coordinates a round of secure aggregation sends: one in stride from offset, in the blocks it trains.
+        std::vector<size_t> secure_coordinates(const dlib::parameter_layout& layout, const std::vector<bool>& trained,
+            size_t stride, size_t offset)
+        {
+            std::vector<size_t> out;
+            for (size_t b = 0; b < layout.blocks().size(); ++b)
+            {
+                if (!trained[b])
+                    continue;
+                const dlib::parameter_block& block = layout.blocks()[b];
+                size_t first = block.offset + (offset + stride - block.offset % stride) % stride;
+                for (size_t g = first; g < block.offset + block.size; g += stride)
+                    out.push_back(g);
+            }
+            return out;
+        }
+
+        /*
+            The bound of the values a member encodes: its clipped update, at most the clipping norm in any
+            coordinate, plus eight standard deviations of the largest noise the session allows its members
+            (secure_noise_limit) spread over the threshold of survivors.
+        */
+        double secure_bound(double clip_norm, size_t threshold, double noise_limit)
+        {
+            return clip_norm * (1.0 + 8.0 * noise_limit / std::sqrt(static_cast<double>(threshold)));
+        }
+
+        std::string bytes_of(const std::vector<uint32_t>& values)
+        {
+            std::string out(4 * values.size(), '\0');
+            for (size_t k = 0; k < values.size(); ++k)
+                for (int b = 0; b < 4; ++b)
+                    out[4 * k + static_cast<size_t>(b)] = static_cast<char>((values[k] >> (8 * b)) & 0xff);
+            return out;
+        }
+
+        std::vector<uint32_t> values_of(const std::string& bytes)
+        {
+            std::vector<uint32_t> out(bytes.size() / 4);
+            for (size_t k = 0; k < out.size(); ++k)
+                for (int b = 0; b < 4; ++b)
+                    out[k] |= static_cast<uint32_t>(static_cast<unsigned char>(bytes[4 * k + static_cast<size_t>(b)]))
+                        << (8 * b);
+            return out;
+        }
+
+        // Pairs of a rank and a secret in base64, as the schema of their message checked them.
+        std::vector<std::pair<size_t, std::string>> ranked_secrets(const json& items, const char* rank,
+            const char* value)
+        {
+            std::vector<std::pair<size_t, std::string>> out;
+            for (const json& item : items.elements())
+                out.push_back(std::make_pair(static_cast<size_t>(item[rank].as_int()),
+                    base64_decode(item[value].as_string())));
+            return out;
+        }
+
+        json ranked_json(const std::vector<std::pair<size_t, std::string>>& items, const char* rank, const char* value)
+        {
+            json out = json::array();
+            for (const auto& item : items)
+            {
+                json o = json::object();
+                o[rank] = static_cast<long long>(item.first);
+                o[value] = base64_encode(item.second);
+                out.push_back(o);
+            }
+            return out;
+        }
+
+        std::vector<size_t> ranks_of(const json& items)
+        {
+            std::vector<size_t> out;
+            for (const json& v : items.elements())
+                out.push_back(static_cast<size_t>(v.as_int()));
+            return out;
+        }
+
+        json ranks_json(const std::vector<size_t>& ranks)
+        {
+            json out = json::array();
+            for (size_t r : ranks)
+                out.push_back(static_cast<long long>(r));
+            return out;
+        }
     }
 
     session_settings session_settings::from_description(const json& body)
@@ -757,14 +850,58 @@ namespace training
             s.consolidation.step_multipliers.clear();
             for (const json& v : t["steps"].elements())
                 s.consolidation.step_multipliers.push_back(v.as_double());
+            if (t.contains("secure"))
+            {
+                s.secure_aggregation = true;
+                s.secure_stage_seconds = t["secure"]["stage_seconds"].as_int();
+                s.secure_noise_limit = t["secure"]["noise_limit"].as_double();
+            }
         }
         if (body.contains("stop"))
         {
             s.stop = stop_conditions::from_json(body["stop"]);
             s.rounds = body["stop"]["max_rounds"].as_int(s.rounds);
         }
+        if (body.contains("adapters"))
+            s.block_groups = alternating_groups(body["adapters"]);
         s.check();
         return s;
+    }
+
+    long long session_settings::group_count() const
+    {
+        long long count = 0;
+        for (unsigned char g : block_groups)
+            count = std::max<long long>(count, static_cast<long long>(g) + 1);
+        return count;
+    }
+
+    std::vector<bool> session_settings::trained_blocks(long long group, size_t blocks) const
+    {
+        if (block_groups.empty())
+            return std::vector<bool>(blocks, true);
+        if (block_groups.size() != blocks)
+            throw std::invalid_argument("session settings: groups of another number of blocks than the layout");
+        std::vector<bool> trained(blocks);
+        for (size_t b = 0; b < blocks; ++b)
+            trained[b] = block_groups[b] == group;
+        return trained;
+    }
+
+    std::vector<unsigned char> alternating_groups(const json& adapters)
+    {
+        if (!adapters.is_object() || !adapters["alternate"].as_bool(false))
+            return std::vector<unsigned char>();
+        // A, B for LoRA; A, B and the norms of the columns for DoRA, adapter by adapter.
+        const bool norms = adapters["method"].as_string() == "dora";
+        const size_t period = norms ? 3 : 2;
+        const std::vector<json>& blocks = adapters["blocks"].elements();
+        if (blocks.empty() || blocks.size() % period != 0)
+            throw std::invalid_argument("adapters: blocks that do not make whole adapters of the method");
+        std::vector<unsigned char> groups(blocks.size());
+        for (size_t b = 0; b < blocks.size(); ++b)
+            groups[b] = b % period == 0 ? 1 : 0;
+        return groups;
     }
 
     void session_settings::check() const
@@ -797,6 +934,30 @@ namespace training
         }
         const double rate = c.method == dlib::consolidation_method::average ? 1.0 : c.outer_learning_rate;
         if (!(rate > 0) || rate * largest > 1000) fail("the largest step exceeds 1000");
+        // A momentum would move in a round the blocks it does not train, which the exact aggregation forbids.
+        if (!block_groups.empty() && c.outer_momentum != 0)
+            fail("the exact aggregation of adapters takes no outer momentum");
+        if (!block_groups.empty() && group_count() < 2)
+            fail("the exact aggregation of adapters needs two groups of blocks");
+        /*
+            A sum that hides each update needs three members a round at least, and holds 255 at most. The
+            clipping norm stays where the session opened it, since what each member answers on it is read only
+            within the sum, where one member could move it alone; it keeps the scale of the values above a
+            sixteenth of a unit for the largest round, and each stage leaves four polls of the members.
+        */
+        if (secure_aggregation && (min_students < 3 || max_cohort < 0 || max_cohort > 255 || clip_quantile > 0 ||
+                secure_stage_seconds < 120 || secure_stage_seconds > 86400 || !(secure_noise_limit >= 0) ||
+                secure_noise_limit > 100))
+            fail("the secure aggregation needs min_students of 3 at least, max_cohort within [0, 255], no "
+                "clip_quantile, stages of 120 seconds to a day and a noise limit within [0, 100]");
+        if (secure_aggregation)
+        {
+            namespace sa = secure_aggregation;
+            const double bound = secure_bound(clip_norm, sa::threshold_for(sa::degree_for(sa::max_members)),
+                secure_noise_limit);
+            if (!(16.0 * bound * static_cast<double>(sa::max_members) <= 2147483647.0 - sa::max_members))
+                fail("a clipping norm too large for the secure aggregation of a round of 255 members");
+        }
     }
 
     namespace
@@ -859,7 +1020,11 @@ namespace training
         requirements["gpu"] = d.gpu;
         requirements["tokens_per_second"] = d.tokens_per_second;
         body["requirements"] = requirements;
-        // The rules say whether the session brings data, and the data says how much a share holds at most.
+        // The rules say whether the session brings data, and the data says how much a share holds at most. A
+        // secure aggregation takes no student whose noise exceeds its limit, which the rules may not ask of all.
+        if (settings_.secure_aggregation && d.rules.privacy.noise_multiplier > settings_.secure_noise_limit)
+            throw std::runtime_error("the rules ask every student a noise beyond the limit of the secure "
+                "aggregation of the session");
         master_rules rules = d.rules;
         rules.master_data = !data_.empty();
         body["rules"] = rules.to_json();
@@ -915,6 +1080,13 @@ namespace training
         }
         training["curvature_every"] = settings_.curvature_every;
         training["steps"] = number_array(settings_.consolidation.step_multipliers);
+        if (settings_.secure_aggregation)
+        {
+            json secure = json::object();
+            secure["stage_seconds"] = settings_.secure_stage_seconds;
+            secure["noise_limit"] = settings_.secure_noise_limit;
+            training["secure"] = secure;
+        }
         body["training"] = training;
         body["stop"] = settings_.stop.to_json(settings_.rounds);
         json keys = json::object();
@@ -949,19 +1121,24 @@ namespace training
     {
         // The objects of an update the round does not take go at once: they count against the
         // quota of their student on the relay until they are dropped. An identifier that names an
-        // object of the master, which a member knows, stays: no member has the master drop it. The
-        // objects of one such update per student and per round go, so that a member sending
-        // updates to be refused cannot spend the requests of the master on removals.
-        if (e.type != "update")
+        // object of the master, which a member knows, stays: no member has the master drop it, nor
+        // the input of a round of secure aggregation that the master keeps. The objects of one such
+        // update per student and per round go, so that a member sending updates to be refused cannot
+        // spend the requests of the master on removals.
+        if (e.type != "update" && e.type != "secure_input")
             return;
         const auto last = discarded_.find(student);
         if (last != discarded_.end() && last->second == round_)
             return;
         discarded_[student] = round_;
-        for (const char* member : {"delta", "curvature"})
+        for (const char* member : {"delta", "curvature", "input"})
         {
             const std::string id = e.body[member]["object_id"].as_string();
-            if (id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos && !own_object(id))
+            bool kept = false;
+            for (const auto& i : secure_inputs_)
+                kept = kept || i.second.manifest.object_id == id;
+            if (id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos && !own_object(id) &&
+                    !kept)
                 outbox_.drop_object(id);
         }
     }
@@ -1334,6 +1511,10 @@ namespace training
         leaving_.erase(id);
         lowest_loss_.erase(id);
         removed_.insert(id);
+        // A stage of secure aggregation waits no more for it.
+        const auto ranked = secure_rank_.find(id);
+        if (ranked != secure_rank_.end())
+            secure_waiting_.erase(ranked->second);
         outbox_.leave(id);
         for (admission& a : admissions_)
             a.waiting.erase(std::remove(a.waiting.begin(), a.waiting.end(), id), a.waiting.end());
@@ -1435,7 +1616,10 @@ namespace training
         // round at least, so that no member misses a phase; a cohort of the size the room allows keeps
         // both bounds for the sessions the relay holds.
         const double seconds = 2 * static_cast<double>(members_.size()) / settings_.relay_requests_per_second;
-        const long long bound = std::max<long long>(10, std::min<long long>(3600, settings_.round_seconds / 4));
+        long long bound = std::max<long long>(10, std::min<long long>(3600, settings_.round_seconds / 4));
+        // Four polls in each stage of a secure aggregation too.
+        if (settings_.secure_aggregation)
+            bound = std::max<long long>(10, std::min<long long>(bound, settings_.secure_stage_seconds / 4));
         return std::max<long long>(std::min<long long>(60, bound),
             std::min<long long>(bound, static_cast<long long>(std::ceil(seconds))));
     }
@@ -1718,6 +1902,16 @@ namespace training
         for (const auto& j : joining_)
             if (j.second.identity == r.identity)
                 former_joining = j.first;
+        // An agreement key belongs to one member: a copy would cancel the masks of a secure aggregation.
+        bool copied = false;
+        for (const auto& m : members_)
+            copied = copied || (m.second.agree_der == r.agree_der && m.first != former_member);
+        for (const auto& j : joining_)
+            copied = copied || (j.second.agree_der == r.agree_der && j.first != former_joining);
+        for (const subscription_request& q : pending_)
+            copied = copied || (q.agree_der == r.agree_der && q.key_id != former_pending);
+        if (copied)
+            throw schema_error("request of subscription with the agreement key of another member");
         const bool fits = r.memory_mb >= rules_.min_memory_mb && r.tokens_per_second >= rules_.min_tokens_per_second &&
             (!rules_.gpu || r.gpu_mb > 0);
         const size_t taken = members_.size() + joining_.size() - (former_member.empty() ? 0 : 1) -
@@ -1810,14 +2004,17 @@ namespace training
                 }
                 m->second.seq = e.seq;
                 m->second.heard_at = now_;
-                if (e.type == "update" || e.type == "evaluation")
+                if (e.type == "update" || e.type == "evaluation" || e.type == "secure_boxes" ||
+                        e.type == "secure_input" || e.type == "secure_reveal")
                     inbox_.push_back(std::make_pair(m->first, e));
                 else if (e.type == "unsubscribe")
                 {
-                    // An update of this member that waits to be read goes first: the member leaves after it.
+                    // An update of this member that waits to be read goes first, or a message of its round of
+                    // secure aggregation: the member leaves after it.
                     bool update_waiting = false;
                     for (const auto& item : inbox_)
-                        update_waiting = update_waiting || (item.first == m->first && item.second.type == "update");
+                        update_waiting = update_waiting || (item.first == m->first && (item.second.type == "update" ||
+                            item.second.type.compare(0, 7, "secure_") == 0));
                     if (update_waiting)
                         inbox_.push_back(std::make_pair(m->first, e));
                     else
@@ -2009,9 +2206,23 @@ namespace training
             body["cohort"] = cohort;
         }
         body["poll"] = poll_seconds();
+        // The factor of the adapters this round trains, when the session aggregates them exactly, with the norm of
+        // that factor when the norm follows the updates.
+        if (!settings_.block_groups.empty())
+        {
+            body["group"] = round_group();
+            if (settings_.clip_quantile > 0)
+            {
+                if (group_clip_norms_.size() != static_cast<size_t>(settings_.group_count()))
+                    group_clip_norms_.assign(static_cast<size_t>(settings_.group_count()), settings_.clip_norm);
+                settings_.clip_norm = group_clip_norms_[static_cast<size_t>(round_group())];
+            }
+        }
         // The norm of this round, which the students clip their updates to; it moves with the rounds.
         if (settings_.clip_quantile > 0)
             body["clip_norm"] = settings_.clip_norm;
+        if (settings_.secure_aggregation)
+            open_secure(body);
         publish("round", body);
         expected_ = selected_;
         for (const std::string& id : resyncing_)
@@ -2105,8 +2316,401 @@ namespace training
         expected_.erase(id);
     }
 
+    void master_engine::open_secure(json& body)
+    {
+        namespace sa = secure_aggregation;
+        // A new attempt of the round: what an earlier one kept goes, and every secret derives from its seed.
+        end_secure();
+        secure_attempt_ = random_bytes(16);
+        /*
+            The members of the cohort by rank, 255 at most: those the cohort draws first, or, when it takes them
+            all, those the seed of the attempt ranks first, so that no member is left out round after round. A
+            member that waits for the state of the session takes part in no round, and of two members that hold
+            one key of agreement the first alone takes part, since the masks of their pairs would cancel.
+        */
+        std::vector<std::pair<long long, std::string>> drawn;
+        for (const std::string& id : selected_)
+            if (members_.count(id) && !resyncing_.count(id))
+                drawn.push_back(std::make_pair(cohort_rank(cohort_all_ ? to_hex(secure_attempt_) : cohort_seed_, id),
+                    id));
+        std::sort(drawn.begin(), drawn.end());
+        secure_roster_.clear();
+        secure_rank_.clear();
+        std::set<std::string> keys;
+        json members = json::array();
+        for (const auto& d : drawn)
+        {
+            if (secure_roster_.size() == sa::max_members)
+                break;
+            const std::string& agree = members_[d.second].agree_der;
+            if (!keys.insert(agree).second)
+                continue;
+            secure_rank_[d.second] = secure_roster_.size();
+            secure_roster_.push_back(d.second);
+            json m = json::object();
+            m["id"] = d.second;
+            m["agree"] = base64_encode(agree);
+            members.push_back(m);
+        }
+        json roster = json::object();
+        roster["members"] = members;
+        // The roster of the round before is of use to no one: a member that reads its round late leaves it.
+        if (!secure_roster_object_.empty())
+            outbox_.drop_object(secure_roster_object_);
+        json manifest;
+        post_object("roster", roster.dump(), manifest, &secure_roster_object_);
+        const std::vector<bool> trained = settings_.trained_blocks(round_group(), layout_.blocks().size());
+        const sa::coordinates c = sa::coordinates_for(layout_.size(), settings_.uplink.keep_fraction, secure_attempt_);
+        secure_stride_ = c.stride;
+        secure_coordinates_ = secure_coordinates(layout_, trained, c.stride, c.offset);
+        const size_t members_count = std::max(sa::min_members, secure_roster_.size());
+        secure_bound_ = secure_bound(settings_.clip_norm, sa::threshold_for(sa::degree_for(members_count)),
+            settings_.secure_noise_limit);
+        secure_ = secure_roster_.size() >= sa::min_members ? sa::master_round(secure_roster_.size(),
+            secure_coordinates_.size(), session_, round_, secure_attempt_) : sa::master_round();
+        secure_open_ = true;
+        secure_stage_ = 0;
+        secure_deadline_ = deadline_;
+        if (secure_.active())
+            for (size_t r = 0; r < secure_roster_.size(); ++r)
+                secure_waiting_.insert(r);
+        json secure = json::object();
+        secure["roster"] = manifest;
+        secure["seed"] = to_hex(secure_attempt_);
+        secure["stride"] = static_cast<long long>(c.stride);
+        secure["offset"] = static_cast<long long>(c.offset);
+        secure["bound"] = secure_bound_;
+        body["secure"] = secure;
+    }
+
+    std::string master_engine::read_masked(const object_manifest& m, const std::string& key)
+    {
+        std::vector<std::string> chunks(m.chunks.size());
+        for (size_t i = 0; i < chunks.size(); ++i)
+            if (!relay_.get_chunk(session_, m.object_id, i, chunks[i]))
+                throw schema_error("chunk missing");
+        std::string plain = open_object(m, chunks, key);
+        if (plain.size() != 4 * secure_coordinates_.size())
+            throw schema_error("a masked input of another dimension than its round");
+        return plain;
+    }
+
+    void master_engine::end_secure()
+    {
+        for (const auto& i : secure_inputs_)
+            outbox_.drop_object(i.second.manifest.object_id);
+        secure_inputs_.clear();
+        secure_noise_.clear();
+        secure_waiting_.clear();
+        secure_reported_ = 0;
+        secure_ = secure_aggregation::master_round();
+    }
+
+    void master_engine::report_secure()
+    {
+        // What the members of the round did against the protocol, each told once among the refusals, a conflict
+        // naming both members.
+        const auto& faults = secure_.faults();
+        const auto name = [this](size_t rank) {
+            return rank < secure_roster_.size() ? secure_roster_[rank] : std::to_string(rank);
+        };
+        for (; secure_reported_ < faults.size(); ++secure_reported_)
+        {
+            const secure_aggregation::fault& f = faults[secure_reported_];
+            refuse("member " + name(f.rank) + (f.other < secure_roster_.size() ? " (the other member " +
+                name(f.other) + ")" : std::string()) + ": " + f.what);
+        }
+    }
+
+    long long master_engine::round_group() const
+    {
+        if (settings_.block_groups.empty())
+            return 0;
+        long long accepted = 0;
+        for (const round_record& r : history_)
+            if (r.accepted && r.round != round_)
+                ++accepted;
+        return accepted % settings_.group_count();
+    }
+
+    void master_engine::reject_round(const std::string& why)
+    {
+        refuse(why);
+        end_secure();
+        decide(false, 0, std::vector<float>(), json());
+    }
+
+    bool master_engine::take_secure(long long now)
+    {
+        namespace sa = secure_aggregation;
+        // A master started again in the middle of the round lost its roster and its stages: the round goes, the
+        // next one comes.
+        if (!secure_open_)
+        {
+            reject_round("the secure aggregation of the round stopped with the master");
+            return true;
+        }
+        bool moved = read_inbox();
+        std::vector<std::pair<std::string, envelope>> items;
+        items.swap(inbox_);
+        for (size_t k = 0; k < items.size(); ++k)
+        {
+            const std::string& id = items[k].first;
+            const envelope& e = items[k].second;
+            moved = true;
+            try
+            {
+                if (!members_.count(id))
+                {
+                    discard(id, e);
+                    continue;
+                }
+                if (e.type == "evaluation")
+                    continue;
+                if (e.type == "unsubscribe")
+                {
+                    remove_member(id, std::string(), false);
+                    continue;
+                }
+                const auto at = secure_rank_.find(id);
+                if (e.body["round"].as_int() != round_ || at == secure_rank_.end() || !secure_.active() ||
+                        e.body["attempt"].as_string() != to_hex(secure_attempt_))
+                    throw schema_error("a message of secure aggregation of another round or attempt, or of a member "
+                        "outside its roster");
+                const size_t rank = at->second;
+                if (e.type == "secure_boxes")
+                {
+                    if (secure_stage_ != 0 || !secure_.take_boxes(rank, ranked_secrets(e.body["boxes"], "to", "box"),
+                            base64_decode(e.body["commit"].as_string()), ranked_secrets(e.body["pairs"], "with",
+                            "commit")))
+                        throw schema_error("boxes of shares refused: late, repeated, or not one per neighbour");
+                    secure_waiting_.erase(rank);
+                }
+                else if (e.type == "secure_input")
+                {
+                    if (secure_stage_ != 1 || e.body["digest"].as_string() != digest_hex(state_))
+                        throw schema_error("a masked input late, or of another state");
+                    // A noise beyond the limit of the session would widen the check of the sum for every member.
+                    if (e.body["noise"].as_double() > settings_.secure_noise_limit)
+                        throw schema_error("a masked input declaring a noise beyond the limit of the session");
+                    const object_manifest m = object_manifest::from_json(e.body["input"],
+                        static_cast<long long>(4 * secure_coordinates_.size() + 4096), "input");
+                    if (own_object(m.object_id))
+                        throw schema_error("an input that names an object of the master");
+                    std::string key;
+                    if (!unwrap_with(agree_, base64_decode(m.wrapped_key), "object\n" + session_ + "\n" + m.object_id,
+                            key))
+                        throw schema_error("object whose key this master cannot open");
+                    const std::string plain = read_masked(m, key);
+                    if (!secure_.take_input(rank, values_of(plain), ranks_of(e.body["complaints"])))
+                        throw schema_error("a masked input refused: repeated, from outside u2, or with complaints on "
+                            "members that are no neighbours of it in u2");
+                    // Kept on the relay until the round ends, with the digest of what was read: an input left out
+                    // of the sum is read again, and has to be the same; the checkpoint names it, so that a master
+                    // started again drops it.
+                    secure_inputs_[rank] = kept_input{m, key, sha256(plain)};
+                    secure_noise_[rank] = e.body["noise"].as_double();
+                    saved_ = false;
+                    secure_waiting_.erase(rank);
+                    update_bytes_round_ = std::max(update_bytes_round_, m.size + 64 *
+                        static_cast<long long>(m.chunks.size()) + 2048);
+                }
+                else if (e.type == "secure_reveal")
+                {
+                    const auto keys = ranked_secrets(e.body["keys"], "of", "key");
+                    const auto seeds = ranked_secrets(e.body["seeds"], "with", "seed");
+                    if (secure_stage_ != 2 || !secure_.take_reveal(rank, keys, seeds))
+                        throw schema_error("an answer of a survivor refused: late, repeated, or not the one asked");
+                    secure_waiting_.erase(rank);
+                }
+                else
+                    throw schema_error("unexpected " + e.type + " in a session of secure aggregation");
+            }
+            catch (const unavailable& ex)
+            {
+                if (!ex.transient())
+                {
+                    refuse(ex.what());
+                    ++history_.back().refused;
+                    discard(id, e);
+                    continue;
+                }
+                inbox_.insert(inbox_.begin(), items.begin() + static_cast<std::ptrdiff_t>(k), items.end());
+                throw;
+            }
+            catch (const std::exception& ex)
+            {
+                refuse(ex.what());
+                ++history_.back().refused;
+                discard(id, e);
+            }
+        }
+        // A stage waits for the members it expects that are still there (remove_member()), until its deadline;
+        // a roster of fewer than three members waits for the deadline of the round, which draws it again.
+        if ((!secure_waiting_.empty() || !secure_.active()) && now < secure_deadline_)
+            return moved;
+        if (!secure_.active())
+            return close_round(now, moved);
+        if (secure_stage_ == 0)
+        {
+            // The boxes are in: none tells of a round its members were away from, which waits on as any other.
+            const std::vector<size_t> u2 = secure_.close_boxes();
+            report_secure();
+            if (u2.empty())
+                return close_round(now, moved);
+            for (size_t r : u2)
+            {
+                const auto m = members_.find(secure_roster_[r]);
+                if (m == members_.end())
+                    continue;
+                json body = json::object();
+                body["round"] = round_;
+                body["attempt"] = to_hex(secure_attempt_);
+                body["members"] = ranks_json(u2);
+                body["boxes"] = ranked_json(secure_.routed_to(r), "from", "box");
+                send_to(m->first, m->second.agree_der, "secure_inbox", body);
+                secure_waiting_.insert(r);
+            }
+            secure_stage_ = 1;
+        }
+        else if (secure_stage_ == 1)
+        {
+            // Each complaint leaves one of its two members out, then each survivor keeps a threshold of surviving
+            // neighbours; the inputs of those left out go out of the sum, read again from the relay, a read the
+            // relay fails being taken again at the next step.
+            std::vector<size_t> survivors, dropped, removed;
+            secure_.close_inputs(survivors, dropped, removed);
+            report_secure();
+            if (survivors.empty())
+            {
+                reject_round("too few masked inputs came, or too few of their members can reveal what a sum needs");
+                return true;
+            }
+            for (size_t r : removed)
+            {
+                // A read the relay fails for a while comes back at the next step; an input gone or changed since
+                // the master read it stops the round, which names its member.
+                const auto i = secure_inputs_.find(r);
+                std::string plain;
+                try
+                {
+                    if (i != secure_inputs_.end())
+                        plain = read_masked(i->second.manifest, i->second.key);
+                }
+                catch (const unavailable& ex)
+                {
+                    if (ex.transient())
+                        throw;
+                }
+                catch (const std::exception&)
+                {
+                }
+                if (i == secure_inputs_.end() || plain.empty() || sha256(plain) != i->second.digest ||
+                        !secure_.subtract_input(r, values_of(plain)))
+                {
+                    // A member that left the session took its objects with it; any other is named for its input.
+                    reject_round(members_.count(secure_roster_[r]) ? "the input of member " + secure_roster_[r] +
+                        ", left out of the sum, is gone or changed since it was read" : "the input of member " +
+                        secure_roster_[r] + ", left out of the sum, went with the member when it left the session");
+                    return true;
+                }
+            }
+            json body = json::object();
+            body["round"] = round_;
+            body["attempt"] = to_hex(secure_attempt_);
+            body["survivors"] = ranks_json(survivors);
+            body["dropped"] = ranks_json(dropped);
+            publish("secure_unmask", body);
+            secure_stage_ = 2;
+            for (size_t r : survivors)
+                if (members_.count(secure_roster_[r]))
+                    secure_waiting_.insert(r);
+        }
+        else
+        {
+            std::vector<uint32_t> sum;
+            const bool unmasked = secure_.unmask(sum);
+            report_secure();
+            if (!unmasked)
+            {
+                // The survivors whose answers did not come by the deadline are named: one of them sinks the sum.
+                for (size_t r : secure_.silent())
+                    refuse("member " + secure_roster_[r] + ": no answer of a survivor before the deadline");
+                reject_round("the sum of the round cannot be unmasked: a survivor did not answer, or what one "
+                    "revealed does not match its commitment");
+                return true;
+            }
+            std::vector<size_t> survivors, dropped, removed;
+            secure_.close_inputs(survivors, dropped, removed);
+            const std::vector<double> read = sa::decode_sum(sum, secure_bound_, secure_roster_.size());
+            /*
+                A sum beyond what its survivors can send is refused rather than consolidated: each clipped update
+                holds the clipping norm at most, and the noise each survivor declared, of multiplier z spread over
+                the threshold t, puts the norm of the noise of the sum within six standard deviations above
+                sqrt(m) times the clipping norm times the square root of the sum of z^2 / t, over the m values;
+                the rounding adds one unit of the scale per value of each survivor at most.
+            */
+            double square = 0, noise = 0;
+            for (double v : read)
+                square += v * v;
+            for (size_t r : survivors)
+            {
+                const auto z = secure_noise_.find(r);
+                noise += z == secure_noise_.end() ? 0.0 : z->second * z->second;
+            }
+            const double values = static_cast<double>(read.size());
+            const double count = static_cast<double>(survivors.size());
+            const double sigma = settings_.clip_norm * std::sqrt(noise / static_cast<double>(secure_.threshold()));
+            const double unit = 1.0 / sa::scale_for(secure_bound_, secure_roster_.size());
+            const double limit = count * settings_.clip_norm + sigma * (std::sqrt(values) + 6.0) +
+                count * std::sqrt(values) * unit;
+            // Each value alike: a spike in a few of them, which the norm would let through, is refused too.
+            double largest = 0;
+            for (double v : read)
+                largest = std::max(largest, std::abs(v));
+            if (!(std::sqrt(square) <= limit) || !(largest <= count * settings_.clip_norm + 8.0 * sigma +
+                    count * unit))
+            {
+                reject_round("a sum beyond what its survivors can send, which one of them made out of its bounds");
+                return true;
+            }
+            for (size_t r : survivors)
+            {
+                heard_[secure_roster_[r]] = true;
+                if (members_.count(secure_roster_[r]))
+                {
+                    contributed(secure_roster_[r]);
+                    members_[secure_roster_[r]].resyncs = 0;
+                }
+            }
+            // The mean of the survivors, every one weighed alike, is the one update the consolidator takes.
+            std::vector<float> mean(layout_.size(), 0.0f);
+            for (size_t k = 0; k < secure_coordinates_.size(); ++k)
+                mean[secure_coordinates_[k]] = static_cast<float>(read[k] / count);
+            dlib::delta_codec_options exact;
+            exact.bits = 32;
+            exact.keep_fraction = std::min(1.0, 2.0 / static_cast<double>(secure_stride_));
+            dlib::delta_encoder encoder(exact);
+            dlib::compressed_delta packed;
+            encoder.encode(layout_, mean, packed);
+            consolidator_.add(packed, 1.0, dlib::curvature_summary(), round_);
+            {
+                std::ostringstream taken;
+                dlib::serialize(serialized(packed), taken);
+                dlib::serialize(std::string(), taken);
+                taken_.push_back(std::make_pair(round_, taken.str()));
+            }
+            end_secure();
+            return close_round(now, true);
+        }
+        secure_deadline_ = now + settings_.secure_stage_seconds;
+        return true;
+    }
+
     bool master_engine::take_updates(long long now)
     {
+        if (settings_.secure_aggregation)
+            return take_secure(now);
         bool moved = read_inbox();
         std::vector<std::pair<std::string, envelope>> items;
         items.swap(inbox_);
@@ -2157,6 +2761,20 @@ namespace training
                 read_serialized(delta_plain, packed);
                 if (packed.dimension() != layout_.size())
                     throw schema_error("update of another dimension");
+                // An exact aggregation takes the factor of its round alone: values of the other one are refused.
+                if (!settings_.block_groups.empty())
+                {
+                    const std::vector<bool> trained = settings_.trained_blocks(round_group(), layout_.blocks().size());
+                    std::vector<float> values;
+                    dlib::decode_delta(packed, values);
+                    for (size_t b = 0; b < trained.size(); ++b)
+                    {
+                        const dlib::parameter_block& block = layout_.blocks()[b];
+                        for (size_t i = block.offset; !trained[b] && i < block.offset + block.size; ++i)
+                            if (values[i] != 0)
+                                throw schema_error("an update that moves the factor its round does not train");
+                    }
+                }
                 dlib::curvature_summary curvature;
                 std::string curvature_plain;
                 if (e.body.contains("curvature"))
@@ -2254,6 +2872,11 @@ namespace training
         }
         if (!all_heard() && now < deadline_)
             return moved;
+        return close_round(now, moved);
+    }
+
+    bool master_engine::close_round(long long now, bool moved)
+    {
         // A round whose expected members all left before any update waits for its deadline as well, unless members
         // wait to join or for the state, whom its extension takes at once: a round no member can take, drawn again
         // at each step, would announce itself without end.
@@ -2325,6 +2948,9 @@ namespace training
                 if (std::isfinite(target))
                     settings_.clip_norm = std::max(clip_norm_floor_, std::min(clip_norm_ceiling_, target));
             }
+            if (group_clip_norms_.size() == static_cast<size_t>(settings_.group_count()) &&
+                    !settings_.block_groups.empty())
+                group_clip_norms_[static_cast<size_t>(round_group())] = settings_.clip_norm;
         }
         under_.clear();
         contributions_ += static_cast<long long>(heard_.size());
@@ -2367,7 +2993,8 @@ namespace training
         {
             ++downlink_rev_;
             ++direction_rev_;
-            downlink_.encode(layout_, consolidator_.proposal(), packed);
+            downlink_.encode(layout_, consolidator_.proposal(),
+                settings_.trained_blocks(round_group(), layout_.blocks().size()), packed);
             dlib::decode_delta(packed, direction_);
         }
         catch (const std::exception& ex)
@@ -2631,9 +3258,6 @@ namespace training
         settings_.check();
         opening_clip_norm_ = settings_.clip_norm;
         outbox_ = relay_outbox(false, system_seed(seed));
-        // The noise of the updates comes from the seed and from the system, so that two students
-        // seeded alike never draw the same noise.
-        rnd_.set_seed(std::to_string(seed) + to_hex(random_bytes(16)));
         privacy_.vote_epsilon = bounded_vote_epsilon(privacy_);
         tag_ = to_hex(random_bytes(4));
     }
@@ -2891,6 +3515,8 @@ namespace training
                     on_state(e);
                 else if (e.type == "data")
                     on_data(e);
+                else if (e.type == "secure_inbox")
+                    on_secure_inbox(e);
                 else if (e.type == "exclusion")
                 {
                     if (e.body["student"].as_string() != sign_.key_id())
@@ -2991,6 +3617,9 @@ namespace training
             syncing_ = false;
             stuck_since_ = 0;
             uplink_ = dlib::delta_encoder(settings_.uplink);
+            secure_residual_.clear();
+            secure_member_ = secure_aggregation::member_round();
+            secure_input_.clear();
             ++uplink_rev_;
             unsent_.clear();
             direction_round_ = trained_round_ = evaluated_round_ = skipped_round_ = withdrawn_round_ = -1;
@@ -3194,6 +3823,8 @@ namespace training
                     on_round(e);
                 else if (e.type == "decision")
                     on_decision(e);
+                else if (e.type == "secure_unmask")
+                    on_secure_unmask(e);
                 else if (e.type == "close" || e.type == "dissolve")
                 {
                     stopped_ = true;
@@ -3233,6 +3864,174 @@ namespace training
             moved = true;
         }
         return moved;
+    }
+
+    bool student_engine::join_secure(const envelope& e)
+    {
+        namespace sa = secure_aggregation;
+        secure_member_ = sa::member_round();
+        secure_input_.clear();
+        // A protection that asks more noise than the session allows, which a policy made stricter after a restore
+        // can do: this member leaves, rather than send what its master refuses.
+        if (privacy_.local_data && privacy_.noise_multiplier > settings_.secure_noise_limit)
+        {
+            refusals_.push_back("round " + std::to_string(round_) + ": the protection of this computer asks a noise "
+                "beyond the limit of the secure aggregation of the session");
+            unsubscribe("policy_changed");
+            return false;
+        }
+        const json& s = e.body["secure"];
+        // The roster: the members of the round by rank, with the keys they agree with.
+        const object_manifest m = object_manifest::from_json(s["roster"], 512 * 1024, "roster");
+        const json roster = parse_canonical(fetch_object(m, object_key_for(epoch_key(e.epoch), m.object_id)),
+            512 * 1024, 4, 1024);
+        strict_object r(roster, "roster", 1);
+        const json& members = r.array("members", sa::max_members);
+        r.done();
+        std::vector<std::string> keys;
+        std::set<std::string> seen;
+        size_t rank = sa::max_members;
+        for (size_t k = 0; k < members.size(); ++k)
+        {
+            strict_object o(members[k], "roster.members[" + std::to_string(k) + "]", 2);
+            const std::string id = o.hex("id", 16);
+            const std::string agree = base64_decode(o.token("agree", 1024, "+/="));
+            o.done();
+            if (agree.empty() || !seen.insert(id).second)
+                throw schema_error("roster: a member twice, or without its key");
+            if (id == sign_.key_id())
+            {
+                if (agree != agree_.public_der())
+                    throw schema_error("roster: another key than the one of this member");
+                rank = k;
+            }
+            keys.push_back(agree);
+        }
+        if (rank == sa::max_members)
+            return false;
+        if (keys.size() < sa::min_members)
+            throw schema_error("a round of secure aggregation of fewer than three members");
+        // The coordinates follow from the seed of the attempt, and the bound may not hide the noise of this
+        // member; a roster that names one key twice is refused (member_round).
+        const std::string attempt = from_hex(s["seed"].as_string());
+        const sa::coordinates c = sa::coordinates_for(layout_.size(), settings_.uplink.keep_fraction, attempt);
+        if (s["stride"].as_int() != static_cast<long long>(c.stride) ||
+                s["offset"].as_int() != static_cast<long long>(c.offset))
+            throw schema_error("coordinates of the round other than its seed gives");
+        sa::member_round member(session_, round_, rank, keys, attempt);
+        // A bound that hides the noise of the members, and that leaves the values a scale: refused before the
+        // training otherwise.
+        if (s["bound"].as_double() < secure_bound(settings_.clip_norm, member.threshold(),
+                settings_.secure_noise_limit))
+            throw schema_error("a bound of the values below the one the noise of the members needs");
+        sa::scale_for(s["bound"].as_double(), member.members());
+        secure_member_ = member;
+        secure_attempt_ = s["seed"].as_string();
+        return true;
+    }
+
+    void student_engine::release_secure(const envelope& e, std::vector<float>& delta, const std::vector<bool>& trained)
+    {
+        namespace sa = secure_aggregation;
+        const json& s = e.body["secure"];
+        const sa::coordinates c = sa::coordinates_for(layout_.size(), settings_.uplink.keep_fraction,
+            from_hex(s["seed"].as_string()));
+        const std::vector<size_t> sent = secure_coordinates(layout_, trained, c.stride, c.offset);
+        /*
+            What a round released by every member: its update plus what the rounds before left out, on the
+            coordinates of the round, clipped to the norm of the round. What the clipping took and the
+            coordinates the round leaves out wait in the residual. The noise of the policy is spread over the
+            threshold of survivors below which no sum is read, so that the sum carries that noise whole.
+        */
+        if (secure_residual_.size() != delta.size())
+            secure_residual_.assign(delta.size(), 0.0f);
+        for (size_t i = 0; i < delta.size(); ++i)
+            secure_residual_[i] += delta[i];
+        std::vector<float> released(sent.size());
+        double norm = 0;
+        for (size_t k = 0; k < sent.size(); ++k)
+        {
+            released[k] = secure_residual_[sent[k]];
+            norm += static_cast<double>(released[k]) * static_cast<double>(released[k]);
+        }
+        norm = std::sqrt(norm);
+        const double clip = norm > settings_.clip_norm ? settings_.clip_norm / norm : 1.0;
+        const double spread = std::sqrt(static_cast<double>(secure_member_.threshold()));
+        const double noise = privacy_.local_data ? privacy_.noise_multiplier * settings_.clip_norm / spread : 0.0;
+        for (size_t k = 0; k < sent.size(); ++k)
+        {
+            released[k] = static_cast<float>(released[k] * clip);
+            secure_residual_[sent[k]] -= released[k];
+            if (noise > 0)
+                released[k] += static_cast<float>(noise * noise_.get_random_gaussian());
+        }
+        ++uplink_rev_;
+        if (privacy_.local_data)
+            spent_.add_gaussian(privacy_.noise_multiplier);
+        secure_input_ = sa::encode(released, s["bound"].as_double(), secure_member_.members(), noise_);
+        // The boxes of the shares of the self seed, the commitment to it and those to the seeds of the pairs.
+        json body = json::object();
+        body["round"] = round_;
+        body["attempt"] = secure_attempt_;
+        body["boxes"] = ranked_json(secure_member_.boxes(agree_), "to", "box");
+        body["commit"] = base64_encode(secure_member_.commitment());
+        body["pairs"] = ranked_json(secure_member_.pair_commitments(agree_), "with", "commit");
+        send("secure_boxes", body);
+    }
+
+    void student_engine::on_secure_inbox(const envelope& e)
+    {
+        if (!secure_member_.active() || e.body["round"].as_int() != secure_member_.round() ||
+                e.body["attempt"].as_string() != secure_attempt_ || secure_input_.empty())
+            throw schema_error("boxes of a round of secure aggregation this member is not in");
+        // The neighbours whose boxes do not open go back to the master, which leaves one of each pair out.
+        std::vector<size_t> complaints;
+        if (!secure_member_.take_boxes(agree_, ranks_of(e.body["members"]), ranked_secrets(e.body["boxes"], "from",
+                "box"), complaints))
+        {
+            secure_member_ = secure_aggregation::member_round();
+            secure_input_.clear();
+            throw schema_error("the members of the round out of form, or fewer neighbours among them than the "
+                "threshold: this member leaves the round");
+        }
+        json body = json::object();
+        body["round"] = round_;
+        body["attempt"] = secure_attempt_;
+        body["digest"] = digest_hex(state_);
+        body["input"] = seal_object_for_master("masked", bytes_of(secure_member_.mask(agree_, secure_input_)));
+        body["complaints"] = ranks_json(complaints);
+        // The noise multiplier of this release, against which the master bounds the norm of the sum.
+        body["noise"] = privacy_.local_data ? privacy_.noise_multiplier : 0.0;
+        secure_input_.clear();
+        send("secure_input", body);
+    }
+
+    void student_engine::on_secure_unmask(const envelope& e)
+    {
+        // The first lists of its round this member reads are the ones it answers, or none: one that names it among
+        // the dropped, or that it refuses, ends its part in the round (member_round::reveal()).
+        if (!secure_member_.active() || e.body["round"].as_int() != secure_member_.round() ||
+                e.body["attempt"].as_string() != secure_attempt_)
+            return;
+        const std::vector<size_t> survivors = ranks_of(e.body["survivors"]);
+        std::vector<std::pair<size_t, std::string>> keys, seeds;
+        if (!secure_member_.reveal(agree_, survivors, ranks_of(e.body["dropped"]), keys, seeds))
+        {
+            // Left out of the sum, this member has no update in the round: it evaluates nothing of the round and
+            // spends no budget on it, as a member outside the cohort.
+            if (!std::binary_search(survivors.begin(), survivors.end(), secure_member_.rank()))
+            {
+                skipped_round_ = round_;
+                return;
+            }
+            throw schema_error("survivors and dropped that this member does not answer");
+        }
+        json body = json::object();
+        body["round"] = round_;
+        body["attempt"] = secure_attempt_;
+        body["keys"] = ranked_json(keys, "of", "key");
+        body["seeds"] = ranked_json(seeds, "with", "seed");
+        send("secure_reveal", body);
     }
 
     void student_engine::on_round(const envelope& e)
@@ -3292,6 +4091,11 @@ namespace training
             }
             if (e.body["inner_steps"].as_int() != settings_.inner_steps)
                 throw schema_error("round of another number of local steps than the session");
+            // The factor of the adapters the round trains, one of the groups of a session that aggregates them
+            // exactly, and no other session names one.
+            if (settings_.block_groups.empty() ? e.body.contains("group") :
+                    !e.body["group"].is_integer() || e.body["group"].as_int() >= settings_.group_count())
+                throw schema_error("round of a factor of the adapters the session does not train");
             deadline_ = deadline;
             skipped_round_ = -1;
             // A round whose cohort leaves this member out: nothing to train or send before its end. A
@@ -3321,9 +4125,21 @@ namespace training
                     return;
                 }
             }
+            // A round of secure aggregation names its members: one that leaves this member out is left to them.
+            if (settings_.secure_aggregation != e.body.contains("secure"))
+                throw schema_error("a round whose secure aggregation differs from the one of the session");
+            if (settings_.secure_aggregation && !join_secure(e))
+            {
+                skipped_round_ = round_;
+                return;
+            }
             try
             {
                 model_.set_parameters(state_);
+                // The blocks this round trains: the factor of the round when the adapters aggregate exactly.
+                const std::vector<bool> trained = settings_.trained_blocks(e.body["group"].as_int(0),
+                    layout_.blocks().size());
+                model_.select_blocks(trained);
                 // On the documents of the computer the loss at the state of the round stays here, for the
                 // window of the student alone; on the data of the master it goes with the update.
                 const double measured = model_.evaluation_loss();
@@ -3338,10 +4154,58 @@ namespace training
                 std::vector<float> delta(local.size());
                 for (size_t i = 0; i < local.size(); ++i)
                     delta[i] = state_[i] - local[i];
+                if (settings_.secure_aggregation)
+                {
+                    // The update goes through the secure aggregation: its master reads it only within the sum. A
+                    // block the round leaves as it is keeps nothing for a later round, whatever the worker did.
+                    for (size_t b = 0; b < trained.size(); ++b)
+                        if (!trained[b])
+                        {
+                            const dlib::parameter_block& block = layout_.blocks()[b];
+                            std::fill(delta.begin() + static_cast<std::ptrdiff_t>(block.offset),
+                                delta.begin() + static_cast<std::ptrdiff_t>(block.offset + block.size), 0.0f);
+                        }
+                    local_loss_ = measured;
+                    local_round_ = round_;
+                    trained_tokens_ += static_cast<long long>(tokens_per_step) * steps;
+                    release_secure(e, delta, trained);
+                    trained_round_ = round_;
+                    withdrawn_round_ = -1;
+                    model_.set_parameters(state_);
+                    failed_rounds_ = 0;
+                    return;
+                }
                 // Clipped always, noised as the policy asks, before compression: what leaves the
-                // computer, the residual of the compression included, derives from the noisy update.
-                const double norm = dlib::privatize_delta(delta, settings_.clip_norm,
-                    privacy_.local_data ? privacy_.noise_multiplier : 0.0, rnd_);
+                // computer, the residual of the compression included, derives from the noisy update. A
+                // round that trains one factor releases that factor alone, its norm and its noise taken on it.
+                double norm = 0;
+                if (settings_.block_groups.empty())
+                    norm = dlib::privatize_delta(delta, settings_.clip_norm,
+                        privacy_.local_data ? privacy_.noise_multiplier : 0.0, noise_);
+                else
+                {
+                    std::vector<float> released;
+                    for (size_t b = 0; b < trained.size(); ++b)
+                        if (trained[b])
+                        {
+                            const dlib::parameter_block& block = layout_.blocks()[b];
+                            released.insert(released.end(), delta.begin() + static_cast<std::ptrdiff_t>(block.offset),
+                                delta.begin() + static_cast<std::ptrdiff_t>(block.offset + block.size));
+                        }
+                    norm = dlib::privatize_delta(released, settings_.clip_norm,
+                        privacy_.local_data ? privacy_.noise_multiplier : 0.0, noise_);
+                    std::fill(delta.begin(), delta.end(), 0.0f);
+                    size_t at = 0;
+                    for (size_t b = 0; b < trained.size(); ++b)
+                        if (trained[b])
+                        {
+                            const dlib::parameter_block& block = layout_.blocks()[b];
+                            std::copy(released.begin() + static_cast<std::ptrdiff_t>(at),
+                                released.begin() + static_cast<std::ptrdiff_t>(at + block.size),
+                                delta.begin() + static_cast<std::ptrdiff_t>(block.offset));
+                            at += block.size;
+                        }
+                }
                 if (privacy_.local_data)
                     spent_.add_gaussian(privacy_.noise_multiplier);
                 /*
@@ -3359,7 +4223,7 @@ namespace training
                     under = norm <= settings_.clip_norm ? 1.0 : 0.0;
                     if (privacy_.local_data)
                     {
-                        under += settings_.clip_noise * rnd_.get_random_gaussian();
+                        under += settings_.clip_noise * noise_.get_random_gaussian();
                         // Counted as the update is, and a noise of zero leaves the budget unbounded, so
                         // that an exact answer on the documents of this computer never passes for free.
                         spent_.add_gaussian(settings_.clip_noise);
@@ -3370,7 +4234,7 @@ namespace training
                 local_round_ = round_;
                 trained_tokens_ += static_cast<long long>(tokens_per_step) * steps;
                 dlib::compressed_delta packed;
-                uplink_.encode(layout_, delta, packed);
+                uplink_.encode(layout_, delta, trained, packed);
                 ++uplink_rev_;
                 json body = json::object();
                 body["round"] = round_;
@@ -3429,13 +4293,23 @@ namespace training
         const std::vector<json>& steps = e.body["steps"].elements();
         if (steps.size() != settings_.consolidation.step_multipliers.size())
             throw schema_error("evaluation of another number of step lengths than the session");
-        // The direction is kept for the decision, even by a member that does not evaluate it.
+        // The direction is kept for the decision, even by a member that does not evaluate it. One its master
+        // dropped already tells of a round it rejected: the decision follows, which needs no direction.
         if (direction_round_ != round_)
         {
             const object_manifest m = object_manifest::from_json(e.body["direction"],
                 expected_delta_bytes(layout_, settings_.downlink), "direction");
             dlib::compressed_delta packed;
-            read_serialized(fetch_object(m, object_key_for(epoch_key(e.epoch), m.object_id)), packed);
+            std::string bytes;
+            try
+            {
+                bytes = fetch_object(m, object_key_for(epoch_key(e.epoch), m.object_id));
+            }
+            catch (const schema_error&)
+            {
+                return;
+            }
+            read_serialized(bytes, packed);
             if (packed.dimension() != layout_.size())
                 throw schema_error("direction of another dimension");
             dlib::decode_delta(packed, direction_);
@@ -3471,9 +4345,9 @@ namespace training
             {
                 const double k = static_cast<double>(losses.size() - 1);
                 const double keep = std::exp(privacy_.vote_epsilon) / (std::exp(privacy_.vote_epsilon) + k);
-                if (rnd_.get_random_double() >= keep)
+                if (noise_.get_random_double() >= keep)
                 {
-                    size_t other = static_cast<size_t>(rnd_.get_random_32bit_number() % (losses.size() - 1));
+                    size_t other = static_cast<size_t>(noise_.get_random_32bit_number() % (losses.size() - 1));
                     vote = other >= vote ? other + 1 : other;
                 }
                 spent_.add_pure(privacy_.vote_epsilon);
@@ -3500,6 +4374,9 @@ namespace training
 
     void student_engine::on_decision(const envelope& e)
     {
+        // The decision ends the secure aggregation of its round, whatever this member did of it.
+        secure_member_ = secure_aggregation::member_round();
+        secure_input_.clear();
         if (!have_state_ || syncing_)
             return;
         if (e.body["round"].as_int() > round_)

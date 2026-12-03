@@ -3,10 +3,12 @@
 
 #include "keys.h"
 
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
 
+#include <mbedtls/aes.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecp.h>
@@ -208,6 +210,84 @@ namespace training
         if (ok)
             plaintext.swap(out);
         return ok;
+    }
+
+    struct secure_random::state
+    {
+        mbedtls_aes_context aes;
+        unsigned char counter[16] = {0}, block[16] = {0};
+        size_t offset = 0;
+        unsigned char stream[4096];
+        size_t used = sizeof(stream);
+        double spare = 0;
+        bool has_spare = false;
+
+        state()
+        {
+            mbedtls_aes_init(&aes);
+            const std::string key = random_bytes(32);
+            if (mbedtls_aes_setkey_enc(&aes, bytes_of(key), 256) != 0)
+                throw crypto_error("the key of a random stream");
+        }
+        ~state() { mbedtls_aes_free(&aes); }
+
+        void refill()
+        {
+            static const unsigned char zeros[sizeof(stream)] = {0};
+            if (mbedtls_aes_crypt_ctr(&aes, sizeof(stream), &offset, counter, block, zeros, stream) != 0)
+                throw crypto_error("the random stream failed");
+            used = 0;
+        }
+    };
+
+    secure_random::secure_random() : state_(new state()) {}
+    secure_random::~secure_random() {}
+    secure_random::secure_random(secure_random&& other) noexcept : state_(std::move(other.state_)) {}
+    secure_random& secure_random::operator=(secure_random&& other) noexcept
+    {
+        state_ = std::move(other.state_);
+        return *this;
+    }
+
+    uint64_t secure_random::get_random_64bit_number()
+    {
+        if (state_->used + 8 > sizeof(state_->stream))
+            state_->refill();
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i)
+            v = (v << 8) | state_->stream[state_->used + static_cast<size_t>(i)];
+        state_->used += 8;
+        return v;
+    }
+
+    uint32_t secure_random::get_random_32bit_number()
+    {
+        return static_cast<uint32_t>(get_random_64bit_number() >> 32);
+    }
+
+    double secure_random::get_random_double()
+    {
+        return static_cast<double>(get_random_64bit_number() >> 11) * (1.0 / 9007199254740992.0);
+    }
+
+    double secure_random::get_random_gaussian()
+    {
+        if (state_->has_spare)
+        {
+            state_->has_spare = false;
+            return state_->spare;
+        }
+        double u = 0, v = 0, s = 0;
+        do
+        {
+            u = 2 * get_random_double() - 1;
+            v = 2 * get_random_double() - 1;
+            s = u * u + v * v;
+        } while (s >= 1 || s == 0);
+        const double f = std::sqrt(-2 * std::log(s) / s);
+        state_->spare = v * f;
+        state_->has_spare = true;
+        return u * f;
     }
 
     struct key_pair::impl

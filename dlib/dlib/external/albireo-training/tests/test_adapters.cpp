@@ -7,10 +7,13 @@
     Its adapters then learn a second text: the loss of the held-out windows goes down, the container
     with the adapters merged into its weights gives that same loss on its own, and the adapters of a
     session whose two students each hold one half of the second text bring the loss of the whole of
-    it below what the container alone reaches. The container names itself by the digest of its bytes,
-    which a copy of one byte changed no longer matches, and a file that holds no container, a rank
-    out of its bounds, parameters of another geometry and a corpus too short to evaluate are each
-    refused.
+    it below what the container alone reaches, whether every round trains both factors of each adapter
+    or the rounds train them in turn, the other factor left as it is (the exact aggregation), B first,
+    a round that the evaluations of its students reject leaving its factor to the next one. The
+    blocks a selection leaves out keep their values and give no squares. The container names itself
+    by the digest of its bytes, which a copy of one byte changed no longer matches, and a file that
+    holds no container, a rank out of its bounds, parameters of another geometry and a corpus too
+    short to evaluate are each refused.
 */
 
 #include <cmath>
@@ -185,10 +188,130 @@ namespace
         std::remove(merged.c_str());
     }
 
+    // The plan of adapters of a description, as the service writes it, with the exact aggregation.
+    json alternating_plan(const adapter_settings& settings, const parameter_layout& layout)
+    {
+        json plan = json::object();
+        plan["method"] = settings.method;
+        plan["alternate"] = true;
+        json blocks = json::array();
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+        {
+            json shape = json::array();
+            shape.push_back(static_cast<long long>(layout.block(b).rows));
+            shape.push_back(static_cast<long long>(layout.block(b).cols));
+            blocks.push_back(shape);
+        }
+        plan["blocks"] = blocks;
+        return plan;
+    }
+
+    /* The rounds of the exact aggregation train B, which starts at zero, then A, the factor a round
+       leaves out keeping its values and giving no squares; an empty selection trains every block. */
+    void selected_blocks(const std::string& folder)
+    {
+        const std::string path = folder + "/base.gguf";
+        const adapter_settings settings = test_settings();
+        const training_options options = test_options();
+        parameter_layout layout;
+        std::vector<float> initial;
+        initial_adapters(path, settings, options.seed, layout, initial);
+        session_settings rules;
+        rules.block_groups = alternating_groups(alternating_plan(settings, layout));
+        check(rules.block_groups.size() == layout.num_blocks() && rules.block_groups[0] == 1 &&
+            rules.block_groups[1] == 0 && rules.group_count() == 2,
+            "the exact aggregation puts A in the second group and B in the first, which the first round trains");
+        std::unique_ptr<trainable> t = make_adapter_trainable(path, settings, corpus_of(adapted_text), options);
+        t->set_parameters(initial);
+        bool kept = true, moved = true, quiet = true;
+        for (long long group = 0; group < 2; ++group)
+        {
+            const std::vector<bool> trained = rules.trained_blocks(group, layout.num_blocks());
+            std::vector<float> before, after, squares(layout.size(), 0.0f);
+            t->get_parameters(before);
+            t->select_blocks(trained);
+            t->train_steps(10, 1, &squares);
+            t->get_parameters(after);
+            bool any = false;
+            for (size_t b = 0; b < layout.num_blocks(); ++b)
+            {
+                const parameter_block& block = layout.blocks()[b];
+                bool changed = false;
+                double squared = 0;
+                for (size_t i = block.offset; i < block.offset + block.size; ++i)
+                {
+                    changed = changed || after[i] != before[i];
+                    squared += squares[i];
+                }
+                if (trained[b])
+                    any = any || changed;
+                else
+                {
+                    kept = kept && !changed;
+                    quiet = quiet && squared == 0;
+                }
+            }
+            moved = moved && any;
+        }
+        check(kept && quiet && moved, "a round of the exact aggregation trains its factor alone, the other factor "
+            "keeping its values and giving no squares");
+        std::vector<float> before, after;
+        t->get_parameters(before);
+        t->select_blocks(std::vector<bool>());
+        t->train_steps(5, 1, nullptr);
+        t->get_parameters(after);
+        bool a_moved = false, b_moved = false;
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+        {
+            const parameter_block& block = layout.blocks()[b];
+            for (size_t i = block.offset; i < block.offset + block.size; ++i)
+                if (after[i] != before[i])
+                    (b % 2 == 0 ? a_moved : b_moved) = true;
+        }
+        check(a_moved && b_moved, "an empty selection trains both factors again");
+        bool refused = false;
+        try
+        {
+            t->select_blocks(std::vector<bool>(layout.num_blocks() + 1, true));
+        }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a selection of another number of blocks than the layout is refused");
+    }
+
     /* A session of two students over the same container, each on one half of the text: the adapters
        the master consolidates bring the loss of the whole of the text below what the container alone
-       reaches, and the state of each student ends on that of its master. */
-    void federated_adapters(const std::string& folder)
+       reaches, and the state of each student ends on that of its master. With the exact aggregation,
+       every round leaves the factor it does not train exactly as it was, and the rounds train B and A
+       in turn. */
+    /*
+        A trainable whose evaluations, while sour is set, find every state worse than the one before: the
+        state of a round first, then each candidate step, so that the evaluations of its student reject the
+        round.
+    */
+    class sour_trainable : public trainable
+    {
+    public:
+        explicit sour_trainable(std::unique_ptr<trainable> inner) : inner_(std::move(inner)) {}
+        bool sour = false;
+
+        parameter_layout layout() override { return inner_->layout(); }
+        void get_parameters(std::vector<float>& out) override { inner_->get_parameters(out); }
+        void set_parameters(const std::vector<float>& in) override { inner_->set_parameters(in); }
+        double train_step(std::vector<float>* squares) override { return inner_->train_step(squares); }
+        double train_steps(long long count, long long curvature_every, std::vector<float>* squares) override
+        {
+            return inner_->train_steps(count, curvature_every, squares);
+        }
+        double evaluation_loss() override { return sour ? 100.0 + ++worse_ : inner_->evaluation_loss(); }
+        double tokens_per_step() override { return inner_->tokens_per_step(); }
+        void select_blocks(const std::vector<bool>& trained) override { inner_->select_blocks(trained); }
+
+    private:
+        std::unique_ptr<trainable> inner_;
+        double worse_ = 0;
+    };
+
+    void federated_adapters(const std::string& folder, bool exact)
     {
         const std::string path = folder + "/base.gguf";
         const adapter_settings settings = test_settings();
@@ -201,12 +324,15 @@ namespace
         rules.downlink.bits = 8;
         rules.downlink.keep_fraction = 1;
         rules.inner_steps = 25;
-        rules.rounds = 6;
+        // The exact aggregation has its second round rejected, and one round more.
+        rules.rounds = exact ? 7 : 6;
         rules.min_students = 2;
         rules.round_seconds = 600;
         parameter_layout layout;
         std::vector<float> initial;
         initial_adapters(path, settings, options.seed, layout, initial);
+        if (exact)
+            rules.block_groups = alternating_groups(alternating_plan(settings, layout));
         master_engine master(relay, session, layout, initial, rules);
         subscription_rules admit_at_once;
         admit_at_once.automatic = true;
@@ -219,37 +345,84 @@ namespace
         subscription_offer offer;
         offer.memory_mb = 4096;
         offer.tokens_per_second = 100;
-        std::vector<std::unique_ptr<trainable>> models;
+        std::vector<std::unique_ptr<sour_trainable>> models;
         std::vector<std::unique_ptr<student_engine>> students;
         for (int k = 0; k < 2; ++k)
         {
             training_options theirs = options;
             theirs.seed = static_cast<unsigned long>(5 + k);
-            models.emplace_back(make_adapter_trainable(path, settings, corpus_of(halves[k]), theirs));
+            models.emplace_back(new sour_trainable(make_adapter_trainable(path, settings, corpus_of(halves[k]),
+                theirs)));
             students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
                 *models.back(), layout, rules, privacy, static_cast<unsigned long>(31 + k)));
             students.back()->subscribe(offer);
         }
         long long now = 1000;
+        std::vector<float> previous = master.state();
+        size_t decided = 0, accepted = 0, rejected = 0;
+        bool in_turn = true;
+        long long trained_b = 0, trained_a = 0;
         for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
         {
+            // The second round of the exact aggregation is rejected by the evaluations of both students.
+            for (auto& m : models)
+                m->sour = exact && master.history().size() == 2;
             bool moved = master.step(now);
             for (auto& one : students)
                 moved = one->step(now) || moved;
             if (!moved)
                 now += 60;
+            /*
+                Every decision of an exact aggregation moves the factor its group names alone: B, then A, the group
+                being the count of the rounds accepted before it modulo two, so that a rejected round, which moves
+                nothing, leaves its factor to the next one. A round is decided once the next one has its record, or
+                once the session is over.
+            */
+            for (; decided + (master.finished() ? 0 : 1) < master.history().size(); ++decided)
+            {
+                const std::vector<float>& next = master.state();
+                bool moved_a = false, moved_b = false;
+                for (size_t b = 0; b < layout.num_blocks(); ++b)
+                {
+                    const parameter_block& block = layout.blocks()[b];
+                    bool changed = false;
+                    for (size_t i = block.offset; i < block.offset + block.size; ++i)
+                        changed = changed || next[i] != previous[i];
+                    if (changed)
+                        (b % 2 == 0 ? moved_a : moved_b) = true;
+                }
+                if (master.history()[decided].accepted)
+                {
+                    const bool group_a = accepted % 2 == 1;
+                    if (moved_a != group_a || moved_b == group_a)
+                        in_turn = false;
+                    ++accepted;
+                }
+                else
+                {
+                    in_turn = in_turn && !moved_a && !moved_b;
+                    ++rejected;
+                }
+                trained_a += moved_a ? 1 : 0;
+                trained_b += moved_b ? 1 : 0;
+                previous = next;
+            }
         }
         std::unique_ptr<trainable> judge = make_adapter_trainable(path, settings, corpus_of(whole), options);
         judge->set_parameters(initial);
         const double before = judge->evaluation_loss();
         judge->set_parameters(master.state());
         const double after = judge->evaluation_loss();
-        std::vector<float> theirs;
-        models[0]->get_parameters(theirs);
+        const std::string kind = exact ? "an exact aggregation" : "a session";
         check(master.finished() && std::isfinite(after) && after < before * 0.9,
-            "the adapters of a session on two shares bring the loss of the whole of the text down (" +
+            "the adapters of " + kind + " on two shares bring the loss of the whole of the text down (" +
             std::to_string(before) + " to " + std::to_string(after) + ")");
-        check(theirs == master.state(), "a student ends the session on the adapters of its master");
+        check(students[0]->state() == master.state() && students[1]->state() == master.state(),
+            "the students of " + kind + " end the session on the adapters of their master");
+        if (exact)
+            check(in_turn && rejected >= 1 && master.history().size() > 2 && !master.history()[1].accepted &&
+                  trained_a > 0 && trained_b > 0, "every decision of an exact aggregation moves the factor of its "
+                "round alone, B first, and a rejected round leaves its factor to the next one");
     }
 
     void refusals(const std::string& folder)
@@ -321,7 +494,9 @@ int main(int argc, char** argv)
         names_the_container(folder);
         tokens_of_the_container(folder);
         adapters_learn(folder);
-        federated_adapters(folder);
+        selected_blocks(folder);
+        federated_adapters(folder, false);
+        federated_adapters(folder, true);
         refusals(folder);
         std::remove((folder + "/base.gguf").c_str());
     }

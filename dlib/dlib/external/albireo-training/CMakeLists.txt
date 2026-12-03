@@ -8,9 +8,10 @@
 #   cmake --build build-training --parallel
 #   build-training/bin/test_core <scratch folder>
 #   build-training/bin/test_round
+#   build-training/bin/test_secagg
 #   build-training/bin/test_resume
 #   build-training/bin/test_checkpoint
-#   build-training/bin/test_compute build-training/bin/albireo-training-worker
+#   build-training/bin/test_compute build-training/bin/albireo-training-worker <scratch folder>
 #
 # The core (core/) depends on no library of the system and is tested alone under Linux; the
 # service and the programs of the computers use it as it is.
@@ -114,7 +115,7 @@ endif()
 
 # The core: policy, journal, workspace, messages, objects and keys; then the rounds on dlib.
 add_library(training_core STATIC core/schema.cpp core/policy.cpp core/keys.cpp core/wire.cpp core/journal.cpp
-   core/workspace.cpp core/protection.cpp core/inventory.cpp core/grant.cpp core/identity.cpp)
+   core/workspace.cpp core/protection.cpp core/inventory.cpp core/grant.cpp core/identity.cpp core/secagg.cpp)
 target_include_directories(training_core PUBLIC ${TRAINING_INCLUDE_DIR})
 target_link_libraries(training_core PUBLIC training_albireo_shared training_sqlite)
 target_compile_options(training_core PRIVATE ${TRAINING_WARNINGS})
@@ -320,6 +321,10 @@ if (ALBIREO_TRAINING_TESTS)
    add_executable(test_round tests/test_round.cpp)
    target_link_libraries(test_round PRIVATE training_round)
    target_compile_options(test_round PRIVATE ${TRAINING_WARNINGS})
+
+   add_executable(test_secagg tests/test_secagg.cpp)
+   target_link_libraries(test_secagg PRIVATE training_round)
+   target_compile_options(test_secagg PRIVATE ${TRAINING_WARNINGS})
 
    add_executable(test_adapters tests/test_adapters.cpp)
    target_link_libraries(test_adapters PRIVATE training_round)

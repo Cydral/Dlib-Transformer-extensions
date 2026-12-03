@@ -363,22 +363,30 @@ namespace dlib
               moment otherwise lose precision as the batch of each replica shrinks.
     !*/
 
+    template <typename random_generator>
     double privatize_delta (
         std::vector<float>& delta,
         double clip_norm,
         double noise_multiplier,
-        dlib::rand& rnd
+        random_generator& rnd
     );
     /*!
         requires
             - clip_norm > 0
             - noise_multiplier >= 0
+            - random_generator is dlib::rand or any type whose get_random_gaussian() returns a
+              double of a standard normal distribution.
         ensures
             - scales delta down to a Euclidean norm of at most clip_norm, then adds to
               every value a Gaussian noise of standard deviation
-              noise_multiplier*clip_norm: the Gaussian mechanism a replica applies on its
-              own update before it leaves the host.
+              noise_multiplier*clip_norm, drawn from rnd: the Gaussian mechanism a replica
+              applies on its own update before it leaves the host.
             - returns the norm of delta before clipping.
+            - The guarantee of the mechanism holds against a reader who cannot predict rnd.
+              dlib::rand is a Mersenne Twister seeded by 32 bits: one who knows how it was
+              seeded, or who searches its seeds, can draw the same noise and take it away,
+              so a release that leaves the host draws its noise from a cryptographic
+              generator.
     !*/
 
 // ----------------------------------------------------------------------------------------
@@ -579,6 +587,26 @@ namespace dlib
                 - dlib::error when delta plus the residual holds a value that is not finite
                   or, for quantized values, larger than half the largest float; the encoder
                   is then left as it was.
+        !*/
+
+        void encode (
+            const parameter_layout& layout,
+            const std::vector<float>& delta,
+            const std::vector<bool>& sent_blocks,
+            compressed_delta& out
+        );
+        /*!
+            requires
+                - delta.size() == layout.size()
+                - sent_blocks.size() == layout.blocks().size()
+            ensures
+                - Encodes as encode() above the blocks whose entry of sent_blocks is true.
+                  #out carries no value of any other block: its part of delta joins its
+                  residual, which the next encoding that sends the block carries. A
+                  federation that trains some blocks in a round and others in the next
+                  sends each block in the rounds that train it and nothing of it otherwise.
+            throws
+                - dlib::error as encode() does, the encoder then left as it was.
         !*/
 
         void reinstate (

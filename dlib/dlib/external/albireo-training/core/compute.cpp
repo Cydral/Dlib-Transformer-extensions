@@ -389,6 +389,13 @@ namespace training
         return train_steps(1, 1, squares);
     }
 
+    void remote_trainable::select_blocks(const std::vector<bool>& trained)
+    {
+        if (!trained.empty() && trained.size() != layout_.num_blocks())
+            throw std::invalid_argument("remote_trainable: a selection of another number of blocks than the layout");
+        trained_ = trained;
+    }
+
     double remote_trainable::train_steps(long long count, long long curvature_every, std::vector<float>* squares)
     {
         if (count < 1)
@@ -401,6 +408,15 @@ namespace training
         head["steps"] = count;
         head["curvature_every"] = curvature_every;
         head["squares"] = squares != nullptr;
+        // The blocks trained, one bit each in hexadecimal, when a selection leaves some of them out.
+        if (std::find(trained_.begin(), trained_.end(), false) != trained_.end())
+        {
+            std::string bits((trained_.size() + 7) / 8, '\0');
+            for (size_t b = 0; b < trained_.size(); ++b)
+                if (trained_[b])
+                    bits[b / 8] = static_cast<char>(static_cast<unsigned char>(bits[b / 8]) | (1u << (b % 8)));
+            head["trained"] = to_hex(bits);
+        }
         std::vector<std::string> data;
         const json answer = client_.request(head, std::vector<std::string>(), &data,
             squares ? static_cast<long long>(layout_.size() * sizeof(float)) : 0);
@@ -782,9 +798,35 @@ namespace training
             const long long count = r.integer("steps", 1, max_steps);
             const long long every = r.integer("curvature_every", 1, max_steps);
             const bool with_squares = r.boolean("squares");
+            // The blocks the steps train, one bit each in lower case hexadecimal, when some of them stay as they are.
+            const bool selects = r.has("trained");
+            const std::string selection = selects ? r.token("trained", 2 * (max_blocks + 7) / 8, "") : std::string();
             r.done();
             if (!s->model)
                 return unloaded("a training before the load");
+            std::vector<bool> trained;
+            if (selects)
+            {
+                const size_t blocks = s->layout.num_blocks();
+                bool canonical = selection.size() == 2 * ((blocks + 7) / 8);
+                for (char d : selection)
+                    canonical = canonical && ((d >= '0' && d <= '9') || (d >= 'a' && d <= 'f'));
+                const std::string bits = canonical ? from_hex(selection) : std::string();
+                if (!canonical || (blocks % 8 && (static_cast<unsigned char>(bits.back()) >> (blocks % 8)) != 0))
+                    return failed("request.trained: one bit per block of the layout expected, in lower case "
+                        "hexadecimal");
+                trained.assign(blocks, false);
+                for (size_t b = 0; b < blocks; ++b)
+                    trained[b] = (static_cast<unsigned char>(bits[b / 8]) >> (b % 8)) & 1;
+            }
+            try
+            {
+                s->model->select_blocks(trained);
+            }
+            catch (const std::exception& e)
+            {
+                return failed(e.what());
+            }
             std::vector<float> squares(with_squares ? s->layout.size() : 0, 0.0f);
             double loss = 0;
             try

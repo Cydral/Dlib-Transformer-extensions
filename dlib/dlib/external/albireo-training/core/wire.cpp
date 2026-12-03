@@ -69,6 +69,42 @@ namespace training
             object_manifest::from_json(o.raw(name), max_object_bytes, o.path() + "." + name);
         }
 
+        // The ranks of members of a round of secure aggregation, in ascending order (core/secagg.h).
+        void ranks_member(strict_object& o, const char* name)
+        {
+            const json& a = o.array(name, 255);
+            long long previous = -1;
+            for (const json& v : a.elements())
+            {
+                if (!v.is_integer() || v.as_int() <= previous || v.as_int() > 254)
+                    throw schema_error(o.path() + "." + name + ": ranks in ascending order below 255 expected");
+                previous = v.as_int();
+            }
+        }
+
+        /*
+            Pairs of a rank and a secret of secure aggregation in base64, at most 254 of them: the boxes of the
+            shares (60 bytes each, the nonce, the share and its tag), the shares or the seeds a survivor
+            reveals (32 bytes each).
+        */
+        void ranked_member(strict_object& o, const char* name, const char* rank, const char* value, size_t bytes)
+        {
+            const json& a = o.array(name, 254);
+            long long previous = -1;
+            size_t k = 0;
+            for (const json& v : a.elements())
+            {
+                strict_object item(v, o.path() + "." + name + "[" + std::to_string(k++) + "]", 2);
+                const long long r = item.integer(rank, 0, 254);
+                if (r <= previous)
+                    throw schema_error(item.path() + "." + rank + ": ranks in ascending order expected");
+                previous = r;
+                if (base64_member(item, value, bytes).size() != bytes)
+                    throw schema_error(item.path() + "." + value + ": " + std::to_string(bytes) + " bytes expected");
+                item.done();
+            }
+        }
+
         const std::vector<std::string>& objectives()
         {
             static const std::vector<std::string> v = { "foundation", "fine_tuning", "distillation_set",
@@ -94,7 +130,7 @@ namespace training
         const std::vector<std::string>& object_kinds()
         {
             static const std::vector<std::string> v = { "state", "delta", "curvature", "traces", "corpus",
-                "tokenizer" };
+                "tokenizer", "roster", "masked" };
             return v;
         }
 
@@ -139,6 +175,9 @@ namespace training
                 a.number("alpha", 0, 4096);
                 a.boolean("feed_forward");
                 a.integer("max_width", 0, 1 << 20);
+                // The exact aggregation, the rounds training the factors of the adapters in turn.
+                if (a.has("alternate"))
+                    a.boolean("alternate");
                 // The layout of the plan on the container, block by block, which a student on the data of its
                 // master subscribes with before its share reaches its worker: rows and columns of each matrix.
                 const json& blocks = a.raw("blocks");
@@ -218,6 +257,15 @@ namespace training
                 }
                 t.integer("curvature_every", 1, 1000000);
                 numbers_member(t, "steps", 8, 0, 1000);
+                // The secure aggregation of the updates, the time of each of its stages after the training and
+                // the largest noise multiplier a member may declare.
+                if (t.has("secure"))
+                {
+                    strict_object sa = t.object("secure", 3);
+                    sa.integer("stage_seconds", 120, 86400);
+                    sa.number("noise_limit", 0, 100);
+                    sa.done();
+                }
                 t.done();
             }
             // The conditions that end the session (stop_conditions of round.h).
@@ -275,9 +323,9 @@ namespace training
     bool known_message_type(const std::string& type, sender_role& role)
     {
         static const std::vector<std::string> master = { "description", "acceptance", "exclusion", "epoch", "round",
-            "decision", "state", "data", "lease", "close", "dissolve" };
+            "decision", "state", "data", "lease", "close", "dissolve", "secure_inbox", "secure_unmask" };
         static const std::vector<std::string> student = { "subscribe", "update", "evaluation", "report",
-            "unsubscribe", "resync" };
+            "unsubscribe", "resync", "secure_boxes", "secure_input", "secure_reveal" };
         for (const std::string& t : master)
             if (t == type) { role = sender_role::master; return true; }
         for (const std::string& t : student)
@@ -347,6 +395,21 @@ namespace training
             }
             if (b.has("poll"))
                 b.integer("poll", 10, 86400);
+            // The factor of the adapters a round trains, in a session that aggregates them exactly.
+            if (b.has("group"))
+                b.integer("group", 0, 255);
+            // A round of secure aggregation: its roster, the seed of its graph and of its coordinates, the
+            // coordinates every member sends, one in stride from offset, and the bound of the values encoded.
+            if (b.has("secure"))
+            {
+                strict_object sa = b.object("secure", 8);
+                manifest_member(sa, "roster");
+                sa.hex("seed", 16);
+                sa.integer("stride", 1, 1LL << 30);
+                sa.integer("offset", 0, 1LL << 30);
+                sa.number("bound", 1e-6, 1e9);
+                sa.done();
+            }
         }
         else if (type == "decision")
         {
@@ -452,6 +515,50 @@ namespace training
         else if (type == "resync")
         {
             b.integer("round", 0, 1000000000);
+        }
+        else if (type == "secure_boxes")
+        {
+            // The shares of the self seed of a member, sealed for its neighbours, the commitment to that seed and
+            // those to the seeds of its pairs, for the attempt of the round (its seed).
+            b.integer("round", 0, 1000000000);
+            b.hex("attempt", 16);
+            ranked_member(b, "boxes", "to", "box", 60);
+            if (base64_member(b, "commit", 32).size() != 32)
+                throw schema_error(b.path() + ".commit: 32 bytes expected");
+            ranked_member(b, "pairs", "with", "commit", 32);
+        }
+        else if (type == "secure_inbox")
+        {
+            // The members whose boxes came, and the boxes of the neighbours of the recipient among them.
+            b.integer("round", 0, 1000000000);
+            b.hex("attempt", 16);
+            ranks_member(b, "members");
+            ranked_member(b, "boxes", "from", "box", 60);
+        }
+        else if (type == "secure_input")
+        {
+            // The masked input, the neighbours whose boxes did not open, and the noise multiplier of the release.
+            b.integer("round", 0, 1000000000);
+            b.hex("attempt", 16);
+            b.hex("digest", 8);
+            manifest_member(b, "input");
+            ranks_member(b, "complaints");
+            b.number("noise", 0, 100);
+        }
+        else if (type == "secure_unmask")
+        {
+            b.integer("round", 0, 1000000000);
+            b.hex("attempt", 16);
+            ranks_member(b, "survivors");
+            ranks_member(b, "dropped");
+        }
+        else if (type == "secure_reveal")
+        {
+            // The keys of the boxes of the surviving neighbours, the seeds of the pairs with the dropped.
+            b.integer("round", 0, 1000000000);
+            b.hex("attempt", 16);
+            ranked_member(b, "keys", "of", "key", 32);
+            ranked_member(b, "seeds", "with", "seed", 32);
         }
         else
             throw schema_error("unknown type of message: " + type);

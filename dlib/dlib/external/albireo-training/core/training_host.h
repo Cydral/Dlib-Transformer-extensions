@@ -228,6 +228,18 @@ namespace training
             then spends about twice as fast per round.
         */
         bool adaptive_clipping = true;
+        /*
+            The secure aggregation of the updates (core/secagg.h): this master reads sums of the updates of each
+            round, never one by itself, as long as its students follow the protocol. It applies to a session on
+            the documents of its students, which waits for three of them a round at least, keeps the clipping
+            norm it opens with (adaptive_clipping does not apply), and costs each round three exchanges more and
+            four bytes for each value a student sends. secure_noise_limit bounds the noise multiplier a student
+            declares, from 0 to 100: a computer whose protection asks more does not join the session, and the
+            lower the limit, the less room a student has to hide an update out of its bounds in the noise. 13,
+            the strong protection of a computer, by default.
+        */
+        bool secure_aggregation = false;
+        double secure_noise_limit = 13;
         // Throws schema_error on a value out of its bounds.
         static master_request from_json(const json& value);
     };

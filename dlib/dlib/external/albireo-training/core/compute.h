@@ -155,6 +155,8 @@ namespace training
         double train_steps(long long count, long long curvature_every, std::vector<float>* squares) override;
         double evaluation_loss() override;
         double tokens_per_step() override { return tokens_per_step_; }
+        // Kept here and sent with every training, so that a worker started again trains the same blocks.
+        void select_blocks(const std::vector<bool>& trained) override;
 
     private:
         remote_trainable(worker_client& client, const std::string& architecture_id,
@@ -163,6 +165,7 @@ namespace training
 
         worker_client& client_;
         dlib::parameter_layout layout_;
+        std::vector<bool> trained_;     // the blocks the trainings train; empty for all of them
         double tokens_per_step_ = 0;
         std::pair<dlib::uint64, dlib::uint64> held_;   // the digest of the parameters the worker holds
         dlib::uint64 seed_ = 0;                        // of that digest, drawn by the object

@@ -21,6 +21,7 @@
 
 #include "keys.h"
 #include "policy.h"
+#include "secagg.h"
 #include "wire.h"
 
 /*
@@ -386,6 +387,17 @@ namespace training
         }
         virtual double evaluation_loss() = 0;
         virtual double tokens_per_step() = 0;
+        /*
+            The blocks of the layout that the next steps train, one entry per block, every other block left
+            as it is by the optimizer, its decay included; an empty selection trains them all. A trainable
+            that trains its parameters together refuses a selection that leaves a block out.
+        */
+        virtual void select_blocks(const std::vector<bool>& trained)
+        {
+            for (bool b : trained)
+                if (!b)
+                    throw std::invalid_argument("this model trains all its parameters together");
+        }
     };
 
     // What a round message carries of the clipping norm (wire.cpp), so that a norm at a bound is one a
@@ -496,6 +508,42 @@ namespace training
         long long round_memory_bytes = 2LL << 30;
         double relay_requests_per_second = 4;
         stop_conditions stop;
+        /*
+            The exact aggregation of a session of adapters: the group of each block of the layout, the rounds
+            training the groups in turn, each accepted round passing to the next group and a rejected one
+            training its group again, which the command of a round names. A round then trains one factor of
+            every adapter while the other stays the same for all the students, so that the combination of
+            their updates that the master takes is the same combination of the products BA of the students,
+            without the cross terms that a round training both factors adds; for DoRA this holds of the product
+            within the norm of the columns. A clipping norm that follows the updates follows each group on its
+            own. Empty for a session that trains all its blocks every round. See alternating_groups().
+        */
+        std::vector<unsigned char> block_groups;
+        /*
+            The secure aggregation of the updates (core/secagg.h): the master reads sums of the updates of a
+            round, never one by itself, as long as the members follow the protocol. A round then takes three
+            exchanges more after the training, each given secure_stage_seconds (120 at least, four polls of the
+            members): the boxes of the shares, the masked inputs and the answers of the survivors. Every member
+            sends the same coordinates of its update, a share uplink.keep_fraction of them drawn with the round,
+            as whole numbers of 32 bits; what a round leaves out waits in the residual of each member. The noise
+            of the policy of a student is spread over the members: each one adds the noise that the threshold of
+            survivors needs to give the sum the noise of the policy, on the condition that the survivors follow
+            the protocol. Each member declares its noise multiplier, which secure_noise_limit bounds (from 0 to
+            100, 13 by default, the strong protection of a computer): a computer whose protection asks more
+            does not join the session, and the bound of the values and the check of the sum follow that limit,
+            so that no member widens them by declaring more noise than the session allows. The master weighs
+            every member alike and consolidates the mean, which a session of at least three members per round
+            and at most 255 gives, after checking that its norm and each of its values stay within what the
+            clipping and the noise the survivors declare allow; the trimmed mean and the norm bound, which read
+            each update, have nothing to read there, and the clipping norm stays where the session opens it (no
+            clip_quantile).
+        */
+        bool secure_aggregation = false;
+        long long secure_stage_seconds = 600;
+        double secure_noise_limit = 13;
+        long long group_count() const;
+        // The blocks of group trains, one entry per block: all of them when block_groups is empty.
+        std::vector<bool> trained_blocks(long long group, size_t blocks) const;
 
         // Throws std::invalid_argument when a value would put a message out of its schema.
         void check() const;
@@ -504,6 +552,16 @@ namespace training
         // publishes of its settings, the others left at their defaults.
         static session_settings from_description(const json& body);
     };
+
+    /*!
+        ensures
+            - Returns the groups of the blocks of the plan of adapters of a description, when the plan asks
+              for the exact aggregation ("alternate"), and nothing otherwise: B and the norms of DoRA in group
+              0, which the first round trains since B starts at zero, A in group 1. The blocks of a plan run
+              adapter by adapter, A then B, then the norms of the columns for DoRA.
+            - Throws std::invalid_argument when the blocks do not make whole adapters of the method.
+    !*/
+    std::vector<unsigned char> alternating_groups(const json& adapters);
 
     struct subscription_rules
     {
@@ -861,6 +919,22 @@ namespace training
         void contributed(const std::string& id);
         bool all_heard() const;
         bool take_updates(long long now);
+        // The updates of a round of secure aggregation, stage by stage, until their sum is read.
+        bool take_secure(long long now);
+        // The end of the gathering of a round, its updates in the consolidator: the extension of a round without
+        // update, or the direction and the steps the students evaluate.
+        bool close_round(long long now, bool moved);
+        // Opens the secure aggregation of the round announced: its roster, its seed and its coordinates.
+        void open_secure(json& body);
+        // The masked input of a member of the round under way, as the master read it from the relay: its bytes.
+        std::string read_masked(const object_manifest& m, const std::string& key);
+        // Drops what the round of secure aggregation under way keeps on the relay and here.
+        void end_secure();
+        // Tells among the refusals what the members of the round under way did against the protocol.
+        void report_secure();
+        void reject_round(const std::string& why);
+        // The group of blocks the round under way trains: the accepted rounds modulo the number of groups.
+        long long round_group() const;
         bool take_evaluations(long long now);
         void refuse(const std::string& why);
         void discard(const std::string& student, const envelope& e);
@@ -932,6 +1006,33 @@ namespace training
         // The identity of the master, which signs the descriptions of its sessions.
         std::string identity_pem_, identity_der_;
         std::vector<double> under_;
+        std::vector<double> group_clip_norms_;  // the clipping norm of each group of an exact aggregation
+        /*
+            The round of secure aggregation under way, which no checkpoint keeps: whether it opened since this
+            master started, its attempt, its members by rank, the coordinates they send, the bound of their
+            values, the stage reached with its deadline and the ranks it still waits for, the masked inputs
+            it read, kept on the relay until the round ends in case one has to be taken out of the sum, and
+            the noise multiplier each survivor declared.
+        */
+        bool secure_open_ = false;
+        std::string secure_attempt_;
+        secure_aggregation::master_round secure_;
+        std::vector<std::string> secure_roster_;
+        std::string secure_roster_object_;
+        std::map<std::string, size_t> secure_rank_;
+        std::vector<size_t> secure_coordinates_;
+        double secure_bound_ = 0;
+        int secure_stage_ = 0;                  // 0 boxes, 1 inputs, 2 answers
+        long long secure_deadline_ = 0;
+        std::set<size_t> secure_waiting_;
+        struct kept_input
+        {
+            object_manifest manifest;
+            std::string key, digest;     // the key of the object, the SHA-256 of the bytes read
+        };
+        std::map<size_t, kept_input> secure_inputs_;
+        std::map<size_t, double> secure_noise_;
+        size_t secure_stride_ = 1, secure_reported_ = 0;
         double opening_clip_norm_ = 0;            // what the session opened with, which its checkpoint keeps
         double clip_norm_floor_ = 0;
         double clip_norm_ceiling_ = 0;
@@ -1078,6 +1179,14 @@ namespace training
         void ask_resync(const std::string& why);
         void on_data(const envelope& e);
         void on_round(const envelope& e);
+        // The release of the update of a round of secure aggregation, and the two messages of its master that
+        // follow: the boxes of the neighbours, and the survivors and the dropped.
+        void release_secure(const envelope& e, std::vector<float>& delta, const std::vector<bool>& trained);
+        void on_secure_inbox(const envelope& e);
+        void on_secure_unmask(const envelope& e);
+        // Takes the roster of a round of secure aggregation before the training: false when this member is not
+        // in it, the round then left to the others.
+        bool join_secure(const envelope& e);
         void failed_training();
         void on_decision(const envelope& e);
 
@@ -1103,6 +1212,12 @@ namespace training
         bool have_state_ = false;
         dlib::parameter_layout layout_;
         dlib::delta_encoder uplink_;
+        // The residual of the secure aggregation: what the rounds of a member left out of its updates, the part
+        // clipped away included; the round under way, which no checkpoint keeps, and its input encoded.
+        std::vector<float> secure_residual_;
+        secure_aggregation::member_round secure_member_;
+        std::string secure_attempt_;              // the seed of the attempt of that round, in hexadecimal
+        std::vector<uint32_t> secure_input_;
         std::vector<float> direction_;
         long long direction_round_ = -1;
         long long trained_round_ = -1, evaluated_round_ = -1;
@@ -1122,7 +1237,9 @@ namespace training
         long long resync_at_ = 0;                 // when it last asked its master for that state
         std::map<long long, std::pair<long long, dlib::compressed_delta>> unsent_;   // operation: round, update
         std::string storage_ = "ok";
-        dlib::rand rnd_;
+        // The noise of the privacy of what this student releases, its votes and its rounding: a generator no
+        // reader of the releases can predict, which no checkpoint keeps.
+        secure_random noise_;
         std::vector<std::string> refusals_;
         checkpoint_store* store_ = nullptr;
         unsigned long long saved_revision_ = 0;

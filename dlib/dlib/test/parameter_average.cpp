@@ -386,6 +386,65 @@ namespace
             DLIB_TEST(gap < 1e-5);
         }
 
+        // Blocks left out of an encoding carry nothing and wait in the residual, which the next
+        // encoding that sends them carries whole.
+        for (int bits : { 32, 8, 4 })
+            for (double keep : { 1.0, 0.25 })
+            {
+                delta_codec_options options;
+                options.bits = bits;
+                options.keep_fraction = keep;
+                delta_encoder encoder(options);
+                const std::vector<bool> first = { true, false, true }, second = { false, true, false };
+                compressed_delta packed;
+                encoder.encode(layout, delta, first, packed);
+                std::ostringstream sout;
+                serialize(packed, sout);
+                std::istringstream sin(sout.str());
+                compressed_delta read;
+                deserialize(read, sin);
+                std::vector<float> decoded;
+                decode_delta(read, decoded);
+                const parameter_block& held = layout.blocks()[1];
+                double gap = 0, leaked = 0;
+                for (size_t i = 0; i < delta.size(); ++i)
+                    gap = std::max(gap, static_cast<double>(std::abs(decoded[i] + encoder.residual()[i] - delta[i])));
+                for (size_t i = held.offset; i < held.offset + held.size; ++i)
+                {
+                    leaked += std::abs(decoded[i]);
+                    gap = std::max(gap, static_cast<double>(std::abs(encoder.residual()[i] - delta[i])));
+                }
+                DLIB_TEST(gap < 1e-5);
+                DLIB_TEST(leaked == 0);
+
+                const std::vector<float> zero(delta.size(), 0.0f);
+                const std::vector<float> before = encoder.residual();
+                compressed_delta later;
+                encoder.encode(layout, zero, second, later);
+                std::ostringstream lout;
+                serialize(later, lout);
+                std::istringstream lin(lout.str());
+                compressed_delta later_read;
+                deserialize(later_read, lin);
+                std::vector<float> carried;
+                decode_delta(later_read, carried);
+                double moved = 0, sent = 0;
+                for (size_t i = 0; i < delta.size(); ++i)
+                {
+                    const bool in_held = i >= held.offset && i < held.offset + held.size;
+                    if (in_held)
+                        sent += std::abs(carried[i]);
+                    else
+                        moved = std::max(moved, static_cast<double>(std::abs(carried[i]) +
+                            std::abs(encoder.residual()[i] - before[i])));
+                }
+                DLIB_TEST(moved == 0);
+                DLIB_TEST(sent > 0);
+                if (bits == 32 && keep == 1.0)
+                    for (size_t i = held.offset; i < held.offset + held.size; ++i)
+                        DLIB_TEST(carried[i] == delta[i] && encoder.residual()[i] == 0);
+            }
+
         // A payload whose tables disagree, or whose positions leave their block, is refused.
         delta_codec_options sparse;
         sparse.keep_fraction = 0.1;
@@ -541,8 +600,8 @@ namespace
         DLIB_TEST(delta_consolidator::choose_multiplier({ { 1.0, 0.5, 0.9 }, { 1.0, 1.4, 0.9 } }, { 1, 1 }) == 2);
         DLIB_TEST(delta_consolidator::choose_multiplier({ { 1.0, 0.5 }, { 1.0, 1.5 } }, { 1, 1 }) == 0);
         // Three replicas: the median, so a replica reporting an extreme loss is outvoted.
-        DLIB_TEST(delta_consolidator::choose_multiplier({ { 1.0, 0.9, 0.95 }, { 1.0, 0.92, 0.96 }, { 1.0, 1.0, -100.0 } },
-            { 1, 1, 1 }) == 1);
+        DLIB_TEST(delta_consolidator::choose_multiplier(
+            { { 1.0, 0.9, 0.95 }, { 1.0, 0.92, 0.96 }, { 1.0, 1.0, -100.0 } }, { 1, 1, 1 }) == 1);
         /* Four replicas: the mean of the two middle changes. A step two replicas find slightly
            better and two much worse is not taken; a replica reporting an extreme gain does not
            have a step taken that two of the three others find worse, and one reporting an
@@ -599,6 +658,24 @@ namespace
         double dn = 0;
         for (float x : d) dn += x * x;
         DLIB_TEST(std::abs(std::sqrt(dn) - 1.0) < 1e-4);
+
+        // Any generator with get_random_gaussian() draws the noise: one that gives 1 every time adds the
+        // standard deviation, noise_multiplier times clip_norm, to every value of the clipped update.
+        struct unit_generator
+        {
+            double get_random_gaussian() { return 1.0; }
+        } unit;
+        double signal_norm = 0;
+        for (float x : signal) signal_norm += static_cast<double>(x) * x;
+        signal_norm = std::sqrt(signal_norm);
+        std::vector<float> clipped = signal, noised = signal;
+        privatize_delta(clipped, 0.5, 0.0, nr);
+        const double before = privatize_delta(noised, 0.5, 2.0, unit);
+        DLIB_TEST(std::abs(before - signal_norm) < 1e-3 * (1 + signal_norm));
+        bool shifted = true;
+        for (size_t i = 0; i < signal.size(); ++i)
+            shifted = shifted && std::abs(noised[i] - (clipped[i] + 1.0f)) < 1e-5;
+        DLIB_TEST(shifted);
     }
 
     // The trimmed mean written plainly, coordinate by coordinate, to check the consolidator against. When

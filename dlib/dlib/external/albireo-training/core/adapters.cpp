@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 #include <sys/stat.h>
 
 #include <dlib/data_io/gguf_weight_loader.h>
@@ -167,9 +168,11 @@ namespace training
                 variance_ = 0;
                 update_.copy_size(moment_);
                 update_ = 0;
+                layout_ = rt_.adapter_layout();
+                block_steps_.assign(layout_.num_blocks(), 0);
             }
 
-            dlib::parameter_layout layout() override { return rt_.adapter_layout(); }
+            dlib::parameter_layout layout() override { return layout_; }
 
             void get_parameters(std::vector<float>& out) override
             {
@@ -190,6 +193,15 @@ namespace training
                 return static_cast<double>(options_.batch) * static_cast<double>(training_[0].tokens.size());
             }
 
+            void select_blocks(const std::vector<bool>& trained) override
+            {
+                if (!trained.empty() && trained.size() != layout_.num_blocks())
+                    throw std::invalid_argument("adapters: a selection of another number of blocks than the layout");
+                if (!trained.empty() && std::find(trained.begin(), trained.end(), true) == trained.end())
+                    throw std::invalid_argument("adapters: a selection that trains no block");
+                trained_ = trained;
+            }
+
             double train_step(std::vector<float>* squares) override
             {
                 std::vector<const window*> batch;
@@ -208,13 +220,36 @@ namespace training
                     long counted = 0;
                     loss += rt_.accumulate_adapter_gradients(w->tokens, w->targets, counted, scale);
                 }
-                // AdamW on the adapters alone, the gradient bounded by its norm as the engine does.
+                /*
+                    AdamW on the adapters alone, the gradient bounded by its norm as the engine does. A selection
+                    of blocks restricts the step to them, the norm and the squares included: the other blocks,
+                    their moments and their decay stay as they are. Each block counts its own steps, which the
+                    correction of the moments of Adam reads, so that a factor that waited a round starts again
+                    where it stopped.
+                */
                 dlib::tensor& parameters = rt_.adapter_parameters();
                 const dlib::tensor& gradients = rt_.adapter_gradients();
+                std::vector<std::pair<size_t, size_t>> ranges;     // consecutive blocks of the same count joined
+                std::vector<long long> counts;
+                for (size_t b = 0; b < layout_.num_blocks(); ++b)
+                {
+                    if (!trained_.empty() && !trained_[b])
+                        continue;
+                    const dlib::parameter_block& block = layout_.blocks()[b];
+                    const long long count = ++block_steps_[b];
+                    if (!ranges.empty() && ranges.back().second == block.offset && counts.back() == count)
+                        ranges.back().second = block.offset + block.size;
+                    else
+                    {
+                        ranges.push_back(std::make_pair(block.offset, block.offset + block.size));
+                        counts.push_back(count);
+                    }
+                }
                 const float* g = gradients.host();
                 double norm = 0;
-                for (size_t i = 0; i < gradients.size(); ++i)
-                    norm += static_cast<double>(g[i]) * static_cast<double>(g[i]);
+                for (const auto& r : ranges)
+                    for (size_t i = r.first; i < r.second; ++i)
+                        norm += static_cast<double>(g[i]) * static_cast<double>(g[i]);
                 norm = std::sqrt(norm);
                 bounded_.copy_size(gradients);
                 dlib::tt::affine_transform(bounded_, gradients,
@@ -224,13 +259,15 @@ namespace training
                     const float* b = bounded_.host();
                     if (squares->size() != bounded_.size())
                         squares->assign(bounded_.size(), 0.0f);
-                    for (size_t i = 0; i < bounded_.size(); ++i)
-                        (*squares)[i] += b[i] * b[i];
+                    for (const auto& r : ranges)
+                        for (size_t i = r.first; i < r.second; ++i)
+                            (*squares)[i] += b[i] * b[i];
                 }
-                ++steps_;
-                dlib::tt::compute_adam_update(0, parameters.size(), update_, moment_, variance_,
-                    static_cast<float>(steps_), static_cast<float>(options_.learning_rate),
-                    static_cast<float>(options_.weight_decay), 0.9f, 0.99f, parameters, bounded_);
+                update_ = 0;
+                for (size_t k = 0; k < ranges.size(); ++k)
+                    dlib::tt::compute_adam_update(ranges[k].first, ranges[k].second, update_, moment_, variance_,
+                        static_cast<float>(counts[k]), static_cast<float>(options_.learning_rate),
+                        static_cast<float>(options_.weight_decay), 0.9f, 0.99f, parameters, bounded_);
                 dlib::tt::add(parameters, parameters, update_);
                 return loss * scale;
             }
@@ -277,7 +314,9 @@ namespace training
             dlib::rand rnd_;
             dlib::runtime_transformer rt_;
             dlib::resizable_tensor moment_, variance_, update_, bounded_;
-            long long steps_ = 0;
+            dlib::parameter_layout layout_;
+            std::vector<long long> block_steps_;    // the steps of each block, for the correction of Adam
+            std::vector<bool> trained_;             // the blocks trained; empty for all of them
             std::vector<window> training_, evaluation_;
         };
     }

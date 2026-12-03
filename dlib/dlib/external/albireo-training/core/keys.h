@@ -3,6 +3,7 @@
 #ifndef ALBIREO_TRAINING_CORE_KEYS_H_
 #define ALBIREO_TRAINING_CORE_KEYS_H_
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,36 @@ namespace training
         const std::string& plaintext);
     bool aead_open(const std::string& key, const std::string& nonce, const std::string& aad,
         const std::string& sealed, std::string& plaintext);
+
+    class secure_random
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                Numbers that no reader of what they produce can predict: the stream of AES-256 in counter
+                mode under a key drawn from random_bytes(), read 64 bits at a time. It draws the noise of the
+                privacy of an update, the votes of a student and the rounding of what it encodes, which a
+                generator seeded by a few bytes would let the master that reads them strip away. Each object
+                draws its own key; none is kept by a checkpoint.
+        !*/
+    public:
+        secure_random();
+        ~secure_random();
+        secure_random(secure_random&&) noexcept;
+        secure_random& operator=(secure_random&&) noexcept;
+        secure_random(const secure_random&) = delete;
+        secure_random& operator=(const secure_random&) = delete;
+
+        uint64_t get_random_64bit_number();
+        uint32_t get_random_32bit_number();
+        // Uniform in [0, 1), on 53 bits.
+        double get_random_double();
+        // Of a standard normal distribution (the polar method of Marsaglia).
+        double get_random_gaussian();
+
+    private:
+        struct state;
+        std::unique_ptr<state> state_;
+    };
 
     class key_pair
     {

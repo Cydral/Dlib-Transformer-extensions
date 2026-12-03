@@ -509,11 +509,12 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
-    inline double privatize_delta (
+    template <typename random_generator>
+    double privatize_delta (
         std::vector<float>& delta,
         double clip_norm,
         double noise_multiplier,
-        dlib::rand& rnd
+        random_generator& rnd
     )
     {
         DLIB_CASSERT(clip_norm > 0 && noise_multiplier >= 0);
@@ -996,6 +997,55 @@ namespace dlib
             compressed_delta& out
         )
         {
+            encode_blocks(layout, delta, nullptr, out);
+        }
+
+        void encode (
+            const parameter_layout& layout,
+            const std::vector<float>& delta,
+            const std::vector<bool>& sent_blocks,
+            compressed_delta& out
+        )
+        {
+            DLIB_CASSERT(sent_blocks.size() == layout.blocks().size(),
+                "delta_encoder: one entry of sent_blocks per block of the layout is expected");
+            encode_blocks(layout, delta, &sent_blocks, out);
+        }
+
+        void reinstate (
+            const compressed_delta& packed
+        )
+        {
+            DLIB_CASSERT(packed.dimension() == residual_.size(),
+                "delta_encoder: the update to reinstate does not match the residual");
+            std::vector<float> values;
+            decode_delta(packed, values);
+            for (size_t i = 0; i < values.size(); ++i)
+                residual_[i] += values[i];
+        }
+
+        friend void serialize (const delta_encoder& item, std::ostream& out)
+        {
+            serialize("delta_encoder", out);
+            serialize(item.options_, out);
+            serialize(item.residual_, out);
+        }
+
+        friend void deserialize (delta_encoder& item, std::istream& in)
+        {
+            impl::check_version(in, "delta_encoder");
+            deserialize(item.options_, in);
+            deserialize_bounded(item.residual_, in);
+        }
+
+    private:
+        void encode_blocks (
+            const parameter_layout& layout,
+            const std::vector<float>& delta,
+            const std::vector<bool>* sent_blocks,
+            compressed_delta& out
+        )
+        {
             DLIB_CASSERT(delta.size() == layout.size(), "delta_encoder: the delta does not match the layout");
             /* What is sent is the delta plus the residual. Quantized, it must leave room for
                the scale of its group within the range validate() accepts. */
@@ -1018,14 +1068,22 @@ namespace dlib
             std::vector<size_t> order;
             std::vector<float> kept;
             bool low_nibble = true;
-            for (const parameter_block& b : layout.blocks())
+            for (size_t bi = 0; bi < layout.blocks().size(); ++bi)
             {
+                const parameter_block& b = layout.blocks()[bi];
                 /* The delta and what the previous encodings left out are sent together; the
                    part this encoding leaves out is carried to the next one. */
                 float* v = residual_.data() + b.offset;
                 const float* d = delta.data() + b.offset;
                 for (size_t i = 0; i < b.size; ++i)
                     v[i] += d[i];
+                // A block left out of this encoding carries no value: all of it waits in the residual.
+                if (sent_blocks && !(*sent_blocks)[bi])
+                {
+                    out.sizes_.push_back(b.size);
+                    out.kept_.push_back(0);
+                    continue;
+                }
 
                 size_t k = b.size;
                 if (options_.keep_fraction < 1)
@@ -1101,33 +1159,6 @@ namespace dlib
             }
         }
 
-        void reinstate (
-            const compressed_delta& packed
-        )
-        {
-            DLIB_CASSERT(packed.dimension() == residual_.size(),
-                "delta_encoder: the update to reinstate does not match the residual");
-            std::vector<float> values;
-            decode_delta(packed, values);
-            for (size_t i = 0; i < values.size(); ++i)
-                residual_[i] += values[i];
-        }
-
-        friend void serialize (const delta_encoder& item, std::ostream& out)
-        {
-            serialize("delta_encoder", out);
-            serialize(item.options_, out);
-            serialize(item.residual_, out);
-        }
-
-        friend void deserialize (delta_encoder& item, std::istream& in)
-        {
-            impl::check_version(in, "delta_encoder");
-            deserialize(item.options_, in);
-            deserialize_bounded(item.residual_, in);
-        }
-
-    private:
         delta_codec_options options_;
         std::vector<float> residual_;
     };

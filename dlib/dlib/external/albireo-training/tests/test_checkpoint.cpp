@@ -8,7 +8,10 @@
     down and restored from their last checkpoint at every phase of the rounds, between two steps and
     in the middle of a flush that the relay cuts after a few sendings: the session reaches its last
     round, every student holds the state of the master to the last bit, and the loss goes down as in
-    the session without restarts, the repetitions of the restored engines being read once. A store that
+    the session without restarts, the repetitions of the restored engines being read once. Two sessions
+    that aggregate the updates of five students securely reach their last round across the restarts of
+    their engines, a master started again in the middle of a round rejecting it and a student started
+    again leaving it to the others, every student on the state of its master. A store that
     fails keeps every sending of the engine back until it writes again, and a checkpoint writes again
     only the large values that changed, after a restore too. A record cut short or altered is refused.
     A student whose membership the relay failed asks for its subscription again once restored, and
@@ -162,20 +165,26 @@ namespace
         std::vector<std::string> end_reasons;
     };
 
-    // A session of a master and three students; with restarts, each engine goes down at the steps that
-    // the schedule picks, between two steps or in the middle of a flush.
-    outcome session(long long rounds, bool restarts, unsigned long seed)
+    /*
+        A session of a master and three students, five when it aggregates their updates securely; with restarts,
+        each engine goes down at the steps that the schedule picks, between two steps or in the middle of a
+        flush.
+    */
+    outcome session(long long rounds, bool restarts, unsigned long seed, bool secure = false)
     {
         memory_relay inner;
         cut_relay relay(inner);
         const std::string session = new_identifier();
-        const session_settings settings = test_settings(rounds);
+        session_settings settings = test_settings(rounds);
+        settings.secure_aggregation = secure;
+        settings.min_students = secure ? 3 : settings.min_students;
         student_privacy privacy;
         privacy.local_data = false;
+        const int count = secure ? 5 : 3;
 
         std::vector<std::unique_ptr<cygnus_student>> models;
-        for (int k = 0; k < 3; ++k)
-            models.emplace_back(new cygnus_student(texts[k], 11 + k));
+        for (int k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], 11 + k));
         std::vector<float> initial;
         cygnus_student seed_model(texts[0], 99);
         seed_model.get_parameters(initial);
@@ -184,9 +193,9 @@ namespace
         std::unique_ptr<master_engine> master(new master_engine(relay, session, seed_model.layout(), initial,
             settings));
         master->set_checkpoint_store(&master_store);
-        std::vector<memory_checkpoint_store> stores(3);
+        std::vector<memory_checkpoint_store> stores(static_cast<size_t>(count));
         std::vector<std::unique_ptr<student_engine>> students;
-        for (int k = 0; k < 3; ++k)
+        for (int k = 0; k < count; ++k)
         {
             students.emplace_back(new student_engine(relay, session, master->sign_public(), master->agree_public(),
                 *models[static_cast<size_t>(k)], settings, privacy, 5 + k));
@@ -203,11 +212,11 @@ namespace
         for (int iteration = 0; iteration < 200000 && !master->finished(); ++iteration)
         {
             // Which engine goes down at this step, and whether in the middle of its sendings.
-            const int victim = restarts && draw.get_random_32bit_number() % 3 == 0 ?
-                static_cast<int>(draw.get_random_32bit_number() % 4) : -1;
+            const int victim = restarts && draw.get_random_32bit_number() % (secure ? 9 : 3) == 0 ?
+                static_cast<int>(draw.get_random_32bit_number() % static_cast<unsigned>(count + 1)) : -1;
             const bool cut = victim >= 0 && draw.get_random_32bit_number() % 3 != 0;
             bool moved = false;
-            for (int e = 0; e < 4; ++e)
+            for (int e = 0; e <= count; ++e)
             {
                 if (e == victim && cut)
                     relay.arm(static_cast<int>(draw.get_random_32bit_number() % 4));
@@ -237,7 +246,7 @@ namespace
                     {
                         const size_t k = static_cast<size_t>(e - 1);
                         // The worker started anew holds a fresh model, whose parameters the engine sets.
-                        models[k].reset(new cygnus_student(texts[k], 31 + iteration));
+                        models[k].reset(new cygnus_student(texts[k % 3], 31 + iteration));
                         students[k] = student_engine::restore(relay, *models[k], stores[k]);
                         students[k]->set_checkpoint_store(&stores[k]);
                     }
@@ -311,6 +320,26 @@ namespace
         check(closed, "every student ends with the close of its session");
         check(lower, "the loss goes down across the restarts:" + losses);
         check(taken, "the rounds take their steps across the restarts, six of eight at least");
+
+        // A session that aggregates the updates of five students securely: a master started again in the
+        // middle of a round rejects it, a student started again leaves it to the others, and the session goes
+        // on to its last round, every student on the state of its master.
+        int secure_restarts = 0;
+        bool secure_finished = true, secure_same = true;
+        size_t secure_accepted = 0;
+        for (unsigned long seed : {21ul, 22ul})
+        {
+            const outcome rough = session(8, true, seed, true);
+            secure_restarts += rough.restarts;
+            secure_finished = secure_finished && rough.finished && rough.history.size() == 8;
+            secure_same = secure_same && rough.same_state;
+            for (const round_record& r : rough.history)
+                secure_accepted += r.accepted ? 1 : 0;
+        }
+        check(secure_restarts >= 10 && secure_finished && secure_same && secure_accepted >= 4, "two sessions of "
+            "secure aggregation reach their last round across " + std::to_string(secure_restarts) + " restarts of "
+            "their engines, " + std::to_string(secure_accepted) + " rounds of sixteen accepted, every student on "
+            "the state of its master");
     }
 
     void failing_store_holds_back()

@@ -39,6 +39,15 @@ namespace training
         double alpha = 0;               // scale of the adapters, alpha / rank; 0 for the rank, a scale of one
         bool feed_forward = false;      // also adapts the projections of the feed-forward blocks
         long max_width = 0;             // leaves out a projection wider than this; 0 for all of them
+        /*
+            The exact aggregation: the rounds train B (and the norms of DoRA) then A in turn, the other
+            factor the same for every student, so that the combination of the updates the master takes
+            moves the products BA by the same combination of the products of the students, without the
+            cross terms of a round that trains both factors; for DoRA this holds of the product within
+            the norm of the columns, the norms and the magnitudes staying nonlinear. A round sends one
+            factor of each adapter.
+        */
+        bool alternate = true;
     };
 
     // What names the container of a session, so that a student recognizes its own copy.

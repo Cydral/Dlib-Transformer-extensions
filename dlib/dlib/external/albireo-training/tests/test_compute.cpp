@@ -2,17 +2,20 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 /*
     Checks the training of a session split between the service and its worker:
-        test_compute <worker program>
+        test_compute <worker program> [scratch folder]
     The worker runs as a child process, its pipes the only link, as the service starts it. It
     refuses a text before the tokenizer and a tokenizer it cannot read, builds the form of the tests
     on the texts it is sent with the layout of a model built in this process, gives back a state set
     through its pipe to the last bit and the held-out loss of that state, lowers that loss as it
-    trains and gives the squares of the gradients. A state the worker holds already is not sent
-    again, a pause holds a request until the worker may compute again, a cancelled request fails
-    and the next one succeeds, and a worker killed during a request fails it as a transient failure.
-    A master and three students whose models three workers compute then run a session in memory:
-    the loss goes down and every student ends with the state of the master to the last bit. A
-    command out of the protocol ends a worker with the code 2.
+    trains and gives the squares of the gradients. A model that trains its parameters together
+    refuses a selection of its blocks. A state the worker holds already is not sent again, a pause
+    holds a request until the worker may compute again, a cancelled request fails and the next one
+    succeeds, and a worker killed during a request fails it as a transient failure. A master and
+    three students whose models three workers compute then run a session in memory: the loss goes
+    down and every student ends with the state of the master to the last bit. The adapters of a
+    container written in the scratch folder, trained through the trainable of a runner, move the
+    blocks selected alone, on a worker started anew too, and the container is removed once checked.
+    A command out of the protocol ends a worker with the code 2.
 */
 
 #include <algorithm>
@@ -37,6 +40,7 @@
 #include "../core/channel.h"
 #include "../core/dialogue.h"
 #include "../core/compute.h"
+#include "small_container.h"
 #include "../core/model.h"
 #include "../core/keys.h"
 #include "../core/round.h"
@@ -169,6 +173,23 @@ namespace
         std::printf("     held-out loss %.4f -> %.4f, last training loss %.4f\n", before, after, last);
         check(std::isfinite(last) && after < 0.7 * before, "the held-out loss goes down as the worker trains");
         check(total > 0, "the worker gives the squares of the gradients of its steps");
+        // A selection of blocks reaches the worker with every training: a model that trains its parameters together
+        // refuses one that leaves a block out, and the worker trains on (selected_blocks() checks the adapters).
+        {
+            std::vector<bool> some(remote.layout().num_blocks(), true);
+            some[0] = false;
+            bool refused = false;
+            try
+            {
+                remote.select_blocks(some);
+                remote.train_steps(1, 1, nullptr);
+            }
+            catch (const std::exception&) { refused = true; }
+            remote.select_blocks(std::vector<bool>());
+            const double again = remote.train_steps(1, 1, nullptr);
+            check(refused && std::isfinite(again), "a model that trains its parameters together refuses a selection "
+                "of its blocks, and its worker trains on");
+        }
 
         // At a lower intensity, the worker pauses between its steps: the same steps take longer, about as
         // long as the intensity asks.
@@ -592,12 +613,80 @@ namespace
         for (auto& s : students)
             s->stop();
     }
+    /*
+        The adapters of a container, trained through the trainable of a runner on a worker of their own, move the
+        blocks selected alone, the others staying as they are, and so do they once a worker started anew takes them
+        over; the container lives in scratch while the check runs.
+    */
+    void selected_blocks(const std::string& program, const std::string& scratch)
+    {
+        const std::string container = scratch + "/adapters.gguf";
+        test_support::write_container(container, 400);
+        bool alone = false, moved = false, again = false;
+        try
+        {
+            restartable_worker w(program);
+            w.start();
+            const std::string text = repeated(
+                "Shall I compare thee to a summer's day? Thou art more lovely and more temperate. ", 30);
+            training_options o;
+            o.learning_rate = 3e-3;
+            std::shared_ptr<adapter_settings> plan = std::make_shared<adapter_settings>();
+            plan->rank = 4;
+            worker_trainable adapters(w.client, w.generation, [container, text](worker_client& c) {
+                send_tokenizer(c, "model", container);
+                send_text(c, text);
+            }, "adapters", o, nullptr, plan);
+            const dlib::parameter_layout layout = adapters.layout();
+            std::vector<bool> factor(layout.num_blocks(), false);
+            for (size_t b = 1; b < factor.size(); b += 2)
+                factor[b] = true;
+            // Values away from zero in every block, so that the steps would move both factors if both trained.
+            std::vector<float> start(layout.size());
+            dlib::rand rnd(5);
+            for (float& v : start)
+                v = static_cast<float>(0.05 * rnd.get_random_gaussian());
+            adapters.select_blocks(factor);
+            // Trains from start: true when no block outside the selection moved, any telling whether one in it did.
+            const auto selected_alone = [&](bool& any) {
+                std::vector<float> end;
+                adapters.set_parameters(start);
+                adapters.train_steps(6, 1, nullptr);
+                adapters.get_parameters(end);
+                bool kept = true;
+                any = false;
+                for (size_t b = 0; b < factor.size(); ++b)
+                {
+                    const dlib::parameter_block& block = layout.blocks()[b];
+                    for (size_t i = block.offset; i < block.offset + block.size; ++i)
+                        if (end[i] != start[i])
+                            (factor[b] ? any : kept) = factor[b];
+                }
+                return kept;
+            };
+            alone = selected_alone(moved);
+            w.kill();
+            w.start();
+            bool moved_again = false;
+            again = selected_alone(moved_again) && moved_again;
+        }
+        catch (...)
+        {
+            std::remove(container.c_str());
+            throw;
+        }
+        std::remove(container.c_str());
+        check(alone && moved && again, "the adapters trained through a runner move the blocks selected alone, the "
+            "others staying as they are, and so do they on a worker started anew");
+    }
 }
 
 int main(int argc, char** argv)
 {
     std::signal(SIGPIPE, SIG_IGN);
     const std::string program = argc > 1 ? argv[1] : "./albireo-training-worker";
+    // A folder for the container of the adapters, the second argument or the current folder.
+    const std::string scratch = argc > 2 ? argv[2] : ".";
     try
     {
         one_worker(program);
@@ -605,6 +694,7 @@ int main(int argc, char** argv)
         session(program);
         reload_between_requests(program);
         runners(program);
+        selected_blocks(program, scratch);
         {
             worker_process w(program);
             w.send(std::vector<std::string>(1, "not a command"));

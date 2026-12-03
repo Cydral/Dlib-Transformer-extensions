@@ -96,9 +96,11 @@ namespace training
         const std::string record_magic = "albireo-training checkpoint";
         // Version 3 adds the data of the master, version 4 the tokenizer of the session, version 5 the
         // clipping norm that follows the updates, version 8 the computers of the members and of the
-        // requests, the departures awaited, the computers turned away and the pause; a record of an
-        // earlier version is read without them.
-        const int record_version = 8;
+        // requests, the departures awaited, the computers turned away and the pause, version 9 the groups of the
+        // blocks of a session that aggregates its adapters exactly, their clipping norms, the secure aggregation
+        // with the residual of a member and the masked inputs its master keeps, and no longer the generator of
+        // the noise of a student; a record of an earlier version is read without them.
+        const int record_version = 9;
 
         // The values of a record, written and read in the same order.
         // Unqualified, so that the serializations a class of dlib declares as its friends are found.
@@ -189,6 +191,10 @@ namespace training
             put(out, s.clip_step);
             put(out, s.clip_noise);
             put_json(out, s.stop.to_json(s.rounds));
+            put(out, std::string(s.block_groups.begin(), s.block_groups.end()));
+            put(out, s.secure_aggregation);
+            put(out, s.secure_stage_seconds);
+            put(out, s.secure_noise_limit);
         }
 
         session_settings get_settings(std::istream& in, int version)
@@ -213,6 +219,16 @@ namespace training
                 s.clip_noise = get<double>(in);
             }
             s.stop = stop_conditions::from_json(get_json(in));
+            // The groups of the blocks of a session that aggregates its adapters exactly and its secure
+            // aggregation, from version 9.
+            if (version >= 9)
+            {
+                const std::string groups = get<std::string>(in);
+                s.block_groups.assign(groups.begin(), groups.end());
+                s.secure_aggregation = get<bool>(in);
+                s.secure_stage_seconds = get<long long>(in);
+                s.secure_noise_limit = get<double>(in);
+            }
             s.check();
             return s;
         }
@@ -606,6 +622,13 @@ namespace training
         put(out, barred_);
         put(out, paused_);
         put(out, paused_since_);
+        put(out, group_clip_norms_);
+        // The masked inputs the round of secure aggregation under way keeps on the relay, which a master started
+        // again drops.
+        std::vector<std::string> kept;
+        for (const auto& i : secure_inputs_)
+            kept.push_back(i.second.manifest.object_id);
+        put(out, kept);
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -825,8 +848,23 @@ namespace training
                     if (!e->members_.count(l.first))
                         throw schema_error("checkpoint: a departure of no member");
             }
+            std::vector<std::string> kept;
+            if (version >= 9)
+            {
+                read_into(in, e->group_clip_norms_);
+                for (double n : e->group_clip_norms_)
+                    if (!(n >= min_clip_norm && n <= max_clip_norm))
+                        throw schema_error("checkpoint: a clipping norm of a group out of its bounds");
+                read_into(in, kept);
+                for (const std::string& id : kept)
+                    if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos)
+                        throw schema_error("checkpoint: an object of a secure aggregation out of its form");
+            }
             e->outbox_.load(in, store);
             end_record(in);
+            // The round of secure aggregation that the stop cut short ends here: its masked inputs leave the relay.
+            for (const std::string& id : kept)
+                e->outbox_.drop_object(id);
         });
         if (e->consolidator_.layout().size() != e->layout_.size())
             throw schema_error("checkpoint: a consolidator of another layout");
@@ -922,7 +960,6 @@ namespace training
                 [&u] { return to_bytes(u.second.second); }));
         }
         put(out, storage_);
-        put(out, rnd_);
         put(out, last_refusals(refusals_));
         put(out, subscribed_);
         put(out, local_loss_);
@@ -940,6 +977,8 @@ namespace training
             put(out, write_part(store, parts, tag_, "tokenizer", tokenizer_rev_, [this] { return *tokenizer_; }));
         put(out, tokenizer_digest_);
         put(out, tokenizer_rev_);
+        put(out, write_part(store, parts, tag_, "secure", uplink_rev_,
+            [this] { return floats_to_bytes(secure_residual_); }));
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -1019,7 +1058,12 @@ namespace training
                 e->unsent_[op] = std::make_pair(round, packed);
             }
             e->storage_ = get<std::string>(in);
-            read_into(in, e->rnd_);
+            // The generator of the noise, which a record before version 9 kept and none keeps now.
+            if (version < 9)
+            {
+                dlib::rand former;
+                read_into(in, former);
+            }
             read_into(in, e->refusals_);
             e->subscribed_ = get<bool>(in);
             e->local_loss_ = get<double>(in);
@@ -1053,6 +1097,12 @@ namespace training
                 e->tokenizer_rev_ = get<unsigned long long>(in);
                 if (e->tokenizer_ && sha256_hex(*e->tokenizer_) != e->tokenizer_digest_)
                     throw schema_error("checkpoint: a tokenizer that differs from its digest");
+            }
+            if (version >= 9)
+            {
+                const std::string residual = store.get_part(get<std::string>(in));
+                if (!residual.empty())
+                    e->secure_residual_ = floats_from_bytes(residual, e->layout_.size());
             }
             e->outbox_.load(in, store);
             end_record(in);

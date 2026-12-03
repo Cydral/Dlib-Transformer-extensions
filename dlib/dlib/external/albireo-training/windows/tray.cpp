@@ -334,6 +334,25 @@ namespace
                 "Von 1 bis 256; ein h\xC3\xB6herer Rang lernt mehr und wiegt in jeder Runde mehr.",
                 "Da 1 a 256; un rango pi\xC3\xB9 alto impara di pi\xC3\xB9 e pesa di pi\xC3\xB9 in ogni turno.",
                 "De 1 a 256; un rango m\xC3\xA1s alto aprende m\xC3\xA1s y pesa m\xC3\xA1s en cada turno."}},
+            {"adapter_exact", {"Exact aggregation of the adapters", "Agr\xC3\xA9gation exacte des adaptateurs",
+                "Exakte Aggregation der Adapter", "Aggregazione esatta degli adattatori",
+                "Agregaci\xC3\xB3n exacta de los adaptadores"}},
+            {"adapter_exact_hint", {
+                "The rounds train one of the two factors of each adapter in turn, the other the same for every "
+                "student, so that the session combines the adapters of the students without cross terms and each "
+                "round sends one factor.",
+                "Les tours entra\xC3\xAEnent tour \xC3\xA0 tour l'un des deux facteurs de chaque adaptateur, "
+                "l'autre restant commun \xC3\xA0 tous les \xC3\xA9l\xC3\xA8ves, si bien que la session combine "
+                "leurs adaptateurs sans termes crois\xC3\xA9s et que chaque tour envoie un seul facteur.",
+                "Die Runden trainieren abwechselnd einen der beiden Faktoren jedes Adapters, der andere bleibt f"
+                "\xC3\xBCr alle Sch\xC3\xBCler gleich, sodass die Sitzung ihre Adapter ohne Kreuzterme kombiniert "
+                "und jede Runde nur einen Faktor sendet.",
+                "I turni addestrano a turno uno dei due fattori di ogni adattatore, l'altro uguale per tutti gli "
+                "allievi, cos\xC3\xAC la sessione combina i loro adattatori senza termini incrociati e ogni turno "
+                "invia un solo fattore.",
+                "Los turnos entrenan por turnos uno de los dos factores de cada adaptador, el otro igual para todos "
+                "los alumnos, de modo que la sesi\xC3\xB3n combina sus adaptadores sin t\xC3\xA9rminos cruzados y "
+                "cada turno env\xC3\xAD" "a un solo factor."}},
             {"teacher_pick", {"Add a teacher", "Ajouter un enseignant", "Lehrer hinzuf\xC3\xBCgen",
                 "Aggiungi un insegnante", "A\xC3\xB1" "adir un profesor"}},
             {"teacher_pick_hint", {
@@ -451,6 +470,9 @@ namespace
                 "von seinem Meister beendet", "per arresto del suo maestro", "por orden de su maestro"}},
             {"end_student_left", {"left by this computer", "sur d\xC3\xA9part de ce poste",
                 "von diesem Rechner verlassen", "per uscita di questo computer", "por salida de este equipo"}},
+            {"end_policy_changed", {"left by the policy of this computer", "sur la politique de ce poste",
+                "durch die Richtlinie dieses Rechners verlassen", "per la politica di questo computer",
+                "por la pol\xC3\xADtica de este equipo"}},
             {"end_privacy_budget", {
                 "its protected participation used up",
                 "participation prot\xC3\xA9g\xC3\xA9" "e \xC3\xA9puis\xC3\xA9" "e",
@@ -551,6 +573,26 @@ namespace
             {"min_students", {"Students per iteration", "\xC3\x89l\xC3\xA8ves par it\xC3\xA9ration",
                               "Sch\xC3\xBCler pro Iteration", "Studenti per iterazione",
                               "Alumnos por iteraci\xC3\xB3n"}},
+            {"secure_aggregation", {"Secure aggregation", "Agr\xC3\xA9gation s\xC3\xA9" "curis\xC3\xA9" "e",
+                "Sichere Aggregation", "Aggregazione sicura", "Agregaci\xC3\xB3n segura"}},
+            {"secure_aggregation_hint", {
+                "The master reads only the sum of the updates of each iteration, as long as its students follow the "
+                "protocol, in a session on the documents of the students, three of them an iteration at least; a "
+                "computer of maximum protection does not join it.",
+                "Le ma\xC3\xAEtre ne lit que la somme des mises \xC3\xA0 jour de chaque it\xC3\xA9ration, tant que "
+                "ses \xC3\xA9l\xC3\xA8ves suivent le protocole, dans une session sur les documents des "
+                "\xC3\xA9l\xC3\xA8ves, trois au moins par it\xC3\xA9ration ; un poste en protection maximale ne la "
+                "rejoint pas.",
+                "Der Meister liest nur die Summe der Aktualisierungen jeder Iteration, solange seine Sch\xC3\xBCler "
+                "dem Protokoll folgen, in einer Sitzung auf den Dokumenten der Sch\xC3\xBCler, mindestens drei pro "
+                "Iteration; ein Rechner mit maximalem Schutz tritt ihr nicht bei.",
+                "Il maestro legge solo la somma degli aggiornamenti di ogni iterazione, purch\xC3\xA9 i suoi allievi "
+                "seguano il protocollo, in una sessione sui documenti degli allievi, almeno tre per iterazione; un "
+                "computer a protezione massima non vi partecipa.",
+                "El maestro solo lee la suma de las actualizaciones de cada iteraci\xC3\xB3n, mientras sus alumnos "
+                "sigan el protocolo, en una sesi\xC3\xB3n sobre los documentos de los alumnos, tres por "
+                "iteraci\xC3\xB3n como m\xC3\xADnimo; un equipo con protecci\xC3\xB3n m\xC3\xA1xima no se une a "
+                "ella."}},
             {"relay_url", {"Address of the relay", "Adresse du relais", "Adresse des Relais", "Indirizzo del relay",
                            "Direcci\xC3\xB3n del relevo"}},
             {"grant", {"Grant of the operator", "Autorisation de l'op\xC3\xA9rateur", "Berechtigung des Betreibers",
@@ -1129,9 +1171,11 @@ namespace
         // A session of adapters: the model of Albireo it adapts, among those Albireo installed, and their rank.
         {tab_master, "base_model", "-", row_kind::choice, "group_session", "", "-"},
         {tab_master, "adapter_rank", "16", row_kind::number, "group_session"},
+        {tab_master, "adapter_exact", "yes", row_kind::toggle, "group_session"},
         {tab_master, "rounds", "40", row_kind::number, "group_rounds", "unit_rounds"},
         {tab_master, "round_minutes", "60", row_kind::number, "group_rounds", "unit_minutes"},
         {tab_master, "min_students", "2", row_kind::number, "group_rounds", "unit_students"},
+        {tab_master, "secure_aggregation", "no", row_kind::toggle, "group_rounds"},
         // The computers of the infrastructure, which the service lists: those waiting, those of the session and
         // those set aside.
         {tab_master, "pool_student", "", row_kind::choice, "group_pool", "", ""},
@@ -1230,7 +1274,7 @@ namespace
     std::wstring end_words(const std::string& reason)
     {
         static const std::set<std::string> told = {"objective_reached", "excluded", "master_stopped", "student_left",
-            "privacy_budget", "converged", "time_limit"};
+            "policy_changed", "privacy_budget", "converged", "time_limit"};
         return told.count(reason) ? tr(("end_" + reason).c_str()) : widen(reason.empty() ? std::string("-") : reason);
     }
 
@@ -1986,6 +2030,7 @@ namespace
                 }
                 json adapters = json::object();
                 adapters["rank"] = std::max<long long>(1, std::min<long long>(256, field_number("adapter_rank", 16)));
+                adapters["alternate"] = field_text("adapter_exact") != L"no";
                 m["base_model"] = model;
                 m["adapters"] = adapters;
             }
@@ -1998,6 +2043,7 @@ namespace
             m["rounds"] = std::max<long long>(1, field_number("rounds", 40));
             m["round_seconds"] = std::max<long long>(60, 60 * field_number("round_minutes", 60));
             m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
+            m["secure_aggregation"] = field_text("secure_aggregation") == L"yes";
             m["inner_steps"] = 20;
             q["type"] = "master_create";
             q["master"] = m;

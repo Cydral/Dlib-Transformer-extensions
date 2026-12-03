@@ -42,9 +42,17 @@ namespace training
             throw worker_failure("the worker built another layout than before");
         layout_ = fresh->layout();
         built_ = true;
+        fresh->select_blocks(trained_);
         remote_ = std::move(fresh);
         loaded_ = generation;
         fed_ = revision;
+    }
+
+    void worker_trainable::select_blocks(const std::vector<bool>& trained)
+    {
+        ensure();
+        remote_->select_blocks(trained);
+        trained_ = trained;
     }
 
     dlib::parameter_layout worker_trainable::layout()

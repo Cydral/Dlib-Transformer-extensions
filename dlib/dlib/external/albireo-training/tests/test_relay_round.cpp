@@ -14,7 +14,8 @@
     trains a small form of Cygnus for five rounds; one student leaves after the second, and the relay
     then refuses it the box of all. The two others end with the state of the master to the last bit,
     an installation that is no member reads nothing, and once the master closes the session the relay
-    takes nothing more.
+    takes nothing more. A second session aggregates the updates of three students securely through the
+    relay: its rounds take their steps and the students end with the state of the master.
 */
 #include <atomic>
 #include <chrono>
@@ -49,6 +50,122 @@ namespace
     {
         return std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+
+    /*
+        A session of three students whose updates the master aggregates securely, every engine an
+        installation of its own on the relay, the students in threads of their own: the roster, the boxes of
+        the shares, the masked inputs and what the survivors reveal all go through the relay.
+    */
+    void secure_session(const std::string& base, const key_pair& identity, const identity_state& pinned,
+        const infrastructure_keys& infra)
+    {
+        http_relay master_relay(base, to_hex(random_bytes(32)));
+        master_relay.register_installation();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 6;
+        settings.rounds = 3;
+        settings.round_seconds = std::getenv("TEST_RELAY_SHORT") ? 120 : 600;
+        settings.min_students = 3;
+        settings.secure_aggregation = true;
+        settings.secure_stage_seconds = 120;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 98);
+        seed_model.get_parameters(initial);
+        const std::string session = new_identifier();
+        master_engine master(master_relay, session, seed_model.layout(), initial, settings);
+        master.set_identity(identity.private_pem());
+        subscription_rules rules;
+        rules.automatic = true;
+        master.set_subscription_rules(rules);
+        session_description d;
+        d.title = "Secure session of the relay test";
+        master_relay.create_session(infra.lookup_id, master.description(d), session, infra.join_key);
+
+        student_privacy privacy;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<http_relay>> relays;
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (int k = 0; k < 3; ++k)
+        {
+            relays.emplace_back(new http_relay(base, to_hex(random_bytes(32))));
+            relays.back()->register_installation();
+            std::string stored;
+            for (const auto& entry : relays.back()->directory(infra.lookup_id))
+                if (entry.session == session)
+                    stored = entry.description;
+            const envelope desc = open_description(stored, session, pinned);
+            models.emplace_back(new cygnus_student(texts[k], 41 + k));
+            students.emplace_back(new student_engine(*relays.back(), session,
+                base64_decode(desc.body["keys"]["sign"].as_string()),
+                base64_decode(desc.body["keys"]["agree"].as_string()),
+                *models.back(), session_settings::from_description(desc.body), privacy, 15 + k));
+            relays.back()->set_join_key(session, infra.join_key);
+            students.back()->subscribe(offer);
+        }
+        std::atomic<bool> done(false);
+        std::atomic<int> errors(0);
+        std::vector<std::thread> threads;
+        for (auto& s : students)
+        {
+            student_engine* engine = s.get();
+            threads.emplace_back([engine, &done, &errors] {
+                while (!done)
+                {
+                    try
+                    {
+                        if (!engine->step(seconds()))
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    catch (const std::exception&)
+                    {
+                        ++errors;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    }
+                }
+            });
+        }
+        const auto start = std::chrono::steady_clock::now();
+        while (!master.finished() && std::chrono::steady_clock::now() - start < std::chrono::minutes(10))
+        {
+            try
+            {
+                if (!master.step(seconds()))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            catch (const std::exception& e)
+            {
+                std::printf("     secure master: %s\n", e.what());
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        done = true;
+        for (auto& t : threads)
+            t.join();
+        size_t accepted = 0;
+        for (const round_record& r : master.history())
+        {
+            std::printf("     secure round %lld  %s  step %.2f  updates %zu  evaluations %zu\n", r.round,
+                r.accepted ? "accepted" : "rejected", r.step, r.updates, r.evaluations);
+            accepted += r.accepted ? 1 : 0;
+        }
+        for (size_t i = 0; i < master.refusals().size() && i < 6; ++i)
+            std::printf("     secure master refused: %s\n", master.refusals()[i].c_str());
+        bool same = true;
+        for (auto& s : students)
+            same = same && s->state() == master.state();
+        check(master.finished() && accepted >= 2 && same && errors == 0, "a session whose master aggregates the "
+            "updates of three students securely runs its rounds through the relay, every student on the state of "
+            "the master");
+        master_relay.close(session);
     }
 }
 
@@ -258,6 +375,7 @@ int main(int argc, char** argv)
         try { relays[0]->deposit(session, "master", "late"); }
         catch (const relay_failure& f) { refused = f.status() == 410; }
         check(refused && master_relay.describe(session).state == "closed", "a closed session takes nothing more");
+        secure_session(base, identity, pinned, infra);
     }
     catch (const std::exception& e)
     {
