@@ -18,14 +18,18 @@
     nothing of its subscription leaves the computer, then leaves, its host going down before the
     request is applied: the host started again ends the subscription at once, purges it, and the master
     never hears of it. A session on the data of its master splits them between two students,
-    and a distillation brings the dialogues of its master, refused without them. In a second session of
-    the master, the third student subscribes with its
+    and a distillation brings the dialogues of its master, refused without them. Computers that take
+    part on their own ask to join each session of their master under the name their administrator gives
+    them and wait for it: the master assigns one and excludes the other, which is told so and purges,
+    then is turned away at once from the next session, never reaching the window, until the master
+    readmits it. In a second session of the master, the third student subscribes with its
     documents; its checkpoint, unreadable for a while at a restart, is read again and the subscription
     goes on; altered while its host is down, it ends the subscription at the next start, which purges
     it. The third student subscribes again, then uninstalls: its unsubscription reaches the relay and
     its files go. The master then uninstalls: its dissolution reaches the relay, the session closes, and
     its records, tokens and files go.
 */
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -194,6 +198,7 @@ namespace
             s.student_poll_seconds = 5;
             s.retry_seconds = 2;
             s.restart_seconds = 2;
+            s.availability_seconds = 2;
             return s;
         }
 
@@ -268,13 +273,130 @@ int main(int argc, char** argv)
               leads_without_identity,
             "the master of the infrastructure draws its identity once, and a computer without one leads no "
             "session");
+        // The students of the first sessions join when the test asks them to; a later block lets them take part on
+        // their own.
         for (computer* c : {&first, &second, &third})
+        {
             c->host->pin_master(identity, std::vector<std::string>());
+            c->host->set_computer("PC", false);
+        }
         bool both = false;
         try { first.host->become_master(); }
         catch (const std::runtime_error&) { both = true; }
         check(both && first.host->master_fingerprint() == identity && !first.host->is_master(),
             "a computer that pinned a master does not become one");
+
+        /*
+            The computers that take part on their own: each looks for the open session of its master and asks
+            to join, under the name its administrator gave it, and the master assigns it. A computer the
+            master excludes is turned away from that session and from the next one, without reaching the
+            window, until the master readmits it.
+        */
+        // The status is kept while its lists are read: a range over a part of a temporary would outlive it.
+        const auto pending_names = [&]() {
+            std::vector<std::string> names;
+            const json st = master.host->status();
+            for (const json& p : st["master"]["pending"].elements())
+                names.push_back(p["name"].as_string());
+            std::sort(names.begin(), names.end());
+            return names;
+        };
+        const auto key_of = [&](const std::string& name) {
+            const json st = master.host->status();
+            for (const json& p : st["master"]["pending"].elements())
+                if (p["name"].as_string() == name)
+                    return p["key"].as_string();
+            return std::string();
+        };
+        master_request assigned = r;
+        assigned.title = "Session whose students its master assigns";
+        assigned.automatic = false;
+        assigned.rounds = 2;
+        const std::string session_assigned = master.host->create_session(assigned)["session"].as_string();
+        first.host->set_computer("PC-first", true);
+        second.host->set_computer("PC-second", true);
+        // A subscription leaves the computer once its corpus holds documents, which an inventory builds.
+        const auto joined_and_inventoried = [&](std::vector<computer*> students) {
+            const bool joined = wait_until([&] {
+                for (computer* c : students)
+                    if (!c->host->status().contains("student"))
+                        return false;
+                return true;
+            }, 60, all);
+            for (computer* c : students)
+                c->inventory();
+            return joined;
+        };
+        const bool both_joined = joined_and_inventoried({&first, &second});
+        const bool both_waiting = wait_until([&] {
+            return pending_names() == std::vector<std::string>{"PC-first", "PC-second"};
+        }, 120, all);
+        const bool waiting_named = both_joined && both_waiting &&
+            master.host->status()["master"]["members"].as_int(-1) == 0;
+        check(waiting_named, "each computer that takes part asks to join on its own, and waits for its master under "
+            "its name");
+        if (!waiting_named)
+        {
+            std::string seen_names;
+            for (const std::string& n : pending_names())
+                seen_names += " " + n;
+            std::printf("     waiting:%s; looks: %s / %s\n", seen_names.c_str(),
+                first.host->status()["role"]["computer"]["look"].as_string().c_str(),
+                second.host->status()["role"]["computer"]["look"].as_string().c_str());
+        }
+        const std::string second_identity = second.host->status()["role"]["computer"]["fingerprint"].as_string();
+        master.host->accept(key_of("PC-first"));
+        master.host->exclude(key_of("PC-second"));
+        const bool second_out = wait_until([&] {
+            return !second.host->status().contains("student") &&
+                second.host->status()["last_student"]["session"].as_string() == session_assigned;
+        }, 120, all);
+        bool marked = false;
+        const json registry = master.host->status();
+        for (const json& k : registry["students"].elements())
+            marked = marked || (k["identity"].as_string() == second_identity && k["excluded"].as_bool(false) &&
+                k["name"].as_string() == "PC-second");
+        check(second_out && second.host->status()["last_student"]["end_reason"].as_string() == "excluded" && marked,
+            "the computer the master excludes is told so, purges its subscription, and its master keeps the decision");
+        master.host->dissolve();
+        const bool assigned_closed = wait_until([&] {
+            return master.host->status()["master"]["closed"].as_bool(false) &&
+                !first.host->status().contains("student");
+        }, 120, all);
+        master.host->purge_master();
+        master_request next = assigned;
+        next.title = "Next session whose students its master assigns";
+        const std::string session_next = master.host->create_session(next)["session"].as_string();
+        const bool both_again = joined_and_inventoried({&first, &second});
+        const bool turned_away = wait_until([&] {
+            return pending_names() == std::vector<std::string>{"PC-first"} &&
+                second.host->status()["last_student"]["session"].as_string() == session_next;
+        }, 120, all);
+        check(assigned_closed && both_again && turned_away &&
+              second.host->status()["last_student"]["end_reason"].as_string() == "excluded",
+            "in the next session the excluded computer is turned away at once, and never reaches the window");
+        master.host->readmit(second_identity);
+        student_request asked;
+        asked.session = session_next;
+        second.host->join_session(asked);
+        second.inventory();
+        const bool back_again = wait_until([&] {
+            return pending_names() == std::vector<std::string>{"PC-first", "PC-second"};
+        }, 120, all);
+        check(back_again, "readmitted, the computer reaches the window of its master again");
+        first.host->set_computer("PC-first", false);
+        second.host->set_computer("PC-second", false);
+        master.host->dissolve();
+        const bool next_closed = wait_until([&] {
+            return master.host->status()["master"]["closed"].as_bool(false) &&
+                !first.host->status().contains("student") && !second.host->status().contains("student");
+        }, 120, all);
+        master.host->purge_master();
+        check(next_closed, "the sessions of the computers that take part close as the others do");
+        // The purges of these sessions are behind; the blocks that follow count their own.
+        for (computer* c : all)
+            c->purged.clear();
+
 
         const json created = master.host->create_session(r);
         const std::string session = created["session"].as_string();
@@ -471,8 +593,7 @@ int main(int argc, char** argv)
             const std::string tuned = opened_on["session"].as_string();
             master.host->dissolve();
             const bool tuned_ended = wait_until([&] {
-                const json m = master.host->status()["master"];
-                return m.contains("finished") && m["finished"].as_bool();
+                return master.host->status()["master"]["closed"].as_bool(false);
             }, 300, std::vector<computer*>{&master});
             master.host->purge_master(!tuned_ended);
             check(!master.host->status().contains("master") && !master.purged.empty() &&

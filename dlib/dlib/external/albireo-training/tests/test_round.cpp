@@ -413,6 +413,155 @@ namespace
         }
     }
 
+    /*
+        The computers behind the requests, their departures and the pause. The durable identity of a
+        computer signs the keys of each of its subscriptions, and the master lists the computer, under the
+        name its administrator gave it, with each request; a computer that subscribes again takes the place
+        of its former request, and a computer its administrator turned away is told so at once. A member
+        asked to leave while its round waits for its update sends that update, which the round
+        consolidates, then leaves and stops. A paused session opens no round until it resumes, and its
+        checkpoint keeps the computers, the computers turned away and the pause.
+    */
+    void computers_and_departures()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 5;
+        settings.min_students = 2;
+        settings.round_seconds = 600;
+        // A day without an update taken ends a session that runs; a pause of two days ends nothing.
+        settings.stop.empty_days = 1;
+        settings.stop.quorum_days = 0;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        subscription_rules manual;
+        manual.automatic = false;
+        master.set_subscription_rules(manual);
+        student_privacy privacy;
+        privacy.local_data = false;
+
+        const key_pair c1 = key_pair::generate(), c2 = key_pair::generate(), c3 = key_pair::generate();
+        const key_pair turned_away = key_pair::generate(), late = key_pair::generate();
+        master.bar(fingerprint_of(turned_away.public_der()));
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        const auto add = [&](int k, const key_pair& computer, const std::string& name) {
+            models.emplace_back(new cygnus_student(texts[k % 3], 51 + k));
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models.back(), settings, privacy, 61 + k));
+            subscription_offer offer;
+            offer.memory_mb = 4096;
+            offer.identity_pem = computer.private_pem();
+            offer.name = name;
+            students.back()->subscribe(offer);
+            return students.back().get();
+        };
+        add(0, c1, "PC-A");
+        student_engine* b = add(1, c2, "PC-B");
+        student_engine* a = add(0, c1, "PC-A");     // the same computer, its first key lost
+        student_engine* c = add(2, c3, "PC-C");
+        student_engine* away = add(1, turned_away, "PC-X");
+        long long now = 1000;
+        master.step(now);
+        away->step(now);
+        std::map<std::string, std::string> listed;
+        for (const subscription_request& q : master.pending())
+            listed[q.identity] = q.key_id + " " + q.name;
+        check(listed.size() == 3 && listed[fingerprint_of(c1.public_der())] == a->key_id() + " PC-A" &&
+              listed[fingerprint_of(c2.public_der())] == b->key_id() + " PC-B" &&
+              listed[fingerprint_of(c3.public_der())] == c->key_id() + " PC-C",
+            "each request names its computer, and a computer that subscribes again keeps one place");
+        check(away->stopped() && away->end_reason() == "excluded" && !away->accepted(),
+            "a computer its administrator turned away is told so at once");
+        check(master.accept(a->key_id()) && master.accept(b->key_id()) && master.accept(c->key_id()),
+            "the master assigns the three computers");
+
+        // The rounds run until the second one is announced and every member has sent its update, which the
+        // master has not read yet.
+        for (int iteration = 0; iteration < 100000 && master.history().size() < 2; ++iteration)
+        {
+            bool moved = master.step(now);
+            if (master.history().size() < 2)
+                for (student_engine* s : {a, b, c})
+                    moved = s->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        for (student_engine* s : {a, b, c})
+            s->step(now);
+        bool leaving = false;
+        check(master.exclude(c->key_id(), "excluded") && master.members() == 3,
+            "a member asked to leave during its round stays until its update is read");
+        for (const master_engine::member_state& m : master.pool())
+            leaving = leaving || (m.key_id == c->key_id() && m.leaving && m.name == "PC-C");
+        c->step(now);
+        master.step(now);
+        check(leaving && c->stopped() && c->end_reason() == "excluded" && master.members() == 2,
+            "the member sends its update, then leaves and stops");
+        for (int iteration = 0; iteration < 100000 && master.history().size() < 3; ++iteration)
+        {
+            bool moved = master.step(now);
+            for (student_engine* s : {a, b})
+                moved = s->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        check(master.history().size() == 3 && master.history()[1].updates == 3,
+            "the round consolidates the update of the member that left");
+
+        // The pause: the round under way ends, no other one opens for two days, the checkpoint keeps it.
+        master.pause();
+        for (int iteration = 0; iteration < 300; ++iteration)
+        {
+            master.step(now);
+            for (student_engine* s : {a, b})
+                s->step(now);
+            now += 600;
+        }
+        const size_t rounds_paused = master.history().size();
+        memory_checkpoint_store store;
+        master.checkpoint(store);
+        std::unique_ptr<master_engine> back = master_engine::restore(relay, store);
+        bool kept = back->paused() && back->pool().size() == 2;
+        for (const master_engine::member_state& m : back->pool())
+            kept = kept && (m.identity == fingerprint_of(c1.public_der()) ||
+                m.identity == fingerprint_of(c2.public_der()));
+        check(kept && rounds_paused == 3 && !master.finished() && master.history().back().evaluations > 0,
+            "a paused session decides the round under way and opens no other one for two days, and its "
+            "checkpoint keeps the pause and the computers of its members");
+        student_engine* again = add(1, turned_away, "PC-X");
+        back->step(now);
+        again->step(now);
+        check(again->stopped() && again->end_reason() == "excluded",
+            "the checkpoint keeps the computers turned away");
+        back->resume();
+        // A request that comes during the last rounds and that the master leaves waiting.
+        student_engine* waiting = add(2, late, "PC-D");
+        for (int iteration = 0; iteration < 100000 && !back->finished(); ++iteration)
+        {
+            bool moved = back->step(now);
+            for (student_engine* s : {a, b, waiting})
+                moved = s->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        check(back->finished() && back->history().size() == 5 && a->state() == back->state() &&
+              back->end_reason() == "objective_reached",
+            "resumed, the session runs its last rounds");
+        for (int k = 0; k < 4; ++k)
+            waiting->step(now);
+        check(waiting->stopped() && waiting->end_reason() == "objective_reached" && !waiting->accepted(),
+            "the end of the session reaches a request its master left waiting");
+    }
+
     // A relay whose chunks fail now and then, as a network does: the engines read their messages again.
     class flaky_relay : public memory_relay
     {
@@ -1382,6 +1531,7 @@ int main()
         rogue_master(false);
         rogue_master(true);
         subscriptions();
+        computers_and_departures();
         silent_cohort(false);
         silent_cohort(true);
         silent_cohort(true, 1);

@@ -159,6 +159,10 @@ namespace training
         double retry_seconds = 60;             // first bound of the backoff of the runners after a failure
         // Before a subscription whose start failed, or whose checkpoint could not be read, starts again.
         long long restart_seconds = 300;
+        // The name of this computer, which its master sees until its administrator names it otherwise.
+        std::function<std::string()> computer_name;
+        // Between two looks of a computer that takes part on its own for the open session of its master.
+        long long availability_seconds = 300;
     };
 
     struct master_request
@@ -214,6 +218,9 @@ namespace training
         std::string session;
         subscription_offer offer;
         training_options training;
+        // A look of the computer on its own, which leaves aside the sessions that turned it away lately and
+        // those its administrator left; never read from a request.
+        bool automatic = false;
         static student_request from_json(const json& value);
     };
 
@@ -266,7 +273,22 @@ namespace training
         void pin_master(const std::string& fingerprint, const std::vector<std::string>& acts);
         void accept(const std::string& key_id);
         void decline(const std::string& key_id);
+        /*!
+            ensures
+                - exclude() turns the computer of that key away: a request goes, a member leaves with
+                  its update of the round under way, and the computer's next requests, in this session
+                  and the next ones, go without reaching the window, until readmit() names its identity.
+                - set_computer() names this computer for its master and says whether it takes part on
+                  its own: a computer that follows a master and takes part looks for the open session of
+                  that master every availability_seconds and asks to join it, its master assigning it.
+                - pause_master() and resume_master() hold and release the rounds of the session of this
+                  master; its members keep their place and their data.
+        !*/
         void exclude(const std::string& key_id);
+        void readmit(const std::string& identity);
+        void set_computer(const std::string& name, bool available);
+        void pause_master();
+        void resume_master();
         // Ends the session before its last round: every member stops and purges.
         void dissolve();
         // The final state of an ended session and its report: parameters.bin, report.json.
@@ -361,6 +383,16 @@ namespace training
         std::shared_ptr<student_corpus> corpus_;
         long long corpus_at_ = 0;
         bool stopped_ = false;
+        // The durable identity of this computer, drawn once, with the name and the availability its master sees.
+        void ensure_computer();
+        // The computers the session of this master heard of, kept across its sessions.
+        void track_students(const master_runner::status& s);
+        // A computer that takes part on its own asks to join the open session of its master.
+        void look_for_session();
+        // Why a subscription of this computer ended, for its next looks.
+        void note_end(const std::string& session, const std::string& reason, bool left);
+        long long next_look_at_ = 0;
+        std::string last_look_;                    // what the last look found, for the window
         bool finishing_ = false, publishing_ = false, closing_ = false;   // under way outside the lock
         long long finish_retry_at_ = 0, publish_retry_at_ = 0, close_retry_at_ = 0, restart_student_at_ = 0;
         std::string secret();

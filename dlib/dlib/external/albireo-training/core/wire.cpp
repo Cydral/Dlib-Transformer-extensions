@@ -252,6 +252,9 @@ namespace training
         {
             b.hex("student", 16);
             b.choice("reason", end_reasons());
+            // The member is asked to leave with what it computed: its update of the round under way goes first.
+            if (b.has("results"))
+                b.boolean("results");
         }
         else if (type == "epoch")
         {
@@ -338,6 +341,15 @@ namespace training
         {
             base64_member(b, "sign", 256);
             base64_member(b, "agree", 256);
+            {
+                // The durable identity of the computer, its signature over the keys of the subscription, and the
+                // name its administrator gives the computer.
+                strict_object i = b.object("identity", 4);
+                base64_member(i, "key", 256);
+                base64_member(i, "signature", 256);
+                i.text("name", 64);
+                i.done();
+            }
             {
                 strict_object h = b.object("hardware", 8);
                 h.integer("memory_mb", 0, 1 << 24);
@@ -529,6 +541,13 @@ namespace training
         const std::string& agree_der)
     {
         return "albireo-training session\n" + session + "\n" + base64_encode(sign_der) + "\n" +
+            base64_encode(agree_der);
+    }
+
+    std::string subscription_attestation(const std::string& session, const std::string& sign_der,
+        const std::string& agree_der)
+    {
+        return "albireo-training subscription\n" + session + "\n" + base64_encode(sign_der) + "\n" +
             base64_encode(agree_der);
     }
 

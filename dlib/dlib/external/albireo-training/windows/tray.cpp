@@ -46,6 +46,7 @@
 #include <cstring>
 #include <cwctype>
 #include <map>
+#include <set>
 #include <string>
 #include <chrono>
 #include <thread>
@@ -53,6 +54,7 @@
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
+#include "../../albireo/windows/pe_version.h"
 #include "../../albireo/windows/ui.h"
 
 // windows/ui_language.cpp: the language this window shows, which the shared layer of interface reads.
@@ -74,11 +76,15 @@ namespace
     const UINT tray_message = WM_APP + 1;
     // An instance started again asks the one at work to show its window, and leaves.
     const UINT open_message = WM_APP + 2;
+    // A new icon asks the one at work to leave its place to it (--replace), after an update of its program.
+    const UINT replace_message = WM_APP + 3;
     const wchar_t* const tray_class = L"AlbireoTrainingTray";
     const UINT_PTR refresh_timer = 1;
     // The moving parts of the page of observation, while that page is the one shown.
     const UINT_PTR motion_timer = 2;
-    enum { id_open = 100, id_quit, id_tab, id_text, id_enable, id_disable, id_selftest,
+    // The reading of the service by the icon, and the blinking of the icon while the component computes.
+    const UINT_PTR state_timer = 3, blink_timer = 4;
+    enum { id_open = 100, id_quit, id_update, id_tab, id_text, id_enable, id_disable, id_selftest,
            id_field0 = 200, id_action0 = 300, id_pick0 = 400 };
     enum { tab_state, tab_workspace, tab_resources, tab_data, tab_master, tab_student, tab_observation, tab_settings,
            tab_count };
@@ -189,6 +195,43 @@ namespace
                             "Der Dienst AlbireoTraining antwortet nicht.",
                             "Il servizio AlbireoTraining non risponde.",
                             "El servicio AlbireoTraining no responde."}},
+            {"tip_absent", {"The service does not answer", "Le service ne r\xC3\xA9pond pas",
+                "Der Dienst antwortet nicht", "Il servizio non risponde", "El servicio no responde"}},
+            {"tip_waiting", {"Waits for the computer to rest", "Attend que l'ordinateur se repose",
+                "Wartet, bis der Computer ruht", "Attende che il computer sia a riposo",
+                "Espera a que el equipo descanse"}},
+            {"tip_master", {"Leads its session", "M\xC3\xA8ne sa session", "Leitet seine Sitzung",
+                "Guida la sua sessione", "Dirige su sesi\xC3\xB3n"}},
+            {"updated_title", {"Albireo-Training is up to date", "Albireo-Training est \xC3\xA0 jour",
+                "Albireo-Training ist aktuell", "Albireo-Training \xC3\xA8 aggiornato",
+                "Albireo-Training est\xC3\xA1 actualizado"}},
+            {"updated_text", {"Version {o} gave way to version {v}.",
+                "La version {o} a laiss\xC3\xA9 place \xC3\xA0 la version {v}.",
+                "Version {o} wurde durch Version {v} ersetzt.",
+                "La versione {o} ha lasciato il posto alla versione {v}.",
+                "La versi\xC3\xB3n {o} dio paso a la versi\xC3\xB3n {v}."}},
+            {"name_form", {"A name holds 64 bytes at most, without tabulation or line break.",
+                "Un nom tient en 64 octets au plus, sans tabulation ni retour \xC3\xA0 la ligne.",
+                "Ein Name umfasst h\xC3\xB6" "chstens 64 Bytes, ohne Tabulator und Zeilenumbruch.",
+                "Un nome occupa al massimo 64 byte, senza tabulazioni n\xC3\xA9 a capo.",
+                "Un nombre ocupa 64 bytes como m\xC3\xA1ximo, sin tabulaci\xC3\xB3n ni salto de l\xC3\xADnea."}},
+            {"assign_first", {"The first 64 computers waiting are assigned; the next ones on a second click.",
+                "Les 64 premiers postes en attente sont affect\xC3\xA9s ; les suivants au clic suivant.",
+                "Die ersten 64 wartenden Rechner werden zugewiesen, die n\xC3\xA4" "chsten beim "
+                "n\xC3\xA4" "chsten Klick.",
+                "Vengono assegnati i primi 64 computer in attesa; i successivi al clic seguente.",
+                "Se asignan los 64 primeros equipos en espera; los siguientes con el siguiente clic."}},
+            {"same_name", {"name shared", "nom partag\xC3\xA9", "Name doppelt", "nome condiviso",
+                "nombre compartido"}},
+            {"update_ready", {"Version {v} is ready to install",
+                "La version {v} est pr\xC3\xAAte \xC3\xA0 installer", "Version {v} ist bereit zur Installation",
+                "La versione {v} \xC3\xA8 pronta da installare",
+                "La versi\xC3\xB3n {v} est\xC3\xA1 lista para instalarse"}},
+            {"install_update", {"Install version {v}", "Installer la version {v}", "Version {v} installieren",
+                "Installa la versione {v}", "Instalar la versi\xC3\xB3n {v}"}},
+            {"apply_update", {"Install the update that is ready", "Installer la mise \xC3\xA0 jour pr\xC3\xAAte",
+                "Die bereite Aktualisierung installieren", "Installa l'aggiornamento pronto",
+                "Instalar la actualizaci\xC3\xB3n lista"}},
             {"computing", {"Computing", "Calcul en cours", "Berechnung l\xC3\xA4uft", "Calcolo in corso",
                            "Calculando"}},
             {"paused", {"Paused", "En pause", "Pausiert", "In pausa", "En pausa"}},
@@ -283,8 +326,60 @@ namespace
                        "Autorizzazione dell'operatore", "Autorizaci\xC3\xB3n del operador"}},
             {"create", {"Create the session", "Cr\xC3\xA9" "er la session", "Sitzung erstellen", "Crea la sessione",
                         "Crear la sesi\xC3\xB3n"}},
-            {"accept", {"Accept the requests", "Accepter les demandes", "Anfragen annehmen", "Accetta le richieste",
-                        "Aceptar las solicitudes"}},
+            {"accept", {"Assign every computer waiting", "Affecter tous les postes en attente",
+                "Alle wartenden Rechner zuweisen", "Assegna tutti i computer in attesa",
+                "Asignar todos los equipos en espera"}},
+            {"assign", {"Assign", "Affecter", "Zuweisen", "Assegna", "Asignar"}},
+            {"exclude", {"Exclude", "Exclure", "Ausschlie\xC3\x9F" "en", "Escludi", "Excluir"}},
+            {"readmit", {"Readmit", "R\xC3\xA9" "admettre", "Wieder zulassen", "Riammetti", "Readmitir"}},
+            {"pause", {"Pause", "Mettre en pause", "Pausieren", "Metti in pausa", "Pausar"}},
+            {"resume", {"Resume", "Reprendre", "Fortsetzen", "Riprendi", "Reanudar"}},
+            {"save_computer", {"Save this computer", "Enregistrer ce poste", "Diesen Rechner speichern",
+                "Salva questo computer", "Guardar este equipo"}},
+            {"group_pool", {"The students of the infrastructure", "Les \xC3\xA9l\xC3\xA8ves de l'infrastructure",
+                "Die Sch\xC3\xBCler der Infrastruktur", "Gli studenti dell'infrastruttura",
+                "Los alumnos de la infraestructura"}},
+            {"pool_student", {"Student", "\xC3\x89l\xC3\xA8ve", "Sch\xC3\xBCler", "Studente", "Alumno"}},
+            {"pool_student_hint", {"Each computer that asks to join, those of the session and those set aside.",
+                "Chaque poste qui demande \xC3\xA0 rejoindre, ceux de la session et ceux \xC3\xA9" "cart\xC3\xA9s.",
+                "Jeder Rechner, der beitreten m\xC3\xB6" "chte, die der Sitzung und die ausgeschlossenen.",
+                "Ogni computer che chiede di unirsi, quelli della sessione e quelli esclusi.",
+                "Cada equipo que pide unirse, los de la sesi\xC3\xB3n y los apartados."}},
+            {"state_waiting", {"new, waiting for its master", "nouveau, en attente du ma\xC3\xAEtre",
+                "neu, wartet auf den Meister", "nuovo, in attesa del maestro", "nuevo, espera a su maestro"}},
+            {"state_returning", {"waiting, assigned before",
+                "en attente, d\xC3\xA9j\xC3\xA0 affect\xC3\xA9 auparavant", "wartet, fr\xC3\xBCher schon zugewiesen",
+                "in attesa, gi\xC3\xA0 assegnato in passato", "en espera, ya asignado antes"}},
+            {"state_joining", {"joining at the next iteration", "entre \xC3\xA0 la prochaine it\xC3\xA9ration",
+                "tritt mit der n\xC3\xA4" "chsten Iteration bei", "entra alla prossima iterazione",
+                "entra en la pr\xC3\xB3xima iteraci\xC3\xB3n"}},
+            {"state_assigned", {"assigned", "affect\xC3\xA9", "zugewiesen", "assegnato", "asignado"}},
+            {"state_leaving", {"leaving with its update", "sort avec sa mise \xC3\xA0 jour",
+                "geht mit seiner Aktualisierung", "esce con il suo aggiornamento",
+                "sale con su actualizaci\xC3\xB3n"}},
+            {"state_excluded", {"excluded", "exclu", "ausgeschlossen", "escluso", "excluido"}},
+            {"pick_student", {"Choose in the list a student this action applies to.",
+                "Choisissez dans la liste un \xC3\xA9l\xC3\xA8ve auquel cette action s'applique.",
+                "W\xC3\xA4hlen Sie in der Liste einen Sch\xC3\xBCler, f\xC3\xBCr den diese Aktion gilt.",
+                "Scegli nella lista uno studente a cui si applica questa azione.",
+                "Elija en la lista un alumno al que se aplique esta acci\xC3\xB3n."}},
+            {"group_computer", {"This computer in the infrastructure", "Ce poste dans l'infrastructure",
+                "Dieser Rechner in der Infrastruktur", "Questo computer nell'infrastruttura",
+                "Este equipo en la infraestructura"}},
+            {"computer_name", {"Name for the master", "Nom pour le ma\xC3\xAEtre", "Name f\xC3\xBCr den Meister",
+                "Nome per il maestro", "Nombre para el maestro"}},
+            {"computer_name_hint", {"The name the window of the master gives this computer.",
+                "Le nom sous lequel la fen\xC3\xAAtre du ma\xC3\xAEtre pr\xC3\xA9sente ce poste.",
+                "Der Name, unter dem das Fenster des Meisters diesen Rechner zeigt.",
+                "Il nome con cui la finestra del maestro presenta questo computer.",
+                "El nombre con el que la ventana del maestro presenta este equipo."}},
+            {"available", {"Takes part on its own", "Participe de lui-m\xC3\xAAme", "Nimmt selbst\xC3\xA4ndig teil",
+                "Partecipa da s\xC3\xA9", "Participa por s\xC3\xAD mismo"}},
+            {"available_hint", {"Asks to join each session of its master, which assigns it.",
+                "Demande \xC3\xA0 rejoindre chaque session de son ma\xC3\xAEtre, qui l'affecte.",
+                "Bittet um Aufnahme in jede Sitzung seines Meisters, der ihn zuweist.",
+                "Chiede di unirsi a ogni sessione del suo maestro, che lo assegna.",
+                "Pide unirse a cada sesi\xC3\xB3n de su maestro, que lo asigna."}},
             {"show_key", {"Copy the fingerprint", "Copier l'empreinte", "Fingerabdruck kopieren",
                           "Copia l'impronta", "Copiar la huella"}},
             {"dissolve", {"Dissolve", "Dissoudre", "Aufl\xC3\xB6sen", "Sciogli", "Disolver"}},
@@ -826,6 +921,9 @@ namespace
         {tab_master, "rounds", "40", row_kind::number, "group_rounds", "unit_rounds"},
         {tab_master, "round_minutes", "60", row_kind::number, "group_rounds", "unit_minutes"},
         {tab_master, "min_students", "2", row_kind::number, "group_rounds", "unit_students"},
+        // The computers of the infrastructure, which the service lists: those waiting, those of the session and
+        // those set aside.
+        {tab_master, "pool_student", "", row_kind::choice, "group_pool", "", ""},
         {tab_master, "teachers", "", row_kind::text, "group_distillation"},
         {tab_master, "dialogues", "500", row_kind::number, "group_distillation", "unit_dialogues"},
         {tab_master, "languages", "fr;en", row_kind::text, "group_distillation"},
@@ -835,13 +933,18 @@ namespace
         {tab_settings, "grant", "", row_kind::text, "group_relay"},
         // The identity of the master of the infrastructure: its fingerprint, which this computer pins.
         {tab_settings, "master_fingerprint", "", row_kind::text, "group_identity"},
+        // This computer as its master sees it, and whether it asks to join the sessions of its master on its own.
+        {tab_student, "computer_name", "", row_kind::text, "group_computer"},
+        {tab_student, "available", "yes", row_kind::toggle, "group_computer"},
     };
     std::vector<action> actions = {
         {tab_data, "save_policy"},
-        {tab_master, "create"}, {tab_master, "accept"}, {tab_master, "show_key"}, {tab_master, "dissolve"},
+        {tab_master, "create"}, {tab_master, "assign"}, {tab_master, "accept"}, {tab_master, "exclude"},
+        {tab_master, "readmit"}, {tab_master, "pause"}, {tab_master, "resume"}, {tab_master, "show_key"},
+        {tab_master, "dissolve"},
         {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "teachers_list"}, {tab_master, "generate"},
         {tab_master, "stop_generation"}, {tab_master, "clear_generation"},
-        {tab_student, "join"}, {tab_student, "leave"}, {tab_student, "inventory"},
+        {tab_student, "save_computer"}, {tab_student, "join"}, {tab_student, "leave"}, {tab_student, "inventory"},
         {tab_settings, "save"}, {tab_settings, "lead"}, {tab_settings, "follow"},
     };
     json last_status;
@@ -940,7 +1043,8 @@ namespace
                 const json& m = roles["master"];
                 for (const char* name : {"title", "session", "architecture", "objective", "data_shares", "data_bytes",
                                          "created", "create_error", "ended", "end_reason", "rounds",
-                                         "rounds_planned", "members", "queued", "orders", "digest", "last_error"})
+                                         "rounds_planned", "members", "paused", "queued", "orders", "digest",
+                                         "last_error"})
                     t += line(m, name);
                 const json& pending = m["pending"];
                 if (pending.size() > 0)
@@ -979,6 +1083,14 @@ namespace
                     t += L"\r\nlast subscription:\r\n";
                     for (const char* name : {"title", "end_reason", "round", "digest", "local_loss"})
                         t += L"  " + line(roles["last_student"], name);
+                }
+                // This computer as its master sees it, and what its last look for a session found.
+                const json& computer = roles["role"]["computer"];
+                if (computer.is_object())
+                {
+                    t += L"\r\nthis computer:\r\n";
+                    for (const char* name : {"name", "fingerprint", "available", "look"})
+                        t += L"  " + line(computer, name);
                 }
             }
             else
@@ -1132,6 +1244,93 @@ namespace
         }
     }
 
+    /*
+        The computers of the list of the page of the master, in its order: those that wait for their master,
+        those of the session and those set aside, each with the key of its request or membership and where it
+        stands. The choice made stays on its computer while the list moves.
+    */
+    struct pool_choice
+    {
+        std::string key, identity, state, name;
+    };
+    std::vector<pool_choice> pool_choices;
+
+    void fill_pool(const json& roles)
+    {
+        std::vector<pool_choice> list;
+        std::vector<std::wstring> lines;
+        const auto add = [&](const json& who, const std::string& key, const std::string& state) {
+            pool_choice c;
+            c.key = key;
+            c.identity = who["identity"].as_string();
+            c.state = state;
+            for (const pool_choice& known : list)
+                if (!c.identity.empty() && known.identity == c.identity)
+                    return;
+            const std::string name = who["name"].as_string();
+            c.name = name;
+            lines.push_back(widen(name.empty() ? std::string("-") : name) + L"   " +
+                widen(c.identity.substr(0, 16)) + L"   " + tr(("state_" + state).c_str()));
+            list.push_back(c);
+        };
+        const json& m = roles["master"];
+        std::set<std::string> assigned_before;
+        for (const json& k : roles["students"].elements())
+            if (k["assigned"].as_bool(false))
+                assigned_before.insert(k["identity"].as_string());
+        for (const json& p : m["pending"].elements())
+            add(p, p["key"].as_string(), assigned_before.count(p["identity"].as_string()) ? "returning" : "waiting");
+        for (const json& p : m["pool"].elements())
+            add(p, p["key"].as_string(), p["leaving"].as_bool(false) ? "leaving" :
+                p["joining"].as_bool(false) ? "joining" : "assigned");
+        for (const json& k : roles["students"].elements())
+            if (k["excluded"].as_bool(false))
+                add(k, std::string(), "excluded");
+        // A name several computers give, which their fingerprints tell apart.
+        for (size_t i = 0; i < list.size(); ++i)
+            for (size_t j = 0; j < list.size(); ++j)
+                if (i != j && !list[i].name.empty() && list[i].name == list[j].name)
+                {
+                    lines[i] += L"   (" + tr("same_name") + L")";
+                    break;
+                }
+        std::wstring listed;
+        for (const std::wstring& l : lines)
+            listed += l + L"\n";
+        for (field& f : fields)
+        {
+            if (std::string(f.label) != "pool_student" || !f.edit || listed == f.filled)
+                continue;
+            const LRESULT at = SendMessageW(f.edit, CB_GETCURSEL, 0, 0);
+            const std::string chosen = at >= 0 && static_cast<size_t>(at) < pool_choices.size() ?
+                pool_choices[static_cast<size_t>(at)].identity : std::string();
+            SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
+            for (size_t i = 0; i < lines.size(); ++i)
+            {
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lines[i].c_str()));
+                if (!chosen.empty() && list[i].identity == chosen)
+                    SendMessageW(f.edit, CB_SETCURSEL, i, 0);
+            }
+            f.filled = listed;
+        }
+        pool_choices = list;
+    }
+
+    const pool_choice* chosen_student()
+    {
+        for (const field& f : fields)
+            if (std::string(f.label) == "pool_student" && f.edit)
+            {
+                const LRESULT at = SendMessageW(f.edit, CB_GETCURSEL, 0, 0);
+                if (at >= 0 && static_cast<size_t>(at) < pool_choices.size())
+                    return &pool_choices[static_cast<size_t>(at)];
+            }
+        return nullptr;
+    }
+
+    // The name and the participation of this computer, written again only when the service changes them.
+    std::string computer_read;
+
     void fill_policy_fields(const json& p)
     {
         if (!p.is_object() || !p.contains("pseudonymize"))
@@ -1170,7 +1369,7 @@ namespace
             a master after leading none, loses or gains the page of the master between two readings, and
             the page shown gives way when it is the one that goes.
         */
-        const bool led = s["role"]["master"].as_bool(false);
+        const bool led = s["roles"]["role"]["master"].as_bool(false);
         if (led != leads)
         {
             leads = led;
@@ -1182,7 +1381,15 @@ namespace
         }
         if (!policy_filled || (s["policy"].is_object() && sha256_hex(s["policy"].dump()) != policy_read))
             fill_policy_fields(s["policy"]);
-        fill_architectures(s["architectures"]);
+        fill_architectures(s["roles"]["architectures"]);
+        fill_pool(s["roles"]);
+        const json& computer = s["roles"]["role"]["computer"];
+        if (computer.is_object() && computer.dump() != computer_read)
+        {
+            set_field("computer_name", widen(computer["name"].as_string()));
+            set_field("available", computer["available"].as_bool(true) ? L"yes" : L"no");
+            computer_read = computer.dump();
+        }
         const std::wstring t = tab_text(current_page, s);
         if (t != shown)
         {
@@ -1421,16 +1628,75 @@ namespace
         }
         else if (label == "accept")
         {
-            // Every request the master keeps for a decision.
+            // The requests the master keeps for a decision, 64 at a time, which one confirmation takes.
             const json& roles = last_status["roles"];
             if (roles.is_object() && roles.contains("master"))
                 for (const json& p : roles["master"]["pending"].elements())
                 {
+                    if (requests.size() == 64)
+                    {
+                        MessageBoxW(window, tr("assign_first").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+                        break;
+                    }
                     json a = json::object();
                     a["type"] = "master_accept";
                     a["key"] = p["key"].as_string();
+                    json shown = json::object();
+                    shown["name"] = p["name"].as_string();
+                    shown["identity"] = p["identity"].as_string();
+                    a["display"] = shown;
                     requests.push_back(a);
                 }
+        }
+        else if (label == "assign" || label == "exclude" || label == "readmit")
+        {
+            // The computer chosen in the list, when the action applies to where it stands.
+            const pool_choice* c = chosen_student();
+            const bool waiting = c && (c->state == "waiting" || c->state == "returning");
+            const bool fits = c && (label == "assign" ? waiting : label == "readmit" ? c->state == "excluded" :
+                (c->state != "excluded" && c->state != "leaving"));
+            if (!fits)
+            {
+                MessageBoxW(window, tr("pick_student").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+                return;
+            }
+            if (label == "readmit")
+            {
+                q["type"] = "master_readmit";
+                q["identity"] = c->identity;
+            }
+            else
+            {
+                q["type"] = label == "assign" ? "master_accept" : "master_exclude";
+                q["key"] = c->key;
+            }
+            // What the confirmation shows of the computer, which the elevated copy takes off before it sends.
+            json shown = json::object();
+            shown["name"] = c->name;
+            shown["identity"] = c->identity;
+            q["display"] = shown;
+            requests.push_back(q);
+        }
+        else if (label == "pause" || label == "resume")
+        {
+            q["type"] = label == "pause" ? "master_pause" : "master_resume";
+            requests.push_back(q);
+        }
+        else if (label == "save_computer")
+        {
+            const std::string name = narrow(field_text("computer_name"));
+            bool clean = name.size() <= 64;
+            for (const char ch : name)
+                clean = clean && static_cast<unsigned char>(ch) >= 0x20 && ch != 0x7f;
+            if (!clean)
+            {
+                MessageBoxW(window, tr("name_form").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            q["type"] = "student_computer";
+            q["name"] = name;
+            q["available"] = field_text("available") != L"no";
+            requests.push_back(q);
         }
         else if (label == "teachers_list")
         {
@@ -1704,7 +1970,7 @@ namespace
         {
             card_line(dc, h, box, 0, tr("field_session"), value_of(role, "title"));
             card_line(dc, h, box, 1, tr("field_identity"),
-                widen(last_status["role"]["fingerprint"].as_string().substr(0, 16)));
+                widen(last_status["roles"]["role"]["fingerprint"].as_string().substr(0, 16)));
             card_line(dc, h, box, 2, tr("field_objective"), value_of(role, "objective"));
             card_line(dc, h, box, 3, tr("field_iteration"), value_of(role, "rounds") + L" / " +
                 value_of(role, "rounds_planned"));
@@ -3026,6 +3292,217 @@ namespace
         refresh();
     }
 
+    /*
+        The icon of the notification area, drawn as Albireo draws its own: its frame at rest, lit while the
+        component computes, gray while the service does not answer or the component is off. While it computes,
+        the icon shows its frame at rest and its lit frame in turn, 600 ms each, when Windows plays its
+        animations; its tooltip names the product, its version and what it does. The icon reads the service
+        every five seconds, and its program file once a minute: an icon whose program an update replaced
+        starts the new one, which takes its place (--replace) and tells the user once (--updated).
+    */
+    enum { frame_rest, frame_busy, frame_off, frame_update, frame_count };
+    const int frame_ids[frame_count] = {IDI_TRAY, IDI_TRAY_BUSY, IDI_TRAY_OFF, IDI_TRAY_UPDATE};
+    const UINT blink_ms = 600, state_ms = 5000;
+    const UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+
+    struct notification_icon
+    {
+        NOTIFYICONDATAW nid = {};
+        HICON frames[frame_count] = {};
+        int frames_size = 0, shown = -1, rest = frame_off, lit = frame_off;
+        bool blinking = false, lit_now = false;
+        std::wstring tip;
+        ULONGLONG version_checked = 0;
+        std::string updated_from;   // the version an update replaced, told once the service answers
+        std::string ready;          // the version of an update ready to install
+    } icon;
+
+    HICON frame_icon(int f)
+    {
+        const int size = GetSystemMetrics(SM_CXSMICON);
+        if (size != icon.frames_size)
+        {
+            for (HICON& h : icon.frames)
+            {
+                if (h) DestroyIcon(h);
+                h = nullptr;
+            }
+            icon.frames_size = size;
+        }
+        if (!icon.frames[f])
+            icon.frames[f] = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(frame_ids[f]),
+                IMAGE_ICON, size, size, LR_DEFAULTCOLOR));
+        return icon.frames[f];
+    }
+
+    // Every change gives the shell the tooltip again with NIF_SHOWTIP: an icon of the version 4 without it shows
+    // an empty bubble on Windows 11.
+    void modify_icon(UINT flags)
+    {
+        icon.nid.uFlags = flags | NIF_TIP | NIF_SHOWTIP;
+        Shell_NotifyIconW(NIM_MODIFY, &icon.nid);
+    }
+
+    void show_frame(int f)
+    {
+        if (f == icon.shown) return;
+        icon.shown = f;
+        icon.nid.hIcon = frame_icon(f);
+        modify_icon(NIF_ICON);
+    }
+
+    // Whether Windows plays its animations (Settings, Accessibility, Visual effects), which the blinking follows.
+    bool animations_on()
+    {
+        BOOL on = TRUE;
+        return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0) || on != FALSE;
+    }
+
+    void set_icon(int rest, int lit, bool working)
+    {
+        icon.rest = rest;
+        icon.lit = lit;
+        const bool blink = working && animations_on();
+        if (blink != icon.blinking)
+        {
+            icon.blinking = blink;
+            icon.lit_now = blink;
+            if (blink) SetTimer(icon.nid.hWnd, blink_timer, blink_ms, nullptr);
+            else KillTimer(icon.nid.hWnd, blink_timer);
+        }
+        show_frame(blink ? (icon.lit_now ? lit : rest) : working ? lit : rest);
+    }
+
+    void blink_icon()
+    {
+        if (!icon.blinking) return;
+        icon.lit_now = !icon.lit_now;
+        show_frame(icon.lit_now ? icon.lit : icon.rest);
+    }
+
+    // The product and its version first, then what it does; the shell keeps 127 characters, the first line stays.
+    void set_tooltip(const std::wstring& state)
+    {
+        std::wstring t = L"Albireo-Training " + widen(ALBIREO_TRAINING_VERSION);
+        if (!state.empty())
+            t += L"\n" + state;
+        if (t.size() > 127)
+            t.resize(127);
+        icon.tip = t;
+        if (t == icon.nid.szTip) return;
+        wcsncpy(icon.nid.szTip, t.c_str(), 127);
+        icon.nid.szTip[127] = 0;
+        modify_icon(0);
+    }
+
+    // Adds the icon to the notification area, at the start and when Explorer starts again, as it stands.
+    void add_icon(HWND h)
+    {
+        icon.nid = NOTIFYICONDATAW();
+        icon.nid.cbSize = sizeof(icon.nid);
+        icon.nid.hWnd = h;
+        icon.nid.uID = 1;
+        icon.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        icon.nid.uCallbackMessage = tray_message;
+        if (icon.shown < 0) icon.shown = frame_off;
+        icon.nid.hIcon = frame_icon(icon.shown);
+        if (icon.tip.empty()) icon.tip = L"Albireo-Training " + widen(ALBIREO_TRAINING_VERSION);
+        wcsncpy(icon.nid.szTip, icon.tip.c_str(), 127);
+        icon.nid.szTip[127] = 0;
+        Shell_NotifyIconW(NIM_ADD, &icon.nid);
+        icon.nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &icon.nid);
+    }
+
+    /*
+        Whether the program file of the icon is newer than the icon that runs, read once a minute at most. The
+        version comes from the bytes of the file: the loader of Windows answers for the program that runs, under
+        the path an update gave the new file.
+    */
+    std::string replaced_by()
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (icon.version_checked && now - icon.version_checked < 60000) return std::string();
+        icon.version_checked = now;
+        std::string bytes;
+        if (!read_file(executable_path(), bytes, 64u << 20)) return std::string();
+        const std::string version = albireo::pe_file_version(bytes);
+        return compare_versions(version, ALBIREO_TRAINING_VERSION) > 0 ? version : std::string();
+    }
+
+    // The service as the icon tells it, and an update of the program, which the new icon takes over.
+    void read_state()
+    {
+        if (!replaced_by().empty())
+        {
+            const std::wstring exe = widen(executable_path());
+            std::wstring line = L"\"" + exe + L"\" --replace --updated " + widen(ALBIREO_TRAINING_VERSION);
+            STARTUPINFOW si = {};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi = {};
+            if (CreateProcessW(exe.c_str(), &line[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+            {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+        json request = json::object(), s;
+        request["type"] = "status";
+        if (!ask_service(request, s))
+        {
+            set_icon(frame_off, frame_off, false);
+            set_tooltip(tr("tip_absent"));
+            return;
+        }
+        if (!icon.updated_from.empty())
+        {
+            NOTIFYICONDATAW n = icon.nid;
+            n.uFlags = NIF_INFO | NIF_TIP | NIF_SHOWTIP;
+            std::wstring text = tr("updated_text");
+            const auto put = [&](const std::wstring& mark, const std::wstring& value) {
+                const size_t at = text.find(mark);
+                if (at != std::wstring::npos) text.replace(at, mark.size(), value);
+            };
+            put(L"{o}", widen(icon.updated_from));
+            put(L"{v}", widen(ALBIREO_TRAINING_VERSION));
+            wcsncpy(n.szInfoTitle, tr("updated_title").substr(0, 63).c_str(), 63);
+            n.szInfoTitle[63] = 0;
+            wcsncpy(n.szInfo, text.substr(0, 255).c_str(), 255);
+            n.szInfo[255] = 0;
+            n.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+            Shell_NotifyIconW(NIM_MODIFY, &n);
+            icon.updated_from.clear();
+        }
+        const bool leads = s["roles"]["master"]["running"].as_bool(false) && !s["roles"]["master"]["ended"].as_bool();
+        // An update ready to install marks the frame at rest, and the tooltip names its version.
+        icon.ready = s["update"]["state"].as_string() == "ready" ? s["update"]["available"].as_string() :
+            std::string();
+        std::wstring ready_line;
+        if (!icon.ready.empty())
+        {
+            ready_line = L"\n" + tr("update_ready");
+            const size_t at = ready_line.find(L"{v}");
+            if (at != std::wstring::npos) ready_line.replace(at, 3, widen(icon.ready));
+        }
+        const int rest = icon.ready.empty() ? frame_rest : frame_update;
+        if (!s["enabled"].as_bool())
+        {
+            const int off = icon.ready.empty() ? frame_off : frame_update;
+            set_icon(off, off, false);
+            set_tooltip(tr("disabled") + ready_line);
+        }
+        else if (s["compute"].as_bool() || leads)
+        {
+            set_icon(rest, frame_busy, true);
+            set_tooltip((s["compute"].as_bool() ? tr("computing") : tr("tip_master")) + ready_line);
+        }
+        else
+        {
+            set_icon(rest, rest, false);
+            set_tooltip(tr("tip_waiting") + ready_line);
+        }
+    }
+
     LRESULT CALLBACK tray_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
         if (msg == open_message)
@@ -3033,15 +3510,39 @@ namespace
             show_window(GetModuleHandleW(nullptr));
             return 0;
         }
-        if (msg == tray_message && (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK))
+        if (msg == replace_message)
         {
-            if (LOWORD(lp) == WM_LBUTTONDBLCLK)
-            {
-                show_window(GetModuleHandleW(nullptr));
-                return 0;
-            }
+            PostQuitMessage(0);
+            return 0;
+        }
+        if (msg == taskbar_created && taskbar_created != 0)
+        {
+            add_icon(h);
+            return 0;
+        }
+        if (msg == WM_TIMER && (wp == state_timer || wp == blink_timer))
+        {
+            if (wp == state_timer) read_state();
+            else blink_icon();
+            return 0;
+        }
+        const UINT event = LOWORD(lp);
+        if (msg == tray_message && (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONDBLCLK))
+        {
+            show_window(GetModuleHandleW(nullptr));
+            return 0;
+        }
+        if (msg == tray_message && (event == WM_CONTEXTMENU || event == WM_RBUTTONUP))
+        {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, id_open, tr("open").c_str());
+            if (!icon.ready.empty())
+            {
+                std::wstring install = tr("install_update");
+                const size_t at = install.find(L"{v}");
+                if (at != std::wstring::npos) install.replace(at, 3, widen(icon.ready));
+                AppendMenuW(menu, MF_STRING, id_update, install.c_str());
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, id_quit, tr("quit").c_str());
             POINT p;
@@ -3051,6 +3552,14 @@ namespace
             DestroyMenu(menu);
             if (cmd == id_open) show_window(GetModuleHandleW(nullptr));
             else if (cmd == id_quit) PostQuitMessage(0);
+            else if (cmd == id_update)
+            {
+                // Through the elevated copy, which shows the request and sends it once confirmed.
+                json requests = json::array(), q = json::object();
+                q["type"] = "update_apply";
+                requests.push_back(q);
+                elevated(requests);
+            }
             return 0;
         }
         return DefWindowProcW(h, msg, wp, lp);
@@ -3099,7 +3608,10 @@ namespace
     const char* label_of(const std::string& type)
     {
         static const std::map<std::string, const char*> labels = {
-            {"policy", "save_policy"}, {"master_create", "create"}, {"master_accept", "accept"},
+            {"policy", "save_policy"}, {"master_create", "create"}, {"master_accept", "assign"},
+            {"master_exclude", "exclude"}, {"master_readmit", "readmit"}, {"master_pause", "pause"},
+            {"master_resume", "resume"}, {"master_become", "lead"}, {"master_pin", "follow"},
+            {"student_computer", "save_computer"}, {"update_apply", "apply_update"},
             {"master_key", "show_key"}, {"master_dissolve", "dissolve"}, {"master_export", "export"},
             {"master_purge", "purge"}, {"student_join", "join"}, {"student_leave", "leave"},
             {"inventory", "inventory"}, {"relay", "save"}, {"distillation_start", "generate"},
@@ -3145,6 +3657,19 @@ namespace
                 shown_values = q["master"];
             else if (type == "master_pin")
                 shown_values["master_fingerprint"] = q["fingerprint"].as_string();
+            else if (type == "master_accept" || type == "master_exclude" || type == "master_readmit")
+            {
+                const json& shown = q["display"];
+                shown_values["name"] = shown["name"].as_string();
+                shown_values["identity"] = shown["identity"].as_string();
+                if (type != "master_readmit")
+                    shown_values["key"] = q["key"].as_string();
+            }
+            else if (type == "student_computer")
+            {
+                shown_values["name"] = q["name"].as_string();
+                shown_values["available"] = q["available"].as_bool(true);
+            }
             else if (type == "relay")
             {
                 shown_values["url"] = q["settings"]["url"].as_string();
@@ -3175,8 +3700,6 @@ namespace
                 if (q.contains("data_folder"))
                     shown_values["data_folder"] = q["data_folder"];
             }
-            else if (type == "master_accept")
-                shown_values["key"] = q["key"].as_string();
             for (const auto& kv : shown_values.items())
                 summary += L"\r\n  " + widen(kv.first) + L": " +
                     widen(kv.second.is_string() ? kv.second.as_string() : kv.second.dump());
@@ -3223,6 +3746,7 @@ namespace
                 request["policy"] = policy;
                 q = request;
             }
+            q.erase("display");
             json reply;
             if (!ask_service(q, reply))
             {
@@ -3295,8 +3819,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     if (args.compare(0, 8, L"--admin ") == 0)
         return run_admin(args.substr(8));
     const bool open = args.find(L"--open") != std::wstring::npos;
+    // The version an update replaced (--updated <version>, digits and dots), which the new icon tells once.
+    std::string updated;
+    const size_t flag = args.find(L"--updated ");
+    if (flag != std::wstring::npos)
+    {
+        const std::wstring v = args.substr(flag + 10, args.find(L' ', flag + 10) - flag - 10);
+        if (!v.empty() && v.size() <= 32 && v.find_first_not_of(L"0123456789.") == std::wstring::npos)
+            updated = narrow(v);
+    }
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\AlbireoTrainingTray");
-    if (single == nullptr || GetLastError() == ERROR_ALREADY_EXISTS)
+    if (single != nullptr && GetLastError() == ERROR_ALREADY_EXISTS && args.find(L"--replace") != std::wstring::npos)
+    {
+        // The icon of the former program leaves its place: it ends at this message, and its mutex comes here.
+        const HWND running = FindWindowW(tray_class, nullptr);
+        if (running != nullptr)
+            PostMessageW(running, replace_message, 0, 0);
+        const DWORD taken = WaitForSingleObject(single, 15000);
+        if (taken != WAIT_OBJECT_0 && taken != WAIT_ABANDONED)
+        {
+            CloseHandle(single);
+            return 0;
+        }
+    }
+    else if (single == nullptr || GetLastError() == ERROR_ALREADY_EXISTS)
     {
         /*
             The icon is already at work in this session: it shows its window where this start asks for it,
@@ -3307,7 +3853,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
         if (single != nullptr) CloseHandle(single);
         for (int wait = 0; open && wait < 30; ++wait)
         {
-            const HWND running = FindWindowExW(HWND_MESSAGE, nullptr, tray_class, nullptr);
+            const HWND running = FindWindowW(tray_class, nullptr);
             if (running != nullptr)
             {
                 AllowSetForegroundWindow(ASFW_ANY);
@@ -3325,17 +3871,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     wc.hInstance = instance;
     wc.lpszClassName = tray_class;
     RegisterClassW(&wc);
-    HWND tray = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, nullptr);
-    NOTIFYICONDATAW icon = {};
-    icon.cbSize = sizeof(icon);
-    icon.hWnd = tray;
-    icon.uID = 1;
-    icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    icon.uCallbackMessage = tray_message;
-    icon.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_TRAY), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
-    wcscpy_s(icon.szTip, L"Albireo-Training");
-    Shell_NotifyIconW(NIM_ADD, &icon);
+    /*
+        A window that is never shown, at the top level so that the broadcast of TaskbarCreated reaches it when
+        Explorer starts again; the shell sends it to a process of a lower level of integrity as well.
+    */
+    HWND tray = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Albireo-Training", WS_OVERLAPPED, 0, 0, 0, 0,
+        nullptr, nullptr, instance, nullptr);
+    ChangeWindowMessageFilterEx(tray, taskbar_created, MSGFLT_ALLOW, nullptr);
+    icon.updated_from = updated;
+    add_icon(tray);
+    read_state();
+    SetTimer(tray, state_timer, state_ms, nullptr);
     std::thread a(agent);
     // The window opens from the loop of messages, which answers the service while it fills.
     if (open)
@@ -3351,7 +3897,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     }
     ending = true;
     a.join();
-    Shell_NotifyIconW(NIM_DELETE, &icon);
-    if (single) CloseHandle(single);
+    Shell_NotifyIconW(NIM_DELETE, &icon.nid);
+    if (single)
+    {
+        ReleaseMutex(single);
+        CloseHandle(single);
+    }
     return 0;
 }

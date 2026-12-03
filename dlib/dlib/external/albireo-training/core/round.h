@@ -528,6 +528,8 @@ namespace training
     {
         std::string key_id;                    // of the signing key of the subscription
         std::string sign_der, agree_der;
+        std::string identity;                  // the fingerprint of the durable identity of the computer
+        std::string name;                      // the name its administrator gives the computer
         long long memory_mb = 0, gpu_mb = 0;
         double tokens_per_second = 0;
         long long documents = 0, tokens = 0;   // what the student expects to use
@@ -538,6 +540,10 @@ namespace training
         long long memory_mb = 0, gpu_mb = 0;
         double tokens_per_second = 0;          // measured on the computer
         long long documents = 0, tokens = 0;   // sent rounded down to a power of two
+        // The durable identity of the computer, which signs the keys of the subscription, and the name its
+        // administrator gives the computer: its master knows which computer asks, whatever the key.
+        std::string identity_pem;
+        std::string name;
     };
 
     struct session_description
@@ -670,14 +676,43 @@ namespace training
         bool accept(const std::string& key_id);
         bool decline(const std::string& key_id);
 
-        // Removes a member: it receives an exclusion with the reason, the others a new epoch.
+        /*!
+            ensures
+                - Removes a member: it receives an exclusion with the reason, the others a new epoch.
+                - A member drawn for the round under way whose update has not arrived yet is asked to
+                  leave with what it computed: its update of the round is taken when it comes, and the
+                  member goes once heard, once it leaves, or when the next round opens.
+                - A key that only asked to join, or that waits for the next boundary, is turned away.
+        !*/
         bool exclude(const std::string& key_id, const std::string& reason = "excluded");
         size_t members() const { return members_.size(); }
+
+        /*!
+            ensures
+                - The computers whose requests this master turns away at once, by the fingerprint of their
+                  durable identity: the decision of its administrator holds across the keys and the
+                  sessions of such a computer, until it is lifted.
+        !*/
+        void bar(const std::string& identity) { barred_.insert(identity); }
+        void unbar(const std::string& identity) { barred_.erase(identity); }
+        const std::set<std::string>& barred() const { return barred_; }
+
+        /*!
+            ensures
+                - pause() lets the round under way end and opens no other one until resume(); the
+                  members keep their place and their data, and the days of a pause count in no stop
+                  condition but the days of the session. paused() tells it, and the checkpoint keeps it.
+        !*/
+        void pause();
+        void resume();
+        bool paused() const { return paused_; }
 
         // What a master knows of one of its members, for the window that lists its pool.
         struct member_state
         {
             std::string key_id;
+            std::string identity, name;  // of the computer, as its request gave them
+            bool leaving = false;        // asked to leave, its update of the round under way still awaited
             long long heard_at = 0;      // when it joined or last sent a message
             long long share = -1;        // its share of the data of the master, -1 for none
             int resyncs = 0;             // states sent again since its last update taken
@@ -764,6 +799,7 @@ namespace training
         struct member
         {
             std::string sign_der, agree_der;
+            std::string identity, name;        // of its computer, as its request gave them
             long long seq = 0;                 // of the last message read from it
             long long heard_at = 0;            // when it joined or last sent a message
             long long resynced_at = 0;         // when it last received the state of the session again
@@ -834,6 +870,14 @@ namespace training
         std::map<std::string, member> joining_;   // accepted, joining at the next boundary or extension
         std::set<std::string> resyncing_;         // members receiving the state at the next one
         std::set<std::string> removed_;           // keys excluded, declined or gone, never taken again
+        std::map<std::string, std::string> leaving_;   // members asked to leave with their update, and why
+        std::set<std::string> barred_;            // identities of the computers turned away
+        bool paused_ = false;                     // no round opens until the administrator resumes
+        long long paused_since_ = 0;              // when the pause began
+        // The members asked to leave whose update did not come go, before a round opens or extends.
+        void release_leaving();
+        // The requests kept and the keys joining are told the end of the session, with its reason.
+        void turn_away_waiting(const std::string& reason);
         subscription_rules rules_;
         std::vector<subscription_request> pending_;
         std::map<std::string, long long> pending_seq_;   // the sequence number of each request kept

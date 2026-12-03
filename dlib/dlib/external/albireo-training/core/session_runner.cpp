@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <random>
+#include <set>
 #include <utility>
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
@@ -295,6 +296,13 @@ namespace training
                     try
                     {
                         engine_->subscribe(session_.offer);
+                        // The private half of the identity of the computer stays no longer than the request it
+                        // signs; a runner started again takes it from the record of the host.
+                        volatile char* p = session_.offer.identity_pem.empty() ? nullptr :
+                            &session_.offer.identity_pem[0];
+                        for (size_t i = 0; i < session_.offer.identity_pem.size(); ++i)
+                            p[i] = 0;
+                        session_.offer.identity_pem.clear();
                     }
                     catch (const unavailable& e)
                     {
@@ -404,7 +412,9 @@ namespace training
                 d.type = o["type"].as_string();
                 d.key = o["key"].as_string();
                 d.reason = o["reason"].as_string();
-                if (d.type == "accept" || d.type == "decline" || d.type == "exclude" || d.type == "dissolve")
+                static const std::set<std::string> known = {"accept", "decline", "exclude", "bar", "unbar", "pause",
+                    "resume", "dissolve"};
+                if (known.count(d.type))
                     orders_.push_back(d);
             }
         }
@@ -497,6 +507,14 @@ namespace training
             engine_->decline(o.key);
         else if (o.type == "exclude")
             engine_->exclude(o.key, o.reason.empty() ? std::string("excluded") : o.reason);
+        else if (o.type == "bar")
+            engine_->bar(o.key);
+        else if (o.type == "unbar")
+            engine_->unbar(o.key);
+        else if (o.type == "pause")
+            engine_->pause();
+        else if (o.type == "resume")
+            engine_->resume();
         else if (o.type == "dissolve")
             engine_->dissolve(o.reason.empty() ? std::string("master_stopped") : o.reason);
     }
@@ -514,6 +532,26 @@ namespace training
     void master_runner::exclude(const std::string& key_id, const std::string& reason)
     {
         add(order{"exclude", key_id, reason});
+    }
+
+    void master_runner::bar(const std::string& identity)
+    {
+        add(order{"bar", identity, std::string()});
+    }
+
+    void master_runner::unbar(const std::string& identity)
+    {
+        add(order{"unbar", identity, std::string()});
+    }
+
+    void master_runner::pause()
+    {
+        add(order{"pause", std::string(), std::string()});
+    }
+
+    void master_runner::resume()
+    {
+        add(order{"resume", std::string(), std::string()});
     }
 
     void master_runner::dissolve(const std::string& reason)
@@ -588,6 +626,7 @@ namespace training
                 status_.members = engine_->members();
                 status_.pool = engine_->pool();
                 status_.pending = engine_->pending();
+                status_.paused = engine_->paused();
                 status_.last_rounds.assign(history.size() > 20 ? history.end() - 20 : history.begin(), history.end());
                 status_.digest = engine_->digest();
                 status_.queued = engine_->queued();

@@ -410,7 +410,7 @@ namespace
     {
         for (int wait = 0; wait < 50; ++wait)
         {
-            const HWND running = FindWindowExW(HWND_MESSAGE, nullptr, L"AlbireoTrainingTray", nullptr);
+            const HWND running = FindWindowW(L"AlbireoTrainingTray", nullptr);
             if (running == nullptr)
                 return;
             DWORD process = 0;

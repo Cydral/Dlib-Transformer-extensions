@@ -104,6 +104,16 @@ namespace training
     !*/
     std::string description_attestation(const std::string& session, const std::string& sign_der,
         const std::string& agree_der);
+
+    /*!
+        ensures
+            - Returns what the durable identity of a computer signs to bind the keys of one of its
+              subscriptions to itself: the session, then the signing and agreement keys of the
+              subscription. A master reads it in each request, so that what its administrator decided
+              for a computer holds for every key that computer subscribes with.
+    !*/
+    std::string subscription_attestation(const std::string& session, const std::string& sign_der,
+        const std::string& agree_der);
     envelope open_description(const std::string& stored, const std::string& session,
         const identity_state& identity);
 

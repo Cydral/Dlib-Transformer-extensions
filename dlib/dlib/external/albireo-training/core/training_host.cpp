@@ -349,6 +349,7 @@ namespace training
         held["acts"] = list;
         record_["identity"] = held;
         save_record();
+        ensure_computer();
         event(std::string("this computer follows the master ") + state.fingerprint +
             (state.revoked ? ", whose identity is revoked" : "") +
             (state.successions > 0 ? ", after " + std::to_string(state.successions) + " succession(s)" : ""));
@@ -361,6 +362,90 @@ namespace training
         wipe_secret(plain);
         if (!written)
             throw std::runtime_error("the record of the roles cannot be written");
+    }
+
+    namespace
+    {
+        // A name for the window of a master: at most 64 bytes of UTF-8, without control characters.
+        std::string computer_label(const std::string& given)
+        {
+            std::string out;
+            for (const char c : given)
+                if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7f)
+                    out += c;
+            if (out.size() > 64)
+            {
+                size_t end = 64;
+                while (end > 0 && (static_cast<unsigned char>(out[end]) & 0xC0) == 0x80)
+                    --end;
+                out.resize(end);
+            }
+            return clean_text(out, false) ? out : std::string();
+        }
+
+        bool is_fingerprint(const std::string& text)
+        {
+            return text.size() == 64 && text.find_first_not_of("0123456789abcdef") == std::string::npos;
+        }
+    }
+
+    void training_host::ensure_computer()
+    {
+        // The caller holds m_. Drawn once, its private half kept in the record alone: the master of this
+        // computer knows it by its fingerprint, whatever the keys of its subscriptions.
+        if (!record_["computer"]["private"].as_string().empty())
+            return;
+        const key_pair identity = key_pair::generate();
+        json c = json::object();
+        c["private"] = identity.private_pem();
+        c["fingerprint"] = fingerprint_of(identity.public_der());
+        c["name"] = computer_label(services_.computer_name ? services_.computer_name() : std::string());
+        c["available"] = true;
+        record_["computer"] = c;
+        save_record();
+    }
+
+    void training_host::set_computer(const std::string& name, bool available)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        const std::string label = computer_label(name);
+        if (label != name)
+            throw std::runtime_error("a name holds 64 bytes at most, without control characters");
+        ensure_computer();
+        record_["computer"]["name"] = label;
+        record_["computer"]["available"] = available;
+        save_record();
+        // A computer that takes part again looks for its session at once.
+        next_look_at_ = 0;
+        event(std::string("this computer is named \"") + label + "\" and " +
+            (available ? "takes part on its own in the sessions of its master" : "waits to be asked to join"));
+    }
+
+    void training_host::note_end(const std::string& session, const std::string& reason, bool left)
+    {
+        /*
+            The caller holds m_. Every end of a subscription is noted for the looks of this computer on its
+            own. A session that turned it away, or that it left on a failure that may pass (its training
+            failing, a checkpoint it could not read, a state it lost, a master silent), is looked at again
+            later, less and less often, so that a readmission by its master brings the computer back within
+            hours; it is given up after eight times. Every other end sets the session aside for good: the
+            administrator left it, the subscription spent its privacy budget or its days, the relay or the
+            worker refused it, or the session itself ended. Such a session is joined again on request only,
+            so that no look starts a new budget on the same documents.
+        */
+        static const std::set<std::string> passing = {"excluded", "abandoned", "restore_failed", "out_of_sync",
+            "lease_expired", "inactive"};
+        json& ends = record_["ends"];
+        if (!ends.is_object())
+            ends = json::object();
+        json& e = ends[session];
+        const long long count = e["count"].as_int(0) + 1;
+        e["count"] = count;
+        e["left"] = left || !passing.count(reason) || count >= 8;
+        e["until"] = services_.clock() + std::min<long long>(8 * 3600, 900LL << std::min<long long>(count - 1, 5));
+        while (ends.size() > 32)
+            ends.items().erase(ends.items().begin());
     }
 
     void training_host::load_record()
@@ -481,6 +566,15 @@ namespace training
             engine.swap(pending_master_);
         else
             engine = master_engine::restore(*r.relay, *master_store_);
+        // The computers its administrator turned away, as the record of this master holds them.
+        const json& students = record_["students"];
+        const std::set<std::string> barred = engine->barred();
+        for (const std::string& identity : barred)
+            if (!students[identity]["excluded"].as_bool(false))
+                engine->unbar(identity);
+        for (const auto& known : students.items())
+            if (known.second["excluded"].as_bool(false))
+                engine->bar(known.first);
         master_session ms;
         ms.seed = static_cast<unsigned long>(services_.clock());
         ms.poll_seconds = services_.master_poll_seconds;
@@ -838,8 +932,157 @@ namespace training
         check_running();
         if (!master_runner_)
             throw std::runtime_error("no session of a master runs here");
+        // The computer behind the key, as its request named it: turned away until its administrator readmits it.
+        const master_runner::status s = master_runner_->snapshot();
+        std::string identity;
+        for (const subscription_request& q : s.pending)
+            if (q.key_id == key_id)
+                identity = q.identity;
+        for (const master_engine::member_state& m : s.pool)
+            if (m.key_id == key_id)
+                identity = m.identity;
+        if (is_fingerprint(identity))
+        {
+            json& known = record_["students"][identity];
+            if (!known.contains("first"))
+                known["first"] = services_.clock();
+            for (const subscription_request& q : s.pending)
+                if (q.identity == identity)
+                    known["name"] = q.name;
+            known["last"] = services_.clock();
+            known["excluded"] = true;
+            save_record();
+            master_runner_->bar(identity);
+            event("master: computer " + identity.substr(0, 16) + " excluded; it comes back only when readmitted");
+        }
+        else
+            event("master: key " + key_id + " excluded");
         master_runner_->exclude(key_id);
-        event("master: member " + key_id + " excluded");
+    }
+
+    void training_host::readmit(const std::string& identity)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!is_fingerprint(identity) || !record_["students"].contains(identity))
+            throw std::runtime_error("this master knows no computer of that fingerprint");
+        record_["students"][identity]["excluded"] = false;
+        save_record();
+        if (master_runner_)
+            master_runner_->unbar(identity);
+        event("master: computer " + identity.substr(0, 16) + " readmitted; its next request reaches the window");
+    }
+
+    void training_host::pause_master()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!master_runner_)
+            throw std::runtime_error("no session of a master runs here");
+        master_runner_->pause();
+        event("master: the session pauses after the round under way; its members keep their place");
+    }
+
+    void training_host::resume_master()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!master_runner_)
+            throw std::runtime_error("no session of a master runs here");
+        master_runner_->resume();
+        event("master: the session resumes its rounds");
+    }
+
+    void training_host::track_students(const master_runner::status& s)
+    {
+        /*
+            The caller holds m_. Every computer the session heard of, by the fingerprint of its identity,
+            with the name it gives and when it was last heard: the window of the master lists them across
+            its sessions, and the decision to turn one away stays here. The record is written when a
+            computer appears or changes its name, and at most once an hour for the rest.
+        */
+        bool changed = false;
+        const long long now = services_.clock();
+        // The computers its administrator assigned: a request alone, which anyone holding the published
+        // fingerprint may send, enters no record. A computer excluded is recorded by exclude().
+        const auto seen = [&](const std::string& identity, const std::string& name) {
+            if (!is_fingerprint(identity))
+                return;
+            json& known = record_["students"][identity];
+            if (!known.contains("first"))
+            {
+                known["first"] = now;
+                known["excluded"] = false;
+                changed = true;
+            }
+            if (!known["assigned"].as_bool(false))
+            {
+                known["assigned"] = true;
+                changed = true;
+            }
+            if (known["name"].as_string() != name)
+            {
+                known["name"] = name;
+                changed = true;
+            }
+            // When it was last heard of, to the hour.
+            if (now - known["last"].as_int(0) >= 3600)
+            {
+                known["last"] = now;
+                changed = true;
+            }
+        };
+        for (const master_engine::member_state& m : s.pool)
+            seen(m.identity, m.name);
+        // Within a bound, the computer assigned and silent the longest goes first; an excluded one stays.
+        json& known = record_["students"];
+        while (known.size() > 10000)
+        {
+            auto oldest = known.items().end();
+            for (auto it = known.items().begin(); it != known.items().end(); ++it)
+                if (!it->second["excluded"].as_bool(false) && (oldest == known.items().end() ||
+                        it->second["last"].as_int(0) < oldest->second["last"].as_int(0)))
+                    oldest = it;
+            if (oldest == known.items().end())
+                break;
+            known.items().erase(oldest);
+            changed = true;
+        }
+        if (changed)
+            save_record();
+    }
+
+    void training_host::look_for_session()
+    {
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (stopped_ || finishing_ || record_.contains("student") || is_master() ||
+                    record_["identity"]["fingerprint"].as_string().empty() ||
+                    !record_["computer"]["available"].as_bool(true) || services_.clock() < next_look_at_ ||
+                    !services_.worker)
+                return;
+            next_look_at_ = services_.clock() + services_.availability_seconds;
+        }
+        student_request req;
+        req.automatic = true;
+        std::string found;
+        bool joined = false;
+        try
+        {
+            found = "asked to join " + join_session(req)["session"].as_string();
+            joined = true;
+        }
+        catch (const std::exception& e)
+        {
+            found = e.what();
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (joined && found != last_look_)
+            event("student: " + found + "; its master assigns it");
+        // Nothing to join: the next look waits three times as long, so that idle followers spare the relay.
+        if (!joined)
+            next_look_at_ = services_.clock() + 3 * services_.availability_seconds;
+        last_look_ = found;
     }
 
     void training_host::dissolve()
@@ -1022,6 +1265,10 @@ namespace training
         ss.offer.memory_mb = s["memory_mb"].as_int(0);
         ss.offer.gpu_mb = s["gpu_mb"].as_int(0);
         ss.offer.tokens_per_second = s["tokens_per_second"].as_double(0);
+        // The durable identity of this computer signs the keys of the subscription, under the name its master sees.
+        ensure_computer();
+        ss.offer.identity_pem = record_["computer"]["private"].as_string();
+        ss.offer.name = record_["computer"]["name"].as_string();
         ss.seed = static_cast<unsigned long>(services_.clock());
         ss.poll_seconds = services_.student_poll_seconds;
         ss.retry_seconds = services_.retry_seconds;
@@ -1121,12 +1368,16 @@ namespace training
     json training_host::join_session(const student_request& req)
     {
         installation* r = nullptr;
+        json ends = json::object();
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
             check_running();
             if (record_.contains("student"))
                 throw std::runtime_error("this computer is subscribed to a session already");
+            ensure_computer();
             r = &role("student");
+            if (req.automatic && record_["ends"].is_object())
+                ends = record_["ends"];
         }
         /*
             The sessions of the master this computer pinned, under the lookup its fingerprint derives,
@@ -1141,14 +1392,26 @@ namespace training
         const std::vector<session_entry> entries = r->relay->with_registration([&] {
             return r->relay->http().directory(keys.lookup_id);
         });
-        // The session named, or the last one its master opened.
+        // The session named, or the last one its master opened; a look of the computer on its own leaves aside
+        // a session that turned it away lately and one its administrator left.
         const session_entry* found = nullptr;
+        bool set_aside = false;
         for (const session_entry& e : entries)
-            if (e.state == "open" &&
-                    (req.session.empty() ? (!found || e.created > found->created) : e.session == req.session))
+        {
+            if (e.state != "open" || (!req.session.empty() && e.session != req.session))
+                continue;
+            if (ends.contains(e.session) && (ends[e.session]["left"].as_bool(false) ||
+                    services_.clock() < ends[e.session]["until"].as_int(0)))
+            {
+                set_aside = true;
+                continue;
+            }
+            if (req.session.empty() ? (!found || e.created > found->created) : true)
                 found = &e;
+        }
         if (!found)
-            throw std::runtime_error(req.session.empty() ? "the master of this infrastructure has no open session"
+            throw std::runtime_error(set_aside ? "the session of the master of this infrastructure has turned this "
+                "computer away for now" : req.session.empty() ? "the master of this infrastructure has no open session"
                 : "the directory lists no such open session");
         const envelope desc = open_description(found->description, found->session, identity);
         const std::string architecture = desc.body["architecture"]["id"].as_string();
@@ -1204,6 +1467,10 @@ namespace training
         check_running();
         if (record_.contains("student"))
             throw std::runtime_error("this computer is subscribed to a session already");
+        // A look on its own that the administrator overtook meanwhile subscribes nothing.
+        if (req.automatic && (!record_["computer"]["available"].as_bool(true) || is_master() ||
+                record_["identity"]["fingerprint"].as_string() != identity.fingerprint))
+            throw std::runtime_error("this computer no longer takes part on its own in the sessions of this master");
         s["policy"] = local.to_json();
         record_["student"] = s;
         save_record();
@@ -1268,6 +1535,7 @@ namespace training
         std::shared_ptr<student_corpus> corpus;
         std::unique_ptr<workspace_checkpoint_store> store;
         std::string session, reason;
+        bool left = false;
         json last = json::object();
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
@@ -1297,6 +1565,7 @@ namespace training
             }
             reason = s["ended"].as_string();
             session = s["session"].as_string();
+            left = s.contains("leaving");
             // What the window keeps of the subscription once it is purged: how it ended and the state it reached.
             last["session"] = session;
             last["title"] = s["title"].as_string();
@@ -1347,6 +1616,7 @@ namespace training
             return false;
         record_["last_student"] = last;
         record_.erase("student");
+        note_end(session, reason, left);
         save_record();
         event("student: session " + session + " ended (" + reason + ") and purged");
         return true;
@@ -1472,6 +1742,12 @@ namespace training
     void training_host::tick()
     {
         finish_student();
+        look_for_session();
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (master_runner_ && !stopped_)
+                track_students(master_runner_->snapshot());
+        }
         {
             // A subscription whose start failed, or whose checkpoint could not be read for a while, starts again.
             std::lock_guard<std::recursive_mutex> lock(m_);
@@ -1528,7 +1804,45 @@ namespace training
             if (state.revoked && !state.reason.empty())
                 role_held["reason"] = state.reason;
         }
+        // The computer as its master sees it, and what its last look for the session of its master found.
+        if (!record_["computer"]["fingerprint"].as_string().empty())
+        {
+            json computer = json::object();
+            computer["fingerprint"] = record_["computer"]["fingerprint"].as_string();
+            computer["name"] = record_["computer"]["name"].as_string();
+            computer["available"] = record_["computer"]["available"].as_bool(true);
+            if (!last_look_.empty())
+                computer["look"] = last_look_;
+            role_held["computer"] = computer;
+        }
         out["role"] = role_held;
+        // The computers this master assigned or excluded, 500 at most, those excluded first.
+        if (role_held["master"].as_bool(false))
+        {
+            json students = json::array();
+            std::vector<const std::pair<std::string, json>*> shown;
+            for (const auto& known : record_["students"].items())
+                if (known.second["excluded"].as_bool(false))
+                    shown.push_back(&known);
+            for (const auto& known : record_["students"].items())
+                if (!known.second["excluded"].as_bool(false) && shown.size() < 500)
+                    shown.push_back(&known);
+            for (const auto* entry : shown)
+            {
+                const auto& known = *entry;
+                if (students.size() >= 500)
+                    break;
+                json one = json::object();
+                one["identity"] = known.first;
+                one["name"] = known.second["name"].as_string();
+                one["first"] = known.second["first"].as_int(0);
+                one["last"] = known.second["last"].as_int(0);
+                one["excluded"] = known.second["excluded"].as_bool(false);
+                one["assigned"] = known.second["assigned"].as_bool(false);
+                students.push_back(one);
+            }
+            out["students"] = students;
+        }
         json installations = json::object();
         for (const char* name : {"master", "student"})
         {
@@ -1573,16 +1887,25 @@ namespace training
                 o["orders"] = static_cast<long long>(s.orders);
                 o["digest"] = s.digest;
                 o["last_error"] = s.last_error;
+                o["paused"] = s.paused;
                 /*
-                    The pool of the session: a line per member and per member joining, named by its key
-                    alone, with what the round under way has heard of it. The window lists them and asks
-                    for the revocation of one of them.
+                    The pool of the session: a line per member and per member joining, with its computer and
+                    what the round under way has heard of it. The window lists them and asks for the exclusion
+                    of one of them.
                 */
+                // A line per member and per request, 200 of each at most, which the counts complete.
+                o["pool_count"] = static_cast<long long>(s.pool.size());
+                o["pending_count"] = static_cast<long long>(s.pending.size());
                 json pool = json::array();
                 for (const master_engine::member_state& m : s.pool)
                 {
+                    if (pool.size() >= 200)
+                        break;
                     json one = json::object();
                     one["key"] = m.key_id;
+                    one["identity"] = m.identity;
+                    one["name"] = m.name;
+                    one["leaving"] = m.leaving;
                     one["heard_at"] = m.heard_at;
                     one["share"] = m.share;
                     one["resyncs"] = static_cast<long long>(m.resyncs);
@@ -1595,9 +1918,14 @@ namespace training
                 json pending = json::array();
                 for (const subscription_request& q : s.pending)
                 {
+                    if (pending.size() >= 200)
+                        break;
                     json p = json::object();
                     p["key"] = q.key_id;
+                    p["identity"] = q.identity;
+                    p["name"] = q.name;
                     p["memory_mb"] = q.memory_mb;
+                    p["gpu_mb"] = q.gpu_mb;
                     p["tokens_per_second"] = q.tokens_per_second;
                     pending.push_back(p);
                 }

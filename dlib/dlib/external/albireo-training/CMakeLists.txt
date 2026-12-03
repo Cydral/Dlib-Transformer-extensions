@@ -223,7 +223,8 @@ if (WIN32)
    add_library(training_windows STATIC windows/confine.cpp windows/sensors.cpp)
    target_link_libraries(training_windows PUBLIC training_core fwpuclnt wtsapi32 userenv pdh ole32 advapi32)
    target_compile_options(training_windows PRIVATE ${TRAINING_WARNINGS})
-   add_executable(albireo-training-service host/service.cpp ${TRAINING_ALBIREO_DIR}/windows/service_client.cpp)
+   add_executable(albireo-training-service host/service.cpp host/updater.cpp
+      ${TRAINING_ALBIREO_DIR}/windows/service_client.cpp)
    target_link_libraries(albireo-training-service PRIVATE training_net training_programs training_windows
       dlib::httplib crypt32)
    set(TRAINING_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})

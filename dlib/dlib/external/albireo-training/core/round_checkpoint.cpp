@@ -95,8 +95,10 @@ namespace training
 
         const std::string record_magic = "albireo-training checkpoint";
         // Version 3 adds the data of the master, version 4 the tokenizer of the session, version 5 the
-        // clipping norm that follows the updates; a record of an earlier version is read without them.
-        const int record_version = 7;
+        // clipping norm that follows the updates, version 8 the computers of the members and of the
+        // requests, the departures awaited, the computers turned away and the pause; a record of an
+        // earlier version is read without them.
+        const int record_version = 8;
 
         // The values of a record, written and read in the same order.
         // Unqualified, so that the serializations a class of dlib declares as its friends are found.
@@ -588,6 +590,22 @@ namespace training
             put(out, a.tokenizer_object_id);
             put_json(out, a.tokenizer_manifest);
         }
+        // The computers of the members, of those joining and of the requests, in the order written above.
+        for (const auto* group : {&members_, &joining_})
+            for (const auto& m : *group)
+            {
+                put(out, m.second.identity);
+                put(out, m.second.name);
+            }
+        for (const subscription_request& q : pending_)
+        {
+            put(out, q.identity);
+            put(out, q.name);
+        }
+        put(out, leaving_);
+        put(out, barred_);
+        put(out, paused_);
+        put(out, paused_since_);
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -785,6 +803,27 @@ namespace training
                     a.tokenizer_object_id = get<std::string>(in);
                     a.tokenizer_manifest = get_json(in);
                 }
+            }
+            if (version >= 8)
+            {
+                for (auto* group : {&e->members_, &e->joining_})
+                    for (auto& m : *group)
+                    {
+                        m.second.identity = get<std::string>(in);
+                        m.second.name = get<std::string>(in);
+                    }
+                for (subscription_request& q : e->pending_)
+                {
+                    q.identity = get<std::string>(in);
+                    q.name = get<std::string>(in);
+                }
+                read_into(in, e->leaving_);
+                read_into(in, e->barred_);
+                e->paused_ = get<bool>(in);
+                e->paused_since_ = get<long long>(in);
+                for (const auto& l : e->leaving_)
+                    if (!e->members_.count(l.first))
+                        throw schema_error("checkpoint: a departure of no member");
             }
             e->outbox_.load(in, store);
             end_record(in);

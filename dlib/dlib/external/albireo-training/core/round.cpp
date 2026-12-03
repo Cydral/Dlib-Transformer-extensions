@@ -1187,6 +1187,8 @@ namespace training
             member m;
             m.sign_der = pending_[i].sign_der;
             m.agree_der = pending_[i].agree_der;
+            m.identity = pending_[i].identity;
+            m.name = pending_[i].name;
             m.seq = pending_seq_[key_id];
             assign_share(m);
             joining_[key_id] = m;
@@ -1221,8 +1223,8 @@ namespace training
 
     /*
         The pool of a master: the members of its session and those it has accepted, oldest first, with
-        what the round under way has heard of each. The window lists them and asks the master to revoke
-        one of them; nothing of a member but its key leaves this computer.
+        what the round under way has heard of each and the computer its request named. The window lists
+        them and asks the master to exclude one of them; none of this leaves this computer.
     */
     std::vector<master_engine::member_state> master_engine::pool() const
     {
@@ -1232,6 +1234,9 @@ namespace training
         {
             member_state m;
             m.key_id = entry.first;
+            m.identity = entry.second.identity;
+            m.name = entry.second.name;
+            m.leaving = leaving_.count(entry.first) != 0;
             m.heard_at = entry.second.heard_at;
             m.share = entry.second.share;
             m.resyncs = entry.second.resyncs;
@@ -1243,6 +1248,8 @@ namespace training
         {
             member_state m;
             m.key_id = entry.first;
+            m.identity = entry.second.identity;
+            m.name = entry.second.name;
             m.heard_at = entry.second.heard_at;
             m.share = entry.second.share;
             m.joining = true;
@@ -1272,8 +1279,32 @@ namespace training
             flush_quietly();
             return true;
         }
-        if (!members_.count(key_id))
+        for (const subscription_request& q : pending_)
+            if (q.key_id == key_id)
+                return decline(key_id);
+        const auto m = members_.find(key_id);
+        if (m == members_.end())
             return false;
+        if (phase_ == phase::updates && selected_.count(key_id) && !heard_.count(key_id))
+        {
+            /*
+                Drawn for the round under way, its update not arrived yet: the member is asked to leave with
+                what it computed, so that its update of the round is consolidated with the others, and it goes
+                once heard, once it leaves, or when the round opens again or extends. The other members keep
+                the epoch until it goes, the member holding the content key of the round it is computing.
+            */
+            if (!leaving_.count(key_id))
+            {
+                json body = json::object();
+                body["student"] = key_id;
+                body["reason"] = reason;
+                body["results"] = true;
+                send_to(key_id, m->second.agree_der, "exclusion", body);
+                leaving_[key_id] = reason;
+                flush_quietly();
+            }
+            return true;
+        }
         remove_member(key_id, reason, true);
         flush_quietly();
         return true;
@@ -1293,6 +1324,7 @@ namespace training
             send_to(id, it->second.agree_der, "exclusion", body);
         }
         members_.erase(it);
+        leaving_.erase(id);
         lowest_loss_.erase(id);
         removed_.insert(id);
         outbox_.leave(id);
@@ -1632,37 +1664,104 @@ namespace training
         r.key_id = id;
         r.sign_der = der;
         r.agree_der = base64_decode(e.body["agree"].as_string());
+        {
+            // The computer behind the request, which signs its keys: what the administrator decided for that
+            // computer holds whatever key it subscribes with.
+            const std::string identity_der = base64_decode(e.body["identity"]["key"].as_string());
+            if (!verify(identity_der, subscription_attestation(session_, der, r.agree_der),
+                    base64_decode(e.body["identity"]["signature"].as_string())))
+                throw schema_error("request of subscription whose identity does not sign its keys");
+            r.identity = fingerprint_of(identity_der);
+            r.name = e.body["identity"]["name"].as_string();
+        }
+        // A key the master answers at once, with the reason it goes: the end of the session, a computer its
+        // administrator turned away, or a request the session cannot take.
+        const auto turn_away = [&](const std::string& reason) {
+            json body = json::object();
+            body["student"] = id;
+            body["reason"] = reason;
+            send_to(id, r.agree_der, "exclusion", body);
+            outbox_.leave(id);
+            removed_.insert(id);
+        };
+        if (phase_ == phase::done)
+        {
+            turn_away(end_reason_.empty() ? std::string("master_stopped") : end_reason_);
+            return;
+        }
+        if (barred_.count(r.identity))
+        {
+            // Without a word in the window: the decision of the administrator stands until it readmits it.
+            turn_away("excluded");
+            return;
+        }
         r.memory_mb = e.body["hardware"]["memory_mb"].as_int();
         r.gpu_mb = e.body["hardware"]["gpu_mb"].as_int();
         r.tokens_per_second = e.body["hardware"]["tokens_per_second"].as_double();
         r.documents = e.body["volumes"]["documents"].as_int();
         r.tokens = e.body["volumes"]["tokens"].as_int();
+        // The place this computer holds already, by another key: the request takes it once it is taken.
+        std::string former_pending, former_member, former_joining;
+        for (const subscription_request& q : pending_)
+            if (q.identity == r.identity)
+                former_pending = q.key_id;
+        for (const auto& m : members_)
+            if (m.second.identity == r.identity)
+                former_member = m.first;
+        for (const auto& j : joining_)
+            if (j.second.identity == r.identity)
+                former_joining = j.first;
         const bool fits = r.memory_mb >= rules_.min_memory_mb && r.tokens_per_second >= rules_.min_tokens_per_second &&
             (!rules_.gpu || r.gpu_mb > 0);
-        const bool room = members_.size() + joining_.size() < rules_.max_students;
-        if (!fits || !room)
+        const size_t taken = members_.size() + joining_.size() - (former_member.empty() ? 0 : 1) -
+            (former_joining.empty() ? 0 : 1);
+        if (!fits || taken >= rules_.max_students)
         {
-            json body = json::object();
-            body["student"] = id;
-            body["reason"] = "excluded";
-            send_to(id, r.agree_der, "exclusion", body);
-            outbox_.leave(id);
-            removed_.insert(id);
+            turn_away("excluded");
             throw schema_error(fits ? "request of subscription beyond the size of the cohort"
                                     : "request of subscription below the requirements of the session");
+        }
+        if (!rules_.automatic && former_pending.empty() && pending_.size() >= rules_.max_pending)
+            throw schema_error("request of subscription beyond the requests kept");
+        /*
+            One place per computer: a computer that subscribes again, its former key lost with its
+            checkpoint, takes the place of that key, which is told so and leaves the relay.
+        */
+        const auto tell_former = [&](const std::string& former, const std::string& agree_der) {
+            json body = json::object();
+            body["student"] = former;
+            body["reason"] = "student_left";
+            send_to(former, agree_der, "exclusion", body);
+            outbox_.leave(former);
+            removed_.insert(former);
+        };
+        for (size_t i = 0; i < pending_.size(); ++i)
+            if (pending_[i].key_id == former_pending)
+            {
+                tell_former(former_pending, pending_[i].agree_der);
+                pending_seq_.erase(former_pending);
+                pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        if (!former_member.empty())
+            remove_member(former_member, "student_left", true);
+        if (!former_joining.empty())
+        {
+            tell_former(former_joining, joining_[former_joining].agree_der);
+            joining_.erase(former_joining);
         }
         if (rules_.automatic)
         {
             member m;
             m.sign_der = der;
             m.agree_der = r.agree_der;
+            m.identity = r.identity;
+            m.name = r.name;
             m.seq = e.seq;
             assign_share(m);
             joining_[id] = m;
             return;
         }
-        if (pending_.size() >= rules_.max_pending)
-            throw schema_error("request of subscription beyond the requests kept");
         pending_.push_back(r);
         pending_seq_[id] = e.seq;
     }
@@ -1703,7 +1802,16 @@ namespace training
                 if (e.type == "update" || e.type == "evaluation")
                     inbox_.push_back(std::make_pair(m->first, e));
                 else if (e.type == "unsubscribe")
-                    remove_member(m->first, std::string(), false);
+                {
+                    // An update of this member that waits to be read goes first: the member leaves after it.
+                    bool update_waiting = false;
+                    for (const auto& item : inbox_)
+                        update_waiting = update_waiting || (item.first == m->first && item.second.type == "update");
+                    if (update_waiting)
+                        inbox_.push_back(std::make_pair(m->first, e));
+                    else
+                        remove_member(m->first, std::string(), false);
+                }
                 else if (e.type == "resync")
                     resync(m->first);
                 else if (e.type != "report" && e.type != "subscribe")
@@ -1736,6 +1844,7 @@ namespace training
         json body = json::object();
         body["reason"] = reason;
         publish("dissolve", body);
+        turn_away_waiting(reason);
         end_reason_ = reason;
         phase_ = phase::done;
         flush_quietly();
@@ -1795,9 +1904,12 @@ namespace training
             case phase::train:
             {
                 const bool moved = read_inbox();
-                // What members sent for a round already decided.
+                // What members sent for a round already decided; a member that left after it goes.
                 for (const auto& item : inbox_)
-                    discard(item.first, item.second);
+                    if (item.second.type == "unsubscribe")
+                        remove_member(item.first, std::string(), false);
+                    else
+                        discard(item.first, item.second);
                 inbox_.clear();
                 // A member silent for the lease of the master is removed; a member that joins is heard.
                 std::vector<std::string> silent;
@@ -1806,7 +1918,13 @@ namespace training
                         silent.push_back(m.first);
                 for (const std::string& id : silent)
                     remove_member(id, "inactive", true);
+                // The members asked to leave whose update did not come with their round go before the next one.
+                release_leaving();
                 join_members();
+                // A session its administrator paused opens no round and ends on none of its conditions; its
+                // members keep their place, and the conditions apply again from its resumption.
+                if (paused_)
+                    return moved;
                 // The conditions that end the session.
                 const std::string why = stop_reason(now);
                 if (!why.empty())
@@ -1852,7 +1970,10 @@ namespace training
             {
                 const bool moved = read_inbox();
                 for (const auto& item : inbox_)
-                    discard(item.first, item.second);
+                    if (item.second.type == "unsubscribe")
+                        remove_member(item.first, std::string(), false);
+                    else
+                        discard(item.first, item.second);
                 inbox_.clear();
                 return moved;
             }
@@ -1891,8 +2012,67 @@ namespace training
         json body = json::object();
         body["reason"] = reason;
         publish("close", body);
+        turn_away_waiting(reason);
         end_reason_ = reason;
         phase_ = phase::done;
+    }
+
+    void master_engine::turn_away_waiting(const std::string& reason)
+    {
+        // A key that holds no content key reads only its own box: the end of the session reaches it there.
+        const auto tell = [&](const std::string& id, const std::string& agree_der) {
+            json body = json::object();
+            body["student"] = id;
+            body["reason"] = reason;
+            send_to(id, agree_der, "exclusion", body);
+            outbox_.leave(id);
+            removed_.insert(id);
+        };
+        for (const subscription_request& q : pending_)
+            tell(q.key_id, q.agree_der);
+        for (const auto& j : joining_)
+            tell(j.first, j.second.agree_der);
+        pending_.clear();
+        pending_seq_.clear();
+        joining_.clear();
+    }
+
+    void master_engine::release_leaving()
+    {
+        while (!leaving_.empty())
+        {
+            const std::string id = leaving_.begin()->first, reason = leaving_.begin()->second;
+            remove_member(id, reason, false);
+            leaving_.erase(id);
+        }
+    }
+
+    void master_engine::pause()
+    {
+        if (paused_)
+            return;
+        paused_ = true;
+        paused_since_ = now_;
+    }
+
+    void master_engine::resume()
+    {
+        if (!paused_)
+            return;
+        /*
+            The days of the pause count in no condition that measures how long the session went without
+            rounds: the last update taken moves by the length of the pause, and a quorum lost during the
+            pause counts from now.
+        */
+        const long long length = std::max<long long>(0, now_ - paused_since_);
+        if (last_taken_at_ > 0)
+            last_taken_at_ += length;
+        if (below_quorum_since_ > paused_since_)
+            below_quorum_since_ = now_;
+        else if (below_quorum_since_ > 0)
+            below_quorum_since_ += length;
+        paused_ = false;
+        paused_since_ = 0;
     }
 
     void master_engine::resync(const std::string& id)
@@ -1933,6 +2113,11 @@ namespace training
                 }
                 if (e.type == "evaluation")
                     continue;   // of an earlier round
+                if (e.type == "unsubscribe")
+                {
+                    remove_member(id, std::string(), false);
+                    continue;   // after its update, read before
+                }
                 if (e.type != "update")
                     throw schema_error("unexpected " + e.type);
                 if (e.body["round"].as_int() != round_ || e.body["digest"].as_string() != digest_hex(state_))
@@ -2028,6 +2213,13 @@ namespace training
                             lowest_loss_[id] = loss;
                     }
                 }
+                // A member asked to leave with its update goes once the update is taken.
+                const auto leaving = leaving_.find(id);
+                if (leaving != leaving_.end())
+                {
+                    const std::string why = leaving->second;
+                    remove_member(id, why, false);
+                }
             }
             catch (const unavailable& ex)
             {
@@ -2070,6 +2262,8 @@ namespace training
                 end_session(why);
                 return true;
             }
+            // A member asked to leave whose update did not come goes before the cohort is drawn again.
+            release_leaving();
             join_members();
             // The cohort is drawn within the room of the relay, or else within its other bounds and the size of the
             // cohort the round published, min_students at least. With fewer members than min_students for any
@@ -2232,6 +2426,11 @@ namespace training
                 {
                     discard(id, e);
                     continue;   // left since
+                }
+                if (e.type == "unsubscribe")
+                {
+                    remove_member(id, std::string(), false);
+                    continue;
                 }
                 if (e.type != "evaluation" || e.body["round"].as_int() != round_)
                 {
@@ -2514,6 +2713,18 @@ namespace training
         json body = json::object();
         body["sign"] = base64_encode(sign_.public_der());
         body["agree"] = base64_encode(agree_.public_der());
+        {
+            // The durable identity of the computer signs the keys of this subscription; an engine given none
+            // draws one for this subscription alone, which its master then knows only for it.
+            const key_pair identity = offer.identity_pem.empty() ? key_pair::generate() :
+                key_pair::from_private_pem(offer.identity_pem);
+            json named = json::object();
+            named["key"] = base64_encode(identity.public_der());
+            named["signature"] = base64_encode(identity.sign(subscription_attestation(session_, sign_.public_der(),
+                agree_.public_der())));
+            named["name"] = offer.name.substr(0, 64);
+            body["identity"] = named;
+        }
         json hardware = json::object();
         hardware["memory_mb"] = offer.memory_mb;
         hardware["gpu_mb"] = offer.gpu_mb;
@@ -2658,6 +2869,10 @@ namespace training
                 {
                     if (e.body["student"].as_string() != sign_.key_id())
                         throw schema_error("exclusion of another student");
+                    // Asked to leave with what it computed: its update of the round, sent before, reaches the
+                    // master ahead of the unsubscription, which the master reads after it.
+                    if (e.body["results"].as_bool(false))
+                        unsubscribe(e.body["reason"].as_string());
                     stopped_ = true;
                     end_reason_ = e.body["reason"].as_string();
                     return true;

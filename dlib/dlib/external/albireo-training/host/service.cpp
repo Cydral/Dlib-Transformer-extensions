@@ -16,11 +16,13 @@
         \\.\pipe\albireo-training         the window reads the state ("status"); an elevated
                                           administrator changes the settings ("enable",
                                           "resources", "relay", "policy"), runs the checks
-                                          ("selftest"), leads the roles ("master_create",
+                                          ("selftest"), checks and installs the updates
+                                          ("update_check", "update_apply"), leads the roles ("master_create",
                                           "master_accept", "master_decline", "master_exclude",
+                                          "master_readmit", "master_pause", "master_resume",
                                           "master_dissolve", "master_export", "master_purge",
                                           "master_key", "master_become", "master_pin",
-                                          "student_join", "student_leave",
+                                          "student_join", "student_leave", "student_computer",
                                           "inventory"), generates the dialogues of a distillation
                                           ("distillation_start", "distillation_stop",
                                           "distillation_clear") or purges before an uninstallation
@@ -105,6 +107,7 @@ int main()
 #include "../core/model.h"
 #include "../core/protection.h"
 #include "../core/pseudonymize.h"
+#include "updater.h"
 #include "../core/schema.h"
 #include "../core/training_host.h"
 #include "../core/workspace.h"
@@ -395,6 +398,8 @@ namespace
         std::atomic<bool> roles_parked_{false};    // the loop of the roles left them, its inventory ended
         std::atomic<bool> uninstall_busy_{false};  // an uninstallation runs: one at a time
         std::atomic<bool> service_stops_{false};   // run() is ending: nothing takes requests again
+        // The updates of the component, read from its feed two minutes after the start and every six hours.
+        std::unique_ptr<training_updater> updater_;
         // The job of the collector of the inventory under way, which a stop of the roles ends: a reading that the
         // volume of a document holds back then fails at once.
         std::mutex collector_m_;
@@ -1487,6 +1492,13 @@ namespace
             return std::unique_ptr<http_relay>(new http_relay(url, token));
         };
         hs.clock = [] { return static_cast<long long>(now_unix()); };
+        // The name Windows gives this computer, which its master sees until its administrator names it otherwise.
+        hs.computer_name = [] {
+            wchar_t name[256];
+            DWORD size = 256;
+            return GetComputerNameExW(ComputerNameDnsHostname, name, &size) ? narrow(std::wstring(name, size)) :
+                std::string();
+        };
         hs.initial_model = [](const std::string& id, unsigned long seed, dlib::parameter_layout& layout,
             std::vector<float>& parameters) {
             // The network of the architecture drawn from the seed, built on a corpus of its own just long enough.
@@ -2243,6 +2255,30 @@ namespace
             else h->exclude(key);
             reply["ok"] = true;
         }
+        else if (type == "master_readmit")
+        {
+            // The computer of that identity, which an exclusion turned away, reaches the window again.
+            const std::string identity = o.hex("identity", 32);
+            o.done();
+            h->readmit(identity);
+            reply["ok"] = true;
+        }
+        else if (type == "master_pause" || type == "master_resume")
+        {
+            o.done();
+            if (type == "master_pause") h->pause_master();
+            else h->resume_master();
+            reply["ok"] = true;
+        }
+        else if (type == "student_computer")
+        {
+            // The name of this computer for its master, and whether it takes part on its own.
+            const std::string name = o.text("name", 64);
+            const bool available = o.boolean("available");
+            o.done();
+            h->set_computer(name, available);
+            reply["ok"] = true;
+        }
         else if (type == "master_dissolve")
         {
             o.done();
@@ -2339,6 +2375,15 @@ namespace
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         log_file::instance().open(join_path(folder_, "service.log"));
         log_info(std::string("Albireo-Training ") + ALBIREO_TRAINING_VERSION + " starts");
+        // The version of the Albireo of this computer, which an update may need, from its entry of the installed
+        // programs.
+        updater_.reset(new training_updater(ALBIREO_TRAINING_DISTRIBUTION_URL, join_path(folder_, "updates"), [] {
+            wchar_t v[64] = {};
+            DWORD bytes = sizeof(v);
+            return RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Albireo",
+                L"DisplayVersion", RRF_RT_REG_SZ, nullptr, v, &bytes) == ERROR_SUCCESS ? narrow(v) : std::string();
+        }));
+        auto next_update_check = std::chrono::steady_clock::now() + std::chrono::minutes(2);
         std::string error;
         job_.reset(new win::job());
         desktop_.reset(new win::worker_desktop());
@@ -2456,8 +2501,14 @@ namespace
                 log_info(d.compute ? "compute" : "pause: " + (reasons.empty() ? std::string("waiting") : reasons));
                 last_reasons = reasons;
             }
+            if (std::chrono::steady_clock::now() >= next_update_check)
+            {
+                updater_->check_async();
+                next_update_check = std::chrono::steady_clock::now() + std::chrono::hours(6);
+            }
             json s = json::object();
             s["version"] = ALBIREO_TRAINING_VERSION;
+            s["update"] = updater_->status();
             s["enabled"] = applied.enabled;
             s["confined"] = confined;
             s["compute"] = d.compute;
@@ -2509,6 +2560,7 @@ namespace
         // the worker ends.
         service_stops_ = true;
         http_cancel_all("the service stops");
+        updater_->cancel();
         client_->abandon("the service stops");
         // A generation ends at its next question; one that Albireo holds longer is left to the end of the process,
         // and the prober of the next start gives Albireo its general model back.
@@ -2699,7 +2751,8 @@ namespace
 
     void training_service::ui_connection(HANDLE pipe)
     {
-        channel ch = handle_channel(pipe, pipe, 1 << 16);
+        // A request holds 64 KiB at most, which its reading checks; a status may hold more.
+        channel ch = handle_channel(pipe, pipe, 1 << 20);
         std::string frame;
         while (ch.receive(frame))
         {
@@ -2821,11 +2874,11 @@ namespace
         }
         else if (type.compare(0, 7, "master_") == 0 || type.compare(0, 8, "student_") == 0 || type == "inventory")
         {
-            if (type != "master_create" && type != "master_accept" && type != "master_decline" &&
-                type != "master_exclude" && type != "master_dissolve" && type != "master_export" &&
-                type != "master_purge" && type != "master_key" && type != "master_become" &&
-                type != "master_pin" && type != "student_join" &&
-                type != "student_leave" && type != "inventory")
+            static const std::set<std::string> known = {"master_create", "master_accept", "master_decline",
+                "master_exclude", "master_readmit", "master_pause", "master_resume", "master_dissolve",
+                "master_export", "master_purge", "master_key", "master_become", "master_pin", "student_join",
+                "student_leave", "student_computer", "inventory"};
+            if (!known.count(type))
                 throw schema_error("unknown request " + type);
             reply = role_request(type, request, pipe);
         }
@@ -2863,6 +2916,25 @@ namespace
         else if (type == "selftest")
         {
             reply = selftest();
+        }
+        else if (type == "update_check" || type == "update_apply")
+        {
+            // A check of the feed at once, or the installation of the update it staged.
+            strict_object o(request, "request", 1);
+            o.choice("type", {type});
+            o.done();
+            if (!updater_)
+                throw std::runtime_error("the updates are not read yet");
+            if (type == "update_check")
+                updater_->check_async();
+            else
+            {
+                std::string why;
+                if (!updater_->apply(why))
+                    throw std::runtime_error(why);
+                log_info("update: the installer of the update starts");
+            }
+            reply["ok"] = true;
         }
         else if (type == "uninstall")
         {

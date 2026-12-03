@@ -209,7 +209,8 @@ namespace training
                 The session of a master run by a thread of its own: start() steps the engine, which
                 checkpoints in its store before anything it decides leaves, until the session ends and
                 what it decided has left. The decisions of the administrator (accept, decline,
-                exclude, dissolve) wait in a queue that the thread takes between two steps, the
+                exclude, the computers it turns away or readmits, pause, resume, dissolve) wait in a
+                queue that the thread takes between two steps, the
                 engine being touched by that thread alone; the queue is written in orders_path at
                 each decision, and a decision leaves it once a checkpoint of the engine holds what it
                 did, so that a decision taken before a stop of the service is applied after it. Each
@@ -229,11 +230,17 @@ namespace training
         void accept(const std::string& key_id);
         void decline(const std::string& key_id);
         void exclude(const std::string& key_id, const std::string& reason = "excluded");
+        // The computer of that identity is turned away from the session, or no more.
+        void bar(const std::string& identity);
+        void unbar(const std::string& identity);
+        void pause();
+        void resume();
         void dissolve(const std::string& reason = "master_stopped");
 
         struct status
         {
             bool running = false;
+            bool paused = false;               // no round opens until the administrator resumes
             bool ended = false;                // the session ended
             bool finished = false;             // ended, and nothing left to send
             std::string end_reason;
@@ -257,7 +264,7 @@ namespace training
     private:
         struct order
         {
-            std::string type;   // accept, decline, exclude or dissolve
+            std::string type;   // accept, decline, exclude, bar, unbar, pause, resume or dissolve
             std::string key, reason;
         };
         void run();
