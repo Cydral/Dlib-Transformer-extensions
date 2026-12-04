@@ -1184,7 +1184,7 @@ works, an answer being written, a model that loads, a download or its start, the
 its frame at rest and its lit frame, whose stars sparkle, every 0.6 second; with the animations of
 Windows turned off (Settings, Accessibility, Visual effects), the lit frame stays without blinking.
 The icon reads the service every two seconds while something changes and every five seconds
-otherwise. Its tooltip always starts with the product and its version, "Albireo 1.1.3", then gives
+otherwise. Its tooltip always starts with the product and its version, "Albireo 1.1.4", then gives
 the engine of the inference that runs, with the device it computes on, its state and its speed
 ("engine CUDA · ready"), and an update ready. The names of the models stay in the windows, which
 take them from the catalog: the engine knows a model by the name written in its file. Every change
@@ -1784,7 +1784,7 @@ cmake --build build-albireo-win -j
 | `test_engine_api` | the refusals of the C interface, three threads of requests with cancellations under the pressure of the keys and values, the unloading and the destruction during requests, one final event per request, the history of an answer read ahead of the next question, and the drafts of the answers that repeat, kept, the answers being those of the model without drafts |
 | `test_sampler`   | the draws with a draft against the distribution of the draws without one, a draft the filters leave out never returned, the most likely token at temperature 0, and the pending tokens of a verification counted by the penalties as the tokens accepted |
 | `test_chat_format` | the prompts of the agent mode and of each chat format against those of its template rendered by Jinja, the marker tokens and the parsing of the tool calls, whole or cut in pieces, the calls of Mistral with and without their identifier, the prompts of Mistral Small 3.2 (default system prompt joined with the dates, tools before the last question, identifiers of 9 characters for the calls and their results), the calls whose code leaves its quotes unescaped, the calls of Mistral and Granite 3 read to their end with a `"}"` in such code, followed by a space or not, or a marker in a string, a call followed by text or by JSON, two calls with a text between them, the calls a call cut short writes as examples, two Granite 3 calls without a marker between them, the XML parameters without their closing marker, on their lines or on one, an XML value that writes a parameter, given or not, or names one within a line, and an XML call cut inside a value, the Llama 3 answers that are no call and an earlier answer holding `</think>`; the prompts of the format of Olala (the instructions of its template for each reasoning effort, with and without tools, the effort of a request among those the model learned, the tools of a developer turn, the analyses kept along a loop of tool calls and dropped by a new question, a call and its result) and its answers read channel by channel, whole or cut in pieces, with the tools channel of a request without tools dropped, a marker inside a channel, a channel without content, a name longer than those of the channels and what a model writes after a complete answer dropped |
-| `test_host`      | in a data folder of its own: the files of the downloads and of the imports through no link, the refusals of the import route, the copies of models already installed, the identifiers of the imports, the replacement of a model file, the ranges of the downloads, a damaged database, the downloads of the models from a local server of official addresses, and from nowhere else (the address of a message without its query; a file of another size or of other bytes, a web page in place of a file and a server that fails, each failing the download with the address and its failure, the progress kept; a model of eight parts, one compressed, resumed with the part it lacked; a download cancelled at once; an address that answers twice 404, 410 or 451, or 401 or 403 with the error headers of the hub, by itself or through another address of its own server and without a web page, ending the download with the code `download_unavailable`, its progress and its partial files dropped and its address kept seven days, the same statuses from a web page or from another server a redirection led to, and 401 or 403 without these headers, staying failures of the transfer), the catalog and the feed of the updates from a local folder of the versions alone (the signed catalog of the repository and the signed feed of `tests/data` read from it; a file it lacks, answered with a line of text or with the page of a website, another signature, with no request to an official address), the installer of an update written through a new partial file and named once it has the size and the hash the feed names, each failure of the folder of the versions with the bounds of the tests shortened (web pages with 200 and 403, a proxy that asks for its authentication, connections reset or refused, a server that stalls or answers byte by byte) failing with the address and the failure, without exception, the local server still answering, the settings of an earlier version written again without the link of that version and the search providers, the graph of OpenVINO `auto` of a document before version 2 read `off` unless its accelerator is `cpu`, the rating of the models against the hardware (a card that holds a model, the memory that holds it and reads it fast enough at the throughput measured or at 20 GB/s, the active parameters of a mixture of experts counted from its file), the 8192 tokens of an answer of the relay of a document before version 3 read 16384, and the web access through a local server (the public addresses on both sides of each range, the addresses refused before any connection, a page, a text cut at 2 MB, a type refused, the PDF files above 20 MB, a redirection to a private address, the search of Wikipedia, the refusals offline, with the web access turned off and without provider), and the relay (its secret kept out of `settings.json` for its provider, address and user, the model and the key of the other providers kept beside it, the profiles typed for the other providers kept by one change, the account of GitHub Copilot kept from its sign-in, read again at the next start and found again at the return to their provider, the relay turned off in between, the mask of a key refused for another provider or another address, the substitutes of an answer cut anywhere restored at the boundaries of words, the memory of the pseudonymization served again, bounded and forgetting, the requests of an engine of OpenAI, of OpenAI itself through its Responses interface (its roles, its image, its effort, the summary of its reasoning and its commentary, its search of the web with its sources, an answer cut at its bound, the summary then the stream refused to an account and left out from then on, a key quoted in part masked), of Ollama and of Claude to a local server that answers as each and as Pseudalis, the texts and the descriptions of the images sent pseudonymized, a refused key, an account without credit, the sign-in to GitHub Copilot through a local server that answers as GitHub (an application unknown or whose device flow is off, the code to type, the token that goes to the settings with its account and its base and never to the state of the sign-in, a sign-in refused), the models of chat of its account with their traits, the default one given to the profile of the sign-in, and `auto` of the earlier versions answered by the default one through the chat completions and replaced by it in the settings, a model of the responses alone, a token refused, which leaves the relay waiting for a new sign-in until another token, and an answer whose token GitHub Copilot refuses naming the refusal, the endpoints of a resource of Microsoft Foundry on its hosts of Azure and through a gateway, the deployments of its models of chat with the traits of the models known, a key it refuses named without the key nor the resource, its chat completions with the level of effort and without the sampling of a model that reasons, a deployment of another model with the traits of the settings, its messages for a model of Anthropic, and its key kept to its endpoint, the substitutes left in the answer for a check, an address without `/v1` or with the path of an operation reaching the interface at `/v1`, the codes, statuses and messages of the failures of the test, the refusals of the tools, of the offline mode and of a missing key, offline an engine of this computer answering with Pseudalis while the downloads are cancelled and the providers of the Internet and the public addresses refused before any connection, and a log that names no key and no value) |
+| `test_host`      | in a data folder of its own: the files of the downloads and of the imports through no link, the refusals of the import route, the copies of models already installed, the identifiers of the imports, the replacement of a model file, the ranges of the downloads, a damaged database, the downloads of the models from a local server of official addresses, and from nowhere else (the address of a message without its query; a file of another size or of other bytes, a web page in place of a file and a server that fails, each failing the download with the address and its failure, the progress kept; a model of eight parts, one compressed, resumed with the part it lacked; a download cancelled at once; an address that answers twice 404, 410 or 451, or 401 or 403 with the error headers of the hub, by itself or through another address of its own server and without a web page, ending the download with the code `download_unavailable`, its progress and its partial files dropped and its address kept seven days, the same statuses from a web page or from another server a redirection led to, and 401 or 403 without these headers, staying failures of the transfer), the catalog and the feed of the updates from a local folder of the versions alone (the signed catalog of the repository and the signed feed of `tests/data` read from it; a file it lacks, answered with a line of text or with the page of a website, another signature, with no request to an official address), the installer of an update written through a new partial file and named once it has the size and the hash the feed names, each failure of the folder of the versions with the bounds of the tests shortened (web pages with 200 and 403, a proxy that asks for its authentication, connections reset or refused, a server that stalls or answers byte by byte) failing with the address and the failure, without exception, the local server still answering, the settings of an earlier version written again without the link of that version and the search providers, the graph of OpenVINO `auto` of a document before version 2 read `off` unless its accelerator is `cpu`, the rating of the models against the hardware (a card that holds a model, the memory that holds it and reads it fast enough at the throughput measured or at 20 GB/s, the active parameters of a mixture of experts counted from its file), the 8192 tokens of an answer of the relay of a document before version 3 read 16384, and the web access through a local server (the public addresses on both sides of each range, the addresses refused before any connection, a page, a text cut at 2 MB, a type refused, the PDF files above 20 MB, a redirection to a private address, the search of Wikipedia, the refusals offline, with the web access turned off and without provider), and the relay (its secret kept out of `settings.json` for its provider, address and user, the model and the key of the other providers kept beside it, the profiles typed for the other providers kept by one change, the account of GitHub Copilot kept from its sign-in, read again at the next start and found again at the return to their provider, the relay turned off in between, the mask of a key refused for another provider or another address, the substitutes of an answer cut anywhere restored at the boundaries of words, the memory of the pseudonymization served again, bounded and forgetting, the requests of an engine of OpenAI, of OpenAI itself through its Responses interface (its roles, its image, its effort, the summary of its reasoning and its commentary, its search of the web with its sources, an answer cut at its bound, the summary then the stream refused to an account and left out from then on, a key quoted in part masked), of Ollama and of Claude to a local server that answers as each and as Pseudalis, the texts and the descriptions of the images sent pseudonymized, a refused key, an account without credit, the sign-in to GitHub Copilot through a local server that answers as GitHub (an application unknown or whose device flow is off, the code to type, the token that goes to the settings with its account and its base and never to the state of the sign-in, a sign-in refused), the models of chat of its account with their traits, the default one given to the profile of the sign-in, and `auto` of the earlier versions answered by the default one through the chat completions and replaced by it in the settings, a model of the responses alone, a token refused, which leaves the relay waiting for a new sign-in until another token, and an answer whose token GitHub Copilot refuses naming the refusal, the endpoints of a resource of Microsoft Foundry on its hosts of Azure and through a gateway, the deployments of its models of chat with the traits of the models known, a model fine-tuned with those of its base and without the models of the responses alone, a model of another publisher that reasons keeping the sampling of its request, a key it refuses named without the key nor the resource, its chat completions with the level of effort and without the sampling of a model that reasons, a deployment of another model with the traits of the settings, its messages for a model of Anthropic, and its key kept to its endpoint, the substitutes left in the answer for a check, an address without `/v1` or with the path of an operation reaching the interface at `/v1`, the codes, statuses and messages of the failures of the test, the refusals of the tools, of the offline mode and of a missing key, offline an engine of this computer answering with Pseudalis while the downloads are cancelled and the providers of the Internet and the public addresses refused before any connection, and a log that names no key and no value) |
 | `engine_chat`    | drives an engine library through its C interface: chat, images with their projector (`--image`, `--detail`), tools, the results of the tool calls given back to the model as the agent mode gives them (`--tools --tool-result`), reasoning and its budget (`--budget`), the sampling the authors of the model advise (`--temperature auto`) and a presence penalty (`--presence`), the drafts of the answers (`--draft N`, 0 for none) and the products of the prompts on floats (`--floats`), the threads (`--threads`) and the time they wait for the next parallel section before they sleep (`--spin`, in microseconds), the device of the OpenVINO engine over `DLIB_NPU_DEVICE` (`--device`, written to the environment block of the process, which dlib reads on Windows whatever the runtime of C of the program), its graph (`--graph off\|auto\|on`) and the cache of the engine where the graph writes its weights (`--cache-dir`), parallel requests, turns with pauses (`--turns --pause`), embeddings compared with a reference; it ends without unloading the engine of a device, as the service does |
 | `bench_runtime`  | the tokens per second of the runtime as `llama-bench` of llama.cpp measures its own: a prompt of 512 tokens drawn at random, read in passes of the size of the engine with the logits of the last token of each (`pp512`), and 128 tokens written one pass each from an empty sequence (`tg128`), each test run once unmeasured then 5 times, with the mean and the standard deviation of its repetitions; neither a tokenization nor a sampling counts. `--threads 8,24` runs the tests for each number of threads, `--prompt`, `--generate`, `--repetitions`, `--batch` and `--depth` (positions the sequence holds before each test) set them, `--parallel` adds the steps of several sequences in one pass, each after the first tokens of a prompt, 64 at most, `--kv` gives the format of the keys and values, those of the engine by default, and `--floats` computes the prompts on floats; also as `bench_runtime_avxvnni`. A tree with a device engine builds it as `bench_offload`, which hands the layers to the device as the engine does (`--routing`, `--device`, `--offload-mb`, `--precision` for the arithmetic of the products of the longer passes): its unmeasured runs hold the probes and the measures of the first passes, and it prints the log and the statistics of the device |
 | `test_ov_graph`  | the graph of OpenVINO of a model against the processor runtime (OpenVINO tree): the logits of a prompt read by passes and of single steps, compared as distributions, with the hidden states; a sequence cut inside its positions and read further, against the processor runtime and against a new sequence of the same runtime that reads the same tokens, which the cut sequence of the graph has to match within a divergence of 0.01, a second sequence that copies the start of the first, both stepping in one batch, then again after `trim_memory()`; with Qwen3-VL, an image of 4 x 4 tokens with multimodal positions and DeepStack slices; the speeds of both runtimes and the memory the graph takes; `-mask` gives the processor the graph of the other devices, whose attention takes the causal mask as an input, `-f32` has the other devices compute in single precision rather than in half precision, and `-dq` leaves their plugin its default, which rounds the inputs of the products of the long passes of a prompt to 8 bits; a comparison whose largest divergence exceeds 0.1 names its pass or step and the most probable tokens of both runtimes with their probabilities. `test_ov_graph model.gguf [device] [threads] [f16\|u8][-mask][-f32][-dq] [prompt] [chunk] [steps]` |
@@ -1966,7 +1966,7 @@ configures them and starts the new service. The installer of an update made out 
 steps in `<data>\logs\setup-progress.json` (the version, the version it replaces, the step `stop`,
 `copy` with its progress, `configure` or `start`, and the time of its last change), which it removes
 at its end. Meanwhile the icon blinks gray and lit, its tooltip names the step, "installing version
-1.1.3: copy of the programs, 45 %", and it gives no warning that the service does not answer: the
+1.1.4: copy of the programs, 45 %", and it gives no warning that the service does not answer: the
 warning comes once the steps stop changing for ten minutes, or once the update has ended without a
 service that answers. The entry of the menu that installs the update announces these minutes. Once
 the new service answers, the installer starts the icon of the new version in the session of each
@@ -2425,34 +2425,45 @@ sign-in ends on the date given at its creation, the relay then waiting the same 
 App whose user tokens expire, after eight hours by default, would ask for a new sign-in as often:
 the build names an OAuth application.
 
-Microsoft Foundry serves the models that a resource of Azure deploys, each deployment under the
-name its owner gave it, which the requests give as their model. The page of the relay takes an
-endpoint of the resource, as the Azure portal or the Foundry portal gives it with the keys of the
-resource, and one of these keys, which goes in the header `api-key` of each request. The hosts
-`<resource>.openai.azure.com`, `<resource>.services.ai.azure.com` and
-`<resource>.cognitiveservices.azure.com` lead to the same resource, whatever the path or the query
-of the endpoint pasted, the endpoint of a project included; another address in `https://`, a
-gateway of the organization, keeps its host and its path, without `/openai` or `/openai/v1` at its
-end. The relay lists the deployments through `GET /openai/deployments?api-version=2022-12-01` of
-the resource, the list that its key reaches, whose entries give the model of each deployment; it
-keeps those that succeeded, without the deployments of embeddings, speech, images or video, and
-asks again after fifteen minutes, or after a minute when the list failed. A deployment of a model
-that the relay knows takes its traits: the five models of OpenAI above, `gpt-6-sol` and
-`gpt-6-astra`, which Foundry deploys beside them with 922000 tokens of context, 128000 of answer,
-images and the efforts `low` to `max`, `none` for `gpt-6-sol`, and the models of Anthropic above. A
-deployment of another model takes the context, the tokens of the answer, the images and the
-reasoning given on the page, as an `openai` engine does; a deployment named after its model,
-`gpt-6.1-terra` or `claude-sonnet-5-5` for instance, takes the traits and the interface of that
-model without the list. The deployments of the models of Anthropic answer through the interface of
-the messages of the resource, `https://<resource>.services.ai.azure.com/anthropic/v1/messages`, in
-the form the relay writes for Claude, with `anthropic-version: 2023-06-01`; the others through its
-chat completions, `https://<resource>.openai.azure.com/openai/v1/chat/completions`, the version 1 of
-the interface of OpenAI of Azure, which takes no `api-version`. A request to a model that reasons
-gives its level of effort in `reasoning_effort`, its bound in `max_completion_tokens` in place of
-`max_tokens`, and neither `temperature`, `top_p` nor the penalties, which these models refuse. Azure
-bills the tokens of each request to the subscription of the resource, at the price of the model and
-of the type of the deployment. The texts of a failure never name the resource: the relay masks its
-name as it masks the key.
+Microsoft Foundry serves the models that a resource of Azure deploys, each deployment under the name
+its owner gave it, which the requests give as their model; the tray names it Foundry AI (Microsoft),
+and the state of the relay Foundry AI. The page of the relay takes an endpoint of the resource, as
+the Azure portal or the Foundry portal gives it with the keys of the resource, and one of these
+keys, which goes in the header `api-key` of each request. The hosts `<resource>.openai.azure.com`,
+`<resource>.services.ai.azure.com` and `<resource>.cognitiveservices.azure.com` lead to the same
+resource, whatever the path or the query of the endpoint pasted, the endpoint of a project included;
+another address in `https://`, a gateway of the organization, keeps its host and its path, without
+`/openai` or `/openai/v1` at its end. The relay lists the deployments through `GET
+/openai/deployments?api-version=2022-12-01` of the resource, the list that its key reaches, whose
+entries give the model of each deployment; it keeps those that succeeded, without the deployments of
+embeddings, speech, images or video, and asks again after fifteen minutes, or after a minute when
+the list failed. The list leaves out the deployments of the models of OpenAI that only its interface
+of the responses serves: its codex models, its pro models and its model of the use of a computer.
+Azure gives a key no trait of a model beyond its kind: the list of the models of a resource tells
+whether each one serves chat completions or embeddings, not its context, its answers, its images or
+its reasoning, which only the management interface of Azure gives, to an identity of Microsoft Entra
+and not for every model. A deployment of a model that the relay knows therefore takes the traits of
+its tables, drawn from the catalog of the models that Azure sells directly and from the pages of the
+models of OpenAI: the models of OpenAI above and the other ones that Foundry deploys (GPT-6,
+GPT-5.6, GPT-5.5, GPT-5.4 and its mini and nano, GPT-5.2, GPT-5.1, GPT-5 and its mini and nano,
+o4-mini, o3, o3-mini, o1, GPT-4.1 and GPT-4o), each with the levels of effort of its page, the
+o-series and GPT-5 mini and nano taking `low`, `medium` and `high`; the models of DeepSeek, Moonshot
+AI, xAI, Meta, Microsoft and Mistral that Azure sells directly, with gpt-oss, which take no level of
+effort; and the models of Anthropic above. A model fine-tuned takes the traits of its base, its name
+read without its suffix `.ft-` and its version. A deployment of another model takes the context, the
+tokens of the answer, the images and the reasoning given on the page, as an `openai` engine does; a
+deployment named after its model, `gpt-6.1-terra` or `claude-sonnet-5-5` for instance, takes the
+traits and the interface of that model without the list. The deployments of the models of Anthropic
+answer through the interface of the messages of the resource,
+`https://<resource>.services.ai.azure.com/anthropic/v1/messages`, in the form the relay writes for
+Claude, with `anthropic-version: 2023-06-01`; the others through its chat completions,
+`https://<resource>.openai.azure.com/openai/v1/chat/completions`, the version 1 of the interface of
+OpenAI of Azure, which takes no `api-version`. A request to a model of OpenAI that reasons gives its
+level of effort in `reasoning_effort`, its bound in `max_completion_tokens` in place of
+`max_tokens`, and neither `temperature`, `top_p` nor the penalties, which these models refuse; the
+models of the other publishers keep them. Azure bills the tokens of each request to the subscription
+of the resource, at the price of the model and of the type of the deployment. The texts of a failure
+never name the resource: the relay masks its name as it masks the key.
 
 | Setting of `relay` | Default | Meaning |
 |--------------------|---------|---------|
@@ -2499,7 +2510,7 @@ address that is not public (loopback, private, link-local), or a name of the net
 address is so, which each request resolves before it connects, directly, to an address it checked
 (IPv4 first), the resolution taking about ten seconds at most on Windows, without the proxy and
 outside the cancellation of the downloads that the offline mode holds; Pseudalis, on the same
-computer, still pseudonymizes. ChatGPT, Claude, Ollama, GitHub Copilot and Microsoft Foundry, which
+computer, still pseudonymizes. ChatGPT, Claude, Ollama, GitHub Copilot and Foundry AI, which
 need the Internet, and an engine at a public address are then not ready: the padlock leaves the web
 application, `albireo-relay` leaves
 `/v1/models`, the request answers with the reason, and the tray says it on the page of the relay.
@@ -2558,40 +2569,46 @@ substitutes.
 
 The Models window of the tray has two tabs, each with its icon, the models of the computer and the
 relay, whose page sets the provider, its address, its authentication, its model and the
-pseudonymization, tests the connection and saves them. A provider chosen in its list shows what was
-typed for it since the window opened, else what the settings keep for it, its key as `********`:
+pseudonymization, tests the connection and saves them. Its list names the providers OpenAI API
+(Standard), ChatGPT (OpenAI), Claude (Anthropic), Ollama (cloud), GitHub Copilot and Foundry AI
+(Microsoft), its field Available models offers the models of the provider chosen, and a label that
+its column does not hold in a language takes a second line. A provider chosen in its list shows what
+was typed for it since the window opened, else what the settings keep for it, its key as `********`:
 going back to a provider asks for no key again, and Save keeps what was typed for every provider
-shown. The page of GitHub Copilot shows the account signed in, the buttons of its sign-in, the field
-of a token, the client of the application of GitHub when the build names none, and the list of the
-models of the account with the traits of the model chosen: empty until the sign-in or a token typed
-lists them, the model of the settings selected, else the default model of the account, and before
-the list, or when it fails, the model of the settings alone. While it is open, the page reads again
-every five seconds the state of the service, Pseudalis and the offline mode, the form staying as
-typed, and its Refresh button reads it at once with the models of the provider shown. The window
-paints the controls of a page or of a provider once they are all in place, so that it does not
-flicker when the page or the provider changes. The model of an `openai` engine is typed, and the
-models that its engine lists fill the proposals of the field at the opening, once the field of its
-address, of its user or of its key is left, and when the list opens, never while a field is typed, a
-listing that fails saying nothing. The page of Microsoft Foundry takes the endpoint of the resource
-and its key, lists the deployments of the resource the same way in the field of the deployment, a
-listing that fails saying why, and shows the model of the deployment typed or chosen with its
-traits, or the fields of its traits when the relay does not know its model. The Test button gives
-the failures in the language of the tray, the message of the engine after them. Beside the
-pseudonymization, the icon of Pseudalis marks its state, which the service names by a code the tray
-translates (`not_installed`, `no_authority`, `unprotected`, `failed`), and a note below tells what
-Pseudalis does. In the web application, a ready relay puts a padlock beside the Send button: closed
-while the discussion is answered on the computer, red and open, with the name of the external model,
-while its questions leave the computer. The discussion keeps its choice for the provider, the model,
-the address and the pseudonymization it was made for, another one since asking for a new click; the
-button of the reasoning becomes a menu of the levels of effort of the external model when it takes
-some, its default first; the Agent button is disabled, and the Web button searches the web through
-Claude or a model of OpenAI, off while the relay pseudonymizes, a choice that holds for the model it
-was made for, so that a relay that lapses hands no search of the web to a model of the computer. An
-answer of the relay shows the name of the external model below it from its first moment, as the
-answers of the models of the computer show theirs. The images go to the external model when it reads
-them and the pseudonymization is off; otherwise the model of the computer that reads images, the one
-of the general function first, describes each of them, its text copied in full, and the description
-takes its place, kept for the next turns of the discussion.
+shown. The page of GitHub Copilot shows the account signed in, the buttons of its sign-in, Sign in
+with GitHub enabled while no token serves, none stored or the one stored refused by GitHub, and Sign
+out once a token is stored or typed, the field of a token, the client of the application of GitHub
+when the build names none, and the list of the models of the account with the traits of the model
+chosen: empty until the sign-in or a token typed lists them, the model of the settings selected,
+else the default model of the account, and before the list, or when it fails, the model of the
+settings alone. While it is open, the page reads again every five seconds the state of the service,
+Pseudalis and the offline mode, the form staying as typed, and its Refresh button reads it at once
+with the models of the provider shown. The window paints the controls of a page or of a provider
+once they are all in place, so that it does not flicker when the page or the provider changes. The
+model of an `openai` engine is typed, and the models that its engine lists fill the proposals of the
+field at the opening, once the field of its address, of its user or of its key is left, and when the
+list opens, never while a field is typed, a listing that fails saying nothing. The page of Foundry
+AI takes the endpoint of the resource and its key and, once both are given, lists the models
+deployed on the resource the same way, the first one chosen when the field is empty, a listing that
+fails saying why; it shows the model of the deployment chosen or typed with its traits, or the
+fields of its traits when the relay does not know its model, and before any deployment where the
+endpoint and the keys of the resource are. The Test button gives the failures in the language of the
+tray, the message of the engine after them. Beside the pseudonymization, the icon of Pseudalis marks
+its state, which the service names by a code the tray translates (`not_installed`, `no_authority`,
+`unprotected`, `failed`), and a note below tells what Pseudalis does. In the web application, a
+ready relay puts a padlock beside the Send button: closed while the discussion is answered on the
+computer, red and open, with the name of the external model, while its questions leave the computer.
+The discussion keeps its choice for the provider, the model, the address and the pseudonymization it
+was made for, another one since asking for a new click; the button of the reasoning becomes a menu
+of the levels of effort of the external model when it takes some, its default first; the Agent
+button is disabled, and the Web button searches the web through Claude or a model of OpenAI, off
+while the relay pseudonymizes, a choice that holds for the model it was made for, so that a relay
+that lapses hands no search of the web to a model of the computer. An answer of the relay shows the
+name of the external model below it from its first moment, as the answers of the models of the
+computer show theirs. The images go to the external model when it reads them and the
+pseudonymization is off; otherwise the model of the computer that reads images, the one of the
+general function first, describes each of them, its text copied in full, and the description takes
+its place, kept for the next turns of the discussion.
 
 ### Pseudonymization through Pseudalis
 

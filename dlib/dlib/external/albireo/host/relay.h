@@ -31,7 +31,7 @@
     interface of Anthropic (https://api.anthropic.com/v1/messages, a key), "ollama", the cloud
     of Ollama (https://ollama.com/v1, interface of OpenAI, a key), "copilot", GitHub Copilot
     (https://api.githubcopilot.com, or the base its sign-in gives, a token), and "foundry",
-    Microsoft Foundry (an endpoint of a resource, a key of that resource).  The models of
+    Microsoft Foundry, named Foundry AI (an endpoint of a resource, a key of that resource).  The models of
     "chatgpt", "claude" and "ollama" are known with their context window, the tokens of their
     answers, their images and their reasoning; those of an "openai" engine come from the
     settings, and those of GitHub Copilot from the list of its account, each request going to
@@ -43,9 +43,12 @@
     model, with the key of the resource in the header api-key.  The service lists them through
     GET /openai/deployments?api-version=2022-12-01 of the resource, the only list of the
     deployments that a key reaches, whose entries give the model of each deployment; the
-    deployments of models other than those of chat stay aside.  A deployment of a model of
-    OpenAI or of Anthropic that relay.cpp knows takes its traits; another one takes those of the
-    settings.  The models of Anthropic answer through the interface of the messages of the
+    deployments of models other than those of chat stay aside, with those of the models of
+    OpenAI that only its interface of the responses serves (codex, pro, computer use).  Azure
+    gives no trait of a model to a key, beyond its kind: a deployment of a model that relay.cpp
+    knows, of OpenAI, of Anthropic or of the other publishers that Azure sells directly, takes
+    the traits of its tables, a model fine-tuned those of its base; another one takes those of
+    the settings.  The models of Anthropic answer through the interface of the messages of the
     resource (/anthropic/v1/messages of its host services.ai.azure.com), the others through its
     chat completions (/openai/v1/chat/completions of its host openai.azure.com): an endpoint of
     the resource on one of its hosts of Azure (openai.azure.com, services.ai.azure.com,

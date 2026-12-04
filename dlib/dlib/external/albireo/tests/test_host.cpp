@@ -2745,7 +2745,12 @@ int main(int argc, char** argv)
                 {"model": "DeepSeek-R2", "id": "deepseek", "status": "succeeded", "object": "deployment"},
                 {"model": "claude-sonnet-5-5", "id": "sonnet", "status": "succeeded", "object": "deployment"},
                 {"model": "text-embedding-3-large", "id": "embeddings", "status": "succeeded", "object": "deployment"},
-                {"model": "gpt-6-sol", "id": "sol-next", "status": "creating", "object": "deployment"}],
+                {"model": "gpt-6-sol", "id": "sol-next", "status": "creating", "object": "deployment"},
+                {"model": "gpt-5.3-codex", "id": "coder", "status": "succeeded", "object": "deployment"},
+                {"model": "gpt-5.4-pro", "id": "pro", "status": "succeeded", "object": "deployment"},
+                {"model": "gpt-4.1-2025-04-14.ft-0123abcd", "id": "tuned", "status": "succeeded",
+                    "object": "deployment"},
+                {"model": "DeepSeek-V4-Pro", "id": "v4", "status": "succeeded", "object": "deployment"}],
                 "object": "list"})", "application/json");
         });
         relay_server.Post("/openai/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
@@ -3659,15 +3664,20 @@ int main(int argc, char** argv)
                 return json();
             };
             const json astra = deployment("astra-prod"), deepseek = deployment("deepseek");
-            const json sonnet = deployment("sonnet");
-            check(deployments["ok"].as_bool(false) && names == "astra-prod deepseek sonnet "
+            const json sonnet = deployment("sonnet"), tuned = deployment("tuned"), v4 = deployment("v4");
+            check(deployments["ok"].as_bool(false) && names == "astra-prod deepseek sonnet tuned v4 "
                 && astra["deployed"].as_string() == "gpt-6.2-astra" && astra["known"].as_bool(false)
                 && astra["name"].as_string() == "GPT-6.2 Astra" && astra["context"].as_int(0) == 922000
                 && astra["efforts"].size() == 5 && deepseek["known"].is_bool() && !deepseek["known"].as_bool(true)
                 && deepseek["context"].as_int(0) == 64000 && deepseek["thinking"].as_string() == "none"
-                && sonnet["known"].as_bool(false) && sonnet["name"].as_string() == "Claude Sonnet 5.5",
+                && sonnet["known"].as_bool(false) && sonnet["name"].as_string() == "Claude Sonnet 5.5"
+                && tuned["known"].as_bool(false) && tuned["name"].as_string() == "GPT-4.1"
+                && tuned["thinking"].as_string() == "none" && tuned["max_output"].as_int(0) == 32768
+                && v4["known"].as_bool(false) && v4["name"].as_string() == "DeepSeek V4 Pro"
+                && v4["thinking"].as_string() == "always" && v4["efforts"].size() == 0,
                 "the deployments of models of chat of a resource of Microsoft Foundry come with the traits of the "
-                "models known (" + deployments.dump().substr(0, 400) + ")");
+                "models known, a model fine-tuned with those of its base, without the models that the responses "
+                "serve alone (" + deployments.dump().substr(0, 400) + ")");
             albireo::relay_settings wrong = resource;
             wrong.secret = "wrong-foundry-key";
             const json refusal = relay.test(wrong);
@@ -3743,6 +3753,25 @@ int main(int argc, char** argv)
                 "a deployment of another model takes the traits of the settings and the sampling of the request ("
                 + plain->error + " | " + given.dump().substr(0, 300) + ")");
 
+            // A model of another publisher that reasons keeps the sampling and max_tokens of the request.
+            set_relay([&](albireo::relay_settings& r) {
+                r.provider = "foundry";
+                r.url = "https://res-1.openai.azure.com";
+                r.model = "v4";
+                r.secret = foundry_key;
+            });
+            std::shared_ptr<answer> partner;
+            int s4 = 0;
+            std::string c4;
+            const bool partner_answered = ask(question, partner, s4, c4);
+            const foundry_seen partner_seen = seen();
+            const json& kept = partner_seen.body;
+            check(partner_answered && partner->content == "Bonjour Foundry" && kept["model"].as_string() == "v4"
+                && kept["temperature"].as_double(0) == 0.5 && kept["max_tokens"].as_int(0) == 900
+                && !kept.contains("max_completion_tokens") && !kept.contains("reasoning_effort"),
+                "a deployment of a model of another publisher that reasons keeps the sampling of the request ("
+                + partner->error + " | " + kept.dump().substr(0, 300) + ")");
+
             // A deployment of a model of Anthropic: the interface of the messages of the resource.
             set_relay([&](albireo::relay_settings& r) {
                 r.provider = "foundry";
@@ -3761,7 +3790,7 @@ int main(int argc, char** argv)
             check(claude_answered && claude->content == "Bonjour Claude" && claude->error.empty()
                 && claude_seen.path == "/anthropic/v1/messages" && claude_seen.body["model"].as_string() == "sonnet"
                 && claude_seen.key == foundry_key && claude_seen.version == "2023-06-01"
-                && description["provider_name"].as_string() == "Microsoft Foundry"
+                && description["provider_name"].as_string() == "Foundry AI"
                 && description["model"].as_string() == "sonnet"
                 && description["name"].as_string() == "Claude Sonnet 5.5" && description["efforts"].size() == 5,
                 "a deployment of a model of Anthropic answers through the messages of the resource, and the state of "

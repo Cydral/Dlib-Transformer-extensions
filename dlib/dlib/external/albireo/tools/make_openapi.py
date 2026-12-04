@@ -428,7 +428,8 @@ schemas = {
                      "description": "openai: an engine of the interface of OpenAI at url; chatgpt: the interface "
                                     "of OpenAI itself; claude: the interface of Anthropic; ollama: the cloud of "
                                     "Ollama; copilot: GitHub Copilot, with the token of a sign-in; foundry: "
-                                    "Microsoft Foundry, with an endpoint of a resource at url and its key."},
+                                    "Microsoft Foundry, named Foundry AI, with an endpoint of a resource at url "
+                                    "and its key."},
         "url": {"type": "string", "maxLength": 2048, "description": "openai: the base of its interface, http:// or "
                 "https://, without query, where /chat/completions and /models lie; without /v1, the relay adds it "
                 "when the models answer there only. foundry: an endpoint of the resource in https://, on one of its "

@@ -107,15 +107,68 @@ namespace albireo
         };
 
         /*
-            The models of the generation 6 of OpenAI that Microsoft Foundry deploys beside those of
-            chatgpt_models, with the traits of their pages (developers.openai.com and the catalog of
-            Foundry, December 2026): 922000 tokens of the request within a window of 1050000, 128000
-            for the answer, the images, and the levels of effort from none to max, GPT-6 Astra taking
-            none of them below low.  Their pages give no default.
+            The models of OpenAI that Microsoft Foundry deploys beside those of chatgpt_models, with
+            the tokens of the request and of the answer and the images of the catalog of Foundry
+            (Foundry Models sold directly by Azure, December 2026), and the levels of effort and
+            their default of the pages of the models of OpenAI.  The o-series and GPT-5 mini and
+            nano, whose pages give no level, take low, medium and high, which every model of OpenAI
+            that reasons takes.  GPT-4.1 takes the 128000 tokens of its provisioned deployments,
+            below the 300000 of its standard ones.
         */
         const known_model foundry_openai_models[] = {
             { "gpt-6-sol", "GPT-6 Sol", 922000, 128000, true, "always", "none low medium high xhigh max", "" },
             { "gpt-6-astra", "GPT-6 Astra", 922000, 128000, true, "always", "low medium high xhigh max", "" },
+            { "gpt-5.6-sol", "GPT-5.6 Sol", 922000, 128000, true, "always", "none low medium high xhigh max",
+                "medium" },
+            { "gpt-5.6-terra", "GPT-5.6 Terra", 922000, 128000, true, "always", "none low medium high xhigh max",
+                "medium" },
+            { "gpt-5.6-luna", "GPT-5.6 Luna", 922000, 128000, true, "always", "none low medium high xhigh max",
+                "medium" },
+            { "gpt-5.5", "GPT-5.5", 922000, 128000, true, "always", "none low medium high xhigh", "medium" },
+            { "gpt-5.4", "GPT-5.4", 922000, 128000, true, "always", "none low medium high xhigh", "none" },
+            { "gpt-5.4-mini", "GPT-5.4 mini", 272000, 128000, true, "always", "none low medium high xhigh", "none" },
+            { "gpt-5.4-nano", "GPT-5.4 nano", 272000, 128000, true, "always", "none low medium high xhigh", "none" },
+            { "gpt-5.2", "GPT-5.2", 272000, 128000, true, "always", "none low medium high xhigh", "none" },
+            { "gpt-5.1", "GPT-5.1", 272000, 128000, true, "always", "none low medium high", "none" },
+            { "gpt-5", "GPT-5", 272000, 128000, true, "always", "minimal low medium high", "" },
+            { "gpt-5-mini", "GPT-5 mini", 272000, 128000, true, "always", "low medium high", "" },
+            { "gpt-5-nano", "GPT-5 nano", 272000, 128000, true, "always", "low medium high", "" },
+            { "o4-mini", "o4-mini", 200000, 100000, true, "always", "low medium high", "" },
+            { "o3", "o3", 200000, 100000, true, "always", "low medium high", "" },
+            { "o3-mini", "o3-mini", 200000, 100000, false, "always", "low medium high", "" },
+            { "o1", "o1", 200000, 100000, true, "always", "low medium high", "" },
+            { "gpt-4.1", "GPT-4.1", 128000, 32768, true, "none", "", "" },
+            { "gpt-4.1-mini", "GPT-4.1 mini", 128000, 32768, true, "none", "", "" },
+            { "gpt-4.1-nano", "GPT-4.1 nano", 128000, 32768, true, "none", "", "" },
+            { "gpt-4o", "GPT-4o", 128000, 16384, true, "none", "", "" },
+            { "gpt-4o-mini", "GPT-4o mini", 128000, 16384, true, "none", "", "" },
+        };
+
+        /*
+            The models of the other publishers that Microsoft Foundry sells directly, with the
+            traits of its catalog (December 2026): those that reason there take no level of effort,
+            and their requests keep their sampling and max_tokens.
+        */
+        const known_model foundry_partner_models[] = {
+            { "deepseek-v4-pro", "DeepSeek V4 Pro", 1000000, 384000, false, "always", "", "" },
+            { "deepseek-v4-flash", "DeepSeek V4 Flash", 1000000, 384000, false, "always", "", "" },
+            { "deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 1000000, 384000, false, "always", "", "" },
+            { "deepseek-v3.2", "DeepSeek V3.2", 128000, 128000, false, "always", "", "" },
+            { "kimi-k3.1-pro", "Kimi K3.1 Pro", 1000000, 262144, true, "always", "", "" },
+            { "kimi-k2.6", "Kimi K2.6", 262144, 262144, true, "always", "", "" },
+            { "kimi-k2.5", "Kimi K2.5", 262144, 262144, true, "always", "", "" },
+            { "grok-4.7", "Grok 4.7", 500000, 500000, true, "none", "", "" },
+            { "grok-4.6", "Grok 4.6", 200000, 128000, true, "none", "", "" },
+            { "grok-4.1-fast-reasoning", "Grok 4.1 Fast Reasoning", 128000, 128000, true, "always", "", "" },
+            { "grok-4.1-fast-non-reasoning", "Grok 4.1 Fast", 128000, 128000, true, "none", "", "" },
+            { "grok-4", "Grok 4", 262000, 8192, false, "none", "", "" },
+            { "llama-4-maverick-17b-128e-instruct-fp8", "Llama 4 Maverick", 1000000, 1000000, true, "none", "",
+                "" },
+            { "llama-3.3-70b-instruct", "Llama 3.3 70B", 128000, 8192, false, "none", "", "" },
+            { "mai-thinking-1", "MAI-Thinking-1", 256000, 64000, false, "always", "", "" },
+            { "mistral-medium-3-5", "Mistral Medium 3.5", 128000, 128000, true, "none", "", "" },
+            { "gpt-oss-120b", "gpt-oss-120b", 131072, 131072, false, "always", "", "" },
+            { "gpt-oss-20b", "gpt-oss-20b", 131072, 131072, false, "always", "", "" },
         };
 
         // The levels of effort of an engine of the interface of OpenAI whose model reasons.
@@ -221,7 +274,7 @@ namespace albireo
             if (provider == "claude") return "Claude";
             if (provider == "ollama") return "Ollama";
             if (provider == "copilot") return "GitHub Copilot";
-            if (provider == "foundry") return "Microsoft Foundry";
+            if (provider == "foundry") return "Foundry AI";
             return "OpenAI";
         }
 
@@ -1006,41 +1059,79 @@ namespace albireo
             return lowercase(deployed).compare(0, 6, "claude") == 0;
         }
 
-        // Whether a model deployed serves a chat: those of embeddings, speech, images and video stay aside.
-        bool chat_model(const std::string& deployed)
+        /*
+            The name of a model deployed as relay.cpp knows it: in lower case, without the suffix of
+            a fine-tuning (".ft-") nor a version given as a date at its end (-YYYY-MM-DD), a model
+            fine-tuned taking the traits of its base.
+        */
+        std::string base_model_name(const std::string& deployed)
         {
-            const std::string name = lowercase(deployed);
-            for (const char* other : { "embed", "whisper", "tts", "transcribe", "realtime", "dall-e", "gpt-image",
-                    "sora", "flux", "stable-diffusion" })
-                if (name.find(other) != std::string::npos) return false;
-            return true;
+            std::string name = lowercase(deployed);
+            const size_t tuned = name.find(".ft-");
+            if (tuned != std::string::npos) name.erase(tuned);
+            if (name.size() > 11)
+            {
+                const size_t at = name.size() - 11;
+                bool date = name[at] == '-' && name[at + 5] == '-' && name[at + 8] == '-';
+                for (const size_t i : { 1, 2, 3, 4, 6, 7, 9, 10 })
+                    date = date && std::isdigit(static_cast<unsigned char>(name[at + i]));
+                if (date) name.erase(at);
+            }
+            return name;
         }
 
         /*
-            The model that relay.cpp knows by the name of a model deployed, whatever its case: one
-            of OpenAI (chatgpt_models, foundry_openai_models) or of Anthropic (claude_models).
+            Whether a model deployed is one of OpenAI, whose models that reason refuse the sampling
+            and max_tokens: gpt-, then o and a digit, apart from gpt-oss, which Azure serves as the
+            models of the other publishers.
+        */
+        bool openai_model(const std::string& deployed)
+        {
+            const std::string name = lowercase(deployed);
+            if (name.compare(0, 7, "gpt-oss") == 0) return false;
+            return name.compare(0, 4, "gpt-") == 0
+                || (name.size() > 1 && name[0] == 'o' && std::isdigit(static_cast<unsigned char>(name[1])));
+        }
+
+        /*
+            Whether a model deployed answers the chat completions: those of embeddings, speech,
+            images, video and documents stay aside, with the models of OpenAI that the interface of
+            the responses serves alone, its codex models, its pro models and its model of the use
+            of a computer.
+        */
+        bool chat_model(const std::string& deployed)
+        {
+            const std::string name = lowercase(deployed);
+            for (const char* other : { "embed", "rerank", "whisper", "tts", "transcribe", "realtime", "audio",
+                    "dall-e", "image", "sora", "flux", "stable-diffusion", "ocr", "document-ai", "decision", "codex",
+                    "computer-use" })
+                if (name.find(other) != std::string::npos) return false;
+            const std::string base = base_model_name(deployed);
+            const bool pro = base.size() > 4 && base.compare(base.size() - 4, 4, "-pro") == 0;
+            return !(pro && openai_model(deployed));
+        }
+
+        /*
+            The model that relay.cpp knows by the name of a model deployed (base_model_name()): one
+            of OpenAI (chatgpt_models, foundry_openai_models), of the other publishers of Microsoft
+            Foundry (foundry_partner_models) or of Anthropic (claude_models).
         */
         bool known_deployed(const std::string& deployed, relay_model& m)
         {
-            const std::string name = lowercase(deployed);
-            for (const known_model& k : chatgpt_models)
-                if (name == k.id)
-                {
-                    m = model_of(k);
-                    return true;
-                }
-            for (const known_model& k : foundry_openai_models)
-                if (name == k.id)
-                {
-                    m = model_of(k);
-                    return true;
-                }
-            for (const known_model& k : claude_models)
-                if (name == k.id)
-                {
-                    m = model_of(k);
-                    return true;
-                }
+            const std::string name = base_model_name(deployed);
+            const std::pair<const known_model*, size_t> tables[] = {
+                { chatgpt_models, sizeof(chatgpt_models) / sizeof(chatgpt_models[0]) },
+                { foundry_openai_models, sizeof(foundry_openai_models) / sizeof(foundry_openai_models[0]) },
+                { foundry_partner_models, sizeof(foundry_partner_models) / sizeof(foundry_partner_models[0]) },
+                { claude_models, sizeof(claude_models) / sizeof(claude_models[0]) },
+            };
+            for (const auto& t : tables)
+                for (size_t i = 0; i < t.second; ++i)
+                    if (name == t.first[i].id)
+                    {
+                        m = model_of(t.first[i]);
+                        return true;
+                    }
             return false;
         }
 
@@ -1181,8 +1272,8 @@ namespace albireo
         }
 
         /*
-            A request of the chat completions of Microsoft Foundry to a model that reasons, whose
-            models of OpenAI refuse the sampling and max_tokens: the bound of the answer goes to
+            A request of the chat completions of Microsoft Foundry to a model of OpenAI that reasons,
+            which refuses the sampling and max_tokens: the bound of the answer goes to
             max_completion_tokens, which holds its reasoning too.
         */
         void foundry_reasoning(json& body, const relay_model& m)
@@ -2616,7 +2707,7 @@ namespace albireo
             leaves the deployment to the model it is named after.
         */
         const bool foundry = r.provider == "foundry";
-        bool foundry_messages = false;
+        bool foundry_messages = false, foundry_openai = false;
         if (foundry)
         {
             foundry_resolve(r, st.offline, &j->control);
@@ -2626,7 +2717,9 @@ namespace albireo
                 return;
             }
             relay_model_of(r, m);
-            foundry_messages = anthropic_model(foundry_deployed(r));
+            const std::string deployed = foundry_deployed(r);
+            foundry_messages = anthropic_model(deployed);
+            foundry_openai = openai_model(deployed);
         }
         std::vector<message> msgs = messages_of(request);
 
@@ -2739,7 +2832,7 @@ namespace albireo
         json body = claude ? claude_body(m, msgs, request, effort, web)
             : chatgpt ? chatgpt_body(m, msgs, request, effort, web, !left_out.summary, !left_out.stream)
             : openai_body(r, m, msgs, request, effort, reasoning_off);
-        if (foundry && !claude) foundry_reasoning(body, m);
+        if (foundry_openai && !claude) foundry_reasoning(body, m);
         msgs.clear();
 
         /*
@@ -3267,7 +3360,8 @@ namespace albireo
                     "foundry_address");
             if (r.secret.empty()) return refuse("the key is missing", "relay_key_missing");
             if (settings_().offline)
-                return refuse("offline mode: Microsoft Foundry needs the Internet", "relay_offline");
+                return refuse(std::string("offline mode: ") + provider_name("foundry") + " needs the Internet",
+                    "relay_offline");
             std::vector<foundry_deployment> deployments;
             json failure;
             if (!foundry_fetch(r, false, 30, nullptr, deployments, failure)) return failure;

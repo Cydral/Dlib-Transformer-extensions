@@ -904,6 +904,15 @@ namespace albireo
                 return nullptr;
             }
 
+            // The first deployment of the list of the resource, in a field of the model left empty.
+            void choose_first_deployment()
+            {
+                const json& models = foundry_models;
+                const auto& listed = models.elements();
+                if (relay_provider() == "foundry" && field_text(relay.model_edit).empty() && !listed.empty())
+                    ui::set_text(relay.model_edit, widen(listed.front()["id"].as_string()));
+            }
+
             // Whether the deployment typed for Microsoft Foundry deploys a model whose traits the service knows.
             bool foundry_known() const
             {
@@ -1272,6 +1281,21 @@ namespace albireo
                 batch([this]() { relay_show(); });
             }
 
+            /*
+                The buttons of the sign-in to GitHub Copilot: the sign-in while no token serves, none
+                stored or the one stored refused by GitHub, a token typed in its place included, or to
+                end the sign-in that waits for its code; the sign-out once a token is stored or typed,
+                refused or not.
+            */
+            void enable_copilot_buttons()
+            {
+                const std::string token = field_text(relay.secret);
+                const bool serving = token == relay_secret_mask_text() && !copilot_refused;
+                ui::set_text(relay.sign_in, signing_in ? tr("btn_cancel_sign_in") : tr("btn_sign_in"));
+                ui::enable(relay.sign_in, signing_in || (!relay_busy && !serving));
+                ui::enable(relay.sign_out, !relay_busy && !signing_in && !token.empty());
+            }
+
             // The texts and the controls of the page of the relay for the provider chosen (relay_update()).
             void relay_show()
             {
@@ -1280,16 +1304,16 @@ namespace albireo
                 const bool foundry = relay_provider() == "foundry";
                 /*
                     An engine of OpenAI and Microsoft Foundry: an address and a model typed, the
-                    traits of the model given unless the service knows the model of the deployment.
+                    traits of the model given for an engine of OpenAI, and for a deployment chosen or
+                    typed whose model the service does not know.
                 */
                 const bool typed = openai || foundry;
-                const bool traits_given = openai || (foundry && !foundry_known());
+                const bool traits_given = openai || (foundry && !relay_model().empty() && !foundry_known());
                 const std::string auth = relay_auth();
                 const bool in_clear = relay_in_clear();
                 ui::set_text(relay.secret_label, copilot ? tr("relay_copilot_token")
                     : auth == "basic" ? tr("relay_password") : tr("relay_key"));
                 ui::set_text(relay.url_label, foundry ? tr("relay_foundry_url") : tr("relay_url"));
-                ui::set_text(relay.model_label, foundry ? tr("relay_foundry_model") : tr("relay_model"));
                 ui::set_text(relay.account, copilot_account_text());
                 ui::set_text(relay.traits, openai ? (in_clear ? tr("relay_http_warning") : L"") : relay_traits());
                 ui::enable(relay.tags, ui::checked(relay.pseudonymize));
@@ -1304,11 +1328,7 @@ namespace albireo
                     : p["found"].as_bool(false) ? tr("relay_pseudalis_found") : missing);
                 for (HWND c : { relay.test, relay.save, relay.enabled, relay.provider, relay.refresh })
                     ui::enable(c, !relay_busy);
-                // A sign-in waits for its code until it ends; signing out takes a token stored or typed.
-                ui::enable(relay.sign_in, !relay_busy && !signing_in);
-                ui::set_text(relay.sign_in, signing_in ? tr("btn_cancel_sign_in") : tr("btn_sign_in"));
-                if (signing_in) ui::enable(relay.sign_in, true);
-                ui::enable(relay.sign_out, !relay_busy && !signing_in && !field_text(relay.secret).empty());
+                enable_copilot_buttons();
                 if (page != 1) return;
                 const bool basic = openai && auth == "basic", keyed = auth != "none";
                 // The offline mode keeps the engines of this computer and of its local network alone.
@@ -1555,7 +1575,11 @@ namespace albireo
                     ui::set_text(relay.status, text);
                     // The models of an engine of OpenAI, or the deployments of the resource, fill the proposals.
                     if (relay_provider() == "openai" || foundry) fill_relay_proposals(r["models"]);
-                    if (foundry) foundry_models = r["details"];
+                    if (foundry)
+                    {
+                        foundry_models = r["details"];
+                        choose_first_deployment();
+                    }
                 }
                 else if (tag == R_RELAY_TEST)
                 {
@@ -1638,9 +1662,11 @@ namespace albireo
                 }
                 auto field = [&](HWND label, HWND control, int width, int height) {
                     if (!IsWindowVisible(control)) return;
-                    ui::place(label, m, y + px(4), label_w - g, px(22));
+                    // A label longer than its column takes the lines it needs, its row growing with them.
+                    const int lines = std::max(px(22), ui::text_height(label, label_w - g));
+                    ui::place(label, m, y + px(4), label_w - g, lines);
                     ui::place(control, field_x, y, width, height);
-                    y += row;
+                    y += std::max(row, lines + px(12));
                 };
                 field(relay.provider_label, relay.provider, field_w, px(200));
                 // GitHub Copilot: its account, the buttons of its sign-in under it, then its application.
@@ -2237,6 +2263,7 @@ namespace albireo
                         foundry_models = r["ok"].as_bool(false) ? r["details"] : json::array();
                         if (!r["ok"].as_bool(false) && r["error"].is_string())
                             ui::set_text(relay.status, relay_failure(r));
+                        choose_first_deployment();
                         relay_update();
                     }
                     if (relay_provider() == "copilot")
@@ -2671,7 +2698,7 @@ namespace albireo
                     {
                         if (field_text(relay.secret) != relay_secret_mask_text()) copilot_user.clear();
                         ui::set_text(relay.account, copilot_account_text());
-                        ui::enable(relay.sign_out, !relay_busy && !signing_in && !field_text(relay.secret).empty());
+                        enable_copilot_buttons();
                     }
                     break;
                 case IDC_R_SIGN_IN: copilot_sign_in(); break;

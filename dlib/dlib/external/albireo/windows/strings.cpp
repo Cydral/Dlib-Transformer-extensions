@@ -299,8 +299,8 @@ namespace albireo
             { "relay_enabled", { "Turn on the relay", "Activer le relais", "Relais einschalten", "Attiva l'inoltro",
                 "Activar el relé" } },
             { "relay_provider", { "Provider", "Fournisseur", "Anbieter", "Fornitore", "Proveedor" } },
-            { "relay_provider_openai", { "Engine of the OpenAI interface", "Moteur de l'interface OpenAI",
-                "Engine der OpenAI-Schnittstelle", "Motore dell'interfaccia OpenAI", "Motor de la interfaz OpenAI" } },
+            { "relay_provider_openai", { "OpenAI API (Standard)", "OpenAI API (Standard)", "OpenAI API (Standard)",
+                "OpenAI API (Standard)", "OpenAI API (Standard)" } },
             { "relay_provider_chatgpt", { "ChatGPT (OpenAI)", "ChatGPT (OpenAI)", "ChatGPT (OpenAI)",
                 "ChatGPT (OpenAI)", "ChatGPT (OpenAI)" } },
             { "relay_provider_ollama", { "Ollama (cloud)", "Ollama (cloud)", "Ollama (Cloud)", "Ollama (cloud)",
@@ -309,8 +309,8 @@ namespace albireo
                 "Claude (Anthropic)", "Claude (Anthropic)" } },
             { "relay_provider_copilot", { "GitHub Copilot", "GitHub Copilot", "GitHub Copilot", "GitHub Copilot",
                 "GitHub Copilot" } },
-            { "relay_provider_foundry", { "Microsoft Foundry", "Microsoft Foundry", "Microsoft Foundry",
-                "Microsoft Foundry", "Microsoft Foundry" } },
+            { "relay_provider_foundry", { "Foundry AI (Microsoft)", "Foundry AI (Microsoft)", "Foundry AI (Microsoft)",
+                "Foundry AI (Microsoft)", "Foundry AI (Microsoft)" } },
             // GitHub Copilot: its account, its sign-in through GitHub, its token and its models.
             { "relay_copilot_account", { "GitHub account", "Compte GitHub", "GitHub-Konto", "Account GitHub",
                 "Cuenta de GitHub" } },
@@ -379,31 +379,32 @@ namespace albireo
                 "Von GitHub Copilot abgemeldet: Das Token ist gelöscht.",
                 "Disconnesso da GitHub Copilot: il token è eliminato.",
                 "Sesión cerrada en GitHub Copilot: el token se ha eliminado." } },
-            // Microsoft Foundry: the endpoint of a resource, its key and its deployments.
-            { "relay_foundry_url", { "Endpoint of the resource", "Point de terminaison de la ressource",
-                "Endpunkt der Ressource", "Endpoint della risorsa", "Punto de conexión del recurso" } },
-            { "relay_foundry_model", { "Deployment", "Déploiement", "Bereitstellung", "Distribuzione",
-                "Implementación" } },
+            // Foundry AI (Microsoft Foundry): the endpoint of a resource, its key and the models it deploys.
+            { "relay_foundry_url", { "Endpoint", "Point de terminaison", "Endpunkt", "Endpoint",
+                "Punto de conexión" } },
             { "relay_foundry_hint", { "The endpoint and the keys of the resource are on its page in the Azure portal "
-                "or in the Foundry portal; the list of the field gives the deployments of its models.",
+                "or in the Foundry portal; once both are given, the list offers the models deployed on the resource, "
+                "with their traits.",
                 "Le point de terminaison et les clés de la ressource figurent sur sa page dans le portail Azure ou "
-                "dans le portail Foundry ; la liste du champ donne les déploiements de ses modèles.",
+                "dans le portail Foundry ; une fois les deux saisis, la liste propose les modèles déployés sur la "
+                "ressource, avec leurs caractéristiques.",
                 "Endpunkt und Schlüssel der Ressource stehen auf ihrer Seite im Azure-Portal oder im Foundry-Portal; "
-                "die Liste des Felds zeigt die Bereitstellungen ihrer Modelle.",
+                "sind beide angegeben, bietet die Liste die auf der Ressource bereitgestellten Modelle mit ihren "
+                "Merkmalen an.",
                 "L'endpoint e le chiavi della risorsa si trovano nella sua pagina del portale di Azure o del portale "
-                "Foundry; l'elenco del campo mostra le distribuzioni dei suoi modelli.",
+                "Foundry; una volta indicati entrambi, l'elenco propone i modelli distribuiti sulla risorsa, con le "
+                "loro caratteristiche.",
                 "El punto de conexión y las claves del recurso figuran en su página del portal de Azure o del portal "
-                "de Foundry; la lista del campo muestra las implementaciones de sus modelos." } },
-            // The model that a deployment of the resource serves ({m}).
-            { "relay_foundry_deployed", { "Deployment of {m}", "Déploiement de {m}", "Bereitstellung von {m}",
-                "Distribuzione di {m}", "Implementación de {m}" } },
-            { "relay_foundry_unknown", { "Deployment of {m}, a model whose traits Albireo does not know: give them "
-                "below.",
-                "Déploiement de {m}, un modèle dont Albireo ne connaît pas les caractéristiques : indiquez-les "
-                "ci-dessous.",
-                "Bereitstellung von {m}, einem Modell, dessen Merkmale Albireo nicht kennt: Geben Sie sie unten an.",
-                "Distribuzione di {m}, un modello di cui Albireo non conosce le caratteristiche: indicarle qui sotto.",
-                "Implementación de {m}, un modelo cuyas características Albireo no conoce: indíquelas abajo." } },
+                "de Foundry; una vez indicados ambos, la lista ofrece los modelos implementados en el recurso, con "
+                "sus características." } },
+            // The model that a deployment of the resource serves ({m}), whose name the list gives.
+            { "relay_foundry_deployed", { "Deployed model: {m}", "Modèle déployé : {m}", "Bereitgestelltes Modell: {m}",
+                "Modello distribuito: {m}", "Modelo implementado: {m}" } },
+            { "relay_foundry_unknown", { "Deployed model: {m}, whose traits Albireo does not know; give them below.",
+                "Modèle déployé : {m}, dont Albireo ne connaît pas les caractéristiques ; indiquez-les ci-dessous.",
+                "Bereitgestelltes Modell: {m}, dessen Merkmale Albireo nicht kennt; geben Sie sie unten an.",
+                "Modello distribuito: {m}, di cui Albireo non conosce le caratteristiche; indicarle qui sotto.",
+                "Modelo implementado: {m}, cuyas características Albireo no conoce; indíquelas abajo." } },
             { "relay_foundry_note", { "Azure bills the tokens of each request to the subscription of the resource, at "
                 "the price of the model and of the deployment type.",
                 "Azure facture les jetons de chaque requête à l'abonnement de la ressource, au prix du modèle et du "
@@ -414,12 +415,12 @@ namespace albireo
                 "tipo di distribuzione.",
                 "Azure factura los tokens de cada solicitud a la suscripción del recurso, al precio del modelo y del "
                 "tipo de implementación." } },
-            { "relay_foundry_test_ok", { "The resource answers: {n} deployments.", "La ressource répond : {n} "
-                "déploiements.", "Die Ressource antwortet: {n} Bereitstellungen.",
-                "La risorsa risponde: {n} distribuzioni.", "El recurso responde: {n} implementaciones." } },
-            { "relay_foundry_unlisted", { "{m} is not among its deployments.", "{m} ne figure pas parmi ses "
-                "déploiements.", "{m} ist nicht unter ihren Bereitstellungen.", "{m} non è tra le sue distribuzioni.",
-                "{m} no figura entre sus implementaciones." } },
+            { "relay_foundry_test_ok", { "The resource answers: {n} deployed models.", "La ressource répond : {n} "
+                "modèles déployés.", "Die Ressource antwortet: {n} bereitgestellte Modelle.",
+                "La risorsa risponde: {n} modelli distribuiti.", "El recurso responde: {n} modelos implementados." } },
+            { "relay_foundry_unlisted", { "{m} is not among its deployed models.", "{m} ne figure pas parmi ses "
+                "modèles déployés.", "{m} ist nicht unter ihren bereitgestellten Modellen.",
+                "{m} non è tra i suoi modelli distribuiti.", "{m} no figura entre sus modelos implementados." } },
             { "relay_url", { "Address of the interface", "Adresse de l'interface", "Adresse der Schnittstelle",
                 "Indirizzo dell'interfaccia", "Dirección de la interfaz" } },
             { "relay_auth", { "Authentication", "Authentification", "Authentifizierung", "Autenticazione",
@@ -431,12 +432,13 @@ namespace albireo
             { "relay_user", { "User", "Utilisateur", "Benutzer", "Utente", "Usuario" } },
             { "relay_key", { "Key", "Clé", "Schlüssel", "Chiave", "Clave" } },
             { "relay_password", { "Password", "Mot de passe", "Passwort", "Password", "Contraseña" } },
-            { "relay_model", { "Model", "Modèle", "Modell", "Modello", "Modelo" } },
+            { "relay_model", { "Available models", "Modèles disponibles", "Verfügbare Modelle", "Modelli disponibili",
+                "Modelos disponibles" } },
             { "relay_context", { "Context window (tokens)", "Fenêtre de contexte (jetons)", "Kontextfenster (Token)",
                 "Finestra di contesto (token)", "Ventana de contexto (tokens)" } },
             { "relay_output", { "Tokens of an answer at most", "Jetons d'une réponse au plus",
                 "Höchstens Token einer Antwort", "Token di una risposta al massimo",
-                "Tokens de una respuesta como máximo" } },
+                "Tokens máximos por respuesta" } },
             { "relay_images", { "The model reads images", "Le modèle lit les images", "Das Modell liest Bilder",
                 "Il modello legge le immagini", "El modelo lee imágenes" } },
             { "relay_reasoning", { "The model takes a reasoning effort", "Le modèle prend un effort de réflexion",
@@ -491,15 +493,15 @@ namespace albireo
                 "Inviare i tag dei valori (altrimenti solo i loro sostituti)",
                 "Enviar las etiquetas de los valores (si no, solo sus sustitutos)" } },
             { "relay_offline_note", { "Offline mode: only an engine of this computer or of the local network stays "
-                "within reach; ChatGPT, Claude, Ollama, GitHub Copilot and Microsoft Foundry need the Internet.",
+                "within reach; ChatGPT, Claude, Ollama, GitHub Copilot and Foundry AI need the Internet.",
                 "Mode hors ligne : seul un moteur de cet ordinateur ou du réseau local reste joignable ; ChatGPT, "
-                "Claude, Ollama, GitHub Copilot et Microsoft Foundry demandent l'accès à Internet.",
+                "Claude, Ollama, GitHub Copilot et Foundry AI demandent l'accès à Internet.",
                 "Offlinemodus: Nur eine Engine dieses Computers oder des lokalen Netzwerks bleibt erreichbar; "
-                "ChatGPT, Claude, Ollama, GitHub Copilot und Microsoft Foundry benötigen das Internet.",
+                "ChatGPT, Claude, Ollama, GitHub Copilot und Foundry AI benötigen das Internet.",
                 "Modalità offline: resta raggiungibile solo un motore di questo computer o della rete locale; "
-                "ChatGPT, Claude, Ollama, GitHub Copilot e Microsoft Foundry richiedono Internet.",
+                "ChatGPT, Claude, Ollama, GitHub Copilot e Foundry AI richiedono Internet.",
                 "Modo sin conexión: solo sigue accesible un motor de este equipo o de la red local; ChatGPT, Claude, "
-                "Ollama, GitHub Copilot y Microsoft Foundry necesitan Internet." } },
+                "Ollama, GitHub Copilot y Foundry AI necesitan Internet." } },
             { "relay_keep", { "Leave the substitutes in the answers, to check what leaves this computer",
                 "Laisser les substituts dans les réponses, pour vérifier ce qui quitte cet ordinateur",
                 "Ersatzwerte in den Antworten belassen, um zu prüfen, was diesen Computer verlässt",
@@ -743,12 +745,11 @@ namespace albireo
                 "Die Adresse ist ungültig: https://, gefolgt vom Endpunkt der Ressource.",
                 "L'indirizzo non è valido: https:// seguito dall'endpoint della risorsa.",
                 "La dirección no es válida: https:// seguido del punto de conexión del recurso." } },
-            { "err_foundry_not_resource", { "The address answers without the list of the deployments of a resource "
-                "of Microsoft Foundry.", "L'adresse répond sans la liste des déploiements d'une ressource Microsoft "
-                "Foundry.", "Die Adresse antwortet ohne die Liste der Bereitstellungen einer Microsoft-Foundry-"
-                "Ressource.", "L'indirizzo risponde senza l'elenco delle distribuzioni di una risorsa Microsoft "
-                "Foundry.", "La dirección responde sin la lista de implementaciones de un recurso de Microsoft "
-                "Foundry." } },
+            { "err_foundry_not_resource", { "The address answers without the list of the models deployed on a "
+                "Foundry resource.", "L'adresse répond sans la liste des modèles déployés d'une ressource Foundry.",
+                "Die Adresse antwortet ohne die Liste der Modelle, die auf einer Foundry-Ressource bereitgestellt "
+                "sind.", "L'indirizzo risponde senza l'elenco dei modelli distribuiti su una risorsa Foundry.",
+                "La dirección responde sin la lista de los modelos implementados en un recurso de Foundry." } },
             { "err_copilot_no_application", { "No GitHub application is given for the sign-in: type the client ID of "
                 "an OAuth application of GitHub whose device flow is turned on, or a token.",
                 "Aucune application GitHub n'est indiquée pour la connexion : saisissez le client ID d'une application "
