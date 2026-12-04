@@ -17,7 +17,7 @@ namespace albireo
     const char* const embedding_role = "embedding";
     const char* const proxy_password_mask = "********";
     const char* const relay_secret_mask = "********";
-    const char* const relay_providers[5] = { "openai", "chatgpt", "claude", "ollama", "copilot" };
+    const char* const relay_providers[6] = { "openai", "chatgpt", "claude", "ollama", "copilot", "foundry" };
 
     namespace
     {
@@ -251,9 +251,10 @@ namespace albireo
         */
         bool settle_secret(const relay_profile& held, const std::string& provider, relay_profile& out)
         {
+            // GitHub Copilot and Microsoft Foundry take a key alone.
+            if (provider == "copilot" || provider == "foundry") out.auth = "key";
             if (provider == "copilot")
             {
-                out.auth = "key";
                 const bool typed = out.secret != relay_secret_mask && out.secret != held.secret;
                 out.user = typed ? std::string() : held.user;
                 out.url = typed ? std::string() : held.url;

@@ -974,8 +974,10 @@ namespace albireo
             }
             const std::string auth = r["auth"].as_string();
             if (r.contains("auth") && auth != "key" && auth != "basic" && auth != "none") return fail("auth");
+            // The base of an engine of OpenAI, or an endpoint of a resource of Microsoft Foundry (a query allowed).
+            const std::string url = r["url"].as_string();
             if (r.contains("url") && !(plain_text(r["url"], 2048)
-                    && (r["url"].as_string().empty() || valid_relay_url(r["url"].as_string()))))
+                    && (url.empty() || valid_relay_url(url) || valid_foundry_url(url))))
                 return fail("url");
             if (r.contains("model") && !plain_text(r["model"], 256)) return fail("model");
             if (r.contains("user")

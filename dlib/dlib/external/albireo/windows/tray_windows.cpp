@@ -601,7 +601,7 @@ namespace albireo
         enum { T_REFRESH = 1, T_SIGN_IN = 2 };
         // The providers of the relay, in the order of the service (relay_providers of host/settings.h), and
         // its authentications, each in the order of its list.
-        const char* const relay_providers[5] = { "openai", "chatgpt", "claude", "ollama", "copilot" };
+        const char* const relay_providers[6] = { "openai", "chatgpt", "claude", "ollama", "copilot", "foundry" };
         const char* const relay_auths[3] = { "key", "basic", "none" };
         // The light blue of the rows of the models that suit this computer, which reads on the white of the list.
         const COLORREF suited_color = RGB(30, 110, 230);
@@ -685,6 +685,11 @@ namespace albireo
             */
             json copilot_models = json::array();
             std::string copilot_user;
+            /*
+                Microsoft Foundry: the deployments of models of chat of the resource as the latest
+                listing gave them, with the model of each one and its traits.
+            */
+            json foundry_models = json::array();
             /*
                 The model of the profile of GitHub Copilot that the form shows, which a saving keeps
                 while the list is empty: before the list of the account comes, or when it fails.
@@ -867,7 +872,7 @@ namespace albireo
 
             std::string relay_provider() const
             {
-                return relay_providers[std::min(selection(relay.provider), 4)];
+                return relay_providers[std::min(selection(relay.provider), 5)];
             }
 
             // The authentication of a provider: the one chosen for an engine of OpenAI, a key for the others.
@@ -891,6 +896,21 @@ namespace albireo
                 return nullptr;
             }
 
+            // The deployment of the list of the resource of Microsoft Foundry that id names.
+            const json* foundry_model(const std::string& id) const
+            {
+                for (const auto& m : foundry_models.elements())
+                    if (m["id"].as_string() == id) return &m;
+                return nullptr;
+            }
+
+            // Whether the deployment typed for Microsoft Foundry deploys a model whose traits the service knows.
+            bool foundry_known() const
+            {
+                const json* m = foundry_model(field_text(relay.model_edit));
+                return m && (*m)["known"].as_bool(false);
+            }
+
             std::string relay_auth() const { return relay_auth(relay_provider()); }
 
             const json* provider_info(const std::string& id) const
@@ -900,10 +920,13 @@ namespace albireo
                 return nullptr;
             }
 
-            // The model chosen for a provider: in the list of its models, or typed for an engine of OpenAI.
+            /*
+                The model chosen for a provider: in the list of its models, typed for an engine of
+                OpenAI, or the deployment typed or chosen for Microsoft Foundry.
+            */
             std::string relay_model(const std::string& provider) const
             {
-                if (provider == "openai") return field_text(relay.model_edit);
+                if (provider == "openai" || provider == "foundry") return field_text(relay.model_edit);
                 // GitHub Copilot with an empty list: the model of its settings, which a saving keeps.
                 if (provider == "copilot" && relay_models.empty()) return copilot_kept;
                 const LRESULT i = SendMessageW(relay.model_list, CB_GETCURSEL, 0, 0);
@@ -915,18 +938,29 @@ namespace albireo
 
             /*
                 The profile of a provider as the form holds it: its address, its model, its
-                authentication and its secret, with what its model offers for an engine of OpenAI.
+                authentication and its secret, with what its model offers for an engine of OpenAI
+                and for a deployment of Microsoft Foundry.
             */
             json relay_profile(const std::string& provider) const
             {
                 json p = json::object();
                 const std::string auth = relay_auth(provider);
-                p["url"] = provider == "openai" ? field_text(relay.url) : std::string();
+                const bool foundry = provider == "foundry";
+                p["url"] = provider == "openai" || foundry ? field_text(relay.url) : std::string();
                 p["model"] = relay_model(provider);
                 p["auth"] = auth;
                 p["user"] = auth == "basic" ? field_text(relay.user) : std::string();
                 p["secret"] = auth == "none" ? std::string() : field_text(relay.secret);
-                if (provider == "openai")
+                // A deployment of a model that the service knows: the traits of its list, kept when the list fails.
+                const json* deployed = foundry ? foundry_model(p["model"].as_string()) : nullptr;
+                if (deployed && (*deployed)["known"].as_bool(false))
+                {
+                    p["context"] = (*deployed)["context"];
+                    p["max_output"] = (*deployed)["max_output"];
+                    p["images"] = (*deployed)["images"];
+                    p["reasoning"] = (*deployed)["thinking"].as_string() != "none";
+                }
+                else if (provider == "openai" || foundry)
                 {
                     const long long context = std::wcstoll(ui::text_of(relay.context).c_str(), nullptr, 10);
                     const long long output = std::wcstoll(ui::text_of(relay.output).c_str(), nullptr, 10);
@@ -1086,9 +1120,9 @@ namespace albireo
                 relay_drafts.clear();
                 SendMessageW(relay.enabled, BM_SETCHECK, r["enabled"].as_bool(false) ? BST_CHECKED : BST_UNCHECKED, 0);
                 relay_shown = relay_providers[0];
-                for (int i = 0; i < 5; ++i)
+                for (int i = 0; i < 6; ++i)
                     if (r["provider"].as_string() == relay_providers[i]) relay_shown = relay_providers[i];
-                for (int i = 0; i < 5; ++i)
+                for (int i = 0; i < 6; ++i)
                     if (relay_shown == relay_providers[i]) SendMessageW(relay.provider, CB_SETCURSEL, i, 0);
                 const std::pair<HWND, const char*> boxes[] = { { relay.pseudonymize, "pseudonymize" },
                     { relay.tags, "tags" }, { relay.keep, "keep_substitutes" } };
@@ -1147,13 +1181,45 @@ namespace albireo
                     }
                 SendMessageW(relay.model_list, CB_SETCURSEL,
                     relay_models.empty() ? static_cast<WPARAM>(-1) : static_cast<WPARAM>(chosen), 0);
-                if (relay_provider() == "openai") ui::set_text(relay.model_edit, widen(model));
+                if (relay_provider() == "openai" || relay_provider() == "foundry")
+                    ui::set_text(relay.model_edit, widen(model));
                 relay_update();
             }
 
-            // What the model chosen offers, as the service knows it, or as the account of GitHub Copilot lists it.
+            // The context, the answer, the images and the reasoning of a model, as the service gives them.
+            std::wstring model_traits(const json& m) const
+            {
+                std::string efforts;
+                for (const auto& e : m["efforts"].elements())
+                    efforts += (efforts.empty() ? "" : ", ") + e.as_string();
+                const std::string thinking = m["thinking"].as_string();
+                const std::wstring reasoning = thinking == "none" ? tr("relay_no")
+                    : efforts.empty() ? tr("relay_yes") : widen(efforts);
+                return tr("relay_traits", { { "c", ui::format_decimal(m["context"].as_double(), 0) },
+                    { "o", ui::format_decimal(m["max_output"].as_double(), 0) } })
+                    + L" · " + tr("relay_traits_images") + L" " + (m["images"].as_bool(false) ? tr("relay_yes")
+                    : tr("relay_no")) + L" · " + tr("relay_traits_reasoning") + L" " + reasoning;
+            }
+
+            /*
+                What the model chosen offers, as the service knows it, as the account of GitHub
+                Copilot lists it, or as the list of the resource of Microsoft Foundry gives the
+                model of the deployment typed.
+            */
             std::wstring relay_traits() const
             {
+                if (relay_provider() == "foundry")
+                {
+                    // Before the list, or a deployment it does not name: where the endpoint and the key are.
+                    const json* d = foundry_model(relay_model());
+                    if (!d) return tr("relay_foundry_hint");
+                    const std::string deployed = (*d)["deployed"].as_string();
+                    const std::wstring what = (*d)["known"].as_bool(false)
+                        ? tr("relay_foundry_deployed", { { "m", (*d)["name"].str(deployed) } }) + L"\n"
+                            + model_traits(*d)
+                        : tr("relay_foundry_unknown", { { "m", deployed } });
+                    return what + L"\n" + tr("relay_foundry_note");
+                }
                 const bool copilot = relay_provider() == "copilot";
                 const json* p = provider_info(relay_provider());
                 if (!p) return L"";
@@ -1168,16 +1234,7 @@ namespace albireo
                 for (const auto& m : models.elements())
                 {
                     if (!copilot && m["id"].as_string() != relay_model()) continue;
-                    std::string efforts;
-                    for (const auto& e : m["efforts"].elements())
-                        efforts += (efforts.empty() ? "" : ", ") + e.as_string();
-                    const std::string thinking = m["thinking"].as_string();
-                    std::wstring reasoning = thinking == "none" ? tr("relay_no")
-                        : efforts.empty() ? tr("relay_yes") : widen(efforts);
-                    std::wstring text = tr("relay_traits", { { "c", ui::format_decimal(m["context"].as_double(), 0) },
-                        { "o", ui::format_decimal(m["max_output"].as_double(), 0) } })
-                        + L" · " + tr("relay_traits_images") + L" " + (m["images"].as_bool(false) ? tr("relay_yes")
-                        : tr("relay_no")) + L" · " + tr("relay_traits_reasoning") + L" " + reasoning;
+                    std::wstring text = model_traits(m);
                     // What a request costs with the providers that bill each of them.
                     if (relay_provider() == "ollama") text += L"\n" + tr("relay_ollama_note");
                     if (relay_provider() == "chatgpt") text += L"\n" + tr("relay_chatgpt_note");
@@ -1220,10 +1277,19 @@ namespace albireo
             {
                 const bool openai = relay_provider() == "openai";
                 const bool copilot = relay_provider() == "copilot";
+                const bool foundry = relay_provider() == "foundry";
+                /*
+                    An engine of OpenAI and Microsoft Foundry: an address and a model typed, the
+                    traits of the model given unless the service knows the model of the deployment.
+                */
+                const bool typed = openai || foundry;
+                const bool traits_given = openai || (foundry && !foundry_known());
                 const std::string auth = relay_auth();
                 const bool in_clear = relay_in_clear();
                 ui::set_text(relay.secret_label, copilot ? tr("relay_copilot_token")
                     : auth == "basic" ? tr("relay_password") : tr("relay_key"));
+                ui::set_text(relay.url_label, foundry ? tr("relay_foundry_url") : tr("relay_url"));
+                ui::set_text(relay.model_label, foundry ? tr("relay_foundry_model") : tr("relay_model"));
                 ui::set_text(relay.account, copilot_account_text());
                 ui::set_text(relay.traits, openai ? (in_clear ? tr("relay_http_warning") : L"") : relay_traits());
                 ui::enable(relay.tags, ui::checked(relay.pseudonymize));
@@ -1249,17 +1315,18 @@ namespace albireo
                 const bool offline = relay_info["relay"]["offline"].as_bool(false);
                 const std::pair<HWND, bool> shown[] = { { relay.intro, true }, { relay.enabled, true },
                     { relay.offline_note, offline },
-                    { relay.provider_label, true }, { relay.provider, true }, { relay.url_label, openai },
-                    { relay.url, openai }, { relay.auth_label, openai }, { relay.auth, openai },
+                    { relay.provider_label, true }, { relay.provider, true }, { relay.url_label, typed },
+                    { relay.url, typed }, { relay.auth_label, openai }, { relay.auth, openai },
                     { relay.user_label, basic }, { relay.user, basic }, { relay.secret_label, keyed },
-                    { relay.secret, keyed }, { relay.model_label, true }, { relay.model_list, !openai },
-                    { relay.model_edit, openai }, { relay.traits, !openai || in_clear },
+                    { relay.secret, keyed }, { relay.model_label, true }, { relay.model_list, !typed },
+                    { relay.model_edit, typed }, { relay.traits, !openai || in_clear },
                     { relay.account_label, copilot }, { relay.account, copilot }, { relay.sign_in, copilot },
                     { relay.sign_out, copilot }, { relay.client_label, copilot && !copilot_application() },
                     { relay.client, copilot && !copilot_application() }, { relay.refresh, true },
-                    { relay.context_label, openai },
-                    { relay.context, openai }, { relay.output_label, openai }, { relay.output, openai },
-                    { relay.images, openai }, { relay.reasoning, openai }, { relay.privacy, true },
+                    { relay.context_label, traits_given },
+                    { relay.context, traits_given }, { relay.output_label, traits_given },
+                    { relay.output, traits_given }, { relay.images, traits_given },
+                    { relay.reasoning, traits_given }, { relay.privacy, true },
                     { relay.pseudonymize, true }, { relay.tags, true }, { relay.keep, true },
                     { relay.pseudalis_icon, true }, { relay.pseudalis, true }, { relay.pseudalis_about, true },
                     { relay.test, true }, { relay.save, true }, { relay.status, true } };
@@ -1308,6 +1375,16 @@ namespace albireo
                     const std::string token = field_text(relay.secret);
                     return token.empty() ? std::string() : "copilot\n" + token;
                 }
+                // Microsoft Foundry: the deployments of the resource of an endpoint in https://, with its key.
+                if (relay_provider() == "foundry")
+                {
+                    const std::string url = field_text(relay.url);
+                    const std::string key = field_text(relay.secret);
+                    if (url.compare(0, 8, "https://") != 0 || url.size() <= 8 || url.find(' ') != std::string::npos
+                        || key.empty())
+                        return std::string();
+                    return "foundry\n" + url + '\n' + key;
+                }
                 if (relay_provider() != "openai") return std::string();
                 const std::string url = field_text(relay.url);
                 const std::string auth = relay_auth();
@@ -1321,15 +1398,26 @@ namespace albireo
             }
 
             /*
-                Asks the engine of OpenAI of the fields for its models, which fill the proposals of
-                the field of the model: at the opening, once the field of its address, of its user
-                or of its key is left, and when the list opens, never while a field is typed, so
-                that no key goes to an address typed halfway.  A listing that fails says nothing,
-                the field staying as typed.
+                Asks the engine of OpenAI of the fields for its models, or the resource of Microsoft
+                Foundry for its deployments, which fill the proposals of the field of the model: at
+                the opening, once the field of its address, of its user or of its key is left, and
+                when the list opens, never while a field is typed, so that no key goes to an address
+                typed halfway.  A listing of an engine of OpenAI that fails says nothing, the field
+                staying as typed; one of Microsoft Foundry says why.
             */
             void list_relay_models()
             {
                 const std::string key = relay_listing_key();
+                // Microsoft Foundry whose endpoint or key was erased: no deployment until both are given.
+                if (key.empty() && relay_provider() == "foundry" && foundry_models.size() > 0)
+                {
+                    relay_list_key.clear();
+                    ++relay_list_seq;
+                    foundry_models = json::array();
+                    fill_relay_proposals(json::array());
+                    relay_update();
+                    return;
+                }
                 // GitHub Copilot whose token was erased: its list empties until a sign-in or a token typed.
                 if (key.empty() && relay_provider() == "copilot" && !relay_list_key.empty())
                 {
@@ -1354,7 +1442,10 @@ namespace albireo
                 });
             }
 
-            // The models of an engine of OpenAI as the proposals of its field, whose text and selection stay.
+            /*
+                The models of an engine of OpenAI, or the deployments of a resource of Microsoft
+                Foundry, as the proposals of the field of the model, whose text and selection stay.
+            */
             void fill_relay_proposals(const json& models)
             {
                 const std::wstring typed = ui::text_of(relay.model_edit);
@@ -1449,17 +1540,22 @@ namespace albireo
                     ui::set_text(relay.status, error_text(r));
                 else if (tag == R_RELAY_TEST && r["ok"].as_bool(false))
                 {
-                    std::wstring text = tr("relay_test_ok", { { "n", std::to_string(r["models"].size()) } });
+                    // Microsoft Foundry names the deployments of its resource.
+                    const bool foundry = relay_provider() == "foundry";
+                    std::wstring text = tr(foundry ? "relay_foundry_test_ok" : "relay_test_ok",
+                        { { "n", std::to_string(r["models"].size()) } });
                     // The base where the interface answers, when the service found it beside the address typed.
                     if (r["url"].is_string()) text += L" " + tr("relay_test_base", { { "u", r["url"].as_string() } });
                     // The model chosen, when the engine does not list it: a name mistyped, or a model not reached.
                     const std::string model = relay_model();
                     bool listed = model.empty() || r["models"].size() == 0;
                     for (const auto& m : r["models"].elements()) listed = listed || m.as_string() == model;
-                    if (!listed) text += L" " + tr("relay_model_unlisted", { { "m", model } });
+                    if (!listed) text += L" " + tr(foundry ? "relay_foundry_unlisted" : "relay_model_unlisted",
+                        { { "m", model } });
                     ui::set_text(relay.status, text);
-                    // The models of an engine of OpenAI fill the proposals of its field.
-                    if (relay_provider() == "openai") fill_relay_proposals(r["models"]);
+                    // The models of an engine of OpenAI, or the deployments of the resource, fill the proposals.
+                    if (relay_provider() == "openai" || foundry) fill_relay_proposals(r["models"]);
+                    if (foundry) foundry_models = r["details"];
                 }
                 else if (tag == R_RELAY_TEST)
                 {
@@ -2133,8 +2229,16 @@ namespace albireo
                 {
                     // The latest listing alone, for the fields it was asked for; a failure leaves no proposal.
                     if (r["seq"].as_int(0) != relay_list_seq) return;
-                    if (relay_provider() == "openai")
+                    if (relay_provider() == "openai" || relay_provider() == "foundry")
                         fill_relay_proposals(r["ok"].as_bool(false) ? r["models"] : json::array());
+                    if (relay_provider() == "foundry")
+                    {
+                        // The deployments with the model of each one; a failure says why.
+                        foundry_models = r["ok"].as_bool(false) ? r["details"] : json::array();
+                        if (!r["ok"].as_bool(false) && r["error"].is_string())
+                            ui::set_text(relay.status, relay_failure(r));
+                        relay_update();
+                    }
                     if (relay_provider() == "copilot")
                     {
                         /*
@@ -2520,10 +2624,15 @@ namespace albireo
                         batch([&]() {
                             relay_drafts[relay_shown] = relay_profile(relay_shown);
                             relay_shown = taken;
+                            // The proposals of the field of the model belong to the provider left.
+                            fill_relay_proposals(json::array());
                             const auto draft = relay_drafts.find(taken);
                             show_relay_profile(draft != relay_drafts.end() ? draft->second
                                 : stored_relay_profile(taken));
                         });
+                        // The models of the provider taken, asked for again: a listing of the one left goes unread.
+                        relay_list_key.clear();
+                        ++relay_list_seq;
                         list_relay_models();
                     }
                     break;
@@ -2536,6 +2645,15 @@ namespace albireo
                     if (code == CBN_SELCHANGE) relay_update();
                     break;
                 case IDC_R_MODEL_EDIT:
+                    /*
+                        Microsoft Foundry: the traits follow the deployment typed or chosen; the field
+                        takes the deployment chosen after its notification, which the one posted
+                        here then reads.
+                    */
+                    if (code == CBN_SELCHANGE && relay_provider() == "foundry")
+                        PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_R_MODEL_EDIT, CBN_EDITCHANGE),
+                            reinterpret_cast<LPARAM>(relay.model_edit));
+                    if (code == CBN_EDITCHANGE && relay_provider() == "foundry") relay_update();
                     // A list opened empty asks again for the models of the fields as they are.
                     if (code != CBN_DROPDOWN) break;
                     if (SendMessageW(relay.model_edit, CB_GETCOUNT, 0, 0) <= 0) relay_list_key.clear();

@@ -2710,6 +2710,81 @@ int main(int argc, char** argv)
                 "event: response.completed\ndata: {\"type\": \"response.completed\", \"response\": {\"status\": "
                 "\"completed\", \"usage\": {\"input_tokens\": 4, \"output_tokens\": 1}}}\n\n", "text/event-stream");
         });
+        /*
+            Microsoft Foundry: the deployments of a resource, its chat completions and its interface
+            of the messages, which the key of the resource opens in the header api-key.
+        */
+        struct foundry_mock
+        {
+            std::mutex m;
+            std::string path, key, authorization, version;
+            json body;
+        } foundry;
+        const std::string foundry_key = "foundry-test-key";
+        auto foundry_request = [&](const httplib::Request& req) {
+            std::lock_guard<std::mutex> lock(foundry.m);
+            foundry.path = req.path;
+            foundry.body = json::parse_or_null(req.body);
+            foundry.key = req.get_header_value("api-key");
+            foundry.authorization = req.get_header_value("Authorization");
+            foundry.version = req.get_header_value("anthropic-version");
+            return foundry.key == foundry_key && foundry.authorization.empty();
+        };
+        relay_server.Get("/openai/deployments", [&](const httplib::Request& req, httplib::Response& res) {
+            if (req.get_header_value("api-key") != foundry_key || req.get_param_value("api-version") != "2022-12-01")
+            {
+                res.status = 401;
+                // Azure names the resource in some of its messages, which the relay masks.
+                res.set_content("{\"error\": {\"code\": \"401\", \"message\": \"Access denied due to invalid "
+                    "subscription key or wrong API endpoint of res-1.\"}}", "application/json");
+                return;
+            }
+            res.set_content(R"({"data": [
+                {"scale_settings": {"scale_type": "standard"}, "model": "gpt-6.2-astra", "owner": "organization-owner",
+                    "id": "astra-prod", "status": "succeeded", "object": "deployment"},
+                {"model": "DeepSeek-R2", "id": "deepseek", "status": "succeeded", "object": "deployment"},
+                {"model": "claude-sonnet-5-5", "id": "sonnet", "status": "succeeded", "object": "deployment"},
+                {"model": "text-embedding-3-large", "id": "embeddings", "status": "succeeded", "object": "deployment"},
+                {"model": "gpt-6-sol", "id": "sol-next", "status": "creating", "object": "deployment"}],
+                "object": "list"})", "application/json");
+        });
+        relay_server.Post("/openai/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!foundry_request(req))
+            {
+                res.status = 401;
+                res.set_content("{\"error\": {\"code\": \"401\", \"message\": \"Access denied\"}}", "application/json");
+                return;
+            }
+            // Azure gives first the results of the filters of the prompt, without a choice.
+            res.set_content("data: {\"choices\": [], \"prompt_filter_results\": [{\"prompt_index\": 0, "
+                "\"content_filter_results\": {}}]}\n\n"
+                "data: {\"choices\": [{\"index\": 0, \"delta\": {\"content\": \"Bonjour Foundry\"}}]}\n\n"
+                "data: {\"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\n"
+                "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 7, \"completion_tokens\": 3}}\n\n"
+                "data: [DONE]\n\n", "text/event-stream");
+        });
+        relay_server.Post("/anthropic/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!foundry_request(req) || req.get_header_value("anthropic-version").empty())
+            {
+                res.status = 401;
+                res.set_content("{\"error\": {\"code\": \"401\", \"message\": \"Access denied\"}}", "application/json");
+                return;
+            }
+            const char* const events[] = {
+                "{\"type\": \"message_start\", \"message\": {\"usage\": {\"input_tokens\": 9}}}",
+                "{\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", "
+                    "\"text\": \"\"}}",
+                "{\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", "
+                    "\"text\": \"Bonjour Claude\"}}",
+                "{\"type\": \"content_block_stop\", \"index\": 0}",
+                "{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": "
+                    "{\"output_tokens\": 4}}",
+                "{\"type\": \"message_stop\"}" };
+            std::string sse;
+            for (const char* e : events)
+                sse += "event: " + json::parse_or_null(e)["type"].as_string() + "\ndata: " + e + "\n\n";
+            res.set_content(sse, "text/event-stream");
+        });
         const int relay_port = port + 7;
         const bool relay_listening = relay_server.bind_to_port("127.0.0.1", relay_port);
         std::thread relay_listener([&]() { if (relay_listening) relay_server.listen_after_bind(); });
@@ -2721,6 +2796,7 @@ int main(int argc, char** argv)
         albireo::relay_origin_for_tests("ollama", origin);
         albireo::relay_origin_for_tests("copilot", origin + "/copilot");
         albireo::relay_origin_for_tests("github", origin);
+        albireo::relay_origin_for_tests("foundry", origin);
 
         // The memory of the pseudonymization: a text served again without Pseudalis, its values forgotten.
         {
@@ -3232,8 +3308,10 @@ int main(int argc, char** argv)
             const json reached = relay.test(openai_itself);
             const json described_relay = albireo::relay_description(openai_itself);
             std::string offline_why;
-            check(order == "openai chatgpt claude ollama copilot " && listed_providers[1]["models"].size() == 5
+            check(order == "openai chatgpt claude ollama copilot foundry " && listed_providers[1]["models"].size() == 5
                 && listed_providers[4]["models"].size() == 0 && listed_providers[4]["application"].is_bool()
+                && listed_providers[5]["models"].size() == 0 && listed_providers[5]["url"].as_string().empty()
+                && listed_providers[5]["auths"].size() == 1 && !albireo::relay_provider_searches("foundry")
                 && listed_providers[1]["models"][0]["id"].as_string() == "gpt-6.2-astra"
                 && listed_providers[1]["models"][0]["efforts"].size() == 5
                 && listed_providers[1]["models"][2]["efforts"][0].as_string() == "none"
@@ -3246,7 +3324,7 @@ int main(int argc, char** argv)
                 && described_relay["images"].as_bool(false)
                 && !albireo::relay_offline_ready(openai_itself, offline_why)
                 && offline_why.find("needs the Internet") != std::string::npos,
-                "the catalog lists the five providers and the five models of OpenAI with their traits, the test of "
+                "the catalog lists the six providers and the five models of OpenAI with their traits, the test of "
                 "its key lists its models, and the offline mode refuses it (" + order + reached.dump() + ")");
         }
 
@@ -3545,6 +3623,185 @@ int main(int argc, char** argv)
                 "an answer whose token GitHub Copilot refuses names the refusal, and the relay waits for a new "
                 "sign-in (" + revoked->error + ")");
         }
+
+        // Microsoft Foundry: the deployments of a resource, its chat completions and its messages.
+        {
+            // The hosts of Azure of a resource lead to its two interfaces; a gateway keeps its own root.
+            albireo::relay_origin_for_tests("foundry", "");
+            albireo::relay_settings azure;
+            azure.provider = "foundry";
+            azure.url = "https://Res-1.services.ai.azure.com/api/projects/proj?api-version=v1";
+            const std::string chat_base = albireo::relay_base_url(azure);
+            const std::string messages_base = albireo::foundry_messages_url(azure);
+            azure.url = "https://gateway.example.com/foundry/openai/v1/";
+            const std::string gateway = albireo::relay_base_url(azure);
+            albireo::relay_origin_for_tests("foundry", origin);
+            check(chat_base == "https://res-1.openai.azure.com/openai/v1"
+                && messages_base == "https://res-1.services.ai.azure.com/anthropic/v1"
+                && gateway == "https://gateway.example.com/foundry/openai/v1"
+                && albireo::valid_foundry_url("https://res-1.openai.azure.com/openai/deployments/x?api-version=v1")
+                && !albireo::valid_foundry_url("http://res-1.openai.azure.com"),
+                "an endpoint of a resource of Microsoft Foundry leads to its chat completions and to its messages ("
+                + chat_base + ", " + messages_base + ", " + gateway + ")");
+
+            // The deployments of the resource: those of chat that are ready, with the traits of the models known.
+            albireo::relay_settings resource;
+            resource.provider = "foundry";
+            resource.url = "https://res-1.openai.azure.com";
+            resource.secret = foundry_key;
+            resource.context = 64000;
+            const json deployments = relay.test(resource);
+            std::string names;
+            for (const auto& id : deployments["models"].elements()) names += id.as_string() + " ";
+            auto deployment = [&](const std::string& id) {
+                for (const auto& d : deployments["details"].elements())
+                    if (d["id"].as_string() == id) return d;
+                return json();
+            };
+            const json astra = deployment("astra-prod"), deepseek = deployment("deepseek");
+            const json sonnet = deployment("sonnet");
+            check(deployments["ok"].as_bool(false) && names == "astra-prod deepseek sonnet "
+                && astra["deployed"].as_string() == "gpt-6.2-astra" && astra["known"].as_bool(false)
+                && astra["name"].as_string() == "GPT-6.2 Astra" && astra["context"].as_int(0) == 922000
+                && astra["efforts"].size() == 5 && deepseek["known"].is_bool() && !deepseek["known"].as_bool(true)
+                && deepseek["context"].as_int(0) == 64000 && deepseek["thinking"].as_string() == "none"
+                && sonnet["known"].as_bool(false) && sonnet["name"].as_string() == "Claude Sonnet 5.5",
+                "the deployments of models of chat of a resource of Microsoft Foundry come with the traits of the "
+                "models known (" + deployments.dump().substr(0, 400) + ")");
+            albireo::relay_settings wrong = resource;
+            wrong.secret = "wrong-foundry-key";
+            const json refusal = relay.test(wrong);
+            albireo::relay_settings elsewhere = resource;
+            elsewhere.url = "http://res-1.openai.azure.com";
+            const json in_clear = relay.test(elsewhere);
+            check(!refusal["ok"].as_bool(true) && refusal["code"].as_string() == "relay_http_key"
+                && refusal.dump().find("wrong-foundry-key") == std::string::npos
+                && refusal.dump().find("res-1") == std::string::npos
+                && in_clear["code"].as_string() == "foundry_address",
+                "a key that the resource refuses is named so, without the key nor the resource, and an address in "
+                "clear is refused (" + refusal.dump() + " | " + in_clear.dump() + ")");
+
+            // What the fake resource received last: the path, the body and the headers of the request.
+            struct foundry_seen
+            {
+                std::string path, key, authorization, version;
+                json body;
+            };
+            auto seen = [&]() {
+                std::lock_guard<std::mutex> lock(foundry.m);
+                foundry_seen s;
+                s.path = foundry.path;
+                s.key = foundry.key;
+                s.authorization = foundry.authorization;
+                s.version = foundry.version;
+                s.body = foundry.body;
+                return s;
+            };
+
+            // A deployment of a model of OpenAI: its chat completions, its level of effort, no sampling.
+            set_relay([&](albireo::relay_settings& r) {
+                r.provider = "foundry";
+                r.url = "https://res-1.openai.azure.com";
+                r.model = "astra-prod";
+                r.secret = foundry_key;
+            });
+            json question = json::object();
+            question["model"] = albireo::relay_model_id;
+            question["stream"] = true;
+            question["messages"] = json::parse_or_null("[{\"role\": \"user\", \"content\": \"Bonjour\"}]");
+            question["reasoning_effort"] = "xhigh";
+            question["temperature"] = 0.5;
+            question["max_tokens"] = 900;
+            std::shared_ptr<answer> chat, plain, claude;
+            int s1 = 0, s2 = 0, s3 = 0;
+            std::string c1, c2, c3;
+            const bool chat_answered = ask(question, chat, s1, c1);
+            const foundry_seen chat_seen = seen();
+            const json& sent = chat_seen.body;
+            check(chat_answered && chat->content == "Bonjour Foundry" && chat->error.empty()
+                && chat_seen.path == "/openai/v1/chat/completions" && sent["model"].as_string() == "astra-prod"
+                && sent["reasoning_effort"].as_string() == "xhigh" && !sent.contains("temperature")
+                && !sent.contains("max_tokens") && sent["max_completion_tokens"].as_int(0) == 900
+                && chat_seen.key == foundry_key && chat_seen.authorization.empty(),
+                "a question goes to the chat completions of the deployment, the key in api-key, with the level of "
+                "effort of its model and without the sampling a model that reasons refuses (" + chat->error + " | "
+                + sent.dump().substr(0, 300) + ")");
+
+            // A deployment of a model the relay does not know: the traits of the settings, the sampling given.
+            set_relay([&](albireo::relay_settings& r) {
+                r.provider = "foundry";
+                r.url = "https://res-1.openai.azure.com";
+                r.model = "deepseek";
+                r.secret = foundry_key;
+            });
+            const bool plain_answered = ask(question, plain, s2, c2);
+            const foundry_seen plain_seen = seen();
+            const json& given = plain_seen.body;
+            check(plain_answered && plain->content == "Bonjour Foundry" && given["model"].as_string() == "deepseek"
+                && given["temperature"].as_double(0) == 0.5 && given["max_tokens"].as_int(0) == 900
+                && !given.contains("reasoning_effort"),
+                "a deployment of another model takes the traits of the settings and the sampling of the request ("
+                + plain->error + " | " + given.dump().substr(0, 300) + ")");
+
+            // A deployment of a model of Anthropic: the interface of the messages of the resource.
+            set_relay([&](albireo::relay_settings& r) {
+                r.provider = "foundry";
+                r.url = "https://res-1.openai.azure.com";
+                r.model = "sonnet";
+                r.secret = foundry_key;
+            });
+            const bool claude_answered = ask(question, claude, s3, c3);
+            const foundry_seen claude_seen = seen();
+            albireo::relay_settings shown;
+            {
+                std::lock_guard<std::mutex> lock(settings_m);
+                shown = hs.relay;
+            }
+            const json description = albireo::relay_description(shown);
+            check(claude_answered && claude->content == "Bonjour Claude" && claude->error.empty()
+                && claude_seen.path == "/anthropic/v1/messages" && claude_seen.body["model"].as_string() == "sonnet"
+                && claude_seen.key == foundry_key && claude_seen.version == "2023-06-01"
+                && description["provider_name"].as_string() == "Microsoft Foundry"
+                && description["model"].as_string() == "sonnet"
+                && description["name"].as_string() == "Claude Sonnet 5.5" && description["efforts"].size() == 5,
+                "a deployment of a model of Anthropic answers through the messages of the resource, and the state of "
+                "the relay names it with the traits of its model (" + claude->error + " | " + description.dump() + ")");
+
+            // A deployment named after its model, before any list, and an address that is not one of a resource.
+            albireo::relay_settings named;
+            named.provider = "foundry";
+            named.enabled = true;
+            named.url = "https://res-2.openai.azure.com";
+            named.model = "GPT-6.1-Terra";
+            named.secret = "another-key";
+            albireo::relay_model terra;
+            std::string why;
+            const bool terra_known = albireo::relay_model_of(named, terra) && terra.name == "GPT-6.1 Terra"
+                && terra.id == "GPT-6.1-Terra" && terra.efforts.size() == 6;
+            named.url = "http://res-2.openai.azure.com";
+            check(terra_known && !albireo::relay_ready(named, why) && why == "the relay has no valid address",
+                "a deployment named after a model known takes its traits, and an address in clear is refused ("
+                + why + ")");
+
+            // The key of a resource never goes to another endpoint.
+            albireo::relay_settings stored;
+            stored.provider = "foundry";
+            stored.url = "https://res-1.openai.azure.com";
+            stored.model = "astra-prod";
+            stored.secret = foundry_key;
+            json moved = json::object();
+            moved["url"] = "https://other.openai.azure.com";
+            moved["secret"] = albireo::relay_secret_mask;
+            json same = json::object();
+            same["model"] = "deepseek";
+            same["auth"] = "basic";
+            same["secret"] = albireo::relay_secret_mask;
+            albireo::relay_settings out_moved, out_same;
+            const bool refused_elsewhere = !stored.merge(moved, out_moved);
+            check(refused_elsewhere && stored.merge(same, out_same) && out_same.secret == foundry_key
+                && out_same.auth == "key" && out_same.model == "deepseek",
+                "the key of a resource of Microsoft Foundry stays with its endpoint, a key alone");
+        }
         relay.stop();
         albireo::pseudalis_client::endpoint_for_tests("");
         // The state of Pseudalis names by a code why it is not reached, whether this computer holds it or not.
@@ -3562,6 +3819,7 @@ int main(int argc, char** argv)
         albireo::relay_origin_for_tests("ollama", "");
         albireo::relay_origin_for_tests("copilot", "");
         albireo::relay_origin_for_tests("github", "");
+        albireo::relay_origin_for_tests("foundry", "");
         relay_server.stop();
         relay_listener.join();
     }

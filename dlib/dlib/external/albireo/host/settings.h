@@ -32,7 +32,7 @@ namespace albireo
     extern const char* const relay_secret_mask;   // "********"
 
     // The providers of the relay, in the order the tray and the catalog of the relay list them.
-    extern const char* const relay_providers[5];   // "openai", "chatgpt", "claude", "ollama", "copilot"
+    extern const char* const relay_providers[6];   // "openai", "chatgpt", "claude", "ollama", "copilot", "foundry"
     bool known_relay_provider(const std::string& id);
 
     struct relay_profile
@@ -44,15 +44,16 @@ namespace albireo
                 the profile of the provider it points to, and keeps those given for the other
                 providers, so that a return to one of them finds its model and its key again.
         !*/
-        std::string url;                        // openai: the base of its interface; copilot: the one of its account
-        std::string model;                      // copilot: "auto" for the model its account names by default
+        // openai: the base of its interface; copilot: the one of its account; foundry: an endpoint of its resource
+        std::string url;
+        std::string model;                      // foundry: the name of a deployment of its resource
         std::string auth = "key";               // key, basic or none
         std::string user;                       // basic; copilot: the account of GitHub signed in
         std::string secret;                     // the key, the password or the token, kept in relay.secret
-        long context = 131072;                  // openai, copilot: the context window of the model
-        long max_output = 16384;                // openai, copilot: the tokens of an answer at most
-        bool images = false;                    // openai, copilot: the model reads images
-        bool reasoning = false;                 // openai, copilot: the model takes reasoning_effort
+        long context = 131072;                  // openai, copilot, foundry: the context window of the model
+        long max_output = 16384;                // openai, copilot, foundry: the tokens of an answer at most
+        bool images = false;                    // openai, copilot, foundry: the model reads images
+        bool reasoning = false;                 // openai, copilot, foundry: the model takes reasoning_effort
         std::string client_id;                  // copilot: the application of GitHub of the sign-in, when given
 
         /*
@@ -78,16 +79,18 @@ namespace albireo
                 provider is "openai", an engine of the interface of OpenAI at url (its base,
                 "https://host/v1", where /chat/completions and /models lie, or the same without
                 /v1, which relay.cpp then adds), "chatgpt", the interface of OpenAI itself,
-                "claude", the interface of Anthropic, "ollama", the cloud of Ollama, or
-                "copilot", GitHub Copilot: the last four have their address in relay.cpp, and the
-                three before copilot their models.  auth is "key" (a bearer key or token, the
-                only one of the last four), "basic" (user and secret) or "none".  context,
-                max_output, images and reasoning describe the model of an "openai" engine, which
-                the program cannot know, or the one chosen among the models of the account of
-                GitHub Copilot; relay.cpp knows those of the others.  The sign-in to GitHub
-                Copilot gives its token, its account (user) and the base of its interface (url);
-                client_id names the application of GitHub it goes through when the build names
-                none.
+                "claude", the interface of Anthropic, "ollama", the cloud of Ollama, "copilot",
+                GitHub Copilot, or "foundry", Microsoft Foundry: chatgpt, claude, ollama and
+                copilot have their address in relay.cpp, the three before copilot their models,
+                and foundry has an endpoint of its resource as url, model naming one of its
+                deployments.  auth is "key" (a key or a token, the only one of the last five),
+                "basic" (user and secret) or "none".  context, max_output, images and reasoning
+                describe the model of an "openai" engine or of a deployment of Microsoft Foundry
+                whose model relay.cpp does not know, or the one chosen among the models of the
+                account of GitHub Copilot; relay.cpp knows those of the others.  The sign-in to
+                GitHub Copilot gives its token, its account (user) and the base of its interface
+                (url); client_id names the application of GitHub it goes through when the build
+                names none.
 
                 The members of relay_profile are those of provider.  saved holds the profiles
                 given for the other providers, never the one of provider: merge() moves them

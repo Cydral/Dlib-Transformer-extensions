@@ -423,17 +423,21 @@ schemas = {
                       "keeps them in saved and takes those saved for the provider named, before the other "
                       "members of the change apply.", "properties": {
         "enabled": {"type": "boolean", "default": False},
-        "provider": {"type": "string", "enum": ["openai", "chatgpt", "claude", "ollama", "copilot"],
+        "provider": {"type": "string", "enum": ["openai", "chatgpt", "claude", "ollama", "copilot", "foundry"],
                      "default": "openai",
                      "description": "openai: an engine of the interface of OpenAI at url; chatgpt: the interface "
                                     "of OpenAI itself; claude: the interface of Anthropic; ollama: the cloud of "
-                                    "Ollama; copilot: GitHub Copilot, with the token of a sign-in."},
+                                    "Ollama; copilot: GitHub Copilot, with the token of a sign-in; foundry: "
+                                    "Microsoft Foundry, with an endpoint of a resource at url and its key."},
         "url": {"type": "string", "maxLength": 2048, "description": "openai: the base of its interface, http:// or "
                 "https://, without query, where /chat/completions and /models lie; without /v1, the relay adds it "
-                "when the models answer there only."},
+                "when the models answer there only. foundry: an endpoint of the resource in https://, on one of its "
+                "hosts of Azure (openai.azure.com, services.ai.azure.com, cognitiveservices.azure.com), whose "
+                "chat completions lie at https://<resource>.openai.azure.com/openai/v1, or the root of a gateway."},
         "model": {"type": "string", "maxLength": 256,
                   "description": "The model of the provider; copilot: a model of the list of the account, the "
-                                 "default one of the account after the sign-in."},
+                                 "default one of the account after the sign-in; foundry: the name of a deployment "
+                                 "of the resource."},
         "auth": {"type": "string", "enum": ["key", "basic", "none"], "default": "key",
                  "description": "openai: a bearer key, a user and a password, or none; the others take a key."},
         "user": {"type": "string", "maxLength": 256, "description": "basic: the user, without ':'."},
@@ -443,12 +447,13 @@ schemas = {
                                   "provider named when its address and its user stay the same, and is refused "
                                   "(code relay_secret) otherwise."},
         "context": {"type": "integer", "minimum": 1024, "maximum": 16777216, "default": 131072,
-                    "description": "openai: the context window of its model."},
+                    "description": "openai, and foundry for a deployment of a model that the service does not "
+                                   "know: the context window of its model."},
         "max_output": {"type": "integer", "minimum": 16, "maximum": 1048576, "default": 16384,
-                       "description": "openai: the tokens of an answer at most."},
-        "images": {"type": "boolean", "default": False, "description": "openai: the model reads images."},
+                       "description": "openai, foundry: the tokens of an answer at most."},
+        "images": {"type": "boolean", "default": False, "description": "openai, foundry: the model reads images."},
         "reasoning": {"type": "boolean", "default": False,
-                      "description": "openai: the model takes reasoning_effort (low, medium, high)."},
+                      "description": "openai, foundry: the model takes reasoning_effort (low, medium, high)."},
         "pseudonymize": {"type": "boolean", "default": False,
                          "description": "The texts leave through Pseudalis, the images described on the computer."},
         "tags": {"type": "boolean", "default": False,
@@ -851,12 +856,21 @@ paths = {
     "/albireo/v1/relay/test": {"post": {
         "tags": ["Administration"], "summary": "Lists the models of a provider of the relay",
         "description": "The settings given, over those saved, reach the models route of the provider, for an "
-                       "engine of OpenAI at the address typed, then with /v1; the masked secret stands for the "
-                       "stored one under the rule of the settings.",
+                       "engine of OpenAI at the address typed, then with /v1, and for Microsoft Foundry the list "
+                       "of the deployments of the resource (GET /openai/deployments?api-version=2022-12-01); the "
+                       "masked secret stands for the stored one under the rule of the settings.",
         "security": admin,
         "requestBody": json_body(ref("RelaySettings")),
         "responses": {"200": reply("Whether the provider answered", {"type": "object", "properties": {
-            "ok": {"type": "boolean"}, "models": {"type": "array", "items": {"type": "string"}},
+            "ok": {"type": "boolean"}, "models": {"type": "array", "items": {"type": "string"},
+                                                  "description": "The models; foundry: the deployments of models "
+                                                                 "of chat of the resource."},
+            "details": {"type": "array", "items": ref("RelayModel"),
+                        "description": "copilot: the traits of each model, with endpoint, the interface that serves "
+                                       "it, and default, the default model of the account; foundry: the traits of "
+                                       "each deployment, with deployed, its model, and known, whether the service "
+                                       "knows that model."},
+            "user": {"type": "string", "description": "copilot: the account of the token."},
             "url": {"type": "string", "description": "The base where the interface of an engine of OpenAI answers, "
                     "when it differs from the address typed."},
             "error": {"type": "string"},
@@ -866,7 +880,8 @@ paths = {
                                                 "relay_no_answer", "relay_http_key", "relay_http_credit",
                                                 "relay_http_address", "relay_http_size", "relay_http_limit",
                                                 "relay_http_failing", "relay_http_refused", "relay_not_interface",
-                                                "copilot_token_refused"],
+                                                "copilot_token_refused", "copilot_signed_out", "foundry_address",
+                                                "foundry_not_resource"],
                      "description": "The failure, which the tray words in its language."},
             "args": {"type": "object", "description": "s: the HTTP status of the engine."},
             "detail": {"type": "string", "description": "The message of the engine with its status."}}}),

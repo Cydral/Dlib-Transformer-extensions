@@ -25,18 +25,32 @@
     web application, or any client of its interface, and the external engine, whose address
     and key the clients never see; the other models keep the engine of the computer.
 
-    Five providers are known: "openai", any engine of the interface of OpenAI (the base of its
+    Six providers are known: "openai", any engine of the interface of OpenAI (the base of its
     interface in the settings, a key, a user and a password, or nothing), "chatgpt", the
     interface of OpenAI itself (https://api.openai.com/v1/responses, a key), "claude", the
     interface of Anthropic (https://api.anthropic.com/v1/messages, a key), "ollama", the cloud
-    of Ollama (https://ollama.com/v1, interface of OpenAI, a key), and "copilot", GitHub Copilot
-    (https://api.githubcopilot.com, or the base its sign-in gives, a token).  The models of
+    of Ollama (https://ollama.com/v1, interface of OpenAI, a key), "copilot", GitHub Copilot
+    (https://api.githubcopilot.com, or the base its sign-in gives, a token), and "foundry",
+    Microsoft Foundry (an endpoint of a resource, a key of that resource).  The models of
     "chatgpt", "claude" and "ollama" are known with their context window, the tokens of their
     answers, their images and their reasoning; those of an "openai" engine come from the
     settings, and those of GitHub Copilot from the list of its account, each request going to
     the interface the list names for its model: its chat completions, its responses or its
     messages.  The settings keep what was given for each provider, its key included, while the
     relay points to another one (relay_settings).
+
+    Microsoft Foundry serves the deployments of a resource, which the requests name as their
+    model, with the key of the resource in the header api-key.  The service lists them through
+    GET /openai/deployments?api-version=2022-12-01 of the resource, the only list of the
+    deployments that a key reaches, whose entries give the model of each deployment; the
+    deployments of models other than those of chat stay aside.  A deployment of a model of
+    OpenAI or of Anthropic that relay.cpp knows takes its traits; another one takes those of the
+    settings.  The models of Anthropic answer through the interface of the messages of the
+    resource (/anthropic/v1/messages of its host services.ai.azure.com), the others through its
+    chat completions (/openai/v1/chat/completions of its host openai.azure.com): an endpoint of
+    the resource on one of its hosts of Azure (openai.azure.com, services.ai.azure.com,
+    cognitiveservices.azure.com) leads to both, and another address, a gateway of its own, keeps
+    its host for both.
 
     The token of GitHub Copilot comes from the sign-in of the user through the device flow of
     GitHub (RFC 8628), with the application of GitHub of Albireo that ALBIREO_GITHUB_CLIENT_ID
@@ -80,7 +94,8 @@ namespace albireo
 
     /*
         The models that relay.cpp knows for a provider ("chatgpt", "claude", "ollama"), newest first;
-        none for "openai" and "copilot", whose models come from the settings and from the account.
+        none for "openai", "copilot" and "foundry", whose models come from the settings, from the
+        account and from the deployments of the resource.
     */
     std::vector<relay_model> known_relay_models(const std::string& provider);
 
@@ -90,8 +105,25 @@ namespace albireo
     // Whether url can be the base of the interface of an "openai" engine: http:// or https://, no query.
     bool valid_relay_url(const std::string& url);
 
-    // The base of the interface of the provider of r: url for "openai", without its last '/'.
+    /*
+        Whether url can be an endpoint of a resource of Microsoft Foundry: https:// and a host,
+        whose path, query and fragment the relay leaves aside, the resource being its host.
+    */
+    bool valid_foundry_url(const std::string& url);
+
+    /*
+        The base of the interface of the provider of r: url for "openai", without its last '/';
+        for "foundry", the base of the chat completions of its resource, https://<resource>.openai
+        .azure.com/openai/v1 for an endpoint of Azure.
+    */
     std::string relay_base_url(const relay_settings& r);
+
+    /*
+        The base of the interface of the messages of the resource of r ("foundry"), which serves
+        its deployments of models of Anthropic: https://<resource>.services.ai.azure.com/anthropic/v1
+        for an endpoint of Azure.
+    */
+    std::string foundry_messages_url(const relay_settings& r);
 
     /*!
         ensures
@@ -100,7 +132,11 @@ namespace albireo
               latest list of the account for "copilot", else those of the settings.  The model
               "auto" of "copilot", which the versions before 1.1.2 wrote in place of a model
               and which GitHub does not list, stands for the model that the account names by
-              default once listed, until the settings take that model (model_sink).
+              default once listed, until the settings take that model (model_sink).  For
+              "foundry", the deployment r.model with the traits of its model when relay.cpp
+              knows it, the model that the latest list of the deployments of the resource gives
+              or, before that list, the model that the deployment is named after; those of the
+              settings otherwise.
             - Returns false when r names no model, or a model its provider does not offer here.
     !*/
     bool relay_model_of(const relay_settings& r, relay_model& m);
@@ -108,8 +144,8 @@ namespace albireo
     /*!
         ensures
             - Returns true when r is enabled and has what a request needs: a known provider, a
-              model, a valid address for "openai", and its secret when its authentication asks
-              for one.  Otherwise why tells what is missing.
+              model, a valid address for "openai" and "foundry", and its secret when its
+              authentication asks for one.  Otherwise why tells what is missing.
     !*/
     bool relay_ready(const relay_settings& r, std::string& why);
 
@@ -120,8 +156,8 @@ namespace albireo
               address is "localhost" or a name under .localhost, reached at 127.0.0.1, an IP
               address of the local network (loopback, private or link-local), or a name of the
               network, which each request resolves (http_resolve_local()), refuses when one of
-              its addresses lies elsewhere, and reaches at an address it checked.  The providers
-              "chatgpt", "claude" and "ollama" need the Internet.  Otherwise why tells it.
+              its addresses lies elsewhere, and reaches at an address it checked.  The other
+              providers need the Internet.  Otherwise why tells it.
     !*/
     bool relay_offline_ready(const relay_settings& r, std::string& why);
 
@@ -218,6 +254,12 @@ namespace albireo
                 - For "copilot", gives also the traits of the models of the account ("details",
                   its default model marked "default") and the account of the token ("user");
                   the profiles of that token without a model take the default one (model_sink).
+                - For "foundry", "models" names the deployments of models of chat of the
+                  resource, and "details" gives for each one the traits relay_model_of() takes,
+                  with "deployed", the model of the deployment, and "known", true when relay.cpp
+                  knows that model.  An address that is not one of a resource fails with the
+                  code "foundry_address", and one that answers without a list of deployments
+                  with "foundry_not_resource".
         !*/
         json test(const relay_settings& r);
 

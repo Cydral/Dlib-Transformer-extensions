@@ -106,6 +106,18 @@ namespace albireo
                 "medium" },
         };
 
+        /*
+            The models of the generation 6 of OpenAI that Microsoft Foundry deploys beside those of
+            chatgpt_models, with the traits of their pages (developers.openai.com and the catalog of
+            Foundry, December 2026): 922000 tokens of the request within a window of 1050000, 128000
+            for the answer, the images, and the levels of effort from none to max, GPT-6 Astra taking
+            none of them below low.  Their pages give no default.
+        */
+        const known_model foundry_openai_models[] = {
+            { "gpt-6-sol", "GPT-6 Sol", 922000, 128000, true, "always", "none low medium high xhigh max", "" },
+            { "gpt-6-astra", "GPT-6 Astra", 922000, 128000, true, "always", "low medium high xhigh max", "" },
+        };
+
         // The levels of effort of an engine of the interface of OpenAI whose model reasons.
         const char* const openai_efforts = "low medium high";
 
@@ -141,6 +153,8 @@ namespace albireo
         const char* const github_api_default = "https://api.github.com";
         // The seconds a list of the models of an account of GitHub Copilot serves before it is asked again.
         const int64_t copilot_list_seconds = 900;
+        // The seconds before a list of the deployments of Microsoft Foundry that failed is asked again.
+        const int64_t foundry_retry_seconds = 60;
 
         std::mutex origins_m;
         std::map<std::string, std::string> test_origins;
@@ -207,6 +221,7 @@ namespace albireo
             if (provider == "claude") return "Claude";
             if (provider == "ollama") return "Ollama";
             if (provider == "copilot") return "GitHub Copilot";
+            if (provider == "foundry") return "Microsoft Foundry";
             return "OpenAI";
         }
 
@@ -223,7 +238,9 @@ namespace albireo
 
         /*
             The headers of a request to the provider of r, the secret included; messages tells a
-            request of GitHub Copilot to the interface of the messages of Anthropic.
+            request of GitHub Copilot or of Microsoft Foundry to the interface of the messages of
+            Anthropic.  Microsoft Foundry takes the key of its resource in the header api-key, which
+            its interfaces of OpenAI and of Anthropic both read.
         */
         httplib::Headers headers_of(const relay_settings& r, bool messages = false)
         {
@@ -233,6 +250,11 @@ namespace albireo
             {
                 h.emplace("Authorization", "Bearer " + r.secret);
                 h.emplace("Copilot-Integration-Id", copilot_integration);
+                if (messages) h.emplace("anthropic-version", "2023-06-01");
+            }
+            else if (r.provider == "foundry")
+            {
+                h.emplace("api-key", r.secret);
                 if (messages) h.emplace("anthropic-version", "2023-06-01");
             }
             else if (r.provider == "claude")
@@ -252,6 +274,35 @@ namespace albireo
             return h;
         }
 
+        // The hosts of Azure of a resource of Microsoft Foundry, each one <resource> followed by one of them.
+        const char* const azure_domains[] = { ".openai.azure.com", ".services.ai.azure.com",
+            ".cognitiveservices.azure.com" };
+
+        /*
+            The resource of an endpoint of Microsoft Foundry on one of its hosts of Azure, which
+            lead to the same resource: its name, the letters, digits and hyphens before the
+            domain; empty for another address, a gateway of its own among them.
+        */
+        std::string azure_resource_of(const std::string& url)
+        {
+            url_parts u;
+            if (url.compare(0, 8, "https://") != 0 || url.size() > 2048 || !parse_url(url, u)) return std::string();
+            std::string host = u.origin.substr(8);
+            // A port, a user or an address in brackets: no host of Azure.
+            if (host.find_first_of(":@[?#") != std::string::npos) return std::string();
+            for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (const char* domain : azure_domains)
+            {
+                const size_t n = std::strlen(domain);
+                if (host.size() <= n || host.compare(host.size() - n, n, domain) != 0) continue;
+                const std::string name = host.substr(0, host.size() - n);
+                const bool plain = name.size() <= 64
+                    && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos;
+                return plain ? name : std::string();
+            }
+            return std::string();
+        }
+
         /*
             A text of the external engine without the secret, the user and the host of the settings,
             which an error may quote: a gateway that echoes the header of the authentication.  A
@@ -265,8 +316,11 @@ namespace albireo
             if (r.secret.size() >= 4) hidden.push_back(r.secret);
             if (!r.secret.empty() && !r.user.empty()) hidden.push_back(base64_encode(r.user + ":" + r.secret));
             if (r.user.size() >= 3) hidden.push_back(r.user);
+            // The resource of Microsoft Foundry, which names each of its hosts.
+            const std::string resource = r.provider == "foundry" ? azure_resource_of(r.url) : std::string();
+            if (resource.size() >= 3) hidden.push_back(resource);
             url_parts u;
-            if (r.provider == "openai" && parse_url(r.url, u))
+            if ((r.provider == "openai" || r.provider == "foundry") && parse_url(r.url, u))
             {
                 const size_t host = u.origin.find("://");
                 if (host != std::string::npos && u.origin.size() > host + 3)
@@ -623,15 +677,15 @@ namespace albireo
         };
 
         /*
-            Asks base for its models, the connection held by control when given, which a
-            cancellation stops; offline, the client of the offline mode (relay_client()).
+            Asks base for its models, at path under it, the connection held by control when given,
+            which a cancellation stops; offline, the client of the offline mode (relay_client()).
         */
         model_listing list_models(const relay_settings& r, bool offline, const std::string& base, int timeout_seconds,
-            cancellable* control)
+            cancellable* control, const char* path = "/models")
         {
             model_listing out;
             url_parts u;
-            if (!parse_url(base + "/models", u))
+            if (!parse_url(base + path, u))
             {
                 out.error = "the relay has no valid address";
                 return out;
@@ -907,6 +961,238 @@ namespace albireo
             for (const copilot_entry& e : models)
                 if (e.chosen) return e.model.id;
             return models.empty() ? std::string() : models.front().model.id;
+        }
+
+        std::string lowercase(std::string text)
+        {
+            for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return text;
+        }
+
+        /*
+            Microsoft Foundry: the root under which the resource of r serves /openai and /anthropic,
+            the host openai.azure.com of the resource of an endpoint of Azure, or its host
+            services.ai.azure.com for the interface of the messages (messages).  Another address, a
+            gateway of its own, is its root as typed, without its query and without /openai or
+            /openai/v1 at its end.  The tests give the origin of their server.
+        */
+        std::string foundry_root(const relay_settings& r, bool messages)
+        {
+            {
+                std::lock_guard<std::mutex> lock(origins_m);
+                auto it = test_origins.find("foundry");
+                if (it != test_origins.end()) return it->second;
+            }
+            const std::string resource = azure_resource_of(r.url);
+            if (!resource.empty())
+                return "https://" + resource + (messages ? ".services.ai.azure.com" : ".openai.azure.com");
+            std::string root = r.url.substr(0, r.url.find_first_of("?#"));
+            while (!root.empty() && root.back() == '/') root.pop_back();
+            for (const char* tail : { "/openai/v1", "/openai" })
+            {
+                const size_t n = std::strlen(tail);
+                if (root.size() > n && root.compare(root.size() - n, n, tail) == 0)
+                {
+                    root.erase(root.size() - n);
+                    break;
+                }
+            }
+            return root;
+        }
+
+        // Whether a model deployed is one of Anthropic, which the interface of the messages serves.
+        bool anthropic_model(const std::string& deployed)
+        {
+            return lowercase(deployed).compare(0, 6, "claude") == 0;
+        }
+
+        // Whether a model deployed serves a chat: those of embeddings, speech, images and video stay aside.
+        bool chat_model(const std::string& deployed)
+        {
+            const std::string name = lowercase(deployed);
+            for (const char* other : { "embed", "whisper", "tts", "transcribe", "realtime", "dall-e", "gpt-image",
+                    "sora", "flux", "stable-diffusion" })
+                if (name.find(other) != std::string::npos) return false;
+            return true;
+        }
+
+        /*
+            The model that relay.cpp knows by the name of a model deployed, whatever its case: one
+            of OpenAI (chatgpt_models, foundry_openai_models) or of Anthropic (claude_models).
+        */
+        bool known_deployed(const std::string& deployed, relay_model& m)
+        {
+            const std::string name = lowercase(deployed);
+            for (const known_model& k : chatgpt_models)
+                if (name == k.id)
+                {
+                    m = model_of(k);
+                    return true;
+                }
+            for (const known_model& k : foundry_openai_models)
+                if (name == k.id)
+                {
+                    m = model_of(k);
+                    return true;
+                }
+            for (const known_model& k : claude_models)
+                if (name == k.id)
+                {
+                    m = model_of(k);
+                    return true;
+                }
+            return false;
+        }
+
+        /*
+            The model of a deployment of Microsoft Foundry, under the name of the deployment, which
+            its requests give as their model: the traits of the model deployed when relay.cpp knows
+            it (known), those of the settings of r otherwise.
+        */
+        relay_model foundry_model(const relay_settings& r, const std::string& deployment, const std::string& deployed,
+            bool& known)
+        {
+            relay_model m;
+            known = known_deployed(deployed, m);
+            if (!known)
+            {
+                m.name = deployment;
+                m.context = r.context;
+                m.max_output = r.max_output;
+                m.images = r.images;
+                m.thinking = r.reasoning ? "always" : "none";
+                if (r.reasoning) m.efforts = split_words(openai_efforts);
+            }
+            m.id = deployment;
+            return m;
+        }
+
+        // A deployment of a resource of Microsoft Foundry.
+        struct foundry_deployment
+        {
+            std::string id;                     // its name, the model of its requests
+            std::string deployed;               // the model it deploys
+        };
+
+        /*
+            The latest list of the deployments of a resource, by the SHA-256 of its origin and of its
+            key, and its time; a list that failed holds none until it is asked again.
+        */
+        struct foundry_list
+        {
+            std::string account;
+            int64_t time = 0;
+            bool failed = false;
+            std::vector<foundry_deployment> deployments;
+        };
+        std::mutex foundry_m;
+        foundry_list foundry_deployments;
+
+        std::string foundry_account(const relay_settings& r)
+        {
+            return sha256_hex(foundry_root(r, false) + "\n" + r.secret);
+        }
+
+        /*
+            The deployments of models of chat of the answer of GET /openai/deployments, whose
+            entries give the name of a deployment (id), its model (model) and its state (status):
+            those not ready, or failed, stay aside with those of the other models.
+        */
+        std::vector<foundry_deployment> foundry_entries(const json& answer)
+        {
+            std::vector<foundry_deployment> out;
+            for (const json& d : answer["data"].elements())
+            {
+                if (out.size() >= 200) break;
+                const std::string id = d["id"].as_string();
+                const std::string status = d["status"].as_string();
+                if (id.empty() || id.size() > 128 || (!status.empty() && status != "succeeded")) continue;
+                foundry_deployment one;
+                one.id = id;
+                one.deployed = d["model"].is_string() && !d["model"].as_string().empty() ? d["model"].as_string() : id;
+                if (one.deployed.size() > 128 || !chat_model(one.deployed)) continue;
+                out.push_back(one);
+            }
+            return out;
+        }
+
+        /*
+            Asks the resource of r for its deployments through GET /openai/deployments?api-version=
+            2022-12-01, the only list of the deployments that its key reaches, which the list of the
+            service then keeps (foundry_deployments).  Returns false with failure otherwise.
+        */
+        bool foundry_fetch(const relay_settings& r, bool offline, int timeout_seconds, cancellable* control,
+            std::vector<foundry_deployment>& deployments, json& failure)
+        {
+            const model_listing l = list_models(r, offline, foundry_root(r, false) + "/openai", timeout_seconds,
+                control, "/deployments?api-version=2022-12-01");
+            const bool listed = l.status == 200 && l.listed;
+            if (listed) deployments = foundry_entries(l.answer);
+            else if (l.status != 200) failure = listing_failure(l, r);
+            else
+            {
+                failure = json::object();
+                failure["ok"] = false;
+                failure["error"] = "the address answered without the list of the deployments of a resource";
+                failure["code"] = "foundry_not_resource";
+            }
+            // A cancellation settles nothing about the resource.
+            if (!listed && l.transfer == httplib::Error::Canceled) return false;
+            const std::string account = foundry_account(r);
+            std::lock_guard<std::mutex> lock(foundry_m);
+            foundry_deployments.account = account;
+            foundry_deployments.time = now_unix();
+            foundry_deployments.failed = !listed;
+            foundry_deployments.deployments = listed ? deployments : std::vector<foundry_deployment>();
+            return listed;
+        }
+
+        /*
+            The model that the deployment r.model deploys: the one the latest list of its resource
+            gives, else the deployment itself, which its name stands for when the deployment is
+            named after its model.
+        */
+        std::string foundry_deployed(const relay_settings& r)
+        {
+            const std::string account = foundry_account(r);
+            std::lock_guard<std::mutex> lock(foundry_m);
+            if (!r.secret.empty() && foundry_deployments.account == account)
+                for (const foundry_deployment& d : foundry_deployments.deployments)
+                    if (d.id == r.model) return d.deployed;
+            return r.model;
+        }
+
+        /*
+            Asks the resource of r for its deployments when its list is missing, older than
+            copilot_list_seconds, or failed more than foundry_retry_seconds ago.
+        */
+        void foundry_resolve(const relay_settings& r, bool offline, cancellable* control)
+        {
+            const std::string account = foundry_account(r);
+            {
+                std::lock_guard<std::mutex> lock(foundry_m);
+                const int64_t age = now_unix() - foundry_deployments.time;
+                const int64_t bound = foundry_deployments.failed ? foundry_retry_seconds : copilot_list_seconds;
+                if (foundry_deployments.account == account && age < bound) return;
+            }
+            std::vector<foundry_deployment> deployments;
+            json failure;
+            foundry_fetch(r, offline, 15, control, deployments, failure);
+        }
+
+        /*
+            A request of the chat completions of Microsoft Foundry to a model that reasons, whose
+            models of OpenAI refuse the sampling and max_tokens: the bound of the answer goes to
+            max_completion_tokens, which holds its reasoning too.
+        */
+        void foundry_reasoning(json& body, const relay_model& m)
+        {
+            if (m.thinking == "none") return;
+            for (const char* k : { "temperature", "top_p", "presence_penalty", "frequency_penalty" }) body.erase(k);
+            if (!body.contains("max_tokens")) return;
+            const json bound = body["max_tokens"];
+            body.erase("max_tokens");
+            if (!body.contains("max_completion_tokens")) body["max_completion_tokens"] = bound;
         }
 
         // A value of a form of the device flow, percent-encoded beyond the letters, digits and "-._~".
@@ -1644,8 +1930,19 @@ namespace albireo
             && u.target.find('#') == std::string::npos;
     }
 
+    bool valid_foundry_url(const std::string& url)
+    {
+        url_parts u;
+        if (url.compare(0, 8, "https://") != 0 || url.size() > 2048 || !parse_url(url, u)) return false;
+        for (const char c : url)
+            if (static_cast<unsigned char>(c) <= ' ' || c == '"' || c == '<' || c == '>' || c == '\\') return false;
+        return plain_authority(u.origin);
+    }
+
     std::string relay_base_url(const relay_settings& r)
     {
+        // The chat completions of the resource of Microsoft Foundry, under its interface of OpenAI.
+        if (r.provider == "foundry") return foundry_root(r, false) + "/openai/v1";
         {
             std::lock_guard<std::mutex> lock(origins_m);
             auto it = test_origins.find(r.provider);
@@ -1666,6 +1963,11 @@ namespace albireo
         std::string url = r.url;
         while (!url.empty() && url.back() == '/') url.pop_back();
         return url;
+    }
+
+    std::string foundry_messages_url(const relay_settings& r)
+    {
+        return foundry_root(r, true) + "/anthropic/v1";
     }
 
     void relay_origin_for_tests(const std::string& provider, const std::string& origin)
@@ -1732,6 +2034,12 @@ namespace albireo
             if (r.reasoning) m.efforts = split_words(openai_efforts);
             return true;
         }
+        if (r.provider == "foundry")
+        {
+            bool known = false;
+            m = foundry_model(r, r.model, foundry_deployed(r), known);
+            return true;
+        }
         for (const relay_model& k : known_relay_models(r.provider))
             if (k.id == r.model)
             {
@@ -1747,6 +2055,7 @@ namespace albireo
         const std::string auth = auth_of(r);
         if (!r.enabled) why = "the relay is turned off";
         else if (r.provider == "openai" && !valid_relay_url(r.url)) why = "the relay has no valid address";
+        else if (r.provider == "foundry" && !valid_foundry_url(r.url)) why = "the relay has no valid address";
         else if (r.model.empty()) why = "the relay has no model";
         else if (!relay_model_of(r, m)) why = "the model of the relay is not one of its provider here";
         else if (auth == "basic" && r.user.empty()) why = "the relay has no user";
@@ -1788,7 +2097,9 @@ namespace albireo
             json p = json::object();
             p["id"] = id;
             p["name"] = provider_name(id);
-            p["url"] = std::string(id) == "openai" ? std::string() : relay_base_url(r);
+            // The address that the user gives: the base of an engine of OpenAI, an endpoint of a resource of Foundry.
+            const bool typed = std::string(id) == "openai" || std::string(id) == "foundry";
+            p["url"] = typed ? std::string() : relay_base_url(r);
             json auths = json::array();
             if (std::string(id) == "openai")
                 for (const char* a : { "key", "basic", "none" }) auths.push_back(a);
@@ -2299,6 +2610,24 @@ namespace albireo
                 return;
             }
         }
+        /*
+            Microsoft Foundry: the model of the deployment once the list of the resource names it,
+            and the interface of the messages for a model of Anthropic.  A list that cannot be had
+            leaves the deployment to the model it is named after.
+        */
+        const bool foundry = r.provider == "foundry";
+        bool foundry_messages = false;
+        if (foundry)
+        {
+            foundry_resolve(r, st.offline, &j->control);
+            if (j->control.cancelled())
+            {
+                fail("the answer was cancelled", "cancelled");
+                return;
+            }
+            relay_model_of(r, m);
+            foundry_messages = anthropic_model(foundry_deployed(r));
+        }
         std::vector<message> msgs = messages_of(request);
 
         /*
@@ -2393,7 +2722,7 @@ namespace albireo
             else reasoning_off = true;
         }
         // The interface of the request: the one of the provider, or the one GitHub Copilot serves the model through.
-        const bool claude = r.provider == "claude" || endpoint == "/v1/messages";
+        const bool claude = r.provider == "claude" || endpoint == "/v1/messages" || foundry_messages;
         const bool chatgpt = r.provider == "chatgpt" || endpoint == "/responses";
         // The settings of the answer itself: the web access and the pseudonymization may have changed since submit().
         const bool web = relay_provider_searches(r.provider) && request["web_search"].as_bool(false) && st.web_access
@@ -2410,10 +2739,14 @@ namespace albireo
         json body = claude ? claude_body(m, msgs, request, effort, web)
             : chatgpt ? chatgpt_body(m, msgs, request, effort, web, !left_out.summary, !left_out.stream)
             : openai_body(r, m, msgs, request, effort, reasoning_off);
+        if (foundry && !claude) foundry_reasoning(body, m);
         msgs.clear();
 
-        // The base of an engine of the interface of OpenAI, as typed or with /v1, which its models tell once.
-        const std::string base = base_of(r, &j->control);
+        /*
+            The base of an engine of the interface of OpenAI, as typed or with /v1, which its models
+            tell once; the interface of the messages of a resource of Microsoft Foundry.
+        */
+        const std::string base = foundry_messages ? foundry_messages_url(r) : base_of(r, &j->control);
         url_parts u;
         if (!parse_url(base + (copilot ? endpoint : claude ? "/messages" : chatgpt ? "/responses"
                 : "/chat/completions"), u))
@@ -2924,6 +3257,33 @@ namespace albireo
             // The account of a token typed, which no sign-in named.
             const std::string account = r.user.empty() ? github_account(r.secret, nullptr) : r.user;
             if (!account.empty()) o["user"] = account;
+            return o;
+        }
+        if (r.provider == "foundry")
+        {
+            // The deployments of models of chat of the resource, which the tray offers, with their traits.
+            if (!valid_foundry_url(r.url))
+                return refuse("the address is not valid: https:// followed by an endpoint of the resource",
+                    "foundry_address");
+            if (r.secret.empty()) return refuse("the key is missing", "relay_key_missing");
+            if (settings_().offline)
+                return refuse("offline mode: Microsoft Foundry needs the Internet", "relay_offline");
+            std::vector<foundry_deployment> deployments;
+            json failure;
+            if (!foundry_fetch(r, false, 30, nullptr, deployments, failure)) return failure;
+            json ids = json::array(), details = json::array();
+            for (const foundry_deployment& d : deployments)
+            {
+                bool known = false;
+                json one = model_json(foundry_model(r, d.id, d.deployed, known));
+                one["deployed"] = d.deployed;
+                one["known"] = known;
+                ids.push_back(d.id);
+                details.push_back(one);
+            }
+            o["ok"] = true;
+            o["models"] = ids;
+            o["details"] = details;
             return o;
         }
         if (r.provider == "openai" && !valid_relay_url(r.url))
