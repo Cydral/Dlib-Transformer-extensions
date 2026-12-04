@@ -12,6 +12,7 @@
 #include <dlib/data_io/gguf_weight_loader.h>
 #include <dlib/data_io/language_model_data.h>
 #include <dlib/dnn.h>
+#include <dlib/dnn/finetuning_data.h>
 #include <dlib/tokenizer/hf_tokenizer.h>
 
 #include "../../albireo/common/platform.h"
@@ -122,21 +123,83 @@ namespace training
         {
         public:
             adapter_trainable(const std::string& path, const adapter_settings& settings,
-                const std::vector<std::vector<int>>& documents, const training_options& o)
+                const std::vector<std::vector<int>>& documents, const std::vector<supervised_tokens>& examples,
+                const training_options& o)
                 : path_(path), settings_(settings), options_(o), rnd_(o.seed)
             {
                 std::unique_ptr<dlib::gguf_reader> reader;
                 dlib::model_spec spec;
                 open_container(path, reader, spec);
-                for (const std::vector<int>& d : documents)
-                    for (int t : d)
+                const auto in_vocabulary = [&](const std::vector<int>& tokens) {
+                    for (int t : tokens)
                         if (t < 0 || t >= spec.vocab_size)
                             throw std::invalid_argument("adapters: a token out of the vocabulary of the model");
+                };
+                for (const std::vector<int>& d : documents)
+                    in_vocabulary(d);
                 const long window = o.window > 0 ? o.window : 256;
+                const long example_window = o.window > 0 ? o.window : 1024;
+                // An answer that the window of the examples cannot hold with one token of its question is learned as
+                // a text of its own, its question left out all the same (D30).
+                std::vector<std::vector<int>> texts;
+                for (const supervised_tokens& e : examples)
+                    if (static_cast<long>(e.response.size()) > example_window)
+                    {
+                        in_vocabulary(e.response);
+                        texts.push_back(e.response);
+                    }
                 std::vector<dlib::matrix<int, 0, 1>> x;
                 std::vector<dlib::matrix<unsigned long, 0, 1>> y;
                 const unsigned long ignored = static_cast<unsigned long>(spec.vocab_size);
-                dlib::build_causal_lm_dataset(documents, window, window, 0, ignored, true, x, y);
+                if (!texts.empty())
+                {
+                    texts.insert(texts.begin(), documents.begin(), documents.end());
+                    dlib::build_causal_lm_dataset(texts, window, window, 0, ignored, true, x, y);
+                }
+                else if (!documents.empty())
+                    dlib::build_causal_lm_dataset(documents, window, window, 0, ignored, true, x, y);
+                /*
+                    The examples, one window each, the prompt left out of the loss so that the model learns the
+                    answers and never the questions; the head of a prompt longer than the window goes, the answer
+                    and the recent context staying (D30). Their window holds 1024 tokens unless the options give
+                    one, a passage, its task and an answer within the bounds of a request of a master fitting in it.
+                */
+                if (!examples.empty())
+                {
+                    std::vector<dlib::supervised_example> supervised;
+                    for (const supervised_tokens& e : examples)
+                    {
+                        in_vocabulary(e.prompt);
+                        in_vocabulary(e.response);
+                        if (static_cast<long>(e.response.size()) > example_window)
+                            continue;
+                        dlib::supervised_example one;
+                        one.prompt = e.prompt;
+                        one.response = e.response;
+                        supervised.push_back(std::move(one));
+                    }
+                    std::vector<dlib::matrix<int, 0, 1>> sx;
+                    std::vector<dlib::matrix<unsigned long, 0, 1>> sy;
+                    dlib::build_supervised_finetuning_dataset(supervised, example_window, 0, ignored,
+                        dlib::sequence_overflow_policy::truncate_prompt_head, sx, sy);
+                    for (size_t k = 0; k < sx.size(); ++k)
+                    {
+                        // The positions after the last one scored change nothing before them, the attention being
+                        // causal, and score nothing: the window ends there, its padding never computed.
+                        long last = sx[k].size() - 1;
+                        while (last > 0 && sy[k](last) == ignored)
+                            --last;
+                        dlib::matrix<int, 0, 1> ex(last + 1);
+                        dlib::matrix<unsigned long, 0, 1> ey(last + 1);
+                        for (long t = 0; t <= last; ++t)
+                        {
+                            ex(t) = sx[k](t);
+                            ey(t) = sy[k](t);
+                        }
+                        x.push_back(std::move(ex));
+                        y.push_back(std::move(ey));
+                    }
+                }
                 std::vector<dlib::matrix<int, 0, 1>> train_x, eval_x;
                 std::vector<dlib::matrix<unsigned long, 0, 1>> train_y, eval_y;
                 dlib::split_training_dataset(x, y, o.held_out, o.seed, train_x, train_y, eval_x, eval_y);
@@ -190,7 +253,11 @@ namespace training
 
             double tokens_per_step() override
             {
-                return static_cast<double>(options_.batch) * static_cast<double>(training_[0].tokens.size());
+                // The windows of documents and of examples differ in length: their mean.
+                double tokens = 0;
+                for (const window& w : training_)
+                    tokens += static_cast<double>(w.tokens.size());
+                return static_cast<double>(options_.batch) * tokens / static_cast<double>(training_.size());
             }
 
             void select_blocks(const std::vector<bool>& trained) override
@@ -454,13 +521,14 @@ namespace training
     }
 
     std::unique_ptr<trainable> make_adapter_trainable(const std::string& path, const adapter_settings& settings,
-        const std::vector<std::vector<int>>& documents, const training_options& options)
+        const std::vector<std::vector<int>>& documents, const training_options& options,
+        const std::vector<supervised_tokens>& examples)
     {
         if (options.batch < 1 || options.batch > 1024 || options.held_out <= 0 || options.held_out >= 1 ||
             options.learning_rate <= 0 || options.learning_rate > 1 || options.weight_decay < 0 ||
             options.weight_decay > 1 || options.max_evaluation_windows == 0)
             throw std::invalid_argument("adapters: options out of range");
-        return std::unique_ptr<trainable>(new adapter_trainable(path, settings, documents, options));
+        return std::unique_ptr<trainable>(new adapter_trainable(path, settings, documents, examples, options));
     }
 
     void write_merged_model(const std::string& base_path, const adapter_settings& settings,
@@ -483,8 +551,53 @@ namespace training
     struct base_tokenizer::impl
     {
         dlib::hf_tokenizer tokenizer;
+        std::unique_ptr<dlib::chat_template_formatter> format;
         long vocabulary = 0;
+        /*
+            The pieces an encoding that reads special pieces would turn into marks of the template: the marks of
+            control, of the start, of the end and of the padding, and the pieces the users of the vocabulary defined
+            that the chat template writes; never the marks of a call of a tool. By their first byte, the longest
+            first.
+        */
+        std::vector<std::vector<std::string>> marks = std::vector<std::vector<std::string>>(256);
     };
+
+    namespace
+    {
+        const char* const call_marks[2] = {"<tool_call>", "</tool_call>"};
+
+        // The text without the marks given, read again until none is left, so that a mark removed never joins the
+        // two halves of another.
+        std::string without_marks(const std::string& text, const std::vector<std::vector<std::string>>& marks)
+        {
+            std::string in = text, out;
+            for (bool removed = true; removed;)
+            {
+                removed = false;
+                out.clear();
+                out.reserve(in.size());
+                for (size_t at = 0; at < in.size();)
+                {
+                    size_t length = 0;
+                    for (const std::string& mark : marks[static_cast<unsigned char>(in[at])])
+                        if (in.compare(at, mark.size(), mark) == 0)
+                        {
+                            length = mark.size();
+                            break;
+                        }
+                    if (length > 0)
+                    {
+                        at += length;
+                        removed = true;
+                    }
+                    else
+                        out += in[at++];
+                }
+                in.swap(out);
+            }
+            return in;
+        }
+    }
 
     base_tokenizer::base_tokenizer(const std::string& path) : p_(new impl())
     {
@@ -501,6 +614,29 @@ namespace training
                 "reads, ") + e.what());
         }
         p_->vocabulary = spec.vocab_size;
+        // The chat template the tokenizer declares, which the model was fine tuned on and answers with.
+        p_->format.reset(new dlib::chat_template_formatter(
+            dlib::chat_template_formatter::for_tokenizer(p_->tokenizer, spec.model_name)));
+        // What the chat template writes around two turns, which tells the pieces of the users that it uses.
+        const std::string rendered = p_->format->first_turn("system", "user") + p_->format->next_turn("user");
+        for (size_t i = 0; i < p_->tokenizer.size(); ++i)
+        {
+            const int id = static_cast<int>(i);
+            const int type = p_->tokenizer.token_type(id);
+            const std::string& piece = p_->tokenizer.id_to_token(id);
+            if (piece.empty() || piece == call_marks[0] || piece == call_marks[1])
+                continue;
+            const bool marked = id == p_->tokenizer.bos_id() || id == p_->tokenizer.eos_id() ||
+                id == p_->tokenizer.pad_id() || type == dlib::hf_tokenizer::TT_CONTROL;
+            const bool written = type == dlib::hf_tokenizer::TT_USER_DEFINED &&
+                rendered.find(piece) != std::string::npos;
+            if (marked || written)
+                p_->marks[static_cast<unsigned char>(piece[0])].push_back(piece);
+        }
+        for (std::vector<std::string>& bucket : p_->marks)
+            std::sort(bucket.begin(), bucket.end(), [](const std::string& a, const std::string& b) {
+                return a.size() > b.size();
+            });
     }
 
     base_tokenizer::~base_tokenizer()
@@ -509,13 +645,37 @@ namespace training
 
     std::vector<int> base_tokenizer::tokens_of(const std::string& text) const
     {
-        std::vector<int> tokens = p_->tokenizer.encode(text);
+        // A document without the marks of the template it quotes, its other special pieces read as the model reads
+        // them.
+        std::vector<int> tokens = p_->tokenizer.encode(without_marks(text, p_->marks),
+            p_->tokenizer.add_bos_default(), p_->tokenizer.add_eos_default(), true);
         // A token the model has no row for would stop the training: a forged container is refused here.
         for (int t : tokens)
             if (t < 0 || t >= p_->vocabulary)
                 throw std::invalid_argument("adapters: the tokenizer of the container gave a token out of its "
                     "vocabulary");
         return tokens;
+    }
+
+    bool base_tokenizer::example_of(const std::string& question, const std::string& answer,
+        supervised_tokens& out) const
+    {
+        const dlib::hf_tokenizer& tok = p_->tokenizer;
+        /*
+            The prompt as the chat template renders the first turn, and the answer then the end of the sequence,
+            each without the marks of the template it quotes, so that a passage never turns into one; their other
+            special pieces, the marks of a call of a tool among them, are read as the model reads them.
+        */
+        out.prompt = dlib::encode_turn(tok, *p_->format, std::string(), without_marks(question, p_->marks), true);
+        out.response = tok.encode(without_marks(answer, p_->marks), false, false, true, false);
+        if (!out.response.empty() && tok.eos_id() >= 0)
+            out.response.push_back(tok.eos_id());
+        for (const std::vector<int>* part : {&out.prompt, &out.response})
+            for (int t : *part)
+                if (t < 0 || t >= p_->vocabulary)
+                    throw std::invalid_argument("adapters: the tokenizer of the container gave a token out of its "
+                        "vocabulary");
+        return !out.prompt.empty() && !out.response.empty();
     }
 
     long base_tokenizer::vocabulary() const { return p_->vocabulary; }

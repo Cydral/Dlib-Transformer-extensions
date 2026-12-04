@@ -85,6 +85,11 @@ namespace training
                 engine need, and stops on "space" when a teacher would not fit.
         !*/
     public:
+        // The texts of the documents of the computer and the keys of their documents, or without texts whether they
+        // are known (student_corpus::passages()).
+        typedef std::function<bool(std::vector<std::string>* texts, std::vector<std::string>* sources)>
+            passage_reader;
+
         /*
             requires
                 - corpus->dialogues() is not null (a session whose students write their dialogues), and
@@ -93,11 +98,21 @@ namespace training
                 - policy() gives the local policy the subscription keeps, event() receives what the log of the
                   computer keeps, clock() the time in seconds since 1970, and room() the bytes the dialogues may
                   still take in the workspace (empty: no bound).
+                - When settings.documents (D30), passages() gives the texts of the documents of the computer the
+                  examples are written on and the keys of their documents, as the corpus gives them
+                  (student_corpus::passages()), or without texts tells whether they are known, false while
+                  they are not; the generation of a teacher asks a minute at a time until they are, prepares
+                  the teacher, then reads them, and gives the teacher back for a minute when they cannot be
+                  read then. Each batch goes through student_corpus::add_dialogues() with the keys of the
+                  documents its dialogues stand on: a batch refused there ends the writing of the teacher,
+                  which starts again on the documents as they are, and documents_changed() has a teacher whose
+                  writing ended write again what the corpus dropped.
         */
         student_generation(const teacher_services& services, std::shared_ptr<student_corpus> corpus,
             const std::string& session, const distillation_settings& settings, std::function<local_policy()> policy,
             std::function<void(const std::string&)> event, std::function<long long()> clock,
-            std::function<long long()> room = std::function<long long()>());
+            std::function<long long()> room = std::function<long long()>(),
+            passage_reader passages = passage_reader());
         ~student_generation();
         student_generation(const student_generation&) = delete;
         student_generation& operator=(const student_generation&) = delete;
@@ -108,6 +123,8 @@ namespace training
         // The model of the teacher the engine gives, empty before the master tells; a new one clears what the
         // former one was in snapshot().
         void set_teacher(const std::string& model);
+        // The corpus dropped dialogues written on documents that left it or changed (D30): the teacher writes again.
+        void documents_changed();
 
         struct state
         {
@@ -119,17 +136,22 @@ namespace training
         };
         state snapshot() const;
 
-        // What a dialogue takes in the workspace at most, by the bound of an answer: its question and its answer.
+        // What a dialogue takes in the workspace at most, by the bound of an answer: its question, with its passage
+        // when the students write on their documents (D30), and its answer.
         static long long dialogue_bytes(const distillation_settings& settings)
         {
-            return 4 * settings.max_answer_tokens + 4096;
+            return 4 * settings.max_answer_tokens + 4096 + (settings.documents ? settings.passage_chars : 0);
         }
 
     private:
         void run();
-        // Waits seconds at most (forever when negative), or until the teacher changes or the object stops; false
-        // when it stops.
+        /*
+            Waits seconds at most (forever when negative), or until the teacher changes, the documents change after
+            since, a revision of documents_changed() (the one at the call by default), or the object stops; false
+            when it stops.
+        */
         bool pause(long long seconds, const std::string& model);
+        bool pause(long long seconds, const std::string& model, unsigned long since);
         /*
             Waits while the protection does not let the computer compute; held tells whether the teacher is
             prepared, and goes back to Albireo after two minutes of waiting (held turns false). False when the
@@ -147,6 +169,8 @@ namespace training
         std::function<void(const std::string&)> event_;
         std::function<long long()> clock_;
         std::function<long long()> room_;
+        passage_reader passages_;
+        unsigned long documents_revision_ = 0;  // under m_, grown by documents_changed()
         long long backoff_ = 600;           // the next wait of a teacher that failed, thread alone
         bool held_ = false;                 // a teacher prepared and not released yet, thread alone
         std::thread thread_;

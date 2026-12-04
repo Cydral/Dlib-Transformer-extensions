@@ -127,10 +127,14 @@ namespace training
         long long answer_bytes_ = 0;           // what the answer to the request sent last may carry
     };
 
-    // The tokenizer of the session ("bytes", "bpe" with its serialization, or "model" with the path of the
-    // container of a session of adapters), then each document of the corpus; send_text() returns the tokens
-    // the worker keeps.
-    void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized);
+    /*
+        The tokenizer of the session ("bytes", "bpe" with its serialization, or "model" with the path of the
+        container of a session of adapters), then each document of the corpus; send_text() returns the tokens
+        the worker keeps. examples: the dialogues of one exchange are examples whose questions the loss leaves
+        out (D30), as they always are for a container, and any other dialogue is left out.
+    */
+    void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized,
+        bool examples = false);
     long long send_text(worker_client& client, const std::string& text);
 
     class remote_trainable : public trainable

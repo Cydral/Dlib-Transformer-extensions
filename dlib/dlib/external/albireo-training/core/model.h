@@ -56,16 +56,28 @@ namespace training
         unsigned long seed = 1;
     };
 
+    /*
+        A supervised example (D30): the prompt, which the loss leaves out, and the answer the model learns,
+        its end mark included, as token identifiers of the tokenizer of the session or of a container.
+    */
+    struct supervised_tokens
+    {
+        std::vector<int> prompt, response;
+    };
+
     /*!
         ensures
             - Returns a trainable of the architecture on the windows of documents, sequences of
-              token identifiers below the vocabulary of the architecture, packed end to end.
+              token identifiers below the vocabulary of the architecture, packed end to end, and of
+              examples, packed end to end as well, whose prompts the loss leaves out, so that an answer
+              of any length is learned across the windows it spans (D30).
             - Throws std::invalid_argument for an unknown architecture, options out of range, a
               token out of the vocabulary, or a corpus too short to give one window to train on
               and one to evaluate.
     !*/
     std::unique_ptr<trainable> make_trainable(const std::string& architecture_id,
-        const std::vector<std::vector<int>>& documents, const training_options& options);
+        const std::vector<std::vector<int>>& documents, const training_options& options,
+        const std::vector<supervised_tokens>& examples = std::vector<supervised_tokens>());
 
     // The number of parameters of the architecture, as count_parameters() gives it.
     size_t parameter_count(const std::string& architecture_id);

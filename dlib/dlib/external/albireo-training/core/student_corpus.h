@@ -6,6 +6,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -63,9 +64,12 @@ namespace training
         /*
             Throws worker_failure, transient while the corpus is empty or the tokenizer of the session has not
             come. container: the path of the container of a session of adapters, whose tokenizer the worker
-            reads (architecture "adapters"); empty for an architecture of the component.
+            reads (architecture "adapters"); empty for an architecture of the component. examples: the worker
+            learns the dialogues of one exchange as examples whose questions the loss leaves out (D30), as it
+            always does for a container (send_tokenizer()).
         */
-        void feed(worker_client& client, const std::string& architecture, const std::string& container = std::string());
+        void feed(worker_client& client, const std::string& architecture, const std::string& container = std::string(),
+            bool examples = false);
 
         // The share of the data of the master, which the engine received; the revision grows.
         void set_master_data(std::shared_ptr<const std::vector<std::string>> documents);
@@ -85,11 +89,39 @@ namespace training
         void dialogues_changed() { ++revision_; }
         // The tag of the batches of a teacher in dialogues(), under a key of this corpus (teacher_tag()).
         std::string teacher_tag(const std::string& model) const;
+        /*
+            A session whose students write examples on their documents as well (policy().generated_documents,
+            D30): the texts of the documents of the corpus in the languages given (or of an unknown language), as
+            the inventory wrote them, pseudonymized as the policy asks, in another order at each call and
+            max_bytes at most, the last one cut at the end of a line. Without texts, whether they are known, read
+            nothing. False, texts empty, while an inventory holds the corpus, once the corpus is cancelled, and
+            while no inventory ended (mark_inventoried()) and the corpus holds no such document; true at once for
+            another session. feed() gives the worker the dialogues alone.
+        */
+        bool passages(std::vector<std::string>* texts, size_t max_bytes, const std::vector<std::string>& languages,
+            std::vector<std::string>* sources = nullptr);
+        // An inventory ended before this object, which the record of the host tells.
+        void mark_inventoried();
+        /*
+            Writes a batch of the dialogues of a teacher, each written on the document of its key in sources (D30),
+            a source passages() gave with the texts, empty for a dialogue on none: false, nothing written, when one
+            of them left the corpus or was read again since. An inventory that sees a document leave or change takes
+            the dialogues written on it out of the store (dialogue_store::drop_stale()), the revision growing, and
+            take_rewrite() then answers true once, so that the generation writes them anew. The first feed or
+            inventory after the corpus opens compares the store as well, for the dialogues on a text that an
+            inventory stopped by the end of the service replaced.
+        */
+        bool add_dialogues(const std::vector<std::string>& batch, const std::string& tag,
+            const std::vector<std::string>& sources);
+        bool take_rewrite();
 
         void cancel() { cancelled_ = true; }
         bool cancelled() const { return cancelled_; }
         void wait_idle() { std::lock_guard<std::mutex> lock(m_); }
-        // Grows each time an inventory adds a document to the corpus or removes one from it.
+        /*
+            Grows each time an inventory adds a document to the corpus or removes one from it, but in a session
+            whose students write their dialogues, where it grows with the dialogues alone.
+        */
         unsigned long revision() const { return revision_; }
 
         // Fixed for the life of the object.
@@ -105,6 +137,18 @@ namespace training
         std::mutex m_;
         std::atomic<bool> cancelled_{false};
         std::atomic<unsigned long> revision_{0};
+        std::atomic<bool> inventoried_{false};   // an inventory ended, set under m_
+        // The keys of the documents of the corpus the dialogues may stand on, and batches dropped since the last
+        // take_rewrite(); under store_m_, which an inventory takes after m_.
+        std::set<std::string> source_keys();
+        std::mutex store_m_;
+        std::set<std::string> sources_;
+        std::atomic<bool> rewrite_{false};
+        // The store waits to be compared with the documents of sources_: since the corpus opened, or since a
+        // comparison that did not end; the next feed or inventory compares it (compare_store()).
+        bool unchecked_ = false;
+        // True when the comparison took dialogues out of the store.
+        bool compare_store(bool feeding);
         std::shared_ptr<const std::vector<std::string>> master_data_;   // under m_
         std::shared_ptr<const std::string> tokenizer_;                   // under m_
         std::unique_ptr<dialogue_store> dialogues_;

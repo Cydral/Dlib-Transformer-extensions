@@ -29,17 +29,66 @@ namespace training
             // The evaluations run on the form for inference, whose mixtures route without noise.
             using infer_type = typename config::template network_type<false>;
 
-            language_model(const std::vector<std::vector<int>>& documents, long window, const training_options& o)
+            language_model(const std::vector<std::vector<int>>& documents,
+                const std::vector<supervised_tokens>& examples, long window, const training_options& o)
                 : options_(o), rnd_(o.seed), solvers_(net_type::num_computational_layers,
                       dlib::adamw(static_cast<float>(o.weight_decay), 0.9f, 0.99f))
             {
-                for (const auto& d : documents)
-                    for (int t : d)
+                const auto in_vocabulary = [](const std::vector<int>& tokens) {
+                    for (int t : tokens)
                         if (t < 0 || t >= config::VOCAB_SIZE)
                             throw std::invalid_argument("make_trainable: a token out of the vocabulary");
+                };
+                for (const auto& d : documents)
+                    in_vocabulary(d);
                 std::vector<dlib::matrix<int, 0, 1>> x;
                 std::vector<dlib::matrix<unsigned long, 0, 1>> y;
-                dlib::build_causal_lm_dataset(documents, window, window, 0, 0, true, x, y);
+                if (!documents.empty())
+                    dlib::build_causal_lm_dataset(documents, window, window, 0, 0, true, x, y);
+                /*
+                    The examples (D30), end to end as the documents are: each answer, its end mark included, scored
+                    after its question, whose positions carry the label one past the vocabulary, which the loss of
+                    both forms ignores, so that the model learns the answers and never the questions whatever their
+                    length against the window. The last window is padded with that label, and a window that scores
+                    nothing is left out.
+                */
+                if (!examples.empty())
+                {
+                    const unsigned long ignored = static_cast<unsigned long>(config::VOCAB_SIZE);
+                    std::vector<int> stream;
+                    std::vector<bool> scored;
+                    for (const supervised_tokens& e : examples)
+                    {
+                        in_vocabulary(e.prompt);
+                        in_vocabulary(e.response);
+                        stream.insert(stream.end(), e.prompt.begin(), e.prompt.end());
+                        scored.insert(scored.end(), e.prompt.size(), false);
+                        stream.insert(stream.end(), e.response.begin(), e.response.end());
+                        scored.insert(scored.end(), e.response.size(), true);
+                    }
+                    // Position t of a window predicts the token after it: every scored token is predicted once.
+                    for (size_t start = 0; start + 1 < stream.size(); start += static_cast<size_t>(window))
+                    {
+                        dlib::matrix<int, 0, 1> wx(window);
+                        dlib::matrix<unsigned long, 0, 1> wy(window);
+                        long count = 0;
+                        for (long t = 0; t < window; ++t)
+                        {
+                            const size_t at = start + static_cast<size_t>(t);
+                            const bool scores = at + 1 < stream.size() && scored[at + 1];
+                            wx(t) = at < stream.size() ? stream[at] : 0;
+                            wy(t) = scores ? static_cast<unsigned long>(stream[at + 1]) : ignored;
+                            count += scores ? 1 : 0;
+                        }
+                        if (count > 0)
+                        {
+                            x.push_back(std::move(wx));
+                            y.push_back(std::move(wy));
+                        }
+                    }
+                    net_.loss_details().set_ignore_index(static_cast<long>(ignored));
+                    infer_.loss_details().set_ignore_index(static_cast<long>(ignored));
+                }
                 dlib::split_training_dataset(x, y, o.held_out, o.seed, train_x_, train_y_, eval_x_, eval_y_);
                 // A small corpus keeps one window to evaluate on, as soon as it gives two.
                 if (eval_x_.empty() && train_x_.size() >= 2)
@@ -137,12 +186,12 @@ namespace training
             return dlib::count_parameters(net);
         }
 
-        std::unique_ptr<trainable> make_cygnus_m(const std::vector<std::vector<int>>& documents, long window,
-            const training_options& o);
-        std::unique_ptr<trainable> make_cygnus_s(const std::vector<std::vector<int>>& documents, long window,
-            const training_options& o);
-        std::unique_ptr<trainable> make_cygnus_test(const std::vector<std::vector<int>>& documents, long window,
-            const training_options& o);
+        std::unique_ptr<trainable> make_cygnus_m(const std::vector<std::vector<int>>& documents,
+            const std::vector<supervised_tokens>& examples, long window, const training_options& o);
+        std::unique_ptr<trainable> make_cygnus_s(const std::vector<std::vector<int>>& documents,
+            const std::vector<supervised_tokens>& examples, long window, const training_options& o);
+        std::unique_ptr<trainable> make_cygnus_test(const std::vector<std::vector<int>>& documents,
+            const std::vector<supervised_tokens>& examples, long window, const training_options& o);
         size_t count_cygnus_m();
         size_t count_cygnus_s();
         size_t count_cygnus_test();

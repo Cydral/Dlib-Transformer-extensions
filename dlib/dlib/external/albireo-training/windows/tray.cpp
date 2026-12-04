@@ -993,6 +993,26 @@ namespace
                 "Mit den generativen Modellen seines Albireo, f\xC3\xBCr eine Destillation seines Meisters.",
                 "Con i modelli generativi del suo Albireo, per una distillazione del suo maestro.",
                 "Con los modelos generativos de su Albireo, para una destilaci\xC3\xB3n de su maestro."}},
+            // Whether the teachers of this computer write examples on passages of its documents (D30).
+            {"teacher_documents", {"Its teachers write on its documents",
+                "Ses enseignants \xC3\xA9" "crivent sur ses documents",
+                "Seine Lehrer schreiben auf seinen Dokumenten",
+                "I suoi insegnanti scrivono sui suoi documenti",
+                "Sus profesores escriben sobre sus documentos"}},
+            {"teacher_documents_hint", {"Passages of the documents this computer gives a session reach the generative "
+                "models of its own Albireo, on this computer, for the examples of its master; from the next "
+                "subscription.",
+                "Des passages des documents que ce poste donne \xC3\xA0 une session vont aux mod\xC3\xA8les "
+                "g\xC3\xA9n\xC3\xA9ratifs de son propre Albireo, sur ce poste, pour les exemples de son "
+                "ma\xC3\xAEtre ; d\xC3\xA8s l'abonnement suivant.",
+                "Passagen der Dokumente, die dieser Computer einer Sitzung gibt, gehen an die generativen Modelle "
+                "seines eigenen Albireo, auf diesem Computer, f\xC3\xBCr die Beispiele seines Meisters; ab dem "
+                "n\xC3\xA4" "chsten Abonnement.",
+                "Passaggi dei documenti che questo computer d\xC3\xA0 a una sessione vanno ai modelli generativi del "
+                "suo Albireo, su questo computer, per gli esempi del suo maestro; dal prossimo abbonamento.",
+                "Pasajes de los documentos que este equipo da a una sesi\xC3\xB3n van a los modelos generativos de su "
+                "propio Albireo, en este equipo, para los ejemplos de su maestro; desde la pr\xC3\xB3xima "
+                "suscripci\xC3\xB3n."}},
             {"refused_licenses", {"Licenses refused (text; ...)",
                 "Licences refus\xC3\xA9" "es (texte ; ...)",
                 "Abgelehnte Lizenzen (Text; ...)",
@@ -1023,6 +1043,68 @@ namespace
                 "invia.",
                 "Cada alumno escribe los suyos con su Albireo y los profesores de la lista; este equipo no env\xC3\xAD"
                 "a ninguno."}},
+            // The examples the students write on their documents as well (D30), and the tasks on passages.
+            {"students_documents", {"On their documents as well",
+                "Sur leurs documents aussi",
+                "Auch auf ihren Dokumenten",
+                "Anche sui loro documenti",
+                "Tambi\xC3\xA9n sobre sus documentos"}},
+            {"students_documents_hint", {"Each student also writes examples on passages of its documents, as its "
+                "policy gives them; its updates then go noised, on its budget.",
+                "Chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9" "crit aussi des exemples sur des passages de ses documents, "
+                "comme sa politique les donne ; ses mises \xC3\xA0 jour partent alors bruit\xC3\xA9" "es, sur son "
+                "budget.",
+                "Jeder Sch\xC3\xBCler schreibt auch Beispiele zu Passagen seiner Dokumente, wie seine Richtlinie sie "
+                "gibt; seine Aktualisierungen gehen dann verrauscht, auf sein Budget.",
+                "Ogni studente scrive anche esempi su passaggi dei suoi documenti, come la sua politica li concede; i "
+                "suoi aggiornamenti partono allora con rumore, sul suo budget.",
+                "Cada alumno escribe tambi\xC3\xA9n ejemplos sobre pasajes de sus documentos, como su pol\xC3\xAD"
+                "tica los da; sus actualizaciones salen entonces con ruido, sobre su presupuesto."}},
+            {"tasks", {"Tasks on passages (task; ...)",
+                "T\xC3\xA2" "ches sur les passages (t\xC3\xA2" "che ; ...)",
+                "Aufgaben zu Passagen (Aufgabe; ...)",
+                "Compiti sui passaggi (compito; ...)",
+                "Tareas sobre los pasajes (tarea; ...)"}},
+            {"tasks_hint", {"summary; explanation; questions; translation; tool_calls.",
+                "summary ; explanation ; questions ; translation ; tool_calls.",
+                "summary; explanation; questions; translation; tool_calls.",
+                "summary; explanation; questions; translation; tool_calls.",
+                "summary; explanation; questions; translation; tool_calls."}},
+            {"bad_tasks", {"Tasks on passages: summary, explanation, questions, translation or tool_calls, separated "
+                "by semicolons, each once; a translation alone needs two languages.",
+                "T\xC3\xA2" "ches sur les passages : summary, explanation, questions, translation ou tool_calls, "
+                "s\xC3\xA9par\xC3\xA9" "es par des points-virgules, chacune une fois ; une traduction seule "
+                "demande deux langues.",
+                "Aufgaben zu Passagen: summary, explanation, questions, translation oder tool_calls, durch Semikolons "
+                "getrennt, jede einmal; eine \xC3\x9C" "bersetzung allein braucht zwei Sprachen.",
+                "Compiti sui passaggi: summary, explanation, questions, translation o tool_calls, separati da punti e "
+                "virgola, ciascuno una volta; una traduzione da sola richiede due lingue.",
+                "Tareas sobre los pasajes: summary, explanation, questions, translation o tool_calls, separadas por "
+                "punto y coma, cada una una vez; una traducci\xC3\xB3n sola necesita dos idiomas."}},
+            {"documents_need_students", {"The students write on their documents when they write the dialogues.",
+                "Les \xC3\xA9l\xC3\xA8ves \xC3\xA9" "crivent sur leurs documents quand ils \xC3\xA9" "crivent les "
+                "dialogues.",
+                "Die Sch\xC3\xBCler schreiben auf ihren Dokumenten, wenn sie die Dialoge schreiben.",
+                "Gli studenti scrivono sui loro documenti quando scrivono i dialoghi.",
+                "Los alumnos escriben sobre sus documentos cuando escriben los di\xC3\xA1logos."}},
+            {"task_summary", {"summary", "r\xC3\xA9sum\xC3\xA9", "Zusammenfassung", "riassunto", "resumen"}},
+            {"task_explanation", {"explanation", "explication", "Erkl\xC3\xA4rung", "spiegazione",
+                "explicaci\xC3\xB3n"}},
+            {"task_questions", {"questions", "questions", "Fragen", "domande", "preguntas"}},
+            {"task_translation", {"translation", "traduction", "\xC3\x9C" "bersetzung", "traduzione",
+                "traducci\xC3\xB3n"}},
+            {"task_tool_calls", {"tool calls", "appels d'outils", "Werkzeugaufrufe", "chiamate di strumenti",
+                "llamadas a herramientas"}},
+            {"say_master_documents", {"They write examples on their documents as well: {t}.",
+                "Ils \xC3\xA9" "crivent aussi des exemples sur leurs documents : {t}.",
+                "Sie schreiben auch Beispiele auf ihren Dokumenten: {t}.",
+                "Scrivono anche esempi sui loro documenti: {t}.",
+                "Escriben tambi\xC3\xA9n ejemplos sobre sus documentos: {t}."}},
+            {"say_student_documents", {"It writes examples on its documents as well, as its policy gives them: {t}.",
+                "Il \xC3\xA9" "crit aussi des exemples sur ses documents, comme sa politique les donne : {t}.",
+                "Er schreibt auch Beispiele auf seinen Dokumenten, wie seine Richtlinie sie gibt: {t}.",
+                "Scrive anche esempi sui suoi documenti, come la sua politica li concede: {t}.",
+                "Escribe tambi\xC3\xA9n ejemplos sobre sus documentos, como su pol\xC3\xADtica los da: {t}."}},
             {"teacher_rule", {"Teacher of each student",
                 "Enseignant de chaque \xC3\xA9l\xC3\xA8ve",
                 "Lehrer jedes Sch\xC3\xBClers",
@@ -1348,6 +1430,7 @@ namespace
         // Whether this computer writes the dialogues of a distillation of its master, and the licenses it refuses.
         {tab_data, "teacher_generation", "yes", row_kind::toggle, "group_distillation"},
         {tab_data, "refused_licenses", "", row_kind::text, "group_distillation"},
+        {tab_data, "teacher_documents", "yes", row_kind::toggle, "group_distillation"},
         // The schema of the pool the page shows and acts on, or a new schema of the name given (D23).
         {tab_master, "schema", "", row_kind::choice, "group_session", "", ""},
         {tab_master, "schema_name", "", row_kind::text, "group_session"},
@@ -1376,6 +1459,9 @@ namespace
         // A distillation whose students write their dialogues (D25): the rule of their teachers, and the teacher
         // assigned to the student chosen in the pool, which the schema shown lists.
         {tab_master, "students_write", "no", row_kind::toggle, "group_distillation"},
+        // They write examples on their documents as well (D30), and the tasks on passages of a generation.
+        {tab_master, "students_documents", "no", row_kind::toggle, "group_distillation"},
+        {tab_master, "tasks", "summary;explanation;questions", row_kind::text, "group_distillation"},
         {tab_master, "teacher_rule", "draw", row_kind::choice, "group_distillation", "", "draw;assigned"},
         {tab_master, "teacher_assigned", "", row_kind::choice, "group_distillation", "", ""},
         {tab_settings, "relay_url", "https://cydral-technology.eu/api/training/v1/", row_kind::text,
@@ -1475,6 +1561,8 @@ namespace
     // The session of the pool the page of the master shows (below).
     const json& shown_master(const json& roles);
     std::wstring teacher_words(const std::string& model);
+    // The tasks of a generation as the language of the window names them (below).
+    std::wstring task_words(const json& tasks);
 
     std::wstring tab_text(int tab, const json& s)
     {
@@ -1557,6 +1645,9 @@ namespace
                     t += L"\r\n" + say("say_master_teachers", {{L"{d}",
                         std::to_wstring(m["generation"]["dialogues"].as_int(0))}, {L"{r}",
                         tr(m["teacher_rule"].as_string() == "assigned" ? "rule_assigned" : "rule_draw")}});
+                    // On their documents as well (D30), with the tasks on passages of the session.
+                    if (m["generation"]["documents"].as_bool(false))
+                        t += L"\r\n" + say("say_master_documents", {{L"{t}", task_words(m["generation"]["tasks"])}});
                     long long k = 0;
                     for (const json& teacher : m["teachers"].elements())
                         t += L"\r\n   " + std::to_wstring(++k) + L". " + teacher_words(teacher["model"].as_string());
@@ -1608,6 +1699,8 @@ namespace
                             languages += (languages.empty() ? L"" : L", ") + widen(l.as_string());
                         t += L"\r\n" + say("say_student_task", {{L"{n}", std::to_wstring(g["dialogues"].as_int(0))},
                             {L"{l}", languages}});
+                        if (g["documents"].as_bool(false))
+                            t += L"\r\n" + say("say_student_documents", {{L"{t}", task_words(g["tasks"])}});
                         const std::string name = te["name"].as_string().empty() ? te["model"].as_string() :
                             te["name"].as_string();
                         if (!name.empty())
@@ -2096,6 +2189,7 @@ namespace
         set_field("local_documents", p["local_documents"].as_bool(true) ? L"yes" : L"no");
         set_field("teacher_generation", p["teacher_generation"].as_bool(true) ? L"yes" : L"no");
         set_field("refused_licenses", joined(p["refused_licenses"]));
+        set_field("teacher_documents", p["teacher_documents"].as_bool(true) ? L"yes" : L"no");
         for (field& f : fields)
             if (std::string(f.label) == "protection" && f.edit)
                 show_protection(f.edit, p["noise_floor"].as_double(0), p["max_epsilon"].as_double(0));
@@ -2274,6 +2368,48 @@ namespace
         return true;
     }
 
+    // The tasks on passages typed in their field (D30), in lower case: known ones, each once, one at least, and a
+    // translation alone with two languages typed at least.
+    bool typed_tasks(json& tasks)
+    {
+        static const char* const known[] = {"summary", "explanation", "questions", "translation", "tool_calls"};
+        tasks = json::array();
+        std::vector<std::string> seen;
+        for (std::wstring item : typed_list(field_text("tasks")))
+        {
+            for (wchar_t& c : item) c = static_cast<wchar_t>(std::towlower(c));
+            const std::string task = narrow(item);
+            bool ok = std::find(seen.begin(), seen.end(), task) == seen.end();
+            bool listed = false;
+            for (const char* k : known)
+                listed = listed || task == k;
+            if (!ok || !listed)
+                return false;
+            seen.push_back(task);
+            tasks.push_back(task);
+        }
+        // A translation goes from one language of the page into another: alone, it needs two, an empty field
+        // giving the two of the component.
+        std::set<std::wstring> languages;
+        for (std::wstring language : typed_list(field_text("languages")))
+        {
+            for (wchar_t& c : language) c = static_cast<wchar_t>(std::towlower(c));
+            languages.insert(language);
+        }
+        if (tasks.size() == 1 && seen[0] == "translation" && languages.size() == 1)
+            return false;
+        return tasks.size() > 0;
+    }
+
+    // The tasks of a generation as the language of the window names them, separated by commas.
+    std::wstring task_words(const json& tasks)
+    {
+        std::wstring w;
+        for (const json& t : tasks.elements())
+            w += (w.empty() ? L"" : L", ") + tr(("task_" + t.as_string()).c_str());
+        return w;
+    }
+
     // A choice typed in a field: its text without spaces around, in lower case.
     std::string typed_choice(const char* label)
     {
@@ -2430,6 +2566,13 @@ namespace
             }
             p["teacher_generation"] = teacher_generation == 1;
             p["refused_licenses"] = list(field_text("refused_licenses"));
+            int teacher_documents = 1;
+            if (!answer(field_text("teacher_documents"), teacher_documents))
+            {
+                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            p["teacher_documents"] = teacher_documents == 1;
             // A level chosen anew sets its floor and its bound; the elevated copy keeps those of the policy otherwise.
             for (const field& f : fields)
                 if (std::string(f.label) == "protection" && f.edit)
@@ -2506,15 +2649,31 @@ namespace
             m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
             m["secure_aggregation"] = field_text("secure_aggregation") == L"yes";
             m["inner_steps"] = 20;
-            // A distillation whose students write their dialogues with the teachers of the page, each student writing
-            // as many with each teacher it receives, in the languages of the page.
-            if (objective == "distillation" && field_text("students_write") == L"yes")
+            /*
+                A distillation whose students write their dialogues with the teachers of the page, each student
+                writing as many with each teacher it receives, in the languages of the page; a fine tuning, of
+                adapters or of an export, whose students write their examples so (D30). On their documents as well,
+                the students write on passages the tasks of the page.
+            */
+            const bool students_write = field_text("students_write") == L"yes";
+            if (field_text("students_documents") == L"yes" && (!students_write || objective == "foundation"))
             {
-                json teachers;
+                MessageBoxW(window, tr("documents_need_students").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            if (objective != "foundation" && students_write)
+            {
+                json teachers, tasks;
                 const std::string rule = typed_choice("teacher_rule");
+                const bool documents = field_text("students_documents") == L"yes";
                 if (!typed_teachers(teachers) || (rule != "draw" && rule != "assigned"))
                 {
                     MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return;
+                }
+                if (documents && !typed_tasks(tasks))
+                {
+                    MessageBoxW(window, tr("bad_tasks").c_str(), L"Albireo-Training", MB_ICONERROR);
                     return;
                 }
                 if (teachers.size() == 0)
@@ -2532,8 +2691,18 @@ namespace
                 }
                 if (languages.size() > 0)
                     generation["languages"] = languages;
-                generation["max_answer_tokens"] = architecture == "cygnus-m" ? 640 : architecture == "cygnus-test" ?
-                    64 : 192;
+                // The answers and the passages after the window of the architecture, or after the 1024 tokens of an
+                // example of adapters, a passage, its task and an answer fitting in it.
+                const bool adapted = objective == "adapters";
+                generation["max_answer_tokens"] = adapted ? 256 : architecture == "cygnus-m" ? 640 :
+                    architecture == "cygnus-test" ? 64 : 192;
+                if (documents)
+                {
+                    generation["documents"] = true;
+                    generation["tasks"] = tasks;
+                    generation["passage_chars"] = adapted ? 600 : architecture == "cygnus-m" ? 1500 :
+                        architecture == "cygnus-test" ? 200 : 500;
+                }
                 m["teachers"] = teachers;
                 m["teacher_rule"] = rule;
                 m["generation"] = generation;
@@ -2680,6 +2849,17 @@ namespace
                 settings["languages"] = languages;
             settings["max_answer_tokens"] = architecture == "cygnus-m" ? 640 : architecture == "cygnus-test" ? 64 : 192;
             settings["passage_chars"] = architecture == "cygnus-m" ? 1500 : architecture == "cygnus-test" ? 200 : 500;
+            // The tasks on the passages of the folder of the data (D30), those of the component when none is typed.
+            if (!typed_list(field_text("tasks")).empty())
+            {
+                json tasks;
+                if (!typed_tasks(tasks))
+                {
+                    MessageBoxW(window, tr("bad_tasks").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return;
+                }
+                settings["tasks"] = tasks;
+            }
             q["type"] = "distillation_start";
             q["settings"] = settings;
             q["teachers"] = teachers;

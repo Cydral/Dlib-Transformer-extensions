@@ -12,10 +12,10 @@ namespace forms
 {
     using config_cygnus_test = dlib::gqa_moe_transformer_config<256, 2, 4, 2, 32, 2, 1>;
 
-    std::unique_ptr<trainable> make_cygnus_test(const std::vector<std::vector<int>>& documents, long window,
-        const training_options& o)
+    std::unique_ptr<trainable> make_cygnus_test(const std::vector<std::vector<int>>& documents,
+        const std::vector<supervised_tokens>& examples, long window, const training_options& o)
     {
-        return std::unique_ptr<trainable>(new language_model<config_cygnus_test>(documents, window, o));
+        return std::unique_ptr<trainable>(new language_model<config_cygnus_test>(documents, examples, window, o));
     }
 
     size_t count_cygnus_test()

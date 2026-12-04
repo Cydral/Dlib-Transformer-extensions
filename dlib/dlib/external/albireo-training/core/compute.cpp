@@ -221,11 +221,14 @@ namespace training
         return answer;
     }
 
-    void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized)
+    void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized, bool examples)
     {
         json head = json::object();
         head["type"] = "tokenizer";
         head["kind"] = kind;
+        // The dialogues of the session as examples (D30), which a container takes always.
+        if (examples)
+            head["examples"] = true;
         // A tokenizer of the session, or the path of the container of a session of adapters.
         if (kind == "bpe" || kind == "model")
         {
@@ -458,6 +461,10 @@ namespace training
         // The special tokens of the turns of a dialogue: <question>, <answer>, <text> and </text>.
         int question = -1, answer = -1, text_open = -1, text_close = -1;
         std::vector<std::vector<int>> documents;
+        // The dialogues of one exchange as examples, their questions left out of the loss: always for a container,
+        // and for an architecture when the tokenizer asks it (D30).
+        bool as_examples = false;
+        std::vector<supervised_tokens> examples;
         long long tokens = 0;
         std::unique_ptr<trainable> model;
         dlib::parameter_layout layout;
@@ -568,9 +575,11 @@ namespace training
                 n = r.integer("bytes", 1, max_container_path_bytes);
                 r.integer("frames", 1, max_container_path_bytes);
             }
+            const bool as_examples = r.has("examples") && r.boolean("examples");
             r.done();
             s_.reset(new state());
             s = s_.get();
+            s->as_examples = as_examples || kind == "model";
             if (kind == "bpe")
             {
                 const std::string bytes = joined(data);
@@ -661,7 +670,62 @@ namespace training
             if (!may_compute())
                 return failed("cancelled");
             std::vector<int> tokens;
-            if (s->kind == "model")
+            /*
+                A dialogue of one question and its answer, in a session that learns examples (D30): the question
+                in the template of the session, the chat template of a container or the marks of the Cygnus
+                models, left out of the loss, and the answer with the mark that ends it. Any other dialogue of
+                such a session teaches nothing and is left out, never read as a plain text, its question
+                included.
+            */
+            std::vector<dialogue_turn> turns;
+            const bool dialogue = s->as_examples && decode_dialogue(text, turns);
+            if (dialogue)
+            {
+                supervised_tokens example;
+                bool made = false;
+                if (turns.size() == 2)
+                {
+                    try
+                    {
+                        if (s->kind == "model")
+                            made = s->base->example_of(turns[0].text, turns[1].text, example);
+                        else if (s->kind == "bpe")
+                        {
+                            example.prompt = {s->question, s->text_open};
+                            const std::vector<int> question_tokens = s->bpe.encode(turns[0].text);
+                            example.prompt.insert(example.prompt.end(), question_tokens.begin(),
+                                question_tokens.end());
+                            example.prompt.insert(example.prompt.end(), {s->text_close, s->answer, s->text_open});
+                            example.response = s->bpe.encode(turns[1].text);
+                            example.response.push_back(s->text_close);
+                            made = true;
+                        }
+                        else
+                        {
+                            // Bytes: the question behind the marks of its turn and of the answer, which the record
+                            // separator that opens the next turn ends.
+                            const std::string head = std::string(1, dialogue_record) + "question" + dialogue_unit +
+                                turns[0].text + dialogue_record + "answer" + dialogue_unit;
+                            for (char c : head)
+                                example.prompt.push_back(static_cast<int>(static_cast<unsigned char>(c)));
+                            for (char c : turns[1].text)
+                                example.response.push_back(static_cast<int>(static_cast<unsigned char>(c)));
+                            example.response.push_back(static_cast<int>(static_cast<unsigned char>(dialogue_record)));
+                            made = true;
+                        }
+                    }
+                    catch (const std::exception& e)
+                    {
+                        return failed(std::string("the document cannot be split: ") + e.what());
+                    }
+                }
+                if (made)
+                {
+                    s->tokens += static_cast<long long>(example.prompt.size() + example.response.size());
+                    s->examples.push_back(std::move(example));
+                }
+            }
+            else if (s->kind == "model")
             {
                 // The tokenizer of the container of the session, which a document reaches as it reads.
                 try
@@ -683,7 +747,6 @@ namespace training
             {
                 // A dialogue in the template of the Cygnus models: each turn behind its role, its text between
                 // the marks of a text; any other document as it reads.
-                std::vector<dialogue_turn> turns;
                 if (decode_dialogue(text, turns))
                 {
                     for (const dialogue_turn& turn : turns)
@@ -749,8 +812,8 @@ namespace training
                 return failed("cancelled");
             try
             {
-                s->model = low_rank ? make_adapter_trainable(s->base_path, adapters, s->documents, o)
-                                    : make_trainable(architecture_id, s->documents, o);
+                s->model = low_rank ? make_adapter_trainable(s->base_path, adapters, s->documents, o, s->examples)
+                                    : make_trainable(architecture_id, s->documents, o, s->examples);
             }
             catch (const std::exception& e)
             {
@@ -758,6 +821,8 @@ namespace training
             }
             s->documents.clear();
             s->documents.shrink_to_fit();
+            s->examples.clear();
+            s->examples.shrink_to_fit();
             s->layout = s->model->layout();
             json blocks = json::array();
             for (size_t b = 0; b < s->layout.num_blocks(); ++b)

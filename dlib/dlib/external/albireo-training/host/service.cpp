@@ -885,6 +885,9 @@ namespace
         o.choice("type", {"distillation_start"});
         distillation_job job;
         job.settings = distillation_settings::from_json(o.raw("settings"));
+        // The generation of this computer writes on the folder of its data: documents of students mean nothing here.
+        if (job.settings.documents)
+            throw schema_error("request.settings.documents: the generation of a master writes on its own data");
         const json& teachers = o.raw("teachers");
         if (!teachers.is_array() || teachers.size() == 0 || teachers.size() > 8)
             throw schema_error("request.teachers: one to eight teachers are expected");

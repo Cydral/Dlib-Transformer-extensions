@@ -75,6 +75,15 @@ namespace training
                 throw schema_error("the description of the distillation gives no language");
             g.max_answer_tokens = d["max_answer_tokens"].as_int(g.max_answer_tokens);
             g.temperature = d["temperature"].as_double(g.temperature);
+            // The examples on the documents of the students, their tasks and the length of their passages (D30).
+            g.documents = d["documents"].as_bool(false);
+            if (d.contains("tasks"))
+            {
+                g.tasks.clear();
+                for (const json& t : d["tasks"].elements())
+                    g.tasks.push_back(t.as_string());
+            }
+            g.passage_chars = d["passage_chars"].as_int(g.passage_chars);
             return g;
         }
 
@@ -89,6 +98,16 @@ namespace training
             o["languages"] = languages;
             o["max_answer_tokens"] = g.max_answer_tokens;
             o["temperature"] = g.temperature;
+            // The tasks and the passages matter on the documents of the students alone, which they then name.
+            if (g.documents)
+            {
+                json tasks = json::array();
+                for (const std::string& t : g.tasks)
+                    tasks.push_back(t);
+                o["tasks"] = tasks;
+                o["passage_chars"] = g.passage_chars;
+                o["documents"] = true;
+            }
             return o;
         }
 
@@ -334,8 +353,14 @@ namespace training
         o.done();
         if ((o.has("teacher_rule") || o.has("generation")) && r.teachers.empty())
             throw schema_error("master.teachers: the rule and the generation of the students go with their teachers");
-        if (!r.teachers.empty() && r.objective != "distillation")
-            throw schema_error("master.teachers: the teachers of the students serve a distillation");
+        if (!r.teachers.empty() && r.objective != "distillation" && r.objective != "fine_tuning")
+            throw schema_error("master.teachers: the teachers of the students serve a distillation or a fine tuning");
+        // An example of a session of adapters takes 1024 tokens at most (D30): a passage, its task and its answer
+        // within these bounds fit in it.
+        if (!r.base_model.empty() && !r.teachers.empty() &&
+                (r.generation.passage_chars > 1200 || r.generation.max_answer_tokens > 512))
+            throw schema_error("master.generation: the examples of a session of adapters take passages of 1200 bytes "
+                "and answers of 512 tokens at most");
         return r;
     }
 
@@ -1515,10 +1540,12 @@ namespace training
         */
         // A distillation brings the dialogues the generation of this computer wrote, or has its students write theirs
         // with the teachers it lists (D25), and then brings no data.
-        const bool at_students = req.objective == "distillation" && !req.teachers.empty();
+        // A fine tuning has its students write their examples with its teachers as well (D30).
+        const bool at_students = (req.objective == "distillation" || req.objective == "fine_tuning") &&
+            !req.teachers.empty();
         const bool generated = req.objective == "distillation" && !at_students;
         if (!req.teachers.empty() && !at_students)
-            throw std::runtime_error("the teachers of the students serve a distillation");
+            throw std::runtime_error("the teachers of the students serve a distillation or a fine tuning");
         // A session of adapters fine-tunes a model of Albireo from that model as its container holds it.
         const bool low_rank = !req.base_model.empty();
         const struct architecture* arch = low_rank ? nullptr : find_architecture(req.architecture);
@@ -1529,6 +1556,10 @@ namespace training
             if (!req.start_from.empty())
                 throw std::runtime_error("a session of adapters starts from the model of Albireo it names, and takes "
                     "up no export");
+            // An example takes 1024 tokens at most (D30), which passages and answers within these bounds fit.
+            if (at_students && (req.generation.passage_chars > 1200 || req.generation.max_answer_tokens > 512))
+                throw std::runtime_error("the examples of a session of adapters take passages of 1200 bytes and "
+                    "answers of 512 tokens at most");
         }
         else
         {
@@ -2546,11 +2577,13 @@ namespace training
             /*
                 The dialogues this computer writes with the teachers of its master (D25), on questions of the
                 component alone, which tell nothing of the computer: the updates go without noise, with their losses
-                and their curvature, as on the data of a master. The engine subscribes on the layout of the
-                architecture before a dialogue is written.
+                and their curvature, as on the data of a master. Examples written on segments of its documents as
+                well (D30) tell of them: the updates then go clipped and noised, as on its documents. The engine
+                subscribes on the layout of the architecture, or of the adapters of a fine tuning, before a dialogue
+                is written.
             */
-            ss.privacy.local_data = false;
-            ss.layout = layout_of(s["architecture"].as_string());
+            ss.privacy.local_data = effective.generated_documents;
+            ss.layout = low_rank ? adapter_layout_of(s) : layout_of(s["architecture"].as_string());
         }
         if (effective.master_data)
         {
@@ -2598,10 +2631,17 @@ namespace training
         std::function<void(worker_client&)> give;
         // The hook of the tests feeds the documents of the computer; the share of a master and the dialogues of the
         // computer go through the corpus.
+        /*
+            The dialogues a student writes for a fine tuning, or on its documents as well (D30), are examples whose
+            questions the loss leaves out; those of a distillation of the questions of the component are learned
+            whole, as text.
+        */
+        const bool examples = effective.generated &&
+            (s["description"]["objective"].as_string() == "fine_tuning" || effective.generated_documents);
         if (feed && !effective.master_data && !effective.generated)
             give = [feed, session](worker_client& client) { feed(client, session); };
         else
-            give = [corpus, architecture, container, named, checked](worker_client& client) {
+            give = [corpus, architecture, container, named, checked, examples](worker_client& client) {
                 if (!container.empty())
                 {
                     const long long written = base_model_written(container);
@@ -2619,7 +2659,7 @@ namespace training
                         checked->written = written;
                     }
                 }
-                corpus->feed(client, architecture, container);
+                corpus->feed(client, architecture, container, examples);
             };
         std::unique_ptr<student_runner> runner(new student_runner(*r.relay, *services_.worker, *services_.generation,
             give, ss, services_.clock));
@@ -2685,17 +2725,27 @@ namespace training
                     return ws->budget() - ws->used() - std::max(0LL, reserve - held);
                 };
             // The policy the subscription joined with, which it keeps for its life.
-            generation.reset(new student_generation(services_.teachers, corpus, session,
-                generation_settings(s["description"]["distillation"]), [local] { return local; },
+            const distillation_settings settings = generation_settings(s["description"]["distillation"]);
+            const std::vector<std::string> languages = settings.languages;
+            generation.reset(new student_generation(services_.teachers, corpus, session, settings,
+                [local] { return local; },
                 // From the thread of the generation: the list of the events is read by the window under the lock.
                 [this](const std::string& text) {
                     std::lock_guard<std::recursive_mutex> lock(m_);
                     event(text);
                 },
-                services_.clock, room));
+                services_.clock, room,
+                // The texts of the documents of this computer the examples are written on (D30), in the languages
+                // of the session, 8 MiB at most.
+                [corpus, languages](std::vector<std::string>* texts, std::vector<std::string>* sources) {
+                    return corpus->passages(texts, 8u << 20, languages, sources);
+                }));
         }
         corpus_ = corpus;
         corpus_at_ = s["corpus_at"].as_int(0);
+        // An inventory this subscription took before a restart of the service: the corpus holds what it found.
+        if (corpus_at_ > 0)
+            corpus->mark_inventoried();
         student_store_ = std::move(store);
         student_runner_ = std::move(runner);
         student_runner_->start();
@@ -2757,8 +2807,9 @@ namespace training
         if (own_accord && record["left_schemas"].contains(lineage))
             return "the administrator of this computer left the schema of this session: it joins it again on request "
                 "only";
-        // Neither the data of a master nor the dialogues of its teachers spend a budget on the documents here.
-        if (e.master_data || e.generated || e.privacy.max_epsilon <= 0)
+        // Neither the data of a master nor the dialogues of its teachers spend a budget on the documents here, unless
+        // the students write examples on their documents.
+        if (e.master_data || (e.generated && !e.generated_documents) || e.privacy.max_epsilon <= 0)
             return std::string();
         const double budget = e.privacy.max_epsilon;
         if (record["spent"].contains(lineage) &&
@@ -2911,10 +2962,27 @@ namespace training
                 if (services_.teachers.present && !services_.teachers.present())
                     throw std::runtime_error("this session has its students write their dialogues with the generative "
                         "models of their Albireo, which is not installed on this computer");
-                // The dialogues of a teacher, and the checkpoints of the subscription beside them.
+                // Examples on the documents of this computer as well (D30): its policy lets its teachers read them
+                // and gives them, or it joins not.
+                if (e.generated_documents && !local.teacher_documents)
+                    throw std::runtime_error("this session has the teachers of its students write examples on their "
+                        "documents, which the policy of this computer does not allow");
+                if (e.generated_documents && !e.local_documents)
+                    throw std::runtime_error("this session has its students write examples on their documents, which "
+                        "the policy of this computer does not give");
+                // The dialogues of a teacher, and the checkpoints of the subscription beside them: the parameters of
+                // the architecture, or of the adapters of a fine tuning.
                 const distillation_settings g = generation_settings(desc.body["distillation"]);
                 const long long dialogues = g.dialogues * student_generation::dialogue_bytes(g);
-                const long long need = dialogues + checkpoint_reserve(parameter_count(architecture));
+                long long parameters = 0;
+                if (low_rank)
+                {
+                    for (const json& block : desc.body["adapters"]["blocks"].elements())
+                        parameters += block[0].as_int(0) * block[1].as_int(0);
+                }
+                else
+                    parameters = static_cast<long long>(parameter_count(architecture));
+                const long long need = dialogues + checkpoint_reserve(static_cast<size_t>(parameters));
                 const long long room = services_.ws ? services_.ws->budget() - services_.ws->used() : -1;
                 if (room >= 0 && need > room)
                     throw std::runtime_error("the workspace leaves " + std::to_string(room >> 20) + " MiB; the "
@@ -3225,7 +3293,8 @@ namespace training
                 const local_policy local = s.contains("policy") ? local_policy::from_json(s["policy"]) :
                     services_.policy;
                 const effective_policy e = intersect(local, master_rules::from_json(s["description"]["rules"]));
-                bounded_by_policy = !e.master_data && !e.generated && e.privacy.max_epsilon > 0;
+                bounded_by_policy = !e.master_data && (!e.generated || e.generated_documents) &&
+                    e.privacy.max_epsilon > 0;
                 budget = e.privacy.max_epsilon;
             }
             catch (const std::exception&)
@@ -3577,6 +3646,14 @@ namespace training
         std::lock_guard<std::recursive_mutex> lock(m_);
         if (!generation_ || !student_runner_)
             return;
+        // The dialogues written on documents that left the corpus or changed left the store with them (D30), at an
+        // inventory or at the first feed after the corpus opened: the teacher writes them again.
+        if (corpus_ && corpus_->take_rewrite())
+        {
+            event("student: the dialogues written on documents that changed or left the corpus are erased, and the "
+                "teacher of the session writes them again");
+            generation_->documents_changed();
+        }
         const student_runner::status st = student_runner_->snapshot();
         generation_->set_teacher(st.teacher);
         const student_generation::state g = generation_->snapshot();
@@ -3597,7 +3674,32 @@ namespace training
             while (rounded <= g.dialogues / 2 && rounded < (1LL << 40))
                 rounded *= 2;
         }
-        student_runner_->set_teacher_state(g.state, reason, rounded);
+        /*
+            While the teacher stays, the count reported never goes back, and a teacher ready once is told ready
+            whatever the generation does next, across restarts of the service: the dialogues the corpus drops with a
+            document that changed or left (D30) are written again, or fail to be, without the master reading when
+            the documents of this computer change. The record keeps what was reported under the tag of the teacher,
+            never its model.
+        */
+        const std::string tag = st.teacher.empty() || !corpus_ ? std::string() : corpus_->teacher_tag(st.teacher);
+        const json& record = record_;
+        const json& kept = record["student"]["generation_report"];
+        const bool same = kept.is_object() && kept["teacher"].as_string() == tag;
+        const long long highest = std::max(same ? kept["dialogues"].as_int(0) : 0LL, rounded);
+        const bool was_ready = (same && kept["ready"].as_bool(false)) || g.state == "ready";
+        if (!same || highest != kept["dialogues"].as_int(0) || was_ready != kept["ready"].as_bool(false))
+        {
+            json report = json::object();
+            report["teacher"] = tag;
+            report["dialogues"] = highest;
+            report["ready"] = was_ready;
+            record_["student"]["generation_report"] = report;
+            save_record();
+        }
+        if (was_ready)
+            student_runner_->set_teacher_state("ready", std::string(), highest);
+        else
+            student_runner_->set_teacher_state(g.state, reason, highest);
     }
 
     void training_host::tick()

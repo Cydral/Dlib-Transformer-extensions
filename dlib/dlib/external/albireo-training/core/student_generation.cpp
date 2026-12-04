@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include "../../albireo/host/certificates.h"
 #include "wire.h"
 
 namespace albireo
@@ -61,9 +62,10 @@ namespace training
     student_generation::student_generation(const teacher_services& services, std::shared_ptr<student_corpus> corpus,
         const std::string& session, const distillation_settings& settings, std::function<local_policy()> policy,
         std::function<void(const std::string&)> event, std::function<long long()> clock,
-        std::function<long long()> room)
+        std::function<long long()> room, passage_reader passages)
         : services_(services), corpus_(std::move(corpus)), session_(session), settings_(settings),
-          policy_(std::move(policy)), event_(std::move(event)), clock_(std::move(clock)), room_(std::move(room))
+          policy_(std::move(policy)), event_(std::move(event)), clock_(std::move(clock)), room_(std::move(room)),
+          passages_(std::move(passages))
     {
         if (!corpus_ || !corpus_->dialogues())
             throw std::invalid_argument("student_generation: a corpus of a session whose students write their "
@@ -141,6 +143,15 @@ namespace training
         cv_.notify_all();
     }
 
+    void student_generation::documents_changed()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            ++documents_revision_;
+        }
+        cv_.notify_all();
+    }
+
     student_generation::state student_generation::snapshot() const
     {
         std::lock_guard<std::mutex> lock(m_);
@@ -172,6 +183,16 @@ namespace training
 
     bool student_generation::pause(long long seconds, const std::string& model)
     {
+        unsigned long revision = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            revision = documents_revision_;
+        }
+        return pause(seconds, model, revision);
+    }
+
+    bool student_generation::pause(long long seconds, const std::string& model, unsigned long revision)
+    {
         const long long until = seconds < 0 ? -1 : clock_() + seconds;
         for (;;)
         {
@@ -179,12 +200,12 @@ namespace training
                 std::unique_lock<std::mutex> lock(m_);
                 if (stop_)
                     return false;
-                if (teacher_ != model)
+                if (teacher_ != model || documents_revision_ != revision)
                     return true;
                 cv_.wait_for(lock, std::chrono::seconds(1));
                 if (stop_)
                     return false;
-                if (teacher_ != model)
+                if (teacher_ != model || documents_revision_ != revision)
                     return true;
             }
             if (until >= 0 && clock_() >= until)
@@ -231,12 +252,16 @@ namespace training
         for (;;)
         {
             std::string model;
+            // The documents as this pass finds them: dialogues the corpus drops while it writes are written again
+            // once it ends, rather than waited for.
+            unsigned long pass_revision = 0;
             {
                 std::unique_lock<std::mutex> lock(m_);
                 cv_.wait(lock, [this] { return stop_ || !teacher_.empty(); });
                 if (stop_)
                     return;
                 model = teacher_;
+                pass_revision = documents_revision_;
                 // A new teacher: what the former one was no longer describes this computer.
                 if (model != last_model)
                 {
@@ -300,6 +325,36 @@ namespace training
                             return;
                         continue;
                     }
+                    /*
+                        The texts of the documents of the computer the examples are written on (D30): the teacher is
+                        prepared once the corpus knows them, which is asked a minute at a time, and they are read once
+                        it is ready, wiped on every way out.
+                    */
+                    std::vector<std::string> documents, sources;
+                    struct wiped
+                    {
+                        std::vector<std::string>& texts;
+                        ~wiped()
+                        {
+                            for (std::string& t : texts)
+                                wipe_secret(t);
+                        }
+                    } wipe{documents};
+                    const bool on_documents = settings_.documents && passages_;
+                    if (on_documents)
+                    {
+                        bool known = passages_(nullptr, nullptr);
+                        while (!known)
+                        {
+                            if (!pause(60, model))
+                                return;
+                            if (moved())
+                                break;
+                            known = passages_(nullptr, nullptr);
+                        }
+                        if (!known)
+                            continue;
+                    }
                     // Nothing is prepared or asked while the protection does not let the computer compute.
                     if (!wait_allowed(model, held_))
                     {
@@ -349,14 +404,32 @@ namespace training
                             return;
                         continue;
                     }
+                    // The texts, read now: an inventory that holds the corpus meanwhile gives the teacher back for a
+                    // minute.
+                    if (on_documents && !passages_(&documents, &sources))
+                    {
+                        if (held_)
+                            release();
+                        if (!pause(60, model))
+                            return;
+                        continue;
+                    }
                     // The dialogues written beforehand of the languages of the session, once, and those of the teacher.
                     for (const std::string& language : settings_.languages)
                         store.ensure_canonical(language);
-                    distillation_plan plan(settings_, std::vector<std::string>(), forbidden_names(names),
+                    distillation_plan plan(settings_, documents, forbidden_names(names),
                         (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()));
+                    for (std::string& t : documents)
+                        wipe_secret(t);
+                    documents.clear();
                     set_state("generating", "");
                     distillation_counts counts;
                     std::vector<std::string> batch;
+                    wiped wipe_batch{batch};
+                    // The key of the document each dialogue of the batch stands on, empty for none, and whether one
+                    // of them left.
+                    std::vector<std::string> batch_sources;
+                    bool stale = false;
                     const auto flush = [&] {
                         if (batch.empty())
                             return;
@@ -366,7 +439,12 @@ namespace training
                         if (room_ && room_() < bytes)
                             throw workspace_error("the workspace leaves no room for more dialogues beside the "
                                 "checkpoints of the session");
-                        store.add(batch, tag);
+                        stale = stale || !corpus_->add_dialogues(batch, tag, batch_sources);
+                        batch_sources.clear();
+                        // The dialogues, which may hold passages of the documents of this computer, sealed in the
+                        // store: their copies here are wiped, as they are on any way out (wipe_batch).
+                        for (std::string& d : batch)
+                            wipe_secret(d);
                         batch.clear();
                         refresh(false);
                     };
@@ -412,16 +490,28 @@ namespace training
                     };
                     // Batches of 25 dialogues, or of a 64th of the dialogues of a teacher: a few dozen files at most.
                     const size_t batch_size = static_cast<size_t>(std::max<long long>(25, settings_.dialogues / 64));
-                    plan.generate(settings_.dialogues - done, ask, moved, [&](const std::string& d) {
-                        batch.push_back(d);
-                        if (batch.size() >= batch_size)
-                            flush();
-                    }, counts);
+                    plan.generate(settings_.dialogues - done, ask, [&] { return moved() || stale; },
+                        [&](const std::string& d) {
+                            batch.push_back(d);
+                            const long origin = plan.last_origin();
+                            batch_sources.push_back(origin >= 0 && static_cast<size_t>(origin) < sources.size() ?
+                                sources[static_cast<size_t>(origin)] : std::string());
+                            if (batch.size() >= batch_size)
+                                flush();
+                        }, counts);
                     flush();
                     if (held_)
                         release();
                     if (moved())
                         continue;
+                    // A document the batches stood on left the corpus or changed: the teacher writes again on the
+                    // documents as they are.
+                    if (stale)
+                    {
+                        event_("student: a document the dialogues of the session stood on changed; the teacher of the "
+                            "session writes on the documents as they are");
+                        continue;
+                    }
                     // An attempt that wrote dialogues brings the wait of the next one back to ten minutes.
                     const long long written = store.generated(tag);
                     if (written > done)
@@ -447,7 +537,7 @@ namespace training
                 refresh(true);
                 set_state("ready", "");
                 backoff_ = first_backoff;
-                if (!pause(-1, model))
+                if (!pause(-1, model, pass_revision))
                     return;
             }
             catch (const std::exception& e)

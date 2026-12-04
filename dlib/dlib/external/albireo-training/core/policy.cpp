@@ -159,6 +159,7 @@ namespace training
         r.pseudonymize = o.boolean("pseudonymize", false);
         r.master_data = o.boolean("master_data", false);
         r.generated = o.boolean("generated", false);
+        r.generated_documents = o.boolean("generated_documents", false);
         if (o.has("privacy"))
             r.privacy = read_privacy(o.object("privacy", 8));
         o.done();
@@ -167,6 +168,9 @@ namespace training
         if (r.master_data && r.generated)
             throw schema_error(path + ": a session brings the data of its master or has its students write theirs, "
                 "not both");
+        if (r.generated_documents && !r.generated)
+            throw schema_error(path + ".generated_documents: the students write examples on their documents in a "
+                "session whose students write their dialogues");
         return r;
     }
 
@@ -187,6 +191,8 @@ namespace training
             o["master_data"] = true;
         if (generated)
             o["generated"] = true;
+        if (generated_documents)
+            o["generated_documents"] = true;
         o["privacy"] = write_privacy(privacy);
         return o;
     }
@@ -223,6 +229,7 @@ namespace training
         p.teacher_generation = o.boolean("teacher_generation", true);
         if (o.has("refused_licenses"))
             p.refused_licenses = license_list(o.array("refused_licenses", 16), path + ".refused_licenses");
+        p.teacher_documents = o.boolean("teacher_documents", true);
         o.done();
         return p;
     }
@@ -258,6 +265,7 @@ namespace training
         o["delta"] = delta;
         o["teacher_generation"] = teacher_generation;
         o["refused_licenses"] = string_array(refused_licenses);
+        o["teacher_documents"] = teacher_documents;
         return o;
     }
 
@@ -269,6 +277,8 @@ namespace training
         // Only when set, so that the fingerprint of the policy of a subscription of an earlier release stays.
         if (generated)
             o["generated"] = true;
+        if (generated_documents)
+            o["generated_documents"] = true;
         o["families"] = string_array(families);
         o["languages"] = string_array(languages);
         o["included_folders"] = string_array(included_folders);
@@ -300,6 +310,7 @@ namespace training
         e.local_documents = o.boolean("local_documents");
         e.master_data = o.boolean("master_data", false);
         e.generated = o.boolean("generated", false);
+        e.generated_documents = o.boolean("generated_documents", false);
         e.families = o.choices("families", document_families());
         e.languages = o.choices("languages", rule_languages());
         e.included_folders = folder_list(o.array("included_folders", 256), "effective.included_folders");
@@ -342,7 +353,11 @@ namespace training
         effective_policy e;
         e.master_data = rules.master_data;
         e.generated = rules.generated;
-        e.local_documents = !rules.master_data && !rules.generated && local.local_documents;
+        e.generated_documents = rules.generated_documents;
+        // The documents of the computer, for the session or for the examples its teachers write on them, which its
+        // policy lets them read.
+        e.local_documents = !rules.master_data &&
+            (!rules.generated || (rules.generated_documents && local.teacher_documents)) && local.local_documents;
         if (e.local_documents)
         {
             e.families = rules.families.empty() ? local.families : common(local.families, rules.families);

@@ -434,6 +434,29 @@ namespace
         check(s.dialogues == 120 && s.languages == std::vector<std::string>({"de", "it"}) && refused &&
               teacher_refused && distillation_settings::from_json(s.to_json()).to_json().dump() == s.to_json().dump(),
             "the settings of a generation are read strictly, without a teacher, and written back as read");
+        // The tasks on passages and the documents of the students (D30).
+        json tasked = j;
+        json tasks = json::array();
+        tasks.push_back("translation");
+        tasks.push_back("tool_calls");
+        tasked["tasks"] = tasks;
+        tasked["documents"] = true;
+        const distillation_settings t = distillation_settings::from_json(tasked);
+        bool unknown_task = false, no_task = false;
+        json odd = tasked;
+        json odd_tasks = json::array();
+        odd_tasks.push_back("shell");
+        odd["tasks"] = odd_tasks;
+        try { distillation_settings::from_json(odd); }
+        catch (const schema_error&) { unknown_task = true; }
+        odd["tasks"] = json::array();
+        try { distillation_settings::from_json(odd); }
+        catch (const schema_error&) { no_task = true; }
+        check(t.tasks == std::vector<std::string>({"translation", "tool_calls"}) && t.documents && unknown_task &&
+              no_task && s.tasks == std::vector<std::string>({"summary", "explanation", "questions"}) && !s.documents &&
+              distillation_settings::from_json(t.to_json()).to_json().dump() == t.to_json().dump(),
+            "the tasks on passages come from their list, the first three by default, and the documents of the "
+            "students are asked for apart");
     }
 
     // A teacher of this test: answers in the language of the question, badly at times, by its seed.
@@ -667,10 +690,342 @@ namespace
                 other_kept = other_kept || e.path == "corpus/" + session + "/other-document";
             check(moved_refused && student.count() == 0 && other_kept,
                 "a batch opens under its own name alone, and the erasure leaves the other files of the session");
+
+            /*
+                Dialogues written on documents (D30): the key of the document of each travels sealed with it, and the
+                dialogues written on a document the corpus no longer holds leave the store, their batches written again
+                under their sequence with the others.
+            */
+            student.add({one}, a, {"key-1"});
+            student.add({two, one}, a, {"key-1", "key-2"});
+            student.add({one, two}, b, {"key-2", ""});
+            student.add({two}, b);
+            bool uneven_refused = false;
+            try { student.add({one, two}, b, {"key-2"}); }
+            catch (const std::invalid_argument&) { uneven_refused = true; }
+            const long long dropped = student.drop_stale({"key-2", "key-3"});
+            std::vector<std::string> left;
+            student.for_each([&](std::string& d) { left.push_back(d); return true; });
+            bool same_sequence = false;
+            for (const file_entry& e : j.files(session))
+                same_sequence = same_sequence || e.path == "corpus/" + session + "/dialogues/teacher-" + a +
+                    "-000002-1.bin";
+            check(uneven_refused && dropped == 2 && student.generated(a) == 1 && student.generated(b) == 3 &&
+                  left.size() == 4 && left[0] == one && same_sequence,
+                "the dialogues written on a document the corpus no longer holds leave the store, their batch written "
+                "again under its sequence with the others");
+            // The keys of the batch written again stay with its dialogues; a dialogue on no document never leaves.
+            const long long second = student.drop_stale({"key-3"});
+            const long long untouched = student.drop_stale(std::set<std::string>());
+            std::vector<std::string> last;
+            student.for_each([&](std::string& d) { last.push_back(d); return true; });
+            check(second == 2 && untouched == 0 && student.generated(a) == 0 && student.generated(b) == 2 &&
+                  last.size() == 2 && last[0] == two && last[1] == two,
+                "a batch written again keeps the keys of its dialogues, and a dialogue on no document stays");
+            student.clear();
+
+            /*
+                A rewrite that a comparison left beside its batch, the workspace failing to remove the batch: the
+                reading gives the dialogues of the smaller one alone, those on documents current, and the next
+                comparison keeps that rewrite and removes the batch. A batch that cannot be read goes whole.
+            */
+            student.add({one, two}, a, {"key-1", "key-2"});
+            const std::string beside = "teacher-" + a + "-000001-1.bin";
+            const std::string packed = "ATD2\n1\nkey-2\n1\n0 " + std::to_string(two.size()) + "\n" + two;
+            ws.write_file(session, "corpus/" + session + "/dialogues/" + beside, seal_batch(beside, packed));
+            std::vector<std::string> current_only;
+            student.for_each_current({"key-2"}, [&](std::string& d) {
+                current_only.push_back(d);
+                return true;
+            });
+            ws.write_file(session, "corpus/" + session + "/dialogues/teacher-" + a + "-000002-3.bin", "damaged");
+            bool damaged_stops = false;
+            try { student.generated_documents(); }
+            catch (const workspace_error&) { damaged_stops = true; }
+            bool complete = false;
+            const long long taken = student.drop_stale({"key-2"}, &complete);
+            std::vector<std::string> after_drop;
+            student.for_each([&](std::string& d) { after_drop.push_back(d); return true; });
+            bool beside_kept = false, original_gone = true;
+            for (const file_entry& e : j.files(session))
+            {
+                beside_kept = beside_kept || e.path == "corpus/" + session + "/dialogues/" + beside;
+                original_gone = original_gone && e.path != "corpus/" + session + "/dialogues/teacher-" + a +
+                    "-000001-2.bin";
+            }
+            check(current_only.size() == 1 && current_only[0] == two && damaged_stops && complete && taken == 4 &&
+                  after_drop.size() == 1 && after_drop[0] == two && beside_kept && original_gone &&
+                  student.generated(a) == 1,
+                "a rewrite left beside its batch is read alone and kept, and a batch that cannot be read goes whole");
+            student.clear();
         }
         albireo::remove_tree(root);
     }
 }
+
+    /*
+        The tasks on passages (D30): a translation goes into the other language and is checked in it; a call of a
+        tool is a JSON object of the list, written again between the marks of a call, after the tools in the
+        question; an answer that copies its passage is refused.
+    */
+    struct task_teacher
+    {
+        // 0: well, 1: the call is out of form, 2: the answers copy their passage, 3: the call names an assistant,
+        // 4: the call holds a secret, 5: the answers copy their passage in typographic punctuation, 6: the requests
+        // copy their passage
+        long long mode = 0;
+
+        teacher_answer operator()(const std::string& instructions, const std::string& question, long long,
+            double, unsigned long seed)
+        {
+            teacher_answer a;
+            a.ok = true;
+            a.finish = "stop";
+            const std::string n = std::to_string(seed % 100000);
+            const size_t cut = question.find("\n\n");
+            const std::string passage = cut == std::string::npos ? std::string() : question.substr(cut + 2);
+            if (question.compare(0, 20, "Read the text below.") == 0)
+            {
+                if (mode == 6)
+                {
+                    a.text = passage;
+                    return a;
+                }
+                a.text = question.find("Write the request in French") != std::string::npos ?
+                    "Trouve-moi les documents qui parlent des zones humides, cas " + n + "." :
+                    "Find me the documents that deal with wetlands, in case " + n + ".";
+                return a;
+            }
+            if (instructions.find("You can call these tools") != std::string::npos)
+            {
+                // A token of a code forge, written in parts so that no scanner of secrets takes this source for one.
+                const std::string token = std::string("gh") + "p_" + "Zq8Lr2Tx5Vb9Nm4Kw7Hd3Jf6Sc1Pg0Ya2Ue5Io";
+                if (mode == 3 || mode == 4)
+                {
+                    a.text = "{\"name\": \"search_documents\", \"arguments\": {\"query\": \"" +
+                        std::string(mode == 3 ? "what " + rot13("PungTCG") + " by " + rot13("BcraNV") +
+                            " says of wetlands" : "wetlands " + token) +
+                        "\"}}";
+                    return a;
+                }
+                switch (mode == 1 ? seed % 3 : 3)
+                {
+                    case 0: a.text = "I would search the documents."; break;
+                    case 1: a.text = "{\"name\": \"delete_files\", \"arguments\": {\"path\": \"C:\\\\\"}}"; break;
+                    case 2: a.text = "{\"name\": \"search_documents\", \"arguments\": {\"query\": \"wetlands\", "
+                        "\"limit\": \"5\"}}"; break;
+                    default: a.text = "<tool_call>\n{\"name\": \"search_documents\", \"arguments\": {\"query\": "
+                        "\"wetlands " + n + "\"}}\n</tool_call>";
+                }
+                return a;
+            }
+            if (mode == 2)
+            {
+                a.text = "Here is the text again. " + passage;
+                return a;
+            }
+            if (mode == 5)
+            {
+                // The passage again, its apostrophes typographic and a space that breaks no line before its colons.
+                std::string typographic;
+                for (char c : passage)
+                    typographic += c == '\'' ? std::string("\xE2\x80\x99") : c == ':' ? std::string("\xC2\xA0:") :
+                        std::string(1, c);
+                a.text = "Voici le texte. " + typographic;
+                return a;
+            }
+            const bool to_french = question.find("into French") != std::string::npos;
+            a.text = to_french ?
+                "Les zones humides r\xC3\xA8glent l'eau : elles la gardent pendant les pluies et la rendent lentement "
+                "pendant la saison s\xC3\xA8" "che, et elles abritent de nombreuses esp\xC3\xA8" "ces. Version " + n +
+                "." :
+                "Wetlands regulate water: they keep it during the rains and give it back slowly during the dry season, "
+                "and they shelter many species. Version " + n + ".";
+            return a;
+        }
+    };
+
+    std::vector<std::string> wetland_documents()
+    {
+        return {
+            "Les zones humides jouent un r\xC3\xB4le important dans la r\xC3\xA9gulation de l'eau. Elles stockent "
+            "l'eau pendant les p\xC3\xA9riodes de pluie et la restituent lentement pendant la saison s\xC3\xA8" "che, "
+            "et elles abritent une grande diversit\xC3\xA9 d'esp\xC3\xA8" "ces animales et v\xC3\xA9g\xC3\xA9tales.",
+            "Wetlands play an important part in the regulation of water. They store water during the rainy periods "
+            "and release it slowly during the dry season, and they shelter a great diversity of animal and plant "
+            "species.",
+        };
+    }
+
+    void tasks_on_passages()
+    {
+        const std::vector<std::string> documents = wetland_documents();
+        distillation_settings s;
+        s.languages = {"fr", "en"};
+        s.passage_chars = 400;
+        s.tasks = {"translation"};
+        const std::vector<std::string> forbidden;
+        // Translations: the question in one language, the answer in the other.
+        distillation_plan translations(s, documents, forbidden, 11);
+        task_teacher teacher;
+        std::vector<std::string> emitted;
+        distillation_counts counts;
+        translations.generate(40, std::ref(teacher), [] { return false; },
+            [&](const std::string& d) { emitted.push_back(d); }, counts);
+        long long translated = 0, crossed = 0;
+        for (const std::string& d : emitted)
+        {
+            std::vector<dialogue_turn> turns;
+            if (!decode_dialogue(d, turns) || turns.size() != 2)
+                continue;
+            const bool asked = turns[0].text.find("Traduis le texte suivant en anglais") != std::string::npos ||
+                turns[0].text.find("Translate the following text into French") != std::string::npos;
+            translated += asked;
+            if (asked)
+            {
+                const bool to_french = turns[0].text.find("into French") != std::string::npos;
+                crossed += dlib::identify_language(turns[1].text) == (to_french ? "fr" : "en");
+            }
+        }
+        check(translated > 0 && crossed == translated && counts.kept == 40,
+            "a translation goes into the other language of the generation, its answer checked in that language (" +
+            std::to_string(translated) + " translations)");
+
+        // Calls of tools: the tools in the question, the call between its marks.
+        s.tasks = {"tool_calls"};
+        distillation_plan calls(s, documents, forbidden, 12);
+        emitted.clear();
+        distillation_counts call_counts;
+        calls.generate(30, std::ref(teacher), [] { return false; },
+            [&](const std::string& d) { emitted.push_back(d); }, call_counts);
+        long long tool_dialogues = 0, well_formed = 0;
+        for (const std::string& d : emitted)
+        {
+            std::vector<dialogue_turn> turns;
+            if (!decode_dialogue(d, turns) || turns.size() != 2 || turns[0].text.compare(0, 7, "Tools:\n") != 0)
+                continue;
+            ++tool_dialogues;
+            const std::string& call = turns[1].text;
+            const json body = json::parse_or_null(call.size() > 23 ? call.substr(11, call.size() - 23) : "");
+            well_formed += call.compare(0, 11, "<tool_call>") == 0 && call.size() > 23 &&
+                call.compare(call.size() - 12, 12, "</tool_call>") == 0 &&
+                body["name"].as_string() == "search_documents" && body["arguments"].size() == 1 &&
+                turns[0].text.find("jouent un r") == std::string::npos &&
+                turns[0].text.find("play an important part") == std::string::npos;
+        }
+        task_teacher sloppy;
+        sloppy.mode = 1;
+        distillation_plan bad_calls(s, documents, forbidden, 13);
+        distillation_counts bad_counts;
+        long long bad_kept = 0;
+        bad_calls.generate(10, std::ref(sloppy), [] { return false; }, [&](const std::string& d) {
+            std::vector<dialogue_turn> turns;
+            bad_kept += decode_dialogue(d, turns) && turns.size() == 2 && turns[0].text.compare(0, 7, "Tools:\n") == 0;
+        }, bad_counts);
+        check(tool_dialogues > 0 && well_formed == tool_dialogues && bad_kept == 0 && bad_counts.rejected["tool"] > 0,
+            "a call of a tool is a JSON object of the list with its arguments alone, written between the marks of a "
+            "call after the tools, and any other answer is refused (" + bad_counts.to_json().dump() + ")");
+
+        // An answer that copies its passage.
+        s.tasks = {"summary", "explanation", "questions"};
+        task_teacher copying;
+        copying.mode = 2;
+        distillation_plan copies(s, documents, forbidden, 14);
+        distillation_counts copy_counts;
+        long long from_passages = 0;
+        copies.generate(20, std::ref(copying), [] { return false; }, [&](const std::string& d) {
+            std::vector<dialogue_turn> turns;
+            from_passages += decode_dialogue(d, turns) && turns.size() == 2 &&
+                (turns[0].text.find("zones humides") != std::string::npos ||
+                 turns[0].text.find("Wetlands") != std::string::npos) &&
+                turns[1].text.find("Here is the text again") != std::string::npos;
+        }, copy_counts);
+        check(from_passages == 0 && copy_counts.rejected["copy"] > 0,
+            "an answer that holds more than twelve words in a row of its passage is refused (" +
+            copy_counts.to_json().dump() + ")");
+    }
+
+    /*
+        The checks of the tasks (D30): the arguments of a call pass the checks of an answer on their words, a copy
+        of its passage in typographic punctuation is still a copy, a request that copies its passage is refused,
+        and a translation alone needs two languages.
+    */
+    void checks_of_tasks()
+    {
+        const std::vector<std::string> documents = wetland_documents();
+        const std::vector<std::string> forbidden;
+        distillation_settings s;
+        s.languages = {"fr", "en"};
+        s.passage_chars = 400;
+        // The kept dialogues of a plan with a teacher of a mode, and the counts of its generation.
+        const auto run = [&](long long mode, unsigned long seed, distillation_counts& counts) {
+            task_teacher teacher;
+            teacher.mode = mode;
+            distillation_plan plan(s, documents, forbidden, seed);
+            std::vector<std::string> kept;
+            plan.generate(10, std::ref(teacher), [] { return false; }, [&](const std::string& d) {
+                std::vector<dialogue_turn> turns;
+                if (decode_dialogue(d, turns) && turns.size() == 2)
+                    kept.push_back(turns[0].text + "\n" + turns[1].text);
+            }, counts);
+            return kept;
+        };
+        const auto tool_dialogues = [](const std::vector<std::string>& kept) {
+            long long n = 0;
+            for (const std::string& d : kept)
+                n += d.compare(0, 7, "Tools:\n") == 0;
+            return n;
+        };
+        s.tasks = {"tool_calls"};
+        distillation_counts named, secret, copied_request;
+        const long long kept_named = tool_dialogues(run(3, 21, named));
+        const long long kept_secret = tool_dialogues(run(4, 22, secret));
+        const long long kept_copy = tool_dialogues(run(6, 23, copied_request));
+        check(kept_named == 0 && named.rejected["name"] > 0 && kept_secret == 0 && secret.rejected["secret"] > 0 &&
+              kept_copy == 0 && copied_request.rejected["question_copy"] > 0,
+            "the arguments of a call that name an assistant or hold a secret are refused, and so is a request that "
+            "copies its passage (" + named.to_json().dump() + ", " + secret.to_json().dump() + ", " +
+            copied_request.to_json().dump() + ")");
+        s.tasks = {"summary", "explanation", "questions"};
+        distillation_counts typographic;
+        long long copies = 0;
+        for (const std::string& d : run(5, 24, typographic))
+            copies += d.find("Voici le texte") != std::string::npos;
+        check(copies == 0 && typographic.rejected["copy"] > 0,
+            "a copy of its passage in typographic punctuation is a copy still (" + typographic.to_json().dump() + ")");
+        // A translation alone needs two languages, and the plan of one language writes none.
+        bool refused = false, taken = false;
+        try
+        {
+            distillation_settings::from_json(json::parse_or_null(
+                "{\"languages\":[\"fr\"],\"tasks\":[\"translation\"]}"));
+        }
+        catch (const schema_error&) { refused = true; }
+        try
+        {
+            distillation_settings::from_json(json::parse_or_null(
+                "{\"languages\":[\"fr\",\"en\"],\"tasks\":[\"translation\"]}"));
+            taken = true;
+        }
+        catch (const schema_error&) {}
+        // The questions a generation of one language puts on its passages: summaries, never a translation.
+        s.languages = {"fr"};
+        s.tasks = {"translation", "summary"};
+        distillation_counts single;
+        long long translations = 0, summaries = 0;
+        task_teacher teacher;
+        distillation_plan plan(s, documents, forbidden, 25);
+        plan.generate(10, [&](const std::string& instructions, const std::string& question, long long tokens,
+                              double temperature, unsigned long seed) {
+            translations += question.find("Traduis") != std::string::npos ||
+                question.find("Translate") != std::string::npos;
+            summaries += question.find("zones humides") != std::string::npos;
+            return teacher(instructions, question, tokens, temperature, seed);
+        }, [] { return false; }, [](const std::string&) {}, single);
+        check(refused && taken && summaries > 0 && translations == 0,
+            "a translation alone needs two languages, and a generation of one language translates nothing (" +
+            std::to_string(summaries) + " questions on its passages)");
+    }
 
 int main()
 {
@@ -680,6 +1035,8 @@ int main()
         answers();
         settings_and_shares();
         generation();
+        tasks_on_passages();
+        checks_of_tasks();
         store();
     }
     catch (const std::exception& e)

@@ -226,25 +226,41 @@ namespace training
                 d.done();
             }
             /*
-                A distillation whose students write their dialogues with the teachers their master lists (D25):
-                the rule that gives each student its teacher, the number of teachers of the list, whose models
-                reach each member sealed for it alone, the dialogues each student writes with each teacher it
-                receives, their languages, and the bound and the temperature of an answer. Such a session brings
-                no data of its master, and its rules say that its students read none of their documents.
+                A distillation whose students write their dialogues with the teachers their master lists (D25),
+                or a fine tuning whose students write their examples so (D30): the rule that gives each student
+                its teacher, the number of teachers of the list, whose models reach each member sealed for it
+                alone, the dialogues each student writes with each teacher it receives, their languages, the bound
+                and the temperature of an answer, the tasks on passages and whether the students write examples on
+                segments of their own documents, which its rules say as well. Such a session brings no data of its
+                master; its students read none of their documents unless they write examples on them.
             */
             if (b.has("distillation"))
             {
-                if (objective != "distillation" || !rules.generated || low_rank)
-                    throw schema_error("body.distillation: a distillation whose rules have the students write "
-                        "their dialogues");
-                strict_object d = b.object("distillation", 8);
+                // A session of adapters is a fine tuning, whose students may write their examples so as well.
+                if ((objective != "distillation" && objective != "fine_tuning") || !rules.generated)
+                    throw schema_error("body.distillation: a distillation or a fine tuning whose rules have the "
+                        "students write their dialogues");
+                strict_object d = b.object("distillation", 10);
                 d.choice("rule", {"draw", "assigned"});
                 d.integer("teachers", 1, 8);
                 d.integer("dialogues", 10, 100000);
-                if (d.choices("languages", dialogue_languages()).empty())
+                const std::vector<std::string> languages = d.choices("languages", dialogue_languages());
+                if (languages.empty())
                     throw schema_error("body.distillation.languages: one language at least is expected");
                 d.integer("max_answer_tokens", 32, 4096);
                 d.number("temperature", 0, 2);
+                const std::vector<std::string> tasks = d.has("tasks") ? d.choices("tasks", dialogue_tasks()) :
+                    std::vector<std::string>(1, "summary");
+                if (tasks.empty())
+                    throw schema_error("body.distillation.tasks: one task at least is expected");
+                // A translation goes from one language of the session into another: alone, it needs two.
+                if (tasks.size() == 1 && tasks[0] == "translation" && languages.size() < 2)
+                    throw schema_error("body.distillation.tasks: a translation alone needs two languages");
+                if (d.has("passage_chars"))
+                    d.integer("passage_chars", 200, 8000);
+                if (d.boolean("documents", false) != rules.generated_documents)
+                    throw schema_error("body.distillation.documents: the rules of the session say whether its "
+                        "students write examples on their documents");
                 d.done();
             }
             else if (rules.generated)
@@ -367,6 +383,12 @@ namespace training
     const std::vector<std::string>& dialogue_languages()
     {
         static const std::vector<std::string> v = {"en", "fr", "de", "es", "it"};
+        return v;
+    }
+
+    const std::vector<std::string>& dialogue_tasks()
+    {
+        static const std::vector<std::string> v = {"summary", "explanation", "questions", "translation", "tool_calls"};
         return v;
     }
 

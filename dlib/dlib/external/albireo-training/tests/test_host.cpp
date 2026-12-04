@@ -46,6 +46,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -506,6 +507,421 @@ namespace
               "a teacher that fails after writing dialogues is tried again after ten minutes each time");
     }
 
+    /*
+        A student that writes examples on its documents as well (D30), on the corpus of its own documents: the
+        corpus tells nothing before its first inventory, its generation looks for the texts a minute at a time and
+        prepares no teacher meanwhile, then writes dialogues on passages of its documents in the languages of the
+        session alone, beside the questions of the component; a reading takes the documents of those languages
+        within its bound, the last one cut at the end of a line.
+    */
+    void check_student_passages(const std::string& root)
+    {
+        const std::string folder = join_path(root, "passages");
+        make_dirs(join_path(folder, "state"));
+        make_dirs(join_path(folder, "documents"));
+        write_file_atomic(join_path(folder, "documents/harbour.txt"),
+            "The harbour of the old town wakes before dawn, when the trawlers come back with the night catch.\n"
+            "The auction hall then fills with buyers from the restaurants of the coast and from the markets.\n"
+            "The quays were rebuilt after the storm of the last winter, with stones taken from the old dike.\n"
+            "The lighthouse keeper still writes the arrivals of the boats in a ledger kept since his father.\n");
+        write_file_atomic(join_path(folder, "documents/council.txt"),
+            "Each spring the town council repaints the hulls of the rowing boats that the school uses.\n"
+            "The children race on the estuary while the families gather along the dike to watch them.\n"
+            "The winners receive a small cup that the baker of the main square makes in chocolate.\n");
+        write_file_atomic(join_path(folder, "documents/port.txt"),
+            "Le port de la vieille ville s'\xC3\xA9veille avant l'aube, quand les chalutiers rentrent de la "
+            "nuit.\nLa halle aux ench\xC3\xA8res se remplit alors d'acheteurs venus des restaurants de la "
+            "c\xC3\xB4te.\nLes quais furent reconstruits apr\xC3\xA8s la temp\xC3\xAAte du dernier hiver, avec "
+            "des pierres de la digue.\n");
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(join_path(folder, "workspace"), install);
+        journal j(join_path(folder, "state/training.db"));
+        workspace ws(join_path(folder, "workspace"), install, j, 1LL << 30);
+        master_rules rules;
+        rules.generated = true;
+        rules.generated_documents = true;
+        local_policy policy;
+        policy.included_folders = {join_path(folder, "documents")};
+        policy.pseudonymize = false;
+        const std::string session = to_hex(random_bytes(16));
+        const std::shared_ptr<student_corpus> corpus = std::make_shared<student_corpus>(j, ws, session,
+            random_bytes(32), policy, rules);
+        const std::vector<std::string> english = {"en"};
+        std::vector<std::string> texts;
+        const bool unknown = !corpus->passages(nullptr, 8u << 20, english) &&
+            !corpus->passages(&texts, 8u << 20, english) && texts.empty();
+        std::atomic<long long> now{1000000};
+        std::atomic<int> prepared{0}, released{0}, looked{0};
+        teacher_services t;
+        t.prepare = [&](const std::string&, const local_policy&, const std::function<bool()>&) {
+            ++prepared;
+            teacher_services::preparation p;
+            p.name = "Teacher Alpha";
+            p.publisher = "Northwind Labs";
+            p.license = "Apache-2.0";
+            return p;
+        };
+        t.ask = [&](const std::string&, const std::string& instructions, const std::string& question, long long,
+                    double, unsigned long seed, const std::function<bool()>&) {
+            return test_answer(instructions, question, seed);
+        };
+        t.release = [&] { ++released; };
+        t.allowed = [] { return true; };
+        distillation_settings settings;
+        settings.dialogues = 12;
+        settings.languages = english;
+        settings.max_answer_tokens = 128;
+        settings.passage_chars = 200;
+        settings.documents = true;
+        settings.tasks = {"summary", "explanation"};
+        student_generation g(t, corpus, session, settings, [] { return local_policy(); }, [](const std::string&) {},
+            [&] { return now.load(); }, std::function<long long()>(),
+            [&](std::vector<std::string>* read, std::vector<std::string>* sources) {
+                ++looked;
+                return corpus->passages(read, 8u << 20, english, sources);
+            });
+        const auto eventually = [](const std::function<bool()>& done, int seconds_at_most) {
+            for (int k = 0; k < 10 * seconds_at_most && !done(); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            return done();
+        };
+        g.start();
+        g.set_teacher("teacher-a");
+        // Before the first inventory: the generation looks again a minute later, each time, and prepares nothing.
+        const bool waits = eventually([&] {
+            now += 61;
+            return looked >= 3;
+        }, 60) && prepared == 0;
+        inventory_scope scope;
+        scope.roots = policy.included_folders;
+        const effective_policy effective = corpus->policy();
+        const auto inventory = [&] {
+            return corpus->update(
+                [&](const corpus_builder::visitor& visit) { walk_inventory(scope, effective, now_unix(), visit); },
+                now_unix(),
+                [](const file_facts& f) {
+                    std::string bytes;
+                    read_file(f.path, bytes);
+                    return extract_text(bytes, family_of(f.path));
+                },
+                nullptr);
+        };
+        const corpus_builder::counts counts = inventory();
+        // A reading takes the documents of the languages asked for alone, within its bound.
+        std::vector<std::string> all, french, bounded;
+        corpus->passages(&all, 8u << 20, english);
+        corpus->passages(&french, 8u << 20, {"fr"});
+        corpus->passages(&bounded, 150, english);
+        size_t bounded_bytes = 0;
+        for (const std::string& text : bounded)
+            bounded_bytes += text.size();
+        bool only_english = !all.empty(), only_french = !french.empty();
+        for (const std::string& text : all)
+            only_english = only_english && text.find("vieille ville") == std::string::npos;
+        for (const std::string& text : french)
+            only_french = only_french && text.find("vieille ville") != std::string::npos;
+        const bool within = !bounded.empty() && bounded_bytes <= 150 && bounded.back().back() != '\n';
+        const bool done = eventually([&] {
+            now += 61;
+            const student_generation::state st = g.snapshot();
+            return st.state == "ready" && st.dialogues == 12;
+        }, 120);
+        size_t on_passages = 0, total = 0, on_french = 0, on_harbour = 0;
+        corpus->dialogues()->for_each([&](std::string& text) {
+            ++total;
+            if (text.find("harbour") != std::string::npos || text.find("town council") != std::string::npos ||
+                    text.find("rowing boats") != std::string::npos || text.find("auction hall") != std::string::npos)
+                ++on_passages;
+            if (text.find("vieille ville") != std::string::npos)
+                ++on_french;
+            return true;
+        });
+        /*
+            The documents of the language of the session leave the folder: the next inventory drops the dialogues
+            written on them, and the teacher writes again on the documents that stay, none of that language.
+        */
+        std::remove(join_path(folder, "documents/harbour.txt").c_str());
+        std::remove(join_path(folder, "documents/council.txt").c_str());
+        const corpus_builder::counts after = inventory();
+        const bool dropped = corpus->take_rewrite() && !corpus->take_rewrite();
+        if (dropped)
+            g.documents_changed();
+        const bool rewritten = eventually([&] {
+            now += 61;
+            const student_generation::state st = g.snapshot();
+            return st.state == "ready" && st.dialogues == 12 && prepared == 2;
+        }, 120);
+        g.stop();
+        corpus->dialogues()->for_each([&](std::string& text) {
+            if (text.find("harbour") != std::string::npos || text.find("town council") != std::string::npos ||
+                    text.find("rowing boats") != std::string::npos || text.find("auction hall") != std::string::npos)
+                ++on_harbour;
+            return true;
+        });
+        check(unknown && waits && counts.used == 3 && only_english && only_french && within,
+              "the corpus tells nothing of its documents before its first inventory, then gives those of the "
+              "languages asked for within the bound of a reading (" + std::to_string(looked.load()) + " looks, " +
+              std::to_string(bounded_bytes) + " bytes)");
+        check(done && on_passages > 0 && on_passages < total && on_french == 0,
+              "a student that writes examples on its documents prepares its teacher once they are known, then "
+              "writes dialogues on their passages beside the questions of the component (" +
+              std::to_string(on_passages) + " of " + std::to_string(total) + ")");
+        check(after.removed == 2 && dropped && rewritten && on_harbour == 0 && released == prepared,
+              "the dialogues written on documents that leave the corpus leave with them, and the teacher writes "
+              "them again on the documents that stay (" + std::to_string(prepared.load()) + " preparations)");
+    }
+
+    /*
+        The dialogues of a student written on its documents (D30) follow those documents across the turns of the
+        service: a document an inventory read again before the end of the service stopped it takes its dialogues
+        out of the store when the corpus opens again, and a document that leaves while the teacher writes has the
+        teacher write the dialogues it took away once the writing ends, rather than wait.
+    */
+    void check_student_restarts(const std::string& root)
+    {
+        const std::string folder = join_path(root, "restarts");
+        make_dirs(join_path(folder, "state"));
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(join_path(folder, "workspace"), install);
+        journal j(join_path(folder, "state/training.db"));
+        workspace ws(join_path(folder, "workspace"), install, j, 1LL << 30);
+        master_rules rules;
+        rules.generated = true;
+        rules.generated_documents = true;
+        local_policy policy;
+        policy.pseudonymize = false;
+        const std::string harbour = "The harbour of the old town wakes before dawn, when the trawlers come back "
+            "with the night catch, and the auction hall fills with buyers from the restaurants of the coast.";
+        std::map<std::string, std::string> texts = {{"/documents/harbour.txt", harbour}};
+        std::map<std::string, long long> modified = {{"/documents/harbour.txt", 1000}};
+        std::mutex texts_m;
+        std::string stop_at;
+        const corpus_builder::walker walk = [&](const corpus_builder::visitor& visit) {
+            std::vector<file_facts> files;
+            {
+                std::lock_guard<std::mutex> lock(texts_m);
+                for (const auto& t : texts)
+                {
+                    file_facts f;
+                    f.path = t.first;
+                    f.size = t.second.size();
+                    f.modified = modified[t.first];
+                    files.push_back(f);
+                }
+            }
+            for (const file_facts& f : files)
+                visit(f, "");
+        };
+        const corpus_builder::reader read = [&](const file_facts& f) {
+            std::lock_guard<std::mutex> lock(texts_m);
+            if (f.path == stop_at)
+                throw inventory_stopped("the service stops");
+            extraction x;
+            x.format = "txt";
+            x.text = texts[f.path];
+            return x;
+        };
+        const std::vector<std::string> english = {"en"};
+        const std::string tag = "0123456789abcdef";
+
+        // The first turn of the service: dialogues on the document, which changes; the service stops the
+        // inventory that read it again, at the next document.
+        const std::string secret = random_bytes(32), session = to_hex(random_bytes(16));
+        bool written = false;
+        long long before = 0;
+        {
+            const auto corpus = std::make_shared<student_corpus>(j, ws, session, secret, policy, rules);
+            corpus->update(walk, 2000, read, corpus_builder::pseudonymizer());
+            std::vector<std::string> got, keys;
+            corpus->passages(&got, 8u << 20, english, &keys);
+            std::vector<std::string> batch, sources;
+            if (keys.size() == 1)
+            {
+                std::vector<dialogue_turn> on_document(2), on_none(2);
+                on_document[0].role = on_none[0].role = "question";
+                on_document[1].role = on_none[1].role = "answer";
+                on_document[0].text = "Summarize:\n\n" + got[0];
+                on_document[1].text = "The boats come back at dawn.";
+                on_none[0].text = "Who are you?";
+                on_none[1].text = "I am Cygnus.";
+                batch.push_back(encode_dialogue(on_document));
+                batch.push_back(encode_dialogue(on_none));
+                sources.push_back(keys[0]);
+                sources.push_back(std::string());
+            }
+            written = keys.size() == 1 && corpus->add_dialogues(batch, tag, sources);
+            before = corpus->dialogues()->generated();
+            std::lock_guard<std::mutex> lock(texts_m);
+            texts["/documents/harbour.txt"] = "The harbour of the old town now wakes at noon, since the trawlers "
+                "moved to the new port, and the auction hall became a market of crafts for the visitors.";
+            modified["/documents/harbour.txt"] = 3000;
+            texts["/documents/rowing.txt"] = "Each spring the town council repaints the hulls of the rowing boats "
+                "that the school uses for its races on the estuary.";
+            modified["/documents/rowing.txt"] = 3000;
+            stop_at = "/documents/rowing.txt";
+        }
+        bool stopped = false;
+        {
+            const auto corpus = std::make_shared<student_corpus>(j, ws, session, secret, policy, rules);
+            try { corpus->update(walk, 4000, read, corpus_builder::pseudonymizer()); }
+            catch (const inventory_stopped&) { stopped = true; }
+        }
+        // The next turn: the corpus opens on the text read again, and its first inventory takes the dialogue on the
+        // former one out of the store, as its first feed would.
+        const auto reopened = std::make_shared<student_corpus>(j, ws, session, secret, policy, rules);
+        const bool opened_untouched = !reopened->take_rewrite() && reopened->dialogues()->generated() == 2;
+        {
+            std::lock_guard<std::mutex> lock(texts_m);
+            stop_at.clear();
+        }
+        reopened->update(walk, 5000, read, corpus_builder::pseudonymizer());
+        const bool rewrite = reopened->take_rewrite() && !reopened->take_rewrite();
+        std::vector<std::string> held;
+        reopened->dialogues()->for_each([&](std::string& d) { held.push_back(d); return true; });
+        check(written && before == 2 && stopped && opened_untouched && rewrite && held.size() == 1 &&
+              held[0].find("harbour") == std::string::npos,
+            "the dialogues written on a document that an inventory stopped by the end of the service read again "
+            "leave the store at the first inventory after the corpus opens again, the others staying");
+
+        // A document that leaves while the teacher writes: the teacher writes again what the store lost.
+        {
+            std::lock_guard<std::mutex> lock(texts_m);
+            stop_at.clear();
+            texts.clear();
+            modified.clear();
+            texts["/documents/harbour.txt"] = harbour;
+            modified["/documents/harbour.txt"] = 1000;
+        }
+        const std::string other = to_hex(random_bytes(16));
+        const auto corpus = std::make_shared<student_corpus>(j, ws, other, random_bytes(32), policy, rules);
+        corpus->update(walk, 2000, read, corpus_builder::pseudonymizer());
+        distillation_settings settings;
+        settings.dialogues = 50;
+        settings.languages = english;
+        settings.max_answer_tokens = 128;
+        settings.passage_chars = 400;
+        settings.documents = true;
+        settings.tasks = {"summary"};
+        std::atomic<bool> dropped{false};
+        std::atomic<int> prepared{0};
+        student_generation* generation = nullptr;
+        teacher_services t;
+        t.prepare = [&](const std::string&, const local_policy&, const std::function<bool()>&) {
+            ++prepared;
+            return teacher_services::preparation();
+        };
+        t.release = [] {};
+        t.allowed = [] { return true; };
+        t.ask = [&](const std::string&, const std::string& instructions, const std::string& question, long long,
+                    double, unsigned long seed, const std::function<bool()>&) {
+            // Once the first batch is written, the document leaves: an inventory takes the dialogues on it out of
+            // the store and the host tells the generation, while the teacher writes the second batch, whose
+            // answers on the passage copy it and are refused, so that no batch of the run is refused.
+            if (corpus->dialogues()->generated() >= 25 && !dropped.exchange(true))
+            {
+                {
+                    std::lock_guard<std::mutex> lock(texts_m);
+                    texts.clear();
+                }
+                corpus->update(walk, 3000, read, corpus_builder::pseudonymizer());
+                if (corpus->take_rewrite())
+                    generation->documents_changed();
+            }
+            if (dropped && question.find("harbour") != std::string::npos && !instructions.empty())
+            {
+                teacher_answer a;
+                a.ok = true;
+                a.finish = "stop";
+                a.text = "Here it is again. " + harbour;
+                return a;
+            }
+            return test_answer(instructions, question, seed);
+        };
+        student_generation g(t, corpus, other, settings, [&] { return policy; }, [](const std::string&) {},
+            [] { return static_cast<long long>(std::time(nullptr)); }, std::function<long long()>(),
+            [&](std::vector<std::string>* texts_read, std::vector<std::string>* sources) {
+                return corpus->passages(texts_read, 8u << 20, english, sources);
+            });
+        generation = &g;
+        g.start();
+        g.set_teacher("teacher-a");
+        bool full = false;
+        for (int k = 0; k < 600 && !full; ++k)
+        {
+            const student_generation::state st = g.snapshot();
+            full = dropped && st.state == "ready" && st.dialogues == settings.dialogues;
+            if (!full)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        g.stop();
+        size_t on_harbour = 0;
+        corpus->dialogues()->for_each([&](std::string& d) {
+            on_harbour += d.find("harbour") != std::string::npos ? 1 : 0;
+            return true;
+        });
+        check(full && on_harbour == 0 && prepared == 2,
+            "a document that leaves while the teacher writes has the teacher write again, once its writing ends, "
+            "the dialogues the store lost with it (" + std::to_string(prepared.load()) + " preparations)");
+
+        /*
+            A workspace without the room of a batch written again: the batch goes whole, the teacher writing its
+            dialogues again, and the inventory ends all the same, so that the next one waits for its time.
+        */
+        const std::string tight = join_path(root, "restarts-full");
+        make_dirs(join_path(tight, "state"));
+        const std::string tight_install = to_hex(random_bytes(16));
+        workspace::create(join_path(tight, "workspace"), tight_install);
+        journal tight_journal(join_path(tight, "state/training.db"));
+        const std::string tight_secret = random_bytes(32), tight_session = to_hex(random_bytes(16));
+        {
+            std::lock_guard<std::mutex> lock(texts_m);
+            texts.clear();
+            modified.clear();
+            texts["/documents/harbour.txt"] = harbour;
+            modified["/documents/harbour.txt"] = 1000;
+            texts["/documents/rowing.txt"] = "Each spring the town council repaints the hulls of the rowing boats "
+                "that the school uses for its races on the estuary.";
+            modified["/documents/rowing.txt"] = 1000;
+        }
+        long long used = 0;
+        bool both = false;
+        {
+            workspace roomy(join_path(tight, "workspace"), tight_install, tight_journal, 1LL << 30);
+            const auto first = std::make_shared<student_corpus>(tight_journal, roomy, tight_session, tight_secret,
+                policy, rules);
+            first->update(walk, 2000, read, corpus_builder::pseudonymizer());
+            std::vector<std::string> got, keys, batch;
+            first->passages(&got, 8u << 20, english, &keys);
+            for (size_t k = 0; k < got.size(); ++k)
+            {
+                std::vector<dialogue_turn> turns(2);
+                turns[0].role = "question";
+                turns[1].role = "answer";
+                turns[0].text = "Summarize:\n\n" + got[k];
+                turns[1].text = got[k].find("rowing") != std::string::npos ? std::string(3000, 'x') :
+                    std::string("The boats come back at dawn.");
+                batch.push_back(encode_dialogue(turns));
+            }
+            both = got.size() == 2 && first->add_dialogues(batch, tag, keys);
+            used = roomy.used();
+        }
+        workspace full_ws(join_path(tight, "workspace"), tight_install, tight_journal, used + 256);
+        const auto crowded = std::make_shared<student_corpus>(tight_journal, full_ws, tight_session, tight_secret,
+            policy, rules);
+        {
+            std::lock_guard<std::mutex> lock(texts_m);
+            texts.erase("/documents/harbour.txt");
+        }
+        bool ended = true;
+        for (int k = 0; k < 2; ++k)
+        {
+            try { crowded->update(walk, 3000 + k, read, corpus_builder::pseudonymizer()); }
+            catch (const std::exception&) { ended = false; }
+        }
+        check(both && ended && crowded->take_rewrite() && crowded->dialogues()->generated() == 0,
+            "a workspace without the room of a batch written again lets the batch go whole, and the inventory ends");
+    }
+
     bool wait_until(const std::function<bool()>& done, int seconds_at_most, std::vector<computer*> computers)
     {
         for (int k = 0; k < seconds_at_most * 2; ++k)
@@ -526,7 +942,10 @@ int main(int argc, char** argv)
     {
         try
         {
-            check_student_generation(join_path(argv[2], "host-" + to_hex(random_bytes(4))));
+            const std::string scratch = join_path(argv[2], "host-" + to_hex(random_bytes(4)));
+            check_student_generation(scratch);
+            check_student_passages(scratch);
+            check_student_restarts(scratch);
         }
         catch (const std::exception& e)
         {
@@ -545,6 +964,8 @@ int main(int argc, char** argv)
     try
     {
         check_student_generation(root);
+        check_student_passages(root);
+        check_student_restarts(root);
         computer master(root, "master", std::string(), relay, std::string());
         computer first(root, "first", worker, relay, texts[0]);
         computer second(root, "second", worker, relay, texts[1]);
@@ -911,6 +1332,16 @@ int main(int argc, char** argv)
                 return st["last_student"]["session"].as_string() == budget_session &&
                     st["last_student"]["end_reason"].as_string() == "privacy_budget";
             }, 300, all);
+            // Its master releases the computer once it reads its departure: an assignment made before then would go
+            // with it, so that the test assigns it again afterwards.
+            const bool departure_read = budget_spent && wait_until([&] {
+                follow(third);
+                const json st = master.host->status();
+                for (const json& k : st["students"].elements())
+                    if (k["identity"].as_string() == third_identity)
+                        return k["assigned"].as_bool(false) && k["schema"].as_string().empty();
+                return false;
+            }, 300, all);
             // Its administrator keeps it out, so that it asks no other schema on its own, and leaves the default one.
             third.host->set_computer("PC-third", false);
             if (third.host->status().contains("student"))
@@ -951,13 +1382,26 @@ int main(int argc, char** argv)
             {
                 refused_below = std::string(e.what()).find("spent the privacy budget") != std::string::npos;
             }
-            check(budget_spent && third_free && started_on_spending && left_again && refused_below,
+            check(budget_spent && departure_read && third_free && started_on_spending && left_again && refused_below,
                 "the budget of a schema goes on across its sessions on the computer, and a schema whose budget is "
                 "spent is joined no more");
-            if (!(budget_spent && third_free && started_on_spending && left_again && refused_below))
-                std::printf("     spent %d free %d carried %.6f of %.6f left %d refused %d; third: %s\n", budget_spent,
-                    third_free, carried, one_spent, left_again, refused_below,
-                    third.host->status().dump().substr(0, 1500).c_str());
+            if (!(budget_spent && departure_read && third_free && started_on_spending && left_again && refused_below))
+            {
+                const json t = third.host->status(), m = master.host->status();
+                std::printf("     spent %d departure %d free %d carried %.6f of %.6f left %d refused %d; third student "
+                    "%s look %s\n", budget_spent, departure_read, third_free, carried, one_spent, left_again,
+                    refused_below, t["student"].dump().substr(0, 600).c_str(),
+                    t["role"]["computer"]["look"].as_string().c_str());
+                const auto last = [](const json& events) {
+                    const size_t n = events.elements().size();
+                    return std::vector<json>(events.elements().begin() + (n > 25 ? n - 25 : 0),
+                        events.elements().end());
+                };
+                for (const json& e : last(t["events"]))
+                    std::printf("       third: %s\n", e.as_string().c_str());
+                for (const json& e : last(m["events"]))
+                    std::printf("       master: %s\n", e.as_string().c_str());
+            }
             third.host->set_policy(usual);
             third.host->set_computer("PC-third", false);
             if (third.host->status().contains("student"))
@@ -1575,6 +2019,142 @@ int main(int argc, char** argv)
             master.host->dissolve();
             wait_until([&] { return master.host->status()["master"]["closed"].as_bool(false); }, 120, all);
             master.host->purge_master();
+        }
+
+        /*
+            A fine tuning whose students write their examples with the teacher of their master, on their documents
+            as well (D30): it takes up the export of the first session; a computer whose policy gives none of its
+            documents does not join; the student takes an inventory of its documents for its examples alone, writes
+            them under the tasks of the session, which both windows tell, and its updates spend the budget of its
+            policy, a budget that holds one round ending its subscription at the second.
+        */
+        {
+            master_request examples = r;
+            examples.title = "Examples on the documents of the students of the test of the hosts";
+            examples.objective = "fine_tuning";
+            examples.start_from = join_path(out, "parameters.bin");
+            examples.rounds = 6;
+            examples.min_students = 1;
+            examples.teachers = {{"teacher-a", 1}};
+            examples.generation.dialogues = 10;
+            examples.generation.languages = {"en"};
+            examples.generation.max_answer_tokens = 64;
+            examples.generation.passage_chars = 200;
+            examples.generation.documents = true;
+            examples.generation.tasks = {"summary", "explanation"};
+            const std::string examples_session = master.host->create_session(examples)["session"].as_string();
+            const json examples_master = master.host->status()["master"];
+            check(examples_master["generation"]["documents"].as_bool(false) &&
+                  examples_master["generation"]["tasks"].size() == 2 && examples_master["teachers"].size() == 1 &&
+                  examples_master["objective"].as_string() == "fine_tuning",
+                "a fine tuning whose students write examples on their documents tells its tasks to the window of its "
+                "master");
+            student_request examples_join;
+            examples_join.session = examples_session;
+            examples_join.offer.memory_mb = 4096;
+            // The policies of the test computers, their folder of documents without Pseudalis.
+            const auto policy_of = [](const computer& c) {
+                local_policy p;
+                p.included_folders = {join_path(c.folder, "documents")};
+                p.pseudonymize = false;
+                return p;
+            };
+            local_policy closed = policy_of(third);
+            closed.local_documents = false;
+            third.host->set_policy(closed);
+            bool closed_refused = false;
+            try { third.host->join_session(examples_join); }
+            catch (const std::runtime_error& e)
+            {
+                closed_refused = std::string(e.what()).find("does not give") != std::string::npos;
+            }
+            third.host->set_policy(policy_of(third));
+            // A budget that holds one round: an update and a vote on the documents of the computer.
+            dlib::privacy_accountant one_round, two_rounds;
+            one_round.add_gaussian(1.0);
+            one_round.add_pure(1.0);
+            two_rounds = one_round;
+            two_rounds.compose(one_round);
+            local_policy bounded = policy_of(first);
+            bounded.noise_floor = 1.0;
+            bounded.max_epsilon = (one_round.epsilon(1e-6) + two_rounds.epsilon(1e-6)) / 2;
+            first.host->set_policy(bounded);
+            first.host->join_session(examples_join);
+            const corpus_builder::counts e1 = first.inventory();
+            bool written = false, told = false;
+            const bool generated = wait_until([&] {
+                const json st = first.host->status();
+                if (st["student"]["teacher"]["state"].as_string() == "ready")
+                {
+                    written = st["student"]["teacher"]["dialogues"].as_int(0) == 10;
+                    const json& g = st["student"]["generation"];
+                    told = g["documents"].as_bool(false) && g["tasks"].size() == 2 &&
+                        g["tasks"][0].as_string() == "summary" && g["passage_chars"].as_int(0) == 200;
+                    return true;
+                }
+                return !st.contains("student");
+            }, 600, all);
+            const bool examples_ended = wait_until([&] {
+                const json st = first.host->status();
+                return !st.contains("student") && st["last_student"]["session"].as_string() == examples_session;
+            }, 900, all);
+            const json examples_last = first.host->status()["last_student"];
+            check(closed_refused && e1.used == 3 && generated && written && told && examples_ended &&
+                  examples_last["end_reason"].as_string() == "privacy_budget" &&
+                  first.j->files(examples_session).empty(),
+                "a computer whose policy gives none of its documents does not join, and the student that writes its "
+                "examples on its documents reads them, tells the tasks of the session and spends its budget on them "
+                "(" + std::to_string(e1.used) + " documents, ended: " + examples_last["end_reason"].as_string() + ")");
+            first.host->set_policy(policy_of(first));
+            master.host->dissolve();
+            wait_until([&] { return master.host->status()["master"]["closed"].as_bool(false); }, 120, all);
+            master.host->purge_master();
+
+            /*
+                The same for a session of adapters of the container of the test: its examples go through the chat
+                template of the container, the session reaches its last round and the student ends on its state;
+                passages or answers beyond what an example takes are refused before anything is written.
+            */
+            const std::string container = join_path(master.folder, "albireo-model.gguf");
+            test_support::write_container(container, 40);
+            master.albireo_model = container;
+            const std::string copy = join_path(first.folder, "albireo-model.gguf");
+            std::string bytes;
+            read_file(container, bytes, 64u << 20);
+            write_file_atomic(copy, bytes);
+            first.albireo_model = copy;
+            master_request adapted = examples;
+            adapted.title = "Adapters on the documents of the students of the test of the hosts";
+            adapted.start_from.clear();
+            adapted.base_model = "test-model";
+            adapted.adapters.rank = 4;
+            adapted.rounds = 2;
+            master_request too_long = adapted;
+            too_long.generation.passage_chars = 2000;
+            bool too_long_refused = false;
+            try { master.host->create_session(too_long); }
+            catch (const std::runtime_error&) { too_long_refused = true; }
+            const std::string adapted_session = master.host->create_session(adapted)["session"].as_string();
+            student_request adapted_join;
+            adapted_join.session = adapted_session;
+            adapted_join.offer.memory_mb = 4096;
+            first.host->join_session(adapted_join);
+            const corpus_builder::counts a1 = first.inventory();
+            const bool adapted_ended = wait_until([&] {
+                return master.host->status()["master"]["closed"].as_bool(false) &&
+                    !first.host->status().contains("student");
+            }, 900, all);
+            const json adapted_last = first.host->status()["last_student"];
+            check(too_long_refused && a1.used == 3 && adapted_ended &&
+                  adapted_last["end_reason"].as_string() == "objective_reached" &&
+                  adapted_last["digest"].as_string() == master.host->status()["master"]["digest"].as_string() &&
+                  first.j->files(adapted_session).empty(),
+                "a session of adapters whose student writes its examples on its documents reaches its last round, the "
+                "student ending on its state, and refuses passages beyond what an example takes (ended: " +
+                adapted_last["end_reason"].as_string() + ")");
+            master.host->purge_master();
+            master.albireo_model.clear();
+            first.albireo_model.clear();
         }
 
         // A second session, which the third student joins with its documents; its policy is frozen meanwhile.

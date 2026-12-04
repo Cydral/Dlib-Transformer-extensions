@@ -322,14 +322,32 @@ namespace training
         return aead_open(dialogue_key(data_key), sealed.substr(4, 12), aad, sealed.substr(16), bytes);
     }
 
+    namespace
+    {
+        // A stream over the bytes of a string, which it reads without a copy of its own.
+        struct view_buffer : std::streambuf
+        {
+            explicit view_buffer(std::string& s)
+            {
+                char* begin = s.empty() ? nullptr : &s[0];
+                setg(begin, begin, begin + s.size());
+            }
+        };
+    }
+
     std::vector<std::string> corpus_documents(const std::string& data_key, const std::string& session,
         const std::string& id, const std::string& sealed)
     {
         std::string text;
         std::vector<std::string> documents;
         if (!open_corpus_document(data_key, session, id, sealed, text)) return documents;
-        std::istringstream in(text);
-        dlib::read_document_corpus(in, documents);
+        // The opened bytes are read in place and wiped once split into documents.
+        {
+            view_buffer view(text);
+            std::istream in(&view);
+            dlib::read_document_corpus(in, documents);
+        }
+        wipe_text(text);
         return documents;
     }
 
@@ -706,6 +724,23 @@ namespace training
         std::vector<std::string> out;
         for (const auto& r : j_.documents(session_))
             if (r.used) out.push_back(corpus_path(r.id));
+        return out;
+    }
+
+    std::vector<std::string> corpus_builder::corpus_files(const std::vector<std::string>& languages)
+    {
+        std::vector<std::string> out;
+        for (const auto& r : j_.documents(session_))
+        {
+            if (!r.used)
+                continue;
+            // A document of another language than those given is left out; one whose entry tells none is kept.
+            document_entry e;
+            if (!languages.empty() && open_entry(r.id, r.entry, e) && !e.language.empty() &&
+                    std::find(languages.begin(), languages.end(), e.language) == languages.end())
+                continue;
+            out.push_back(corpus_path(r.id));
+        }
         return out;
     }
 }

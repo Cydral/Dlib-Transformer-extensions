@@ -115,7 +115,11 @@ namespace training
         ensures
             - Returns a trainable of the adapters of the container at path over the windows of
               documents, sequences of token identifiers of the tokenizer of that container packed end
-              to end, a share of them (options.held_out) kept for the evaluations of the rounds.
+              to end, and of examples, one window each whose prompt the loss leaves out, the head of the
+              prompt cut when an example exceeds its window (D30: options.window tokens, or 1024 when it
+              is 0, where the windows of documents take 256), each ending at its last position scored,
+              an answer that window cannot hold with one token of its question learned as a document of
+              its own, a share of them (options.held_out) kept for the evaluations of the rounds.
             - The parameters of the trainable are the adapters alone, in the layout of
               initial_adapters; the weights of the container stay as they are.
             - Throws std::invalid_argument as initial_adapters does, for a token out of the
@@ -123,7 +127,8 @@ namespace training
               one to evaluate.
     !*/
     std::unique_ptr<trainable> make_adapter_trainable(const std::string& path, const adapter_settings& settings,
-        const std::vector<std::vector<int>>& documents, const training_options& options);
+        const std::vector<std::vector<int>>& documents, const training_options& options,
+        const std::vector<supervised_tokens>& examples = std::vector<supervised_tokens>());
 
     /*!
         ensures
@@ -148,7 +153,21 @@ namespace training
     public:
         explicit base_tokenizer(const std::string& path);
         ~base_tokenizer();
+        /*
+            The marks of the template are the marks of control, of the start, of the end and of the padding of the
+            tokenizer, and the pieces its users defined that the chat template writes, never the marks of a call of
+            a tool: a text that quotes one is read without it, so that it never turns into a mark of the template,
+            and its other special pieces are read as the model reads them.
+        */
+        // The tokens of a document, without the marks of the template it quotes.
         std::vector<int> tokens_of(const std::string& text) const;
+        /*
+            The supervised example of a dialogue of one question and its answer (D30): the first turn as the chat
+            template the tokenizer of the container declares renders it at inference (dlib::encode_turn()), and the
+            answer then the end of the sequence, each without the marks of the template it quotes; false when either
+            part gives no token.
+        */
+        bool example_of(const std::string& question, const std::string& answer, supervised_tokens& out) const;
         long vocabulary() const;
 
     private:

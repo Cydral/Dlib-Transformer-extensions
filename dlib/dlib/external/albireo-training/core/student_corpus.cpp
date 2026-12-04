@@ -2,6 +2,9 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "student_corpus.h"
 
+#include <algorithm>
+#include <random>
+
 #include "../../albireo/host/certificates.h"
 #include "keys.h"
 #include "model.h"
@@ -37,7 +40,78 @@ namespace training
                     return bytes;
                 },
                 session, "corpus/" + session + "/dialogues"));
+            /*
+                The documents the dialogues on them may stand on, as the corpus holds them now (D30). The dialogues on
+                a text that an inventory stopped by the end of the service replaced, or removed, go before the worker
+                receives any (compare_store()), out of the lock of the host: the inventories compare the store with
+                these keys alone.
+            */
+            if (builder_->policy().generated_documents)
+            {
+                sources_ = source_keys();
+                unchecked_ = true;
+            }
         }
+    }
+
+    std::set<std::string> student_corpus::source_keys()
+    {
+        // The key of a document of the corpus: the SHA-256 of the sealed file the inventory wrote for its text, which
+        // a document read again writes anew.
+        std::set<std::string> keys;
+        for (const std::string& path : builder_->corpus_files())
+        {
+            file_entry entry;
+            if (j_.find_file(path, entry) && entry.complete && !entry.sha256.empty())
+                keys.insert(entry.sha256);
+        }
+        return keys;
+    }
+
+    bool student_corpus::add_dialogues(const std::vector<std::string>& batch, const std::string& tag,
+        const std::vector<std::string>& sources)
+    {
+        std::lock_guard<std::mutex> lock(store_m_);
+        for (const std::string& key : sources)
+            if (!key.empty() && !sources_.count(key))
+                return false;
+        dialogues_->add(batch, tag, sources);
+        return true;
+    }
+
+    bool student_corpus::take_rewrite()
+    {
+        return rewrite_.exchange(false);
+    }
+
+    bool student_corpus::compare_store(bool feeding)
+    {
+        /*
+            The caller holds store_m_. A comparison that fails, or leaves a file the workspace could not remove, is
+            taken again by the next feed or inventory: the inventory itself ends, so that its time is kept and no
+            inventory starts again at once. One made by a feed changes no revision: the feed that follows gives the
+            store as it leaves it.
+        */
+        if (!unchecked_)
+            return false;
+        bool complete = true;
+        long long dropped = 0;
+        try
+        {
+            dropped = dialogues_->drop_stale(sources_, &complete);
+        }
+        catch (const std::exception&)
+        {
+            complete = false;
+        }
+        unchecked_ = !complete;
+        if (dropped > 0)
+        {
+            if (!feeding)
+                ++revision_;
+            rewrite_ = true;
+        }
+        return dropped > 0;
     }
 
     corpus_builder::counts student_corpus::update(const corpus_builder::walker& walk, int64_t now,
@@ -71,9 +145,134 @@ namespace training
         const corpus_builder::readiness cancellable_ready = [&] { return !cancelled_ && (!ready || ready()); };
         const corpus_builder::counts c = builder_->update(cancellable_walk, now, cancellable_read,
             pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready);
-        if (c.added > 0 || c.removed > 0)
+        // The worker of a session whose students write their dialogues receives the dialogues alone: a document
+        // added or removed changes nothing it was given.
+        if ((c.added > 0 || c.removed > 0) && !builder_->policy().generated)
             ++revision_;
+        /*
+            The dialogues written on a document that left the corpus, or that the inventory read again, leave the
+            store with it (D30): the worker receives the others again, and the generation writes anew what they
+            held.
+        */
+        if (builder_->policy().generated_documents)
+        {
+            const std::set<std::string> keys = source_keys();
+            std::lock_guard<std::mutex> store_lock(store_m_);
+            bool left = false;
+            for (const std::string& key : sources_)
+                left = left || keys.count(key) == 0;
+            sources_ = keys;
+            if (unchecked_ || left)
+            {
+                unchecked_ = true;
+                /*
+                    A document that left: the worker receives the store again, through for_each_current() and the
+                    keys of now, even when the workspace could not remove a batch on it. The counts of the store
+                    leave such a batch out once its rewrite stands beside it, so that the generation writes again
+                    what the worker no longer receives; a batch without a rewrite counts until it can be removed.
+                */
+                if (!compare_store(false) && left)
+                {
+                    ++revision_;
+                    if (unchecked_)
+                        rewrite_ = true;
+                }
+            }
+        }
+        inventoried_ = true;
         return c;
+    }
+
+    bool student_corpus::passages(std::vector<std::string>* texts, size_t max_bytes,
+        const std::vector<std::string>& languages, std::vector<std::string>* sources)
+    {
+        if (texts)
+            texts->clear();
+        if (sources)
+            sources->clear();
+        if (!builder_->policy().generated_documents)
+            return true;
+        /*
+            An inventory holds the lock of the corpus for its whole run: the texts are then not known yet and are
+            asked again later, so that neither the generation nor a stop of the subscription waits for it here.
+        */
+        std::vector<std::string> files;
+        {
+            std::unique_lock<std::mutex> lock(m_, std::try_to_lock);
+            if (!lock.owns_lock() || cancelled_)
+                return false;
+            files = builder_->corpus_files(languages);
+            if (files.empty() || !texts)
+                return !files.empty() || inventoried_;
+        }
+        const auto drop = [texts, sources] {
+            for (std::string& t : *texts)
+                wipe_secret(t);
+            texts->clear();
+            if (sources)
+                sources->clear();
+        };
+        // The documents in another order at each reading, so that the generations of the teachers take their
+        // passages across the corpus.
+        std::shuffle(files.begin(), files.end(), std::mt19937_64(std::random_device()()));
+        size_t bytes = 0;
+        for (const std::string& path : files)
+        {
+            std::vector<std::string> read;
+            file_entry entry;
+            {
+                std::unique_lock<std::mutex> lock(m_, std::try_to_lock);
+                if (!lock.owns_lock() || cancelled_)
+                {
+                    drop();
+                    return false;
+                }
+                // Each document under the lock, as feed() reads it: one an inventory removed meanwhile is left out.
+                if (!j_.find_file(path, entry) || !entry.complete)
+                    continue;
+                const std::string id = path.substr(path.find_last_of('/') + 1);
+                read = corpus_documents(data_key_, session_, id, ws_.read_file(path, 1LL << 30));
+            }
+            // The key of the document each text comes from (source_keys()).
+            const auto from = [&] {
+                if (sources)
+                    sources->push_back(entry.sha256);
+            };
+            bool full = false;
+            for (std::string& text : read)
+            {
+                if (!full && bytes + text.size() > max_bytes)
+                {
+                    // The room left takes the head of the text, up to the end of a line, and the reading ends there.
+                    const size_t room = max_bytes - bytes;
+                    const size_t cut = room > 0 ? text.rfind('\n', room - 1) : std::string::npos;
+                    full = true;
+                    if (cut != std::string::npos && cut > 0)
+                    {
+                        std::string head = text.substr(0, cut);
+                        bytes += head.size();
+                        texts->push_back(std::move(head));
+                        from();
+                    }
+                }
+                if (full)
+                {
+                    wipe_secret(text);
+                    continue;
+                }
+                bytes += text.size();
+                texts->push_back(std::move(text));
+                from();
+            }
+            if (full)
+                break;
+        }
+        return true;
+    }
+
+    void student_corpus::mark_inventoried()
+    {
+        inventoried_ = true;
     }
 
     std::string student_corpus::teacher_tag(const std::string& model) const
@@ -105,7 +304,8 @@ namespace training
         ++revision_;
     }
 
-    void student_corpus::feed(worker_client& client, const std::string& architecture, const std::string& container)
+    void student_corpus::feed(worker_client& client, const std::string& architecture, const std::string& container,
+        bool examples)
     {
         const struct architecture* a = container.empty() ? find_architecture(architecture) : nullptr;
         if (container.empty() && !a)
@@ -140,7 +340,7 @@ namespace training
             }
             if (!share || share->empty())
                 throw worker_failure("the share of the data of the master has not come yet");
-            send_tokenizer(client, kind, serialized);
+            send_tokenizer(client, kind, serialized, examples);
             for (const std::string& text : *share)
             {
                 if (cancelled_)
@@ -158,16 +358,47 @@ namespace training
         {
             if (cancelled_)
                 throw worker_failure("the subscription ended");
+            /*
+                The store compared with the documents the corpus holds, once it opened (D30), and the dialogues on
+                the documents it holds alone given, whatever file the workspace could not remove yet.
+            */
+            const bool documents = builder_->policy().generated_documents;
+            std::set<std::string> current;
+            if (documents)
+            {
+                std::lock_guard<std::mutex> store_lock(store_m_);
+                compare_store(true);
+                current = sources_;
+            }
             if (dialogues_->generated() == 0)
                 throw worker_failure("the dialogues of this computer are not written yet");
-            send_tokenizer(client, kind, serialized);
-            dialogues_->for_each([&](std::string& text) {
+            send_tokenizer(client, kind, serialized, examples);
+            const std::function<bool(std::string&)> give = [&](std::string& text) {
                 if (cancelled_)
                     throw worker_failure("the subscription ended");
                 send_text(client, text);
                 wipe_secret(text);
                 return true;
-            });
+            };
+            try
+            {
+                if (documents)
+                    dialogues_->for_each_current(current, give);
+                else
+                    dialogues_->for_each(give);
+            }
+            catch (const workspace_error&)
+            {
+                // A batch that cannot be read, or that a comparison took meanwhile, ends this feed: the next one
+                // compares the store again, every batch opened, and a batch that cannot be read goes whole.
+                if (documents)
+                {
+                    std::lock_guard<std::mutex> store_lock(store_m_);
+                    unchecked_ = true;
+                    dialogues_->forget_keys();
+                }
+                throw;
+            }
             return;
         }
         // The list of the documents under the lock, then each document read under it in turn: the requests to the
@@ -182,7 +413,7 @@ namespace training
         }
         if (files.empty())
             throw worker_failure("the corpus of the session holds no document yet");
-        send_tokenizer(client, kind, serialized);
+        send_tokenizer(client, kind, serialized, examples);
         for (const std::string& path : files)
         {
             std::vector<std::string> texts;

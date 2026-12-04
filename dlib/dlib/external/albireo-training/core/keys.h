@@ -28,6 +28,9 @@ namespace training
     // n bytes from a generator seeded by the entropy of the system.
     std::string random_bytes(size_t n);
 
+    // Overwrites the bytes of a text with zeros, in a way the compiler keeps, and empties it.
+    void wipe_text(std::string& s);
+
     std::string to_hex(const std::string& bytes);
     // Throws crypto_error on an odd length or on a character that is no hexadecimal digit.
     std::string from_hex(const std::string& hex);

@@ -184,6 +184,8 @@ namespace training
 
         // The workspace paths of the documents of the corpus.
         std::vector<std::string> corpus_files();
+        // Those of the documents of the corpus in one of the languages given, or whose language is unknown.
+        std::vector<std::string> corpus_files(const std::vector<std::string>& languages);
 
         std::string document_id(const std::string& path) const;
         std::string corpus_path(const std::string& id) const;

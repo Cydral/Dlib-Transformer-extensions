@@ -1036,6 +1036,8 @@ namespace training
                 "only such a session");
         if (rules.generated && rules.master_data)
             throw std::runtime_error("a session whose students write their dialogues brings no data of its master");
+        // The students write examples on their documents as well when the description says so (D30).
+        rules.generated_documents = rules.generated && d.distillation["documents"].as_bool(false);
         if (rules.generated)
         {
             json distillation = d.distillation;

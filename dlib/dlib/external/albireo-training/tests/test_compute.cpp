@@ -24,6 +24,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -140,6 +141,66 @@ namespace
                 bpe.encode(turns[1].text).size());
             check(tokens == expected, "a dialogue takes the marks of the template of the Cygnus models around its "
                 "turns (" + std::to_string(tokens) + " tokens, " + std::to_string(expected) + " expected)");
+        }
+        /*
+            A dialogue of one exchange, in a session that learns examples (D30), is an example of the template of
+            the Cygnus models whose question the loss leaves out, as the trainable built here on the same example
+            has it; a dialogue of another form teaches nothing there.
+        */
+        {
+            send_tokenizer(c, "bytes", "", true);
+            std::vector<supervised_tokens> examples;
+            long long tokens = 0;
+            for (int k = 0; k < 6; ++k)
+            {
+                const std::string q = "Shall I compare thee, case " + std::to_string(k) + "?", a = "Thou art lovely.";
+                tokens = send_text(c, encode_dialogue({{"question", q}, {"answer", a}}));
+                supervised_tokens e;
+                const std::string head = std::string(1, dialogue_record) + "question" + dialogue_unit + q +
+                    dialogue_record + "answer" + dialogue_unit;
+                for (char ch : head)
+                    e.prompt.push_back(static_cast<int>(static_cast<unsigned char>(ch)));
+                for (char ch : a)
+                    e.response.push_back(static_cast<int>(static_cast<unsigned char>(ch)));
+                e.response.push_back(static_cast<int>(static_cast<unsigned char>(dialogue_record)));
+                examples.push_back(e);
+            }
+            const long long more = send_text(c, encode_dialogue({{"question", "One?"}, {"answer", "Two."},
+                {"question", "Three?"}}));
+            training_options eo;
+            eo.held_out = 0.3;
+            remote_trainable remote_examples(c, "cygnus-test", eo);
+            std::unique_ptr<trainable> local_examples = make_trainable("cygnus-test", std::vector<std::vector<int>>(),
+                eo, examples);
+            std::vector<float> start;
+            local_examples->get_parameters(start);
+            remote_examples.set_parameters(start);
+            const double remote_loss = remote_examples.evaluation_loss();
+            const double local_loss = local_examples->evaluation_loss();
+            check(more == tokens && std::isfinite(local_loss) && std::abs(remote_loss - local_loss) < 1e-6,
+                "a dialogue of one exchange is an example whose question the loss leaves out, and a dialogue of "
+                "another form teaches nothing (" + std::to_string(remote_loss) + " in the worker, " +
+                std::to_string(local_loss) + " here)");
+            // Answers longer than the window of the architecture are learned across the windows they span.
+            std::vector<supervised_tokens> long_answers = examples;
+            for (supervised_tokens& e : long_answers)
+            {
+                const std::vector<int> once = e.response;
+                for (int k = 0; k < 3; ++k)
+                    e.response.insert(e.response.end(), once.begin(), once.end());
+            }
+            double long_loss = std::numeric_limits<double>::quiet_NaN();
+            try
+            {
+                long_loss = make_trainable("cygnus-test", std::vector<std::vector<int>>(), eo,
+                    long_answers)->evaluation_loss();
+            }
+            catch (const std::exception& e)
+            {
+                std::printf("     %s\n", e.what());
+            }
+            check(std::isfinite(long_loss), "answers longer than the window of the architecture are learned across "
+                "the windows they span");
         }
         send_tokenizer(c, "bytes", "");
         check(send_text(c, text) == static_cast<long long>(text.size()), "the worker keeps a token per byte of a text");
@@ -679,6 +740,55 @@ namespace
         check(alone && moved && again, "the adapters trained through a runner move the blocks selected alone, the "
             "others staying as they are, and so do they on a worker started anew");
     }
+
+    /*
+        The dialogues of a student fed to a worker for a container (D30): each of one question and its answer
+        becomes an example of the chat template of the container, its prompt left out of the loss, so that a feed
+        of dialogues alone builds the model and its steps bring the loss of the answers down.
+    */
+    void dialogue_examples(const std::string& program, const std::string& scratch)
+    {
+        const std::string container = scratch + "/examples.gguf";
+        test_support::write_container(container, 40);
+        bool built = false, learned = false;
+        double before = 0, after = 0;
+        try
+        {
+            restartable_worker w(program);
+            w.start();
+            std::vector<std::string> dialogues;
+            for (int k = 0; k < 8; ++k)
+                dialogues.push_back(encode_dialogue({{"question", "What stays, note " + std::to_string(k) + "?"},
+                    {"answer", "Love stays."}}));
+            training_options o;
+            o.learning_rate = 1e-2;
+            o.held_out = 0.25;
+            std::shared_ptr<adapter_settings> plan = std::make_shared<adapter_settings>();
+            plan->rank = 4;
+            worker_trainable adapters(w.client, w.generation, [container, dialogues](worker_client& c) {
+                send_tokenizer(c, "model", container);
+                for (const std::string& d : dialogues)
+                    send_text(c, d);
+            }, "adapters", o, nullptr, plan);
+            // The adapters as a session starts them, set on the model the worker built from the dialogues alone.
+            dlib::parameter_layout layout;
+            std::vector<float> initial;
+            initial_adapters(container, *plan, 1, layout, initial);
+            built = adapters.layout() == layout;
+            adapters.set_parameters(initial);
+            before = adapters.evaluation_loss();
+            adapters.train_steps(40, 1, nullptr);
+            after = adapters.evaluation_loss();
+            learned = std::isfinite(before) && std::isfinite(after) && after < before;
+        }
+        catch (const std::exception& e)
+        {
+            std::printf("     %s\n", e.what());
+        }
+        std::remove(container.c_str());
+        check(built && learned, "dialogues fed for a container become examples of its chat template, whose steps "
+            "bring the loss of the answers down (" + std::to_string(before) + " to " + std::to_string(after) + ")");
+    }
 }
 
 int main(int argc, char** argv)
@@ -695,6 +805,7 @@ int main(int argc, char** argv)
         reload_between_requests(program);
         runners(program);
         selected_blocks(program, scratch);
+        dialogue_examples(program, scratch);
         {
             worker_process w(program);
             w.send(std::vector<std::string>(1, "not a command"));

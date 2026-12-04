@@ -43,6 +43,9 @@ namespace training
 
     // The languages of the dialogues of a distillation: en, fr, de, es, it (distillation_languages(), distillation.h).
     const std::vector<std::string>& dialogue_languages();
+    // The tasks of the examples on passages (D30): summary, explanation, questions, translation, tool_calls
+    // (distillation_tasks(), distillation.h).
+    const std::vector<std::string>& dialogue_tasks();
 
     // The reasons a student gives for a teacher it cannot use (D25), in the report it sends its master.
     const std::vector<std::string>& teacher_unavailable_reasons();

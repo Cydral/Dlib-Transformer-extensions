@@ -56,9 +56,13 @@ namespace training
         bool master_data = false;
         /*
             The students train on the dialogues that the generative models of their own Albireo write with the
-            teachers the master lists (D25), and read none of their documents; never with master_data.
+            teachers the master lists (D25), and read none of their documents but for generated_documents; never
+            with master_data.
         */
         bool generated = false;
+        // With generated: the students write examples on segments of their own documents as well, which their
+        // policy gives them (D30).
+        bool generated_documents = false;
         privacy_rules privacy;
 
         // Throws schema_error on any member outside the schema or value outside its bounds.
@@ -103,12 +107,18 @@ namespace training
         double delta = 1e-6;
         /*
             Whether the computer writes, with the generative models of its Albireo, the dialogues of a
-            distillation whose teachers its master lists (D25), and the licenses of the models it never
-            downloads for that: a model whose license, as the catalog of Albireo gives it, holds one of these
-            texts, case ignored, is refused. 16 texts of 64 bytes at most.
+            distillation or of a fine tuning whose teachers its master lists (D25, D30), and the licenses of the
+            models it never downloads for that: a model whose license, as the catalog of Albireo gives it, holds
+            one of these texts, case ignored, is refused. 16 texts of 64 bytes at most.
         */
         bool teacher_generation = true;
         std::vector<std::string> refused_licenses;
+        /*
+            Whether those teachers write examples on passages of the documents the computer gives a session as
+            well (D30): the passages then reach the generative models of its own Albireo, on this computer, through
+            its local interface. Off, the computer joins no session that asks for it.
+        */
+        bool teacher_documents = true;
 
         static local_policy from_json(const json& value, const std::string& path = "policy");
         json to_json() const;
@@ -141,6 +151,9 @@ namespace training
         bool local_documents = true;           // false: the computer gives the session none of its documents
         bool master_data = false;              // the session brings the data of its master (master_rules)
         bool generated = false;                // the computer writes the dialogues of the session (master_rules)
+        // and writes examples on segments of its documents as well (master_rules), local_documents saying whether
+        // its policy gives them
+        bool generated_documents = false;
         std::vector<std::string> families;
         std::vector<std::string> languages;    // empty: any language
         std::vector<std::string> included_folders, excluded_folders, excluded_extensions;
@@ -170,7 +183,10 @@ namespace training
               smaller budget and the smaller delta.
             - A master gets no local document unless the local policy allows it
               (local_documents), and a session that brings the data of its master, or whose
-              students write their dialogues with its teachers (generated), gets none.
+              students write their dialogues with its teachers (generated), gets none, unless
+              its students write examples on their documents as well (generated_documents) and
+              the local policy lets its teachers read them (teacher_documents), the documents
+              then read as the policy of the computer says.
     !*/
     effective_policy intersect(const local_policy& local, const master_rules& rules);
 

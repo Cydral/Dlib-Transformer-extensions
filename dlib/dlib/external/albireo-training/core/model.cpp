@@ -32,7 +32,8 @@ namespace training
     }
 
     std::unique_ptr<trainable> make_trainable(const std::string& architecture_id,
-        const std::vector<std::vector<int>>& documents, const training_options& options)
+        const std::vector<std::vector<int>>& documents, const training_options& options,
+        const std::vector<supervised_tokens>& examples)
     {
         const architecture* a = find_architecture(architecture_id);
         if (!a)
@@ -47,11 +48,11 @@ namespace training
             throw std::invalid_argument("make_trainable: a window of at least two tokens");
 #if !defined(ALBIREO_TRAINING_WITHOUT_CYGNUS_M)
         if (a->id == "cygnus-m")
-            return forms::make_cygnus_m(documents, window, options);
+            return forms::make_cygnus_m(documents, examples, window, options);
 #endif
         if (a->id == "cygnus-s")
-            return forms::make_cygnus_s(documents, window, options);
-        return forms::make_cygnus_test(documents, window, options);
+            return forms::make_cygnus_s(documents, examples, window, options);
+        return forms::make_cygnus_test(documents, examples, window, options);
     }
 
     size_t parameter_count(const std::string& architecture_id)

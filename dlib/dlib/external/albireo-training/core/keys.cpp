@@ -17,6 +17,7 @@
 #include <mbedtls/hkdf.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
+#include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
 #include <psa/crypto.h>
 
@@ -118,6 +119,13 @@ namespace training
         if (n && generator::get().fill(reinterpret_cast<unsigned char*>(&out[0]), n) != 0)
             throw crypto_error("the random generator failed");
         return out;
+    }
+
+    void wipe_text(std::string& s)
+    {
+        if (!s.empty())
+            mbedtls_platform_zeroize(&s[0], s.size());
+        s.clear();
     }
 
     std::string to_hex(const std::string& bytes)

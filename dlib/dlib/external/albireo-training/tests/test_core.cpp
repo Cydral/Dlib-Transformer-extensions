@@ -248,6 +248,25 @@ namespace
                 "form");
             check(throws([] { master_rules::from_json(parse("{\"master_data\":true,\"generated\":true}")); }),
                 "a session brings the data of its master or has its students write theirs, not both");
+            // Its students write examples on their documents as well (D30): they read them as the policy of the
+            // computer says, and only in such a session.
+            master_rules w = g;
+            w.generated_documents = true;
+            const effective_policy on = intersect(local_policy(), w);
+            local_policy closed;
+            closed.local_documents = false;
+            const effective_policy back_on = effective_policy::from_json(on.to_json());
+            check(on.generated && on.generated_documents && on.local_documents && !on.master_data &&
+                  master_rules::from_json(w.to_json()).generated_documents &&
+                  !intersect(closed, w).local_documents && !e.generated_documents &&
+                  back_on.generated_documents && back_on.fingerprint() == on.fingerprint() &&
+                  !g.to_json().contains("generated_documents") && !e.to_json().contains("generated_documents"),
+                "the students of such a session read their documents as their computer allows, and the other "
+                "sessions keep their form");
+            check(throws([] { master_rules::from_json(parse("{\"generated_documents\":true}")); }) &&
+                  throws([] { master_rules::from_json(parse("{\"master_data\":true,\"generated_documents\":true}")); }),
+                "the students write examples on their documents only in a session whose students write their "
+                "dialogues");
             const local_policy d = local_policy::from_json(json::object());
             check(d.teacher_generation && d.refused_licenses.empty(),
                 "a computer writes the dialogues of its master by default, and refuses no license");
@@ -522,6 +541,36 @@ namespace
                   throws([&] { sign_envelope(make(session, "description", 4, teachers), master); }),
                 "a distillation of the students names no model, goes with its rules, brings no data, has a language "
                 "and eight teachers at most");
+
+            // A fine tuning whose students write their examples with the teachers of their master, on their
+            // documents as well (D30): its rules and its description say the same, and its tasks are known ones.
+            json f = g;
+            f["objective"] = "fine_tuning";
+            f["rules"]["generated_documents"] = true;
+            f["distillation"]["documents"] = true;
+            f["distillation"]["tasks"] = parse("[\"summary\",\"translation\",\"tool_calls\"]");
+            check(!throws([&] { sign_envelope(make(session, "description", 5, f), master); }) &&
+                  !throws([&] { sign_envelope(make(session, "description", 5, g), master); }),
+                "a fine tuning whose students write their examples on their documents travels");
+            json no_documents = f;
+            no_documents["distillation"].erase("documents");
+            json no_rule = f;
+            no_rule["rules"].erase("generated_documents");
+            json no_task = f;
+            no_task["distillation"]["tasks"] = json::array();
+            json other_task = f;
+            other_task["distillation"]["tasks"] = parse("[\"poetry\"]");
+            json twice = f;
+            twice["distillation"]["tasks"] = parse("[\"summary\",\"summary\"]");
+            json not_generated = f;
+            not_generated["rules"].erase("generated");
+            check(throws([&] { sign_envelope(make(session, "description", 6, no_documents), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 6, no_rule), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 6, no_task), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 6, other_task), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 6, twice), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 6, not_generated), master); }),
+                "its description and its rules agree on the documents, and its tasks are known, each once");
         }
         // The teachers of a member, sealed for it, and where its generation stands in its report.
         {

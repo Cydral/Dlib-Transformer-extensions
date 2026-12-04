@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -104,14 +105,39 @@ namespace training
     // reasoning stays open.
     std::string clean_answer(const std::string& text);
 
+    /*
+        The tasks a teacher performs on a passage of documents (D30): summary (a summary, the main ideas),
+        explanation, questions (questions on the passage and their answers), translation (into another language of
+        the generation) and tool_calls (a request about the passage and the call of a tool of tool_list() that
+        serves it).
+    */
+    const std::vector<std::string>& distillation_tasks();
+    // The tools of the task tool_calls, with their arguments, all strings: the same for every generation.
+    struct tool_description
+    {
+        const char* name;
+        const char* purpose;
+        std::vector<std::string> arguments;
+    };
+    const std::vector<tool_description>& tool_list();
+
     struct distillation_settings
     {
         long long dialogues = 500;                      // to generate, besides the dialogues written beforehand
         std::vector<std::string> languages = {"fr", "en"};
         long long max_answer_tokens = 512;              // of a teacher, for each answer
-        long long passage_chars = 1200;                 // of a passage of the documents of the master
+        long long passage_chars = 1200;                 // of a passage, in bytes of UTF-8
         double temperature = 0.8;
-        // Throws schema_error on a value out of its bounds or a language out of distillation_languages().
+        // The tasks on passages, among distillation_tasks(); the first three by default.
+        std::vector<std::string> tasks = {"summary", "explanation", "questions"};
+        // A session whose students write their dialogues: they write examples on segments of their own
+        // documents as well (D30).
+        bool documents = false;
+        /*
+            Throws schema_error on a value out of its bounds, a language out of distillation_languages(), a task
+            out of distillation_tasks() or given twice, and tasks that a translation alone makes with a single
+            language, which would write nothing on a passage.
+        */
         static distillation_settings from_json(const json& value);
         json to_json() const;
     };
@@ -146,14 +172,23 @@ namespace training
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                The questions of one generation: the passages of the documents of the master in the
-                languages of the settings, the topics, the questions of identity, drawn from a seed.
+                The questions of one generation: the passages of the documents of the master, or of a
+                student that writes on its own (D30), in the languages of the settings, the topics, the
+                questions of identity, drawn from a seed. The texts of the passages are wiped with the
+                object, and so are the copies the plan keeps of them while it cuts them and writes each
+                dialogue; the checks of an answer make copies of their own, freed without it.
         !*/
     public:
         distillation_plan(const distillation_settings& settings, const std::vector<std::string>& documents,
             const std::vector<std::string>& forbidden, unsigned long seed);
+        ~distillation_plan();
+        distillation_plan(const distillation_plan&) = delete;
+        distillation_plan& operator=(const distillation_plan&) = delete;
 
         size_t passages() const { return passages_.size(); }
+        // The rank, among the documents of the plan, of the passage of the dialogue emit received last; -1 for a
+        // dialogue on no passage.
+        long last_origin() const { return last_origin_; }
 
         /*!
             ensures
@@ -163,6 +198,14 @@ namespace training
                   words follows.
                 - Stops early when stop() turns true, when the teacher fails (counts.error), or after
                   eight questions per dialogue asked without the count reached.
+                - On a passage, the tasks of the settings alone: an answer that holds more than twelve words
+                  in a row of its passage, read in small letters with its typographic punctuation in ASCII,
+                  is refused ("copy"), as is a request written on it ("question_copy"); a translation goes
+                  into another language of the settings, its answer checked in that language; a call of a
+                  tool is a JSON object naming a tool of tool_list() with each of its arguments, a string,
+                  and nothing else ("tool"), each argument passing the checks of an answer on its text
+                  (encoding, names, secrets, reasoning), and the dialogue then carries the tools in its
+                  question and the call between <tool_call> and </tool_call>.
         !*/
         void generate(long long count, const teacher_function& ask, const std::function<bool()>& stop,
             const std::function<void(const std::string&)>& emit, distillation_counts& counts);
@@ -171,6 +214,7 @@ namespace training
         struct passage
         {
             std::string language, text;
+            size_t origin;      // the rank of its document
         };
         distillation_settings settings_;
         std::vector<std::string> forbidden_;
@@ -179,6 +223,7 @@ namespace training
         std::map<std::string, std::vector<size_t>> by_language_;   // indexes of passages_
         std::map<std::string, bool> seen_;      // fingerprints of the dialogues emitted
         size_t turn_ = 0;                       // round robin over the languages
+        long last_origin_ = -1;
     };
 
     // The area of the workspace of the generated dialogues: 32 hexadecimal digits, fixed for an installation.
@@ -206,12 +251,29 @@ namespace training
         /*
             Writes one batch; nothing for an empty one. teacher, 16 hexadecimal digits that a student derives
             from the model under a key of its corpus (teacher_tag()), names the teacher that wrote it, and empty a
-            batch of the generation of a master. Throws workspace_error.
+            batch of the generation of a master. sources: for each dialogue, the key of the document of a student
+            it was written on (D30), empty for a dialogue on none, which the batch keeps sealed with it; or no key
+            at all. Throws workspace_error, and std::invalid_argument when sources is neither empty nor as long as
+            dialogues.
         */
-        void add(const std::vector<std::string>& dialogues, const std::string& teacher = std::string());
+        void add(const std::vector<std::string>& dialogues, const std::string& teacher = std::string(),
+            const std::vector<std::string>& sources = std::vector<std::string>());
+        /*
+            Takes out of the store the dialogues written on a document whose key current no longer holds, and
+            returns how many (D30): a batch that keeps others is written again without them, under its sequence.
+            The keys of a batch are read once and kept with the object, so that a call opens only the batches that
+            lose dialogues and those it never read. A batch that cannot be read or opened, or whose rewriting the
+            workspace has no room for, goes whole. A dialogue counts once its batch left the store: complete, when
+            given, turns false when the workspace could not remove a file, which a later call removes, a rewrite it
+            left beside its batch standing when its documents are all current.
+        */
+        long long drop_stale(const std::set<std::string>& current, bool* complete = nullptr);
         // Writes the dialogues written beforehand in language unless the store holds them.
         void ensure_canonical(const std::string& language);
-        // The dialogues held, generated and written beforehand; generated(teacher) those of one teacher.
+        /*
+            The dialogues held, generated and written beforehand; generated(teacher) those of one teacher. Of the
+            batches of one sequence, the one that holds the fewest counts alone, as for_each_current() reads it.
+        */
         long long count();
         long long generated();
         long long generated(const std::string& teacher);
@@ -226,6 +288,15 @@ namespace training
             the store cannot read or open.
         */
         void for_each(const std::function<bool(std::string& dialogue)>& each);
+        /*
+            As for_each(), the dialogues written on a document whose key current no longer holds left out (D30), and
+            of the batches of one sequence the one that holds the fewest read alone: a batch that drop_stale() wrote
+            again, and whose former batch the workspace could not remove, gives its dialogues once.
+        */
+        void for_each_current(const std::set<std::string>& current,
+            const std::function<bool(std::string& dialogue)>& each);
+        // Forgets the keys of the batches read so far: the next drop_stale() opens every batch again.
+        void forget_keys() { keys_.clear(); }
         // Removes every file of the store.
         void clear();
 
@@ -233,10 +304,17 @@ namespace training
         std::vector<file_entry> entries();
         std::vector<std::string> read(bool generated, bool canonical);
         std::vector<std::string> read_file(const file_entry& e);
+        // Opens a batch: its dialogues, and with sources the key of the document of each, empty for none.
+        void open_batch(const file_entry& e, std::vector<std::string>& batch, std::vector<std::string>* sources);
+        // The dialogues of the files generated (or written beforehand) whose names start with prefix.
+        long long counted(bool generated, const std::string& prefix);
+        void write_batch(const std::string& teacher, long long sequence, const std::vector<std::string>& dialogues,
+            const std::vector<std::string>& sources);
         workspace& ws_;
         journal& j_;
         sealer seal_, open_;
         std::string area_, folder_;
+        std::map<std::string, std::set<std::string>> keys_;    // the keys of the documents of each batch, by path
     };
 
     /*
