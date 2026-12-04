@@ -1,0 +1,31 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_HOST_ALBIREO_REQUEST_H_
+#define ALBIREO_TRAINING_HOST_ALBIREO_REQUEST_H_
+
+#include <functional>
+#include <string>
+
+#include "../../albireo/common/json.h"
+#include "../../albireo/windows/service_client.h"
+
+namespace albireo
+{
+namespace training
+{
+    /*
+        A POST to the local interface of Albireo that a stop ends within a quarter of a second: a watcher closes
+        the connection once stopped() turns true, and Albireo cancels a request whose client left. The connection
+        follows the rules of service_client: HTTPS to localhost on the port of the settings of Albireo, its
+        certificate checked against the local authority of its data folder, and the administration token of that
+        folder. timeout_seconds bounds the wait for the answer. Returns true with out holding the answer, an answer
+        read whole before a stop included; false with error telling why, "stopped" after a stop, and out holding
+        the body of a refusal of Albireo, null when no answer came. stopped() is called from another thread, and
+        may be empty.
+    */
+    bool send_stoppable(const service_client& albireo, const std::string& path, const json& body, json& out,
+        std::string& error, int timeout_seconds, const std::function<bool()>& stopped);
+}
+}
+
+#endif // ALBIREO_TRAINING_HOST_ALBIREO_REQUEST_H_

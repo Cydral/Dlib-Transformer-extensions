@@ -39,6 +39,14 @@ namespace training
 
     namespace
     {
+        std::string lower_ascii(std::string s)
+        {
+            for (char& c : s)
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            return s;
+        }
+
         json string_array(const std::vector<std::string>& v)
         {
             json a = json::array();
@@ -82,6 +90,25 @@ namespace training
                     ok = ok && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'));
                 if (!ok)
                     throw schema_error(path + "[" + std::to_string(i) + "]: extension in lower case expected");
+                out.push_back(e.as_string());
+            }
+            return out;
+        }
+
+        // The texts of licenses a computer refuses: 64 bytes at most each, of text on one line, given once each.
+        std::vector<std::string> license_list(const json& a, const std::string& path)
+        {
+            std::vector<std::string> out;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                const json& e = a[i];
+                const bool ok = e.is_string() && !e.as_string().empty() && e.as_string().size() <= 64 &&
+                    clean_text(e.as_string(), false) && e.as_string().find('\t') == std::string::npos;
+                if (!ok)
+                    throw schema_error(path + "[" + std::to_string(i) + "]: a text of 64 bytes at most expected");
+                for (const std::string& seen : out)
+                    if (lower_ascii(seen) == lower_ascii(e.as_string()))
+                        throw schema_error(path + "[" + std::to_string(i) + "]: a text given twice");
                 out.push_back(e.as_string());
             }
             return out;
@@ -131,11 +158,15 @@ namespace training
         r.max_repetition = o.number("max_repetition", 0, 1, 1);
         r.pseudonymize = o.boolean("pseudonymize", false);
         r.master_data = o.boolean("master_data", false);
+        r.generated = o.boolean("generated", false);
         if (o.has("privacy"))
             r.privacy = read_privacy(o.object("privacy", 8));
         o.done();
         if (r.max_chars != 0 && r.max_chars < 2 * r.min_chars)
             throw schema_error(path + ": max_chars below twice min_chars");
+        if (r.master_data && r.generated)
+            throw schema_error(path + ": a session brings the data of its master or has its students write theirs, "
+                "not both");
         return r;
     }
 
@@ -154,6 +185,8 @@ namespace training
         // Only when set, so that a session without the data of its master keeps the rules of release R2.
         if (master_data)
             o["master_data"] = true;
+        if (generated)
+            o["generated"] = true;
         o["privacy"] = write_privacy(privacy);
         return o;
     }
@@ -187,8 +220,20 @@ namespace training
         p.noise_floor = o.number("noise_floor", 0, 100, 0);
         p.max_epsilon = o.number("max_epsilon", 0, 1000, 0);
         p.delta = o.number("delta", 1e-12, 1e-2, 1e-6);
+        p.teacher_generation = o.boolean("teacher_generation", true);
+        if (o.has("refused_licenses"))
+            p.refused_licenses = license_list(o.array("refused_licenses", 16), path + ".refused_licenses");
         o.done();
         return p;
+    }
+
+    std::string refused_license(const local_policy& policy, const std::string& license)
+    {
+        const std::string held = lower_ascii(license);
+        for (const std::string& text : policy.refused_licenses)
+            if (held.find(lower_ascii(text)) != std::string::npos)
+                return text;
+        return std::string();
     }
 
     json local_policy::to_json() const
@@ -211,6 +256,8 @@ namespace training
         o["noise_floor"] = noise_floor;
         o["max_epsilon"] = max_epsilon;
         o["delta"] = delta;
+        o["teacher_generation"] = teacher_generation;
+        o["refused_licenses"] = string_array(refused_licenses);
         return o;
     }
 
@@ -219,6 +266,9 @@ namespace training
         json o = json::object();
         o["local_documents"] = local_documents;
         o["master_data"] = master_data;
+        // Only when set, so that the fingerprint of the policy of a subscription of an earlier release stays.
+        if (generated)
+            o["generated"] = true;
         o["families"] = string_array(families);
         o["languages"] = string_array(languages);
         o["included_folders"] = string_array(included_folders);
@@ -249,6 +299,7 @@ namespace training
         effective_policy e;
         e.local_documents = o.boolean("local_documents");
         e.master_data = o.boolean("master_data", false);
+        e.generated = o.boolean("generated", false);
         e.families = o.choices("families", document_families());
         e.languages = o.choices("languages", rule_languages());
         e.included_folders = folder_list(o.array("included_folders", 256), "effective.included_folders");
@@ -290,7 +341,8 @@ namespace training
     {
         effective_policy e;
         e.master_data = rules.master_data;
-        e.local_documents = !rules.master_data && local.local_documents;
+        e.generated = rules.generated;
+        e.local_documents = !rules.master_data && !rules.generated && local.local_documents;
         if (e.local_documents)
         {
             e.families = rules.families.empty() ? local.families : common(local.families, rules.families);

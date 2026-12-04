@@ -1295,6 +1295,9 @@ namespace
             if (reply["albireo_general_not_restored"].as_bool(false))
                 say("Albireo did not take back the general model that a generation of dialogues replaced: choose "
                     "the general model again in Albireo", true);
+            if (reply["albireo_teachers_left"].as_int(0) > 0)
+                say(std::to_string(reply["albireo_teachers_left"].as_int(0)) + " models that Albireo downloaded "
+                    "for the dialogues of a distillation stay in Albireo: remove them from its list of models", true);
             // The roles did not stop, and the service purged nothing: the service and the programs stay, so that the
             // uninstallation can run again once the roles are free.
             say("the service could not end its roles (" + reply["error"].as_string() + "): nothing is removed; run "
@@ -1306,6 +1309,9 @@ namespace
             if (reply["albireo_general_not_restored"].as_bool(false))
                 say("Albireo did not take back the general model that a generation of dialogues replaced: choose "
                     "the general model again in Albireo", true);
+            if (reply["albireo_teachers_left"].as_int(0) > 0)
+                say(std::to_string(reply["albireo_teachers_left"].as_int(0)) + " models that Albireo downloaded "
+                    "for the dialogues of a distillation stay in Albireo: remove them from its list of models", true);
             const json& roles = reply["roles"];
             if (roles.is_object() && !roles["master_told"].as_bool(true))
                 say("the end of the session of the master did not reach the relay: it closes at its retention", true);

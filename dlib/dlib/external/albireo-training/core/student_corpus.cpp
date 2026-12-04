@@ -21,6 +21,23 @@ namespace training
         builder_.reset(new corpus_builder(j, ws, session, data_key_, journal_key,
             intersect(local, rules)));
         wipe_secret(journal_key);
+        if (builder_->policy().generated)
+        {
+            tag_key_ = hkdf_sha256(data_key_, session, "albireo-training teacher tags", 32);
+            // The key stays with the object, which outlives none of its users: the host holds it beside the corpus.
+            const std::string key = data_key_, area = session;
+            dialogues_.reset(new dialogue_store(ws, j,
+                [key, area](const std::string& name, const std::string& bytes) {
+                    return seal_dialogue_batch(key, area, name, bytes);
+                },
+                [key, area](const std::string& name, const std::string& sealed) {
+                    std::string bytes;
+                    if (!open_dialogue_batch(key, area, name, sealed, bytes))
+                        throw workspace_error("a batch of dialogues that does not open with the key of the corpus");
+                    return bytes;
+                },
+                session, "corpus/" + session + "/dialogues"));
+        }
     }
 
     corpus_builder::counts student_corpus::update(const corpus_builder::walker& walk, int64_t now,
@@ -59,11 +76,18 @@ namespace training
         return c;
     }
 
+    std::string student_corpus::teacher_tag(const std::string& model) const
+    {
+        return albireo::training::teacher_tag(tag_key_, model);
+    }
+
     size_t student_corpus::documents()
     {
         std::lock_guard<std::mutex> lock(m_);
         if (builder_->policy().master_data)
             return master_data_ ? master_data_->size() : 0;
+        if (dialogues_)
+            return static_cast<size_t>(dialogues_->count());
         return builder_->corpus_files().size();
     }
 
@@ -123,6 +147,27 @@ namespace training
                     throw worker_failure("the subscription ended");
                 send_text(client, text);
             }
+            return;
+        }
+        /*
+            The dialogues this computer wrote for the session, and those written beforehand: the store reads a batch
+            at a time, its files written whole before the journal names them, so that a batch the generation writes
+            meanwhile is given or not, never in part, and the revision that grows with it feeds the worker again.
+        */
+        if (dialogues_)
+        {
+            if (cancelled_)
+                throw worker_failure("the subscription ended");
+            if (dialogues_->generated() == 0)
+                throw worker_failure("the dialogues of this computer are not written yet");
+            send_tokenizer(client, kind, serialized);
+            dialogues_->for_each([&](std::string& text) {
+                if (cancelled_)
+                    throw worker_failure("the subscription ended");
+                send_text(client, text);
+                wipe_secret(text);
+                return true;
+            });
             return;
         }
         // The list of the documents under the lock, then each document read under it in turn: the requests to the

@@ -4,8 +4,10 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
@@ -198,6 +200,20 @@ namespace training
         storage_ = state;
     }
 
+    void student_runner::set_teacher_state(const std::string& state, const std::string& reason, long long dialogues)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (state == teacher_state_ && reason == teacher_reason_ && dialogues == teacher_dialogues_)
+                return;
+            teacher_state_ = state;
+            teacher_reason_ = reason;
+            teacher_dialogues_ = dialogues;
+            teacher_changed_ = true;
+        }
+        wake();
+    }
+
     void student_runner::leave(const std::string& reason)
     {
         {
@@ -243,6 +259,11 @@ namespace training
         status_.local_loss = engine_->local_loss();
         status_.local_round = engine_->local_round();
         status_.subscribed = engine_->subscribed();
+        const json& teachers = engine_->teacher_body();
+        status_.teacher = engine_->teacher();
+        status_.teacher_revision = teachers["revision"].as_int(0);
+        status_.teacher_rule = teachers["rule"].as_string();
+        status_.teacher_count = static_cast<long long>(teachers["teachers"].size());
     }
 
     void student_runner::run()
@@ -347,11 +368,30 @@ namespace training
                     if (leave_reason_ == leaving)
                         leave_reason_.clear();
                 }
+                {
+                    // A change of the generation steps the engine now, so that its report leaves.
+                    std::lock_guard<std::mutex> lock(m_);
+                    if (teacher_changed_)
+                        next_step_at = 0;
+                }
                 if (next_step_at == 0 || clock_() >= next_step_at)
                 {
                     {
                         std::lock_guard<std::mutex> lock(m_);
                         engine_->set_storage(storage_);
+                        // A state out of its list leaves the report as it was: the step goes on all the same.
+                        const bool changed = teacher_changed_ && !teacher_state_.empty();
+                        teacher_changed_ = false;
+                        if (changed)
+                        {
+                            try
+                            {
+                                engine_->set_teacher_state(teacher_state_, teacher_reason_, teacher_dialogues_);
+                            }
+                            catch (const std::invalid_argument&)
+                            {
+                            }
+                        }
                     }
                     moved = engine_->step(clock_()) || moved;
                     pacing.succeeded();
@@ -389,12 +429,18 @@ namespace training
                     break;
                 }
                 std::lock_guard<std::mutex> lock(m_);
+                // What the step read before it failed counts: the teacher of a distillation whose students write
+                // their dialogues comes before the first round, which waits for those dialogues.
+                if (engine_)
+                    read_engine();
                 status_.last_error = e.what();
                 wait = pacing.after_failure(static_cast<double>(e.retry_after()));
             }
             catch (const std::exception& e)
             {
                 std::lock_guard<std::mutex> lock(m_);
+                if (engine_)
+                    read_engine();
                 status_.last_error = e.what();
                 wait = pacing.after_failure(0);
             }
@@ -434,7 +480,7 @@ namespace training
                 d.key = o["key"].as_string();
                 d.reason = o["reason"].as_string();
                 static const std::set<std::string> known = {"accept", "decline", "exclude", "move", "bar", "unbar",
-                    "pause", "resume", "dissolve"};
+                    "pause", "resume", "dissolve", "teacher"};
                 if (known.count(d.type))
                     orders_.push_back(d);
             }
@@ -544,6 +590,13 @@ namespace training
             engine_->resume();
         else if (o.type == "dissolve")
             engine_->dissolve(o.reason.empty() ? std::string("master_stopped") : o.reason);
+        else if (o.type == "teacher")
+        {
+            // An assignment the session no longer takes (its member gone, another rule) goes, rather than hold the
+            // decisions after it.
+            try { engine_->assign_teacher(o.key, std::atoll(o.reason.c_str())); }
+            catch (const std::invalid_argument&) {}
+        }
     }
 
     void master_runner::accept(const std::string& key_id)
@@ -591,6 +644,11 @@ namespace training
         add(order{"dissolve", std::string(), reason});
     }
 
+    void master_runner::assign_teacher(const std::string& key_id, long long rank)
+    {
+        add(order{"teacher", key_id, std::to_string(rank)});
+    }
+
     void master_runner::read_engine()
     {
         const auto& history = engine_->history();
@@ -605,6 +663,8 @@ namespace training
         status_.last_rounds.assign(history.size() > 20 ? history.end() - 20 : history.begin(), history.end());
         status_.digest = engine_->digest();
         status_.queued = engine_->queued();
+        status_.teachers = engine_->teachers();
+        status_.teacher_rule = engine_->teacher_rule();
     }
 
     bool master_runner::pause_asked() const

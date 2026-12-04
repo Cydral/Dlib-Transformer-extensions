@@ -232,6 +232,46 @@ namespace
             "an empty folder name is refused");
         check(throws([] { local_policy::from_json(parse("{\"excluded_extensions\":[\".PST\"]}")); }),
             "an extension with a dot or capitals is refused");
+
+        // A distillation whose students write their dialogues (D25): the computer reads none of its documents, and
+        // its policy says whether it writes them and the licenses it refuses.
+        {
+            master_rules g;
+            g.generated = true;
+            const effective_policy e = intersect(local_policy(), g);
+            const master_rules back = master_rules::from_json(g.to_json());
+            check(e.generated && !e.local_documents && !e.master_data && back.generated &&
+                  !master_rules().to_json().contains("generated") &&
+                  effective_policy::from_json(e.to_json()).fingerprint() == e.fingerprint() &&
+                  !intersect(local_policy(), master_rules()).to_json().contains("generated"),
+                "the dialogues of the teachers take no document of the computer, and the other policies keep their "
+                "form");
+            check(throws([] { master_rules::from_json(parse("{\"master_data\":true,\"generated\":true}")); }),
+                "a session brings the data of its master or has its students write theirs, not both");
+            const local_policy d = local_policy::from_json(json::object());
+            check(d.teacher_generation && d.refused_licenses.empty(),
+                "a computer writes the dialogues of its master by default, and refuses no license");
+            local_policy p = local_policy::from_json(parse(
+                "{\"teacher_generation\":false,\"refused_licenses\":[\"Llama\",\"non-commercial\"]}"));
+            const local_policy p2 = local_policy::from_json(p.to_json());
+            check(!p2.teacher_generation && p2.refused_licenses.size() == 2 &&
+                  refused_license(p, "LLAMA 3.1 Community License") == "Llama" &&
+                  refused_license(p, "CC BY-NC 4.0 (Non-Commercial)") == "non-commercial" &&
+                  refused_license(p, "Apache-2.0").empty() && refused_license(local_policy(), "anything").empty(),
+                "the licenses a computer refuses are found in the license of a model, case ignored");
+            json many = json::array();
+            for (int k = 0; k < 17; ++k)
+                many.push_back("license " + std::to_string(k));
+            json too_many = json::object();
+            too_many["refused_licenses"] = many;
+            check(throws([&] { local_policy::from_json(too_many); }) &&
+                  throws([] { local_policy::from_json(parse("{\"refused_licenses\":[\"MIT\",\"mit\"]}")); }) &&
+                  throws([] { local_policy::from_json(parse("{\"refused_licenses\":[\"\"]}")); }) &&
+                  throws([] { local_policy::from_json(parse("{\"refused_licenses\":[\"a\\tb\"]}")); }) &&
+                  throws([] { local_policy::from_json(parse("{\"refused_licenses\":[\"" + std::string(65, 'x') +
+                      "\"]}")); }),
+                "a list of licenses holds 16 texts of 64 bytes at most, on one line, each once");
+        }
     }
 
     void test_schema()
@@ -447,6 +487,106 @@ namespace
         d["rules"]["keywords"] = json::array();
         check(throws([&] { sign_envelope(make(session, "description", 2, d), master); }),
             "rules with a word to look for refuse the description");
+        d["rules"].erase("keywords");
+
+        // A distillation whose students write their dialogues (D25): the description gives the rule, the number of
+        // the teachers and what each student writes, never a model, and brings no data.
+        {
+            json g = d;
+            g["objective"] = "distillation";
+            g["rules"]["generated"] = true;
+            g["distillation"] = parse("{\"rule\":\"draw\",\"teachers\":3,\"dialogues\":200,"
+                "\"languages\":[\"fr\",\"en\"],\"max_answer_tokens\":512,\"temperature\":0.8}");
+            check(!throws([&] { sign_envelope(make(session, "description", 3, g), master); }),
+                "a distillation whose students write their dialogues travels");
+            json bad = g;
+            bad["distillation"]["model"] = "qwen3-8b";
+            json no_object = g;
+            no_object.erase("distillation");
+            json no_rules = g;
+            no_rules["rules"].erase("generated");
+            json with_data = g;
+            with_data["data"] = parse("{\"shares\":2,\"largest_mb\":1}");
+            json no_language = g;
+            no_language["distillation"]["languages"] = json::array();
+            json foundation = g;
+            foundation["objective"] = "foundation";
+            json teachers = g;
+            teachers["distillation"]["teachers"] = 9;
+            check(throws([&] { sign_envelope(make(session, "description", 4, bad), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 4, no_object), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 4, no_rules), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 4, with_data), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 4, no_language), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 4, foundation), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 4, teachers), master); }),
+                "a distillation of the students names no model, goes with its rules, brings no data, has a language "
+                "and eight teachers at most");
+        }
+        // The teachers of a member, sealed for it, and where its generation stands in its report.
+        {
+            json t = parse("{\"student\":\"0123456789abcdef0123456789abcdef\",\"revision\":1,\"rule\":\"draw\","
+                "\"teachers\":[{\"model\":\"qwen3-8b-instruct\",\"weight\":2},"
+                "{\"model\":\"mistral-small_3.1\",\"weight\":0.5}]}");
+            std::string why;
+            try { open_signed(sign_envelope(make(session, "teacher", 5, t), master), master.public_der()); }
+            catch (const std::exception& x) { why = x.what(); }
+            check(why.empty(), "the teachers of a member travel" + (why.empty() ? std::string() : " (" + why + ")"));
+            sender_role role = sender_role::student;
+            check(known_message_type("teacher", role) && role == sender_role::master,
+                "only a master sends teachers");
+            json none = t;
+            none["teachers"] = json::array();
+            json twice = t;
+            twice["teachers"].at(1)["model"] = "qwen3-8b-instruct";
+            json heavy = t;
+            heavy["teachers"].at(0)["weight"] = 101;
+            json path = t;
+            path["teachers"].at(0)["model"] = "../models/qwen";
+            json dots = t;
+            dots["teachers"].at(0)["model"] = "..";
+            json rule = t;
+            rule["rule"] = "choice";
+            check(throws([&] { sign_envelope(make(session, "teacher", 6, none), master); }) &&
+                  throws([&] { sign_envelope(make(session, "teacher", 6, twice), master); }) &&
+                  throws([&] { sign_envelope(make(session, "teacher", 6, heavy), master); }) &&
+                  throws([&] { sign_envelope(make(session, "teacher", 6, path), master); }) &&
+                  throws([&] { sign_envelope(make(session, "teacher", 6, dots), master); }) &&
+                  throws([&] { sign_envelope(make(session, "teacher", 6, rule), master); }),
+                "the teachers of a member are one to eight models, each once and opening with a letter or a digit, "
+                "of a weight up to 100, under a rule of the list");
+            const std::string drawn = drawn_teacher(t, "0123456789abcdef");
+            int first = 0;
+            for (int k = 0; k < 400; ++k)
+            {
+                json r = t;
+                r["revision"] = k + 1;
+                first += drawn_teacher(r, to_hex(random_bytes(8))) == "qwen3-8b-instruct";
+            }
+            json one = t;
+            one["teachers"].elements().pop_back();
+            check(drawn == drawn_teacher(t, "0123456789abcdef") && first > 280 && first < 360 &&
+                  drawn_teacher(one, "0123456789abcdef") == "qwen3-8b-instruct" && drawn_teacher(json(), "x").empty(),
+                "a student draws its teacher by the weights, the same one for the same revision (" +
+                std::to_string(first) + " of 400 for a weight of 4 to 1)");
+            json report = parse("{\"tokens\":10,\"seconds\":0,\"pauses\":0,\"epsilon\":0,\"storage\":\"ok\","
+                "\"teacher\":{\"state\":\"unavailable\",\"reason\":\"license\",\"dialogues\":64}}");
+            check(!throws([&] { open_signed(sign_envelope(make(session, "report", 2, report), student),
+                student.public_der()); }), "a report tells where the generation stands");
+            json uneven = report;
+            uneven["teacher"]["dialogues"] = 65;
+            json reasonless = report;
+            reasonless["teacher"].erase("reason");
+            json named = report;
+            named["teacher"]["model"] = "qwen3-8b-instruct";
+            json ready_reason = report;
+            ready_reason["teacher"]["state"] = "ready";
+            check(throws([&] { sign_envelope(make(session, "report", 3, uneven), student); }) &&
+                  throws([&] { sign_envelope(make(session, "report", 3, reasonless), student); }) &&
+                  throws([&] { sign_envelope(make(session, "report", 3, named), student); }) &&
+                  throws([&] { sign_envelope(make(session, "report", 3, ready_reason), student); }),
+                "a report gives a power of two of dialogues, the reason of an unavailable teacher alone, and no model");
+        }
     }
 
     void test_journal(const std::string& work)

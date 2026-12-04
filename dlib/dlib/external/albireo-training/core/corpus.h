@@ -78,6 +78,19 @@ namespace training
     bool open_corpus_document(const std::string& data_key, const std::string& session, const std::string& id,
         const std::string& sealed, std::string& text);
 
+    /*!
+        ensures
+            - seal_dialogue_batch() returns "ATG1", a random nonce and the AES-256-GCM seal of bytes, a batch
+              of the dialogues a student writes for its session (D25), under a key derived from the data key
+              of its corpus, with "ATG1\n" + session + "\n" + name as associated data, so that a batch opens
+              under its own name alone.
+            - open_dialogue_batch() returns false when sealed was not sealed so.
+    !*/
+    std::string seal_dialogue_batch(const std::string& data_key, const std::string& session,
+        const std::string& name, const std::string& bytes);
+    bool open_dialogue_batch(const std::string& data_key, const std::string& session, const std::string& name,
+        const std::string& sealed, std::string& bytes);
+
     struct document_entry
     {
         std::string path;

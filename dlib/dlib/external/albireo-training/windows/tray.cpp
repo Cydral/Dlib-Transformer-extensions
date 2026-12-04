@@ -980,6 +980,138 @@ namespace
                                 "Die Sprachen der Dialoge, durch Semikolon getrennt.",
                                 "Le lingue dei dialoghi, separate da un punto e virgola.",
                                 "Los idiomas de los di\xC3\xA1logos, separados por punto y coma."}},
+            // A distillation whose students write their dialogues (D25): the policy of a computer, the page of the
+            // master, the list of the pool and the page of the student.
+            {"teacher_generation", {"Writes the dialogues of its master",
+                "\xC3\x89" "crit les dialogues de son ma\xC3\xAEtre",
+                "Schreibt die Dialoge seines Meisters",
+                "Scrive i dialoghi del suo maestro",
+                "Escribe los di\xC3\xA1logos de su maestro"}},
+            {"teacher_generation_hint", {"With the generative models of its Albireo, for a distillation of its master.",
+                "Avec les mod\xC3\xA8les g\xC3\xA9n\xC3\xA9ratifs de son Albireo, pour une distillation de son "
+                "ma\xC3\xAEtre.",
+                "Mit den generativen Modellen seines Albireo, f\xC3\xBCr eine Destillation seines Meisters.",
+                "Con i modelli generativi del suo Albireo, per una distillazione del suo maestro.",
+                "Con los modelos generativos de su Albireo, para una destilaci\xC3\xB3n de su maestro."}},
+            {"refused_licenses", {"Licenses refused (text; ...)",
+                "Licences refus\xC3\xA9" "es (texte ; ...)",
+                "Abgelehnte Lizenzen (Text; ...)",
+                "Licenze rifiutate (testo; ...)",
+                "Licencias rechazadas (texto; ...)"}},
+            {"refused_licenses_hint", {"A model whose license holds one of these texts, or names none, writes nothing "
+                "here.",
+                "Un mod\xC3\xA8le dont la licence contient l'un de ces textes, ou qui n'en indique aucune, n'\xC3\xA9"
+                "crit rien ici.",
+                "Ein Modell, dessen Lizenz einen dieser Texte enth\xC3\xA4lt oder das keine angibt, schreibt hier "
+                "nichts.",
+                "Un modello la cui licenza contiene uno di questi testi, o che non ne indica alcuna, non scrive nulla "
+                "qui.",
+                "Un modelo cuya licencia contiene uno de estos textos, o que no indica ninguna, no escribe nada "
+                "aqu\xC3\xAD."}},
+            {"students_write", {"The students write the dialogues",
+                "Les \xC3\xA9l\xC3\xA8ves \xC3\xA9" "crivent les dialogues",
+                "Die Sch\xC3\xBCler schreiben die Dialoge",
+                "Gli studenti scrivono i dialoghi",
+                "Los alumnos escriben los di\xC3\xA1logos"}},
+            {"students_write_hint", {"Each student writes its own with its Albireo and the teachers listed; this "
+                "computer sends none.",
+                "Chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9" "crit les siens avec son Albireo et les enseignants "
+                "list\xC3\xA9s ; ce poste n'en envoie aucun.",
+                "Jeder Sch\xC3\xBCler schreibt seine eigenen mit seinem Albireo und den aufgef\xC3\xBChrten Lehrern; "
+                "dieser Computer sendet keine.",
+                "Ogni studente scrive i propri con il suo Albireo e gli insegnanti elencati; questo computer non ne "
+                "invia.",
+                "Cada alumno escribe los suyos con su Albireo y los profesores de la lista; este equipo no env\xC3\xAD"
+                "a ninguno."}},
+            {"teacher_rule", {"Teacher of each student",
+                "Enseignant de chaque \xC3\xA9l\xC3\xA8ve",
+                "Lehrer jedes Sch\xC3\xBClers",
+                "Insegnante di ogni studente",
+                "Profesor de cada alumno"}},
+            {"teacher_rule_hint", {"draw, by the weights of the teachers; assigned, chosen here for each student.",
+                "draw, selon les poids des enseignants ; assigned, choisi ici pour chaque \xC3\xA9l\xC3\xA8ve.",
+                "draw, nach den Gewichten der Lehrer; assigned, hier f\xC3\xBCr jeden Sch\xC3\xBCler gew\xC3\xA4hlt.",
+                "draw, secondo i pesi degli insegnanti; assigned, scelto qui per ogni studente.",
+                "draw, seg\xC3\xBAn los pesos de los profesores; assigned, elegido aqu\xC3\xAD para cada alumno."}},
+            {"teacher_assigned", {"Teacher to assign",
+                "Enseignant \xC3\xA0 affecter",
+                "Zuzuweisender Lehrer",
+                "Insegnante da assegnare",
+                "Profesor que asignar"}},
+            {"teacher_assigned_hint", {"For the student chosen in the list, among the teachers of the schema shown.",
+                "Pour l'\xC3\xA9l\xC3\xA8ve choisi dans la liste, parmi les enseignants du sch\xC3\xA9ma "
+                "affich\xC3\xA9.",
+                "F\xC3\xBCr den in der Liste gew\xC3\xA4hlten Sch\xC3\xBCler, unter den Lehrern des angezeigten "
+                "Schemas.",
+                "Per lo studente scelto nell'elenco, tra gli insegnanti dello schema mostrato.",
+                "Para el alumno elegido en la lista, entre los profesores del esquema mostrado."}},
+            {"assign_teacher", {"Assign the teacher", "Affecter l'enseignant", "Lehrer zuweisen",
+                "Assegna l'insegnante", "Asignar el profesor"}},
+            {"teacher_draw", {"draw", "tirage", "Ziehung", "sorteggio", "sorteo"}},
+            {"pick_teacher", {"Choose the teacher to assign.",
+                "Choisissez l'enseignant \xC3\xA0 affecter.",
+                "W\xC3\xA4hlen Sie den zuzuweisenden Lehrer.",
+                "Scegli l'insegnante da assegnare.",
+                "Elija el profesor que asignar."}},
+            {"say_pool_teacher", {"teacher {t}", "enseignant {t}", "Lehrer {t}", "insegnante {t}", "profesor {t}"}},
+            {"pool_teacher_generating", {"writing ({d})", "\xC3\xA9" "crit ({d})", "schreibt ({d})", "scrive ({d})",
+                "escribe ({d})"}},
+            {"pool_teacher_ready", {"ready ({d})", "pr\xC3\xAAt ({d})", "bereit ({d})", "pronto ({d})", "listo ({d})"}},
+            {"pool_teacher_unavailable", {"unavailable ({r})", "indisponible ({r})", "nicht verf\xC3\xBCgbar ({r})",
+                "non disponibile ({r})", "no disponible ({r})"}},
+            {"reason_albireo", {"Albireo does not answer", "Albireo ne r\xC3\xA9pond pas", "Albireo antwortet nicht",
+                "Albireo non risponde", "Albireo no responde"}},
+            {"reason_license", {"license refused here", "licence refus\xC3\xA9" "e ici", "Lizenz hier abgelehnt",
+                "licenza rifiutata qui", "licencia rechazada aqu\xC3\xAD"}},
+            {"reason_space", {"not enough room", "place insuffisante", "zu wenig Platz", "spazio insufficiente",
+                "espacio insuficiente"}},
+            {"reason_teacher", {"model unknown to Albireo", "mod\xC3\xA8le inconnu d'Albireo",
+                "Albireo unbekanntes Modell", "modello sconosciuto ad Albireo", "modelo desconocido para Albireo"}},
+            {"reason_policy", {"refused by the policy", "refus\xC3\xA9 par la politique",
+                "von der Richtlinie abgelehnt", "rifiutato dalla politica", "rechazado por la pol\xC3\xADtica"}},
+            {"reason_busy", {"Albireo busy", "Albireo occup\xC3\xA9", "Albireo besch\xC3\xA4" "ftigt",
+                "Albireo occupato", "Albireo ocupado"}},
+            {"reason_failed", {"the writing failed", "l'\xC3\xA9" "criture a \xC3\xA9" "chou\xC3\xA9",
+                "das Schreiben schlug fehl", "la scrittura non \xC3\xA8 riuscita", "la escritura fall\xC3\xB3"}},
+            {"say_master_teachers", {"Each student writes {d} dialogues with each of its teachers ({r}).",
+                "Chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9" "crit {d} dialogues avec chacun de ses enseignants ({r}).",
+                "Jeder Sch\xC3\xBCler schreibt {d} Dialoge mit jedem seiner Lehrer ({r}).",
+                "Ogni studente scrive {d} dialoghi con ciascuno dei suoi insegnanti ({r}).",
+                "Cada alumno escribe {d} di\xC3\xA1logos con cada uno de sus profesores ({r})."}},
+            {"rule_draw", {"drawn by their weights", "tir\xC3\xA9s selon leurs poids", "nach ihren Gewichten gezogen",
+                "estratti secondo i loro pesi", "sorteados seg\xC3\xBAn sus pesos"}},
+            {"rule_assigned", {"assigned here", "affect\xC3\xA9s ici", "hier zugewiesen", "assegnati qui",
+                "asignados aqu\xC3\xAD"}},
+            {"say_student_task", {"Its master asks {n} dialogues with each teacher, in {l}.",
+                "Son ma\xC3\xAEtre demande {n} dialogues avec chaque enseignant, en {l}.",
+                "Sein Meister verlangt {n} Dialoge mit jedem Lehrer, in {l}.",
+                "Il suo maestro chiede {n} dialoghi con ogni insegnante, in {l}.",
+                "Su maestro pide {n} di\xC3\xA1logos con cada profesor, en {l}."}},
+            {"say_student_teacher", {"Its teacher is {t}, of {p}, under the license {c}.",
+                "Son enseignant est {t}, de {p}, sous la licence {c}.",
+                "Sein Lehrer ist {t} von {p}, unter der Lizenz {c}.",
+                "Il suo insegnante \xC3\xA8 {t}, di {p}, con la licenza {c}.",
+                "Su profesor es {t}, de {p}, con la licencia {c}."}},
+            {"say_teacher_generating", {"It writes its dialogues, {d} so far.",
+                "Il \xC3\xA9" "crit ses dialogues, {d} pour l'instant.",
+                "Er schreibt seine Dialoge, bisher {d}.",
+                "Scrive i suoi dialoghi, {d} finora.",
+                "Escribe sus di\xC3\xA1logos, {d} por ahora."}},
+            {"say_teacher_ready", {"Its {d} dialogues are written.",
+                "Ses {d} dialogues sont \xC3\xA9" "crits.",
+                "Seine {d} Dialoge sind geschrieben.",
+                "I suoi {d} dialoghi sono scritti.",
+                "Sus {d} di\xC3\xA1logos est\xC3\xA1n escritos."}},
+            {"say_teacher_unavailable", {"It writes nothing for now ({r}).",
+                "Il n'\xC3\xA9" "crit rien pour l'instant ({r}).",
+                "Er schreibt vorerst nichts ({r}).",
+                "Per ora non scrive nulla ({r}).",
+                "Por ahora no escribe nada ({r})."}},
+            {"say_teacher_waiting", {"It waits for the teacher its master gives it.",
+                "Il attend l'enseignant que lui donne son ma\xC3\xAEtre.",
+                "Er wartet auf den Lehrer, den ihm sein Meister gibt.",
+                "Attende l'insegnante che gli d\xC3\xA0 il suo maestro.",
+                "Espera el profesor que le da su maestro."}},
             {"data_folder_hint", {"The documents the master shares out in parts; empty, the students learn on their "
                                   "own.", "Les documents que le ma\xC3\xAEtre r\xC3\xA9partit en parts ; vide, les "
                                   "\xC3\xA9l\xC3\xA8ves apprennent sur les leurs.",
@@ -1213,6 +1345,9 @@ namespace
         // What this computer gives of its documents, and how blurred its updates on them are, in words.
         {tab_data, "local_documents", "yes", row_kind::toggle, "group_protection"},
         {tab_data, "protection", "", row_kind::choice, "group_protection", "", ""},
+        // Whether this computer writes the dialogues of a distillation of its master, and the licenses it refuses.
+        {tab_data, "teacher_generation", "yes", row_kind::toggle, "group_distillation"},
+        {tab_data, "refused_licenses", "", row_kind::text, "group_distillation"},
         // The schema of the pool the page shows and acts on, or a new schema of the name given (D23).
         {tab_master, "schema", "", row_kind::choice, "group_session", "", ""},
         {tab_master, "schema_name", "", row_kind::text, "group_session"},
@@ -1238,6 +1373,11 @@ namespace
         {tab_master, "dialogues", "500", row_kind::number, "group_distillation", "unit_dialogues"},
         {tab_master, "languages", "fr;en", row_kind::text, "group_distillation"},
         {tab_master, "data_folder", "", row_kind::folder, "group_distillation", "", "", true},
+        // A distillation whose students write their dialogues (D25): the rule of their teachers, and the teacher
+        // assigned to the student chosen in the pool, which the schema shown lists.
+        {tab_master, "students_write", "no", row_kind::toggle, "group_distillation"},
+        {tab_master, "teacher_rule", "draw", row_kind::choice, "group_distillation", "", "draw;assigned"},
+        {tab_master, "teacher_assigned", "", row_kind::choice, "group_distillation", "", ""},
         {tab_settings, "relay_url", "https://cydral-technology.eu/api/training/v1/", row_kind::text,
             "group_relay"},
         {tab_settings, "grant", "", row_kind::text, "group_relay"},
@@ -1250,7 +1390,7 @@ namespace
     std::vector<action> actions = {
         {tab_data, "save_policy"},
         {tab_master, "create"}, {tab_master, "new_version"}, {tab_master, "destroy_schema"},
-        {tab_master, "assign"}, {tab_master, "accept"}, {tab_master, "exclude"},
+        {tab_master, "assign"}, {tab_master, "assign_teacher"}, {tab_master, "accept"}, {tab_master, "exclude"},
         {tab_master, "readmit"}, {tab_master, "pause"}, {tab_master, "resume"}, {tab_master, "show_key"},
         {tab_master, "dissolve"},
         {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "generate"},
@@ -1334,6 +1474,7 @@ namespace
 
     // The session of the pool the page of the master shows (below).
     const json& shown_master(const json& roles);
+    std::wstring teacher_words(const std::string& model);
 
     std::wstring tab_text(int tab, const json& s)
     {
@@ -1409,6 +1550,17 @@ namespace
                 if (m.contains("base_model"))
                     t += L"\r\n" + say("say_adapters", {{L"{k}", std::to_wstring(m["rank"].as_int(0))},
                         {L"{b}", widen(m["base_model"].as_string())}});
+                // The teachers of a distillation whose students write their dialogues, as the catalog of this Albireo
+                // names them.
+                if (m["teachers"].size() > 0)
+                {
+                    t += L"\r\n" + say("say_master_teachers", {{L"{d}",
+                        std::to_wstring(m["generation"]["dialogues"].as_int(0))}, {L"{r}",
+                        tr(m["teacher_rule"].as_string() == "assigned" ? "rule_assigned" : "rule_draw")}});
+                    long long k = 0;
+                    for (const json& teacher : m["teachers"].elements())
+                        t += L"\r\n   " + std::to_wstring(++k) + L". " + teacher_words(teacher["model"].as_string());
+                }
                 t += L"\r\n" + say("say_people", {{L"{m}", std::to_wstring(m["members"].as_int(0))},
                     {L"{p}", std::to_wstring(m["pending_count"].as_int(static_cast<long long>(m["pending"].size())))}});
                 // The last loss a round validated, which a round without one leaves to the rounds before.
@@ -1445,6 +1597,35 @@ namespace
                         t += say("say_joined", {{L"{t}", title}});
                     if (st.contains("base_model"))
                         t += L"\r\n" + say("say_student_adapters", {{L"{b}", widen(st["base_model"].as_string())}});
+                    // A distillation whose students write their dialogues: the task of the master, the teacher of this
+                    // computer as its own Albireo names it, and where the writing stands.
+                    if (st["teacher"].is_object())
+                    {
+                        const json& g = st["generation"];
+                        const json& te = st["teacher"];
+                        std::wstring languages;
+                        for (const json& l : g["languages"].elements())
+                            languages += (languages.empty() ? L"" : L", ") + widen(l.as_string());
+                        t += L"\r\n" + say("say_student_task", {{L"{n}", std::to_wstring(g["dialogues"].as_int(0))},
+                            {L"{l}", languages}});
+                        const std::string name = te["name"].as_string().empty() ? te["model"].as_string() :
+                            te["name"].as_string();
+                        if (!name.empty())
+                            t += L"\r\n" + say("say_student_teacher", {{L"{t}", widen(name)},
+                                {L"{p}", widen(te["publisher"].as_string().empty() ? std::string("-") :
+                                    te["publisher"].as_string())},
+                                {L"{c}", widen(te["license"].as_string().empty() ? std::string("-") :
+                                    te["license"].as_string())}});
+                        const std::string state = te["state"].as_string();
+                        const std::wstring count = std::to_wstring(te["dialogues"].as_int(0));
+                        if (state == "generating" || state == "ready")
+                            t += L"\r\n" + say(("say_teacher_" + state).c_str(), {{L"{d}", count}});
+                        else if (state == "unavailable")
+                            t += L"\r\n" + say("say_teacher_unavailable", {{L"{r}",
+                                tr(("reason_" + te["reason"].as_string()).c_str())}});
+                        else
+                            t += L"\r\n" + tr("say_teacher_waiting");
+                    }
                     if (!st["last_error"].as_string().empty() && st["accepted"].as_bool(false))
                         t += L"\r\n" + say("say_trouble", {{L"{e}", widen(st["last_error"].as_string())}});
                     t += L"\r\n";
@@ -1731,6 +1912,20 @@ namespace
             if (!c.session.empty())
                 line += L"   " + widen(schema["schema"].as_string()) + L" " +
                     say("schema_version", {{L"{n}", std::to_wstring(schema["version"].as_int(1))}});
+            // In a distillation whose students write their dialogues: its teacher, and where its writing stands.
+            if (who.contains("teacher"))
+            {
+                const long long rank = who["teacher"].as_int(-1);
+                line += L"   " + say("say_pool_teacher", {{L"{t}", rank < 0 ? tr("teacher_draw") :
+                    std::to_wstring(rank + 1)}});
+                const std::string state = who["teacher_state"].as_string();
+                const std::wstring count = std::to_wstring(who["teacher_dialogues"].as_int(0));
+                if (state == "generating" || state == "ready")
+                    line += L" " + say(("pool_teacher_" + state).c_str(), {{L"{d}", count}});
+                else if (state == "unavailable")
+                    line += L" " + say("pool_teacher_unavailable", {{L"{r}",
+                        tr(("reason_" + who["teacher_reason"].as_string()).c_str())}});
+            }
             lines.push_back(line);
             list.push_back(c);
         };
@@ -1799,6 +1994,60 @@ namespace
         return nullptr;
     }
 
+    // The name a teacher has in the catalog of the Albireo of this computer, with its publisher and its license, or
+    // its identifier when the catalog does not list it.
+    std::wstring teacher_words(const std::string& model)
+    {
+        for (const json& m : last_status["albireo_models"].elements())
+            if (m["id"].as_string() == model)
+            {
+                std::wstring w = widen(m["name"].as_string().empty() ? model : m["name"].as_string());
+                if (!m["publisher"].as_string().empty())
+                    w += L", " + widen(m["publisher"].as_string());
+                if (!m["license"].as_string().empty())
+                    w += L", " + widen(m["license"].as_string());
+                return w;
+            }
+        return widen(model);
+    }
+
+    /*
+        The teachers of the schema shown, for the assignment of the student chosen in the pool: the draw first, then
+        each teacher of the list by its rank and its name. A list is written again only when the teachers change.
+    */
+    void fill_teachers(const json& roles)
+    {
+        std::vector<std::wstring> lines = {tr("teacher_draw")};
+        const json& m = shown_master(roles);
+        long long k = 0;
+        for (const json& t : m["teachers"].elements())
+            lines.push_back(std::to_wstring(++k) + L". " + teacher_words(t["model"].as_string()));
+        std::wstring listed;
+        for (const std::wstring& line : lines)
+            listed += line + L"\n";
+        for (field& f : fields)
+        {
+            if (std::string(f.label) != "teacher_assigned" || !f.edit || listed == f.filled)
+                continue;
+            SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
+            for (const std::wstring& line : lines)
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+            f.filled = listed;
+        }
+    }
+
+    // The rank of the teacher chosen for the assignment, -1 for the draw, -2 for none chosen.
+    long long chosen_teacher()
+    {
+        for (const field& f : fields)
+            if (std::string(f.label) == "teacher_assigned" && f.edit)
+            {
+                const LRESULT at = SendMessageW(f.edit, CB_GETCURSEL, 0, 0);
+                return at < 0 ? -2 : static_cast<long long>(at) - 1;
+            }
+        return -2;
+    }
+
     // The name and the participation of this computer, written again only when the service changes them.
     std::string computer_read;
 
@@ -1845,6 +2094,8 @@ namespace
         set_field("pseudonymize", p["pseudonymize"].as_bool(true) ? L"yes" : L"no");
         set_field("import_pseudonymize", p["import_pseudonymize"].as_bool(true) ? L"yes" : L"no");
         set_field("local_documents", p["local_documents"].as_bool(true) ? L"yes" : L"no");
+        set_field("teacher_generation", p["teacher_generation"].as_bool(true) ? L"yes" : L"no");
+        set_field("refused_licenses", joined(p["refused_licenses"]));
         for (field& f : fields)
             if (std::string(f.label) == "protection" && f.edit)
                 show_protection(f.edit, p["noise_floor"].as_double(0), p["max_epsilon"].as_double(0));
@@ -1885,6 +2136,7 @@ namespace
         fill_schemas(s["roles"]);
         fill_pool(s["roles"]);
         fill_models(s["albireo_models"]);
+        fill_teachers(s["roles"]);
         const json& computer = s["roles"]["role"]["computer"];
         if (computer.is_object() && computer.dump() != computer_read)
         {
@@ -1997,6 +2249,29 @@ namespace
             start = end + 1;
         }
         return items;
+    }
+
+    // The teachers of the field, as model or model:weight separated by semicolons; false for a weight out of its form.
+    bool typed_teachers(json& teachers)
+    {
+        teachers = json::array();
+        for (const std::wstring& item : typed_list(field_text("teachers")))
+        {
+            json teacher = json::object();
+            const size_t colon = item.rfind(L':');
+            teacher["model"] = narrow(item.substr(0, colon));
+            if (colon != std::wstring::npos)
+            {
+                const std::wstring w = item.substr(colon + 1);
+                wchar_t* end = nullptr;
+                const double weight = std::wcstod(w.c_str(), &end);
+                if (w.empty() || !end || *end != L'\0' || !(weight > 0))
+                    return false;
+                teacher["weight"] = weight;
+            }
+            teachers.push_back(teacher);
+        }
+        return true;
     }
 
     // A choice typed in a field: its text without spaces around, in lower case.
@@ -2147,6 +2422,14 @@ namespace
                 return;
             }
             p["local_documents"] = local_documents == 1;
+            int teacher_generation = 1;
+            if (!answer(field_text("teacher_generation"), teacher_generation))
+            {
+                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
+            p["teacher_generation"] = teacher_generation == 1;
+            p["refused_licenses"] = list(field_text("refused_licenses"));
             // A level chosen anew sets its floor and its bound; the elevated copy keeps those of the policy otherwise.
             for (const field& f : fields)
                 if (std::string(f.label) == "protection" && f.edit)
@@ -2223,6 +2506,38 @@ namespace
             m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
             m["secure_aggregation"] = field_text("secure_aggregation") == L"yes";
             m["inner_steps"] = 20;
+            // A distillation whose students write their dialogues with the teachers of the page, each student writing
+            // as many with each teacher it receives, in the languages of the page.
+            if (objective == "distillation" && field_text("students_write") == L"yes")
+            {
+                json teachers;
+                const std::string rule = typed_choice("teacher_rule");
+                if (!typed_teachers(teachers) || (rule != "draw" && rule != "assigned"))
+                {
+                    MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return;
+                }
+                if (teachers.size() == 0)
+                {
+                    MessageBoxW(window, tr("no_teacher").c_str(), L"Albireo-Training", MB_ICONERROR);
+                    return;
+                }
+                json generation = json::object(), languages = json::array();
+                generation["dialogues"] = std::max<long long>(10, std::min<long long>(100000,
+                    field_number("dialogues", 500)));
+                for (std::wstring language : typed_list(field_text("languages")))
+                {
+                    for (wchar_t& c : language) c = static_cast<wchar_t>(std::towlower(c));
+                    languages.push_back(narrow(language));
+                }
+                if (languages.size() > 0)
+                    generation["languages"] = languages;
+                generation["max_answer_tokens"] = architecture == "cygnus-m" ? 640 : architecture == "cygnus-test" ?
+                    64 : 192;
+                m["teachers"] = teachers;
+                m["teacher_rule"] = rule;
+                m["generation"] = generation;
+            }
             q["type"] = label == "create" ? "master_create" : "master_version";
             if (label == "new_version")
             {
@@ -2284,6 +2599,26 @@ namespace
             }
             requests.push_back(q);
         }
+        else if (label == "assign_teacher")
+        {
+            // The member chosen in the list, of the schema shown, and the teacher chosen among those of that schema.
+            const pool_choice* c = chosen_student();
+            const long long rank = chosen_teacher();
+            if (!c || c->key.empty() || (c->state != "assigned" && c->state != "joining"))
+            {
+                MessageBoxW(window, tr("pick_student").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+                return;
+            }
+            if (rank < -1)
+            {
+                MessageBoxW(window, tr("pick_teacher").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+                return;
+            }
+            q["type"] = "master_teacher";
+            q["key"] = c->key;
+            q["rank"] = rank;
+            requests.push_back(q);
+        }
         else if (label == "pause" || label == "resume")
         {
             q["type"] = label == "pause" ? "master_pause" : "master_resume";
@@ -2322,25 +2657,11 @@ namespace
         {
             // The teachers as model or model:weight, separated by semicolons; the length of the answers and of the
             // passages after the window of the architecture.
-            json teachers = json::array();
-            for (const std::wstring& item : typed_list(field_text("teachers")))
+            json teachers;
+            if (!typed_teachers(teachers))
             {
-                json teacher = json::object();
-                const size_t colon = item.rfind(L':');
-                teacher["model"] = narrow(item.substr(0, colon));
-                if (colon != std::wstring::npos)
-                {
-                    const std::wstring w = item.substr(colon + 1);
-                    wchar_t* end = nullptr;
-                    const double weight = std::wcstod(w.c_str(), &end);
-                    if (w.empty() || !end || *end != L'\0' || !(weight > 0))
-                    {
-                        MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
-                        return;
-                    }
-                    teacher["weight"] = weight;
-                }
-                teachers.push_back(teacher);
+                MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
             }
             const std::string architecture = typed_choice("architecture");
             if (teachers.size() == 0)
@@ -4307,6 +4628,7 @@ namespace
             {"master_resume", {"resume", {"session"}}}, {"master_become", {"lead", {}}},
             {"master_version", {"new_version", {"session", "master"}}},
             {"master_assign", {"assign", {"identity", "session"}}}, {"master_destroy", {"destroy_schema", {"session"}}},
+            {"master_teacher", {"assign_teacher", {"key", "rank"}}},
             {"master_pin", {"follow", {"fingerprint"}}}, {"student_computer", {"save_computer", {"name", "available"}}},
             {"update_apply", {"apply_update", {"version"}}}, {"master_key", {"show_key", {}}},
             {"master_dissolve", {"dissolve", {"session"}}}, {"master_export", {"export", {"folder", "session"}}},
@@ -4376,7 +4698,7 @@ namespace
         {
             const std::string type = q["type"].as_string();
             if (listing.is_null() && (type == "master_accept" || type == "master_exclude" || type == "master_readmit" ||
-                    type == "master_assign" || q.contains("session")))
+                    type == "master_assign" || type == "master_teacher" || q.contains("session")))
             {
                 json status = json::object();
                 status["type"] = "status";
@@ -4443,7 +4765,7 @@ namespace
             else if (type == "master_pin")
                 shown_values["master_fingerprint"] = q["fingerprint"].as_string();
             else if (type == "master_accept" || type == "master_exclude" || type == "master_readmit" ||
-                     type == "master_assign")
+                     type == "master_assign" || type == "master_teacher")
             {
                 const json* who = listed(q);
                 if (who == nullptr)
@@ -4455,6 +4777,10 @@ namespace
                 shown_values["identity"] = (*who)["identity"].as_string();
                 if (type != "master_readmit" && type != "master_assign")
                     shown_values["key"] = q["key"].as_string();
+                // The teacher by its rank in the list of the schema of the member, from 1, or the draw.
+                if (type == "master_teacher")
+                    shown_values["teacher"] = q["rank"].as_int(-1) < 0 ? narrow(tr("teacher_draw")) :
+                        std::to_string(q["rank"].as_int(0) + 1);
             }
             // The schema a request acts on, which the service has to list, beside what the request shows besides.
             if (q.contains("session"))

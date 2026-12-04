@@ -11,6 +11,7 @@
 
 #include "compute.h"
 #include "corpus.h"
+#include "distillation.h"
 #include "journal.h"
 #include "policy.h"
 #include "workspace.h"
@@ -43,9 +44,11 @@ namespace training
                 that the purge of the session follows; wait_idle() returns once no inventory holds
                 the lock. For a session that brings the data of its master (policy().master_data),
                 the computer gives no document: update() reads nothing, and feed() gives the share
-                set_master_data() received, transient until it comes. An architecture of more than
-                256 tokens takes the tokenizer of the session that set_tokenizer() received, the
-                feed transient until it comes.
+                set_master_data() received, transient until it comes. For a session whose students
+                write their dialogues (policy().generated), update() reads nothing either, and feed()
+                gives the dialogues of dialogues(). An architecture of more than 256 tokens takes the
+                tokenizer of the session that set_tokenizer() received, the feed transient until it
+                comes.
         !*/
     public:
         // secret: 32 bytes of the computer; rules: the rules the description of the session gives.
@@ -70,6 +73,19 @@ namespace training
         // state; the revision grows.
         void set_tokenizer(std::shared_ptr<const std::string> serialized);
 
+        /*
+            A distillation whose students write their dialogues (policy().generated): the store of the dialogues
+            this computer writes for the session, in the folder "dialogues" of the area of the session, each batch
+            sealed by the data key of the corpus under its name (seal_dialogue_batch()), which the purge of the
+            session erases; nullptr for another session. feed() gives the worker the dialogues written beforehand
+            and those written, transient until a batch is written; dialogues_changed() makes the revision grow,
+            which feeds the worker again.
+        */
+        dialogue_store* dialogues() { return dialogues_.get(); }
+        void dialogues_changed() { ++revision_; }
+        // The tag of the batches of a teacher in dialogues(), under a key of this corpus (teacher_tag()).
+        std::string teacher_tag(const std::string& model) const;
+
         void cancel() { cancelled_ = true; }
         bool cancelled() const { return cancelled_; }
         void wait_idle() { std::lock_guard<std::mutex> lock(m_); }
@@ -91,6 +107,8 @@ namespace training
         std::atomic<unsigned long> revision_{0};
         std::shared_ptr<const std::vector<std::string>> master_data_;   // under m_
         std::shared_ptr<const std::string> tokenizer_;                   // under m_
+        std::unique_ptr<dialogue_store> dialogues_;
+        std::string tag_key_;
     };
 }
 }

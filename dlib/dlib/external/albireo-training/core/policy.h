@@ -54,6 +54,11 @@ namespace training
         bool pseudonymize = false;                // requires the pseudonymization of every text
         // The students train on the shares of the documents of the master, and read none of their own.
         bool master_data = false;
+        /*
+            The students train on the dialogues that the generative models of their own Albireo write with the
+            teachers the master lists (D25), and read none of their documents; never with master_data.
+        */
+        bool generated = false;
         privacy_rules privacy;
 
         // Throws schema_error on any member outside the schema or value outside its bounds.
@@ -96,10 +101,22 @@ namespace training
         double noise_floor = 0;                        // the least noise multiplier
         double max_epsilon = 0;                        // the largest budget, 0 for no bound
         double delta = 1e-6;
+        /*
+            Whether the computer writes, with the generative models of its Albireo, the dialogues of a
+            distillation whose teachers its master lists (D25), and the licenses of the models it never
+            downloads for that: a model whose license, as the catalog of Albireo gives it, holds one of these
+            texts, case ignored, is refused. 16 texts of 64 bytes at most.
+        */
+        bool teacher_generation = true;
+        std::vector<std::string> refused_licenses;
 
         static local_policy from_json(const json& value, const std::string& path = "policy");
         json to_json() const;
     };
+
+    // The text of policy.refused_licenses that license holds, the letters of ASCII compared in small letters; empty
+    // when the policy refuses none of it.
+    std::string refused_license(const local_policy& policy, const std::string& license);
 
     /*
         The protection of the documents of a computer in four words, as the window offers it: none, a
@@ -123,6 +140,7 @@ namespace training
     {
         bool local_documents = true;           // false: the computer gives the session none of its documents
         bool master_data = false;              // the session brings the data of its master (master_rules)
+        bool generated = false;                // the computer writes the dialogues of the session (master_rules)
         std::vector<std::string> families;
         std::vector<std::string> languages;    // empty: any language
         std::vector<std::string> included_folders, excluded_folders, excluded_extensions;
@@ -151,7 +169,8 @@ namespace training
               of the master, the stricter of the two pseudonymizations, the larger noise, the
               smaller budget and the smaller delta.
             - A master gets no local document unless the local policy allows it
-              (local_documents), and a session that brings the data of its master gets none.
+              (local_documents), and a session that brings the data of its master, or whose
+              students write their dialogues with its teachers (generated), gets none.
     !*/
     effective_policy intersect(const local_policy& local, const master_rules& rules);
 

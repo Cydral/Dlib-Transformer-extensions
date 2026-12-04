@@ -41,6 +41,23 @@ namespace training
     enum class sender_role { master, student };
     bool known_message_type(const std::string& type, sender_role& role);
 
+    // The languages of the dialogues of a distillation: en, fr, de, es, it (distillation_languages(), distillation.h).
+    const std::vector<std::string>& dialogue_languages();
+
+    // The reasons a student gives for a teacher it cannot use (D25), in the report it sends its master.
+    const std::vector<std::string>& teacher_unavailable_reasons();
+
+    /*!
+        requires
+            - body is the body of a "teacher" message as the wire checked it, or null.
+        ensures
+            - Returns the model of the teacher a student writes its dialogues with: the only one the body
+              lists, or one drawn by the weights from the SHA-256 of key_id and the revision of the body, so
+              that a student never chooses its teacher and draws the same one again for the same revision.
+            - Returns an empty string for a null body.
+    !*/
+    std::string drawn_teacher(const json& body, const std::string& key_id);
+
     struct envelope
     {
         std::string session;      // 32 hexadecimal digits

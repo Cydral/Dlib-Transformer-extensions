@@ -202,7 +202,8 @@ target_compile_options(albireo-sign PRIVATE ${TRAINING_WARNINGS})
 
 # The relay of the website as the engines reach it, through the downloads of Albireo.
 add_library(training_net STATIC core/http_relay.cpp core/pseudonymize.cpp core/checkpoint_store.cpp
-   core/student_corpus.cpp core/training_host.cpp ${TRAINING_ALBIREO_DIR}/host/http_fetch.cpp
+   core/student_corpus.cpp core/student_generation.cpp core/training_host.cpp
+   ${TRAINING_ALBIREO_DIR}/host/http_fetch.cpp
    ${TRAINING_ALBIREO_DIR}/host/pseudonyms.cpp ${TRAINING_ALBIREO_DIR}/host/certificates.cpp)
 target_link_libraries(training_net PUBLIC training_round training_collect dlib::httplib)
 if (WIN32)
@@ -224,7 +225,7 @@ if (WIN32)
    add_library(training_windows STATIC windows/confine.cpp windows/sensors.cpp)
    target_link_libraries(training_windows PUBLIC training_core fwpuclnt wtsapi32 userenv pdh ole32 advapi32)
    target_compile_options(training_windows PRIVATE ${TRAINING_WARNINGS})
-   add_executable(albireo-training-service host/service.cpp host/updater.cpp
+   add_executable(albireo-training-service host/service.cpp host/updater.cpp host/albireo_request.cpp
       ${TRAINING_ALBIREO_DIR}/windows/service_client.cpp)
    target_link_libraries(albireo-training-service PRIVATE training_net training_programs training_windows
       dlib::httplib crypt32)

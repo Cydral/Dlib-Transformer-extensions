@@ -2,6 +2,7 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "training_host.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -60,6 +61,45 @@ namespace training
             if (a.alternate)
                 o["alternate"] = true;
             return o;
+        }
+
+        // The generation a student reads from the description of the session, as the wire checked it.
+        distillation_settings generation_settings(const json& d)
+        {
+            distillation_settings g;
+            g.dialogues = d["dialogues"].as_int(g.dialogues);
+            g.languages.clear();
+            for (const json& l : d["languages"].elements())
+                g.languages.push_back(l.as_string());
+            if (g.languages.empty())
+                throw schema_error("the description of the distillation gives no language");
+            g.max_answer_tokens = d["max_answer_tokens"].as_int(g.max_answer_tokens);
+            g.temperature = d["temperature"].as_double(g.temperature);
+            return g;
+        }
+
+        // What the description of a distillation whose students write their dialogues gives of their generation.
+        json generation_json(const distillation_settings& g)
+        {
+            json o = json::object();
+            o["dialogues"] = g.dialogues;
+            json languages = json::array();
+            for (const std::string& l : g.languages)
+                languages.push_back(l);
+            o["languages"] = languages;
+            o["max_answer_tokens"] = g.max_answer_tokens;
+            o["temperature"] = g.temperature;
+            return o;
+        }
+
+        /*
+            The room the checkpoints of a subscription take at most in the workspace: its parts, the state, the
+            direction and the update of four bytes a parameter, twice while a checkpoint replaces the former,
+            and 64 MiB beside them.
+        */
+        long long checkpoint_reserve(size_t parameters)
+        {
+            return 32LL * static_cast<long long>(parameters) + (64LL << 20);
         }
 
         // The layout of a plan of adapters, as its description gives it: the rows and the columns of each block.
@@ -260,7 +300,42 @@ namespace training
         r.secure_aggregation = o.boolean("secure_aggregation", r.secure_aggregation);
         r.secure_noise_limit = o.number("secure_noise_limit", 0, 100, r.secure_noise_limit);
         r.schema = o.text("schema", 120, r.schema);
+        // The teachers of a distillation whose students write their dialogues (D25), their rule and what each
+        // student writes with each of them.
+        if (o.has("teachers"))
+        {
+            const json& teachers = o.array("teachers", 8);
+            if (teachers.size() == 0)
+                throw schema_error("master.teachers: one to eight teachers are expected");
+            for (size_t i = 0; i < teachers.size(); ++i)
+            {
+                strict_object t(teachers[i], "master.teachers[" + std::to_string(i) + "]", 2);
+                teacher_entry e;
+                e.model = t.token("model", 128, "-_.");
+                e.weight = t.number("weight", 0.01, 100, 1);
+                t.done();
+                if (e.model.empty() || e.model[0] == '-' || e.model[0] == '_' || e.model[0] == '.')
+                    throw schema_error("master.teachers: the identifier of a model of Albireo is expected");
+                for (const teacher_entry& other : r.teachers)
+                    if (other.model == e.model)
+                        throw schema_error("master.teachers: a model of Albireo given once each is expected");
+                r.teachers.push_back(e);
+            }
+        }
+        if (o.has("teacher_rule"))
+            r.teacher_rule = o.choice("teacher_rule", {"draw", "assigned"});
+        if (o.has("generation"))
+        {
+            r.generation = distillation_settings::from_json(o.raw("generation"));
+            if (r.generation.dialogues < 10 || r.generation.dialogues > 100000)
+                throw schema_error("master.generation.dialogues: from 10 to 100000 dialogues a student and a teacher "
+                    "are expected");
+        }
         o.done();
+        if ((o.has("teacher_rule") || o.has("generation")) && r.teachers.empty())
+            throw schema_error("master.teachers: the rule and the generation of the students go with their teachers");
+        if (!r.teachers.empty() && r.objective != "distillation")
+            throw schema_error("master.teachers: the teachers of the students serve a distillation");
         return r;
     }
 
@@ -647,6 +722,7 @@ namespace training
     {
         std::vector<std::unique_ptr<master_runner>> masters_stopping;
         std::unique_ptr<student_runner> student;
+        std::unique_ptr<student_generation> generation;
         std::shared_ptr<student_corpus> corpus;
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
@@ -655,10 +731,15 @@ namespace training
                 if (entry.second->runner)
                     masters_stopping.push_back(std::move(entry.second->runner));
             student.swap(student_runner_);
+            generation.swap(generation_);
             corpus = corpus_;
         }
-        // An inventory under way ends at its next document, and a feed with it: a host started later makes a corpus
-        // of its own. The runners stop outside the lock: a request of the window does not wait for their threads.
+        // The generation ends at its next question, its teacher given back; an inventory under way ends at its next
+        // document, and a feed with it: a host started later makes a corpus of its own. The runners stop outside the
+        // lock: a request of the window does not wait for their threads.
+        if (generation)
+            generation->stop();
+        generation.reset();
         if (corpus)
             corpus->cancel();
         for (std::unique_ptr<master_runner>& master : masters_stopping)
@@ -847,6 +928,8 @@ namespace training
             schema["version"] = m["version"].as_int(1);
             schema["lineage"] = m["lineage"].str(session);
             d.schema = schema;
+            if (m.contains("distillation"))
+                d.distillation = m["distillation"];
             description = s.pending->description(d);
             lookup = keys.lookup_id;
             join_key = keys.join_key;
@@ -1430,7 +1513,12 @@ namespace training
             says it gives. An infrastructure has one master, which every student pinned, so nothing of
             the session decides that any more.
         */
-        const bool generated = req.objective == "distillation";
+        // A distillation brings the dialogues the generation of this computer wrote, or has its students write theirs
+        // with the teachers it lists (D25), and then brings no data.
+        const bool at_students = req.objective == "distillation" && !req.teachers.empty();
+        const bool generated = req.objective == "distillation" && !at_students;
+        if (!req.teachers.empty() && !at_students)
+            throw std::runtime_error("the teachers of the students serve a distillation");
         // A session of adapters fine-tunes a model of Albireo from that model as its container holds it.
         const bool low_rank = !req.base_model.empty();
         const struct architecture* arch = low_rank ? nullptr : find_architecture(req.architecture);
@@ -1545,7 +1633,9 @@ namespace training
         std::vector<std::vector<std::string>> shares;
         std::string tokenizer;
         long long data_bytes = 0;
-        if (!req.data_folder.empty() || generated || needs_tokenizer)
+        // A distillation of the students reads the data of this computer for the tokenizer of the session alone.
+        const bool trains_tokenizer = needs_tokenizer && !from_tokenizer && taken_tokenizer.empty();
+        if ((!req.data_folder.empty() && (!at_students || trains_tokenizer)) || generated || needs_tokenizer)
         {
             session_settings checked;
             checked.inner_steps = req.inner_steps;
@@ -1561,13 +1651,34 @@ namespace training
                         " sessions, as many as the relay opens for it: purge one first");
             }
             std::vector<std::string> documents, common;
-            if (!req.data_folder.empty())
+            if (!req.data_folder.empty() && (!at_students || trains_tokenizer))
             {
                 if (!services_.master_documents)
                     throw std::runtime_error("the data of a master is not available on this computer");
                 documents = services_.master_documents(req.data_folder);
                 if (documents.empty())
                     throw std::runtime_error("the folder of the data of the master gives no document");
+            }
+            if (at_students && trains_tokenizer)
+            {
+                /*
+                    The tokenizer of the session learns on texts of the kind its students write: the dialogues the
+                    generation of this computer wrote, when it wrote any, and those written beforehand of the
+                    languages of the session, beside the documents of the folder; none reaches the students.
+                */
+                if (services_.generated_documents)
+                {
+                    std::vector<std::string> dialogues = services_.generated_documents();
+                    documents.insert(documents.end(), std::make_move_iterator(dialogues.begin()),
+                        std::make_move_iterator(dialogues.end()));
+                }
+                for (const std::string& language : req.generation.languages)
+                    for (const canonical_dialogue& d : canonical_dialogues(language))
+                        common.push_back(encode_dialogue({{"question", d.question}, {"answer", d.answer}}));
+                if (documents.empty())
+                    throw std::runtime_error("the architecture " + req.architecture + " learns with the tokenizer of "
+                        "the session, which its master trains on texts of this computer: generate dialogues here "
+                        "first, or choose the folder of its data");
             }
             if (generated)
             {
@@ -1599,7 +1710,7 @@ namespace training
                         "distillation on dialogues");
                 tokenizer = train_session_tokenizer(common, documents, arch->vocabulary);
             }
-            if (!documents.empty())
+            if (!documents.empty() && !at_students)
                 shares = split_documents(std::move(documents),
                     static_cast<size_t>(req.data_shares > 0 ? req.data_shares : req.min_students));
             // The dialogues written beforehand go in every share, so that each student learns the identity and the
@@ -1683,9 +1794,9 @@ namespace training
             */
             if (req.secure_aggregation)
             {
-                if (!shares.empty() || generated)
+                if (!shares.empty() || generated || at_students)
                     throw std::runtime_error("the secure aggregation applies to a session on the documents of its "
-                        "students, not on the data of its master");
+                        "students, not on the data of its master nor on dialogues");
                 if (req.min_students < 3)
                     throw std::runtime_error("the secure aggregation needs three students a round at least");
                 settings.secure_aggregation = true;
@@ -1718,6 +1829,10 @@ namespace training
                 engine->set_data(std::move(shares));
             if (!tokenizer.empty())
                 engine->set_tokenizer(std::move(tokenizer));
+            // The teachers reach the members sealed for each, kept in the checkpoint of the engine alone.
+            if (at_students)
+                engine->set_teachers(req.teacher_rule, req.teachers);
+            const json distillation = at_students ? generation_json(req.generation) : json();
             // What the description names of the container, and the plan of its adapters with the layout it gives.
             json named = json::object(), plan = json::object();
             if (low_rank)
@@ -1742,6 +1857,7 @@ namespace training
                     d.adapters = plan;
                 }
                 d.schema = schema;
+                d.distillation = distillation;
                 engine->description(d);
             }
             // The keys reach the disk first, then the record of the host, then the relay.
@@ -1767,6 +1883,8 @@ namespace training
                 m["base_path"] = base_path;
             }
             m["objective"] = req.objective;
+            if (at_students)
+                m["distillation"] = distillation;
             m["created"] = false;
             m["grant"] = req.grant;
             m["rounds"] = req.rounds;
@@ -1898,6 +2016,29 @@ namespace training
         else
             event("master: key " + key_id + " excluded");
         runner.exclude(key_id);
+    }
+
+    void training_host::assign_teacher(const std::string& key_id, long long rank)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        const std::string session = session_of_key(slots_, key_id);
+        if (session.empty())
+            throw std::runtime_error("no session of this master holds that key");
+        master_runner& runner = *slot(session).runner;
+        const master_runner::status st = runner.snapshot();
+        if (st.teacher_rule != "assigned")
+            throw std::runtime_error("the teachers of this session are drawn by its students: its master assigns none");
+        if (rank < -1 || rank >= static_cast<long long>(st.teachers.size()))
+            throw std::runtime_error("the session lists " + std::to_string(st.teachers.size()) + " teachers");
+        bool member = false;
+        for (const master_engine::member_state& m : st.pool)
+            member = member || m.key_id == key_id;
+        if (!member)
+            throw std::runtime_error("the teacher goes to a member of the session, or a computer about to enter");
+        runner.assign_teacher(key_id, rank);
+        event("master: the member " + key_id.substr(0, 8) + " receives " + (rank < 0 ? std::string("the draw of its "
+            "teachers") : "the teacher " + std::to_string(rank + 1) + " of its session"));
     }
 
     void training_host::readmit(const std::string& identity)
@@ -2400,6 +2541,17 @@ namespace training
             const json& record = record_;
             ss.prior_spending = base64_decode(record["spent"][s["lineage"].str(session)]["accountant"].as_string());
         }
+        if (effective.generated)
+        {
+            /*
+                The dialogues this computer writes with the teachers of its master (D25), on questions of the
+                component alone, which tell nothing of the computer: the updates go without noise, with their losses
+                and their curvature, as on the data of a master. The engine subscribes on the layout of the
+                architecture before a dialogue is written.
+            */
+            ss.privacy.local_data = false;
+            ss.layout = layout_of(s["architecture"].as_string());
+        }
         if (effective.master_data)
         {
             // The share of the data of the master, which the master already holds: the updates go without noise,
@@ -2444,8 +2596,9 @@ namespace training
         const std::shared_ptr<checked_container> checked = std::make_shared<checked_container>();
         checked->written = s["base_written"].as_int(-1);
         std::function<void(worker_client&)> give;
-        // The hook of the tests feeds the documents of the computer; the share of a master goes through the corpus.
-        if (feed && !effective.master_data)
+        // The hook of the tests feeds the documents of the computer; the share of a master and the dialogues of the
+        // computer go through the corpus.
+        if (feed && !effective.master_data && !effective.generated)
             give = [feed, session](worker_client& client) { feed(client, session); };
         else
             give = [corpus, architecture, container, named, checked](worker_client& client) {
@@ -2509,11 +2662,46 @@ namespace training
         }
         if (s.contains("leaving"))
             runner->leave(s["leaving"].as_string());
+        // The generation of the dialogues, which follows the teacher the engine gives (follow_generation()).
+        std::unique_ptr<student_generation> generation;
+        if (effective.generated)
+        {
+            /*
+                The dialogues take the room of the workspace beyond what the checkpoints of the subscription need:
+                32 bytes a parameter, which hold its parts twice while a new checkpoint replaces the former, and
+                64 MiB, less what its parts hold already. The join checked the same sum.
+            */
+            const long long reserve = checkpoint_reserve(ss.layout.size());
+            workspace* ws = services_.ws;
+            journal* j = services_.j;
+            const std::string parts = "models/" + session + "/";
+            std::function<long long()> room;
+            if (ws && j)
+                room = [ws, j, session, parts, reserve] {
+                    long long held = 0;
+                    for (const file_entry& f : j->files(session))
+                        if (f.path.compare(0, parts.size(), parts) == 0)
+                            held += std::max(f.planned, f.size);
+                    return ws->budget() - ws->used() - std::max(0LL, reserve - held);
+                };
+            // The policy the subscription joined with, which it keeps for its life.
+            generation.reset(new student_generation(services_.teachers, corpus, session,
+                generation_settings(s["description"]["distillation"]), [local] { return local; },
+                // From the thread of the generation: the list of the events is read by the window under the lock.
+                [this](const std::string& text) {
+                    std::lock_guard<std::recursive_mutex> lock(m_);
+                    event(text);
+                },
+                services_.clock, room));
+        }
         corpus_ = corpus;
         corpus_at_ = s["corpus_at"].as_int(0);
         student_store_ = std::move(store);
         student_runner_ = std::move(runner);
         student_runner_->start();
+        generation_ = std::move(generation);
+        if (generation_)
+            generation_->start();
         event(std::string("student: session ") + session + (resumed ? " resumed from its checkpoint" : " joined"));
     }
 
@@ -2569,7 +2757,8 @@ namespace training
         if (own_accord && record["left_schemas"].contains(lineage))
             return "the administrator of this computer left the schema of this session: it joins it again on request "
                 "only";
-        if (e.master_data || e.privacy.max_epsilon <= 0)
+        // Neither the data of a master nor the dialogues of its teachers spend a budget on the documents here.
+        if (e.master_data || e.generated || e.privacy.max_epsilon <= 0)
             return std::string();
         const double budget = e.privacy.max_epsilon;
         if (record["spent"].contains(lineage) &&
@@ -2706,7 +2895,33 @@ namespace training
         // as the policy of this computer allows; the subscription keeps that policy for its life.
         {
             const effective_policy e = intersect(local, master_rules::from_json(desc.body["rules"]));
-            if (e.master_data)
+            if (e.generated)
+            {
+                /*
+                    A distillation whose students write their dialogues with the generative models of their own
+                    Albireo (D25): the policy of this computer allows it, and the workspace holds the dialogues of a
+                    teacher, a dialogue taking its answer in tokens of four bytes at most and its question.
+                */
+                if (!local.teacher_generation)
+                    throw std::runtime_error("this session has its students write their dialogues with the generative "
+                        "models of their Albireo, which the policy of this computer does not allow");
+                if (!services_.teachers.prepare || !services_.teachers.ask || !services_.teachers.release)
+                    throw std::runtime_error("this session has its students write their dialogues with the generative "
+                        "models of their Albireo, which this computer does not offer");
+                if (services_.teachers.present && !services_.teachers.present())
+                    throw std::runtime_error("this session has its students write their dialogues with the generative "
+                        "models of their Albireo, which is not installed on this computer");
+                // The dialogues of a teacher, and the checkpoints of the subscription beside them.
+                const distillation_settings g = generation_settings(desc.body["distillation"]);
+                const long long dialogues = g.dialogues * student_generation::dialogue_bytes(g);
+                const long long need = dialogues + checkpoint_reserve(parameter_count(architecture));
+                const long long room = services_.ws ? services_.ws->budget() - services_.ws->used() : -1;
+                if (room >= 0 && need > room)
+                    throw std::runtime_error("the workspace leaves " + std::to_string(room >> 20) + " MiB; the "
+                        "dialogues of a teacher of this session take up to " + std::to_string(dialogues >> 20) +
+                        " MiB, and its checkpoints " + std::to_string((need - dialogues) >> 20) + " MiB");
+            }
+            else if (e.master_data)
             {
                 if (e.master_data_mb <= 0)
                     throw std::runtime_error("the policy of this computer takes no data of a master");
@@ -2958,6 +3173,7 @@ namespace training
     bool training_host::finish_student()
     {
         std::unique_ptr<student_runner> runner;
+        std::unique_ptr<student_generation> generation;
         std::shared_ptr<student_corpus> corpus;
         std::unique_ptr<workspace_checkpoint_store> store;
         std::string session, reason, moved_to, lineage, spending, pinned;
@@ -3009,7 +3225,7 @@ namespace training
                 const local_policy local = s.contains("policy") ? local_policy::from_json(s["policy"]) :
                     services_.policy;
                 const effective_policy e = intersect(local, master_rules::from_json(s["description"]["rules"]));
-                bounded_by_policy = !e.master_data && e.privacy.max_epsilon > 0;
+                bounded_by_policy = !e.master_data && !e.generated && e.privacy.max_epsilon > 0;
                 budget = e.privacy.max_epsilon;
             }
             catch (const std::exception&)
@@ -3028,6 +3244,7 @@ namespace training
             last["end_reason"] = reason;
             last["ended_at"] = services_.clock();
             runner.swap(student_runner_);
+            generation.swap(generation_);
             corpus.swap(corpus_);
             store.swap(student_store_);
             // Made here, under the lock that guards the record it reads.
@@ -3038,8 +3255,25 @@ namespace training
         }
         try
         {
-            // The inventory under way ends at its next document, and a feed that waits for it with it; then the
-            // runner stops, and the corpus is left by every inventory before it goes.
+            // The generation of the dialogues ends at its next question, its teacher given back, outside the lock its
+            // thread writes its events under; the inventory under way ends at its next document, and a feed that
+            // waits for it with it; then the runner stops, and the corpus is left by every inventory before it goes.
+            if (generation)
+                generation->stop();
+            generation.reset();
+            // The teachers this computer downloaded for its subscriptions leave its Albireo, the general model kept.
+            if (services_.teachers.forget)
+            {
+                try
+                {
+                    services_.teachers.forget();
+                }
+                catch (const std::exception& e)
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_);
+                    event(std::string("student: the teachers of the session stay in Albireo (") + e.what() + ")");
+                }
+            }
             if (corpus)
                 corpus->cancel();
             bool bounded = false, from_engine = false;
@@ -3334,9 +3568,42 @@ namespace training
         event("master: session " + session + " ended (" + end_reason + "); export the model, then purge");
     }
 
+    void training_host::follow_generation()
+    {
+        /*
+            The teacher the engine gives goes to the generation, and where the generation stands goes to the engine,
+            whose report tells the master: neither waits for the other, each reading the other once a tick.
+        */
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (!generation_ || !student_runner_)
+            return;
+        const student_runner::status st = student_runner_->snapshot();
+        generation_->set_teacher(st.teacher);
+        const student_generation::state g = generation_->snapshot();
+        if (g.state.empty())
+            return;
+        // A reason out of the list of the wire counts as a failure; the count goes rounded down to a power of two,
+        // as the report carries it, so that the runner steps when the power changes, not at each batch.
+        std::string reason;
+        if (g.state == "unavailable")
+        {
+            const std::vector<std::string>& reasons = teacher_unavailable_reasons();
+            reason = std::find(reasons.begin(), reasons.end(), g.reason) != reasons.end() ? g.reason : "failed";
+        }
+        long long rounded = 0;
+        if (g.dialogues > 0)
+        {
+            rounded = 1;
+            while (rounded <= g.dialogues / 2 && rounded < (1LL << 40))
+                rounded *= 2;
+        }
+        student_runner_->set_teacher_state(g.state, reason, rounded);
+    }
+
     void training_host::tick()
     {
         finish_student();
+        follow_generation();
         look_for_session();
         std::vector<std::string> sessions, to_publish, to_purge;
         {
@@ -3599,6 +3866,25 @@ namespace training
                 o["last_error"] = s.last_error;
                 o["paused"] = s.paused;
                 /*
+                    The teachers of a distillation whose students write their dialogues, for the window of this
+                    computer alone, which names them from the catalog of its Albireo: the models and their weights,
+                    the rule, and what each student writes with each teacher.
+                */
+                if (!s.teachers.empty())
+                {
+                    json teachers = json::array();
+                    for (const teacher_entry& t : s.teachers)
+                    {
+                        json one = json::object();
+                        one["model"] = t.model;
+                        one["weight"] = t.weight;
+                        teachers.push_back(one);
+                    }
+                    o["teachers"] = teachers;
+                    o["teacher_rule"] = s.teacher_rule;
+                    o["generation"] = m["distillation"];
+                }
+                /*
                     The pool of the session: a line per member and per member joining, with its computer and
                     what the round under way has heard of it. The window lists them and asks for the exclusion
                     of one of them.
@@ -3623,6 +3909,18 @@ namespace training
                     one["joining"] = m.joining;
                     one["in_cohort"] = m.in_cohort;
                     one["contributed"] = m.contributed;
+                    // Its teacher, -1 for the draw, and where its generation stands as it reported.
+                    if (!s.teachers.empty())
+                    {
+                        one["teacher"] = m.teacher;
+                        if (!m.teacher_state.empty())
+                        {
+                            one["teacher_state"] = m.teacher_state;
+                            if (!m.teacher_reason.empty())
+                                one["teacher_reason"] = m.teacher_reason;
+                            one["teacher_dialogues"] = m.teacher_dialogues;
+                        }
+                    }
                     pool.push_back(one);
                 }
                 o["pool"] = pool;
@@ -3720,6 +4018,30 @@ namespace training
                 o["last_error"] = st.last_error;
                 if (std::isfinite(st.local_loss)) o["local_loss"] = st.local_loss;
                 o["local_round"] = st.local_round;
+                /*
+                    A distillation whose students write their dialogues: the task the master gives (dialogues by
+                    teacher, languages), the teacher this computer writes with, named by the catalog of its own
+                    Albireo with its publisher and its license, whose model the window of this computer alone shows,
+                    and where the generation stands.
+                */
+                if (generation_)
+                {
+                    const student_generation::state g = generation_->snapshot();
+                    json t = json::object();
+                    t["state"] = g.state;
+                    if (!g.reason.empty())
+                        t["reason"] = g.reason;
+                    t["dialogues"] = g.dialogues;
+                    t["target"] = g.target;
+                    t["model"] = st.teacher;
+                    t["name"] = g.name;
+                    t["publisher"] = g.publisher;
+                    t["license"] = g.license;
+                    t["rule"] = st.teacher_rule;
+                    t["teachers"] = st.teacher_count;
+                    o["teacher"] = t;
+                    o["generation"] = s["description"]["distillation"];
+                }
             }
             out["student"] = o;
         }

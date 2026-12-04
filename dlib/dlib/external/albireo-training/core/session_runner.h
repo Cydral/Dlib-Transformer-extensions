@@ -152,6 +152,9 @@ namespace training
         void wake();
         // How the storage of the computer stands (storage_state()), which the daily report tells the master.
         void set_storage(const std::string& state);
+        // Where the generation of the dialogues of a distillation stands on this computer, which a report tells the
+        // master at the next step (student_engine::set_teacher_state()); a change wakes the thread.
+        void set_teacher_state(const std::string& state, const std::string& reason, long long dialogues);
         // Leaves the session at the next step of the thread: the master receives the reason, the relay
         // forgets the membership, and the runner ends once that has left. A subscription that never left
         // this computer ends at once.
@@ -177,6 +180,16 @@ namespace training
             double local_loss = std::numeric_limits<double>::quiet_NaN();   // see student_engine::local_loss()
             long long local_round = -1;
             bool subscribed = false;           // the request of subscription is decided, and leaves or left
+            /*
+                In a distillation whose students write their dialogues (D25): the model of the teacher this
+                computer writes with (student_engine::teacher()), empty before its master tells, the revision
+                of the message that gave it, the rule of the session and the number of teachers the message
+                lists. For the host and the window of this computer alone.
+            */
+            std::string teacher;
+            long long teacher_revision = 0;
+            std::string teacher_rule;
+            long long teacher_count = 0;
         };
         status snapshot() const;
         /*
@@ -207,6 +220,10 @@ namespace training
         bool stop_ = false, woken_ = false;
         std::atomic<bool> stopping_{false};
         std::string storage_ = "ok";
+        // The state of the generation for the engine, and whether it changed since the engine took it.
+        std::string teacher_state_, teacher_reason_;
+        long long teacher_dialogues_ = 0;
+        bool teacher_changed_ = false;
         status status_;
     };
 
@@ -228,7 +245,8 @@ namespace training
                 The session of a master run by a thread of its own: start() steps the engine, which
                 checkpoints in its store before anything it decides leaves, until the session ends and
                 what it decided has left. The decisions of the administrator (accept, decline,
-                exclude, the computers it turns away or readmits, pause, resume, dissolve) wait in a
+                exclude, the computers it turns away or readmits, pause, resume, dissolve, the
+                teacher it assigns a member) wait in a
                 queue that the thread takes between two steps, the
                 engine being touched by that thread alone; the queue is written in orders_path at
                 each decision, and a decision leaves it once a checkpoint of the engine holds what it
@@ -257,6 +275,9 @@ namespace training
         void pause();
         void resume();
         void dissolve(const std::string& reason = "master_stopped");
+        // Gives a member the teacher of that rank of the list of the session, -1 for the draw again
+        // (master_engine::assign_teacher()).
+        void assign_teacher(const std::string& key_id, long long rank);
 
         struct status
         {
@@ -277,6 +298,9 @@ namespace training
             size_t queued = 0;
             size_t orders = 0;                 // decisions of the administrator not yet applied
             std::string last_error;
+            // The teachers of a distillation whose students write their dialogues, and their rule; empty otherwise.
+            std::vector<teacher_entry> teachers;
+            std::string teacher_rule;
         };
         status snapshot() const;
         // Whether the session is paused or its last order of pause or resumption not yet applied asks a pause.

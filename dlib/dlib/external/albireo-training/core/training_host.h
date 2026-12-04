@@ -22,6 +22,7 @@
 #include "round.h"
 #include "session_runner.h"
 #include "student_corpus.h"
+#include "student_generation.h"
 #include "workspace.h"
 
 /*
@@ -175,6 +176,10 @@ namespace training
         std::function<std::string()> computer_name;
         // Between two looks of a computer that takes part on its own for the open session of its master.
         long long availability_seconds = 300;
+        // The generative models of the Albireo of this computer, with which a student writes the dialogues of a
+        // distillation whose teachers its master lists (D25); empty where Albireo is not, and such a session is
+        // then refused.
+        teacher_services teachers;
     };
 
     struct master_request
@@ -209,6 +214,19 @@ namespace training
             which adapts it to the documents of the session.
         */
         std::string objective = "foundation";
+        /*
+            A distillation whose students write their dialogues (D25), of the objective "distillation": the
+            teachers, models of the Albireo of the students with their weights, one to eight, the rule that gives
+            each student its teacher ("draw" by the weights, or "assigned" by this master, each student drawing
+            until its master assigns it one), and what each student writes with each teacher it receives
+            (dialogues from 10 to 100000, languages, bound and temperature of an answer). The session then brings
+            no data: a data_folder, when given, trains the tokenizer of the session alone, with the dialogues the
+            generation of this computer wrote, and the models of the teachers reach no description, record or
+            log. Empty: the session brings the dialogues of the generation of this computer.
+        */
+        std::vector<teacher_entry> teachers;
+        std::string teacher_rule = "draw";
+        distillation_settings generation;
         std::string start_from;
         /*
             A session of adapters, of the objective "fine_tuning": the identifier of a model the Albireo of
@@ -350,6 +368,9 @@ namespace training
         !*/
         void exclude(const std::string& key_id);
         void readmit(const std::string& identity);
+        // Gives the member of that key the teacher of that rank of the list of its session, -1 for the draw again,
+        // in a distillation whose teachers this master assigns (master_engine::assign_teacher()).
+        void assign_teacher(const std::string& key_id, long long rank);
         void set_computer(const std::string& name, bool available);
         void pause_master(const std::string& session = std::string());
         void resume_master(const std::string& session = std::string());
@@ -526,6 +547,13 @@ namespace training
         // host never waits for it under m_.
         std::shared_ptr<student_corpus> corpus_;
         long long corpus_at_ = 0;
+        /*
+            The generation of the dialogues of a subscription to a distillation whose students write them (D25),
+            stopped with its runner and outside m_, its thread writing its events under m_. follow_generation()
+            gives it the teacher of the engine and gives the engine its state, at each tick.
+        */
+        std::unique_ptr<student_generation> generation_;
+        void follow_generation();
         bool stopped_ = false;
         // The durable identity of this computer, drawn once, with the name and the availability its master sees.
         void ensure_computer();

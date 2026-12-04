@@ -864,6 +864,7 @@ namespace training
         }
         if (body.contains("adapters"))
             s.block_groups = alternating_groups(body["adapters"]);
+        s.teachers = body.contains("distillation");
         s.check();
         return s;
     }
@@ -1027,6 +1028,21 @@ namespace training
                 "aggregation of the session");
         master_rules rules = d.rules;
         rules.master_data = !data_.empty();
+        // A distillation whose students write their dialogues: the rule and the number of its teachers, never
+        // their models, beside what the host describes of the generation.
+        rules.generated = !teachers_.empty();
+        if (rules.generated != d.distillation.is_object())
+            throw std::runtime_error("a session whose students write their dialogues describes its distillation, and "
+                "only such a session");
+        if (rules.generated && rules.master_data)
+            throw std::runtime_error("a session whose students write their dialogues brings no data of its master");
+        if (rules.generated)
+        {
+            json distillation = d.distillation;
+            distillation["rule"] = teacher_rule_;
+            distillation["teachers"] = static_cast<long long>(teachers_.size());
+            body["distillation"] = distillation;
+        }
         body["rules"] = rules.to_json();
         if (!data_.empty())
         {
@@ -1296,6 +1312,88 @@ namespace training
         send_to(id, m.agree_der, "data", body);
     }
 
+    void master_engine::set_teachers(const std::string& rule, const std::vector<teacher_entry>& teachers)
+    {
+        if (started_ != 0)
+            throw std::invalid_argument("the teachers of a session are set before it runs");
+        if (rule != "draw" && rule != "assigned")
+            throw std::invalid_argument("the rule of the teachers is \"draw\" or \"assigned\"");
+        if (teachers.empty() || teachers.size() > 8)
+            throw std::invalid_argument("a distillation lists one to eight teachers");
+        for (size_t k = 0; k < teachers.size(); ++k)
+        {
+            const std::string& model = teachers[k].model;
+            bool ok = !model.empty() && model.size() <= 128 && model[0] != '-' && model[0] != '_' && model[0] != '.' &&
+                teachers[k].weight >= 0.01 && teachers[k].weight <= 100;
+            for (char c : model)
+                ok = ok && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+                    c == '_' || c == '.');
+            for (size_t i = 0; i < k; ++i)
+                ok = ok && teachers[i].model != model;
+            if (!ok)
+                throw std::invalid_argument("teacher " + std::to_string(k + 1) + ": a model of Albireo given once, "
+                    "with a weight from 0.01 to 100, is expected");
+        }
+        teacher_rule_ = rule;
+        teachers_ = teachers;
+        settings_.teachers = true;
+    }
+
+    void master_engine::send_teacher(const std::string& id, const member& m)
+    {
+        if (teachers_.empty())
+            return;
+        // Under the assignment, the teacher its master chose for the member alone; the list otherwise, which the
+        // member draws from.
+        json list = json::array();
+        for (size_t k = 0; k < teachers_.size(); ++k)
+        {
+            if (m.teacher >= 0 && static_cast<size_t>(m.teacher) != k)
+                continue;
+            json t = json::object();
+            t["model"] = teachers_[k].model;
+            t["weight"] = teachers_[k].weight;
+            list.push_back(t);
+        }
+        json body = json::object();
+        body["student"] = id;
+        body["revision"] = m.teacher_revision;
+        body["rule"] = teacher_rule_;
+        body["teachers"] = list;
+        send_to(id, m.agree_der, "teacher", body);
+    }
+
+    void master_engine::assign_teacher(const std::string& key_id, long long rank)
+    {
+        if (teacher_rule_ != "assigned")
+            throw std::invalid_argument("the teachers of this session are drawn by its students");
+        if (rank < -1 || rank >= static_cast<long long>(teachers_.size()))
+            throw std::invalid_argument("a rank of the list of the teachers, or -1 for the draw, is expected");
+        member* m = nullptr;
+        const auto it = members_.find(key_id);
+        if (it != members_.end())
+            m = &it->second;
+        const auto joining = joining_.find(key_id);
+        if (!m && joining != joining_.end())
+            m = &joining->second;
+        if (!m)
+            throw std::invalid_argument("no member or computer about to enter holds this key");
+        if (m->teacher == rank)
+            return;
+        m->teacher = rank;
+        m->teacher_revision = ++teacher_revision_;
+        // A member receives it at once; a computer about to enter at its admission, with the state.
+        if (it != members_.end())
+            send_teacher(key_id, *m);
+    }
+
+    void master_engine::read_report(member& m, const json& body)
+    {
+        // What a member tells of its generation, kept for the window of its master: nothing a round reads.
+        if (body.contains("teacher") && !teachers_.empty())
+            m.teacher_report = body["teacher"];
+    }
+
     std::string master_engine::digest() const
     {
         return digest_hex(state_);
@@ -1412,6 +1510,17 @@ namespace training
         what the round under way has heard of each and the computer its request named. The window lists
         them and asks the master to exclude one of them; none of this leaves this computer.
     */
+    void master_engine::teacher_of(const member& from, member_state& to)
+    {
+        to.teacher = from.teacher;
+        if (from.teacher_report.is_object())
+        {
+            to.teacher_state = from.teacher_report["state"].as_string();
+            to.teacher_reason = from.teacher_report["reason"].as_string();
+            to.teacher_dialogues = from.teacher_report["dialogues"].as_int(0);
+        }
+    }
+
     std::vector<master_engine::member_state> master_engine::pool() const
     {
         std::vector<member_state> out;
@@ -1428,6 +1537,7 @@ namespace training
             m.resyncs = entry.second.resyncs;
             m.in_cohort = cohort_all_ || cohort_rank(cohort_seed_, entry.first) < cohort_below_;
             m.contributed = heard_.count(entry.first) != 0;
+            teacher_of(entry.second, m);
             out.push_back(m);
         }
         for (const auto& entry : joining_)
@@ -1439,6 +1549,7 @@ namespace training
             m.heard_at = entry.second.heard_at;
             m.share = entry.second.share;
             m.joining = true;
+            teacher_of(entry.second, m);
             out.push_back(m);
         }
         std::stable_sort(out.begin(), out.end(), [](const member_state& a, const member_state& b) {
@@ -1838,6 +1949,7 @@ namespace training
             member m = j.second;
             m.heard_at = now_;
             send_data(j.first, m);
+            send_teacher(j.first, m);
             members_[j.first] = m;
             a.waiting.push_back(j.first);
         }
@@ -1867,6 +1979,7 @@ namespace training
             send_to(id, it->second.agree_der, "state", state);
             // A member that asks for the state again may have lost its share of the data too.
             send_data(id, it->second);
+            send_teacher(id, it->second);
             it->second.resynced_at = now_;
             ++it->second.resyncs;
             if (std::find(a.waiting.begin(), a.waiting.end(), id) == a.waiting.end())
@@ -2061,7 +2174,9 @@ namespace training
                 }
                 else if (e.type == "resync")
                     resync(m->first);
-                else if (e.type != "report" && e.type != "subscribe")
+                else if (e.type == "report")
+                    read_report(m->second, e.body);
+                else if (e.type != "subscribe")
                     throw schema_error("unexpected " + e.type);
             }
             catch (const std::exception& ex)
@@ -3578,6 +3693,8 @@ namespace training
                     on_state(e);
                 else if (e.type == "data")
                     on_data(e);
+                else if (e.type == "teacher")
+                    on_teacher(e);
                 else if (e.type == "secure_inbox")
                     on_secure_inbox(e);
                 else if (e.type == "exclusion")
@@ -3735,6 +3852,65 @@ namespace training
             data_receiver_(data_);
     }
 
+    json student_engine::report_body()
+    {
+        json body = json::object();
+        body["tokens"] = magnitude(trained_tokens_);
+        body["seconds"] = 0.0;
+        body["pauses"] = 0;
+        const double spent = epsilon_spent();
+        body["epsilon"] = std::isfinite(spent) && spent < 1e6 ? spent : 1e6;
+        body["storage"] = storage_;
+        if (teacher_state_.is_object())
+        {
+            body["teacher"] = teacher_state_;
+            teacher_told_ = teacher_state_;
+        }
+        return body;
+    }
+
+    void student_engine::on_teacher(const envelope& e)
+    {
+        if (e.body["student"].as_string() != sign_.key_id())
+            throw schema_error("teachers of another student");
+        if (!settings_.teachers)
+            throw schema_error("teachers in a session whose students write no dialogue");
+        // A revision this member holds already, sent again with the state, or an older one the relay gave late,
+        // changes nothing.
+        const json& held = teacher_body_;
+        if (held.is_object() && e.body["revision"].as_int() <= held["revision"].as_int())
+            return;
+        teacher_body_ = e.body;
+    }
+
+    std::string student_engine::teacher() const
+    {
+        return drawn_teacher(teacher_body_, sign_.key_id());
+    }
+
+    void student_engine::set_teacher_state(const std::string& state, const std::string& reason, long long dialogues)
+    {
+        const std::vector<std::string>& reasons = teacher_unavailable_reasons();
+        const bool known_reason = std::find(reasons.begin(), reasons.end(), reason) != reasons.end();
+        if (!((state == "generating" || state == "ready") && reason.empty()) && !(state == "unavailable" &&
+                known_reason))
+            throw std::invalid_argument("a state of the generation out of its list");
+        json t = json::object();
+        t["state"] = state;
+        if (state == "unavailable")
+            t["reason"] = reason;
+        // Rounded down to a power of two: the master sees how far the generation went, never a count to the unit.
+        long long rounded = 0;
+        if (dialogues > 0)
+        {
+            rounded = 1;
+            while (rounded <= dialogues / 2 && rounded < (1LL << 40))
+                rounded *= 2;
+        }
+        t["dialogues"] = rounded;
+        teacher_state_ = t;
+    }
+
     void student_engine::ask_resync(const std::string& why)
     {
         // A member that no longer holds the state of the others asks its master for the state of the
@@ -3808,23 +3984,29 @@ namespace training
             unsubscribe("time_limit");
             return true;
         }
-        // A report every day keeps the membership alive with the master, rounds stopped included: the
-        // tokens trained, which the master can count from the rounds, and the privacy spent.
-        if (reported_at_ == 0)
+        /*
+            A report every day keeps the membership alive with the master, rounds stopped included: the tokens
+            trained, which the master can count from the rounds, and the privacy spent. In a distillation whose
+            students write their dialogues, a change of the state or of the reason of the generation leaves at once
+            in a report of its own once the member is accepted, and a change of its count alone at most once each
+            ten minutes, besides the daily report.
+        */
+        const json& told = teacher_told_;
+        const json& current = teacher_state_;
+        const bool new_state = current["state"].as_string() != told["state"].as_string() ||
+            current["reason"].as_string() != told["reason"].as_string();
+        const bool teacher_changed = teacher_state_.is_object() && teacher_state_.dump() != teacher_told_.dump() &&
+            !keys_.empty() && (teacher_told_at_ == 0 || new_state || now_ - teacher_told_at_ >= 600);
+        if (reported_at_ == 0 && !teacher_changed)
             reported_at_ = now_;
-        else if (now_ - reported_at_ >= lease_seconds)
+        else if (now_ - reported_at_ >= lease_seconds || teacher_changed)
         {
-            json body = json::object();
-            body["tokens"] = magnitude(trained_tokens_);
-            body["seconds"] = 0.0;
-            body["pauses"] = 0;
-            const double spent = epsilon_spent();
-            body["epsilon"] = std::isfinite(spent) && spent < 1e6 ? spent : 1e6;
-            body["storage"] = storage_;
             // The latest report replaces one still waiting: a relay that refuses for lack of room keeps
             // one report of each member.
-            send("report", body, "report");
+            send("report", report_body(), "report");
             reported_at_ = now_;
+            if (teacher_changed)
+                teacher_told_at_ = now_;
         }
         bool stuck = false;   // the master writes in an epoch whose key, or to a state, this member lacks
         for (const auto& b : relay_.collect(session_, "all", after_all_))

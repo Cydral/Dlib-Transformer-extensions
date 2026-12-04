@@ -121,6 +121,12 @@ namespace training
             return v;
         }
 
+        const std::vector<std::string>& teacher_states()
+        {
+            static const std::vector<std::string> v = { "generating", "ready", "unavailable" };
+            return v;
+        }
+
         const std::vector<std::string>& generation_profiles()
         {
             static const std::vector<std::string> v = { "none", "cybersecurity", "medicine", "law", "finance" };
@@ -207,16 +213,43 @@ namespace training
                 r.number("tokens_per_second", 0, 1e9);
                 r.done();
             }
-            master_rules::from_json(b.raw("rules"), "body.rules");
+            const master_rules rules = master_rules::from_json(b.raw("rules"), "body.rules");
             // The data the master brings: the number of its shares and the size of the largest, so that a
             // computer whose policy takes less declines the session before it subscribes.
             if (b.has("data"))
             {
+                if (!rules.master_data)
+                    throw schema_error("body.data: data of a master whose rules bring none");
                 strict_object d = b.object("data", 4);
                 d.integer("shares", 1, 100000);
                 d.integer("largest_mb", 0, 1 << 24);
                 d.done();
             }
+            /*
+                A distillation whose students write their dialogues with the teachers their master lists (D25):
+                the rule that gives each student its teacher, the number of teachers of the list, whose models
+                reach each member sealed for it alone, the dialogues each student writes with each teacher it
+                receives, their languages, and the bound and the temperature of an answer. Such a session brings
+                no data of its master, and its rules say that its students read none of their documents.
+            */
+            if (b.has("distillation"))
+            {
+                if (objective != "distillation" || !rules.generated || low_rank)
+                    throw schema_error("body.distillation: a distillation whose rules have the students write "
+                        "their dialogues");
+                strict_object d = b.object("distillation", 8);
+                d.choice("rule", {"draw", "assigned"});
+                d.integer("teachers", 1, 8);
+                d.integer("dialogues", 10, 100000);
+                if (d.choices("languages", dialogue_languages()).empty())
+                    throw schema_error("body.distillation.languages: one language at least is expected");
+                d.integer("max_answer_tokens", 32, 4096);
+                d.number("temperature", 0, 2);
+                d.done();
+            }
+            else if (rules.generated)
+                throw schema_error("body.rules.generated: a session whose students write their dialogues describes "
+                    "its distillation");
             // The tokenizer of the session, which each member receives beside the state: its SHA-256 and size.
             if (b.has("tokenizer"))
             {
@@ -331,10 +364,52 @@ namespace training
         }
     }
 
+    const std::vector<std::string>& dialogue_languages()
+    {
+        static const std::vector<std::string> v = {"en", "fr", "de", "es", "it"};
+        return v;
+    }
+
+    const std::vector<std::string>& teacher_unavailable_reasons()
+    {
+        static const std::vector<std::string> v = { "albireo", "license", "space", "teacher", "policy", "busy",
+            "failed" };
+        return v;
+    }
+
+    std::string drawn_teacher(const json& body, const std::string& key_id)
+    {
+        if (!body.is_object())
+            return std::string();
+        const json& teachers = body["teachers"];
+        if (teachers.size() == 0)
+            return std::string();
+        if (teachers.size() == 1)
+            return teachers[0]["model"].as_string();
+        double total = 0;
+        for (const json& t : teachers.elements())
+            total += t["weight"].as_double();
+        // 53 bits of a hash of the key and of the revision, a number of [0, 1) that neither side chooses.
+        const std::string h = sha256("albireo-training teacher\n" + key_id + "\n" +
+            std::to_string(body["revision"].as_int()));
+        unsigned long long bits = 0;
+        for (size_t i = 0; i < 7; ++i)
+            bits = (bits << 8) | static_cast<unsigned char>(h[i]);
+        const double u = static_cast<double>(bits >> 3) / 9007199254740992.0;
+        double below = 0;
+        for (const json& t : teachers.elements())
+        {
+            below += t["weight"].as_double() / total;
+            if (u < below)
+                return t["model"].as_string();
+        }
+        return teachers[teachers.size() - 1]["model"].as_string();
+    }
+
     bool known_message_type(const std::string& type, sender_role& role)
     {
         static const std::vector<std::string> master = { "description", "acceptance", "exclusion", "epoch", "round",
-            "decision", "state", "data", "lease", "close", "dissolve", "secure_inbox", "secure_unmask" };
+            "decision", "state", "data", "lease", "close", "dissolve", "secure_inbox", "secure_unmask", "teacher" };
         static const std::vector<std::string> student = { "subscribe", "update", "evaluation", "report",
             "unsubscribe", "resync", "secure_boxes", "secure_input", "secure_reveal" };
         for (const std::string& t : master)
@@ -368,6 +443,35 @@ namespace training
             // A move names the session of the pool its computer joins next, and only a move does.
             if (reason == "moved")
                 b.hex("to", 16);
+        }
+        else if (type == "teacher")
+        {
+            /*
+                The teachers of a distillation whose students write their dialogues (D25), sealed for the member
+                it names: the revision of what its master decided, the rule of the session, and the teachers the
+                member draws from, or the one its master assigned it, each a model of Albireo and its weight.
+            */
+            b.hex("student", 16);
+            b.integer("revision", 1, 1LL << 53);
+            b.choice("rule", {"draw", "assigned"});
+            const json& teachers = b.array("teachers", 8);
+            if (teachers.size() == 0)
+                throw schema_error("body.teachers: one teacher at least is expected");
+            std::vector<std::string> models;
+            for (size_t i = 0; i < teachers.size(); ++i)
+            {
+                strict_object t(teachers[i], "body.teachers[" + std::to_string(i) + "]", 2);
+                const std::string model = t.token("model", 128, "-_.");
+                t.number("weight", 0.01, 100);
+                t.done();
+                // An identifier that opens with a letter or a digit, given once: never a "." or ".." that a path
+                // of the local interface of Albireo would read otherwise.
+                const bool opens = !model.empty() && ((model[0] >= 'a' && model[0] <= 'z') ||
+                    (model[0] >= 'A' && model[0] <= 'Z') || (model[0] >= '0' && model[0] <= '9'));
+                if (!opens || std::find(models.begin(), models.end(), model) != models.end())
+                    throw schema_error("body.teachers: a model of Albireo given once each is expected");
+                models.push_back(model);
+            }
         }
         else if (type == "epoch")
         {
@@ -525,6 +629,22 @@ namespace training
             b.number("epsilon", 0, 1e6);
             if (b.has("storage"))
                 b.choice("storage", std::vector<std::string>{"ok", "low", "full"});
+            /*
+                Where the generation of the dialogues of a distillation stands on the computer of the member
+                (D25): writing, done, or stopped for a reason when the teacher cannot serve, with the dialogues
+                it holds rounded down to a power of two. Never the model of the teacher.
+            */
+            if (b.has("teacher"))
+            {
+                strict_object t = b.object("teacher", 4);
+                const std::string state = t.choice("state", teacher_states());
+                if (state == "unavailable")
+                    t.choice("reason", teacher_unavailable_reasons());
+                const long long dialogues = t.integer("dialogues", 0, 1LL << 40);
+                if (dialogues & (dialogues - 1))
+                    throw schema_error("body.teacher.dialogues: a power of two or zero is expected");
+                t.done();
+            }
         }
         else if (type == "resync")
         {

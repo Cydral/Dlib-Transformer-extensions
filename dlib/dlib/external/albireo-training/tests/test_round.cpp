@@ -32,6 +32,7 @@
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
 #include "../../albireo/host/crypto.h"
+#include "../core/checkpoint_store.h"
 #include "../core/keys.h"
 #include "../core/policy.h"
 #include "../core/round.h"
@@ -1206,6 +1207,159 @@ namespace
     }
 
     /*
+        A distillation whose students write their dialogues (D25): a master that assigns the teachers of its three
+        members. Each member receives the list sealed for it at its admission and draws its teacher from it, the
+        same one again for the same revision; the teacher its master assigns it comes in a new revision, a member
+        of a session without teachers refuses them, and where a generation stands reaches the pool of the master
+        rounded down to a power of two. The teachers, the assignments and the reports come back with the
+        checkpoints of both engines.
+    */
+    void teachers_of_a_distillation()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.inner_steps = 4;
+        settings.rounds = 40;
+        settings.min_students = 2;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        settings.stop.empty_days = 0;
+        settings.stop.quorum_days = 0;
+        settings.check();
+        student_privacy exact;
+        exact.local_data = false;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (unsigned long k = 0; k < 3; ++k)
+            models.emplace_back(new cygnus_student(texts[k], 61 + k));
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 60);
+        seed_model.get_parameters(initial);
+        std::unique_ptr<master_engine> master(new master_engine(relay, session, seed_model.layout(), initial,
+            settings));
+        const std::vector<teacher_entry> list = {{"qwen3-8b-instruct", 2}, {"mistral-small-3.1", 1},
+            {"gemma-3-12b", 1}};
+        bool bad_list = false, bad_rule = false;
+        try { master->set_teachers("draw", {{"qwen3-8b-instruct", 1}, {"qwen3-8b-instruct", 2}}); }
+        catch (const std::invalid_argument&) { bad_list = true; }
+        try { master->set_teachers("choice", list); }
+        catch (const std::invalid_argument&) { bad_rule = true; }
+        master->set_teachers("assigned", list);
+        memory_checkpoint_store master_store;
+        master->set_checkpoint_store(&master_store);
+        session_settings with_teachers = settings;
+        with_teachers.teachers = true;
+        std::vector<memory_checkpoint_store> stores(3);
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < 3; ++k)
+        {
+            // The third member reads a description without teachers.
+            students.emplace_back(new student_engine(relay, session, master->sign_public(), master->agree_public(),
+                *models[k], k < 2 ? with_teachers : settings, exact, static_cast<unsigned long>(70 + k)));
+            students.back()->set_checkpoint_store(&stores[k]);
+            master->admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        long long now = 5000;
+        const auto steps = [&](int count) {
+            for (int iteration = 0; iteration < count; ++iteration)
+            {
+                bool moved = master->step(now);
+                for (auto& st : students)
+                    moved = st->step(now) || moved;
+                if (!moved)
+                    now += 60;
+            }
+        };
+        steps(40);
+        const std::string key0 = students[0]->key_id(), key1 = students[1]->key_id();
+        const json& body0 = students[0]->teacher_body();
+        const bool listed = body0["revision"].as_int() == 1 && body0["teachers"].size() == 3 &&
+            body0["rule"].as_string() == "assigned" && students[1]->teacher_body()["teachers"].size() == 3;
+        const std::string drawn0 = students[0]->teacher();
+        bool refused_here = false;
+        for (const std::string& why : students[2]->refusals())
+            refused_here = refused_here || why.find("teachers in a session whose students write no dialogue") !=
+                std::string::npos;
+        check(bad_list && bad_rule && listed && drawn0 == drawn_teacher(body0, key0) && !drawn0.empty() &&
+              students[2]->teacher_body().is_null() && refused_here,
+            "each member receives the teachers sealed for it and draws its own, and a member of a session without "
+            "teachers refuses them");
+        // The master assigns the second teacher to the first member: a new revision, with that teacher alone.
+        bool wrong_key = false, wrong_rank = false;
+        try { master->assign_teacher(new_identifier().substr(0, 32), 1); }
+        catch (const std::invalid_argument&) { wrong_key = true; }
+        try { master->assign_teacher(key0, 3); }
+        catch (const std::invalid_argument&) { wrong_rank = true; }
+        master->assign_teacher(key0, 1);
+        students[1]->set_teacher_state("unavailable", "license", 70);
+        steps(40);
+        const json& assigned = students[0]->teacher_body();
+        long long pool_teacher = -2;
+        std::string state, reason;
+        long long dialogues = -1;
+        for (const master_engine::member_state& m : master->pool())
+        {
+            if (m.key_id == key0)
+                pool_teacher = m.teacher;
+            if (m.key_id == key1)
+            {
+                state = m.teacher_state;
+                reason = m.teacher_reason;
+                dialogues = m.teacher_dialogues;
+            }
+        }
+        check(wrong_key && wrong_rank && assigned["revision"].as_int() == 2 && assigned["teachers"].size() == 1 &&
+              students[0]->teacher() == "mistral-small-3.1" && pool_teacher == 1,
+            "the teacher a master assigns reaches its member in a new revision, the other teachers left out");
+        check(state == "unavailable" && reason == "license" && dialogues == 64,
+            "where the generation of a member stands reaches the pool of its master, rounded down to a power of two");
+        // Both engines come back from their checkpoints with the teachers and what they know of them.
+        std::unique_ptr<master_engine> back = master_engine::restore(relay, master_store);
+        std::unique_ptr<student_engine> again = student_engine::restore(relay, *models[0], stores[0]);
+        long long back_teacher = -2;
+        std::string back_state;
+        for (const master_engine::member_state& m : back->pool())
+        {
+            if (m.key_id == key0)
+                back_teacher = m.teacher;
+            if (m.key_id == key1)
+                back_state = m.teacher_state;
+        }
+        check(back->teachers().size() == 3 && back->teacher_rule() == "assigned" && back_teacher == 1 &&
+              back_state == "unavailable" && again->teacher() == "mistral-small-3.1" &&
+              again->teacher_body()["revision"].as_int() == 2,
+            "the teachers, the assignments and the reports come back with the checkpoints of the engines");
+        // A new state leaves at once; a count alone waits ten minutes after the report before it.
+        const auto line_of = [&](const std::string& key) {
+            for (const master_engine::member_state& m : master->pool())
+                if (m.key_id == key)
+                    return m;
+            return master_engine::member_state();
+        };
+        const long long state_at = now;
+        students[1]->set_teacher_state("ready", "", 100);
+        steps(3);
+        const master_engine::member_state ready = line_of(key1);
+        const bool at_once = now - state_at < 600 && ready.teacher_state == "ready" && ready.teacher_dialogues == 64;
+        const long long count_at = now;
+        students[1]->set_teacher_state("ready", "", 200);
+        steps(3);
+        const bool count_waits = now - count_at < 600 && line_of(key1).teacher_dialogues == 64;
+        now += 600;
+        steps(3);
+        check(at_once && count_waits && line_of(key1).teacher_dialogues == 128,
+            "a new state of the generation of a member reaches its master at once, a count alone within ten minutes");
+        bool drawn_refused = false;
+        std::unique_ptr<master_engine> drawing(new master_engine(relay, new_identifier(), seed_model.layout(), initial,
+            settings));
+        drawing->set_teachers("draw", list);
+        try { drawing->assign_teacher(key0, 0); }
+        catch (const std::invalid_argument&) { drawn_refused = true; }
+        check(drawn_refused, "a master assigns no teacher in a session whose students draw them");
+    }
+
+    /*
         A session of secure aggregation of ten students on their documents: three of them are away from the
         second round before they send anything, three others drop out of the third once their boxes are
         sent, and both rounds sum the updates of the seven that stay, the master revealing the masks of the
@@ -1753,6 +1907,7 @@ int main()
         secure_aggregation_session(0);
         secure_aggregation_session(1);
         secure_noise_limit();
+        teachers_of_a_distillation();
 
         const run_result avg = run(consolidation_method::average, 4, false, master_data);
         check(avg.finished && avg.history.size() == 4 && avg.history.back().loss < avg.history.front().loss &&

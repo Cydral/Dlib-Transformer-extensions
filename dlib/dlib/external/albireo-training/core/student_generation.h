@@ -1,0 +1,163 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_STUDENT_GENERATION_H_
+#define ALBIREO_TRAINING_CORE_STUDENT_GENERATION_H_
+
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "distillation.h"
+#include "policy.h"
+#include "student_corpus.h"
+
+/*
+    The dialogues a student writes for a distillation whose teachers its master lists (D25). The master
+    carries neither teacher nor dialogue: it sends each member, sealed for it, the models of Albireo it may
+    write with and their weights, or the one it assigned the member, and the member writes, with the generative
+    models of the Albireo of its own computer, the dialogues its description asks of each teacher it receives:
+    the questions of identity and of principles of the Cygnus models and the topics of the list of the component
+    (core/distillation.h), never a document of the computer, so that its updates tell nothing of the computer and
+    go as on the data of a master, exact, with their losses and their curvature. The dialogues stay on the
+    computer, sealed in the area of the session, which its purge erases.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    /*
+        The generative models of the Albireo of this computer as teachers (training_host gives those of the service):
+        prepare() checks that Albireo answers and that its catalog holds the model, under a license the policy does not
+        refuse (refused_license()) and within the room of the volume of its models, downloads it when Albireo does not
+        hold it yet and makes it the model that answers once the protection lets the computer compute, while stop()
+        stays false; ask() puts one question to the model prepared (teacher_function), stop() ending its attempts;
+        release() gives Albireo back the model it served before, and is called after each prepare(), whatever it
+        returned. One generation at a time runs on a computer, that of its master included.
+    */
+    struct teacher_services
+    {
+        struct preparation
+        {
+            std::string reason;          // empty when the teacher answers, else one of teacher_unavailable_reasons()
+            std::string detail;          // what failed, naming no model, for the events of this computer
+            std::string name, publisher, license;   // of the entry of the catalog, for the window of this computer
+        };
+        std::function<preparation(const std::string& model, const local_policy& policy,
+            const std::function<bool()>& stop)> prepare;
+        std::function<teacher_answer(const std::string& model, const std::string& instructions,
+            const std::string& question, long long max_tokens, double temperature, unsigned long seed,
+            const std::function<bool()>& stop)> ask;
+        std::function<void()> release;
+        /*
+            Optional: allowed() tells whether the protection of the computer lets it compute now, a generation
+            asking nothing while it does not; present() whether the computer holds an Albireo, a computer without
+            one joining no such session; forget() tells that the subscription of this computer ended, the teachers
+            it had Albireo download then leaving it. Empty: always allowed, present, nothing to remove.
+        */
+        std::function<bool()> allowed, present;
+        std::function<void()> forget;
+    };
+
+    class student_generation
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The generation of the dialogues of one subscription, on a thread of its own. It follows the
+                teacher the engine gives (set_teacher()), and writes with each teacher it receives the
+                dialogues of settings, in its languages, into the store of the corpus (dialogues()), by
+                batches named by the tag of the teacher; the dialogues written beforehand of those languages
+                are written once. The revision of the corpus grows at the first batch, then each time the
+                dialogues held grow by a quarter, and when a teacher ends, so that the worker is fed again
+                that often only. A teacher that changes stops the generation under way at its next question,
+                and clears what the former one was. A teacher that cannot serve is tried again after ten
+                minutes when Albireo does not answer, another generation holds it or the generation failed,
+                twice longer each time up to six hours, an attempt that wrote dialogues bringing the wait
+                back to ten minutes; it is tried again once the teacher changes, or after an hour, when the
+                policy, the license, the catalog or the room refuses it. The events name the teacher of the
+                session, never its model. The generation asks nothing while the protection of the computer
+                does not let it compute, puts again the question a pause cut short, and gives the teacher
+                back to Albireo when the pause lasts two minutes, preparing it again afterwards. It writes
+                within the room of the workspace that room() gives, beyond what the checkpoints of the
+                engine need, and stops on "space" when a teacher would not fit.
+        !*/
+    public:
+        /*
+            requires
+                - corpus->dialogues() is not null (a session whose students write their dialogues), and
+                  settings come from the description of the session.
+            ensures
+                - policy() gives the local policy the subscription keeps, event() receives what the log of the
+                  computer keeps, clock() the time in seconds since 1970, and room() the bytes the dialogues may
+                  still take in the workspace (empty: no bound).
+        */
+        student_generation(const teacher_services& services, std::shared_ptr<student_corpus> corpus,
+            const std::string& session, const distillation_settings& settings, std::function<local_policy()> policy,
+            std::function<void(const std::string&)> event, std::function<long long()> clock,
+            std::function<long long()> room = std::function<long long()>());
+        ~student_generation();
+        student_generation(const student_generation&) = delete;
+        student_generation& operator=(const student_generation&) = delete;
+
+        void start();
+        // Ends the thread once the question under way is answered, the teacher released.
+        void stop();
+        // The model of the teacher the engine gives, empty before the master tells; a new one clears what the
+        // former one was in snapshot().
+        void set_teacher(const std::string& model);
+
+        struct state
+        {
+            std::string state;                      // "", "generating", "ready" or "unavailable"
+            std::string reason;                     // of an unavailable teacher (teacher_unavailable_reasons())
+            long long dialogues = 0;                // written by the teachers for the session, all teachers
+            long long target = 0;                   // to write with the teacher of the moment
+            std::string name, publisher, license;   // of the teacher, as the catalog of this Albireo gives them
+        };
+        state snapshot() const;
+
+        // What a dialogue takes in the workspace at most, by the bound of an answer: its question and its answer.
+        static long long dialogue_bytes(const distillation_settings& settings)
+        {
+            return 4 * settings.max_answer_tokens + 4096;
+        }
+
+    private:
+        void run();
+        // Waits seconds at most (forever when negative), or until the teacher changes or the object stops; false
+        // when it stops.
+        bool pause(long long seconds, const std::string& model);
+        /*
+            Waits while the protection does not let the computer compute; held tells whether the teacher is
+            prepared, and goes back to Albireo after two minutes of waiting (held turns false). False when the
+            teacher changes or the object stops meanwhile.
+        */
+        bool wait_allowed(const std::string& model, bool& held);
+        void set_state(const std::string& state, const std::string& reason);
+        void refresh(bool ended);
+
+        teacher_services services_;
+        std::shared_ptr<student_corpus> corpus_;
+        std::string session_;
+        distillation_settings settings_;
+        std::function<local_policy()> policy_;
+        std::function<void(const std::string&)> event_;
+        std::function<long long()> clock_;
+        std::function<long long()> room_;
+        long long backoff_ = 600;           // the next wait of a teacher that failed, thread alone
+        bool held_ = false;                 // a teacher prepared and not released yet, thread alone
+        std::thread thread_;
+        mutable std::mutex m_;
+        std::condition_variable cv_;
+        bool stop_ = false;
+        std::string teacher_;               // under m_
+        state state_;                       // under m_
+        long long fed_ = 0;                 // the dialogues held when the revision last grew, thread alone
+    };
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_STUDENT_GENERATION_H_

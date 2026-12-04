@@ -188,37 +188,63 @@ namespace training
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                The dialogues the generation of this computer keeps for the sessions of its master: files
-                of the workspace in distillation_area(), each one a batch sealed by seal(), whose name
-                tells how many dialogues it holds. The dialogues written beforehand of a language have
-                files of their own, written once.
+                Dialogues kept in files of the workspace, each one a batch sealed by seal(), whose name
+                tells how many dialogues it holds: by default those the generation of a master keeps for
+                its sessions, in distillation_area(); with an area and a folder, those a student writes for
+                one session (D25), in a folder of the area of that session, which its purge erases. The
+                dialogues written beforehand of a language have files of their own, written once. The
+                sealers receive the name of the file, which a sealer may bind the batch to.
         !*/
     public:
-        typedef std::function<std::string(const std::string&)> sealer;
+        typedef std::function<std::string(const std::string& name, const std::string& bytes)> sealer;
+        // The store of the master, in distillation_area().
         dialogue_store(workspace& ws, journal& j, sealer seal, sealer open);
+        // A store in folder, a path of the workspace within area ("corpus/<area>/dialogues" for a student).
+        dialogue_store(workspace& ws, journal& j, sealer seal, sealer open, const std::string& area,
+            const std::string& folder);
 
-        // Writes one batch; nothing for an empty one. Throws workspace_error.
-        void add(const std::vector<std::string>& dialogues);
+        /*
+            Writes one batch; nothing for an empty one. teacher, 16 hexadecimal digits that a student derives
+            from the model under a key of its corpus (teacher_tag()), names the teacher that wrote it, and empty a
+            batch of the generation of a master. Throws workspace_error.
+        */
+        void add(const std::vector<std::string>& dialogues, const std::string& teacher = std::string());
         // Writes the dialogues written beforehand in language unless the store holds them.
         void ensure_canonical(const std::string& language);
-        // The dialogues held, generated and written beforehand.
+        // The dialogues held, generated and written beforehand; generated(teacher) those of one teacher.
         long long count();
         long long generated();
+        long long generated(const std::string& teacher);
         // Every dialogue held, those a generation wrote, those written beforehand; each throws workspace_error for a
         // file the store cannot read or open.
         std::vector<std::string> documents();
         std::vector<std::string> generated_documents();
         std::vector<std::string> canonical_documents();
+        /*
+            Gives each dialogue held to each, those written beforehand first, then the batches in the order they
+            were written, one file read at a time, as long as each returns true. Throws workspace_error for a file
+            the store cannot read or open.
+        */
+        void for_each(const std::function<bool(std::string& dialogue)>& each);
         // Removes every file of the store.
         void clear();
 
     private:
         std::vector<file_entry> entries();
         std::vector<std::string> read(bool generated, bool canonical);
+        std::vector<std::string> read_file(const file_entry& e);
         workspace& ws_;
         journal& j_;
         sealer seal_, open_;
+        std::string area_, folder_;
     };
+
+    /*
+        The tag a student names the batches of a teacher with: 16 hexadecimal digits of the HMAC-SHA-256 of the
+        model under tag_key, a key the corpus of the session derives from its data key, so that the name of a file
+        tells the teacher to no one who does not hold that key.
+    */
+    std::string teacher_tag(const std::string& tag_key, const std::string& model);
 }
 }
 

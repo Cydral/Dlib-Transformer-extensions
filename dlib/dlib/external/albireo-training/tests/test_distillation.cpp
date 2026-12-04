@@ -23,6 +23,7 @@
 #include <dlib/data_io/language_model_data.h>
 
 #include "../../albireo/common/platform.h"
+#include "../core/corpus.h"
 #include "../core/dialogue.h"
 #include "../core/distillation.h"
 #include "../core/journal.h"
@@ -581,8 +582,8 @@ namespace
             workspace::create(albireo::join_path(root, "workspace"), install);
             journal j(albireo::join_path(root, "training.db"));
             workspace ws(albireo::join_path(root, "workspace"), install, j, 1LL << 30);
-            const auto seal = [](const std::string& plain) { return "sealed:" + plain; };
-            const auto open = [](const std::string& sealed) {
+            const auto seal = [](const std::string&, const std::string& plain) { return "sealed:" + plain; };
+            const auto open = [](const std::string&, const std::string& sealed) {
                 if (sealed.compare(0, 7, "sealed:") != 0)
                     throw std::runtime_error("not sealed here");
                 return sealed.substr(7);
@@ -604,7 +605,7 @@ namespace
                 sealed = sealed && ws.read_file(e.path, 1 << 20).compare(0, 7, "sealed:") == 0;
             check(sealed && distillation_area().size() == 32,
                 "the dialogues reach the disk sealed, in an area of their own");
-            dialogue_store other(ws, j, seal, [](const std::string&) -> std::string {
+            dialogue_store other(ws, j, seal, [](const std::string&, const std::string&) -> std::string {
                 throw std::runtime_error("another key");
             });
             bool refused = false;
@@ -614,6 +615,58 @@ namespace
             st.clear();
             check(st.count() == 0 && st.documents().empty() && j.files(distillation_area()).empty(),
                 "the erasure of the store removes every dialogue");
+
+            // The store of a student (D25): a folder of the area of its session, the batches of each teacher named
+            // by its tag, each sealed by the data key of the corpus under its own name.
+            const std::string session = to_hex(random_bytes(16));
+            const std::string data_key = random_bytes(32);
+            const auto seal_batch = [&](const std::string& name, const std::string& bytes) {
+                return seal_dialogue_batch(data_key, session, name, bytes);
+            };
+            const auto open_batch = [&](const std::string& name, const std::string& sealed) {
+                std::string bytes;
+                if (!open_dialogue_batch(data_key, session, name, sealed, bytes))
+                    throw std::runtime_error("a batch that does not open under its name");
+                return bytes;
+            };
+            ws.write_file(session, "corpus/" + session + "/other-document", "kept");
+            dialogue_store student(ws, j, seal_batch, open_batch, session, "corpus/" + session + "/dialogues");
+            const std::string tag_key = random_bytes(32);
+            const std::string a = teacher_tag(tag_key, "teacher-a"), b = teacher_tag(tag_key, "teacher-b");
+            student.add({one, two}, a);
+            student.add({two}, b);
+            student.add({one}, a);
+            student.ensure_canonical("en");
+            std::vector<std::string> fed;
+            student.for_each([&](std::string& d) { fed.push_back(d); return true; });
+            check(student.generated(a) == 3 && student.generated(b) == 1 && student.generated() == 4 &&
+                  student.count() == 4 + 18 && fed.size() == 22 && fed[18] == one && fed[20] == two &&
+                  fed.back() == one &&
+                  a.size() == 16 && a != b && a != teacher_tag(random_bytes(32), "teacher-a"),
+                "a student keeps the dialogues of each teacher in the folder of its session, those written "
+                "beforehand first, then in the order they were written");
+            long long given = 0;
+            student.for_each([&](std::string&) { return ++given < 5; });
+            bool tag_refused = false;
+            try { student.add({one}, "Teacher"); }
+            catch (const workspace_error&) { tag_refused = true; }
+            check(given == 5 && tag_refused, "the reading stops when asked, and a teacher is named by its tag alone");
+            // A batch moved under the name of another teacher does not open.
+            std::string moved_bytes;
+            for (const file_entry& e : j.files(session))
+                if (e.path.find("/teacher-" + b + "-") != std::string::npos)
+                    moved_bytes = ws.read_file(e.path, 1 << 20);
+            ws.write_file(session, "corpus/" + session + "/dialogues/teacher-" + a + "-000009-1.bin", moved_bytes);
+            bool moved_refused = false;
+            try { student.generated_documents(); }
+            catch (const workspace_error&) { moved_refused = true; }
+            ws.remove_file("corpus/" + session + "/dialogues/teacher-" + a + "-000009-1.bin");
+            student.clear();
+            bool other_kept = false;
+            for (const file_entry& e : j.files(session))
+                other_kept = other_kept || e.path == "corpus/" + session + "/other-document";
+            check(moved_refused && student.count() == 0 && other_kept,
+                "a batch opens under its own name alone, and the erasure leaves the other files of the session");
         }
         albireo::remove_tree(root);
     }

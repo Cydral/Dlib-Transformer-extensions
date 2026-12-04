@@ -11,6 +11,7 @@
 #include <dlib/data_io/language_model_data.h>
 #include <dlib/privacy/secret_formats.h>
 #include "corpus.h"
+#include "wire.h"
 #include "dialogue.h"
 #include "keys.h"
 #include "schema.h"
@@ -1389,8 +1390,7 @@ namespace training
 
     const std::vector<std::string>& distillation_languages()
     {
-        static const std::vector<std::string> v = {"en", "fr", "de", "es", "it"};
-        return v;
+        return dialogue_languages();
     }
 
     const std::string& cygnus_instructions()
@@ -1737,7 +1737,8 @@ namespace training
             if (!put(instructions, question, settings_.max_answer_tokens, settings_.temperature, a))
                 return;
             const std::string answer = clean_answer(a.text);
-            std::string why = answer.empty() ? std::string("reasoning") :
+            // An empty answer is all reasoning, or cut by its length before it began.
+            std::string why = answer.empty() ? std::string(a.finish == "length" ? "length" : "reasoning") :
                 check_answer(answer, a.finish, language, forbidden_);
             if (why.empty() && identity)
             {
@@ -1808,7 +1809,8 @@ namespace training
             return in.peek() == std::char_traits<char>::eof();
         }
 
-        // The count a file of the store names: batch-<sequence>-<count>.bin or canonical-<language>-<count>.bin.
+        // The count a file of the store names: batch-<sequence>-<count>.bin, teacher-<tag>-<sequence>-<count>.bin or
+        // canonical-<language>-<count>.bin.
         long long named_count(const std::string& path)
         {
             const size_t dot = path.rfind(".bin");
@@ -1818,44 +1820,84 @@ namespace training
             return std::atoll(path.substr(dash + 1, dot - dash - 1).c_str());
         }
 
+        // The sequence of a batch, the number before its count.
+        long long named_sequence(const std::string& name)
+        {
+            const size_t last = name.rfind('-');
+            if (last == std::string::npos || last == 0)
+                return 0;
+            const size_t before = name.rfind('-', last - 1);
+            return before == std::string::npos ? 0 : std::atoll(name.substr(before + 1).c_str());
+        }
+
         std::string file_name(const std::string& path)
         {
             const size_t slash = path.rfind('/');
             return slash == std::string::npos ? path : path.substr(slash + 1);
         }
+
+        bool generated_file(const std::string& name)
+        {
+            return name.compare(0, 6, "batch-") == 0 || name.compare(0, 8, "teacher-") == 0;
+        }
+
+        bool hex_tag(const std::string& tag)
+        {
+            return tag.size() == 16 && tag.find_first_not_of("0123456789abcdef") == std::string::npos;
+        }
+    }
+
+    std::string teacher_tag(const std::string& tag_key, const std::string& model)
+    {
+        return to_hex(hmac_sha256(tag_key, "albireo-training teacher tag\n" + model)).substr(0, 16);
     }
 
     dialogue_store::dialogue_store(workspace& ws, journal& j, sealer seal, sealer open)
-        : ws_(ws), j_(j), seal_(std::move(seal)), open_(std::move(open))
+        : ws_(ws), j_(j), seal_(std::move(seal)), open_(std::move(open)), area_(distillation_area()),
+          folder_("corpus/" + distillation_area())
+    {
+    }
+
+    dialogue_store::dialogue_store(workspace& ws, journal& j, sealer seal, sealer open, const std::string& area,
+        const std::string& folder)
+        : ws_(ws), j_(j), seal_(std::move(seal)), open_(std::move(open)), area_(area), folder_(folder)
     {
     }
 
     std::vector<file_entry> dialogue_store::entries()
     {
+        // The files of the folder of the store alone: the area of a session holds others.
+        const std::string prefix = folder_ + "/";
         std::vector<file_entry> out;
-        for (const file_entry& e : j_.files(distillation_area()))
-            if (e.complete)
+        for (const file_entry& e : j_.files(area_))
+            if (e.complete && e.path.compare(0, prefix.size(), prefix) == 0 &&
+                    e.path.find('/', prefix.size()) == std::string::npos)
                 out.push_back(e);
         std::sort(out.begin(), out.end(), [](const file_entry& a, const file_entry& b) { return a.path < b.path; });
         return out;
     }
 
-    void dialogue_store::add(const std::vector<std::string>& dialogues)
+    void dialogue_store::add(const std::vector<std::string>& dialogues, const std::string& teacher)
     {
         if (dialogues.empty())
             return;
+        if (!teacher.empty() && !hex_tag(teacher))
+            throw workspace_error("the tag of a teacher is 16 hexadecimal digits");
         long long sequence = 0;
         for (const file_entry& e : entries())
         {
             const std::string name = file_name(e.path);
-            if (name.compare(0, 6, "batch-") == 0)
-                sequence = std::max(sequence, std::atoll(name.substr(6).c_str()));
+            if (generated_file(name))
+                sequence = std::max(sequence, named_sequence(name));
         }
-        char name[64];
-        std::snprintf(name, sizeof(name), "batch-%06lld-%lld.bin", sequence + 1,
-            static_cast<long long>(dialogues.size()));
-        const std::string area = distillation_area();
-        ws_.write_file(area, "corpus/" + area + "/" + name, seal_(pack(dialogues)));
+        char name[96];
+        if (teacher.empty())
+            std::snprintf(name, sizeof(name), "batch-%06lld-%lld.bin", sequence + 1,
+                static_cast<long long>(dialogues.size()));
+        else
+            std::snprintf(name, sizeof(name), "teacher-%s-%06lld-%lld.bin", teacher.c_str(), sequence + 1,
+                static_cast<long long>(dialogues.size()));
+        ws_.write_file(area_, folder_ + "/" + name, seal_(name, pack(dialogues)));
     }
 
     void dialogue_store::ensure_canonical(const std::string& language)
@@ -1869,9 +1911,8 @@ namespace training
             dialogues.push_back(encode_dialogue({{"question", d.question}, {"answer", d.answer}}));
         if (dialogues.empty())
             return;
-        const std::string area = distillation_area();
-        ws_.write_file(area, "corpus/" + area + "/" + prefix + std::to_string(dialogues.size()) + ".bin",
-            seal_(pack(dialogues)));
+        const std::string name = prefix + std::to_string(dialogues.size()) + ".bin";
+        ws_.write_file(area_, folder_ + "/" + name, seal_(name, pack(dialogues)));
     }
 
     long long dialogue_store::count()
@@ -1886,7 +1927,17 @@ namespace training
     {
         long long n = 0;
         for (const file_entry& e : entries())
-            if (file_name(e.path).compare(0, 6, "batch-") == 0)
+            if (generated_file(file_name(e.path)))
+                n += named_count(e.path);
+        return n;
+    }
+
+    long long dialogue_store::generated(const std::string& teacher)
+    {
+        const std::string prefix = "teacher-" + teacher + "-";
+        long long n = 0;
+        for (const file_entry& e : entries())
+            if (file_name(e.path).compare(0, prefix.size(), prefix) == 0)
                 n += named_count(e.path);
         return n;
     }
@@ -1906,34 +1957,63 @@ namespace training
         return read(false, true);
     }
 
+    std::vector<std::string> dialogue_store::read_file(const file_entry& e)
+    {
+        std::string opened;
+        try
+        {
+            opened = open_(file_name(e.path), ws_.read_file(e.path, 256LL << 20));
+        }
+        catch (const std::exception& x)
+        {
+            throw workspace_error("the dialogues of " + e.path + " cannot be read: " + x.what());
+        }
+        std::vector<std::string> batch;
+        if (!unpack(opened, batch) || static_cast<long long>(batch.size()) != named_count(e.path))
+            throw workspace_error("the dialogues of " + e.path + " are out of their form");
+        return batch;
+    }
+
     std::vector<std::string> dialogue_store::read(bool generated, bool canonical)
     {
         std::vector<std::string> out;
         for (const file_entry& e : entries())
         {
-            const bool written = file_name(e.path).compare(0, 6, "batch-") == 0;
+            const bool written = generated_file(file_name(e.path));
             if (written ? !generated : !canonical)
                 continue;
-            std::string opened;
-            try
-            {
-                opened = open_(ws_.read_file(e.path, 256LL << 20));
-            }
-            catch (const std::exception& x)
-            {
-                throw workspace_error("the dialogues of " + e.path + " cannot be read: " + x.what());
-            }
-            std::vector<std::string> batch;
-            if (!unpack(opened, batch) || static_cast<long long>(batch.size()) != named_count(e.path))
-                throw workspace_error("the dialogues of " + e.path + " are out of their form");
+            std::vector<std::string> batch = read_file(e);
             out.insert(out.end(), batch.begin(), batch.end());
         }
         return out;
     }
 
+    void dialogue_store::for_each(const std::function<bool(std::string& dialogue)>& each)
+    {
+        // Those written beforehand, then the batches in the order they were written.
+        std::vector<file_entry> files = entries();
+        std::stable_sort(files.begin(), files.end(), [](const file_entry& x, const file_entry& y) {
+            const bool gx = generated_file(file_name(x.path)), gy = generated_file(file_name(y.path));
+            if (gx != gy)
+                return !gx;
+            return gx && named_sequence(file_name(x.path)) < named_sequence(file_name(y.path));
+        });
+        for (const file_entry& e : files)
+            for (std::string& d : read_file(e))
+                if (!each(d))
+                    return;
+    }
+
     void dialogue_store::clear()
     {
-        ws_.purge(distillation_area());
+        // The store of a master holds its area alone; that of a student, a folder of the area of its session.
+        if (folder_ == "corpus/" + area_)
+        {
+            ws_.purge(area_);
+            return;
+        }
+        for (const file_entry& e : entries())
+            ws_.remove_file(e.path);
     }
 }
 }

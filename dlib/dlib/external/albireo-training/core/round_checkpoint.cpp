@@ -99,8 +99,9 @@ namespace training
         // requests, the departures awaited, the computers turned away and the pause, version 9 the groups of the
         // blocks of a session that aggregates its adapters exactly, their clipping norms, the secure aggregation
         // with the residual of a member and the masked inputs its master keeps, and no longer the generator of
-        // the noise of a student; a record of an earlier version is read without them.
-        const int record_version = 9;
+        // the noise of a student, version 10 the teachers of a distillation whose students write their dialogues
+        // (D25); a record of an earlier version is read without them.
+        const int record_version = 10;
 
         // The values of a record, written and read in the same order.
         // Unqualified, so that the serializations a class of dlib declares as its friends are found.
@@ -195,6 +196,7 @@ namespace training
             put(out, s.secure_aggregation);
             put(out, s.secure_stage_seconds);
             put(out, s.secure_noise_limit);
+            put(out, s.teachers);
         }
 
         session_settings get_settings(std::istream& in, int version)
@@ -229,6 +231,8 @@ namespace training
                 s.secure_stage_seconds = get<long long>(in);
                 s.secure_noise_limit = get<double>(in);
             }
+            if (version >= 10)
+                s.teachers = get<bool>(in);
             s.check();
             return s;
         }
@@ -629,6 +633,23 @@ namespace training
         for (const auto& i : secure_inputs_)
             kept.push_back(i.second.manifest.object_id);
         put(out, kept);
+        // The teachers of a distillation whose students write their dialogues, the revision of the last
+        // assignment, and the teacher and the last report of each member and of each computer about to enter.
+        put(out, teacher_rule_);
+        put(out, static_cast<long long>(teachers_.size()));
+        for (const teacher_entry& t : teachers_)
+        {
+            put(out, t.model);
+            put(out, t.weight);
+        }
+        put(out, teacher_revision_);
+        for (const auto* group : {&members_, &joining_})
+            for (const auto& m : *group)
+            {
+                put(out, m.second.teacher);
+                put(out, m.second.teacher_revision);
+                put_json(out, m.second.teacher_report);
+            }
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -860,6 +881,48 @@ namespace training
                     if (id.size() != 32 || id.find_first_not_of("0123456789abcdef") != std::string::npos)
                         throw schema_error("checkpoint: an object of a secure aggregation out of its form");
             }
+            if (version >= 10)
+            {
+                const std::string rule = get<std::string>(in);
+                const long long count = get<long long>(in);
+                if (count < 0 || count > 8 || (count == 0) != rule.empty())
+                    throw schema_error("checkpoint: teachers out of their bounds");
+                std::vector<teacher_entry> teachers(static_cast<size_t>(count));
+                for (teacher_entry& t : teachers)
+                {
+                    t.model = get<std::string>(in);
+                    t.weight = get<double>(in);
+                }
+                if (count > 0)
+                {
+                    // Checked as the master checks them when its session is created.
+                    const long long started = e->started_;
+                    e->started_ = 0;
+                    try
+                    {
+                        e->set_teachers(rule, teachers);
+                    }
+                    catch (const std::invalid_argument&)
+                    {
+                        throw schema_error("checkpoint: teachers out of their form");
+                    }
+                    e->started_ = started;
+                }
+                e->teacher_revision_ = get<long long>(in);
+                if (e->teacher_revision_ < 1 || e->teacher_revision_ > (1LL << 53))
+                    throw schema_error("checkpoint: a revision of the teachers out of its bounds");
+                for (auto* group : {&e->members_, &e->joining_})
+                    for (auto& m : *group)
+                    {
+                        m.second.teacher = get<long long>(in);
+                        m.second.teacher_revision = get<long long>(in);
+                        m.second.teacher_report = get_json(in);
+                        if (m.second.teacher < -1 || m.second.teacher >= count || m.second.teacher_revision < 1 ||
+                                m.second.teacher_revision > e->teacher_revision_ ||
+                                !(m.second.teacher_report.is_null() || m.second.teacher_report.is_object()))
+                            throw schema_error("checkpoint: the teacher of a member out of its bounds");
+                    }
+            }
             e->outbox_.load(in, store);
             end_record(in);
             // The round of secure aggregation that the stop cut short ends here: its masked inputs leave the relay.
@@ -979,6 +1042,11 @@ namespace training
         put(out, tokenizer_rev_);
         put(out, write_part(store, parts, tag_, "secure", uplink_rev_,
             [this] { return floats_to_bytes(secure_residual_); }));
+        // The teachers of a distillation whose students write their dialogues, and where the generation stands.
+        put_json(out, teacher_body_);
+        put_json(out, teacher_state_);
+        put_json(out, teacher_told_);
+        put(out, teacher_told_at_);
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -1122,6 +1190,23 @@ namespace training
                 const std::string residual = store.get_part(get<std::string>(in));
                 if (!residual.empty())
                     e->secure_residual_ = floats_from_bytes(residual, e->layout_.size());
+            }
+            if (version >= 10)
+            {
+                e->teacher_body_ = get_json(in);
+                e->teacher_state_ = get_json(in);
+                e->teacher_told_ = get_json(in);
+                e->teacher_told_at_ = get<long long>(in);
+                if (!e->teacher_body_.is_null())
+                {
+                    // As the wire checked it when it came, and for this member.
+                    check_body("teacher", e->teacher_body_);
+                    if (e->teacher_body_["student"].as_string() != e->sign_.key_id())
+                        throw schema_error("checkpoint: the teachers of another student");
+                }
+                for (const json* j : {&e->teacher_state_, &e->teacher_told_})
+                    if (!(j->is_null() || j->is_object()))
+                        throw schema_error("checkpoint: a state of the generation out of its form");
             }
             e->outbox_.load(in, store);
             end_record(in);

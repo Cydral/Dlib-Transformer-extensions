@@ -1,0 +1,466 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#include "student_generation.h"
+
+#include <algorithm>
+#include <chrono>
+#include <random>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+#include "wire.h"
+
+namespace albireo
+{
+namespace training
+{
+    namespace
+    {
+        // A refusal that lasts until the teacher changes, an hour at most.
+        bool lasting(const std::string& reason)
+        {
+            return reason == "license" || reason == "teacher" || reason == "space" || reason == "policy";
+        }
+
+        std::string lowered(std::string s)
+        {
+            for (char& c : s)
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            return s;
+        }
+
+        // A text for the log of the computer, with the names of the teacher replaced, the longest first, case ignored.
+        std::string unnamed(const std::string& text, const std::vector<std::string>& names)
+        {
+            const std::string low = lowered(text);
+            std::string out;
+            for (size_t i = 0; i < text.size();)
+            {
+                size_t best = 0;
+                for (const std::string& name : names)
+                    if (name.size() >= 3 && name.size() > best && low.compare(i, name.size(), lowered(name)) == 0)
+                        best = name.size();
+                if (best > 0)
+                {
+                    out += "the teacher";
+                    i += best;
+                }
+                else
+                    out += text[i++];
+            }
+            return out;
+        }
+
+        const long long first_backoff = 600;
+        const long long last_backoff = 6 * 3600;
+        // A pause of the protection this long gives the teacher back to Albireo.
+        const long long hold_seconds = 120;
+    }
+
+    student_generation::student_generation(const teacher_services& services, std::shared_ptr<student_corpus> corpus,
+        const std::string& session, const distillation_settings& settings, std::function<local_policy()> policy,
+        std::function<void(const std::string&)> event, std::function<long long()> clock,
+        std::function<long long()> room)
+        : services_(services), corpus_(std::move(corpus)), session_(session), settings_(settings),
+          policy_(std::move(policy)), event_(std::move(event)), clock_(std::move(clock)), room_(std::move(room))
+    {
+        if (!corpus_ || !corpus_->dialogues())
+            throw std::invalid_argument("student_generation: a corpus of a session whose students write their "
+                "dialogues is expected");
+        if (!services_.prepare || !services_.ask || !services_.release)
+            throw std::invalid_argument("student_generation: the teachers of this computer are not available");
+        state_.target = settings_.dialogues;
+    }
+
+    student_generation::~student_generation()
+    {
+        stop();
+    }
+
+    void student_generation::start()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (thread_.joinable())
+            return;
+        stop_ = false;
+        thread_ = std::thread([this] {
+            for (;;)
+            {
+                try
+                {
+                    run();
+                    return;
+                }
+                catch (...)
+                {
+                    // An error the generation could not handle: the teacher goes back, and the generation starts again
+                    // ten minutes later, as after a failure.
+                    try
+                    {
+                        if (held_)
+                            services_.release();
+                    }
+                    catch (...)
+                    {
+                    }
+                    held_ = false;
+                    std::unique_lock<std::mutex> lock(m_);
+                    state_.state = "unavailable";
+                    state_.reason = "failed";
+                    if (cv_.wait_for(lock, std::chrono::seconds(first_backoff), [this] { return stop_; }))
+                        return;
+                }
+            }
+        });
+    }
+
+    void student_generation::stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable())
+            thread_.join();
+    }
+
+    void student_generation::set_teacher(const std::string& model)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (teacher_ == model)
+                return;
+            teacher_ = model;
+            // The window names no former teacher beside the new one while the question under way ends.
+            state_.name.clear();
+            state_.publisher.clear();
+            state_.license.clear();
+        }
+        cv_.notify_all();
+    }
+
+    student_generation::state student_generation::snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return state_;
+    }
+
+    void student_generation::set_state(const std::string& state, const std::string& reason)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        state_.state = state;
+        state_.reason = reason;
+    }
+
+    void student_generation::refresh(bool ended)
+    {
+        // The worker receives the dialogues again at the first batch, when they grew by a quarter, and at the end
+        // of a teacher: never at every batch, each feed giving it all of them.
+        const long long held = corpus_->dialogues()->generated();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            state_.dialogues = held;
+        }
+        if (held > 0 && (fed_ == 0 || held >= fed_ + fed_ / 4 || (ended && held != fed_)))
+        {
+            fed_ = held;
+            corpus_->dialogues_changed();
+        }
+    }
+
+    bool student_generation::pause(long long seconds, const std::string& model)
+    {
+        const long long until = seconds < 0 ? -1 : clock_() + seconds;
+        for (;;)
+        {
+            {
+                std::unique_lock<std::mutex> lock(m_);
+                if (stop_)
+                    return false;
+                if (teacher_ != model)
+                    return true;
+                cv_.wait_for(lock, std::chrono::seconds(1));
+                if (stop_)
+                    return false;
+                if (teacher_ != model)
+                    return true;
+            }
+            if (until >= 0 && clock_() >= until)
+                return true;
+        }
+    }
+
+    bool student_generation::wait_allowed(const std::string& model, bool& held)
+    {
+        if (!services_.allowed)
+            return true;
+        const long long since = clock_();
+        while (!services_.allowed())
+        {
+            // The people of the computer get their own model back when the pause lasts.
+            if (held && clock_() - since >= hold_seconds)
+            {
+                held = false;
+                try
+                {
+                    services_.release();
+                }
+                catch (const std::exception& e)
+                {
+                    event_(unnamed(std::string("student: the general model of Albireo waits to be given back (") +
+                        e.what() + ")", {model}));
+                }
+            }
+            std::unique_lock<std::mutex> lock(m_);
+            if (stop_ || teacher_ != model)
+                return false;
+            cv_.wait_for(lock, std::chrono::seconds(1));
+            if (stop_ || teacher_ != model)
+                return false;
+        }
+        return true;
+    }
+
+    void student_generation::run()
+    {
+        dialogue_store& store = *corpus_->dialogues();
+        std::random_device device;
+        std::string last_model;
+        for (;;)
+        {
+            std::string model;
+            {
+                std::unique_lock<std::mutex> lock(m_);
+                cv_.wait(lock, [this] { return stop_ || !teacher_.empty(); });
+                if (stop_)
+                    return;
+                model = teacher_;
+                // A new teacher: what the former one was no longer describes this computer.
+                if (model != last_model)
+                {
+                    state_.name.clear();
+                    state_.publisher.clear();
+                    state_.license.clear();
+                    state_.state = "generating";
+                    state_.reason.clear();
+                    backoff_ = first_backoff;
+                    last_model = model;
+                }
+            }
+            const auto moved = [this, &model] {
+                std::lock_guard<std::mutex> lock(m_);
+                return stop_ || teacher_ != model;
+            };
+            const auto stopping = [this] {
+                std::lock_guard<std::mutex> lock(m_);
+                return stop_;
+            };
+            const auto release = [this, &model] {
+                held_ = false;
+                try
+                {
+                    services_.release();
+                }
+                catch (const std::exception& e)
+                {
+                    event_(unnamed(std::string("student: the general model of Albireo waits to be given back (") +
+                        e.what() + ")", {model}));
+                }
+            };
+            // A refusal that lasts waits on the teacher, an hour at most; a failure waits twice longer each time, six
+            // hours at most. False when the object stops.
+            const auto refused = [&](const std::string& reason, const std::vector<std::string>& names,
+                                     const std::string& told) {
+                set_state("unavailable", reason);
+                event_(unnamed(told, names));
+                const bool lasts = lasting(reason);
+                const long long wait = lasts ? 3600 : backoff_;
+                if (!lasts)
+                    backoff_ = std::min(last_backoff, 2 * backoff_);
+                return pause(wait, model);
+            };
+            // The protection pauses the computer.
+            const auto paused = [this] { return services_.allowed && !services_.allowed(); };
+            std::vector<std::string> names = {model};
+            try
+            {
+                const std::string tag = corpus_->teacher_tag(model);
+                const long long done = store.generated(tag);
+                refresh(false);
+                if (done < settings_.dialogues)
+                {
+                    // The dialogues of this teacher fit in the workspace beside what the engine needs.
+                    const long long need = (settings_.dialogues - done) * dialogue_bytes(settings_);
+                    if (room_ && room_() < need)
+                    {
+                        if (!refused("space", names, "student: the workspace leaves no room for the dialogues of the "
+                                "teacher of the session"))
+                            return;
+                        continue;
+                    }
+                    // Nothing is prepared or asked while the protection does not let the computer compute.
+                    if (!wait_allowed(model, held_))
+                    {
+                        if (stopping())
+                            return;
+                        continue;
+                    }
+                    const local_policy policy = policy_();
+                    teacher_services::preparation p;
+                    if (!policy.teacher_generation)
+                        p.reason = "policy";
+                    else
+                    {
+                        held_ = true;
+                        try
+                        {
+                            p = services_.prepare(model, policy, moved);
+                        }
+                        catch (const std::exception& e)
+                        {
+                            p.reason = "failed";
+                            p.detail = e.what();
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(m_);
+                        if (teacher_ == model)
+                        {
+                            state_.name = p.name;
+                            state_.publisher = p.publisher;
+                            state_.license = p.license;
+                        }
+                    }
+                    names = {model, p.name, p.publisher};
+                    if (moved())
+                    {
+                        if (held_)
+                            release();
+                        continue;
+                    }
+                    if (!p.reason.empty())
+                    {
+                        if (held_)
+                            release();
+                        if (!refused(p.reason, names, "student: the teacher of the session cannot write on this "
+                                "computer (" + p.reason + (p.detail.empty() ? std::string() : ": " + p.detail) + ")"))
+                            return;
+                        continue;
+                    }
+                    // The dialogues written beforehand of the languages of the session, once, and those of the teacher.
+                    for (const std::string& language : settings_.languages)
+                        store.ensure_canonical(language);
+                    distillation_plan plan(settings_, std::vector<std::string>(), forbidden_names(names),
+                        (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()));
+                    set_state("generating", "");
+                    distillation_counts counts;
+                    std::vector<std::string> batch;
+                    const auto flush = [&] {
+                        if (batch.empty())
+                            return;
+                        long long bytes = 0;
+                        for (const std::string& d : batch)
+                            bytes += static_cast<long long>(d.size());
+                        if (room_ && room_() < bytes)
+                            throw workspace_error("the workspace leaves no room for more dialogues beside the "
+                                "checkpoints of the session");
+                        store.add(batch, tag);
+                        batch.clear();
+                        refresh(false);
+                    };
+                    /*
+                        A teacher given back during a pause of the protection is prepared again before the next
+                        question, and a question that a pause cut short is put again once the pause ends.
+                    */
+                    std::string again;
+                    const std::function<bool()> halted = [&] { return moved() || paused(); };
+                    const teacher_function ask = [&](const std::string& instructions, const std::string& question,
+                                                     long long max_tokens, double temperature, unsigned long seed) {
+                        for (;;)
+                        {
+                            teacher_answer a;
+                            if (!wait_allowed(model, held_))
+                            {
+                                a.error = "stopped";
+                                return a;
+                            }
+                            if (!held_)
+                            {
+                                const local_policy now = policy_();
+                                teacher_services::preparation q;
+                                if (!now.teacher_generation)
+                                    q.reason = "policy";
+                                else
+                                {
+                                    held_ = true;
+                                    q = services_.prepare(model, now, moved);
+                                }
+                                if (!q.reason.empty())
+                                {
+                                    again = q.reason;
+                                    a.error = "the teacher cannot write again (" + q.reason + ")";
+                                    return a;
+                                }
+                            }
+                            a = services_.ask(model, instructions, question, max_tokens, temperature, seed, halted);
+                            if (!a.ok && paused() && !moved())
+                                continue;
+                            return a;
+                        }
+                    };
+                    // Batches of 25 dialogues, or of a 64th of the dialogues of a teacher: a few dozen files at most.
+                    const size_t batch_size = static_cast<size_t>(std::max<long long>(25, settings_.dialogues / 64));
+                    plan.generate(settings_.dialogues - done, ask, moved, [&](const std::string& d) {
+                        batch.push_back(d);
+                        if (batch.size() >= batch_size)
+                            flush();
+                    }, counts);
+                    flush();
+                    if (held_)
+                        release();
+                    if (moved())
+                        continue;
+                    // An attempt that wrote dialogues brings the wait of the next one back to ten minutes.
+                    const long long written = store.generated(tag);
+                    if (written > done)
+                        backoff_ = first_backoff;
+                    if (!again.empty())
+                    {
+                        if (!refused(again, names, "student: the teacher of the session cannot write on this computer "
+                                "again (" + again + ")"))
+                            return;
+                        continue;
+                    }
+                    if (written == 0 || (!counts.error.empty() && written < settings_.dialogues))
+                    {
+                        if (!refused("failed", names, "student: the teacher of the session stopped answering after " +
+                                std::to_string(counts.kept) + " dialogues" +
+                                (counts.error.empty() ? std::string() : " (" + counts.error + ")")))
+                            return;
+                        continue;
+                    }
+                    event_("student: the teacher of the session wrote " + std::to_string(written) +
+                        " dialogues for it");
+                }
+                refresh(true);
+                set_state("ready", "");
+                backoff_ = first_backoff;
+                if (!pause(-1, model))
+                    return;
+            }
+            catch (const std::exception& e)
+            {
+                if (held_)
+                    release();
+                // The store cannot write a batch: the workspace lacks room, or a file of the store is out of its form.
+                const bool room = dynamic_cast<const workspace_error*>(&e) != nullptr;
+                if (!refused(room ? "space" : "failed", names, std::string("student: the dialogues of the session "
+                        "wait (") + e.what() + ")"))
+                    return;
+            }
+        }
+    }
+}
+}

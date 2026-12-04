@@ -140,6 +140,13 @@ namespace training
         {
             return hkdf_sha256(data_key, std::string(), "albireo-training corpus", 32);
         }
+
+        const char* const dialogue_magic = "ATG1";
+
+        std::string dialogue_key(const std::string& data_key)
+        {
+            return hkdf_sha256(data_key, std::string(), "albireo-training dialogues", 32);
+        }
     }
 
     extraction extract_text(const std::string& bytes, const std::string& family)
@@ -295,6 +302,24 @@ namespace training
         if (sealed.size() < 4 + 12 + 16 || sealed.compare(0, 4, corpus_magic) != 0) return false;
         const std::string aad = std::string(corpus_magic) + "\n" + session + "\n" + id;
         return aead_open(corpus_key(data_key), sealed.substr(4, 12), aad, sealed.substr(16), text);
+    }
+
+    std::string seal_dialogue_batch(const std::string& data_key, const std::string& session,
+        const std::string& name, const std::string& bytes)
+    {
+        const std::string nonce = random_bytes(12);
+        const std::string aad = std::string(dialogue_magic) + "\n" + session + "\n" + name;
+        return dialogue_magic + nonce + aead_seal(dialogue_key(data_key), nonce, aad, bytes);
+    }
+
+    bool open_dialogue_batch(const std::string& data_key, const std::string& session, const std::string& name,
+        const std::string& sealed, std::string& bytes)
+    {
+        bytes.clear();
+        if (sealed.size() < 4 + 12 + 16 || sealed.compare(0, 4, dialogue_magic) != 0)
+            return false;
+        const std::string aad = std::string(dialogue_magic) + "\n" + session + "\n" + name;
+        return aead_open(dialogue_key(data_key), sealed.substr(4, 12), aad, sealed.substr(16), bytes);
     }
 
     std::vector<std::string> corpus_documents(const std::string& data_key, const std::string& session,

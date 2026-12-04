@@ -541,6 +541,12 @@ namespace training
         bool secure_aggregation = false;
         long long secure_stage_seconds = 600;
         double secure_noise_limit = 13;
+        /*
+            A distillation whose students write their dialogues with the teachers their master lists (D25): its
+            members receive "teacher" messages, which a member of another session refuses. A student reads it
+            from the description; master_engine::set_teachers() sets it on the master.
+        */
+        bool teachers = false;
         long long group_count() const;
         // The blocks of group trains, one entry per block: all of them when block_groups is empty.
         std::vector<bool> trained_blocks(long long group, size_t blocks) const;
@@ -627,6 +633,12 @@ namespace training
         // The schema of the pool the session runs (D23): its name, whether it is the default schema of the pool,
         // the version of its rules and its lineage, the session of its first version; null outside a pool.
         json schema;
+        /*
+            A distillation whose students write their dialogues (D25): the dialogues each student writes with each
+            teacher it receives, their languages, and the bound and the temperature of an answer, to which the
+            engine adds the rule and the number of its teachers (master_engine::set_teachers()); null otherwise.
+        */
+        json distillation;
     };
 
     struct student_privacy
@@ -652,6 +664,13 @@ namespace training
         double vote_epsilon = 0;
         double max_epsilon = 0;
         double delta = 1e-6;
+    };
+
+    // A teacher of a distillation whose students write their dialogues (D25): a model of Albireo and its weight.
+    struct teacher_entry
+    {
+        std::string model;          // its identifier in the catalog of Albireo
+        double weight = 1;          // 0.01 to 100
     };
 
     struct round_record
@@ -788,6 +807,34 @@ namespace training
         void resume();
         bool paused() const { return paused_; }
 
+        /*!
+            requires
+                - Before the first step, and before description(): rule is "draw" or "assigned", and teachers
+                  holds 1 to 8 models of Albireo, each once, with weights from 0.01 to 100.
+            ensures
+                - Makes the session a distillation whose students write their dialogues with these teachers
+                  (D25). Each member receives them in a "teacher" message sealed for it, at its admission
+                  and whenever it asks for the state again: the whole list under the draw, and under the
+                  assignment the teacher its master assigned it, or the whole list until it does. The
+                  description carries the rule and the number of the teachers, never their models.
+            throws
+                - std::invalid_argument on a rule or a list out of its bounds, or once the session runs.
+        !*/
+        void set_teachers(const std::string& rule, const std::vector<teacher_entry>& teachers);
+        const std::vector<teacher_entry>& teachers() const { return teachers_; }
+        const std::string& teacher_rule() const { return teacher_rule_; }
+
+        /*!
+            ensures
+                - Under the rule "assigned", gives a member, or a computer accepted and about to enter, the
+                  teacher of that rank of the list, or the draw again with rank -1: a member receives its
+                  teacher at once in a new revision, a computer about to enter at its admission. Assigning
+                  the teacher a member holds already changes nothing.
+            throws
+                - std::invalid_argument for a key that is neither, a rank out of the list, or another rule.
+        !*/
+        void assign_teacher(const std::string& key_id, long long rank);
+
         // What a master knows of one of its members, for the window that lists its pool.
         struct member_state
         {
@@ -800,6 +847,12 @@ namespace training
             bool joining = false;        // accepted, waiting for the next round or extension to enter
             bool in_cohort = false;      // drawn for the round under way
             bool contributed = false;    // its update of the round under way has arrived
+            // In a distillation whose students write their dialogues: the rank of the teacher its master assigned
+            // it, -1 for the draw, and where its generation stands as its last report tells (state, reason of an
+            // unavailable teacher, dialogues rounded down to a power of two), empty before one comes.
+            long long teacher = -1;
+            std::string teacher_state, teacher_reason;
+            long long teacher_dialogues = 0;
         };
 
         // Its members and those joining, by their key, oldest first.
@@ -900,6 +953,9 @@ namespace training
             long long resynced_at = 0;         // when it last received the state of the session again
             int resyncs = 0;                   // states sent again since its last update taken
             long long share = -1;              // its share of the data of the master, given at its admission
+            long long teacher = -1;            // the rank of the teacher its master assigned it, -1 for the draw
+            long long teacher_revision = 1;    // of its "teacher" message, which an assignment alone changes
+            json teacher_report;               // the "teacher" member of its last report, null before one
         };
 
         struct data_share
@@ -939,6 +995,10 @@ namespace training
         void post_object(const std::string& kind, const std::string& data, json& manifest, std::string* id = nullptr);
         void assign_share(member& m);
         void send_data(const std::string& id, member& m);
+        // The teachers of a member, in a new revision, in a distillation whose students write their dialogues.
+        void send_teacher(const std::string& id, const member& m);
+        void read_report(member& m, const json& body);
+        static void teacher_of(const member& from, member_state& to);
         void decide(bool accepted, double step, const std::vector<float>& direction, const json& manifest);
         bool read_inbox();
         void on_subscription(const std::string& inner);
@@ -1092,6 +1152,12 @@ namespace training
             direction_rev_ = 1;
         std::vector<data_share> data_;         // the data of the master, by share
         std::string tokenizer_, tokenizer_digest_;   // the tokenizer of the session and its SHA-256
+        // The teachers of a distillation whose students write their dialogues, and the last revision an
+        // assignment gave a member: a member keeps the revision of its last assignment, 1 before any, so that its
+        // draw changes with its assignment alone, never when its teachers are sent again.
+        std::string teacher_rule_;
+        std::vector<teacher_entry> teachers_;
+        long long teacher_revision_ = 1;
     };
 
     class student_engine
@@ -1138,6 +1204,25 @@ namespace training
         // How the storage of the computer stands, which the daily report tells the master: "ok", "low"
         // or "full".
         void set_storage(const std::string& state);
+
+        /*
+            In a distillation whose students write their dialogues (D25): the body of the last "teacher" message
+            of the master, null before one comes, and the model this member writes its dialogues with
+            (drawn_teacher()), empty before its master tells. A message of a revision the member holds already
+            changes nothing.
+        */
+        const json& teacher_body() const { return teacher_body_; }
+        std::string teacher() const;
+        /*
+            requires
+                - state is "generating", "ready" or "unavailable", reason one of teacher_unavailable_reasons()
+                  for "unavailable" and empty otherwise, dialogues 0 or more.
+            ensures
+                - Where the generation of the dialogues stands on this computer, which a report tells the
+                  master: a change leaves at the next step, at most one each ten minutes besides, the
+                  dialogues rounded down to a power of two; the daily report carries it too.
+        */
+        void set_teacher_state(const std::string& state, const std::string& reason, long long dialogues);
 
         long long round() const { return round_; }
         bool accepted() const { return !keys_.empty(); }
@@ -1231,6 +1316,7 @@ namespace training
         void on_state(const envelope& e);
         void ask_resync(const std::string& why);
         void on_data(const envelope& e);
+        void on_teacher(const envelope& e);
         void on_round(const envelope& e);
         // The release of the update of a round of secure aggregation, and the two messages of its master that
         // follow: the boxes of the neighbours, and the survivors and the dropped.
@@ -1313,6 +1399,12 @@ namespace training
         std::string tokenizer_digest_, expected_tokenizer_;
         unsigned long long tokenizer_rev_ = 1;
         std::function<void(tokenizer_ptr)> tokenizer_receiver_;
+        json teacher_body_;                       // the last "teacher" message of the master, null before one
+        json teacher_state_;                      // the "teacher" member of the next report, null for none
+        json teacher_told_;                       // the one the last report carried
+        long long teacher_told_at_ = 0;           // when a report last carried a change of it
+        // A report that carries what changed of the generation, when the time allows it; the caller sends it.
+        json report_body();
     };
 
     // The documents of a share of the data of a master, each behind its length on eight bytes; unpack_documents()
