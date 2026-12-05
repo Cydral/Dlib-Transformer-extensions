@@ -4,7 +4,8 @@
      The window of Windows of the component, in WinUI 3 (C++/WinRT), unpackaged and self-contained: the
      folder it is built to holds the runtime of the Windows App SDK it needs. Its pages come from the
      portable model of the component (windows/model), built here as they are in the build of CMake. -->
-<Project ToolsVersion="17.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<Project ToolsVersion="17.0" DefaultTargets="Build" InitialTargets="AlbireoCheckTools"
+         xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <!-- The folders of the NuGet packages of packages.config, which the restore writes under packages. -->
   <PropertyGroup Label="Packages">
     <AlbireoCppWinRT>packages\Microsoft.Windows.CppWinRT.2.0.250303.1\build\native</AlbireoCppWinRT>
@@ -38,6 +39,11 @@
     <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <!-- The hybrid CRT of an application without package: no reference to the runtime packages of Visual C++
+         (VCLibs), which it does not load, and no warning on the static runtime of C++ in a project of the type
+         Windows Store (HybridCRT.md of the Windows App SDK). -->
+    <WinUISDKReferences>false</WinUISDKReferences>
+    <UseCrtSDKReferenceStaticWarning>false</UseCrtSDKReferenceStaticWarning>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <ItemGroup Label="ProjectConfigurations">
@@ -176,6 +182,24 @@
     <Import Project="$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.targets"
             Condition="Exists('$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.targets')" />
   </ImportGroup>
+  <!-- The C++ tools of the Universal Windows Platform for v143, an option of the workload Desktop development with C++
+       (component Microsoft.VisualStudio.ComponentGroup.UWP.VC), bring the projects of the type Windows Store that
+       WinUI 3 in C++ builds as: without them this project has no version of the SDK, which C++/WinRT reports as a
+       kit older than 10.0.17134.0 (MSB8036). The restore of the packages does not need them. -->
+  <Target Name="AlbireoCheckTools" Condition="'$(ExcludeRestorePackageImports)'!='true'">
+    <PropertyGroup>
+      <AlbireoVcTargets>$([MSBuild]::EnsureTrailingSlash('$(VCTargetsPath)'))</AlbireoVcTargets>
+      <AlbireoStoreType>$(AlbireoVcTargets)Application Type\$(ApplicationType)</AlbireoStoreType>
+      <AlbireoToolset>$(AlbireoStoreType)\$(ApplicationTypeRevision)\Platforms\$(Platform)</AlbireoToolset>
+      <AlbireoToolset>$(AlbireoToolset)\PlatformToolsets\$(PlatformToolset)</AlbireoToolset>
+      <AlbireoTools>Visual Studio lacks the C++ (v143) Universal Windows Platform tools, which</AlbireoTools>
+      <AlbireoTools>$(AlbireoTools) WinUI 3 in C++ builds with: add them in the Visual Studio</AlbireoTools>
+      <AlbireoTools>$(AlbireoTools) Installer, an option of the workload Desktop development with</AlbireoTools>
+      <AlbireoTools>$(AlbireoTools) C++ (component Microsoft.VisualStudio.ComponentGroup.UWP.VC).</AlbireoTools>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(AlbireoToolset)')"
+           Text="$(AlbireoTools) The missing folder is $(AlbireoToolset)." />
+  </Target>
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>
       <AlbireoRestore>msbuild AlbireoTraining.sln -t:restore -p:RestorePackagesConfig=true</AlbireoRestore>

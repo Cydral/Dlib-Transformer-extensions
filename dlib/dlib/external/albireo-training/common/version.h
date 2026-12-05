@@ -12,6 +12,9 @@
 
 #define ALBIREO_TRAINING_PRODUCT_NAME "Albireo-Training"
 #define ALBIREO_TRAINING_COPYRIGHT "Copyright (C) 2026 Cydral Technology, France"
+// The website of the publisher and the repository of the sources, which the window About names.
+#define ALBIREO_TRAINING_WEBSITE_URL "https://cydral-technology.eu"
+#define ALBIREO_TRAINING_PROJECT_URL "https://github.com/Cydral/Dlib-Transformer-extensions"
 /*
     What the component needs of Albireo, which its update feed announces with each version: the
     first version of Albireo whose local interface serves the models a distillation asks for

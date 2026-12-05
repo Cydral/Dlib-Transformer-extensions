@@ -148,7 +148,8 @@ target_include_directories(training_window_model PUBLIC ${TRAINING_INCLUDE_DIR})
 target_compile_options(training_window_model PRIVATE ${TRAINING_WARNINGS})
 
 # The programs: the collector and the worker on every system, the service, the icon and the
-# installer on Windows, whose payload is a ZIP of the four programs held as a resource.
+# installer on Windows, whose payload is a ZIP of the four programs, and of the window of WinUI 3 when it was built,
+# held as a resource.
 add_library(training_programs STATIC core/channel.cpp core/collector.cpp core/probe.cpp core/feed.cpp)
 target_link_libraries(training_programs PUBLIC training_collect)
 
@@ -266,14 +267,19 @@ if (WIN32)
       target_link_options(albireo-training-service PRIVATE -municode)
       target_link_options(albireo-training PRIVATE -municode)
    endif()
+   # The payload (windows/payload.cmake): the four programs, their licenses, and the window of WinUI 3 with its runtime
+   # when it was built in bin/window beforehand (README.md). It is made again at every build, since the build of the
+   # window is not one of this project, and written only when it changed.
    set(TRAINING_PAYLOAD ${CMAKE_BINARY_DIR}/payload/training-payload.zip)
-   add_custom_command(OUTPUT ${TRAINING_PAYLOAD}
-      COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/payload
-      COMMAND ${CMAKE_COMMAND} -E chdir $<TARGET_FILE_DIR:albireo-training-service> ${CMAKE_COMMAND} -E tar cf
-         ${TRAINING_PAYLOAD} --format=zip albireo-training-service.exe albireo-training-collector.exe
-         albireo-training-worker.exe albireo-training.exe
-      DEPENDS albireo-training-service albireo-training-collector albireo-training-worker albireo-training
+   add_custom_target(training-payload
+      COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE_DIR:albireo-training-service> -DPAYLOAD=${TRAINING_PAYLOAD}
+         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR} -DDLIB=${TRAINING_DLIB_DIR}
+         -P ${CMAKE_CURRENT_SOURCE_DIR}/windows/payload.cmake
+      BYPRODUCTS ${TRAINING_PAYLOAD}
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/windows/payload.cmake
       VERBATIM)
+   add_dependencies(training-payload albireo-training-service albireo-training-collector albireo-training-worker
+      albireo-training)
    configure_file(windows/setup.rc.in ${CMAKE_BINARY_DIR}/payload/setup.rc @ONLY)
    set_source_files_properties(${CMAKE_BINARY_DIR}/payload/setup.rc PROPERTIES OBJECT_DEPENDS ${TRAINING_PAYLOAD})
    # The wizard of the installer draws itself with the same layer of interface as the window.
@@ -282,6 +288,7 @@ if (WIN32)
    target_link_libraries(albireo-training-setup PRIVATE training_windows training_programs comctl32 windowscodecs
       shell32 ole32 oleaut32 uuid gdi32)
    target_compile_options(albireo-training-setup PRIVATE ${TRAINING_WARNINGS})
+   add_dependencies(albireo-training-setup training-payload)
    if (MINGW)
       target_link_options(albireo-training-setup PRIVATE -municode)
    endif()

@@ -1326,3 +1326,53 @@
     {"corpus_running", {"Corpus: {d} documents (inventory running)", "Corpus : {d} documents (inventaire en cours)",
                         "Korpus: {d} Dokumente (Inventur l\xC3\xA4uft)", "Corpus: {d} documenti (inventario in corso)",
                         "Corpus: {d} documentos (inventario en curso)"}},
+    {"service_menu", {"Service", "Service", "Dienst", "Servizio", "Servicio"}},
+    {"service_start", {"Start the service", "D\xC3\xA9marrer le service", "Dienst starten", "Avvia il servizio",
+                       "Iniciar el servicio"}},
+    {"service_stop", {"Stop the service", "Arr\xC3\xAAter le service", "Dienst beenden", "Arresta il servizio",
+                      "Detener el servicio"}},
+    {"service_restart", {"Restart the service", "Red\xC3\xA9marrer le service", "Dienst neu starten",
+                         "Riavvia il servizio", "Reiniciar el servicio"}},
+    {"service_no_installer", {"This account cannot control the service, and the installer of the component is "
+                              "missing from the folder of the service: an administrator starts or stops it in the "
+                              "services of Windows.",
+                              "Ce compte ne peut pas commander le service, et l'installeur du composant manque "
+                              "dans le dossier du service : un administrateur le d\xC3\xA9marre ou l'arr\xC3\xAAte "
+                              "dans les services de Windows.",
+                              "Dieses Konto kann den Dienst nicht steuern, und das Installationsprogramm der "
+                              "Komponente fehlt im Ordner des Dienstes: ein Administrator startet oder beendet ihn "
+                              "in den Diensten von Windows.",
+                              "Questo account non pu\xC3\xB2 comandare il servizio e il programma di installazione "
+                              "del componente manca nella cartella del servizio: un amministratore lo avvia o lo "
+                              "arresta nei servizi di Windows.",
+                              "Esta cuenta no puede controlar el servicio y falta el instalador del componente en la "
+                              "carpeta del servicio: un administrador lo inicia o lo detiene en los servicios de "
+                              "Windows."}},
+    {"service_disabled", {"The service is disabled: an administrator enables it in the services of Windows.",
+                          "Le service est d\xC3\xA9sactiv\xC3\xA9 : un administrateur le r\xC3\xA9" "active dans les "
+                          "services de Windows.",
+                          "Der Dienst ist deaktiviert: ein Administrator aktiviert ihn in den Diensten von Windows.",
+                          "Il servizio \xC3\xA8 disattivato: un amministratore lo riattiva nei servizi di Windows.",
+                          "El servicio est\xC3\xA1 deshabilitado: un administrador lo habilita en los servicios de "
+                          "Windows."}},
+    {"about", {"About Albireo-Training", "\xC3\x80 propos d'Albireo-Training", "\xC3\x9C" "ber Albireo-Training",
+               "Informazioni su Albireo-Training", "Acerca de Albireo-Training"}},
+    {"about_text", {"This computer trains small language models with the other computers of a session while it is "
+                    "idle. Its documents never leave it: only the updates of the model travel, sealed for the master "
+                    "of the session, through the relay of the website.",
+                    "Cet ordinateur entra\xC3\xAEne de petits mod\xC3\xA8les de langue avec les autres ordinateurs "
+                    "d'une session pendant qu'il est inoccup\xC3\xA9. Ses documents ne le quittent jamais : seules "
+                    "les mises \xC3\xA0 jour du mod\xC3\xA8le circulent, scell\xC3\xA9" "es pour le ma\xC3\xAEtre de "
+                    "la session, par le relais du site.",
+                    "Dieser Rechner trainiert kleine Sprachmodelle mit den anderen Rechnern einer Sitzung, "
+                    "w\xC3\xA4hrend er nicht benutzt wird. Seine Dokumente verlassen ihn nie: nur die "
+                    "Aktualisierungen des Modells werden \xC3\xBC" "bertragen, f\xC3\xBCr den Master der Sitzung "
+                    "versiegelt, \xC3\xBC" "ber das Relais der Website.",
+                    "Questo computer addestra piccoli modelli linguistici con gli altri computer di una sessione "
+                    "mentre \xC3\xA8 inattivo. I suoi documenti non lo lasciano mai: viaggiano solo gli "
+                    "aggiornamenti del modello, sigillati per il master della sessione, attraverso il rel\xC3\xA8 "
+                    "del sito.",
+                    "Este ordenador entrena peque\xC3\xB1os modelos de lenguaje con los dem\xC3\xA1s ordenadores de "
+                    "una sesi\xC3\xB3n mientras est\xC3\xA1 inactivo. Sus documentos nunca salen de \xC3\xA9l: solo "
+                    "viajan las actualizaciones del modelo, selladas para el maestro de la sesi\xC3\xB3n, a "
+                    "trav\xC3\xA9s del rel\xC3\xA9 del sitio web."}},

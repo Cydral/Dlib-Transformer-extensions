@@ -74,6 +74,7 @@ namespace albireo { void set_ui_language(const std::string& code); }
 #include "../common/version.h"
 #include "resource.h"
 #include "service_pipe.h"
+#include "setup_lock.h"
 #include "../core/channel.h"
 #include "../core/grant.h"
 #include "../core/keys.h"
@@ -95,6 +96,8 @@ namespace
     const UINT open_message = WM_APP + 2;
     // A new icon asks the one at work to leave its place to it (--replace), after an update of its program.
     const UINT replace_message = WM_APP + 3;
+    // The end of a command of the service from the menu of the icon (control_service()).
+    const UINT service_message = WM_APP + 4;
     const wchar_t* const tray_class = L"AlbireoTrainingTray";
 
     // The window of the icon at work in the session: at the top level, or among the windows of messages alone,
@@ -110,7 +113,8 @@ namespace
     // The reading of the service by the icon, and the blinking of the icon while the component computes.
     const UINT_PTR state_timer = 3, blink_timer = 4;
     enum { id_open = 100, id_quit, id_update, id_tab, id_text, id_enable, id_disable, id_selftest, id_check,
-           id_check_failure, id_download, id_field0 = 200, id_action0 = 300, id_pick0 = 400 };
+           id_check_failure, id_download, id_service_start, id_service_stop, id_service_restart, id_about,
+           id_field0 = 200, id_action0 = 300, id_pick0 = 400 };
     // The pages, in the order of the model (window_model::page), which the rows, the actions and the texts follow.
     enum { tab_state, tab_workspace, tab_resources, tab_data, tab_master, tab_student, tab_observation, tab_settings,
            tab_count };
@@ -2638,6 +2642,22 @@ namespace
         return p;
     }
 
+    /*
+        Whether an installation of the component runs: the progress it writes names a process that still runs, and
+        changed within ten minutes or started within the hour, as the icon counts it (window_model::view_of_icon()),
+        so that a progress an installation cut short left behind holds nothing; or, for SYSTEM and the
+        administrators alone, whom it lets read it, the mutex of the installations is held.
+    */
+    bool installation_under_way()
+    {
+        bool runs = false;
+        const json p = read_update_progress(runs);
+        const long long now = static_cast<long long>(std::time(nullptr));
+        const long long changed = p["time"].as_int(0), started = p["started"].as_int(0);
+        const bool recent = (changed > 0 && now - changed < 600) || (started > 0 && now - started < 3600);
+        return (runs && recent) || win::setup_running();
+    }
+
     int frame_of(albireo::training::window_model::icon_frame f)
     {
         using albireo::training::window_model::icon_frame;
@@ -2734,11 +2754,189 @@ namespace
         set_tooltip(tooltip_of(view));
     }
 
+    /*
+        The window of the component: the window of WinUI 3 that the installer places beside the icon
+        (window\AlbireoTraining.exe), which brings back the one already open in the session, or the window of the
+        icon when that one is absent, does not start, or is being replaced by an installation.
+    */
+    void open_window()
+    {
+        const std::wstring folder = widen(join_path(executable_dir(), "window"));
+        const std::wstring program = folder + L"\\AlbireoTraining.exe";
+        const DWORD attributes = GetFileAttributesW(program.c_str());
+        // An installation under way replaces the files of that window: the icon shows its own meanwhile.
+        if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !installation_under_way())
+        {
+            std::wstring line = L"\"" + program + L"\"";
+            std::vector<wchar_t> buffer(line.begin(), line.end());
+            buffer.push_back(L'\0');
+            STARTUPINFOW start = {};
+            start.cb = sizeof(start);
+            PROCESS_INFORMATION process = {};
+            // The window started on a request of the user takes the foreground the icon holds.
+            AllowSetForegroundWindow(ASFW_ANY);
+            if (CreateProcessW(program.c_str(), buffer.data(), nullptr, nullptr, FALSE, 0, nullptr, folder.c_str(),
+                    &start, &process))
+            {
+                CloseHandle(process.hThread);
+                CloseHandle(process.hProcess);
+                return;
+            }
+        }
+        show_window(GetModuleHandleW(nullptr));
+    }
+
+    /*
+        The installer of the folder of the service runs a command of the service (/service start, stop or
+        restart) with the consent of an administrator, and the icon waits for it, three minutes at most; false when
+        that installer is not there. The installer tells by itself what it could not do.
+    */
+    bool installer_command(const std::string& action)
+    {
+        const std::wstring folder = win::service_folder();
+        if (folder.empty())
+            return false;
+        const std::wstring setup = folder + L"\\albireo-training-setup.exe";
+        const DWORD attributes = GetFileAttributesW(setup.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
+            return false;
+        // The prompt of the elevation is work of the shell, which asks for COM in a single-threaded apartment.
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        SHELLEXECUTEINFOW info = {};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        info.lpVerb = L"runas";
+        info.lpFile = setup.c_str();
+        const std::wstring params = L"/service " + widen(action);
+        info.lpParameters = params.c_str();
+        // The installer opens no window of its own here, and the boxes of its messages must show.
+        info.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&info) && info.hProcess)
+        {
+            WaitForSingleObject(info.hProcess, 3 * 60 * 1000);
+            CloseHandle(info.hProcess);
+        }
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        return true;
+    }
+
+    // One command of the service at a time, from the menu of the icon.
+    std::atomic<bool> service_command_running{false};
+
+    /*
+        Starts, stops or restarts the service through its manager, which the installer lets the interactive users
+        do. Without that right, as with a registration made before the installer gave it, or when the service does
+        not stop within half a minute, the installer of the folder of the service does it with the consent of an
+        administrator, ending a service that does not stop. On a thread of its own, so that the icon answers
+        meanwhile; the icon is told the outcome: 0 done or handed to the installer, 1 no installer to hand it to,
+        2 a service an administrator disabled.
+    */
+    void control_service(const std::string& action, HWND h)
+    {
+        if (service_command_running.exchange(true))
+            return;
+        std::thread([action, h]() {
+            bool done = false, disabled = false;
+            const SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+            const SC_HANDLE s = scm ? OpenServiceW(scm, L"AlbireoTraining", SERVICE_START | SERVICE_STOP |
+                SERVICE_QUERY_STATUS) : nullptr;
+            if (s)
+            {
+                done = true;
+                if (action != "start")
+                {
+                    SERVICE_STATUS st = {};
+                    done = ControlService(s, SERVICE_CONTROL_STOP, &st) != FALSE ||
+                        GetLastError() == ERROR_SERVICE_NOT_ACTIVE;
+                    for (int i = 0; done && i < 300; ++i)
+                    {
+                        if (QueryServiceStatus(s, &st) && st.dwCurrentState == SERVICE_STOPPED)
+                            break;
+                        Sleep(100);
+                    }
+                    done = done && QueryServiceStatus(s, &st) && st.dwCurrentState == SERVICE_STOPPED;
+                }
+                if (done && action != "stop")
+                {
+                    done = StartServiceW(s, 0, nullptr) != FALSE || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
+                    disabled = !done && GetLastError() == ERROR_SERVICE_DISABLED;
+                }
+                CloseServiceHandle(s);
+            }
+            if (scm)
+                CloseServiceHandle(scm);
+            WPARAM outcome = 0;
+            if (disabled)
+                outcome = 2;
+            else if (!done && !installer_command(action))
+                outcome = 1;
+            service_command_running = false;
+            PostMessageW(h, service_message, outcome, 0);
+        }).detach();
+    }
+
+    // Opens a link of the window About, the two it names alone.
+    HRESULT CALLBACK about_callback(HWND, UINT note, WPARAM, LPARAM lp, LONG_PTR)
+    {
+        if (note == TDN_HYPERLINK_CLICKED && lp)
+        {
+            const std::wstring link = reinterpret_cast<const wchar_t*>(lp);
+            if (link == widen(ALBIREO_TRAINING_WEBSITE_URL) || link == widen(ALBIREO_TRAINING_PROJECT_URL))
+                ShellExecuteW(nullptr, L"open", link.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return S_OK;
+    }
+
+    // The window About: the version, what the component does, its publisher and the repository of its sources.
+    void show_about()
+    {
+        static bool shown = false;
+        if (shown)
+            return;
+        shown = true;
+        const std::wstring title = tr("about"), version = widen(std::string(ALBIREO_TRAINING_PRODUCT_NAME) + " " +
+            ALBIREO_TRAINING_VERSION), text = tr("about_text"), website = widen(ALBIREO_TRAINING_WEBSITE_URL),
+            project = widen(ALBIREO_TRAINING_PROJECT_URL);
+        const std::wstring footer = widen(ALBIREO_TRAINING_COPYRIGHT) + L"\n<a href=\"" + website + L"\">" +
+            website.substr(8) + L"</a>    <a href=\"" + project + L"\">" + project.substr(8) + L"</a>";
+        TASKDIALOGCONFIG config = {};
+        config.cbSize = sizeof(config);
+        config.hInstance = GetModuleHandleW(nullptr);
+        config.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_HICON_MAIN |
+            TDF_POSITION_RELATIVE_TO_WINDOW;
+        config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+        config.pszWindowTitle = title.c_str();
+        config.hMainIcon = static_cast<HICON>(LoadImageW(config.hInstance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+        config.pszMainInstruction = version.c_str();
+        config.pszContent = text.c_str();
+        config.pszFooter = footer.c_str();
+        config.pfCallback = about_callback;
+        TaskDialogIndirect(&config, nullptr, nullptr, nullptr);
+        if (config.hMainIcon)
+            DestroyIcon(config.hMainIcon);
+        shown = false;
+    }
+
     LRESULT CALLBACK tray_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
         if (msg == open_message)
         {
-            show_window(GetModuleHandleW(nullptr));
+            open_window();
+            return 0;
+        }
+        if (msg == service_message)
+        {
+            if (wp == 1)
+                MessageBoxW(nullptr, tr("service_no_installer").c_str(), L"Albireo-Training", MB_ICONWARNING);
+            else if (wp == 2)
+                MessageBoxW(nullptr, tr("service_disabled").c_str(), L"Albireo-Training", MB_ICONWARNING);
+            // The state of the service shows at once: the icon reads it every second for half a minute.
+            icon.fast_until = GetTickCount64() + 30000;
+            SetTimer(h, state_timer, 1000, nullptr);
+            read_state();
             return 0;
         }
         if (msg == replace_message)
@@ -2769,7 +2967,7 @@ namespace
         const UINT event = LOWORD(lp);
         if (msg == tray_message && (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONDBLCLK))
         {
-            show_window(GetModuleHandleW(nullptr));
+            open_window();
             return 0;
         }
         // The shell of the version 4 sends WM_CONTEXTMENU after the buttons of the mouse: the menu opens once.
@@ -2779,6 +2977,7 @@ namespace
             const std::string offered = icon.ready;
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, id_open, tr("open").c_str());
+            SetMenuDefaultItem(menu, id_open, FALSE);
             if (!offered.empty())
                 AppendMenuW(menu, MF_STRING, id_update, say("install_update", {{L"{v}", widen(offered)}}).c_str());
             // The check of the updates, and under it what the last one says in a few words, whose entry opens its
@@ -2797,6 +2996,27 @@ namespace
                     AppendMenuW(menu, MF_STRING, id_download,
                         (L"      " + say("download_metered", {{L"{v}", widen(metered)}})).c_str());
             }
+            /*
+                The service: restarted and stopped while it runs, started while it is stopped; the commands wait
+                while it starts or stops, while the menu sent one that did not end, and while an installation runs,
+                which stops and starts the service as it needs. No registration of the service grays the whole entry.
+            */
+            const DWORD state = win::service_state();
+            const bool running = state == SERVICE_RUNNING,
+                free = !service_command_running && !installation_under_way();
+            HMENU manage = CreatePopupMenu();
+            AppendMenuW(manage, MF_STRING | (running && free ? 0 : MF_GRAYED), id_service_restart,
+                tr("service_restart").c_str());
+            if (running || state == SERVICE_START_PENDING)
+                AppendMenuW(manage, MF_STRING | (running && free ? 0 : MF_GRAYED), id_service_stop,
+                    tr("service_stop").c_str());
+            else
+                AppendMenuW(manage, MF_STRING | (state == SERVICE_STOPPED && free ? 0 : MF_GRAYED), id_service_start,
+                    tr("service_start").c_str());
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_POPUP | (state == 0 ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(manage),
+                tr("service_menu").c_str());
+            AppendMenuW(menu, MF_STRING, id_about, tr("about").c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, id_quit, tr("quit").c_str());
             // The shell of the version 4 gives where the menu opens, under the icon when the keyboard opens it.
@@ -2808,8 +3028,12 @@ namespace
             // The menu of an icon closes at a click elsewhere once its window received a message.
             PostMessageW(h, WM_NULL, 0, 0);
             DestroyMenu(menu);
-            if (cmd == id_open) show_window(GetModuleHandleW(nullptr));
+            if (cmd == id_open) open_window();
             else if (cmd == id_quit) PostQuitMessage(0);
+            else if (cmd == id_service_start) control_service("start", h);
+            else if (cmd == id_service_stop) control_service("stop", h);
+            else if (cmd == id_service_restart) control_service("restart", h);
+            else if (cmd == id_about) show_about();
             else if (cmd == id_check)
             {
                 // Any user asks: the service reads the feed once a minute at most, and the icon says the outcome.

@@ -365,12 +365,82 @@ namespace
         double looked_ = -1e9;
     };
 
+    /*
+        Whether the folders on the path of folder, from the first under its drive root to its parent, exist and only
+        SYSTEM and the administrators change them: no other account can rename one of them and put a folder of its
+        own in the place of the next.
+    */
+    bool parents_admin_only(const std::string& folder)
+    {
+        std::wstring full(32768, L'\0');
+        const DWORD n = GetFullPathNameW(widen(folder).c_str(), static_cast<DWORD>(full.size()), &full[0], nullptr);
+        if (n == 0 || n >= full.size())
+            return false;
+        full.resize(n);
+        for (size_t at = 3; at < full.size(); ++at)
+            if (full[at] == L'\\' && !folder_admin_only(narrow(full.substr(0, at))))
+                return false;
+        return true;
+    }
+
+    /*
+        A folder of the service made with the owner and the permissions that secure_folder() gives, or found owned
+        by SYSTEM or the administrators, a link of theirs to a folder of theirs included: a folder that another
+        account made, which secure_folder() would take over while it is empty, is refused, since a handle its maker
+        opened beforehand would keep its rights over it. Its parent must exist; with weigh_parents, the folders on
+        its path must be changed by SYSTEM and the administrators alone before a new one is made in them, which
+        the root of a workspace a setting names needs and the data folder under ProgramData does not. The data
+        folder and the root of the workspace go through it before secure_folder(), whatever the shared layer does
+        for Albireo and Pseudalis.
+    */
+    bool claim_owned_folder(const std::string& folder, bool weigh_parents, std::string& error)
+    {
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            if (dir_exists(folder) || is_link(folder) || file_exists(folder))
+            {
+                if (dir_exists(folder) && owned_by_system(folder) && owned_by_system(final_path(folder)))
+                    return true;
+                error = folder + " was made by another account than SYSTEM and the administrators: delete it, then "
+                    "start the service again";
+                return false;
+            }
+            if (!dir_exists(parent_path(folder)) || (weigh_parents && !parents_admin_only(folder)))
+            {
+                error = "the folders that would hold " + folder + " must exist and be changed by SYSTEM and the "
+                    "administrators only: make the folder with the installer of the component";
+                return false;
+            }
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)", SDDL_REVISION_1, &sd, nullptr))
+            {
+                error = "cannot create " + folder;
+                return false;
+            }
+            SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+            const bool made = CreateDirectoryW(widen(folder).c_str(), &sa) != 0;
+            const DWORD e = GetLastError();
+            LocalFree(sd);
+            if (made)
+                return true;
+            // Made meanwhile: weighed again as a folder already there.
+            if (e != ERROR_ALREADY_EXISTS)
+            {
+                error = "cannot create " + folder + " (error " + std::to_string(e) + ")";
+                return false;
+            }
+        }
+        error = folder + " is made again by another account";
+        return false;
+    }
+
     class training_service
     {
     public:
         training_service() : folder_(data_folder())
         {
-            secure_ = secure_folder(folder_, secure_error_, true);
+            secure_ = claim_owned_folder(folder_, false, secure_error_) && secure_folder(folder_, secure_error_, true);
             if (secure_)
                 settings_ = settings_file::load(join_path(folder_, "settings.json"));
             relay_status_ = relay_status(settings_.relay);
@@ -2276,7 +2346,7 @@ namespace
         const std::string root = parent_path(workspace);
         if (own_root || GetFileAttributesW(widen(root).c_str()) == INVALID_FILE_ATTRIBUTES)
         {
-            if (!secure_folder(root, error))
+            if (!claim_owned_folder(root, !own_root, error) || !secure_folder(root, error))
                 return false;
         }
         else if (!folder_admin_only(root))
@@ -4910,26 +4980,67 @@ namespace
     std::atomic<training_service*> active_service(nullptr);
     std::atomic<bool> stopping(false);
 
+    // The state told to the service manager, from any thread; nothing follows the final state.
+    std::mutex status_m;
+    bool reported_stopped = false;
+
     void report(DWORD state, DWORD code = NO_ERROR)
     {
+        std::lock_guard<std::mutex> lock(status_m);
+        static DWORD checkpoint = 1;
+        if (reported_stopped) return;
+        if (state == SERVICE_STOPPED) reported_stopped = true;
         SERVICE_STATUS s = {};
         s.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
         s.dwCurrentState = state;
+        // The end of a session of Windows comes as the preshutdown, whose wait the installer sets (30 s).
         s.dwControlsAccepted = state == SERVICE_RUNNING
-            ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_POWEREVENT
+            ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE |
+                SERVICE_ACCEPT_POWEREVENT
             : 0;
         s.dwWin32ExitCode = code;
-        s.dwWaitHint = 10000;
+        const bool settled = state == SERVICE_RUNNING || state == SERVICE_STOPPED;
+        s.dwWaitHint = settled ? 0 : 10000;
+        s.dwCheckPoint = settled ? 0 : checkpoint++;
         SetServiceStatus(status_handle, &s);
+    }
+
+    /*
+        Tells the service manager every two seconds that the stop goes on, until the service stopped: the worker
+        has ten seconds to end, a request to the relay or to Albireo the bounds of its connection, and the manager
+        then waits rather than take the service for one that does not answer.
+    */
+    void report_stop_progress()
+    {
+        static std::atomic<bool> started(false);
+        if (started.exchange(true)) return;
+        try
+        {
+            std::thread([] {
+                for (;;)
+                {
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    {
+                        std::lock_guard<std::mutex> lock(status_m);
+                        if (reported_stopped) return;
+                    }
+                    report(SERVICE_STOP_PENDING);
+                }
+            }).detach();
+        }
+        catch (const std::system_error&)
+        {
+        }
     }
 
     DWORD WINAPI control(DWORD code, DWORD event, LPVOID, LPVOID)
     {
-        if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN)
+        if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_PRESHUTDOWN || code == SERVICE_CONTROL_SHUTDOWN)
         {
             report(SERVICE_STOP_PENDING);
             stopping = true;
             SetEvent(stop_event);
+            report_stop_progress();
             return NO_ERROR;
         }
         if (code == SERVICE_CONTROL_SESSIONCHANGE)
@@ -4959,9 +5070,10 @@ namespace
         if (!status_handle) return;
         report(SERVICE_START_PENDING);
         training_service* service = new training_service();
-        // The arguments of the start, after the name of the service: an installer gives --after-setup.
+        // The arguments of the start, after the name of the service: an installer gives --after-setup, which counts
+        // while an installer of the component runs alone, since the interactive users may start the service too.
         for (DWORD i = 1; i < argc; ++i)
-            if (argv[i] && std::wstring(argv[i]) == L"--after-setup")
+            if (argv[i] && std::wstring(argv[i]) == L"--after-setup" && win::setup_running())
                 service->started_by_setup();
         active_service = service;
         if (!service->secure())

@@ -14,14 +14,21 @@
                                                     workspace are those of the installation in place
                                                     when it is one, and the folders of Windows when
                                                     neither is named
-        albireo-training-setup /update /silent      the same, with the return to the previous files
-                                                    when the service does not answer in two minutes
+        albireo-training-setup /update /silent      the same, as the service starts it for an update
+                                                    it staged; every installation puts back what it
+                                                    found when the service does not answer in two
+                                                    minutes, the previous version or nothing
         albireo-training-setup /uninstall [/silent] purges, then removes the component: the service ends
                                                     the roles, gives their ends a minute to reach
                                                     the relay and purges the data of the component
                                                     before it answers
         albireo-training-setup /lang <code>         the language of the wizard: en, fr, de, it or es,
                                                     in place of the language of Windows
+        albireo-training-setup /service start|stop|restart
+                                                    controls the service, outside an installation
+                                                    under way, for the icon that asks for it with
+                                                    the consent of an administrator; the copy without
+                                                    payload of the folder of the programs runs it too
         albireo-training-setup /from-temp /parent <pid>
                                                     the uninstaller copied under the temporary files, in a
                                                     folder drawn and given to SYSTEM and the administrators
@@ -32,26 +39,28 @@
                                                     that carries no payload uninstalls and does nothing
                                                     else, whether it is started with /uninstall or without
                                                     options from the list of the installed programs
-    The programs travel in the installer as a ZIP resource (PAYLOAD). Each file is written beside the
-    one it replaces, then the two swap names; the service AlbireoTraining (LocalSystem, automatic
-    delayed start) is registered or updated, the icon is registered in the Run key of the machine and
-    started at once in the session of the user, with its window open where the installation is not
-    silent, and training-files.json lists what was installed, which the uninstallation removes and
-    nothing else. An installation or an uninstallation holds the mutex Global\AlbireoTraining-setup for its
-    whole run (windows/setup_lock.h): it waits half an hour at most for the one under way, and the service
-    installs no update meanwhile. An installation writes where it stands in setup-progress.json of the data
-    folder until its end, which the icons of the users show while the service is away, and starts the
-    service with --after-setup, a start that installs no update either. A copy of the installer without
-    its payload stays in the folder of the programs: it is the uninstaller that the list of the installed
-    programs of Windows names. Albireo and Pseudalis are never touched. The folders of the programs and
-    of the data are made folders that only SYSTEM and the administrators change (secure_folder()) before
-    anything is written in them, and the libraries the installer loads come from System32 only, wherever
-    it was started from. Return codes: 0 done, which covers an installation that found a newer version in
-    place and did nothing, 1 failure, which covers another installation still under way after half an hour,
-    3 update reverted, 5 elevation missing. A shell does not wait for a program of the windowed subsystem: a caller
-    that reads these codes waits for the process itself (Start-Process -Wait, start /wait, CreateProcess
-    and WaitForSingleObject). An uninstallation started from the folder of the programs answers 0 as soon
-    as it has handed the work to its copy, whose own code no caller sees.
+    The programs travel in the installer as a ZIP resource (PAYLOAD), with the window of WinUI 3 and its
+    runtime in window\ and the licenses in licenses\ (windows/payload.cmake), which the installer weighs
+    before anything changes. Each file is written beside the one it replaces, then the two swap names; the
+    service AlbireoTraining (LocalSystem, automatic delayed start) is registered or updated, the icon is
+    registered in the Run key of the machine and started at once in the session of the user, with its window
+    open where the installation is not silent, and training-files.json lists what was installed, which the
+    uninstallation removes and nothing else. An installation or an uninstallation holds the mutex
+    Global\AlbireoTraining-setup for its whole run (windows/setup_lock.h): it waits half an hour at most for
+    the one under way, and the service installs no update meanwhile. An installation writes where it stands in
+    setup-progress.json of the data folder until its end, which the icons of the users show while the service
+    is away, and starts the service with --after-setup, a start that installs no update either. A copy of the
+    installer without its payload stays in the folder of the programs: it is the uninstaller that the list of
+    the installed programs of Windows names. Albireo and Pseudalis are never touched. The folders of the
+    programs and of the data are made folders that only SYSTEM and the administrators change (secure_folder())
+    before anything is written in them, a folder that another account made being refused, or set aside for the
+    data folder, and never taken over (claim_folder()); the libraries the installer loads come from System32
+    only, wherever it was started from. Return codes: 0 done, which covers an installation that found a newer
+    version in place and did nothing, 1 failure, which covers another installation still under way after half
+    an hour, 3 update reverted, 5 elevation missing. A shell does not wait for a program of the windowed
+    subsystem: a caller that reads these codes waits for the process itself (Start-Process -Wait, start /wait,
+    CreateProcess and WaitForSingleObject). An uninstallation started from the folder of the programs answers
+    0 as soon as it has handed the work to its copy, whose own code no caller sees.
     The wizard draws itself on the layer of interface that Albireo and Pseudalis share, which scales its
     sizes to the resolution of the monitor and takes the fonts of the system; windows/ui_language.cpp
     gives that layer the language chosen here. A silent installation opens no window at all, and writes
@@ -61,10 +70,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shldisp.h>
 #include <exdisp.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -81,7 +93,9 @@
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
+#include "../../albireo/windows/pe_version.h"
 #include "../../albireo/windows/ui.h"
+#include "../common/payload.h"
 #include "../common/version.h"
 #include "../core/channel.h"
 #include "../core/keys.h"
@@ -233,12 +247,19 @@ namespace
 
         ~update_progress()
         {
-            if (folder_admin_only(data_dir()))
-                remove_file(path());
+            end();
         }
 
         update_progress(const update_progress&) = delete;
         update_progress& operator=(const update_progress&) = delete;
+
+        // Ends the progress before the end of the installation, a failed one that removes the data folder it made.
+        void end()
+        {
+            if (!ended_ && folder_admin_only(data_dir()))
+                remove_file(path());
+            ended_ = true;
+        }
 
         // Follows the thousandths of install(): the stop of the service, the copy of the programs, the registration
         // of the service, then its start and the registrations that follow.
@@ -259,7 +280,7 @@ namespace
             step_ = step;
             permille_ = permille;
             written_ = now_unix();
-            if (!folder_admin_only(data_dir()))
+            if (ended_ || !folder_admin_only(data_dir()))
                 return;
             json p = json::object();
             p["operation"] = previous_.empty() ? "install" : "update";
@@ -278,6 +299,7 @@ namespace
         std::string step_;
         int permille_ = 0;
         long long started_ = 0, written_ = 0, created_ = 0;
+        bool ended_ = false;
     };
 
     // Whether the programs travel in this copy, without reading the dozen megabytes they take.
@@ -295,6 +317,11 @@ namespace
         return p ? std::string(static_cast<const char*>(p), SizeofResource(nullptr, r)) : std::string();
     }
 
+    // Defined with the texts of the wizard and with the rules of the folders, which come further on.
+    std::wstring tr(const std::string& key);
+    bool same_text(const std::wstring& a, const std::wstring& b);
+    std::wstring full_folder(const std::string& dir);
+
     struct service_handle
     {
         SC_HANDLE h = nullptr;
@@ -302,40 +329,209 @@ namespace
         ~service_handle() { if (h) CloseServiceHandle(h); }
     };
 
-    bool wait_state(SC_HANDLE s, DWORD state, int seconds)
+    // The service, when it exists, opened with rights; its handle stays empty otherwise.
+    struct opened_service
     {
-        for (int i = 0; i < seconds * 4; ++i)
+        service_handle scm, s;
+        explicit opened_service(DWORD rights, DWORD manager_rights = SC_MANAGER_CONNECT)
+            : scm(OpenSCManagerW(nullptr, nullptr, manager_rights)),
+              s(scm.h ? OpenServiceW(scm.h, service_name, rights) : nullptr)
         {
-            SERVICE_STATUS st = {};
-            if (QueryServiceStatus(s, &st) && st.dwCurrentState == state) return true;
-            Sleep(250);
         }
-        return false;
+    };
+
+    /*
+        The restarts after a failure: twice, a minute then five minutes later, then the service stays stopped;
+        the count goes back to zero after a day. A stop with an error counts as a failure, as the end of the
+        process does. The handle needs SERVICE_START besides SERVICE_CHANGE_CONFIG.
+    */
+    void set_failure_actions(SC_HANDLE s, bool restart)
+    {
+        SC_ACTION actions[3] = {{SC_ACTION_RESTART, 60000}, {SC_ACTION_RESTART, 300000}, {SC_ACTION_NONE, 0}};
+        SERVICE_FAILURE_ACTIONSW failure = {};
+        failure.dwResetPeriod = 86400;
+        // No action, with the array given, removes the actions.
+        failure.cActions = restart ? 3 : 0;
+        failure.lpsaActions = actions;
+        ChangeServiceConfig2W(s, SERVICE_CONFIG_FAILURE_ACTIONS, &failure);
+        SERVICE_FAILURE_ACTIONS_FLAG flag = {restart ? TRUE : FALSE};
+        ChangeServiceConfig2W(s, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag);
     }
 
-    // Stops the service; true when it ran, so that a failed installation can start it again.
-    bool stop_service()
+    // While an installation stops the service and replaces its files, no restart of the manager comes between.
+    void suspend_recovery()
     {
-        service_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-        if (!scm.h) return false;
-        service_handle s(OpenServiceW(scm.h, service_name, SERVICE_STOP | SERVICE_QUERY_STATUS));
-        if (!s.h) return false;
-        SERVICE_STATUS st = {};
-        const bool running = QueryServiceStatus(s.h, &st) && st.dwCurrentState != SERVICE_STOPPED;
-        ControlService(s.h, SERVICE_CONTROL_STOP, &st);
-        wait_state(s.h, SERVICE_STOPPED, 60);
+        opened_service o(SERVICE_CHANGE_CONFIG | SERVICE_START);
+        if (o.s.h) set_failure_actions(o.s.h, false);
+    }
+
+    void restore_recovery()
+    {
+        opened_service o(SERVICE_CHANGE_CONFIG | SERVICE_START);
+        if (o.s.h) set_failure_actions(o.s.h, true);
+    }
+
+    // Whether the service waits for its deletion, which the next start of Windows ends: a change that changes
+    // nothing fails then.
+    bool service_marked_for_deletion()
+    {
+        opened_service o(SERVICE_CHANGE_CONFIG);
+        return o.s.h && !ChangeServiceConfigW(o.s.h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) &&
+            GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE;
+    }
+
+    // Whether an administrator disabled the service, which an update leaves so.
+    bool service_disabled()
+    {
+        opened_service o(SERVICE_QUERY_CONFIG);
+        if (!o.s.h) return false;
+        DWORD size = 0;
+        QueryServiceConfigW(o.s.h, nullptr, 0, &size);
+        if (size == 0) return false;
+        std::vector<unsigned long long> storage(size / sizeof(unsigned long long) + 1);
+        QUERY_SERVICE_CONFIGW* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(storage.data());
+        return QueryServiceConfigW(o.s.h, config, static_cast<DWORD>(storage.size() * sizeof(storage[0])), &size) &&
+            config->dwStartType == SERVICE_DISABLED;
+    }
+
+    // Enables a privilege the account of this process holds: the right of the administrators to end the processes
+    // of the other accounts.
+    void enable_privilege(const wchar_t* name)
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
+        TOKEN_PRIVILEGES tp = {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
+            AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        CloseHandle(token);
+    }
+
+    // Ends a process, waiting five seconds for its end; true when it ended.
+    bool end_process(DWORD pid)
+    {
+        enable_privilege(L"SeDebugPrivilege");
+        HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (!p) return false;
+        TerminateProcess(p, 1);
+        const bool ended = WaitForSingleObject(p, 5000) == WAIT_OBJECT_0;
+        CloseHandle(p);
+        return ended;
+    }
+
+    /*
+        Stops the service and waits seconds at most for it, then ends its process, so that its files can be
+        replaced, and waits ten seconds for the process to end; true when the service ran.
+    */
+    bool stop_service(int seconds = 60)
+    {
+        opened_service o(SERVICE_STOP | SERVICE_QUERY_STATUS);
+        if (!o.s.h) return false;
+        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(seconds) * 1000;
+        bool running = false, first = true;
+        DWORD pid = 0;
+        for (;;)
+        {
+            SERVICE_STATUS_PROCESS sp = {};
+            DWORD needed = 0;
+            if (!QueryServiceStatusEx(o.s.h, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&sp), sizeof(sp),
+                    &needed))
+                break;
+            if (first) running = sp.dwCurrentState != SERVICE_STOPPED;
+            first = false;
+            if (sp.dwProcessId) pid = sp.dwProcessId;
+            if (sp.dwCurrentState == SERVICE_STOPPED) break;
+            if (sp.dwCurrentState == SERVICE_RUNNING || sp.dwCurrentState == SERVICE_PAUSED)
+            {
+                SERVICE_STATUS st = {};
+                ControlService(o.s.h, SERVICE_CONTROL_STOP, &st);
+            }
+            if (GetTickCount64() > deadline)
+            {
+                // Ended first: the message may be a box that waits for a click.
+                if (pid) end_process(pid);
+                say("the service did not stop within " + std::to_string(seconds) + " seconds: its process was "
+                    "ended", true);
+                break;
+            }
+            Sleep(250);
+        }
+        // The process ends after it told the manager that the service stopped.
+        if (pid)
+        {
+            HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+            if (p)
+            {
+                WaitForSingleObject(p, 10000);
+                CloseHandle(p);
+            }
+        }
         return running;
+    }
+
+    /*
+        Ends the processes of every session whose program is folder\program; true when none is left. The handle
+        whose image is checked is the one ended, so that a number given again to another process meanwhile ends
+        nothing else.
+    */
+    bool end_processes(const std::string& folder, const std::string& program)
+    {
+        const std::wstring file = full_folder(folder) + L"\\" + widen(program);
+        bool left = false;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return true;
+        enable_privilege(L"SeDebugPrivilege");
+        PROCESSENTRY32W e = {};
+        e.dwSize = sizeof(e);
+        for (BOOL more = Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e))
+        {
+            if (e.th32ProcessID == 0 || e.th32ProcessID == GetCurrentProcessId() ||
+                    _wcsicmp(e.szExeFile, widen(program).c_str()) != 0)
+                continue;
+            // A process that cannot be ended is still read, and counts as left when it is one of the folder.
+            HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE,
+                e.th32ProcessID);
+            const bool can_end = p != nullptr;
+            if (!p) p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);
+            if (!p) continue;
+            std::wstring image(32768, L'\0');
+            DWORD n = static_cast<DWORD>(image.size());
+            const bool named = QueryFullProcessImageNameW(p, 0, &image[0], &n) != 0;
+            image.resize(named ? n : 0);
+            if (named && same_text(image, file))
+            {
+                const bool ended = can_end && TerminateProcess(p, 1) && WaitForSingleObject(p, 5000) == WAIT_OBJECT_0;
+                say("the process " + std::to_string(e.th32ProcessID) + " of " + narrow(file) +
+                    (ended ? " is ended" : " could not be ended"), !ended);
+                left = left || !ended;
+            }
+            CloseHandle(p);
+        }
+        CloseHandle(snap);
+        return !left;
     }
 
     // The argument of a start that an installer makes: the service then installs no update staged, which another
     // installer would copy over the folder this one writes.
     LPCWSTR after_setup[] = {L"--after-setup"};
 
-    void start_service()
+    // Starts the service as an installer does; why receives the error of a start that failed, read before the
+    // handles close.
+    bool start_service(DWORD* why = nullptr)
     {
-        service_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-        service_handle s(scm.h ? OpenServiceW(scm.h, service_name, SERVICE_START) : nullptr);
-        if (s.h) StartServiceW(s.h, 1, after_setup);
+        opened_service o(SERVICE_START);
+        DWORD e = o.s.h ? ERROR_SUCCESS : GetLastError();
+        bool ok = false;
+        if (o.s.h)
+        {
+            ok = StartServiceW(o.s.h, 1, after_setup) != 0;
+            e = ok ? ERROR_SUCCESS : GetLastError();
+            ok = ok || e == ERROR_SERVICE_ALREADY_RUNNING;
+        }
+        if (why) *why = e;
+        return ok;
     }
 
     bool ask_service(const json& request, json& reply)
@@ -362,7 +558,33 @@ namespace
         return false;
     }
 
-    bool register_service(const std::string& dir, std::string& error)
+    /*
+        Lets the interactive users start and stop the service, as the icon does from its menu: SYSTEM and the
+        administrators keep their rights, and the logons of the services read its state as by default.
+    */
+    bool allow_service_control(SC_HANDLE s, std::string& error)
+    {
+        const wchar_t* const sddl = L"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)"
+            L"(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr))
+        {
+            error = "the permissions of the service cannot be built (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        const bool ok = SetServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, sd) != 0;
+        if (!ok) error = "the permissions of the service cannot be set (error " + std::to_string(GetLastError()) + ")";
+        LocalFree(sd);
+        return ok;
+    }
+
+    /*
+        Registers the service, or rewrites its registration in place: an update (keep_start_type) keeps the start
+        an administrator chose, automatic, manual or disabled, and its delay; a new registration starts with
+        Windows, delayed. The restarts after a failure, the half minute of the preshutdown that the end of a
+        session of Windows gives it, and the control of the interactive users are set every time.
+    */
+    bool register_service(const std::string& dir, bool keep_start_type, std::string& error)
     {
         service_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS));
         if (!scm.h)
@@ -372,12 +594,16 @@ namespace
         }
         const std::wstring path = L"\"" + widen(join_path(dir, "albireo-training-service.exe")) + L"\"";
         service_handle s(OpenServiceW(scm.h, service_name, SERVICE_ALL_ACCESS));
+        const bool keep = s.h && keep_start_type;
         if (s.h)
         {
-            if (!ChangeServiceConfigW(s.h, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                    path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, L"Albireo-Training"))
+            if (!ChangeServiceConfigW(s.h, SERVICE_WIN32_OWN_PROCESS, keep ? SERVICE_NO_CHANGE : SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL, path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                    L"Albireo-Training"))
             {
-                error = "the service cannot be updated";
+                error = GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE ?
+                    "the service waits for its deletion: restart Windows, then run the installation again" :
+                    "the service cannot be updated (error " + std::to_string(GetLastError()) + ")";
                 return false;
             }
         }
@@ -392,23 +618,78 @@ namespace
                 return false;
             }
         }
-        SERVICE_DELAYED_AUTO_START_INFO delayed = {TRUE};
-        ChangeServiceConfig2W(s.h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &delayed);
+        if (!keep)
+        {
+            SERVICE_DELAYED_AUTO_START_INFO delayed = {TRUE};
+            ChangeServiceConfig2W(s.h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &delayed);
+        }
         wchar_t description[] = L"Trains small language models on this computer while it is idle (Albireo-Training).";
         SERVICE_DESCRIPTIONW d = {description};
         ChangeServiceConfig2W(s.h, SERVICE_CONFIG_DESCRIPTION, &d);
-        SC_ACTION actions[2] = {{SC_ACTION_RESTART, 60000}, {SC_ACTION_RESTART, 300000}};
-        SERVICE_FAILURE_ACTIONSW failure = {};
-        failure.dwResetPeriod = 86400;
-        failure.cActions = 2;
-        failure.lpsaActions = actions;
-        ChangeServiceConfig2W(s.h, SERVICE_CONFIG_FAILURE_ACTIONS, &failure);
-        if (!StartServiceW(s.h, 1, after_setup) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+        set_failure_actions(s.h, true);
+        SERVICE_PRESHUTDOWN_INFO preshutdown = {30000};
+        ChangeServiceConfig2W(s.h, SERVICE_CONFIG_PRESHUTDOWN_INFO, &preshutdown);
+        std::string why;
+        if (!allow_service_control(s.h, why))
+            say(why + ": the icon starts and stops the service with the consent of an administrator", true);
+        return true;
+    }
+
+    // The last lines of the log of the service, which tell why its start failed.
+    void say_service_log_tail()
+    {
+        std::string text;
+        if (!read_file(join_path(data_dir(), "service.log"), text, 64u << 20) || text.empty()) return;
+        size_t from = text.size();
+        for (int lines = 0; lines < 6 && from > 0; ++lines)
         {
-            error = "the service cannot start (error " + std::to_string(GetLastError()) + ")";
+            const size_t at = text.rfind('\n', from > 1 ? from - 2 : 0);
+            from = at == std::string::npos ? 0 : at + 1;
+            if (at == std::string::npos) break;
+        }
+        say("the end of the log of the service:\n" + text.substr(from), true);
+    }
+
+    /*
+        Starts the service of the programs just placed and waits until it answers, two minutes at most, the wait
+        cut in seconds that the wizard shows. A service an administrator disabled stays stopped and counts as
+        started. A service that a user started meanwhile runs the previous programs: it stops first.
+    */
+    bool start_new_service(std::string& error)
+    {
+        if (service_disabled())
+        {
+            say("the service is disabled: it is not started");
+            return true;
+        }
+        // A process ended at the end of the wait would count as a failure, which the manager restarts.
+        suspend_recovery();
+        stop_service(60);
+        restore_recovery();
+        DWORD why = ERROR_SUCCESS;
+        if (!start_service(&why))
+        {
+            error = "the service cannot start (error " + std::to_string(why) + ")";
+            say_service_log_tail();
             return false;
         }
-        return true;
+        for (int second = 0; second < 120; ++second)
+        {
+            step(760 + second, tr("step_wait"));
+            if (service_answers(1)) return true;
+        }
+        error = "the service does not answer";
+        say_service_log_tail();
+        return false;
+    }
+
+    // Stops and deletes the service, no restart of the manager coming between; true when no service is left.
+    bool remove_service()
+    {
+        suspend_recovery();
+        stop_service(60);
+        opened_service o(DELETE, SC_MANAGER_ALL_ACCESS);
+        return !o.s.h || DeleteService(o.s.h) || GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE;
     }
 
     void set_run_key(const std::string& dir, bool on)
@@ -668,11 +949,78 @@ namespace
                                     "quello che il componente vi scrive.",
                                     "El disco de {d} no conserva los permisos: otra cuenta podr\xC3\xAD" "a leer lo "
                                     "que el componente escribe all\xC3\xAD."}},
-            {"folder_same", {"The programs and the workspace cannot share a folder.",
-                             "Les programmes et l'espace de travail ne peuvent pas partager un dossier.",
-                             "Die Programme und der Arbeitsbereich k\xC3\xB6nnen keinen Ordner teilen.",
-                             "I programmi e lo spazio di lavoro non possono condividere una cartella.",
-                             "Los programas y el espacio de trabajo no pueden compartir una carpeta."}},
+            {"folder_system", {"{d} is the root of a drive, a folder of Windows or of the users, or holds one: "
+                               "choose a folder of its own on a fixed drive.",
+                               "{d} est la racine d'un disque, un dossier de Windows ou des utilisateurs, ou en "
+                               "contient un : choisissez un dossier qui lui soit propre sur un disque fixe.",
+                               "{d} ist der Stamm eines Laufwerks, ein Ordner von Windows oder der Benutzer oder "
+                               "enth\xC3\xA4lt einen solchen: w\xC3\xA4hlen Sie einen eigenen Ordner auf einem "
+                               "festen Laufwerk.",
+                               "{d} \xC3\xA8 la radice di un disco, una cartella di Windows o degli utenti, oppure "
+                               "ne contiene una: scegliere una cartella dedicata su un disco fisso.",
+                               "{d} es la ra\xC3\xADz de un disco, una carpeta de Windows o de los usuarios, o "
+                               "contiene una: elija una carpeta propia en un disco fijo."}},
+            {"folder_overlap", {"{d} holds, or lies in, another folder of the component (its programs, its workspace "
+                                "or its data folder): each takes a folder of its own.",
+                                "{d} contient un autre dossier du composant (ses programmes, son espace de travail "
+                                "ou son dossier de donn\xC3\xA9" "es), ou se trouve dans l'un d'eux : chacun prend "
+                                "un dossier distinct.",
+                                "{d} enth\xC3\xA4lt einen anderen Ordner der Komponente (ihre Programme, ihren "
+                                "Arbeitsbereich oder ihren Datenordner) oder liegt in einem davon: jeder braucht "
+                                "einen eigenen Ordner.",
+                                "{d} contiene un'altra cartella del componente (i programmi, lo spazio di lavoro o "
+                                "la cartella dei dati), oppure si trova in una di esse: ognuna richiede una cartella "
+                                "distinta.",
+                                "{d} contiene otra carpeta del componente (sus programas, su espacio de trabajo o su "
+                                "carpeta de datos), o est\xC3\xA1 dentro de una de ellas: cada una necesita una "
+                                "carpeta propia."}},
+            {"folder_foreign", {"{d}, or a link on its path, belongs to another account than SYSTEM and the "
+                                "administrators: choose another folder.",
+                                "{d}, ou un lien sur son chemin, appartient \xC3\xA0 un autre compte que SYSTEM et "
+                                "les administrateurs : choisissez un autre dossier.",
+                                "{d} oder ein symbolischer Link auf seinem Pfad geh\xC3\xB6rt einem anderen Konto "
+                                "als SYSTEM und den Administratoren: w\xC3\xA4hlen Sie einen anderen Ordner.",
+                                "{d}, o un collegamento simbolico sul suo percorso, appartiene a un account diverso "
+                                "da SYSTEM e dagli amministratori: scegliere un'altra cartella.",
+                                "{d}, o un v\xC3\xADnculo de su ruta, pertenece a una cuenta distinta de SYSTEM y de "
+                                "los administradores: elija otra carpeta."}},
+            {"folder_long", {"{d} is too long a path: the files of the component would go beyond the length Windows "
+                             "takes. Choose a shorter path.",
+                             "{d} est un chemin trop long : les fichiers du composant d\xC3\xA9passeraient la "
+                             "longueur que Windows accepte. Choisissez un chemin plus court.",
+                             "{d} ist ein zu langer Pfad: die Dateien der Komponente w\xC3\xBCrden die L\xC3\xA4nge "
+                             "\xC3\xBC" "berschreiten, die Windows annimmt. W\xC3\xA4hlen Sie einen k\xC3\xBCrzeren "
+                             "Pfad.",
+                             "{d} \xC3\xA8 un percorso troppo lungo: i file del componente supererebbero la "
+                             "lunghezza che Windows accetta. Scegliere un percorso pi\xC3\xB9 breve.",
+                             "{d} es una ruta demasiado larga: los archivos del componente superar\xC3\xAD" "an la "
+                             "longitud que Windows admite. Elija una ruta m\xC3\xA1s corta."}},
+            {"folder_parent_unsafe", {"Another account can rename a folder on the path of {d} and put a folder of "
+                                      "its own in its place: choose a folder whose parents only the administrators "
+                                      "can change.",
+                                      "Un autre compte peut renommer un dossier sur le chemin de {d} et mettre "
+                                      "\xC3\xA0 sa place un dossier \xC3\xA0 lui : choisissez un dossier dont seuls "
+                                      "les administrateurs peuvent modifier les dossiers parents.",
+                                      "Ein anderes Konto kann einen Ordner auf dem Pfad von {d} umbenennen und einen "
+                                      "eigenen an seine Stelle setzen: w\xC3\xA4hlen Sie einen Ordner, dessen "
+                                      "\xC3\xBC" "bergeordnete Ordner nur die Administratoren \xC3\xA4ndern "
+                                      "k\xC3\xB6nnen.",
+                                      "Un altro account pu\xC3\xB2 rinominare una cartella sul percorso di {d} e "
+                                      "mettere al suo posto una cartella propria: scegliere una cartella le cui "
+                                      "cartelle superiori possono essere modificate solo dagli amministratori.",
+                                      "Otra cuenta puede cambiar el nombre de una carpeta de la ruta de {d} y poner "
+                                      "una suya en su lugar: elija una carpeta cuyas carpetas superiores solo pueden "
+                                      "cambiar los administradores."}},
+            {"folder_not_empty", {"{d} already holds files that are not those of Albireo-Training: choose an empty "
+                                  "folder or a new one.",
+                                  "{d} contient d\xC3\xA9j\xC3\xA0 des fichiers qui ne sont pas ceux "
+                                  "d'Albireo-Training : choisissez un dossier vide ou un nouveau dossier.",
+                                  "{d} enth\xC3\xA4lt bereits Dateien, die nicht zu Albireo-Training geh\xC3\xB6ren: "
+                                  "w\xC3\xA4hlen Sie einen leeren oder einen neuen Ordner.",
+                                  "{d} contiene gi\xC3\xA0 file che non appartengono ad Albireo-Training: scegliere "
+                                  "una cartella vuota o una nuova cartella.",
+                                  "{d} ya contiene archivos que no son de Albireo-Training: elija una carpeta "
+                                  "vac\xC3\xAD" "a o una nueva."}},
             {"folder_moved", {"The programs of the installation in place stay in {d}: an update does not move them.",
                               "Les programmes de l'installation en place restent dans {d} : une mise \xC3\xA0 jour ne "
                               "les d\xC3\xA9place pas.",
@@ -937,18 +1285,413 @@ namespace
         return total;
     }
 
+    // The programs that this installer builds, which carry its version; the libraries the window brings carry theirs.
+    const char* const component_programs[] = {"albireo-training-service.exe", "albireo-training-worker.exe",
+        "albireo-training-collector.exe", "albireo-training.exe", "window/AlbireoTraining.exe"};
+
+    /*
+        What makes the payload unfit, weighed before anything stops or changes: a member whose name is not one of a
+        payload (common/payload.h), two members that Windows would write to one file, a file the installer writes
+        itself, one of the four programs missing, or a program of the component that carries another version than
+        this installer. Empty when the payload can be copied.
+    */
+    std::string payload_problem(const std::string& zip)
+    {
+        try
+        {
+            dlib::zip_archive_reader reader(zip);
+            std::vector<std::string> names;
+            for (const auto& e : reader.entries())
+            {
+                std::string name = e.name;
+                const bool folder = !name.empty() && name[name.size() - 1] == '/';
+                if (folder) name.erase(name.size() - 1);
+                if (!payload_name(name)) return "unexpected member " + e.name;
+                if (folder) continue;
+                std::string lower = name;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                    [](char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
+                if (std::find(names.begin(), names.end(), lower) != names.end()) return "member twice: " + e.name;
+                // The installer writes these two files itself: the uninstaller and the list of the files.
+                if (lower == "albireo-training-setup.exe" || lower == "training-files.json")
+                    return "member the installer writes itself: " + e.name;
+                names.push_back(lower);
+                for (const char* program : component_programs)
+                {
+                    if (_stricmp(name.c_str(), program) != 0) continue;
+                    const std::string version = pe_file_version(reader.read(e.name));
+                    if (compare_versions(version, ALBIREO_TRAINING_VERSION) != 0)
+                        return e.name + " carries the version " + (version.empty() ? "none" : version) +
+                            ", not " + ALBIREO_TRAINING_VERSION;
+                }
+            }
+            for (size_t i = 0; i < 4; ++i)
+                if (std::find(names.begin(), names.end(), std::string(component_programs[i])) == names.end())
+                    return std::string("the payload lacks ") + component_programs[i];
+        }
+        catch (const std::exception& ex)
+        {
+            return std::string("the payload cannot be read: ") + ex.what();
+        }
+        return std::string();
+    }
+
+    // The length of the longest member of the payload this installer carries, 0 for the copy without payload.
+    size_t longest_payload_name()
+    {
+        static const size_t longest = []() {
+            size_t n = 0;
+            try
+            {
+                const std::string zip = payload();
+                if (zip.empty()) return n;
+                dlib::zip_archive_reader reader(zip);
+                for (const auto& e : reader.entries()) n = std::max(n, e.name.size());
+            }
+            catch (const std::exception&)
+            {
+            }
+            return n;
+        }();
+        return longest;
+    }
+
+    /*
+        Removes a file, or, while a program holds it, renames it under a name of its own beside it and leaves that
+        name to the next start of Windows, so that its own name is free at once for a file to come; false when
+        neither could be done.
+    */
+    bool remove_or_defer(const std::string& path)
+    {
+        if (remove_file(path) || !file_exists(path)) return true;
+        const std::string aside = path + ".del-" + to_hex(random_bytes(4));
+        const std::string held = MoveFileExW(widen(path).c_str(), widen(aside).c_str(), 0) ? aside : path;
+        return MoveFileExW(widen(held).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) != 0;
+    }
+
+    /*
+        Removes the folders of a member of the payload that its removal left empty, from the deepest; a folder that
+        holds anything else stays, and the folder of the programs is not among them.
+    */
+    void remove_emptied_folders(const std::string& dir, const std::string& name)
+    {
+        for (size_t at = name.rfind('/'); at != std::string::npos && at > 0; at = name.rfind('/', at - 1))
+            if (!RemoveDirectoryW(widen(join_path(dir, payload_windows_path(name.substr(0, at)))).c_str()))
+                return;
+    }
+
     std::string known_folder_or(REFKNOWNFOLDERID id, const char* fallback)
     {
         const std::string path = known_folder(id);
         return path.empty() ? std::string(fallback) : path;
     }
 
+    // Compares two paths as the file systems of Windows do, letters in either case.
+    bool same_text(const std::wstring& a, const std::wstring& b)
+    {
+        return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()),
+            TRUE) == CSTR_EQUAL;
+    }
+
+    // Whether path is folder or lies under it, both full paths without "\" at their end.
+    bool same_or_inside(const std::wstring& path, const std::wstring& folder)
+    {
+        return path.size() >= folder.size() && same_text(path.substr(0, folder.size()), folder) &&
+            (path.size() == folder.size() || path[folder.size()] == L'\\');
+    }
+
     /*
-        Whether a folder can hold the programs or the workspace: a folder of a local drive named by its
-        letter, fixed, whose file system keeps permissions.  The service applies the same rule to the
-        workspace it is given, and falls back to its own folder when it cannot.
+        The full path of a folder, without "\" at its end, the short names of the part that exists written out in
+        full (C:\PROGRA~2 is C:\ProgramData), so that two folders compare by their names.
     */
-    std::wstring folder_problem(const std::string& folder)
+    std::wstring full_folder(const std::string& dir)
+    {
+        std::wstring full(32768, L'\0');
+        const DWORD n = GetFullPathNameW(widen(dir).c_str(), static_cast<DWORD>(full.size()), &full[0], nullptr);
+        full.resize(n > 0 && n < full.size() ? n : 0);
+        if (full.empty()) full = widen(dir);
+        while (full.size() > 3 && (full.back() == L'\\' || full.back() == L'/')) full.pop_back();
+        for (size_t end = full.size(); end > 3;)
+        {
+            std::wstring longer(32768, L'\0');
+            const DWORD m = GetLongPathNameW(full.substr(0, end).c_str(), &longer[0],
+                static_cast<DWORD>(longer.size()));
+            if (m > 0 && m < longer.size())
+            {
+                longer.resize(m);
+                return longer + full.substr(end);
+            }
+            const size_t cut = full.find_last_of(L'\\', end - 1);
+            if (cut == std::wstring::npos || cut < 3) break;
+            end = cut;
+        }
+        return full;
+    }
+
+    // The folders of Windows and of the users, which no folder of the component may be or hold.
+    std::vector<std::string> system_folders()
+    {
+        static const KNOWNFOLDERID* const ids[] = {&FOLDERID_Windows, &FOLDERID_ProgramFiles,
+            &FOLDERID_ProgramFilesX86, &FOLDERID_ProgramFilesCommon, &FOLDERID_ProgramData, &FOLDERID_UserProfiles,
+            &FOLDERID_Public, &FOLDERID_Profile, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads,
+            &FOLDERID_LocalAppData, &FOLDERID_RoamingAppData};
+        std::vector<std::string> folders;
+        for (const KNOWNFOLDERID* id : ids) folders.push_back(known_folder(*id));
+        return folders;
+    }
+
+    // Whether folder (a full path) is a drive root, or is or holds a folder of Windows or of the users.
+    bool system_or_root(const std::wstring& folder)
+    {
+        if (folder.size() <= 3) return true;
+        for (const std::string& f : system_folders())
+            if (!f.empty() && same_or_inside(full_folder(f), folder)) return true;
+        return false;
+    }
+
+    // Whether folder (a full path) lies in the folder of Windows or in the folders of the users.
+    bool inside_windows_or_users(const std::wstring& folder)
+    {
+        for (const KNOWNFOLDERID* id : {&FOLDERID_Windows, &FOLDERID_UserProfiles, &FOLDERID_Profile})
+        {
+            const std::string f = known_folder(*id);
+            if (!f.empty() && same_or_inside(folder, full_folder(f))) return true;
+        }
+        return false;
+    }
+
+    // SYSTEM, the administrators, TrustedInstaller, and the account that runs this program.
+    bool trusted_account(PSID sid)
+    {
+        if (!sid || !IsValidSid(sid)) return false;
+        if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) return true;
+        LPWSTR text = nullptr;
+        bool installer = false;
+        if (ConvertSidToStringSidW(sid, &text))
+        {
+            installer = std::wcscmp(text, L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") == 0;
+            LocalFree(text);
+        }
+        if (installer) return true;
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+        alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        DWORD size = 0;
+        const bool same = GetTokenInformation(token, TokenUser, user, sizeof(user), &size) &&
+            EqualSid(reinterpret_cast<TOKEN_USER*>(user)->User.Sid, sid);
+        CloseHandle(token);
+        return same;
+    }
+
+    /*
+        Whether another account than those of trusted_account() may rename folder (a full path), or what it
+        holds, and put a folder of its own in its place: as its owner, or through a right over its permissions,
+        its deletion or the deletion of what it holds; a drive root, which nobody renames, counts its owner and the
+        rights over its permissions and over what it holds.
+    */
+    bool movable_by_others(const std::wstring& folder)
+    {
+        const bool root = folder.size() <= 3;
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetNamedSecurityInfoW(folder.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION |
+                DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS)
+            return true;
+        // A missing list of permissions gives every right to every account.
+        bool others = !dacl || !trusted_account(owner);
+        const ACCESS_MASK moves = (root ? 0 : DELETE) | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+        for (WORD i = 0; !others && i < dacl->AceCount; ++i)
+        {
+            void* ace = nullptr;
+            if (!GetAce(dacl, i, &ace))
+            {
+                others = true;
+                break;
+            }
+            // The entries that pass only to what the folder holds, and the denials, change nothing here.
+            const ACE_HEADER* h = static_cast<const ACE_HEADER*>(ace);
+            const bool denial = h->AceType == ACCESS_DENIED_ACE_TYPE || h->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+                h->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE || h->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE;
+            if (denial || (h->AceFlags & INHERIT_ONLY_ACE)) continue;
+            // Every entry gives its rights after its header; the account of the entries of objects is not read,
+            // and such an entry that moves the folder counts for another account.
+            const ACCESS_MASK mask = reinterpret_cast<const ACCESS_ALLOWED_ACE*>(ace)->Mask;
+            const bool plain = h->AceType == ACCESS_ALLOWED_ACE_TYPE || h->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+            others = (mask & moves) != 0 &&
+                (!plain || !trusted_account(&reinterpret_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart));
+        }
+        LocalFree(sd);
+        return others;
+    }
+
+    // The owner and the permissions of the folders the installation makes, as secure_folder() gives them: the
+    // administrators own them whatever the policy of the owners of new objects says.
+    const wchar_t* const made_folder_sddl = L"O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+    // Whether the owner of an entry is SYSTEM, the administrators or TrustedInstaller, the account that installs
+    // aside; false when it cannot be read.
+    bool owner_system_or_administrators(const std::string& path)
+    {
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetNamedSecurityInfoW(widen(path).c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr,
+                nullptr, nullptr, &sd) != ERROR_SUCCESS)
+            return false;
+        bool ok = owner && IsValidSid(owner) && (IsWellKnownSid(owner, WinLocalSystemSid) ||
+            IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+        LPWSTR text = nullptr;
+        if (!ok && owner && ConvertSidToStringSidW(owner, &text))
+        {
+            ok = std::wcscmp(text, L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") == 0;
+            LocalFree(text);
+        }
+        LocalFree(sd);
+        return ok;
+    }
+
+    // Whether the owner of an entry is one of trusted_account(); false when it cannot be read.
+    bool owner_trusted(const std::string& path)
+    {
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetNamedSecurityInfoW(widen(path).c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr,
+                nullptr, nullptr, &sd) != ERROR_SUCCESS)
+            return false;
+        const bool trusted = trusted_account(owner);
+        LocalFree(sd);
+        return trusted;
+    }
+
+    // Gives the administrators an entry the account that installs owns, so that an update run by SYSTEM or by
+    // another administrator finds it theirs.
+    bool give_to_administrators(const std::string& path)
+    {
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+        DWORD size = sizeof(sid);
+        return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
+            SetNamedSecurityInfoW(&widen(path)[0], SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sid, nullptr, nullptr,
+                nullptr) == ERROR_SUCCESS;
+    }
+
+    /*
+        Makes a folder that the installation writes in, or takes one already there that a trusted account owns,
+        a link of SYSTEM or of the administrators included, as secure_folder() takes it: a folder that another
+        account made is never taken over, since a handle its maker opened beforehand would keep its rights over it.
+        Made by this elevated program, a new folder belongs to the administrators and has the permissions of
+        secure_folder() from its creation; one the account that installs owns is given to the administrators. A
+        folder, link or file of another account at that path is refused, or, with aside, renamed itself with the
+        suffix ".untrusted-<random>" so that a new folder takes its place: the data folder of a new installation,
+        which any user may make under ProgramData before it. Adds a folder it made to made. False, with error,
+        when the folder cannot be had.
+    */
+    bool claim_folder(const std::string& path, bool aside, std::string& error,
+        std::vector<std::string>* made = nullptr)
+    {
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const bool link = is_link(path), folder = dir_exists(path);
+            const bool present = link || folder || file_exists(path);
+            // A link of SYSTEM or of the administrators to a folder of theirs, as secure_folder() follows it.
+            if (link && folder && owned_by_system(path) && owned_by_system(final_path(path))) return true;
+            if (!link && folder && owner_trusted(path))
+            {
+                if (owner_system_or_administrators(path) || give_to_administrators(path)) return true;
+                error = "the owner of " + path + " cannot be given to the administrators";
+                return false;
+            }
+            if (present)
+            {
+                if (!aside)
+                {
+                    error = folder ? narrow(fill(tr("folder_foreign"), {{L"d", widen(path)}})) :
+                        path + " is not a folder";
+                    return false;
+                }
+                // The entry itself is renamed, a link without what it leads to.
+                const std::string moved = path + ".untrusted-" + to_hex(random_bytes(4));
+                if (!MoveFileExW(widen(path).c_str(), widen(moved).c_str(), 0))
+                {
+                    error = path + " belongs to another account and cannot be set aside (error " +
+                        std::to_string(GetLastError()) + ")";
+                    return false;
+                }
+                say(path + " belonged to another account: it is set aside as " + moved, true);
+                continue;
+            }
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(made_folder_sddl, SDDL_REVISION_1, &sd, nullptr))
+            {
+                error = "cannot create " + path;
+                return false;
+            }
+            SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+            const bool created = CreateDirectoryW(widen(path).c_str(), &sa) != 0;
+            const DWORD e = GetLastError();
+            LocalFree(sd);
+            if (created)
+            {
+                if (made) made->push_back(path);
+                return true;
+            }
+            // Made meanwhile: weighed again as a folder already there.
+            if (e != ERROR_ALREADY_EXISTS)
+            {
+                error = "cannot create " + path + " (error " + std::to_string(e) + ")";
+                return false;
+            }
+        }
+        error = path + " is made again by another account";
+        return false;
+    }
+
+    /*
+        Whether a folder that exists on the path of folder (a full path), its drive root included, lets another
+        account put a folder of its own in the place of the next one. The folders to come are made as
+        secure_parents() makes them.
+    */
+    bool movable_parents(const std::wstring& folder)
+    {
+        if (movable_by_others(folder.substr(0, 3))) return true;
+        for (size_t at = 3; at < folder.size(); ++at)
+        {
+            if (folder[at] != L'\\') continue;
+            const std::wstring parent = folder.substr(0, at);
+            if (!dir_exists(narrow(parent))) break;
+            if (movable_by_others(parent)) return true;
+        }
+        return false;
+    }
+
+    /*
+        Makes the missing parents of dir folders that only SYSTEM and the administrators change, never taking over
+        one that another account made meanwhile (claim_folder()), and adds those it made to made, from the highest,
+        so that an installation that fails removes them.
+    */
+    bool secure_parents(const std::string& dir, std::string& error, std::vector<std::string>* made = nullptr)
+    {
+        const std::wstring full = full_folder(dir);
+        for (size_t at = 3; at < full.size(); ++at)
+        {
+            if (full[at] != L'\\') continue;
+            const std::string parent = narrow(full.substr(0, at));
+            if (dir_exists(parent)) continue;
+            if (!claim_folder(parent, false, error, made)) return false;
+        }
+        return true;
+    }
+
+    /*
+        Whether a folder can hold the programs, or the workspace when programs is false, other being the folder of
+        the other kind (empty when it is the default one): a folder of a local drive named by its letter, fixed,
+        whose file system keeps permissions; neither a drive root nor a folder of Windows or of the users, nor
+        one that holds them; apart from the other folder and from the data folder of the component, the workspace
+        alone may be the data folder itself, its default place; reached through no link of another account;
+        on a path whose folders no other account may rename to put its own in their place; and new, empty,
+        or one that the component already used, owned by SYSTEM or the administrators. The service applies its
+        own rule to the workspace it is given, and falls back to its data folder when it cannot.
+    */
+    std::wstring folder_problem(const std::string& folder, bool programs, const std::string& other)
     {
         const std::vector<std::pair<std::wstring, std::wstring>> named = {{L"d", widen(folder)}};
         const std::wstring w = widen(folder);
@@ -958,7 +1701,56 @@ namespace
         if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) return fill(tr("folder_fixed"), named);
         std::string file_system;
         if (!drive_keeps_permissions(folder, file_system)) return fill(tr("folder_permissions"), named);
+        const std::wstring full = full_folder(folder);
+        if (system_or_root(full) || inside_windows_or_users(full)) return fill(tr("folder_system"), named);
+        const std::wstring data = full_folder(data_dir());
+        if (programs || !same_text(full, data))
+        {
+            std::vector<std::wstring> apart = {data};
+            if (!other.empty()) apart.push_back(full_folder(other));
+            for (const std::wstring& a : apart)
+                if (same_or_inside(full, a) || same_or_inside(a, full)) return fill(tr("folder_overlap"), named);
+        }
+        for (size_t at = 3; at <= full.size(); ++at)
+        {
+            if (at < full.size() && full[at] != L'\\') continue;
+            const std::string prefix = narrow(full.substr(0, at));
+            if (is_link(prefix) && !owned_by_system(prefix)) return fill(tr("folder_foreign"), named);
+        }
+        if (movable_parents(full)) return fill(tr("folder_parent_unsafe"), named);
+        // The files of the payload under the folder of the programs, with the suffixes of their writing (".new" and a
+        // temporary name, ".old" and a deferred one, 17 characters) and a margin, stay within the paths Windows
+        // takes without the long paths that few computers allow.
+        if (programs && full.size() + 1 + longest_payload_name() + 24 >= MAX_PATH)
+            return fill(tr("folder_long"), named);
+        const std::string path = narrow(full);
+        if (!dir_exists(path)) return file_exists(path) ? fill(tr("folder_not_empty"), named) : std::wstring();
+        // A folder another account made, empty or not, is never taken over (claim_folder()); the data folder, which a
+        // new installation sets aside when another account made it, is weighed by the installation itself.
+        const bool data_folder = !programs && same_text(full, data);
+        if (!data_folder && !owner_trusted(path)) return fill(tr("folder_foreign"), named);
+        if (list_dir(path).empty()) return std::wstring();
+        // An installation of the component or what one left, the workspace of one, or the data folder.
+        const bool ours = programs ? file_exists(join_path(path, "albireo-training-service.exe")) ||
+                file_exists(join_path(path, "training-files.json"))
+            : dir_exists(join_path(path, "workspace")) || same_text(full, data);
+        if (!ours) return fill(tr("folder_not_empty"), named);
+        if (!data_folder && !owned_by_system(final_path(path))) return fill(tr("folder_foreign"), named);
         return std::wstring();
+    }
+
+    // Whether the workspace an installation names is weighed: a new installation's, or one an update changes.
+    bool workspace_to_check(const std::string& workspace, bool update)
+    {
+        if (workspace.empty()) return false;
+        if (!update) return true;
+        std::string text, kept;
+        if (read_file(join_path(data_dir(), "settings.json"), text, 1 << 20))
+        {
+            const json settings = json::parse_or_null(text);
+            if (settings.is_object() && settings["workspace"].is_string()) kept = settings["workspace"].as_string();
+        }
+        return kept.empty() || !same_text(full_folder(workspace), full_folder(kept));
     }
 
     // The shortcut of the Start menu, which every user of the computer sees.
@@ -1158,12 +1950,18 @@ namespace
         return false;
     }
 
-    int install(bool update, const options& chosen)
+    int install(const options& chosen)
     {
         const std::string zip = payload();
         if (zip.empty())
         {
             say("the installer holds no programs", true);
+            return 1;
+        }
+        const std::string unfit = payload_problem(zip);
+        if (!unfit.empty())
+        {
+            say("installation: " + unfit, true);
             return 1;
         }
         win::setup_lock lock;
@@ -1179,21 +1977,60 @@ namespace
         // An update keeps the folder of the installation in place, whatever the options carry.
         const std::string dir = !in_place.empty() ? folder_in_place()
             : chosen.program_dir.empty() ? install_dir() : chosen.program_dir;
-        for (const std::string& folder : {dir, chosen.workspace})
+        /*
+            The folders are weighed before anything stops or changes: the programs of a new installation, and a
+            workspace the options name, which an update checks only when it changes it, the folders in place having
+            served the installation it replaces.
+        */
+        std::wstring problem = in_place.empty() ? folder_problem(dir, true, chosen.workspace) : std::wstring();
+        if (problem.empty() && workspace_to_check(chosen.workspace, !in_place.empty()))
+            problem = folder_problem(chosen.workspace, false, dir);
+        if (!problem.empty())
         {
-            if (folder.empty()) continue;
-            const std::wstring problem = folder_problem(folder);
-            if (!problem.empty())
-            {
-                say("installation: " + narrow(problem), true);
-                return 1;
-            }
+            say("installation: " + narrow(problem), true);
+            return 1;
+        }
+        // A service that waits for its deletion would refuse its new registration once the files are copied.
+        if (service_marked_for_deletion())
+        {
+            say("installation: the service AlbireoTraining waits for its deletion, which the next start of Windows "
+                "ends: restart Windows, then run the installation again", true);
+            return 1;
+        }
+        // The new files stay beside those they replace until the service answers: room for both, and a margin.
+        const unsigned long long needed = payload_size(zip) + (64ull << 20);
+        const unsigned long long available = free_space(dir);
+        if (available < needed)
+        {
+            say("installation: " + std::to_string(needed >> 20) + " MB are needed on the drive of " + dir + ", " +
+                std::to_string(available >> 20) + " MB are free", true);
+            return 1;
         }
         std::string error;
         step(20, tr("step_folders"));
-        if (!secure_folder(dir, error, true) || !secure_folder(data_dir(), error, true))
+        /*
+            The folders the installation makes, which it removes again when it fails, the latest first: the folder
+            of the programs and its parents, the data folder with the settings and the logs it writes there, the
+            folder of a workspace it names and its parents; a folder that the service filled meanwhile stays. A
+            folder that another account made beforehand is refused, the data folder set aside (claim_folder()).
+        */
+        std::vector<std::string> folders_made;
+        const auto remove_new_folders = [&]() {
+            for (auto f = folders_made.rbegin(); f != folders_made.rend(); ++f)
+            {
+                if (same_text(full_folder(*f), full_folder(data_dir())))
+                    for (const char* name : {"settings.json", "service.log", "service.log.1"})
+                        remove_file(join_path(data_dir(), name));
+                RemoveDirectoryW(widen(*f).c_str());
+            }
+        };
+        // The data folder of an installation in place holds its state: a folder of another account there is refused.
+        if (!secure_parents(dir, error, &folders_made) || !claim_folder(dir, false, error, &folders_made) ||
+            !secure_folder(dir, error, true) || !claim_folder(data_dir(), in_place.empty(), error, &folders_made) ||
+            !secure_folder(data_dir(), error, true))
         {
             say("installation: " + error, true);
+            remove_new_folders();
             return 1;
         }
         // Where the installation stands, for the icons of the users and for the service, until its end.
@@ -1207,30 +2044,43 @@ namespace
             The workspace the installation names, written before the service starts: it holds the models and
             the corpora of a session, in a subfolder of its own, and the service makes it when it opens.
         */
-        if (!chosen.workspace.empty() && !secure_folder(chosen.workspace, error, true))
+        if (!chosen.workspace.empty() && (!secure_parents(chosen.workspace, error, &folders_made) ||
+                !claim_folder(chosen.workspace, false, error, &folders_made) ||
+                !secure_folder(chosen.workspace, error, true)))
         {
             say("installation: " + error, true);
+            progress.end();
+            remove_new_folders();
             return 1;
         }
         write_workspace(chosen.workspace, chosen.take_part);
         const std::string manifest_path = join_path(dir, "training-files.json");
         std::string previous_manifest;
-        const bool had_manifest = read_file(manifest_path, previous_manifest, 1 << 20);
+        const bool had_manifest = read_file(manifest_path, previous_manifest, 16 << 20);
         step(60, tr("step_stop"));
-        const bool was_running = stop_service();
-        std::vector<std::string> written, kept;
+        // No restart of the service manager comes in the middle of the copy; the registration sets them again.
+        suspend_recovery();
+        const bool was_running = stop_service(60);
+        // The worker and the collector end with the service: one that outlived it goes now. The windows of WinUI 3
+        // of the sessions go too: they hold files of their folder that the copy replaces.
+        for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
+            end_processes(dir, program);
+        end_processes(join_path(dir, "window"), "AlbireoTraining.exe");
+        std::vector<std::string> written, kept, made;
         json files = json::array();
-        // Puts back the files set aside and removes the new ones; says which could not be put back. A new file that
-        // a program still runs from goes aside first, removed at the next start of Windows.
+        /*
+            Puts back the files set aside, removes the new ones and the folders the copy made, and the list of the
+            files with them; says which could not be put back. A new file that a program still runs from goes aside
+            first, removed at the next start of Windows.
+        */
         const auto restore = [&]() {
             bool all = true;
             for (const auto& t : kept)
             {
                 if (MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), MOVEFILE_REPLACE_EXISTING))
                     continue;
-                const std::string held = t + ".failed";
-                remove_file(held);
-                const bool aside = MoveFileExW(widen(t).c_str(), widen(held).c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+                const std::string held = t + ".failed-" + to_hex(random_bytes(4));
+                const bool aside = MoveFileExW(widen(t).c_str(), widen(held).c_str(), 0) != 0;
                 if (aside && MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), MOVEFILE_REPLACE_EXISTING))
                 {
                     MoveFileExW(widen(held).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
@@ -1243,9 +2093,26 @@ namespace
             }
             for (const auto& t : written)
                 if (std::find(kept.begin(), kept.end(), t) == kept.end())
-                    remove_file(t);
+                    remove_or_defer(t);
+            for (auto f = made.rbegin(); f != made.rend(); ++f)
+                RemoveDirectoryW(widen(*f).c_str());
             if (had_manifest) write_file_atomic(manifest_path, previous_manifest);
+            else remove_file(manifest_path);
             return all;
+        };
+        // Puts a file in place beside the one it replaces, which stays aside until the end.
+        const auto place = [&](const std::string& target) {
+            if (file_exists(target))
+            {
+                // A file an earlier update set aside, which a program of another session may still hold.
+                remove_or_defer(target + ".old");
+                if (!MoveFileExW(widen(target).c_str(), widen(target + ".old").c_str(), MOVEFILE_REPLACE_EXISTING))
+                    throw std::runtime_error("cannot set aside " + target);
+                kept.push_back(target);
+            }
+            if (!MoveFileExW(widen(target + ".new").c_str(), widen(target).c_str(), MOVEFILE_REPLACE_EXISTING))
+                throw std::runtime_error("cannot install " + target);
+            written.push_back(target);
         };
         step(100, tr("step_copy"));
         try
@@ -1255,24 +2122,31 @@ namespace
             size_t done = 0;
             for (const auto& e : reader.entries())
             {
-                if (e.name.find('/') != std::string::npos || e.name.find('\\') != std::string::npos ||
-                    e.name.empty() || e.name[0] == '.')
+                ++done;
+                // A folder of the payload is made with the first file it holds.
+                if (!e.name.empty() && e.name[e.name.size() - 1] == '/' &&
+                        payload_name(e.name.substr(0, e.name.size() - 1)))
+                    continue;
+                if (!payload_name(e.name))
                     throw std::runtime_error("unexpected member " + e.name);
-                detail(100 + static_cast<int>(600 * ++done / (count ? count : 1)), widen(e.name));
+                detail(100 + static_cast<int>(600 * done / (count ? count : 1)), widen(e.name));
                 const std::string data = reader.read(e.name);
-                const std::string target = join_path(dir, e.name);
+                const std::string target = join_path(dir, payload_windows_path(e.name));
+                // The subfolders inherit the permissions of the folder of the programs; one reached through a link
+                // takes no file.
+                for (size_t at = e.name.find('/'); at != std::string::npos; at = e.name.find('/', at + 1))
+                {
+                    const std::string folder = join_path(dir, payload_windows_path(e.name.substr(0, at)));
+                    if (is_link(folder))
+                        throw std::runtime_error(folder + " is a link");
+                    if (dir_exists(folder)) continue;
+                    if (!CreateDirectoryW(widen(folder).c_str(), nullptr))
+                        throw std::runtime_error("cannot create " + folder);
+                    made.push_back(folder);
+                }
                 if (!write_file_atomic(target + ".new", data))
                     throw std::runtime_error("cannot write " + target);
-                if (file_exists(target))
-                {
-                    remove_file(target + ".old");
-                    if (!MoveFileExW(widen(target).c_str(), widen(target + ".old").c_str(), MOVEFILE_REPLACE_EXISTING))
-                        throw std::runtime_error("cannot set aside " + target);
-                    kept.push_back(target);
-                }
-                if (!MoveFileExW(widen(target + ".new").c_str(), widen(target).c_str(), MOVEFILE_REPLACE_EXISTING))
-                    throw std::runtime_error("cannot install " + target);
-                written.push_back(target);
+                place(target);
                 json f = json::object();
                 f["name"] = e.name;
                 f["size"] = static_cast<unsigned long long>(data.size());
@@ -1290,31 +2164,23 @@ namespace
                 detail(710, widen(file_name(target)));
                 std::string why;
                 if (!write_uninstaller(target, why)) throw std::runtime_error(why);
-                if (file_exists(target))
-                {
-                    remove_file(target + ".old");
-                    if (!MoveFileExW(widen(target).c_str(), widen(target + ".old").c_str(),
-                            MOVEFILE_REPLACE_EXISTING))
-                        throw std::runtime_error("cannot set aside " + target);
-                    kept.push_back(target);
-                }
-                if (!MoveFileExW(widen(target + ".new").c_str(), widen(target).c_str(),
-                        MOVEFILE_REPLACE_EXISTING))
-                    throw std::runtime_error("cannot install " + target);
-                written.push_back(target);
-                std::string copy;
-                json f = json::object();
-                f["name"] = std::string("albireo-training-setup.exe");
-                f["size"] = static_cast<unsigned long long>(
-                    read_file(target, copy, 256 << 20) ? copy.size() : 0);
-                f["sha256"] = sha256_hex(copy);
-                files.push_back(f);
+                place(target);
             }
+            // Listed in every case, the copy that runs from that folder too, which stays the uninstaller.
+            std::string copy;
+            json f = json::object();
+            f["name"] = std::string("albireo-training-setup.exe");
+            f["size"] = static_cast<unsigned long long>(read_file(target, copy, 256 << 20) ? copy.size() : 0);
+            f["sha256"] = sha256_hex(copy);
+            files.push_back(f);
         }
         catch (const std::exception& ex)
         {
             say(std::string("installation: ") + ex.what(), true);
             restore();
+            progress.end();
+            remove_new_folders();
+            restore_recovery();
             if (was_running) start_service();
             return 1;
         }
@@ -1323,29 +2189,46 @@ namespace
         manifest["files"] = files;
         write_file_atomic(manifest_path, manifest.dump());
         step(730, tr("step_service"));
-        bool started = register_service(dir, error);
-        // The service answers once it read its state; the wait is cut in seconds so that it shows.
-        for (int second = 0; started && second < 120; ++second)
-        {
-            step(760 + second, tr("step_wait"));
-            if (service_answers(1)) break;
-            if (second + 1 == 120) started = false;
-        }
+        const bool started = register_service(dir, !in_place.empty(), error) && start_new_service(error);
         if (!started)
         {
-            if (update && !kept.empty())
+            say("the service does not answer: " + error, true);
+            suspend_recovery();
+            stop_service(60);
+            const bool restored = restore();
+            if (!in_place.empty())
             {
-                say("the service does not answer: the previous version comes back", true);
-                stop_service();
-                const bool restored = restore();
-                register_service(dir, error);
+                // The previous version comes back, its service as it was.
+                say("the previous version comes back", true);
+                std::string again;
+                register_service(dir, true, again);
+                if (was_running) start_service();
                 return restored ? 3 : 1;
             }
-            say("the service does not answer: " + error, true);
+            // A new installation leaves nothing: its service and the folders it made go.
+            remove_service();
+            progress.end();
+            remove_new_folders();
             return 1;
         }
+        // The files of the previous version that this one does not carry go, then the folders they leave empty.
+        if (had_manifest)
+        {
+            const json previous = json::parse_or_null(previous_manifest);
+            for (const json& old : previous["files"].elements())
+            {
+                const std::string name = old["name"].as_string();
+                bool carried = false;
+                for (const json& f : files.elements())
+                    carried = carried || _stricmp(f["name"].as_string().c_str(), name.c_str()) == 0;
+                if (carried || !payload_name(name)) continue;
+                const std::string path = join_path(dir, payload_windows_path(name));
+                if (remove_file(path) || !file_exists(path)) remove_emptied_folders(dir, name);
+                else remove_or_defer(path);
+            }
+        }
         step(900, tr("step_register"));
-        for (const auto& t : kept) remove_file(t + ".old");
+        for (const auto& t : kept) remove_or_defer(t + ".old");
         set_run_key(dir, chosen.autostart);
         if (chosen.shortcut)
             create_link(start_menu_link(), join_path(dir, "albireo-training.exe"), L"--open");
@@ -1383,8 +2266,7 @@ namespace
         end_window_of_user();
         // The file set aside that the icon of the former version ran from goes now, or at the next start of Windows.
         for (const auto& t : kept)
-            if (file_exists(t + ".old") && !remove_file(t + ".old"))
-                MoveFileExW(widen(t + ".old").c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            remove_or_defer(t + ".old");
         if (!open_window_for_user(window, chosen.open_window ? "--open" : ""))
             tell("the window of the component opens at your next logon, or now by starting " + window);
         step(1000, tr("finish_title"));
@@ -1466,14 +2348,18 @@ namespace
                 purged = true;
         }
         step(500, tr("step_stop"));
-        // The icon of the sessions holds the program it runs: it ends before the files go.
+        // The icons and the windows of the sessions hold the programs they run: they end before the files go.
         end_window_of_user();
-        stop_service();
+        end_processes(dir, "albireo-training.exe");
+        end_processes(join_path(dir, "window"), "AlbireoTraining.exe");
+        if (!remove_service())
         {
-            service_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS));
-            service_handle s(scm.h ? OpenServiceW(scm.h, service_name, DELETE) : nullptr);
-            if (s.h) DeleteService(s.h);
+            say("the service could not be deleted: delete the service AlbireoTraining in an elevated console with "
+                "sc delete AlbireoTraining", true);
+            incomplete = true;
         }
+        for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
+            end_processes(dir, program);
         std::string error;
         for (const char* name : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
             win::unblock_network(widen(join_path(dir, name)), error);
@@ -1493,18 +2379,43 @@ namespace
         unregister_uninstall();
         step(700, tr("step_remove"));
         std::string text;
-        const json manifest = read_file(join_path(dir, "training-files.json"), text, 1 << 20)
+        const json manifest = read_file(join_path(dir, "training-files.json"), text, 16 << 20)
             ? json::parse_or_null(text) : json();
-        for (const json& f : manifest["files"].elements())
+        // The files the installation recorded, or the programs alone when the list cannot be read.
+        std::vector<std::string> names;
+        for (const json& f : manifest["files"].elements()) names.push_back(f["name"].as_string());
+        const bool listed = !names.empty();
+        if (!listed)
         {
-            const std::string name = f["name"].as_string();
-            if (name.empty() || name.find_first_of("/\\") != std::string::npos) continue;
-            const std::wstring path = widen(join_path(dir, name));
-            if (!DeleteFileW(path.c_str()))
-                MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            names.assign(std::begin(component_programs), std::end(component_programs));
+            names.push_back("albireo-training-setup.exe");
+        }
+        // A file still in use goes at the next start of Windows, under a name of its own, and its folders after it.
+        std::vector<std::string> held;
+        for (const std::string& name : names)
+        {
+            if (!payload_name(name)) continue;
+            const std::string path = join_path(dir, payload_windows_path(name));
+            if (remove_file(path) || !file_exists(path))
+                remove_emptied_folders(dir, name);
+            else if (remove_or_defer(path))
+                held.push_back(name);
         }
         remove_file(join_path(dir, "training-files.json"));
-        RemoveDirectoryW(widen(dir).c_str());
+        for (const std::string& name : held)
+            for (size_t at = name.rfind('/'); at != std::string::npos && at > 0; at = name.rfind('/', at - 1))
+            {
+                const std::string folder = join_path(dir, payload_windows_path(name.substr(0, at)));
+                if (dir_exists(folder)) MoveFileExW(widen(folder).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        if (!RemoveDirectoryW(widen(dir).c_str()) && !held.empty())
+            MoveFileExW(widen(dir).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        if (!listed && dir_exists(dir))
+        {
+            say("the list of the files of the installation cannot be read: " + dir + " keeps the files of the window "
+                "and the licenses, which can be deleted", true);
+            incomplete = true;
+        }
         // The settings name the workspace of the component, which may lie outside its data folder, and the log
         // tells why the purge did not end: they stay while the data was not purged.
         if (purged)
@@ -1526,6 +2437,58 @@ namespace
         say(incomplete ? "Albireo-Training is removed; the messages above say what may remain" :
             "Albireo-Training is removed");
         return incomplete ? 1 : 0;
+    }
+
+    /*
+        The control of the service that the icon asks for with the consent of an administrator, when the
+        permissions of the service do not give it to the user, as a registration made before they were set:
+        /service start, stop or restart. The copy without payload that stays in the folder of the programs runs
+        it too. An installation under way keeps the service as it needs it.
+    */
+    int control_service_command(const std::string& action)
+    {
+        if (action != "start" && action != "stop" && action != "restart")
+        {
+            say("/service takes start, stop or restart", true);
+            return 1;
+        }
+        win::setup_lock lock;
+        if (!lock.acquire(0))
+        {
+            say("an installation of Albireo-Training is under way: the service is left as it is", true);
+            return 1;
+        }
+        if (!opened_service(SERVICE_QUERY_STATUS).s.h)
+        {
+            say("the service AlbireoTraining is not installed", true);
+            return 1;
+        }
+        if (action != "start")
+        {
+            // A process ended at the end of the wait would count as a failure, which the manager restarts.
+            suspend_recovery();
+            stop_service(60);
+            restore_recovery();
+            for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
+                end_processes(folder_in_place(), program);
+        }
+        if (action == "stop") return 0;
+        if (service_disabled())
+        {
+            say("the service is disabled: an administrator enables it in the services of Windows", true);
+            return 1;
+        }
+        opened_service o(SERVICE_START);
+        if (!o.s.h || (!StartServiceW(o.s.h, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING))
+        {
+            say("the service cannot start (error " + std::to_string(GetLastError()) + ")", true);
+            say_service_log_tail();
+            return 1;
+        }
+        if (service_answers(60)) return 0;
+        say("the service does not answer", true);
+        say_service_log_tail();
+        return 1;
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1632,19 +2595,16 @@ namespace
     }
 
     /*
-        Whether the folders the page holds can serve: each is weighed by the rule of the component, and the
-        two cannot be the same folder, the workspace living inside the one the programs would be removed
-        with.
+        Whether the folders the page holds can serve, weighed by folder_problem(): the programs of a new
+        installation, and a workspace that the page names, which an update checks only when it changes it.
     */
     bool folders_accepted()
     {
         const std::string programs = chosen_programs();
         const std::string work = narrow(ui::text_of(ctl(IDC_WORK)));
-        std::wstring problem = wz.update ? std::wstring() : folder_problem(programs);
-        if (problem.empty() && !work.empty()) problem = folder_problem(work);
-        if (problem.empty() && !work.empty() &&
-            (path_inside(work, programs) || path_inside(programs, work)))
-            problem = tr("folder_same");
+        std::wstring problem = wz.update ? std::wstring() : folder_problem(programs, true, work);
+        if (problem.empty() && workspace_to_check(work, wz.update))
+            problem = folder_problem(work, false, programs);
         if (problem.empty()) return true;
         ask(wz.window, problem, MB_OK | MB_ICONWARNING);
         return false;
@@ -1911,11 +2871,10 @@ namespace
         }
         // The window opens from the last page, once the user asked for it.
         chosen.open_window = false;
-        const bool update = wz.update;
         if (wz.worker.joinable()) wz.worker.join();
-        wz.worker = std::thread([target, removing, update, chosen]() {
+        wz.worker = std::thread([target, removing, chosen]() {
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            const int code = removing ? uninstall() : install(update, chosen);
+            const int code = removing ? uninstall() : install(chosen);
             CoUninitialize();
             PostMessageW(target, WM_DONE, static_cast<WPARAM>(code), 0);
         });
@@ -1925,8 +2884,10 @@ namespace
     {
         if (!wz.removing && wz.result == 0 && ui::checked(ctl(IDC_LAUNCH)))
         {
-            // The icon runs with the rights of its user: its window is asked for the same way.
-            const std::string window = join_path(wz.folder, "albireo-training.exe");
+            // The icon runs with the rights of its user: its window is asked for the same way, from the folder the
+            // installation recorded, a folder chosen on the page of the folders included.
+            const std::string installed = folder_in_place();
+            const std::string window = join_path(installed.empty() ? wz.folder : installed, "albireo-training.exe");
             if (file_exists(window)) open_window_for_user(window, "--open");
         }
         DestroyWindow(wz.window);
@@ -2252,7 +3213,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool update = false, remove = false, from_temp = false;
     int language = -1;
     unsigned long parent = 0;
-    std::string program_dir, workspace;
+    std::string program_dir, workspace, service_action;
     for (size_t i = 0; i < args.size(); ++i)
     {
         const std::wstring& a = args[i];
@@ -2265,6 +3226,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         else if (_wcsicmp(a.c_str(), L"/dir") == 0 && i + 1 < args.size()) program_dir = narrow(args[i + 1]);
         else if (_wcsicmp(a.c_str(), L"/workspace") == 0 && i + 1 < args.size())
             workspace = narrow(args[i + 1]);
+        else if (_wcsicmp(a.c_str(), L"/service") == 0 && i + 1 < args.size())
+            service_action = narrow(args[i + 1]);
         else if (_wcsicmp(a.c_str(), L"/lang") == 0 && i + 1 < args.size())
         {
             for (int k = 0; k < 5; ++k)
@@ -2297,6 +3260,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         say(narrow(tr("need_admin")), true);
         return 5;
     }
+    // The control of the service that the icon asks for, the copy without payload included.
+    if (!service_action.empty())
+        return control_service_command(service_action);
     // The programs read their paths as UTF-8, the code page their manifest gives them, which Windows takes from
     // Windows 10 version 1903 (build 18362) on; an uninstallation runs anywhere.
     const unsigned long build = windows_build();
@@ -2322,8 +3288,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             }
         }
     }
-    // The uninstaller that stays in the folder of the programs cannot remove its own file.
-    if (remove && !from_temp && path_inside(executable_path(), install_dir()) &&
+    // The uninstaller that stays in the folder of the programs, the default one or the one chosen, cannot remove its
+    // own file.
+    const std::string recorded_dir = folder_in_place();
+    if (remove && !from_temp && (path_inside(executable_path(), install_dir()) ||
+            (!recorded_dir.empty() && path_inside(executable_path(), recorded_dir))) &&
         hand_over_to_temp_copy(args))
         return 0;
     if (from_temp)
@@ -2342,7 +3311,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (!workspace.empty()) chosen.workspace = workspace;
         // A silent installation leaves the window closed.
         chosen.open_window = false;
-        code = remove ? uninstall() : install(update, chosen);
+        code = remove ? uninstall() : install(chosen);
         CoUninitialize();
     }
     else

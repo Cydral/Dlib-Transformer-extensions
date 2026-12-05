@@ -20,7 +20,10 @@
     reported, a folder or a file replaced by a link is refused and what the link leads to stays.
     The grants of the operator of the relay are signed and read back, a changed byte or another key
     fails, and the settings of the access to the relay refuse an address in clear off the loopback
-    and a grant out of its form.
+    and a grant out of its form. The names of the payload of the installer stay under the folder of
+    the programs: the files of the window and of its runtime pass, a path that climbs, starts from a
+    root, holds another separator, a character of another kind, an empty part, a part that starts
+    or ends with a dot, or names a device of Windows does not.
 */
 
 #include <algorithm>
@@ -31,6 +34,7 @@
 
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
+#include "../common/payload.h"
 #include "../core/feed.h"
 #include "../core/grant.h"
 #include "../core/identity.h"
@@ -1130,6 +1134,27 @@ namespace
         check(refusals == 5,
             "an address in clear off the loopback, another scheme, a user or a grant out of form is refused");
     }
+
+    void test_payload_names()
+    {
+        size_t taken = 0;
+        for (const char* name : {"albireo-training-service.exe", "window/AlbireoTraining.exe", "window/resources.pri",
+                                 "window/fr-FR/Microsoft.ui.xaml.dll.mui", "window/Microsoft.UI.Xaml/Assets/a_b.png",
+                                 "window/zh-Hans/x.mui", "_x", "a-b.c-d"})
+            taken += payload_name(name) ? 1 : 0;
+        check(taken == 8, "the programs, the window and the files of its runtime are names of the payload");
+        size_t refused = 0;
+        const char* const refusals[] = {"", "../x.exe", "window/../../x", "/x", "window//x", "window/", "C:/x",
+            "c:x", "window\\x.dll", ".hidden", "window/.x", "x.", "window/x.", "..", ".", "a b", "a+b", "x*",
+            "con", "CON.txt", "window/Nul", "aux.dll", "prn", "COM1", "lpt9.log", "x\xC3\xA9", "x\n"};
+        for (const char* name : refusals)
+            refused += payload_name(name) ? 0 : 1;
+        check(refused == sizeof(refusals) / sizeof(refusals[0]) && !payload_name(std::string(201, 'a')) &&
+            payload_name(std::string(200, 'a')) && payload_name("COM10") && payload_name("console.exe") &&
+            payload_name("LPT0"), "a name that would leave the folder or that Windows reads otherwise is refused");
+        check(payload_windows_path("window/fr-FR/x.mui") == "window\\fr-FR\\x.mui" &&
+            payload_windows_path("a.exe") == "a.exe", "a name is written with the separator of Windows");
+    }
 }
 
 int main(int argc, char** argv)
@@ -1152,6 +1177,7 @@ int main(int argc, char** argv)
         test_feed(work);
         test_identity();
         test_grant();
+        test_payload_names();
     }
     catch (const std::exception& e)
     {
