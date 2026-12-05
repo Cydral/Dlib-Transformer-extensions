@@ -1,0 +1,574 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#include "requests.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <set>
+#include "../../core/policy.h"
+
+namespace albireo
+{
+namespace training
+{
+namespace window_model
+{
+    namespace
+    {
+        std::string trimmed(const std::string& text)
+        {
+            const size_t first = text.find_first_not_of(" \t");
+            if (first == std::string::npos)
+                return std::string();
+            const size_t last = text.find_last_not_of(" \t");
+            return text.substr(first, last - first + 1);
+        }
+
+        std::string lowered(std::string text)
+        {
+            for (char& c : text)
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            return text;
+        }
+
+        long long clamped(long long v, long long low, long long high)
+        {
+            return std::max(low, std::min(high, v));
+        }
+
+        action_requests refused(const char* why)
+        {
+            action_requests r;
+            r.refusal = why;
+            return r;
+        }
+
+        action_requests one(const json& q)
+        {
+            action_requests r;
+            r.requests.push_back(q);
+            return r;
+        }
+    }
+
+    std::vector<std::string> typed_list(const std::string& text)
+    {
+        std::vector<std::string> items;
+        size_t start = 0;
+        while (start <= text.size())
+        {
+            const size_t end = text.find(';', start);
+            const std::string item = trimmed(text.substr(start, end == std::string::npos ? std::string::npos :
+                end - start));
+            if (!item.empty())
+                items.push_back(item);
+            if (end == std::string::npos)
+                break;
+            start = end + 1;
+        }
+        return items;
+    }
+
+    std::string typed_choice(const std::string& text)
+    {
+        return lowered(trimmed(text));
+    }
+
+    bool typed_answer(const std::string& text, bool& value)
+    {
+        // The accented forms of the Italian and Spanish yes, in their small letters and their capitals (UTF-8).
+        const std::string w = typed_choice(text);
+        if (w == "yes" || w == "oui" || w == "ja" || w == "si" || w == "s\xC3\xAC" || w == "s\xC3\x8C" ||
+                w == "s\xC3\xAD" || w == "s\xC3\x8D" || w == "true" || w == "1")
+        {
+            value = true;
+            return true;
+        }
+        if (w == "no" || w == "non" || w == "nein" || w == "false" || w == "0")
+        {
+            value = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool typed_teachers(const std::string& text, json& teachers)
+    {
+        teachers = json::array();
+        for (const std::string& item : typed_list(text))
+        {
+            json teacher = json::object();
+            const size_t colon = item.rfind(':');
+            const std::string model = trimmed(item.substr(0, colon));
+            if (model.empty())
+                return false;
+            teacher["model"] = model;
+            if (colon != std::string::npos)
+            {
+                const std::string w = item.substr(colon + 1);
+                char* end = nullptr;
+                const double weight = std::strtod(w.c_str(), &end);
+                if (w.empty() || !end || *end != '\0' || !(weight > 0) || !std::isfinite(weight))
+                    return false;
+                teacher["weight"] = weight;
+            }
+            teachers.push_back(teacher);
+        }
+        return true;
+    }
+
+    bool typed_tasks(const std::string& tasks_text, const std::string& languages_text, json& tasks)
+    {
+        static const char* const known[] = {"summary", "explanation", "questions", "translation", "tool_calls"};
+        tasks = json::array();
+        std::vector<std::string> seen;
+        for (const std::string& item : typed_list(tasks_text))
+        {
+            const std::string task = lowered(item);
+            bool listed = false;
+            for (const char* k : known)
+                listed = listed || task == k;
+            if (!listed || std::find(seen.begin(), seen.end(), task) != seen.end())
+                return false;
+            seen.push_back(task);
+            tasks.push_back(task);
+        }
+        // A translation goes from one language of the page into another: alone, it needs two, an empty field giving
+        // the two of the component.
+        std::set<std::string> languages;
+        for (const std::string& language : typed_list(languages_text))
+            languages.insert(lowered(language));
+        if (seen.size() == 1 && seen[0] == "translation" && languages.size() == 1)
+            return false;
+        return !seen.empty();
+    }
+
+    std::vector<pool_entry> pool_of(const json& roles)
+    {
+        std::vector<pool_entry> list;
+        const auto add = [&](const json& who, const std::string& key, const std::string& state, const json& schema) {
+            pool_entry e;
+            e.key = key;
+            e.identity = who["identity"].as_string();
+            e.state = state;
+            e.name = who["name"].as_string();
+            e.session = schema["session"].as_string();
+            e.schema = schema["schema"].as_string();
+            e.version = schema["version"].as_int(1);
+            for (const pool_entry& known : list)
+                if (!e.identity.empty() && known.identity == e.identity)
+                    return;
+            if (who.contains("teacher"))
+            {
+                e.teaches = true;
+                e.teacher = who["teacher"].as_int(-1);
+                e.teacher_state = who["teacher_state"].as_string();
+                e.teacher_reason = who["teacher_reason"].as_string();
+                e.teacher_dialogues = who["teacher_dialogues"].as_int(0);
+            }
+            const json& contribution = who["contribution"];
+            e.drawn = std::max<long long>(0, contribution["drawn"].as_int(0));
+            if (e.drawn > 0)
+                e.score = std::max(0.0, std::min(1.0, contribution["score"].as_double(1)));
+            list.push_back(e);
+        };
+        std::set<std::string> assigned_before;
+        for (const json& k : roles["students"].elements())
+            if (k["assigned"].as_bool(false))
+                assigned_before.insert(k["identity"].as_string());
+        std::vector<const json*> schemas;
+        for (const json& s : roles["schemas"].elements())
+            if (s["default"].as_bool(false))
+                schemas.push_back(&s);
+        for (const json& s : roles["schemas"].elements())
+            if (!s["default"].as_bool(false))
+                schemas.push_back(&s);
+        for (const json* s : schemas)
+            for (const json& p : (*s)["pending"].elements())
+                add(p, p["key"].as_string(), assigned_before.count(p["identity"].as_string()) ? "returning" :
+                    "waiting", *s);
+        for (const json* s : schemas)
+            for (const json& p : (*s)["pool"].elements())
+                add(p, p["key"].as_string(), p["leaving"].as_bool(false) ? "leaving" :
+                    p["joining"].as_bool(false) ? "joining" : "assigned", *s);
+        for (const json& k : roles["students"].elements())
+            if (k["excluded"].as_bool(false))
+                add(k, std::string(), "excluded", json());
+        // A name several computers give, which their fingerprints tell apart.
+        for (size_t i = 0; i < list.size(); ++i)
+            for (size_t j = 0; j < list.size(); ++j)
+                if (i != j && !list[i].name.empty() && list[i].name == list[j].name)
+                {
+                    list[i].same_name = true;
+                    break;
+                }
+        return list;
+    }
+
+    const json& shown_master(const json& roles, const std::string& schema)
+    {
+        if (!schema.empty())
+            for (const json& s : roles["schemas"].elements())
+                if (s["session"].as_string() == schema)
+                    return s;
+        // The current session of the default schema, or else the first session of a pool without one.
+        if (roles.contains("master"))
+            return roles["master"];
+        for (const json& s : roles["schemas"].elements())
+            return s;
+        return roles["master"];
+    }
+
+    std::string form::field(const std::string& name) const
+    {
+        const auto at = fields.find(name);
+        return at == fields.end() ? std::string() : at->second;
+    }
+
+    long long form::number(const std::string& name, long long def) const
+    {
+        // The spaces around the number are left out; anything else that is no whole number gives def.
+        const std::string w = trimmed(field(name));
+        if (w.empty())
+            return def;
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(w.c_str(), &end, 10);
+        return end && *end == '\0' && errno == 0 ? v : def;
+    }
+
+    action_requests requests_of(const std::string& action, const form& f, const json& status)
+    {
+        json q = json::object();
+        if (action == "save_policy")
+        {
+            bool pseudonymize = true, import_pseudonymize = true, local_documents = true, teacher_generation = true,
+                teacher_documents = true;
+            if (!typed_answer(f.field("pseudonymize"), pseudonymize) ||
+                    !typed_answer(f.field("import_pseudonymize"), import_pseudonymize) ||
+                    !typed_answer(f.field("local_documents"), local_documents) ||
+                    !typed_answer(f.field("teacher_generation"), teacher_generation) ||
+                    !typed_answer(f.field("teacher_documents"), teacher_documents))
+                return refused("yes_no");
+            // A quota of the day that does not read as a number would remove the bound: it is asked again.
+            const long long daily = f.number("daily_transfer_mb", -1);
+            if (daily < 0 || daily > (1LL << 24) || (daily > 0 && daily < 64))
+                return refused("daily_quota_form");
+            // The fields the page shows, the folders only when it read them: the elevated window keeps every other
+            // choice of the current policy.
+            json p = json::object();
+            if (f.folders_known)
+            {
+                json included = json::array(), excluded = json::array();
+                for (const std::string& folder : typed_list(f.field("included_folders")))
+                    included.push_back(folder);
+                for (const std::string& folder : typed_list(f.field("excluded_folders")))
+                    excluded.push_back(folder);
+                p["included_folders"] = included;
+                p["excluded_folders"] = excluded;
+                p["import_folder"] = trimmed(f.field("import_folder"));
+            }
+            p["max_file_mb"] = clamped(f.number("max_file_mb", 64), 1, 4096);
+            p["pseudonymize"] = pseudonymize;
+            p["import_pseudonymize"] = import_pseudonymize;
+            p["local_documents"] = local_documents;
+            p["teacher_generation"] = teacher_generation;
+            json licenses = json::array();
+            for (const std::string& license : typed_list(f.field("refused_licenses")))
+                licenses.push_back(license);
+            p["refused_licenses"] = licenses;
+            p["teacher_documents"] = teacher_documents;
+            // What a subscription exchanges with the relay in a day at most, in megabytes, 0 for no bound (D31).
+            p["daily_transfer_mb"] = daily;
+            // A level chosen anew sets its floor and its bound; the elevated window keeps those of the policy
+            // otherwise.
+            if (f.protection_level >= 0 && f.protection_level < protection_level_count)
+            {
+                p["noise_floor"] = protection_levels[f.protection_level].noise_floor;
+                p["max_epsilon"] = protection_levels[f.protection_level].max_epsilon;
+            }
+            q["type"] = "policy";
+            q["fields"] = p;
+            q["read"] = f.policy_read;
+            return one(q);
+        }
+        if (action == "create" || action == "new_version")
+        {
+            /*
+                A new schema of the pool opens from the entry "new schema" with its name, the first session of the
+                pool opening its default schema; the next version of the schema chosen takes the rules of the page
+                and starts from the state of that schema (D23, D24).
+            */
+            const bool pooled = status["roles"]["schemas"].size() > 0;
+            const std::string schema_name = trimmed(f.field("schema_name"));
+            if (action == "new_version" && f.schema.empty())
+                return refused("schema_pick");
+            if (action == "create" && pooled && (!f.schema.empty() || schema_name.empty()))
+                return refused("schema_pick_new");
+            json m = json::object();
+            if (action == "create" && !schema_name.empty())
+                m["schema"] = schema_name;
+            const std::string title = trimmed(f.field("title"));
+            const std::string architecture = typed_choice(f.field("architecture"));
+            const std::string objective = typed_choice(f.field("objective"));
+            const std::string folder = trimmed(f.field("data_folder"));
+            if (objective != "foundation" && objective != "distillation" && objective != "fine_tuning" &&
+                    objective != "adapters")
+                return refused("bad_choice");
+            m["title"] = title.empty() ? std::string("Albireo-Training") : title;
+            m["architecture"] = architecture.empty() ? std::string("cygnus-s") : architecture;
+            // Adapters fine-tune the model of Albireo chosen in its list, at the rank given.
+            if (objective == "adapters")
+            {
+                const std::string model = trimmed(f.field("base_model"));
+                if (model.empty() || model == "-")
+                    return refused("pick_base_model");
+                json adapters = json::object();
+                adapters["rank"] = clamped(f.number("adapter_rank", 16), 1, 256);
+                adapters["alternate"] = typed_choice(f.field("adapter_exact")) != "no";
+                m["base_model"] = model;
+                m["adapters"] = adapters;
+            }
+            m["objective"] = objective == "adapters" ? std::string("fine_tuning") : objective;
+            if (!folder.empty())
+                m["data_folder"] = folder;
+            const std::string taken_up = trimmed(f.field("start_from"));
+            if (!taken_up.empty())
+                m["start_from"] = taken_up;
+            m["rounds"] = std::max<long long>(1, f.number("rounds", 40));
+            m["round_seconds"] = std::max<long long>(60, 60 * clamped(f.number("round_minutes", 60), 1, 1LL << 20));
+            m["min_students"] = std::max<long long>(1, f.number("min_students", 2));
+            m["secure_aggregation"] = typed_choice(f.field("secure_aggregation")) == "yes";
+            // The contribution under which a student leaves the session, given in percent (D31).
+            m["min_contribution"] = static_cast<double>(clamped(f.number("min_contribution", 0), 0, 90)) / 100.0;
+            m["inner_steps"] = 20;
+            /*
+                A distillation whose students write their dialogues with the teachers of the page, each student
+                writing as many with each teacher it receives, in the languages of the page; a fine tuning, of
+                adapters or of an export, whose students write their examples so (D30). On their documents as well,
+                the students write on passages the tasks of the page.
+            */
+            const bool students_write = typed_choice(f.field("students_write")) == "yes";
+            const bool documents = typed_choice(f.field("students_documents")) == "yes";
+            if (documents && (!students_write || objective == "foundation"))
+                return refused("documents_need_students");
+            if (objective != "foundation" && students_write)
+            {
+                json teachers, tasks;
+                const std::string rule = typed_choice(f.field("teacher_rule"));
+                if (!typed_teachers(f.field("teachers"), teachers) || (rule != "draw" && rule != "assigned"))
+                    return refused("bad_choice");
+                if (documents && !typed_tasks(f.field("tasks"), f.field("languages"), tasks))
+                    return refused("bad_tasks");
+                if (teachers.size() == 0)
+                    return refused("no_teacher");
+                json generation = json::object(), languages = json::array();
+                generation["dialogues"] = clamped(f.number("dialogues", 500), 10, 100000);
+                for (const std::string& language : typed_list(f.field("languages")))
+                    languages.push_back(lowered(language));
+                if (languages.size() > 0)
+                    generation["languages"] = languages;
+                // The answers and the passages after the window of the architecture, or after the 1024 tokens of an
+                // example of adapters, a passage, its task and an answer fitting in it.
+                const bool adapted = objective == "adapters";
+                generation["max_answer_tokens"] = adapted ? 256 : architecture == "cygnus-m" ? 640 :
+                    architecture == "cygnus-test" ? 64 : 192;
+                if (documents)
+                {
+                    generation["documents"] = true;
+                    generation["tasks"] = tasks;
+                    generation["passage_chars"] = adapted ? 600 : architecture == "cygnus-m" ? 1500 :
+                        architecture == "cygnus-test" ? 200 : 500;
+                }
+                m["teachers"] = teachers;
+                m["teacher_rule"] = rule;
+                m["generation"] = generation;
+            }
+            q["type"] = action == "create" ? "master_create" : "master_version";
+            if (action == "new_version")
+            {
+                // A version goes on from the state of its schema, and takes up no export.
+                m.erase("start_from");
+                q["session"] = f.schema;
+            }
+            q["master"] = m;
+            return one(q);
+        }
+        if (action == "accept")
+        {
+            // The requests the schema shown keeps for a decision, 64 at a time, which one confirmation takes.
+            action_requests r;
+            const json& roles = status["roles"];
+            if (roles.is_object())
+                for (const json& p : shown_master(roles, f.schema)["pending"].elements())
+                {
+                    if (r.requests.size() == 64)
+                    {
+                        r.note = "assign_first";
+                        break;
+                    }
+                    json a = json::object();
+                    a["type"] = "master_accept";
+                    a["key"] = p["key"].as_string();
+                    r.requests.push_back(a);
+                }
+            if (r.requests.size() == 0)
+                r.refusal = "no_pending";
+            return r;
+        }
+        if (action == "assign" || action == "exclude" || action == "readmit")
+        {
+            // The computer chosen in the list, when the action applies to where it stands: a schema chosen takes any
+            // computer of the pool that is not excluded, moved there at once.
+            const pool_entry& c = f.chosen;
+            const bool chosen = !c.state.empty();
+            const bool waiting = c.state == "waiting" || c.state == "returning";
+            const bool assignable = !c.identity.empty() && c.state != "excluded";
+            const bool fits = chosen && (action == "assign" ? (f.schema.empty() ? waiting : assignable) :
+                action == "readmit" ? c.state == "excluded" : (c.state != "excluded" && c.state != "leaving"));
+            if (!fits)
+                return refused("pick_student");
+            if (action == "readmit")
+            {
+                q["type"] = "master_readmit";
+                q["identity"] = c.identity;
+            }
+            else if (action == "assign" && !f.schema.empty())
+            {
+                q["type"] = "master_assign";
+                q["identity"] = c.identity;
+                q["session"] = f.schema;
+            }
+            else
+            {
+                q["type"] = action == "assign" ? "master_accept" : "master_exclude";
+                q["key"] = c.key;
+            }
+            return one(q);
+        }
+        if (action == "assign_teacher")
+        {
+            // The member chosen in the list, of the schema shown, and the teacher chosen among those of that schema.
+            const pool_entry& c = f.chosen;
+            if (c.key.empty() || (c.state != "assigned" && c.state != "joining"))
+                return refused("pick_student");
+            if (f.teacher_rank < -1)
+                return refused("pick_teacher");
+            q["type"] = "master_teacher";
+            q["key"] = c.key;
+            q["rank"] = f.teacher_rank;
+            return one(q);
+        }
+        if (action == "pause" || action == "resume" || action == "dissolve" || action == "purge")
+        {
+            q["type"] = action == "pause" ? "master_pause" : action == "resume" ? "master_resume" :
+                action == "dissolve" ? "master_dissolve" : "master_purge";
+            if (!f.schema.empty())
+                q["session"] = f.schema;
+            return one(q);
+        }
+        if (action == "destroy_schema")
+        {
+            if (f.schema.empty())
+                return refused("schema_pick");
+            q["type"] = "master_destroy";
+            q["session"] = f.schema;
+            return one(q);
+        }
+        if (action == "save_computer")
+        {
+            const std::string name = trimmed(f.field("computer_name"));
+            bool clean = name.size() <= 64;
+            for (const char ch : name)
+                clean = clean && static_cast<unsigned char>(ch) >= 0x20 && ch != 0x7f;
+            if (!clean)
+                return refused("name_form");
+            q["type"] = "student_computer";
+            q["name"] = name;
+            q["available"] = typed_choice(f.field("available")) != "no";
+            return one(q);
+        }
+        if (action == "generate")
+        {
+            // The teachers as model or model:weight, separated by semicolons; the length of the answers and of the
+            // passages after the window of the architecture.
+            json teachers;
+            if (!typed_teachers(f.field("teachers"), teachers))
+                return refused("bad_choice");
+            if (teachers.size() == 0)
+                return refused("no_teacher");
+            const std::string architecture = typed_choice(f.field("architecture"));
+            json settings = json::object(), languages = json::array();
+            settings["dialogues"] = clamped(f.number("dialogues", 500), 1, 200000);
+            for (const std::string& language : typed_list(f.field("languages")))
+                languages.push_back(lowered(language));
+            if (languages.size() > 0)
+                settings["languages"] = languages;
+            settings["max_answer_tokens"] = architecture == "cygnus-m" ? 640 : architecture == "cygnus-test" ? 64 : 192;
+            settings["passage_chars"] = architecture == "cygnus-m" ? 1500 : architecture == "cygnus-test" ? 200 : 500;
+            // The tasks on the passages of the folder of the data (D30), those of the component when none is typed.
+            if (!typed_list(f.field("tasks")).empty())
+            {
+                json tasks;
+                if (!typed_tasks(f.field("tasks"), f.field("languages"), tasks))
+                    return refused("bad_tasks");
+                settings["tasks"] = tasks;
+            }
+            q["type"] = "distillation_start";
+            q["settings"] = settings;
+            q["teachers"] = teachers;
+            const std::string folder = trimmed(f.field("data_folder"));
+            if (!folder.empty())
+                q["data_folder"] = folder;
+            return one(q);
+        }
+        if (action == "export")
+        {
+            if (f.folder.empty())
+                return refused("pick_folder");
+            q["type"] = "master_export";
+            q["folder"] = f.folder;
+            if (!f.schema.empty())
+                q["session"] = f.schema;
+            return one(q);
+        }
+        if (action == "join")
+        {
+            q["type"] = "student_join";
+            q["student"] = json::object();
+            return one(q);
+        }
+        if (action == "save")
+        {
+            json r = json::object();
+            r["url"] = trimmed(f.field("relay_url"));
+            r["grant"] = trimmed(f.field("grant"));
+            q["type"] = "relay";
+            q["settings"] = r;
+            return one(q);
+        }
+        if (action == "follow")
+        {
+            const std::string named = typed_choice(f.field("master_fingerprint"));
+            if (named.size() != 64 || named.find_first_not_of("0123456789abcdef") != std::string::npos)
+                return refused("fingerprint_form");
+            q["type"] = "master_pin";
+            q["fingerprint"] = named;
+            return one(q);
+        }
+        // The actions that send their request alone.
+        static const std::map<std::string, std::string> plain = {{"stop_generation", "distillation_stop"},
+            {"clear_generation", "distillation_clear"}, {"show_key", "master_key"}, {"leave", "student_leave"},
+            {"inventory", "inventory"}, {"lead", "master_become"}};
+        const auto at = plain.find(action);
+        if (at == plain.end())
+            return action_requests();
+        q["type"] = at->second;
+        return one(q);
+    }
+}
+}
+}

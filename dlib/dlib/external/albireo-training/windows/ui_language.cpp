@@ -4,7 +4,7 @@
 /*
     The layer of interface that Albireo, Pseudalis and this component share reads the language of the
     window to write numbers and sizes as that language does. Albireo gives it its table of texts; this
-    component has its own, in windows/tray.cpp, so it gives the layer the code of the language alone.
+    component has its own, in windows/texts.inc, so it gives the layer the code of the language alone.
 */
 
 #include <mutex>

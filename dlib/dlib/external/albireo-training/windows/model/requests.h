@@ -1,0 +1,145 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_WINDOWS_MODEL_REQUESTS_H_
+#define ALBIREO_TRAINING_WINDOWS_MODEL_REQUESTS_H_
+
+#include <map>
+#include <string>
+#include <vector>
+#include "../../../albireo/common/json.h"
+
+/*
+    What the actions of the pages of the window send to the service: the fields of a page, as typed or chosen,
+    become the requests the service reads, or the reason none is sent, which the window says in its language. The
+    window of Windows and the window of the icon build the same requests from their own controls, and nothing here
+    reads a control, a file or the service, so that every rule is tested on any system.
+*/
+
+namespace albireo
+{
+namespace training
+{
+namespace window_model
+{
+    // The items of a list typed in a field, separated by semicolons, without their spaces around; empty items left out.
+    std::vector<std::string> typed_list(const std::string& text);
+
+    // A choice typed in a field: its text without spaces around, its ASCII letters in lower case.
+    std::string typed_choice(const std::string& text);
+
+    /*!
+        ensures
+            - Reads yes or no in the five languages of the window, in any case: yes, oui, ja, si (also with a grave
+              or an acute accent on its i), true, 1, or no, non, nein, false, 0, spaces around left out. Returns
+              false for anything else, so that a choice mistyped never turns a protection off.
+    !*/
+    bool typed_answer(const std::string& text, bool& value);
+
+    /*!
+        ensures
+            - Reads the teachers typed in their field, model or model:weight separated by semicolons, into an
+              array of {"model", "weight"?}, each model without its spaces around; false when a model is empty or
+              a weight is not a positive finite number.
+    !*/
+    bool typed_teachers(const std::string& text, json& teachers);
+
+    /*!
+        ensures
+            - Reads the tasks on passages typed in their field (D30), in lower case: known ones (summary,
+              explanation, questions, translation, tool_calls), each once, one at least; a translation alone needs
+              two languages among those typed, an empty field of languages giving the two of the component.
+              False otherwise.
+    !*/
+    bool typed_tasks(const std::string& tasks_text, const std::string& languages_text, json& tasks);
+
+    // The computers of the pool of the master as the page lists them.
+    struct pool_entry
+    {
+        std::string key;              // the key of its request or of its membership, empty when it is set aside
+        std::string identity;         // the durable identity of its computer
+        // "waiting", "returning" (admitted before), "assigned", "joining", "leaving" or "excluded".
+        std::string state;
+        std::string name;             // the name its administrator gave it, empty when none
+        std::string session;          // the session of the schema it is in, empty when set aside
+        std::string schema;           // the name of that schema and its version
+        long long version = 0;
+        bool same_name = false;       // another computer of the list gives the same name
+        // In a distillation whose students write their dialogues: the rank of its teacher, -1 for the draw, and
+        // where its writing stands ("generating", "ready", "unavailable" with its reason, the dialogues written).
+        bool teaches = false;
+        long long teacher = -1;
+        std::string teacher_state, teacher_reason;
+        long long teacher_dialogues = 0;
+        // Its contribution (D31), once an iteration drew it: the score, 0 to 1, and the iterations it stands on.
+        double score = 1;
+        long long drawn = 0;
+    };
+
+    /*!
+        ensures
+            - Returns the computers of the pool in the order of the page: those that wait for their master, then
+              those that take part, schema by schema, the default schema first, then those set aside; a computer
+              is listed once, under its first place.
+    !*/
+    std::vector<pool_entry> pool_of(const json& roles);
+
+    /*!
+        ensures
+            - Returns the session of the pool that a page shows: the schema chosen (its session), else the current
+              session of the default schema, else the first session of a pool without one; a null value when the
+              master holds none.
+    !*/
+    const json& shown_master(const json& roles, const std::string& schema);
+
+    /*
+        What the pages hold when one of their actions is asked: the text of each field by the name of its row, the
+        schema the page of the master shows, the computer and the teacher chosen in its lists, the level of
+        protection chosen on the page of the data, the folder an export goes to, and what the page read of the
+        policy.
+    */
+    struct form
+    {
+        std::map<std::string, std::string> fields;   // UTF-8, by the name of the row
+        // The session of the schema chosen, the default one included; empty for the entry "new schema", or when
+        // nothing is chosen.
+        std::string schema;
+        pool_entry chosen;                           // the computer chosen in the pool; an empty state for none
+        long long teacher_rank = -2;                 // the teacher chosen for a member, -1 for the draw, -2 none
+        int protection_level = -1;                   // a level chosen anew, -1 to keep the one of the policy
+        std::string folder;                          // the folder an export goes to, empty when none was chosen
+        std::string policy_read;                     // the fingerprint of the policy the page read
+        bool folders_known = false;                  // the page read the folders of the policy
+
+        // The text of a field, empty when the page holds no such field.
+        std::string field(const std::string& name) const;
+        // A whole number typed in a field, def when it reads as none.
+        long long number(const std::string& name, long long def) const;
+    };
+
+    struct action_requests
+    {
+        json requests = json::array();   // what the action sends, through the elevated window
+        // The key of the text that tells why nothing is sent ("yes_no", "daily_quota_form", "schema_pick",
+        // "schema_pick_new", "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher",
+        // "no_pending", "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder"), empty when
+        // requests holds what to send.
+        std::string refusal;
+        std::string note;                // a key of a text to tell beside what is sent ("assign_first"), or empty
+    };
+
+    /*!
+        ensures
+            - Returns the requests of the action of a page, its name as the window names its buttons:
+              "save_policy", "create", "new_version", "accept", "assign", "exclude", "readmit", "assign_teacher",
+              "pause", "resume", "destroy_schema", "save_computer", "generate", "stop_generation",
+              "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "inventory", "save"
+              (the relay), "lead" and "follow"; status is the last answer of the service.
+            - An action that does not apply to what the page holds returns no request and the key of the reason;
+              an unknown action returns neither.
+    !*/
+    action_requests requests_of(const std::string& action, const form& f, const json& status);
+}
+}
+}
+
+#endif // ALBIREO_TRAINING_WINDOWS_MODEL_REQUESTS_H_

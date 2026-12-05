@@ -79,6 +79,10 @@ namespace albireo { void set_ui_language(const std::string& code); }
 #include "../core/keys.h"
 #include "../core/policy.h"
 #include "model/icon_view.h"
+#include "model/layout.h"
+#include "model/requests.h"
+#include "model/sentences.h"
+#include "model/texts.h"
 
 using namespace albireo;
 using namespace albireo::training;
@@ -106,8 +110,18 @@ namespace
     const UINT_PTR state_timer = 3, blink_timer = 4;
     enum { id_open = 100, id_quit, id_update, id_tab, id_text, id_enable, id_disable, id_selftest, id_check,
            id_check_failure, id_download, id_field0 = 200, id_action0 = 300, id_pick0 = 400 };
+    // The pages, in the order of the model (window_model::page), which the rows, the actions and the texts follow.
     enum { tab_state, tab_workspace, tab_resources, tab_data, tab_master, tab_student, tab_observation, tab_settings,
            tab_count };
+    static_assert(tab_state == static_cast<int>(window_model::page::state) &&
+        tab_workspace == static_cast<int>(window_model::page::workspace) &&
+        tab_resources == static_cast<int>(window_model::page::resources) &&
+        tab_data == static_cast<int>(window_model::page::data) &&
+        tab_master == static_cast<int>(window_model::page::master) &&
+        tab_student == static_cast<int>(window_model::page::student) &&
+        tab_observation == static_cast<int>(window_model::page::observation) &&
+        tab_settings == static_cast<int>(window_model::page::settings) && tab_count == window_model::page_count,
+        "the pages of the window follow the order of the model");
 
     // ------------------------------------------------------------------------------------------
     // Texts: en, fr, de, it, es.
@@ -133,1285 +147,7 @@ namespace
 
     std::wstring tr(const std::string& key)
     {
-        static const std::map<std::string, std::array<const char*, 5>> texts = {
-            {"open", {"Open Albireo-Training", "Ouvrir Albireo-Training", "Albireo-Training \xC3\xB6" "ffnen",
-                      "Apri Albireo-Training", "Abrir Albireo-Training"}},
-            {"quit", {"Quit (no computation while this session stays open)",
-                      "Quitter (aucun calcul tant que cette session reste ouverte)",
-                      "Beenden (keine Berechnung, solange diese Sitzung ge\xC3\xB6" "ffnet bleibt)",
-                      "Esci (nessun calcolo finch\xC3\xA9 questa sessione resta aperta)",
-                      "Salir (ning\xC3\xBAn c\xC3\xA1lculo mientras esta sesi\xC3\xB3n siga abierta)"}},
-            {"tab_state", {"State", "\xC3\x89tat", "Status", "Stato", "Estado"}},
-            {"tab_workspace", {"Workspace", "Espace de travail", "Arbeitsbereich", "Spazio di lavoro",
-                               "Espacio de trabajo"}},
-            {"tab_resources", {"Resources", "Ressources", "Ressourcen", "Risorse", "Recursos"}},
-            {"note_state", {"The two roles of this computer, and what the service does with them.",
-                         "Les deux r\xC3\xB4les de cet ordinateur et ce que le service en fait.",
-                         "Die beiden Rollen dieses Rechners und was der Dienst damit macht.",
-                         "I due ruoli di questo computer e che cosa ne fa il servizio.",
-                         "Los dos papeles de este ordenador y lo que el servicio hace con ellos."}},
-            {"note_workspace", {"Where the component writes, and how much room it takes there.",
-                             "O\xC3\xB9 le composant \xC3\xA9" "crit, et la place qu'il y prend.",
-                             "Wohin die Komponente schreibt und wie viel Platz sie dort nimmt.",
-                             "Dove il componente scrive e quanto spazio vi occupa.",
-                             "D\xC3\xB3nde escribe el componente y cu\xC3\xA1nto espacio ocupa."}},
-            {"note_resources", {"What the sensors of this computer report to the service.",
-                             "Ce que les capteurs de cet ordinateur rapportent au service.",
-                             "Was die Sensoren dieses Rechners dem Dienst melden.",
-                             "Quello che i sensori di questo computer riferiscono al servizio.",
-                             "Lo que los sensores de este ordenador informan al servicio."}},
-            {"note_data", {"What this computer accepts to read, and what it lets out of it.",
-                        "Ce que cet ordinateur accepte de lire, et ce qu'il en laisse sortir.",
-                        "Was dieser Rechner zu lesen annimmt und was er davon herausl\xC3\xA4sst.",
-                        "Quello che questo computer accetta di leggere e che cosa ne lascia uscire.",
-                        "Lo que este ordenador acepta leer y lo que deja salir de ello."}},
-            {"note_master", {"The dialogues your teachers write, then the session that distills them.",
-                          "Les dialogues que vos enseignants \xC3\xA9" "crivent, puis la session qui les distille.",
-                          "Die Dialoge, die Ihre Lehrer schreiben, dann die Sitzung, die sie destilliert.",
-                          "I dialoghi che i vostri insegnanti scrivono, poi la sessione che li distilla.",
-                          "Los di\xC3\xA1logos que escriben sus maestros, y la sesi\xC3\xB3n que los destila."}},
-            {"note_student", {"The session this computer trains for, and the corpus it brings to it.",
-                           "La session pour laquelle cet ordinateur entra\xC3\xAEne, et le corpus qu'il y apporte.",
-                           "Die Sitzung, f\xC3\xBCr die dieser Rechner trainiert, und das Korpus, das er mitbringt.",
-                           "La sessione per cui questo computer allena e il corpus che vi porta.",
-                           "La sesi\xC3\xB3n para la que entrena este ordenador y el corpus que aporta."}},
-            {"note_observation", {"What the session does now, and what it has done since its first iteration.",
-                               "Ce que la session fait en ce moment, et ce qu'elle a fait depuis sa "
-                                   "premi\xC3\xA8re it\xC3\xA9ration.",
-                               "Was die Sitzung gerade tut und was sie seit ihrer ersten Iteration getan hat.",
-                               "Che cosa fa la sessione adesso e che cosa ha fatto dalla sua prima iterazione.",
-                               "Lo que la sesi\xC3\xB3n hace ahora y lo que ha hecho desde su primera "
-                                   "iteraci\xC3\xB3n."}},
-            {"note_settings", {"The relay this computer talks to, and the grant of its operator.",
-                            "Le relais auquel cet ordinateur parle, et l'autorisation de son op\xC3\xA9rateur.",
-                            "Das Relais, mit dem dieser Rechner spricht, und die Berechtigung seines Betreibers.",
-                            "Il relais con cui questo computer parla e l'autorizzazione del suo operatore.",
-                            "El relevo con el que habla este ordenador y la autorizaci\xC3\xB3n de su operador."}},
-            {"role_master", {"Master", "Ma\xC3\xAEtre", "Meister", "Maestro", "Maestro"}},
-            {"role_student", {"Student", "\xC3\x89l\xC3\xA8ve", "Sch\xC3\xBCler", "Allievo", "Alumno"}},
-            {"field_session", {"Session", "Session", "Sitzung", "Sessione", "Sesi\xC3\xB3n"}},
-            {"field_identity", {"Identity", "Identit\xC3\xA9", "Identit\xC3\xA4t", "Identit\xC3\xA0",
-                                "Identidad"}},
-            {"field_objective", {"Objective", "Objectif", "Ziel", "Obiettivo", "Objetivo"}},
-            {"field_iteration", {"Iteration", "It\xC3\xA9ration", "Iteration", "Iterazione", "Iteraci\xC3\xB3n"}},
-            {"field_students", {"Students", "\xC3\x89l\xC3\xA8ves", "Sch\xC3\xBCler", "Allievi", "Alumnos"}},
-            {"field_architecture", {"Architecture", "Architecture", "Architektur", "Architettura", "Arquitectura"}},
-            {"field_documents", {"Documents", "Documents", "Dokumente", "Documenti", "Documentos"}},
-            {"field_share", {"Share received", "Part re\xC3\xA7ue", "Erhaltener Anteil", "Parte ricevuta",
-                          "Parte recibida"}},
-            {"field_frozen", {"Policy frozen", "Politique fig\xC3\xA9" "e", "Richtlinie eingefroren",
-                           "Politica congelata", "Pol\xC3\xADtica congelada"}},
-            {"field_last_error", {"Last error", "Derni\xC3\xA8re erreur", "Letzter Fehler", "Ultimo errore",
-                               "\xC3\x9Altimo error"}},
-            {"compute_state", {"Computation", "Calcul", "Berechnung", "Calcolo", "C\xC3\xA1lculo"}},
-            {"readings", {"Processor", "Processeur", "Prozessor", "Processore", "Procesador"}},
-            {"enable", {"Turn on", "Activer", "Einschalten", "Attiva", "Activar"}},
-            {"disable", {"Turn off", "D\xC3\xA9sactiver", "Ausschalten", "Disattiva", "Desactivar"}},
-            {"selftest", {"Check the confinement", "V\xC3\xA9rifier le confinement", "Isolierung pr\xC3\xBC" "fen",
-                          "Verifica l'isolamento", "Comprobar el aislamiento"}},
-            {"no_service", {"The service AlbireoTraining does not answer.",
-                            "Le service AlbireoTraining ne r\xC3\xA9pond pas.",
-                            "Der Dienst AlbireoTraining antwortet nicht.",
-                            "Il servizio AlbireoTraining non risponde.",
-                            "El servicio AlbireoTraining no responde."}},
-            {"tip_absent", {"The service does not answer", "Le service ne r\xC3\xA9pond pas",
-                "Der Dienst antwortet nicht", "Il servizio non risponde", "El servicio no responde"}},
-            {"tip_waiting", {"Waits for the computer to rest", "Attend que l'ordinateur se repose",
-                "Wartet, bis der Computer ruht", "Attende che il computer sia a riposo",
-                "Espera a que el equipo descanse"}},
-            {"tip_master", {"Leads its session", "M\xC3\xA8ne sa session", "Leitet seine Sitzung",
-                "Guida la sua sessione", "Dirige su sesi\xC3\xB3n"}},
-            {"updated_title", {"Albireo-Training is up to date", "Albireo-Training est \xC3\xA0 jour",
-                "Albireo-Training ist aktuell", "Albireo-Training \xC3\xA8 aggiornato",
-                "Albireo-Training est\xC3\xA1 actualizado"}},
-            {"updated_text", {"Version {o} gave way to version {v}.",
-                "La version {o} a laiss\xC3\xA9 place \xC3\xA0 la version {v}.",
-                "Version {o} wurde durch Version {v} ersetzt.",
-                "La versione {o} ha lasciato il posto alla versione {v}.",
-                "La versi\xC3\xB3n {o} dio paso a la versi\xC3\xB3n {v}."}},
-            {"name_form", {"A name holds 64 bytes at most, without tabulation or line break.",
-                "Un nom tient en 64 octets au plus, sans tabulation ni retour \xC3\xA0 la ligne.",
-                "Ein Name umfasst h\xC3\xB6" "chstens 64 Bytes, ohne Tabulator und Zeilenumbruch.",
-                "Un nome occupa al massimo 64 byte, senza tabulazioni n\xC3\xA9 a capo.",
-                "Un nombre ocupa 64 bytes como m\xC3\xA1ximo, sin tabulaci\xC3\xB3n ni salto de l\xC3\xADnea."}},
-            {"assign_first", {"The first 64 computers waiting are assigned; the next ones on a second click.",
-                "Les 64 premiers postes en attente sont affect\xC3\xA9s ; les suivants au clic suivant.",
-                "Die ersten 64 wartenden Rechner werden zugewiesen, die n\xC3\xA4" "chsten beim "
-                "n\xC3\xA4" "chsten Klick.",
-                "Vengono assegnati i primi 64 computer in attesa; i successivi al clic seguente.",
-                "Se asignan los 64 primeros equipos en espera; los siguientes con el siguiente clic."}},
-            {"same_name", {"name shared", "nom partag\xC3\xA9", "Name doppelt", "nome condiviso",
-                "nombre compartido"}},
-            {"update_ready", {"Version {v} ready, installed automatically",
-                "Version {v} pr\xC3\xAAte, install\xC3\xA9" "e automatiquement",
-                "Version {v} bereit, wird automatisch installiert",
-                "Versione {v} pronta, installata automaticamente",
-                "Versi\xC3\xB3n {v} lista, se instala autom\xC3\xA1ticamente"}},
-            {"update_ready_menu", {"Version {v} ready, to install from the menu of the icon",
-                "Version {v} pr\xC3\xAAte, \xC3\xA0 installer depuis le menu de l'ic\xC3\xB4ne",
-                "Version {v} bereit, \xC3\xBC" "ber das Men\xC3\xBC des Symbols zu installieren",
-                "Versione {v} pronta, da installare dal menu dell'icona",
-                "Versi\xC3\xB3n {v} lista, para instalar desde el men\xC3\xBA del icono"}},
-            {"install_update", {"Install version {v} and restart (a few minutes)",
-                "Installer la version {v} et red\xC3\xA9marrer (quelques minutes)",
-                "Version {v} installieren und neu starten (einige Minuten)",
-                "Installa la versione {v} e riavvia (alcuni minuti)",
-                "Instalar la versi\xC3\xB3n {v} y reiniciar (unos minutos)"}},
-            {"check_updates", {"Check for updates", "Rechercher des mises \xC3\xA0 jour",
-                "Nach Aktualisierungen suchen", "Cerca aggiornamenti", "Buscar actualizaciones"}},
-            {"check_checking", {"Checking for updates", "Recherche en cours", "Suche l\xC3\xA4uft",
-                "Ricerca in corso", "B\xC3\xBAsqueda en curso"}},
-            {"check_unreachable", {"Website unreachable", "Site Web injoignable", "Website nicht erreichbar",
-                "Sito web irraggiungibile", "Sitio web inaccesible"}},
-            {"check_not_published", {"Update not online yet", "Mise \xC3\xA0 jour pas encore en ligne",
-                "Aktualisierung noch nicht online", "Aggiornamento non ancora online",
-                "Actualizaci\xC3\xB3n a\xC3\xBAn no publicada"}},
-            {"check_failed", {"Check for updates failed", "\xC3\x89" "chec de la recherche de mises \xC3\xA0 jour",
-                "Suche nach Aktualisierungen fehlgeschlagen", "Ricerca degli aggiornamenti non riuscita",
-                "Error en la b\xC3\xBAsqueda de actualizaciones"}},
-            {"check_download", {"Download of the update failed",
-                "\xC3\x89" "chec du t\xC3\xA9l\xC3\xA9" "chargement de la mise \xC3\xA0 jour",
-                "Download der Aktualisierung fehlgeschlagen", "Download dell'aggiornamento non riuscito",
-                "Error al descargar la actualizaci\xC3\xB3n"}},
-            {"check_metered", {"Metered connection: the download waits",
-                "Connexion factur\xC3\xA9" "e \xC3\xA0 l'usage : t\xC3\xA9l\xC3\xA9" "chargement diff\xC3\xA9r\xC3\xA9",
-                "Getaktete Verbindung: der Download wartet", "Connessione a consumo: download rinviato",
-                "Conexi\xC3\xB3n de uso medido: la descarga espera"}},
-            {"download_metered", {"Download version {v} now (metered connection)",
-                "T\xC3\xA9l\xC3\xA9" "charger la version {v} maintenant "
-                "(connexion factur\xC3\xA9" "e \xC3\xA0 l'usage)",
-                "Version {v} jetzt herunterladen (getaktete Verbindung)",
-                "Scarica ora la versione {v} (connessione a consumo)",
-                "Descargar ahora la versi\xC3\xB3n {v} (conexi\xC3\xB3n de uso medido)"}},
-            {"check_waits_for_albireo", {"Update waits for a newer Albireo",
-                "La mise \xC3\xA0 jour attend un Albireo plus r\xC3\xA9" "cent",
-                "Die Aktualisierung wartet auf ein neueres Albireo",
-                "L'aggiornamento attende un Albireo pi\xC3\xB9 recente",
-                "La actualizaci\xC3\xB3n espera un Albireo m\xC3\xA1s reciente"}},
-            {"tip_installing", {"Installing version {v}: {s}", "Installation de la version {v} : {s}",
-                "Installation der Version {v}: {s}", "Installazione della versione {v}: {s}",
-                "Instalaci\xC3\xB3n de la versi\xC3\xB3n {v}: {s}"}},
-            {"install_step_stop", {"stop of the service", "arr\xC3\xAAt du service", "Beenden des Dienstes",
-                "arresto del servizio", "detenci\xC3\xB3n del servicio"}},
-            {"install_step_copy", {"copy of the programs", "copie des programmes", "Kopieren der Programme",
-                "copia dei programmi", "copia de los programas"}},
-            {"install_step_configure", {"configuration", "configuration", "Konfiguration", "configurazione",
-                "configuraci\xC3\xB3n"}},
-            {"install_step_start", {"start of the service", "d\xC3\xA9marrage du service", "Start des Dienstes",
-                "avvio del servizio", "inicio del servicio"}},
-            {"update_installing", {"Version {v} is being installed", "La version {v} s'installe",
-                "Version {v} wird installiert", "La versione {v} \xC3\xA8 in installazione",
-                "La versi\xC3\xB3n {v} se est\xC3\xA1 instalando"}},
-            {"student_gone", {"The service no longer lists this computer; choose it again in the list of the window.",
-                "Le service ne liste plus ce poste ; choisissez-le de nouveau dans la liste de la fen\xC3\xAAtre.",
-                "Der Dienst f\xC3\xBChrt diesen Rechner nicht mehr auf; w\xC3\xA4hlen Sie ihn erneut in der Liste "
-                "des Fensters.",
-                "Il servizio non elenca pi\xC3\xB9 questo computer; sceglilo di nuovo nella lista della finestra.",
-                "El servicio ya no muestra este equipo; el\xC3\xADjalo de nuevo en la lista de la ventana."}},
-            {"apply_update", {"Install the update that is ready", "Installer la mise \xC3\xA0 jour pr\xC3\xAAte",
-                "Die bereite Aktualisierung installieren", "Installa l'aggiornamento pronto",
-                "Instalar la actualizaci\xC3\xB3n lista"}},
-            {"download_update", {"Download the update over the metered connection",
-                "T\xC3\xA9l\xC3\xA9" "charger la mise \xC3\xA0 jour par la connexion "
-                "factur\xC3\xA9" "e \xC3\xA0 l'usage",
-                "Die Aktualisierung \xC3\xBC" "ber die getaktete Verbindung herunterladen",
-                "Scarica l'aggiornamento tramite la connessione a consumo",
-                "Descargar la actualizaci\xC3\xB3n por la conexi\xC3\xB3n de uso medido"}},
-            {"group_protection", {"What this computer gives of its documents",
-                "Ce que cet ordinateur donne de ses documents", "Was dieser Computer von seinen Dokumenten gibt",
-                "Cosa d\xC3\xA0 questo computer dei suoi documenti", "Lo que este equipo da de sus documentos"}},
-            {"local_documents", {"Train on its documents", "Apprendre sur ses documents",
-                "Mit seinen Dokumenten lernen", "Imparare sui suoi documenti", "Aprender con sus documentos"}},
-            {"local_documents_hint", {"Off, this computer trains only on the data a master brings.",
-                "D\xC3\xA9sactiv\xC3\xA9, cet ordinateur n'apprend que sur les donn\xC3\xA9" "es qu'apporte un "
-                "ma\xC3\xAEtre.",
-                "Aus: Dieser Computer lernt nur mit den Daten, die ein Meister bringt.",
-                "Disattivato, questo computer impara solo sui dati che porta un maestro.",
-                "Desactivado, este equipo solo aprende con los datos que aporta un maestro."}},
-            {"protection", {"Protection of its documents", "Protection de ses documents", "Schutz seiner Dokumente",
-                "Protezione dei suoi documenti", "Protecci\xC3\xB3n de sus documentos"}},
-            {"protection_hint", {
-                "Noisy updates say less about the documents; each level holds about forty iterations of a session, "
-                "and the stronger it is, the more computers a session needs to learn from them.",
-                "Des mises \xC3\xA0 jour bruit\xC3\xA9" "es en disent moins sur les documents ; chaque niveau tient "
-                "une quarantaine d'it\xC3\xA9rations d'une session, et plus il est fort, plus une session a besoin "
-                "de postes pour en apprendre.",
-                "Verrauschte Aktualisierungen verraten weniger \xC3\xBC" "ber die Dokumente; jede Stufe reicht "
-                "f\xC3\xBCr etwa vierzig Iterationen einer Sitzung, und je st\xC3\xA4rker sie ist, desto mehr Rechner "
-                "braucht eine Sitzung, um daraus zu lernen.",
-                "Aggiornamenti rumorosi dicono meno dei documenti; ogni livello regge circa quaranta iterazioni di "
-                "una sessione, e pi\xC3\xB9 \xC3\xA8 forte, pi\xC3\xB9 computer servono a una sessione per imparare.",
-                "Las actualizaciones con ruido dicen menos de los documentos; cada nivel aguanta unas cuarenta "
-                "iteraciones de una sesi\xC3\xB3n y, cuanto m\xC3\xA1s fuerte, m\xC3\xA1s equipos necesita una "
-                "sesi\xC3\xB3n para aprender de ellas."}},
-            {"protection_0", {"None: a session of trust, exact updates",
-                "Aucune : session de confiance, mises \xC3\xA0 jour exactes",
-                "Keiner: Sitzung des Vertrauens, genaue Aktualisierungen",
-                "Nessuna: sessione di fiducia, aggiornamenti esatti",
-                "Ninguna: sesi\xC3\xB3n de confianza, actualizaciones exactas"}},
-            {"protection_1", {"Standard: noisy updates, budget 10, about forty iterations",
-                "Standard : mises \xC3\xA0 jour bruit\xC3\xA9" "es, budget 10, une quarantaine d'it\xC3\xA9rations",
-                "Standard: verrauschte Aktualisierungen, Budget 10, etwa vierzig Iterationen",
-                "Standard: aggiornamenti rumorosi, budget 10, circa quaranta iterazioni",
-                "Est\xC3\xA1ndar: actualizaciones con ruido, presupuesto 10, unas cuarenta iteraciones"}},
-            {"protection_2", {"Strong: noisier updates, budget 4, for sessions of many computers",
-                "Renforc\xC3\xA9" "e : mises \xC3\xA0 jour plus bruit\xC3\xA9" "es, budget 4, pour des sessions de "
-                "nombreux postes",
-                "Stark: st\xC3\xA4rker verrauscht, Budget 4, f\xC3\xBCr Sitzungen vieler Rechner",
-                "Forte: aggiornamenti pi\xC3\xB9 rumorosi, budget 4, per sessioni di molti computer",
-                "Reforzada: actualizaciones con m\xC3\xA1s ruido, presupuesto 4, para sesiones de muchos equipos"}},
-            {"protection_3", {"Maximum: very noisy updates, budget 1, for sessions of very many computers",
-                "Maximale : mises \xC3\xA0 jour tr\xC3\xA8s bruit\xC3\xA9" "es, budget 1, pour des sessions de "
-                "tr\xC3\xA8s nombreux postes",
-                "Maximal: sehr verrauscht, Budget 1, f\xC3\xBCr Sitzungen sehr vieler Rechner",
-                "Massima: aggiornamenti molto rumorosi, budget 1, per sessioni di moltissimi computer",
-                "M\xC3\xA1xima: actualizaciones con mucho ruido, presupuesto 1, para sesiones de much\xC3\xADsimos "
-                "equipos"}},
-            {"protection_own", {"Own values: noise {n}, budget {e}", "Valeurs propres : bruit {n}, budget {e}",
-                "Eigene Werte: Rauschen {n}, Budget {e}", "Valori propri: rumore {n}, budget {e}",
-                "Valores propios: ruido {n}, presupuesto {e}"}},
-            {"update_error", {"Updates", "Mises \xC3\xA0 jour", "Aktualisierungen", "Aggiornamenti",
-                "Actualizaciones"}},
-            {"base_model", {"Model of Albireo to adapt", "Mod\xC3\xA8le d'Albireo \xC3\xA0 adapter",
-                "Anzupassendes Modell von Albireo", "Modello di Albireo da adattare",
-                "Modelo de Albireo que adaptar"}},
-            {"base_model_hint", {
-                "Its adapters train on the data of the session, each student holding the same model in its "
-                "Albireo.",
-                "Ses adaptateurs s'entra\xC3\xAEnent sur les donn\xC3\xA9" "es de la session, chaque "
-                "\xC3\xA9l\xC3\xA8ve tenant le m\xC3\xAAme mod\xC3\xA8le dans son Albireo.",
-                "Seine Adapter lernen auf den Daten der Sitzung, jeder Sch\xC3\xBCler mit demselben Modell in seinem "
-                "Albireo.",
-                "I suoi adattatori si addestrano sui dati della sessione, ogni allievo con lo stesso modello nel "
-                "proprio Albireo.",
-                "Sus adaptadores se entrenan con los datos de la sesi\xC3\xB3n, cada alumno con el mismo modelo en su "
-                "Albireo."}},
-            {"adapter_rank", {"Rank of the adapters", "Rang des adaptateurs", "Rang der Adapter",
-                "Rango degli adattatori", "Rango de los adaptadores"}},
-            {"adapter_rank_hint", {"From 1 to 256; a higher rank learns more and weighs more in each round.",
-                "De 1 \xC3\xA0 256 ; un rang plus \xC3\xA9lev\xC3\xA9 apprend davantage et p\xC3\xA8se plus dans "
-                "chaque tour.",
-                "Von 1 bis 256; ein h\xC3\xB6herer Rang lernt mehr und wiegt in jeder Runde mehr.",
-                "Da 1 a 256; un rango pi\xC3\xB9 alto impara di pi\xC3\xB9 e pesa di pi\xC3\xB9 in ogni turno.",
-                "De 1 a 256; un rango m\xC3\xA1s alto aprende m\xC3\xA1s y pesa m\xC3\xA1s en cada turno."}},
-            {"adapter_exact", {"Exact aggregation of the adapters", "Agr\xC3\xA9gation exacte des adaptateurs",
-                "Exakte Aggregation der Adapter", "Aggregazione esatta degli adattatori",
-                "Agregaci\xC3\xB3n exacta de los adaptadores"}},
-            {"adapter_exact_hint", {
-                "The rounds train one of the two factors of each adapter in turn, the other the same for every "
-                "student, so that the session combines the adapters of the students without cross terms and each "
-                "round sends one factor.",
-                "Les tours entra\xC3\xAEnent tour \xC3\xA0 tour l'un des deux facteurs de chaque adaptateur, "
-                "l'autre restant commun \xC3\xA0 tous les \xC3\xA9l\xC3\xA8ves, si bien que la session combine "
-                "leurs adaptateurs sans termes crois\xC3\xA9s et que chaque tour envoie un seul facteur.",
-                "Die Runden trainieren abwechselnd einen der beiden Faktoren jedes Adapters, der andere bleibt f"
-                "\xC3\xBCr alle Sch\xC3\xBCler gleich, sodass die Sitzung ihre Adapter ohne Kreuzterme kombiniert "
-                "und jede Runde nur einen Faktor sendet.",
-                "I turni addestrano a turno uno dei due fattori di ogni adattatore, l'altro uguale per tutti gli "
-                "allievi, cos\xC3\xAC la sessione combina i loro adattatori senza termini incrociati e ogni turno "
-                "invia un solo fattore.",
-                "Los turnos entrenan por turnos uno de los dos factores de cada adaptador, el otro igual para todos "
-                "los alumnos, de modo que la sesi\xC3\xB3n combina sus adaptadores sin t\xC3\xA9rminos cruzados y "
-                "cada turno env\xC3\xAD" "a un solo factor."}},
-            {"teacher_pick", {"Add a teacher", "Ajouter un enseignant", "Lehrer hinzuf\xC3\xBCgen",
-                "Aggiungi un insegnante", "A\xC3\xB1" "adir un profesor"}},
-            {"teacher_pick_hint", {
-                "The generative models of Albireo; the one chosen joins the teachers, and Albireo downloads it "
-                "when it does not hold it.",
-                "Les mod\xC3\xA8les g\xC3\xA9n\xC3\xA9ratifs d'Albireo ; celui choisi rejoint les enseignants, et "
-                "Albireo le t\xC3\xA9l\xC3\xA9" "charge s'il ne le d\xC3\xA9tient pas.",
-                "Die generativen Modelle von Albireo; das gew\xC3\xA4hlte kommt zu den Lehrern, und Albireo "
-                "l\xC3\xA4" "dt es herunter, wenn es fehlt.",
-                "I modelli generativi di Albireo; quello scelto si aggiunge agli insegnanti, e Albireo lo scarica se "
-                "non lo ha.",
-                "Los modelos generativos de Albireo; el elegido se une a los profesores, y Albireo lo descarga si no "
-                "lo tiene."}},
-            {"pick_base_model", {"Choose the model of Albireo whose adapters the session trains.",
-                "Choisissez le mod\xC3\xA8le d'Albireo dont la session entra\xC3\xAEne les adaptateurs.",
-                "W\xC3\xA4hlen Sie das Modell von Albireo, dessen Adapter die Sitzung trainiert.",
-                "Scegli il modello di Albireo di cui la sessione addestra gli adattatori.",
-                "Elija el modelo de Albireo cuyos adaptadores entrena la sesi\xC3\xB3n."}},
-            {"say_preparing", {
-                "{t}: the session waits for the relay to take it.",
-                "{t} : la session attend que le relais la prenne.",
-                "{t}: Die Sitzung wartet, bis das Relais sie annimmt.",
-                "{t}: la sessione attende che il relay la prenda.",
-                "{t}: la sesi\xC3\xB3n espera a que el rel\xC3\xA9 la tome."}},
-            {"say_running", {"{t}: iteration {r} of {n}.", "{t} : it\xC3\xA9ration {r} sur {n}.",
-                "{t}: Iteration {r} von {n}.", "{t}: iterazione {r} su {n}.", "{t}: iteraci\xC3\xB3n {r} de {n}."}},
-            {"say_paused", {
-                "{t}: paused after iteration {r} of {n}.",
-                "{t} : en pause apr\xC3\xA8s l'it\xC3\xA9ration {r} sur {n}.",
-                "{t}: pausiert nach Iteration {r} von {n}.",
-                "{t}: in pausa dopo l'iterazione {r} su {n}.",
-                "{t}: en pausa tras la iteraci\xC3\xB3n {r} de {n}."}},
-            {"say_ended", {
-                "{t}: ended after {r} iterations, {e}.",
-                "{t} : termin\xC3\xA9" "e apr\xC3\xA8s {r} it\xC3\xA9rations, {e}.",
-                "{t}: beendet nach {r} Iterationen, {e}.",
-                "{t}: terminata dopo {r} iterazioni, {e}.",
-                "{t}: terminada tras {r} iteraciones, {e}."}},
-            {"say_people", {
-                "Students assigned: {m}; computers waiting: {p}.",
-                "\xC3\x89l\xC3\xA8ves affect\xC3\xA9s : {m} ; postes en attente : {p}.",
-                "Zugewiesene Sch\xC3\xBCler: {m}; wartende Rechner: {p}.",
-                "Studenti assegnati: {m}; computer in attesa: {p}.",
-                "Alumnos asignados: {m}; equipos en espera: {p}."}},
-            {"say_adapters", {
-                "Adapters of rank {k} on the model {b} of Albireo.",
-                "Adaptateurs de rang {k} sur le mod\xC3\xA8le {b} d'Albireo.",
-                "Adapter vom Rang {k} auf dem Modell {b} von Albireo.",
-                "Adattatori di rango {k} sul modello {b} di Albireo.",
-                "Adaptadores de rango {k} sobre el modelo {b} de Albireo."}},
-            {"say_student_adapters", {
-                "It trains adapters of the model {b} of its Albireo.",
-                "Il entra\xC3\xAEne des adaptateurs du mod\xC3\xA8le {b} de son Albireo.",
-                "Er trainiert Adapter des Modells {b} seines Albireo.",
-                "Addestra adattatori del modello {b} del suo Albireo.",
-                "Entrena adaptadores del modelo {b} de su Albireo."}},
-            {"say_last_loss", {"Last validated loss: {l}.", "Derni\xC3\xA8re perte valid\xC3\xA9" "e : {l}.",
-                "Letzter best\xC3\xA4tigter Verlust: {l}.", "Ultima perdita convalidata: {l}.",
-                "\xC3\x9Altima p\xC3\xA9rdida validada: {l}."}},
-            {"say_trouble", {"Last difficulty: {e}", "Derni\xC3\xA8re difficult\xC3\xA9 : {e}",
-                "Letzte Schwierigkeit: {e}", "Ultima difficolt\xC3\xA0: {e}", "\xC3\x9Altima dificultad: {e}"}},
-            {"say_joined", {
-                "Joined \"{t}\": the request leaves once the corpus of this computer holds documents.",
-                "\xC2\xAB {t} \xC2\xBB rejointe : la demande part d\xC3\xA8s que le corpus de ce poste tient "
-                "des documents.",
-                "\"{t}\" beigetreten: Die Anfrage geht ab, sobald der Korpus dieses Rechners Dokumente "
-                "enth\xC3\xA4lt.",
-                "\"{t}\" raggiunta: la richiesta parte appena il corpus di questo computer contiene documenti.",
-                "\"{t}\" unida: la solicitud sale en cuanto el corpus de este equipo contiene documentos."}},
-            {"say_waiting", {
-                "Request sent to \"{t}\": its master assigns this computer.",
-                "Demande envoy\xC3\xA9" "e \xC3\xA0 \xC2\xAB {t} \xC2\xBB : son ma\xC3\xAEtre affecte ce poste.",
-                "Anfrage an \"{t}\" gesendet: Ihr Meister weist diesen Rechner zu.",
-                "Richiesta inviata a \"{t}\": il suo maestro assegna questo computer.",
-                "Solicitud enviada a \"{t}\": su maestro asigna este equipo."}},
-            {"say_member", {
-                "Member of \"{t}\": iteration {r}; documents of its corpus: {d}.",
-                "Membre de \xC2\xAB {t} \xC2\xBB : it\xC3\xA9ration {r} ; documents de son corpus : {d}.",
-                "Mitglied von \"{t}\": Iteration {r}; Dokumente des Korpus: {d}.",
-                "Membro di \"{t}\": iterazione {r}; documenti del suo corpus: {d}.",
-                "Miembro de \"{t}\": iteraci\xC3\xB3n {r}; documentos de su corpus: {d}."}},
-            {"say_leaving", {
-                "Leaving \"{t}\": what it computed leaves first, then its data goes.",
-                "D\xC3\xA9part de \xC2\xAB {t} \xC2\xBB : ce qu'il a calcul\xC3\xA9 part d'abord, puis ses "
-                "donn\xC3\xA9" "es s'effacent.",
-                "Verl\xC3\xA4sst \"{t}\": Was er berechnet hat, geht zuerst, dann werden seine Daten "
-                "gel\xC3\xB6scht.",
-                "Uscita da \"{t}\": ci\xC3\xB2 che ha calcolato parte per primo, poi i suoi dati si cancellano.",
-                "Salida de \"{t}\": lo calculado sale primero, luego se borran sus datos."}},
-            {"say_last", {"Last subscription: \"{t}\", {e}.", "Dernier abonnement : \xC2\xAB {t} \xC2\xBB, {e}.",
-                "Letztes Abonnement: \"{t}\", {e}.", "Ultimo abbonamento: \"{t}\", {e}.",
-                "\xC3\x9Altima suscripci\xC3\xB3n: \"{t}\", {e}."}},
-            {"say_computer", {
-                "For its master this computer is {n}, fingerprint {f}.",
-                "Pour son ma\xC3\xAEtre, ce poste est {n}, empreinte {f}.",
-                "F\xC3\xBCr seinen Meister ist dieser Rechner {n}, Fingerabdruck {f}.",
-                "Per il suo maestro questo computer \xC3\xA8 {n}, impronta {f}.",
-                "Para su maestro este equipo es {n}, huella {f}."}},
-            {"say_on_its_own", {"It takes part on its own: {l}", "Il participe de lui-m\xC3\xAAme : {l}",
-                "Er nimmt selbst\xC3\xA4ndig teil: {l}", "Partecipa da s\xC3\xA9: {l}",
-                "Participa por s\xC3\xAD mismo: {l}"}},
-            {"say_on_its_own_alone", {"It takes part on its own.", "Il participe de lui-m\xC3\xAAme.",
-                "Er nimmt selbst\xC3\xA4ndig teil.", "Partecipa da s\xC3\xA9.", "Participa por s\xC3\xAD mismo."}},
-            {"say_asked_only", {
-                "It joins a session when its administrator asks it to.",
-                "Il rejoint une session quand son administrateur le lui demande.",
-                "Er tritt einer Sitzung bei, wenn sein Administrator es verlangt.",
-                "Si unisce a una sessione quando il suo amministratore lo chiede.",
-                "Se une a una sesi\xC3\xB3n cuando su administrador lo pide."}},
-            {"end_objective_reached", {"its objective reached", "objectif atteint", "Ziel erreicht",
-                "obiettivo raggiunto", "objetivo alcanzado"}},
-            {"end_excluded", {"excluded by its master", "exclu par son ma\xC3\xAEtre",
-                "von seinem Meister ausgeschlossen", "escluso dal suo maestro", "excluido por su maestro"}},
-            {"end_master_stopped", {"stopped by its master", "sur arr\xC3\xAAt de son ma\xC3\xAEtre",
-                "von seinem Meister beendet", "per arresto del suo maestro", "por orden de su maestro"}},
-            {"end_student_left", {"left by this computer", "sur d\xC3\xA9part de ce poste",
-                "von diesem Rechner verlassen", "per uscita di questo computer", "por salida de este equipo"}},
-            {"end_moved", {"moved by its master to another schema",
-                "d\xC3\xA9plac\xC3\xA9 par son ma\xC3\xAEtre vers un autre sch\xC3\xA9ma",
-                "von seinem Meister in ein anderes Schema verschoben",
-                "spostato dal suo maestro in un altro schema", "trasladado por su maestro a otro esquema"}},
-            {"end_inactive", {"let go by its master for its absences, free to join again a day later",
-                "retir\xC3\xA9 par son ma\xC3\xAEtre pour ses absences, libre de revenir un jour plus tard",
-                "von seinem Meister wegen seiner Abwesenheiten entlassen, nach einem Tag frei, wieder beizutreten",
-                "congedato dal suo maestro per le sue assenze, libero di rientrare dopo un giorno",
-                "retirado por su maestro por sus ausencias, libre de volver un d\xC3\xAD" "a despu\xC3\xA9s"}},
-            {"end_harmful_updates", {"excluded by its master for its updates",
-                "exclu par son ma\xC3\xAEtre pour ses mises \xC3\xA0 jour",
-                "von seinem Meister wegen seiner Aktualisierungen ausgeschlossen",
-                "escluso dal suo maestro per i suoi aggiornamenti", "excluido por su maestro por sus actualizaciones"}},
-            {"end_policy_changed", {"left by the policy of this computer", "sur la politique de ce poste",
-                "durch die Richtlinie dieses Rechners verlassen", "per la politica di questo computer",
-                "por la pol\xC3\xADtica de este equipo"}},
-            {"end_privacy_budget", {
-                "its protected participation used up",
-                "participation prot\xC3\xA9g\xC3\xA9" "e \xC3\xA9puis\xC3\xA9" "e",
-                "gesch\xC3\xBCtzte Teilnahme aufgebraucht",
-                "partecipazione protetta esaurita",
-                "participaci\xC3\xB3n protegida agotada"}},
-            {"end_converged", {"the model no longer improves", "le mod\xC3\xA8le ne progresse plus",
-                "das Modell verbessert sich nicht mehr", "il modello non migliora pi\xC3\xB9",
-                "el modelo ya no mejora"}},
-            {"end_time_limit", {"its time limit reached", "dur\xC3\xA9" "e \xC3\xA9" "coul\xC3\xA9" "e",
-                "Dauer abgelaufen",
-                "durata scaduta", "duraci\xC3\xB3n agotada"}},
-            {"computing", {"Computing", "Calcul en cours", "Berechnung l\xC3\xA4uft", "Calcolo in corso",
-                           "Calculando"}},
-            {"paused", {"Paused", "En pause", "Pausiert", "In pausa", "En pausa"}},
-            {"disabled", {"Turned off", "D\xC3\xA9sactiv\xC3\xA9", "Ausgeschaltet", "Disattivato",
-                          "Desactivado"}},
-            {"waiting", {"Waiting for every condition to hold", "En attente de toutes les conditions",
-                         "Warten, bis alle Bedingungen erf\xC3\xBCllt sind", "In attesa di tutte le condizioni",
-                         "Esperando que se cumplan todas las condiciones"}},
-            {"reasons", {"Reasons", "Raisons", "Gr\xC3\xBCnde", "Motivi", "Motivos"}},
-            {"user_active", {"Activity of a user", "Activit\xC3\xA9 d'un utilisateur",
-                             "Aktivit\xC3\xA4t eines Benutzers",
-                             "Attivit\xC3\xA0 di un utente", "Actividad de un usuario"}},
-            {"gpu_active", {"Other programs use the graphics card", "D'autres programmes occupent la carte graphique",
-                            "Andere Programme nutzen die Grafikkarte", "Altri programmi usano la scheda grafica",
-                            "Otros programas usan la tarjeta gr\xC3\xA1" "fica"}},
-            {"other_gpu_use", {"Graphics card used by other programs",
-                               "Carte graphique occup\xC3\xA9" "e par d'autres programmes",
-                               "Von anderen Programmen genutzte Grafikkarte", "Scheda grafica usata da altri programmi",
-                               "Tarjeta gr\xC3\xA1" "fica usada por otros programas"}},
-            {"busy_display", {"Full screen or presentation", "Plein \xC3\xA9" "cran ou pr\xC3\xA9sentation",
-                              "Vollbild oder Pr\xC3\xA4sentation", "Schermo intero o presentazione",
-                              "Pantalla completa o presentaci\xC3\xB3n"}},
-            {"on_battery", {"On battery", "Sur batterie", "Akkubetrieb", "A batteria", "Con bater\xC3\xAD" "a"}},
-            {"battery_saver", {"Battery saver", "\xC3\x89" "conomiseur de batterie", "Energiesparmodus",
-                               "Risparmio batteria", "Ahorro de bater\xC3\xAD" "a"}},
-            {"albireo_busy", {"Albireo is answering", "Albireo r\xC3\xA9pond", "Albireo antwortet",
-                              "Albireo sta rispondendo", "Albireo est\xC3\xA1 respondiendo"}},
-            {"other_programs", {"Other programs use the processor", "D'autres programmes occupent le processeur",
-                                "Andere Programme nutzen den Prozessor", "Altri programmi usano il processore",
-                                "Otros programas usan el procesador"}},
-            {"memory", {"Memory is short", "M\xC3\xA9moire insuffisante", "Zu wenig Arbeitsspeicher",
-                        "Memoria insufficiente", "Memoria insuficiente"}},
-            {"gpu_heat", {"Graphics card near its limit", "Carte graphique proche de sa limite",
-                          "Grafikkarte nahe ihrer Grenze", "Scheda grafica vicina al limite",
-                          "Tarjeta gr\xC3\xA1" "fica cerca de su l\xC3\xADmite"}},
-            {"cpu_heat", {"Processor too hot", "Processeur trop chaud", "Prozessor zu hei\xC3\x9F",
-                          "Processore troppo caldo", "Procesador demasiado caliente"}},
-            {"rest", {"Rest after a long computation", "Repos apr\xC3\xA8s un long calcul",
-                      "Pause nach langer Berechnung", "Riposo dopo un lungo calcolo",
-                      "Descanso tras un c\xC3\xA1lculo largo"}},
-            {"disk_reserve", {"Disk reserve reached", "R\xC3\xA9serve du disque atteinte",
-                              "Datentr\xC3\xA4gerreserve erreicht", "Riserva del disco raggiunta",
-                              "Reserva del disco alcanzada"}},
-            {"schedule", {"Outside the schedule", "Hors des plages horaires", "Au\xC3\x9F" "erhalb der Zeitfenster",
-                          "Fuori dalle fasce orarie", "Fuera del horario"}},
-            {"cap", {"Processor cap", "Plafond du processeur", "Prozessorgrenze", "Limite del processore",
-                     "L\xC3\xADmite del procesador"}},
-            {"folder", {"Folder", "Dossier", "Ordner", "Cartella", "Carpeta"}},
-            {"budget", {"Budget", "Budget", "Budget", "Budget", "Presupuesto"}},
-            {"reserve", {"Free space kept", "Espace libre r\xC3\xA9serv\xC3\xA9", "Freier Speicher als Reserve",
-                         "Spazio libero riservato", "Espacio libre reservado"}},
-            {"tab_data", {"Data", "Donn\xC3\xA9" "es", "Daten", "Dati", "Datos"}},
-            {"included_folders", {"Folders read (;)", "Dossiers lus (;)", "Gelesene Ordner (;)", "Cartelle lette (;)",
-                                  "Carpetas le\xC3\xAD" "das (;)"}},
-            {"excluded_folders", {"Folders left out (;)", "Dossiers exclus (;)", "Ausgeschlossene Ordner (;)",
-                                  "Cartelle escluse (;)", "Carpetas excluidas (;)"}},
-            {"import_folder", {"Import folder", "Dossier d'import", "Importordner", "Cartella di importazione",
-                               "Carpeta de importaci\xC3\xB3n"}},
-            {"max_file_mb", {"Largest file (MB)", "Fichier le plus grand (Mo)", "Gr\xC3\xB6\xC3\x9F" "te Datei (MB)",
-                             "File pi\xC3\xB9 grande (MB)", "Archivo m\xC3\xA1s grande (MB)"}},
-            {"pseudonymize", {"Fictive values (yes/no)", "Valeurs fictives (oui/non)", "Fiktive Werte (ja/nein)",
-                              "Valori fittizi (s\xC3\xAC/no)", "Valores ficticios (s\xC3\xAD/no)"}},
-            {"import_pseudonymize", {"Fictive values in the import folder", "Valeurs fictives du dossier d'import",
-                                     "Fiktive Werte im Importordner", "Valori fittizi della cartella di importazione",
-                                     "Valores ficticios de la carpeta de importaci\xC3\xB3n"}},
-            {"save_policy", {"Save the policy", "Enregistrer la politique", "Richtlinie speichern", "Salva la politica",
-                             "Guardar la pol\xC3\xADtica"}},
-            {"installation", {"Installation of this computer as master (for the grant)",
-                              "Installation de ce poste comme ma\xC3\xAEtre (pour l'autorisation)",
-                              "Installation dieses Computers als Master (f\xC3\xBCr die Berechtigung)",
-                              "Installazione di questo computer come master (per l'autorizzazione)",
-                              "Instalaci\xC3\xB3n de este equipo como maestro (para la autorizaci\xC3\xB3n)"}},
-            {"tab_master", {"Master", "Ma\xC3\xAEtre", "Master", "Master", "Maestro"}},
-            {"tab_student", {"Student", "\xC3\x89l\xC3\xA8ve", "Sch\xC3\xBCler", "Studente", "Alumno"}},
-            {"tab_observation", {"Observation", "Observation", "Beobachtung", "Osservazione", "Observaci\xC3\xB3n"}},
-            {"tab_settings", {"Settings", "R\xC3\xA9glages", "Einstellungen", "Impostazioni", "Ajustes"}},
-            {"no_master", {"No session of a master on this computer.",
-                           "Aucune session de ma\xC3\xAEtre sur cet ordinateur.",
-                           "Keine Master-Sitzung auf diesem Computer.", "Nessuna sessione master su questo computer.",
-                           "Ninguna sesi\xC3\xB3n de maestro en este equipo."}},
-            {"no_student", {"No subscription on this computer.", "Aucun abonnement sur cet ordinateur.",
-                            "Kein Abonnement auf diesem Computer.", "Nessun abbonamento su questo computer.",
-                            "Ninguna suscripci\xC3\xB3n en este equipo."}},
-            {"roles_off", {"The roles start once the component is turned on.",
-                           "Les r\xC3\xB4les d\xC3\xA9marrent une fois le composant activ\xC3\xA9.",
-                           "Die Rollen starten, sobald die Komponente eingeschaltet ist.",
-                           "I ruoli partono una volta attivato il componente.",
-                           "Los roles empiezan una vez activado el componente."}},
-            {"title", {"Title", "Titre", "Titel", "Titolo", "T\xC3\xADtulo"}},
-            {"rounds", {"Iterations", "It\xC3\xA9rations", "Iterationen", "Iterazioni", "Iteraciones"}},
-            {"round_minutes", {"Minutes per iteration", "Minutes par it\xC3\xA9ration", "Minuten pro Iteration",
-                               "Minuti per iterazione", "Minutos por iteraci\xC3\xB3n"}},
-            {"min_students", {"Students per iteration", "\xC3\x89l\xC3\xA8ves par it\xC3\xA9ration",
-                              "Sch\xC3\xBCler pro Iteration", "Studenti per iterazione",
-                              "Alumnos por iteraci\xC3\xB3n"}},
-            {"secure_aggregation", {"Secure aggregation", "Agr\xC3\xA9gation s\xC3\xA9" "curis\xC3\xA9" "e",
-                "Sichere Aggregation", "Aggregazione sicura", "Agregaci\xC3\xB3n segura"}},
-            {"secure_aggregation_hint", {
-                "The master reads only the sum of the updates of each iteration, as long as its students follow the "
-                "protocol, in a session on the documents of the students, those who write their examples on them "
-                "included, three of them an iteration at least; a computer of maximum protection does not join it.",
-                "Le ma\xC3\xAEtre ne lit que la somme des mises \xC3\xA0 jour de chaque it\xC3\xA9ration, tant que "
-                "ses \xC3\xA9l\xC3\xA8ves suivent le protocole, dans une session sur les documents des "
-                "\xC3\xA9l\xC3\xA8ves, ceux qui y \xC3\xA9" "crivent leurs exemples compris, trois au moins par "
-                "it\xC3\xA9ration ; un poste en protection maximale ne la rejoint pas.",
-                "Der Meister liest nur die Summe der Aktualisierungen jeder Iteration, solange seine Sch\xC3\xBCler "
-                "dem Protokoll folgen, in einer Sitzung auf den Dokumenten der Sch\xC3\xBCler, auch derer, die darauf "
-                "ihre Beispiele schreiben, mindestens drei pro Iteration; ein Rechner mit maximalem Schutz tritt ihr "
-                "nicht bei.",
-                "Il maestro legge solo la somma degli aggiornamenti di ogni iterazione, purch\xC3\xA9 i suoi allievi "
-                "seguano il protocollo, in una sessione sui documenti degli allievi, compresi quelli che vi scrivono i "
-                "loro esempi, almeno tre per iterazione; un computer a protezione massima non vi partecipa.",
-                "El maestro solo lee la suma de las actualizaciones de cada iteraci\xC3\xB3n, mientras sus alumnos "
-                "sigan el protocolo, en una sesi\xC3\xB3n sobre los documentos de los alumnos, incluidos los que "
-                "escriben en ellos sus ejemplos, tres por iteraci\xC3\xB3n como m\xC3\xADnimo; un equipo con "
-                "protecci\xC3\xB3n m\xC3\xA1xima no se une a ella."}},
-            {"min_contribution", {"Least contribution", "Contribution minimale", "Mindestbeitrag",
-                "Contributo minimo", "Contribuci\xC3\xB3n m\xC3\xADnima"}},
-            {"min_contribution_hint", {
-                "A student whose contribution stays under it, after three iterations that drew it, leaves the "
-                "session, turned away for harmful updates, or free to come back a day later when it was only "
-                "absent. 0 keeps them all.",
-                "Un \xC3\xA9l\xC3\xA8ve dont la contribution reste en dessous, apr\xC3\xA8s trois it\xC3\xA9rations "
-                "qui l'ont tir\xC3\xA9, quitte la session, \xC3\xA9" "cart\xC3\xA9 s'il a envoy\xC3\xA9 des mises "
-                "\xC3\xA0 jour nuisibles, ou libre de revenir un jour plus tard s'il n'a \xC3\xA9t\xC3\xA9 qu'absent. "
-                "0 les garde tous.",
-                "Ein Sch\xC3\xBCler, dessen Beitrag nach drei Iterationen, die ihn zogen, darunter bleibt, "
-                "verl\xC3\xA4sst die Sitzung, ausgeschlossen bei sch\xC3\xA4" "dlichen Aktualisierungen, oder nach "
-                "einem Tag frei zur\xC3\xBC" "ckzukehren, wenn er nur abwesend war. 0 beh\xC3\xA4lt alle.",
-                "Un allievo il cui contributo resta al di sotto, dopo tre iterazioni che lo hanno estratto, lascia "
-                "la sessione, escluso se ha inviato aggiornamenti dannosi, o libero di rientrare dopo un giorno se "
-                "era solo assente. 0 li tiene tutti.",
-                "Un alumno cuya contribuci\xC3\xB3n queda por debajo, tras tres iteraciones que lo sortearon, deja "
-                "la sesi\xC3\xB3n, excluido si envi\xC3\xB3 actualizaciones da\xC3\xB1inas, o libre de volver un "
-                "d\xC3\xAD" "a despu\xC3\xA9s si solo estuvo ausente. 0 los conserva a todos."}},
-            {"daily_transfer_mb", {"Daily quota", "Quota quotidien", "Tageskontingent", "Quota giornaliera",
-                "Cuota diaria"}},
-            {"daily_transfer_mb_hint", {
-                "What a subscription sends and receives in a day at most; reached, it waits for the next day. 0: no "
-                "bound, 64 MB at least otherwise.",
-                "Ce qu'un abonnement envoie et re\xC3\xA7oit au plus en un jour ; atteint, il attend le lendemain. 0 : "
-                "aucune limite, 64 Mo au moins sinon.",
-                "Was ein Abonnement an einem Tag h\xC3\xB6" "chstens sendet und empf\xC3\xA4ngt; erreicht, wartet es "
-                "auf den n\xC3\xA4" "chsten Tag. 0: keine Grenze, sonst mindestens 64 MB.",
-                "Ci\xC3\xB2 che un abbonamento invia e riceve al massimo in un giorno; raggiunto, attende il giorno "
-                "dopo. 0: nessun limite, altrimenti almeno 64 MB.",
-                "Lo que una suscripci\xC3\xB3n env\xC3\xAD" "a y recibe como m\xC3\xA1ximo en un d\xC3\xAD" "a; "
-                "alcanzado, espera al d\xC3\xAD" "a siguiente. 0: sin l\xC3\xADmite; si no, 64 MB como "
-                "m\xC3\xADnimo."}},
-            {"schema", {"Schema", "Sch\xC3\xA9ma", "Schema", "Schema", "Esquema"}},
-            {"schema_hint", {
-                "The schema of the pool this page shows and acts on; the last entry opens another one.",
-                "Le sch\xC3\xA9ma du pool que montre cette page et sur lequel elle agit ; la derni\xC3\xA8re "
-                "entr\xC3\xA9" "e en ouvre un autre.",
-                "Das Schema des Pools, das diese Seite zeigt und bearbeitet; der letzte Eintrag \xC3\xB6" "ffnet ein "
-                "weiteres.",
-                "Lo schema del pool che questa pagina mostra e su cui agisce; l'ultima voce ne apre un altro.",
-                "El esquema del grupo que muestra esta p\xC3\xA1gina y sobre el que act\xC3\xBA" "a; la \xC3\xBAltima "
-                "entrada abre otro."}},
-            {"schema_name", {"Name of a new schema", "Nom d'un nouveau sch\xC3\xA9ma", "Name eines neuen Schemas",
-                "Nome di un nuovo schema", "Nombre de un nuevo esquema"}},
-            {"schema_name_hint", {
-                "Given with the entry New schema, beside the default schema of the pool.",
-                "Donn\xC3\xA9 avec l'entr\xC3\xA9" "e Nouveau sch\xC3\xA9ma, \xC3\xA0 c\xC3\xB4t\xC3\xA9 du "
-                "sch\xC3\xA9ma par d\xC3\xA9" "faut du pool.",
-                "Mit dem Eintrag Neues Schema, neben dem Standardschema des Pools.",
-                "Con la voce Nuovo schema, accanto allo schema predefinito del pool.",
-                "Con la entrada Nuevo esquema, junto al esquema predeterminado del grupo."}},
-            {"schema_new", {"New schema", "Nouveau sch\xC3\xA9ma", "Neues Schema", "Nuovo schema", "Nuevo esquema"}},
-            {"schema_default", {"default", "par d\xC3\xA9" "faut", "Standard", "predefinito", "predeterminado"}},
-            {"schema_version", {"version {n}", "version {n}", "Version {n}", "versione {n}", "versi\xC3\xB3n {n}"}},
-            {"schema_destroyed", {"destroyed", "d\xC3\xA9truit", "zerst\xC3\xB6rt", "distrutto", "destruido"}},
-            {"schema_pick", {
-                "Choose the schema this action applies to in the list of schemas.",
-                "Choisissez dans la liste des sch\xC3\xA9mas celui auquel s'applique cette action.",
-                "W\xC3\xA4hlen Sie in der Liste der Schemas das Schema, f\xC3\xBCr das diese Aktion gilt.",
-                "Scegli nell'elenco degli schemi quello a cui si applica questa azione.",
-                "Elija en la lista de esquemas aquel al que se aplica esta acci\xC3\xB3n."}},
-            {"schema_pick_new", {
-                "The pool has its default schema: choose New schema and give it a name to open another schema.",
-                "Le pool a son sch\xC3\xA9ma par d\xC3\xA9" "faut : choisissez Nouveau sch\xC3\xA9ma et donnez-lui un "
-                "nom pour en ouvrir un autre.",
-                "Der Pool hat sein Standardschema: W\xC3\xA4hlen Sie Neues Schema und geben Sie ihm einen Namen, um "
-                "ein weiteres zu \xC3\xB6" "ffnen.",
-                "Il pool ha il suo schema predefinito: scegli Nuovo schema e dagli un nome per aprirne un altro.",
-                "El grupo tiene su esquema predeterminado: elija Nuevo esquema y dele un nombre para abrir otro."}},
-            {"schema_gone", {"The service no longer lists this schema.", "Le service ne liste plus ce sch\xC3\xA9ma.",
-                "Der Dienst listet dieses Schema nicht mehr.", "Il servizio non elenca pi\xC3\xB9 questo schema.",
-                "El servicio ya no muestra este esquema."}},
-            {"new_version", {"New version of the schema", "Nouvelle version du sch\xC3\xA9ma",
-                "Neue Version des Schemas", "Nuova versione dello schema", "Nueva versi\xC3\xB3n del esquema"}},
-            {"destroy_schema", {"Destroy the schema", "D\xC3\xA9truire le sch\xC3\xA9ma", "Schema zerst\xC3\xB6ren",
-                "Distruggi lo schema", "Destruir el esquema"}},
-            {"say_schema", {"Schema {s}, version {n}.", "Sch\xC3\xA9ma {s}, version {n}.", "Schema {s}, Version {n}.",
-                "Schema {s}, versione {n}.", "Esquema {s}, versi\xC3\xB3n {n}."}},
-            {"relay_url", {"Address of the relay", "Adresse du relais", "Adresse des Relais", "Indirizzo del relay",
-                           "Direcci\xC3\xB3n del relevo"}},
-            {"grant", {"Grant of the operator", "Autorisation de l'op\xC3\xA9rateur", "Berechtigung des Betreibers",
-                       "Autorizzazione dell'operatore", "Autorizaci\xC3\xB3n del operador"}},
-            {"create", {"Create the session", "Cr\xC3\xA9" "er la session", "Sitzung erstellen", "Crea la sessione",
-                        "Crear la sesi\xC3\xB3n"}},
-            {"accept", {"Assign every computer waiting", "Affecter tous les postes en attente",
-                "Alle wartenden Rechner zuweisen", "Assegna tutti i computer in attesa",
-                "Asignar todos los equipos en espera"}},
-            {"assign", {"Assign", "Affecter", "Zuweisen", "Assegna", "Asignar"}},
-            {"exclude", {"Exclude", "Exclure", "Ausschlie\xC3\x9F" "en", "Escludi", "Excluir"}},
-            {"readmit", {"Readmit", "R\xC3\xA9" "admettre", "Wieder zulassen", "Riammetti", "Readmitir"}},
-            {"pause", {"Pause", "Mettre en pause", "Pausieren", "Metti in pausa", "Pausar"}},
-            {"resume", {"Resume", "Reprendre", "Fortsetzen", "Riprendi", "Reanudar"}},
-            {"save_computer", {"Save this computer", "Enregistrer ce poste", "Diesen Rechner speichern",
-                "Salva questo computer", "Guardar este equipo"}},
-            {"group_pool", {"The students of the infrastructure", "Les \xC3\xA9l\xC3\xA8ves de l'infrastructure",
-                "Die Sch\xC3\xBCler der Infrastruktur", "Gli studenti dell'infrastruttura",
-                "Los alumnos de la infraestructura"}},
-            {"pool_student", {"Student", "\xC3\x89l\xC3\xA8ve", "Sch\xC3\xBCler", "Studente", "Alumno"}},
-            {"pool_student_hint", {"Each computer that asks to join, those of the session and those set aside.",
-                "Chaque poste qui demande \xC3\xA0 rejoindre, ceux de la session et ceux \xC3\xA9" "cart\xC3\xA9s.",
-                "Jeder Rechner, der beitreten m\xC3\xB6" "chte, die der Sitzung und die ausgeschlossenen.",
-                "Ogni computer che chiede di unirsi, quelli della sessione e quelli esclusi.",
-                "Cada equipo que pide unirse, los de la sesi\xC3\xB3n y los apartados."}},
-            {"state_waiting", {"new, waiting for its master", "nouveau, en attente du ma\xC3\xAEtre",
-                "neu, wartet auf den Meister", "nuovo, in attesa del maestro", "nuevo, espera a su maestro"}},
-            {"state_returning", {"waiting, assigned before",
-                "en attente, d\xC3\xA9j\xC3\xA0 affect\xC3\xA9 auparavant", "wartet, fr\xC3\xBCher schon zugewiesen",
-                "in attesa, gi\xC3\xA0 assegnato in passato", "en espera, ya asignado antes"}},
-            {"state_joining", {"joining at the next iteration", "entre \xC3\xA0 la prochaine it\xC3\xA9ration",
-                "tritt mit der n\xC3\xA4" "chsten Iteration bei", "entra alla prossima iterazione",
-                "entra en la pr\xC3\xB3xima iteraci\xC3\xB3n"}},
-            {"state_assigned", {"assigned", "affect\xC3\xA9", "zugewiesen", "assegnato", "asignado"}},
-            {"state_leaving", {"leaving with its update", "sort avec sa mise \xC3\xA0 jour",
-                "geht mit seiner Aktualisierung", "esce con il suo aggiornamento",
-                "sale con su actualizaci\xC3\xB3n"}},
-            {"state_excluded", {"excluded", "exclu", "ausgeschlossen", "escluso", "excluido"}},
-            {"pick_student", {"Choose in the list a student this action applies to.",
-                "Choisissez dans la liste un \xC3\xA9l\xC3\xA8ve auquel cette action s'applique.",
-                "W\xC3\xA4hlen Sie in der Liste einen Sch\xC3\xBCler, f\xC3\xBCr den diese Aktion gilt.",
-                "Scegli nella lista uno studente a cui si applica questa azione.",
-                "Elija en la lista un alumno al que se aplique esta acci\xC3\xB3n."}},
-            {"group_computer", {"This computer in the infrastructure", "Ce poste dans l'infrastructure",
-                "Dieser Rechner in der Infrastruktur", "Questo computer nell'infrastruttura",
-                "Este equipo en la infraestructura"}},
-            {"computer_name", {"Name for the master", "Nom pour le ma\xC3\xAEtre", "Name f\xC3\xBCr den Meister",
-                "Nome per il maestro", "Nombre para el maestro"}},
-            {"computer_name_hint", {"The name the window of the master gives this computer.",
-                "Le nom sous lequel la fen\xC3\xAAtre du ma\xC3\xAEtre pr\xC3\xA9sente ce poste.",
-                "Der Name, unter dem das Fenster des Meisters diesen Rechner zeigt.",
-                "Il nome con cui la finestra del maestro presenta questo computer.",
-                "El nombre con el que la ventana del maestro presenta este equipo."}},
-            {"available", {"Takes part on its own", "Participe de lui-m\xC3\xAAme", "Nimmt selbst\xC3\xA4ndig teil",
-                "Partecipa da s\xC3\xA9", "Participa por s\xC3\xAD mismo"}},
-            {"available_hint", {"Asks to join each session of its master, which assigns it.",
-                "Demande \xC3\xA0 rejoindre chaque session de son ma\xC3\xAEtre, qui l'affecte.",
-                "Bittet um Aufnahme in jede Sitzung seines Meisters, der ihn zuweist.",
-                "Chiede di unirsi a ogni sessione del suo maestro, che lo assegna.",
-                "Pide unirse a cada sesi\xC3\xB3n de su maestro, que lo asigna."}},
-            {"show_key", {"Copy the fingerprint", "Copier l'empreinte", "Fingerabdruck kopieren",
-                          "Copia l'impronta", "Copiar la huella"}},
-            {"dissolve", {"Dissolve", "Dissoudre", "Aufl\xC3\xB6sen", "Sciogli", "Disolver"}},
-            {"export", {"Export the model", "Exporter le mod\xC3\xA8le", "Modell exportieren", "Esporta il modello",
-                        "Exportar el modelo"}},
-            {"purge", {"Purge", "Purger", "Bereinigen", "Elimina", "Purgar"}},
-            {"join", {"Join", "Rejoindre", "Beitreten", "Unisciti", "Unirse"}},
-            {"leave", {"Leave", "Quitter", "Verlassen", "Lascia", "Abandonar"}},
-            {"inventory", {"Take an inventory", "Faire l'inventaire", "Inventur starten", "Fai l'inventario",
-                           "Hacer el inventario"}},
-            {"save", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
-            {"key_copied", {"The fingerprint of the master is in the clipboard: it is what each student pins.",
-                            "L'empreinte du ma\xC3\xAEtre est dans le presse-papiers : chaque \xC3\xA9l\xC3\xA8ve "
-                            "l'\xC3\xA9pingle.",
-                            "Der Fingerabdruck des Meisters ist in der Zwischenablage: jeder Sch\xC3\xBCler heftet "
-                            "ihn an.",
-                            "L'impronta del maestro \xC3\xA8 negli appunti: ogni studente la fissa.",
-                            "La huella del maestro est\xC3\xA1 en el portapapeles: cada alumno la fija."}},
-            {"done", {"Done.", "Fait.", "Erledigt.", "Fatto.", "Hecho."}},
-            {"confirm", {"Albireo-Training will do the following as an administrator:",
-                         "Albireo-Training va effectuer en administrateur :",
-                         "Albireo-Training f\xC3\xBChrt als Administrator Folgendes aus:",
-                         "Albireo-Training eseguir\xC3\xA0 come amministratore:",
-                         "Albireo-Training har\xC3\xA1 lo siguiente como administrador:"}},
-            {"force", {"The relay has not been told yet. Do it on this computer alone? The relay is told nothing.",
-                       "Le relais n'a pas encore \xC3\xA9t\xC3\xA9 inform\xC3\xA9. Le faire sur ce poste "
-                       "seulement ? Le relais n'en saura rien.",
-                       "Das Relais wurde noch nicht informiert. Nur auf diesem Computer ausf\xC3\xBChren?",
-                       "Il relay non \xC3\xA8 ancora stato informato. Farlo solo su questo computer?",
-                       "El relevo a\xC3\xBAn no ha sido informado. \xC2\xBFHacerlo solo en este equipo?"}},
-            {"daily_quota_form", {"The daily quota is 0, for no bound, or a whole number of MB from 64 to 16777216.",
-                "Le quota quotidien vaut 0, sans limite, ou un nombre entier de Mo de 64 \xC3\xA0 16777216.",
-                "Das Tageskontingent ist 0, ohne Grenze, oder eine ganze Zahl von MB zwischen 64 und 16777216.",
-                "La quota giornaliera vale 0, senza limite, o un numero intero di MB da 64 a 16777216.",
-                "La cuota diaria es 0, sin l\xC3\xADmite, o un n\xC3\xBAmero entero de MB de 64 a 16777216."}},
-            {"yes_no", {"Answer yes or no for the fictive values.", "R\xC3\xA9pondez oui ou non pour les valeurs "
-                        "fictives.", "Antworten Sie ja oder nein f\xC3\xBCr die fiktiven Werte.",
-                        "Rispondete s\xC3\xAC o no per i valori fittizi.",
-                        "Responda s\xC3\xAD o no para los valores ficticios."}},
-            {"key_not_copied", {"The fingerprint could not be copied; here it is:",
-                                "L'empreinte n'a pas pu \xC3\xAAtre copi\xC3\xA9" "e ; la voici :",
-                                "Der Fingerabdruck konnte nicht kopiert werden:",
-                                "Impossibile copiare l'impronta:", "No se pudo copiar la huella:"}},
-            {"policy_changed", {"The policy changed since the window read it: check the fields, then save again.",
-                                "La politique a chang\xC3\xA9 depuis sa lecture par la fen\xC3\xAAtre : "
-                                "v\xC3\xA9rifiez les champs, puis enregistrez de nouveau.",
-                                "Die Richtlinie hat sich seit dem Lesen ge\xC3\xA4ndert: Felder pr\xC3\xBC" "fen und "
-                                "erneut speichern.",
-                                "La politica \xC3\xA8 cambiata dalla lettura: controllate i campi e salvate di nuovo.",
-                                "La pol\xC3\xADtica cambi\xC3\xB3 desde su lectura: revise los campos y guarde de "
-                                "nuevo."}},
-            {"architecture", {"Architecture (cygnus-test, -s, -m)",
-                              "Architecture (cygnus-test, -s, -m)",
-                              "Architektur (cygnus-test, -s, -m)",
-                              "Architettura (cygnus-test, -s, -m)",
-                              "Arquitectura (cygnus-test, -s, -m)"}},
-            {"objective", {"Objective", "Objectif", "Ziel", "Obiettivo", "Objetivo"}},
-            {"data_folder", {"Folder of the data of the master",
-                             "Dossier des donn\xC3\xA9" "es du ma\xC3\xAEtre",
-                             "Datenordner des Masters",
-                             "Cartella dei dati del master",
-                             "Carpeta de los datos del maestro"}},
-            {"teachers", {"Teachers (model:weight; ...)",
-                          "Enseignants (mod\xC3\xA8le:poids ; ...)",
-                          "Lehrer (Modell:Gewicht; ...)",
-                          "Insegnanti (modello:peso; ...)",
-                          "Profesores (modelo:peso; ...)"}},
-            {"dialogues", {"Dialogues to generate",
-                           "Dialogues \xC3\xA0 g\xC3\xA9n\xC3\xA9rer",
-                           "Zu erzeugende Dialoge",
-                           "Dialoghi da generare",
-                           "Di\xC3\xA1logos que generar"}},
-            {"languages", {"Languages (fr;en;de;es;it)",
-                           "Langues (fr;en;de;es;it)",
-                           "Sprachen (fr;en;de;es;it)",
-                           "Lingue (fr;en;de;es;it)",
-                           "Idiomas (fr;en;de;es;it)"}},
-            {"generate", {"Generate the dialogues",
-                          "G\xC3\xA9n\xC3\xA9rer les dialogues",
-                          "Dialoge erzeugen",
-                          "Genera i dialoghi",
-                          "Generar los di\xC3\xA1logos"}},
-            {"stop_generation", {"Stop the generation",
-                                 "Arr\xC3\xAAter la g\xC3\xA9n\xC3\xA9ration",
-                                 "Erzeugung anhalten",
-                                 "Ferma la generazione",
-                                 "Detener la generaci\xC3\xB3n"}},
-            {"clear_generation", {"Erase the dialogues",
-                                  "Effacer les dialogues",
-                                  "Dialoge l\xC3\xB6schen",
-                                  "Cancella i dialoghi",
-                                  "Borrar los di\xC3\xA1logos"}},
-            {"no_teacher", {"Name one teacher at least, by its identifier among the models of Albireo.",
-                            "Nommez au moins un enseignant, par son identifiant parmi les mod\xC3\xA8les d'Albireo.",
-                            "Geben Sie mindestens einen Lehrer mit seiner Kennung unter den Modellen von Albireo an.",
-                            "Indicate almeno un insegnante con il suo identificativo tra i modelli di Albireo.",
-                            "Indique al menos un profesor por su identificador entre los modelos de Albireo."}},
-            {"bad_choice", {"Check the fields: the objective is foundation, distillation or fine_tuning, and the "
-                            "weights of the teachers are numbers.",
-                            "V\xC3\xA9rifiez les champs : l'objectif vaut foundation, distillation ou fine_tuning, "
-                            "et les poids des enseignants sont des nombres.",
-                            "Pr\xC3\xBC" "fen Sie die Felder: Ziel foundation, distillation oder fine_tuning, "
-                            "Gewichte der Lehrer als Zahlen.",
-                            "Controllate i campi: obiettivo foundation, distillation o fine_tuning, pesi degli "
-                            "insegnanti numerici.",
-                            "Revise los campos: objetivo foundation, distillation o fine_tuning, y los pesos de los "
-                            "profesores son n\xC3\xBAmeros."}},
-            {"generation", {"Dialogues of the distillation",
-                            "Dialogues de la distillation",
-                            "Dialoge der Destillation",
-                            "Dialoghi della distillazione",
-                            "Di\xC3\xA1logos de la destilaci\xC3\xB3n"}},
-            {"held", {"held", "gard\xC3\xA9s", "gespeichert", "conservati", "guardados"}},
-            {"generated_count", {"generated", "g\xC3\xA9n\xC3\xA9r\xC3\xA9s", "erzeugt", "generati", "generados"}},
-            {"teacher_rank", {"teacher", "enseignant", "Lehrer", "insegnante", "profesor"}},
-            {"of", {"of", "sur", "von", "su", "de"}},
-            {"kept", {"kept", "gard\xC3\xA9s", "behalten", "conservati", "guardados"}},
-            {"questions", {"questions", "questions", "Fragen", "domande", "preguntas"}},
-            {"refused", {"refused", "refus\xC3\xA9s", "abgelehnt", "rifiutati", "rechazados"}},
-            {"error_label", {"error", "erreur", "Fehler", "errore", "error"}},
-            {"step_preparing", {"preparing",
-                                "pr\xC3\xA9paration",
-                                "Vorbereitung",
-                                "preparazione",
-                                "preparaci\xC3\xB3n"}},
-            {"step_reading", {"reading the documents",
-                              "lecture des documents",
-                              "Lesen der Dokumente",
-                              "lettura dei documenti",
-                              "lectura de los documentos"}},
-            {"step_downloading", {"downloading",
-                                  "t\xC3\xA9l\xC3\xA9" "chargement",
-                                  "Herunterladen",
-                                  "download",
-                                  "descarga"}},
-            {"step_loading", {"loading", "chargement", "Laden", "caricamento", "carga"}},
-            {"step_generating", {"generating",
-                                 "g\xC3\xA9n\xC3\xA9ration",
-                                 "Erzeugung",
-                                 "generazione",
-                                 "generaci\xC3\xB3n"}},
-            {"step_done", {"done", "termin\xC3\xA9" "e", "beendet", "terminata", "terminada"}},
-            {"step_stopped", {"stopped", "arr\xC3\xAAt\xC3\xA9" "e", "angehalten", "fermata", "detenida"}},
-            {"step_failed", {"failed", "en \xC3\xA9" "chec", "fehlgeschlagen", "non riuscita", "fallida"}},
-            {"installed", {"installed", "install\xC3\xA9", "installiert", "installato", "instalado"}},
-            {"to_download", {"to download",
-                             "\xC3\xA0 t\xC3\xA9l\xC3\xA9" "charger",
-                             "herunterzuladen",
-                             "da scaricare",
-                             "por descargar"}},
-            {"served", {"served", "servi", "bereitgestellt", "servito", "servido"}},
-            {"frozen", {"The subscription keeps the policy it joined with until it ends.",
-                        "L'abonnement garde la politique de son adh\xC3\xA9sion jusqu'\xC3\xA0 sa fin.",
-                        "Das Abonnement beh\xC3\xA4lt die Richtlinie seines Beitritts bis zu seinem Ende.",
-                        "L'abbonamento mantiene la politica della sua adesione fino alla fine.",
-                        "La suscripci\xC3\xB3n conserva la pol\xC3\xADtica de su adhesi\xC3\xB3n hasta su fin."}},
-            {"group_documents", {"Documents read", "Documents lus", "Gelesene Dokumente", "Documenti letti",
-                                 "Documentos le\xC3\xAD" "dos"}},
-            {"group_fictive", {"Fictive values", "Valeurs fictives", "Fiktive Werte", "Valori fittizi",
-                               "Valores ficticios"}},
-            {"group_session", {"The session", "La session", "Die Sitzung", "La sessione", "La sesi\xC3\xB3n"}},
-            {"group_rounds", {"The rounds", "Les tours", "Die Runden", "I turni", "Los turnos"}},
-            {"group_distillation", {"The distillation", "La distillation", "Die Destillation", "La distillazione",
-                                    "La destilaci\xC3\xB3n"}},
-            {"group_identity", {"The master of this infrastructure", "Le ma\xC3\xAEtre de cette infrastructure",
-                "Der Meister dieser Infrastruktur", "Il maestro di questa infrastruttura",
-                "El maestro de esta infraestructura"}},
-            {"master_fingerprint", {"Fingerprint of its identity", "Empreinte de son identit\xC3\xA9",
-                "Fingerabdruck seiner Identit\xC3\xA4t", "Impronta della sua identit\xC3\xA0",
-                "Huella de su identidad"}},
-            {"lead", {"Lead this infrastructure", "Diriger cette infrastructure",
-                "Diese Infrastruktur leiten", "Dirigere questa infrastruttura",
-                "Dirigir esta infraestructura"}},
-            {"follow", {"Follow this master", "Suivre ce ma\xC3\xAEtre", "Diesem Meister folgen",
-                "Seguire questo maestro", "Seguir a este maestro"}},
-            {"lead_warning", {"This computer becomes the master of the infrastructure. The identity it draws "
-                "stays on it, and its fingerprint is what the other computers pin. It is drawn once.",
-                "Cet ordinateur devient le ma\xC3\xAEtre de l'infrastructure. L'identit\xC3\xA9 qu'il tire y "
-                "reste, et son empreinte est ce que les autres ordinateurs \xC3\xA9pinglent. Elle est tir\xC3\xA9" "e "
-                "une seule fois.",
-                "Dieser Computer wird der Meister der Infrastruktur. Die gezogene Identit\xC3\xA4t bleibt auf "
-                "ihm, und ihr Fingerabdruck ist das, was die anderen Computer anheften. Sie wird einmal gezogen.",
-                "Questo computer diventa il maestro dell'infrastruttura. L'identit\xC3\xA0 che estrae resta su "
-                "di esso, e la sua impronta \xC3\xA8 ci\xC3\xB2 che gli altri computer fissano. \xC3\x88 estratta "
-                "una sola volta.",
-                "Este ordenador se convierte en el maestro de la infraestructura. La identidad que extrae "
-                "permanece en \xC3\xA9l, y su huella es lo que los dem\xC3\xA1s ordenadores fijan. Se extrae una "
-                "sola vez."}},
-            {"fingerprint_form", {"A fingerprint holds 64 hexadecimal digits.",
-                "Une empreinte compte 64 chiffres hexad\xC3\xA9" "cimaux.",
-                "Ein Fingerabdruck umfasst 64 hexadezimale Zeichen.",
-                "Un'impronta conta 64 cifre esadecimali.",
-                "Una huella tiene 64 cifras hexadecimales."}},
-            {"group_relay", {"The relay", "Le relais", "Das Relais", "Il rel\xC3\xA8", "El rel\xC3\xA9"}},
-            {"group_exchanges", {"Exchanges with the relay", "\xC3\x89" "changes avec le relais",
-                "Austausch mit dem Relais", "Scambi con il rel\xC3\xA8", "Intercambios con el rel\xC3\xA9"}},
-            {"choose", {"Choose", "Choisir", "W\xC3\xA4hlen", "Scegli", "Elegir"}},
-            {"unit_mb", {"MB", "Mo", "MB", "MB", "MB"}},
-            {"unit_rounds", {"rounds", "tours", "Runden", "turni", "turnos"}},
-            {"unit_minutes", {"minutes", "minutes", "Minuten", "minuti", "minutos"}},
-            {"unit_students", {"students", "\xC3\xA9l\xC3\xA8ves", "Sch\xC3\xBCler", "allievi", "alumnos"}},
-            {"unit_dialogues", {"dialogues", "dialogues", "Dialoge", "dialoghi", "di\xC3\xA1logos"}},
-            {"unit_percent", {"%", "%", "%", "%", "%"}},
-            {"included_folders_hint", {"Empty: the document folders of the account.",
-                                       "Vide : les dossiers de documents du compte.",
-                                       "Leer: die Dokumentordner des Kontos.",
-                                       "Vuoto: le cartelle dei documenti dell'account.",
-                                       "Vac\xC3\xADo: las carpetas de documentos de la cuenta."}},
-            {"excluded_folders_hint", {"Never walked, even under a folder that is read.",
-                                       "Jamais parcourus, m\xC3\xAAme sous un dossier lu.",
-                                       "Nie durchlaufen, auch unter einem gelesenen Ordner.",
-                                       "Mai percorse, nemmeno sotto una cartella letta.",
-                                       "Nunca recorridas, ni siquiera bajo una carpeta le\xC3\xAD" "da."}},
-            {"max_file_mb_hint", {"Beyond this size a document is left out.",
-                                  "Au-del\xC3\xA0 de cette taille, un document est \xC3\xA9" "cart\xC3\xA9.",
-                                  "\xC3\x9C" "ber dieser Gr\xC3\xB6\xC3\x9F" "e bleibt ein Dokument "
-                                  "drau\xC3\x9F" "en.",
-                                  "Oltre questa dimensione un documento \xC3\xA8 lasciato da parte.",
-                                  "Por encima de este tama\xC3\xB1o, un documento queda fuera."}},
-            {"pseudonymize_hint", {"Pseudalis writes fictive values before anything leaves this computer.",
-                                   "Pseudalis \xC3\xA9" "crit des valeurs fictives avant que rien ne quitte cet "
-                                   "ordinateur.",
-                                   "Pseudalis schreibt fiktive Werte, bevor etwas diesen Rechner verl\xC3\xA4sst.",
-                                   "Pseudalis scrive valori fittizi prima che qualcosa lasci questo computer.",
-                                   "Pseudalis escribe valores ficticios antes de que nada salga de este ordenador."}},
-            {"import_folder_hint", {"Follows a rule of its own, apart from the walk of the computer.",
-                                    "Suit sa propre r\xC3\xA8gle, \xC3\xA0 part du parcours de l'ordinateur.",
-                                    "Folgt einer eigenen Regel, abseits des Durchlaufs des Rechners.",
-                                    "Segue una regola propria, a parte il percorso del computer.",
-                                    "Sigue una regla propia, aparte del recorrido del ordenador."}},
-            {"import_pseudonymize_hint", {"The documents of that folder are written with fictive values too.",
-                                          "Les documents de ce dossier sont eux aussi \xC3\xA9" "crits en valeurs "
-                                          "fictives.",
-                                          "Die Dokumente dieses Ordners werden ebenfalls mit fiktiven Werten "
-                                          "geschrieben.",
-                                          "Anche i documenti di quella cartella sono scritti con valori fittizi.",
-                                          "Los documentos de esa carpeta tambi\xC3\xA9n se escriben con valores "
-                                          "ficticios."}},
-            {"title_hint", {"The name the students read in the directory.",
-                            "Le nom que les \xC3\xA9l\xC3\xA8ves lisent dans l'annuaire.",
-                            "Der Name, den die Sch\xC3\xBCler im Verzeichnis lesen.",
-                            "Il nome che gli allievi leggono nell'elenco.",
-                            "El nombre que los alumnos leen en el directorio."}},
-            {"architecture_hint", {"The form of the model the session trains.",
-                                   "La forme du mod\xC3\xA8le que la session entra\xC3\xAEne.",
-                                   "Die Form des Modells, das die Sitzung trainiert.",
-                                   "La forma del modello che la sessione addestra.",
-                                   "La forma del modelo que la sesi\xC3\xB3n entrena."}},
-            {"objective_hint", {
-                "A foundation learns from texts, a distillation from a teacher, a fine tuning takes up an export, "
-                "and adapters fine-tune a model of Albireo.",
-                "Une fondation apprend de textes, une distillation d'un enseignant, un r\xC3\xA9glage fin reprend un "
-                "export, et des adaptateurs affinent un mod\xC3\xA8le d'Albireo.",
-                "Eine Grundlage lernt aus Texten, eine Destillation von einem Lehrer, eine Feinabstimmung setzt einen "
-                "Export fort, und Adapter verfeinern ein Modell von Albireo.",
-                "Una fondazione impara dai testi, una distillazione da un insegnante, una messa a punto riprende un "
-                "export, e gli adattatori affinano un modello di Albireo.",
-                "Una fundaci\xC3\xB3n aprende de textos, una destilaci\xC3\xB3n de un maestro, un ajuste fino "
-                "retoma una exportaci\xC3\xB3n, y los adaptadores afinan un modelo de Albireo."}},
-            {"rounds_hint", {"The session closes once they are done.", "La session se ferme une fois faits.",
-                             "Die Sitzung schlie\xC3\x9Ft, sobald sie getan sind.",
-                             "La sessione si chiude una volta fatti.", "La sesi\xC3\xB3n se cierra una vez hechos."}},
-            {"round_minutes_hint", {"What a round leaves to the students that joined it.",
-                                    "Ce qu'un tour laisse aux \xC3\xA9l\xC3\xA8ves qui l'ont rejoint.",
-                                    "Was eine Runde den Sch\xC3\xBClern l\xC3\xA4sst, die ihr beigetreten sind.",
-                                    "Quello che un turno lascia agli allievi che vi hanno aderito.",
-                                    "Lo que un turno deja a los alumnos que se unieron."}},
-            {"min_students_hint", {"Under this number a round waits.", "En dessous de ce nombre, un tour attend.",
-                                   "Unter dieser Zahl wartet eine Runde.", "Sotto questo numero un turno aspetta.",
-                                   "Por debajo de este n\xC3\xBAmero, un turno espera."}},
-            {"teachers_hint", {"The models of Albireo that answer, by their identifier.",
-                               "Les mod\xC3\xA8les d'Albireo qui r\xC3\xA9pondent, par leur identifiant.",
-                               "Die Modelle von Albireo, die antworten, mit ihrer Kennung.",
-                               "I modelli di Albireo che rispondono, con il loro identificativo.",
-                               "Los modelos de Albireo que responden, por su identificador."}},
-            {"dialogues_hint", {"How many the teachers write for the session.",
-                                "Combien les enseignants en \xC3\xA9" "crivent pour la session.",
-                                "Wie viele die Lehrer f\xC3\xBCr die Sitzung schreiben.",
-                                "Quanti ne scrivono gli insegnanti per la sessione.",
-                                "Cu\xC3\xA1ntos escriben los maestros para la sesi\xC3\xB3n."}},
-            {"languages_hint", {"The languages of the dialogues, separated by a semicolon.",
-                                "Les langues des dialogues, s\xC3\xA9par\xC3\xA9" "es par un point-virgule.",
-                                "Die Sprachen der Dialoge, durch Semikolon getrennt.",
-                                "Le lingue dei dialoghi, separate da un punto e virgola.",
-                                "Los idiomas de los di\xC3\xA1logos, separados por punto y coma."}},
-            // A distillation whose students write their dialogues (D25): the policy of a computer, the page of the
-            // master, the list of the pool and the page of the student.
-            {"teacher_generation", {"Writes the dialogues of its master",
-                "\xC3\x89" "crit les dialogues de son ma\xC3\xAEtre",
-                "Schreibt die Dialoge seines Meisters",
-                "Scrive i dialoghi del suo maestro",
-                "Escribe los di\xC3\xA1logos de su maestro"}},
-            {"teacher_generation_hint", {"With the generative models of its Albireo, for a distillation of its master.",
-                "Avec les mod\xC3\xA8les g\xC3\xA9n\xC3\xA9ratifs de son Albireo, pour une distillation de son "
-                "ma\xC3\xAEtre.",
-                "Mit den generativen Modellen seines Albireo, f\xC3\xBCr eine Destillation seines Meisters.",
-                "Con i modelli generativi del suo Albireo, per una distillazione del suo maestro.",
-                "Con los modelos generativos de su Albireo, para una destilaci\xC3\xB3n de su maestro."}},
-            // Whether the teachers of this computer write examples on passages of its documents (D30).
-            {"teacher_documents", {"Its teachers write on its documents",
-                "Ses enseignants \xC3\xA9" "crivent sur ses documents",
-                "Seine Lehrer schreiben auf seinen Dokumenten",
-                "I suoi insegnanti scrivono sui suoi documenti",
-                "Sus profesores escriben sobre sus documentos"}},
-            {"teacher_documents_hint", {"Passages of the documents this computer gives a session reach the generative "
-                "models of its own Albireo, on this computer, for the examples of its master; from the next "
-                "subscription.",
-                "Des passages des documents que ce poste donne \xC3\xA0 une session vont aux mod\xC3\xA8les "
-                "g\xC3\xA9n\xC3\xA9ratifs de son propre Albireo, sur ce poste, pour les exemples de son "
-                "ma\xC3\xAEtre ; d\xC3\xA8s l'abonnement suivant.",
-                "Passagen der Dokumente, die dieser Computer einer Sitzung gibt, gehen an die generativen Modelle "
-                "seines eigenen Albireo, auf diesem Computer, f\xC3\xBCr die Beispiele seines Meisters; ab dem "
-                "n\xC3\xA4" "chsten Abonnement.",
-                "Passaggi dei documenti che questo computer d\xC3\xA0 a una sessione vanno ai modelli generativi del "
-                "suo Albireo, su questo computer, per gli esempi del suo maestro; dal prossimo abbonamento.",
-                "Pasajes de los documentos que este equipo da a una sesi\xC3\xB3n van a los modelos generativos de su "
-                "propio Albireo, en este equipo, para los ejemplos de su maestro; desde la pr\xC3\xB3xima "
-                "suscripci\xC3\xB3n."}},
-            {"refused_licenses", {"Licenses refused (text; ...)",
-                "Licences refus\xC3\xA9" "es (texte ; ...)",
-                "Abgelehnte Lizenzen (Text; ...)",
-                "Licenze rifiutate (testo; ...)",
-                "Licencias rechazadas (texto; ...)"}},
-            {"refused_licenses_hint", {"A model whose license holds one of these texts, or names none, writes nothing "
-                "here.",
-                "Un mod\xC3\xA8le dont la licence contient l'un de ces textes, ou qui n'en indique aucune, n'\xC3\xA9"
-                "crit rien ici.",
-                "Ein Modell, dessen Lizenz einen dieser Texte enth\xC3\xA4lt oder das keine angibt, schreibt hier "
-                "nichts.",
-                "Un modello la cui licenza contiene uno di questi testi, o che non ne indica alcuna, non scrive nulla "
-                "qui.",
-                "Un modelo cuya licencia contiene uno de estos textos, o que no indica ninguna, no escribe nada "
-                "aqu\xC3\xAD."}},
-            {"students_write", {"The students write the dialogues",
-                "Les \xC3\xA9l\xC3\xA8ves \xC3\xA9" "crivent les dialogues",
-                "Die Sch\xC3\xBCler schreiben die Dialoge",
-                "Gli studenti scrivono i dialoghi",
-                "Los alumnos escriben los di\xC3\xA1logos"}},
-            {"students_write_hint", {"Each student writes its own with its Albireo and the teachers listed; this "
-                "computer sends none.",
-                "Chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9" "crit les siens avec son Albireo et les enseignants "
-                "list\xC3\xA9s ; ce poste n'en envoie aucun.",
-                "Jeder Sch\xC3\xBCler schreibt seine eigenen mit seinem Albireo und den aufgef\xC3\xBChrten Lehrern; "
-                "dieser Computer sendet keine.",
-                "Ogni studente scrive i propri con il suo Albireo e gli insegnanti elencati; questo computer non ne "
-                "invia.",
-                "Cada alumno escribe los suyos con su Albireo y los profesores de la lista; este equipo no env\xC3\xAD"
-                "a ninguno."}},
-            // The examples the students write on their documents as well (D30), and the tasks on passages.
-            {"students_documents", {"On their documents as well",
-                "Sur leurs documents aussi",
-                "Auch auf ihren Dokumenten",
-                "Anche sui loro documenti",
-                "Tambi\xC3\xA9n sobre sus documentos"}},
-            {"students_documents_hint", {"Each student also writes examples on passages of its documents, as its "
-                "policy gives them; its updates then go noised, on its budget.",
-                "Chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9" "crit aussi des exemples sur des passages de ses documents, "
-                "comme sa politique les donne ; ses mises \xC3\xA0 jour partent alors bruit\xC3\xA9" "es, sur son "
-                "budget.",
-                "Jeder Sch\xC3\xBCler schreibt auch Beispiele zu Passagen seiner Dokumente, wie seine Richtlinie sie "
-                "gibt; seine Aktualisierungen gehen dann verrauscht, auf sein Budget.",
-                "Ogni studente scrive anche esempi su passaggi dei suoi documenti, come la sua politica li concede; i "
-                "suoi aggiornamenti partono allora con rumore, sul suo budget.",
-                "Cada alumno escribe tambi\xC3\xA9n ejemplos sobre pasajes de sus documentos, como su pol\xC3\xAD"
-                "tica los da; sus actualizaciones salen entonces con ruido, sobre su presupuesto."}},
-            {"tasks", {"Tasks on passages (task; ...)",
-                "T\xC3\xA2" "ches sur les passages (t\xC3\xA2" "che ; ...)",
-                "Aufgaben zu Passagen (Aufgabe; ...)",
-                "Compiti sui passaggi (compito; ...)",
-                "Tareas sobre los pasajes (tarea; ...)"}},
-            {"tasks_hint", {"summary; explanation; questions; translation; tool_calls.",
-                "summary ; explanation ; questions ; translation ; tool_calls.",
-                "summary; explanation; questions; translation; tool_calls.",
-                "summary; explanation; questions; translation; tool_calls.",
-                "summary; explanation; questions; translation; tool_calls."}},
-            {"bad_tasks", {"Tasks on passages: summary, explanation, questions, translation or tool_calls, separated "
-                "by semicolons, each once; a translation alone needs two languages.",
-                "T\xC3\xA2" "ches sur les passages : summary, explanation, questions, translation ou tool_calls, "
-                "s\xC3\xA9par\xC3\xA9" "es par des points-virgules, chacune une fois ; une traduction seule "
-                "demande deux langues.",
-                "Aufgaben zu Passagen: summary, explanation, questions, translation oder tool_calls, durch Semikolons "
-                "getrennt, jede einmal; eine \xC3\x9C" "bersetzung allein braucht zwei Sprachen.",
-                "Compiti sui passaggi: summary, explanation, questions, translation o tool_calls, separati da punti e "
-                "virgola, ciascuno una volta; una traduzione da sola richiede due lingue.",
-                "Tareas sobre los pasajes: summary, explanation, questions, translation o tool_calls, separadas por "
-                "punto y coma, cada una una vez; una traducci\xC3\xB3n sola necesita dos idiomas."}},
-            {"documents_need_students", {"The students write on their documents when they write the dialogues.",
-                "Les \xC3\xA9l\xC3\xA8ves \xC3\xA9" "crivent sur leurs documents quand ils \xC3\xA9" "crivent les "
-                "dialogues.",
-                "Die Sch\xC3\xBCler schreiben auf ihren Dokumenten, wenn sie die Dialoge schreiben.",
-                "Gli studenti scrivono sui loro documenti quando scrivono i dialoghi.",
-                "Los alumnos escriben sobre sus documentos cuando escriben los di\xC3\xA1logos."}},
-            {"task_summary", {"summary", "r\xC3\xA9sum\xC3\xA9", "Zusammenfassung", "riassunto", "resumen"}},
-            {"task_explanation", {"explanation", "explication", "Erkl\xC3\xA4rung", "spiegazione",
-                "explicaci\xC3\xB3n"}},
-            {"task_questions", {"questions", "questions", "Fragen", "domande", "preguntas"}},
-            {"task_translation", {"translation", "traduction", "\xC3\x9C" "bersetzung", "traduzione",
-                "traducci\xC3\xB3n"}},
-            {"task_tool_calls", {"tool calls", "appels d'outils", "Werkzeugaufrufe", "chiamate di strumenti",
-                "llamadas a herramientas"}},
-            {"say_master_documents", {"They write examples on their documents as well: {t}.",
-                "Ils \xC3\xA9" "crivent aussi des exemples sur leurs documents : {t}.",
-                "Sie schreiben auch Beispiele auf ihren Dokumenten: {t}.",
-                "Scrivono anche esempi sui loro documenti: {t}.",
-                "Escriben tambi\xC3\xA9n ejemplos sobre sus documentos: {t}."}},
-            {"say_student_documents", {"It writes examples on its documents as well, as its policy gives them: {t}.",
-                "Il \xC3\xA9" "crit aussi des exemples sur ses documents, comme sa politique les donne : {t}.",
-                "Er schreibt auch Beispiele auf seinen Dokumenten, wie seine Richtlinie sie gibt: {t}.",
-                "Scrive anche esempi sui suoi documenti, come la sua politica li concede: {t}.",
-                "Escribe tambi\xC3\xA9n ejemplos sobre sus documentos, como su pol\xC3\xADtica los da: {t}."}},
-            {"teacher_rule", {"Teacher of each student",
-                "Enseignant de chaque \xC3\xA9l\xC3\xA8ve",
-                "Lehrer jedes Sch\xC3\xBClers",
-                "Insegnante di ogni studente",
-                "Profesor de cada alumno"}},
-            {"teacher_rule_hint", {"draw, by the weights of the teachers; assigned, chosen here for each student.",
-                "draw, selon les poids des enseignants ; assigned, choisi ici pour chaque \xC3\xA9l\xC3\xA8ve.",
-                "draw, nach den Gewichten der Lehrer; assigned, hier f\xC3\xBCr jeden Sch\xC3\xBCler gew\xC3\xA4hlt.",
-                "draw, secondo i pesi degli insegnanti; assigned, scelto qui per ogni studente.",
-                "draw, seg\xC3\xBAn los pesos de los profesores; assigned, elegido aqu\xC3\xAD para cada alumno."}},
-            {"teacher_assigned", {"Teacher to assign",
-                "Enseignant \xC3\xA0 affecter",
-                "Zuzuweisender Lehrer",
-                "Insegnante da assegnare",
-                "Profesor que asignar"}},
-            {"teacher_assigned_hint", {"For the student chosen in the list, among the teachers of the schema shown.",
-                "Pour l'\xC3\xA9l\xC3\xA8ve choisi dans la liste, parmi les enseignants du sch\xC3\xA9ma "
-                "affich\xC3\xA9.",
-                "F\xC3\xBCr den in der Liste gew\xC3\xA4hlten Sch\xC3\xBCler, unter den Lehrern des angezeigten "
-                "Schemas.",
-                "Per lo studente scelto nell'elenco, tra gli insegnanti dello schema mostrato.",
-                "Para el alumno elegido en la lista, entre los profesores del esquema mostrado."}},
-            {"assign_teacher", {"Assign the teacher", "Affecter l'enseignant", "Lehrer zuweisen",
-                "Assegna l'insegnante", "Asignar el profesor"}},
-            {"teacher_draw", {"draw", "tirage", "Ziehung", "sorteggio", "sorteo"}},
-            {"pick_teacher", {"Choose the teacher to assign.",
-                "Choisissez l'enseignant \xC3\xA0 affecter.",
-                "W\xC3\xA4hlen Sie den zuzuweisenden Lehrer.",
-                "Scegli l'insegnante da assegnare.",
-                "Elija el profesor que asignar."}},
-            {"say_pool_teacher", {"teacher {t}", "enseignant {t}", "Lehrer {t}", "insegnante {t}", "profesor {t}"}},
-            {"say_pool_contribution", {"contribution {s} % over {n} iterations",
-                "contribution {s} % sur {n} it\xC3\xA9rations", "Beitrag {s} % \xC3\xBC" "ber {n} Iterationen",
-                "contributo {s} % su {n} iterazioni", "contribuci\xC3\xB3n {s} % en {n} iteraciones"}},
-            {"pool_teacher_generating", {"writing ({d})", "\xC3\xA9" "crit ({d})", "schreibt ({d})", "scrive ({d})",
-                "escribe ({d})"}},
-            {"pool_teacher_ready", {"ready ({d})", "pr\xC3\xAAt ({d})", "bereit ({d})", "pronto ({d})", "listo ({d})"}},
-            {"pool_teacher_unavailable", {"unavailable ({r})", "indisponible ({r})", "nicht verf\xC3\xBCgbar ({r})",
-                "non disponibile ({r})", "no disponible ({r})"}},
-            {"reason_albireo", {"Albireo does not answer", "Albireo ne r\xC3\xA9pond pas", "Albireo antwortet nicht",
-                "Albireo non risponde", "Albireo no responde"}},
-            {"reason_license", {"license refused here", "licence refus\xC3\xA9" "e ici", "Lizenz hier abgelehnt",
-                "licenza rifiutata qui", "licencia rechazada aqu\xC3\xAD"}},
-            {"reason_space", {"not enough room", "place insuffisante", "zu wenig Platz", "spazio insufficiente",
-                "espacio insuficiente"}},
-            {"reason_teacher", {"model unknown to Albireo", "mod\xC3\xA8le inconnu d'Albireo",
-                "Albireo unbekanntes Modell", "modello sconosciuto ad Albireo", "modelo desconocido para Albireo"}},
-            {"reason_policy", {"refused by the policy", "refus\xC3\xA9 par la politique",
-                "von der Richtlinie abgelehnt", "rifiutato dalla politica", "rechazado por la pol\xC3\xADtica"}},
-            {"reason_busy", {"Albireo busy", "Albireo occup\xC3\xA9", "Albireo besch\xC3\xA4" "ftigt",
-                "Albireo occupato", "Albireo ocupado"}},
-            {"reason_failed", {"the writing failed", "l'\xC3\xA9" "criture a \xC3\xA9" "chou\xC3\xA9",
-                "das Schreiben schlug fehl", "la scrittura non \xC3\xA8 riuscita", "la escritura fall\xC3\xB3"}},
-            {"say_master_teachers", {"Each student writes {d} dialogues with each of its teachers ({r}).",
-                "Chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9" "crit {d} dialogues avec chacun de ses enseignants ({r}).",
-                "Jeder Sch\xC3\xBCler schreibt {d} Dialoge mit jedem seiner Lehrer ({r}).",
-                "Ogni studente scrive {d} dialoghi con ciascuno dei suoi insegnanti ({r}).",
-                "Cada alumno escribe {d} di\xC3\xA1logos con cada uno de sus profesores ({r})."}},
-            {"rule_draw", {"drawn by their weights", "tir\xC3\xA9s selon leurs poids", "nach ihren Gewichten gezogen",
-                "estratti secondo i loro pesi", "sorteados seg\xC3\xBAn sus pesos"}},
-            {"rule_assigned", {"assigned here", "affect\xC3\xA9s ici", "hier zugewiesen", "assegnati qui",
-                "asignados aqu\xC3\xAD"}},
-            {"say_student_task", {"Its master asks {n} dialogues with each teacher, in {l}.",
-                "Son ma\xC3\xAEtre demande {n} dialogues avec chaque enseignant, en {l}.",
-                "Sein Meister verlangt {n} Dialoge mit jedem Lehrer, in {l}.",
-                "Il suo maestro chiede {n} dialoghi con ogni insegnante, in {l}.",
-                "Su maestro pide {n} di\xC3\xA1logos con cada profesor, en {l}."}},
-            {"say_student_teacher", {"Its teacher is {t}, of {p}, under the license {c}.",
-                "Son enseignant est {t}, de {p}, sous la licence {c}.",
-                "Sein Lehrer ist {t} von {p}, unter der Lizenz {c}.",
-                "Il suo insegnante \xC3\xA8 {t}, di {p}, con la licenza {c}.",
-                "Su profesor es {t}, de {p}, con la licencia {c}."}},
-            {"say_teacher_generating", {"It writes its dialogues, {d} so far.",
-                "Il \xC3\xA9" "crit ses dialogues, {d} pour l'instant.",
-                "Er schreibt seine Dialoge, bisher {d}.",
-                "Scrive i suoi dialoghi, {d} finora.",
-                "Escribe sus di\xC3\xA1logos, {d} por ahora."}},
-            {"say_teacher_ready", {"Its {d} dialogues are written.",
-                "Ses {d} dialogues sont \xC3\xA9" "crits.",
-                "Seine {d} Dialoge sind geschrieben.",
-                "I suoi {d} dialoghi sono scritti.",
-                "Sus {d} di\xC3\xA1logos est\xC3\xA1n escritos."}},
-            {"say_teacher_unavailable", {"It writes nothing for now ({r}).",
-                "Il n'\xC3\xA9" "crit rien pour l'instant ({r}).",
-                "Er schreibt vorerst nichts ({r}).",
-                "Per ora non scrive nulla ({r}).",
-                "Por ahora no escribe nada ({r})."}},
-            {"say_teacher_waiting", {"It waits for the teacher its master gives it.",
-                "Il attend l'enseignant que lui donne son ma\xC3\xAEtre.",
-                "Er wartet auf den Lehrer, den ihm sein Meister gibt.",
-                "Attende l'insegnante che gli d\xC3\xA0 il suo maestro.",
-                "Espera el profesor que le da su maestro."}},
-            {"data_folder_hint", {"The documents the master shares out in parts; empty, the students learn on their "
-                                  "own.", "Les documents que le ma\xC3\xAEtre r\xC3\xA9partit en parts ; vide, les "
-                                  "\xC3\xA9l\xC3\xA8ves apprennent sur les leurs.",
-                                  "Die Dokumente, die der Meister in Teile aufteilt; leer, lernen die Sch\xC3\xBCler "
-                                  "mit ihren eigenen.",
-                                  "I documenti che il maestro ripartisce in parti; vuoto, gli allievi imparano sui "
-                                  "propri.",
-                                  "Los documentos que el maestro reparte en partes; vac\xC3\xADo, los alumnos "
-                                  "aprenden con los suyos."}},
-            {"relay_url_hint", {"Where the sessions of this computer pass.",
-                                "Par o\xC3\xB9 passent les sessions de cet ordinateur.",
-                                "Wor\xC3\xBC" "ber die Sitzungen dieses Rechners laufen.",
-                                "Dove passano le sessioni di questo computer.",
-                                "Por d\xC3\xB3nde pasan las sesiones de este ordenador."}},
-            {"grant_hint", {"The authorization of the operator of the relay, which a master needs.",
-                            "L'autorisation de l'op\xC3\xA9rateur du relais, dont un ma\xC3\xAEtre a besoin.",
-                            "Die Genehmigung des Betreibers des Relais, die ein Meister braucht.",
-                            "L'autorizzazione dell'operatore del rel\xC3\xA8, di cui un maestro ha bisogno.",
-                            "La autorizaci\xC3\xB3n del operador del rel\xC3\xA9, que un maestro necesita."}},
-            {"card_session", {"The session", "La session", "Die Sitzung", "La sessione", "La sesi\xC3\xB3n"}},
-            {"card_loss", {"Validated loss", "Perte valid\xC3\xA9" "e", "Gepr\xC3\xBC" "fter Verlust",
-                           "Perdita validata", "P\xC3\xA9rdida validada"}},
-            {"card_generation", {"Generation of the dialogues", "G\xC3\xA9n\xC3\xA9ration des dialogues",
-                                 "Erzeugung der Dialoge", "Generazione dei dialoghi",
-                                 "Generaci\xC3\xB3n de los di\xC3\xA1logos"}},
-            {"card_gauges", {"This computer", "Cet ordinateur", "Dieser Rechner", "Questo computer",
-                             "Este ordenador"}},
-            {"card_events", {"Last events", "Derniers \xC3\xA9v\xC3\xA9nements", "Letzte Ereignisse", "Ultimi eventi",
-                             "\xC3\x9Altimos sucesos"}},
-            {"no_session_yet", {"No session on this computer: the Master page opens one, the Student page joins one.",
-                                "Aucune session sur cet ordinateur : la page Ma\xC3\xAEtre en ouvre une, la page "
-                                "\xC3\x89l\xC3\xA8ve en rejoint une.",
-                                "Keine Sitzung auf diesem Rechner: die Seite Meister \xC3\xB6" "ffnet eine, die Seite "
-                                "Sch\xC3\xBCler tritt einer bei.",
-                                "Nessuna sessione su questo computer: la pagina Maestro ne apre una, la pagina "
-                                "Allievo ne raggiunge una.",
-                                "Ninguna sesi\xC3\xB3n en este ordenador: la p\xC3\xA1gina Maestro abre una, la "
-                                "p\xC3\xA1gina Alumno se une a una."}},
-            {"pool_at_work", {"students at work", "\xC3\xA9" "l\xC3\xA8ves au travail", "Sch\xC3\xBCler bei der Arbeit",
-                "allievi al lavoro", "alumnos trabajando"}},
-            {"pool_waiting", {"waiting to join", "en attente d'entr\xC3\xA9" "e", "warten auf Aufnahme",
-                "in attesa di ingresso", "esperando entrar"}},
-            {"pool_drawn", {"drawn", "tir\xC3\xA9s", "gezogen", "estratti", "sorteados"}},
-            {"pool_sent", {"have sent", "ont envoy\xC3\xA9", "haben gesendet", "hanno inviato", "han enviado"}},
-            {"label_their_master", {"their master", "leur ma\xC3\xAEtre", "ihr Meister", "il loro maestro",
-                "su maestro"}},
-            {"label_master", {"master", "ma\xC3\xAEtre", "Meister", "maestro", "maestro"}},
-            {"label_here", {"this computer", "cet ordinateur", "dieser Rechner", "questo computer",
-                            "este ordenador"}},
-            {"word_members", {"members", "membres", "Mitglieder", "membri", "miembros"}},
-            {"word_queued", {"sendings waiting", "envois en attente", "wartende Sendungen", "invii in attesa",
-                             "env\xC3\xADos en espera"}},
-            {"word_iterations", {"iterations", "it\xC3\xA9rations", "Runden", "turni", "turnos"}},
-            {"word_accepted", {"accepted", "accept\xC3\xA9" "es", "angenommen", "accettati", "aceptados"}},
-            {"word_intensity", {"Computation", "Calcul", "Rechnen", "Calcolo", "C\xC3\xA1lculo"}},
-            {"word_processor", {"Processor", "Processeur", "Prozessor", "Processore", "Procesador"}},
-            {"word_card", {"Graphics card", "Carte graphique", "Grafikkarte", "Scheda grafica",
-                           "Tarjeta gr\xC3\xA1" "fica"}},
-            {"word_memory", {"Memory free", "M\xC3\xA9moire libre", "Freier Speicher", "Memoria libera",
-                             "Memoria libre"}},
-            {"no_loss_yet", {"No iteration has been validated yet.",
-                             "Aucune it\xC3\xA9ration n'a encore \xC3\xA9t\xC3\xA9 valid\xC3\xA9" "e.",
-                             "Noch wurde keine Runde gepr\xC3\xBC" "ft.",
-                             "Nessun turno \xC3\xA8 ancora stato validato.",
-                             "Ning\xC3\xBAn turno ha sido validado todav\xC3\xAD" "a."}},
-            {"no_generation", {"No generation of dialogues is under way.",
-                               "Aucune g\xC3\xA9n\xC3\xA9ration de dialogues n'est en cours.",
-                               "Es l\xC3\xA4uft keine Erzeugung von Dialogen.",
-                               "Nessuna generazione di dialoghi \xC3\xA8 in corso.",
-                               "No hay ninguna generaci\xC3\xB3n de di\xC3\xA1logos en curso."}},
-            {"no_events", {"Nothing has happened yet.", "Il ne s'est encore rien pass\xC3\xA9.",
-                           "Es ist noch nichts geschehen.", "Non \xC3\xA8 ancora successo nulla.",
-                           "Todav\xC3\xAD" "a no ha pasado nada."}},
-            {"since_last", {"at the last iteration", "\xC3\xA0 la derni\xC3\xA8re it\xC3\xA9ration",
-                            "in der letzten Runde", "all'ultimo turno", "en el \xC3\xBAltimo turno"}},
-            {"iteration", {"Iteration", "It\xC3\xA9ration", "Runde", "Turno", "Turno"}},
-            {"word_budget", {"Protected participation used",
-                "Participation prot\xC3\xA9g\xC3\xA9" "e utilis\xC3\xA9" "e", "Genutzte gesch\xC3\xBCtzte Teilnahme",
-                "Partecipazione protetta usata", "Participaci\xC3\xB3n protegida usada"}},
-            {"word_transfer", {"Exchanged today", "\xC3\x89" "chang\xC3\xA9 ce jour", "Heute ausgetauscht",
-                "Scambiato oggi", "Intercambiado hoy"}},
-            {"start_from", {"Model taken up", "Mod\xC3\xA8le repris", "\xC3\x9C" "bernommenes Modell",
-                            "Modello ripreso", "Modelo retomado"}},
-            {"start_from_hint", {"The parameters.bin of a session exported, of the same architecture; empty, the "
-                                 "session starts from nothing.",
-                                 "Le parameters.bin d'une session export\xC3\xA9" "e, de la m\xC3\xAAme architecture "
-                                 "; vide, la session part de rien.",
-                                 "Die Datei parameters.bin einer ausgef\xC3\xBChrten Sitzung derselben Architektur; "
-                                 "leer, beginnt die Sitzung bei null.",
-                                 "Il parameters.bin di una sessione esportata, della stessa architettura; vuoto, la "
-                                 "sessione parte da zero.",
-                                 "El parameters.bin de una sesi\xC3\xB3n exportada, de la misma arquitectura; "
-                                 "vac\xC3\xADo, la sesi\xC3\xB3n empieza de cero."}},
-        };
-        const auto it = texts.find(key);
-        if (it == texts.end()) return widen(key);
-        return widen(it->second[static_cast<size_t>(language())]);
+        return widen(window_model::text(key, static_cast<window_model::language>(language())));
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1489,10 +225,11 @@ namespace
 
     /*
         The rows of the pages: each belongs to one page and to one card of that page, and carries what it
-        shows beside its value.  A row keeps a control that holds its text, which the requests read by name:
-        a field, a list of values, or, for a switch, a field that stays hidden behind what the window paints.
+        shows beside its value (window_model::rows()).  A row keeps a control that holds its text, which the
+        requests read by name: a field, a list of values, or, for a switch, a field that stays hidden behind
+        what the window paints.
     */
-    enum class row_kind { text, number, choice, folder, file, toggle };
+    using row_kind = window_model::row_kind;
     /*
         The role this computer holds of its infrastructure, which the service tells: the one that leads it
         holds the private half of the identity of the master, every other one the fingerprint it pinned.
@@ -1540,115 +277,53 @@ namespace
         const char* label;
         HWND button = nullptr;
     };
-    std::vector<field> fields = {
-        {tab_data, "included_folders", "", row_kind::folder, "group_documents"},
-        {tab_data, "excluded_folders", "", row_kind::folder, "group_documents"},
-        {tab_data, "max_file_mb", "64", row_kind::number, "group_documents", "unit_mb"},
-        {tab_data, "pseudonymize", "yes", row_kind::toggle, "group_fictive"},
-        {tab_data, "import_folder", "", row_kind::folder, "group_fictive", "", "", true},
-        {tab_data, "import_pseudonymize", "yes", row_kind::toggle, "group_fictive"},
-        // What this computer gives of its documents, and how blurred its updates on them are, in words.
-        {tab_data, "local_documents", "yes", row_kind::toggle, "group_protection"},
-        {tab_data, "protection", "", row_kind::choice, "group_protection", "", ""},
-        // Whether this computer writes the dialogues of a distillation of its master, and the licenses it refuses.
-        {tab_data, "teacher_generation", "yes", row_kind::toggle, "group_distillation"},
-        {tab_data, "refused_licenses", "", row_kind::text, "group_distillation"},
-        {tab_data, "teacher_documents", "yes", row_kind::toggle, "group_distillation"},
-        // What a subscription of this computer exchanges with the relay in a day at most (D31), 0 for no bound.
-        {tab_data, "daily_transfer_mb", "0", row_kind::number, "group_exchanges", "unit_mb"},
-        // The schema of the pool the page shows and acts on, or a new schema of the name given (D23).
-        {tab_master, "schema", "", row_kind::choice, "group_session", "", ""},
-        {tab_master, "schema_name", "", row_kind::text, "group_session"},
-        {tab_master, "title", "Albireo-Training", row_kind::text, "group_session"},
-        {tab_master, "architecture", "cygnus-s", row_kind::choice, "group_session", "", ""},
-        {tab_master, "objective", "foundation", row_kind::choice, "group_session", "",
-            "foundation;distillation;fine_tuning;adapters"},
-        {tab_master, "start_from", "", row_kind::file, "group_session", "", "", true},
-        // A session of adapters: the model of Albireo it adapts, among those Albireo installed, and their rank.
-        {tab_master, "base_model", "-", row_kind::choice, "group_session", "", "-"},
-        {tab_master, "adapter_rank", "16", row_kind::number, "group_session"},
-        {tab_master, "adapter_exact", "yes", row_kind::toggle, "group_session"},
-        {tab_master, "rounds", "40", row_kind::number, "group_rounds", "unit_rounds"},
-        {tab_master, "round_minutes", "60", row_kind::number, "group_rounds", "unit_minutes"},
-        {tab_master, "min_students", "2", row_kind::number, "group_rounds", "unit_students"},
-        {tab_master, "secure_aggregation", "no", row_kind::toggle, "group_rounds"},
-        // The contribution, in percent, under which a student drawn three iterations leaves the session (D31).
-        {tab_master, "min_contribution", "0", row_kind::number, "group_rounds", "unit_percent"},
-        // The computers of the infrastructure, which the service lists: those waiting, those of the session and
-        // those set aside.
-        {tab_master, "pool_student", "", row_kind::choice, "group_pool", "", ""},
-        // The generative models of Albireo, which the service lists: the one chosen joins the teachers.
-        {tab_master, "teacher_pick", "", row_kind::choice, "group_distillation", "", ""},
-        {tab_master, "teachers", "", row_kind::text, "group_distillation"},
-        {tab_master, "dialogues", "500", row_kind::number, "group_distillation", "unit_dialogues"},
-        {tab_master, "languages", "fr;en", row_kind::text, "group_distillation"},
-        {tab_master, "data_folder", "", row_kind::folder, "group_distillation", "", "", true},
-        // A distillation whose students write their dialogues (D25): the rule of their teachers, and the teacher
-        // assigned to the student chosen in the pool, which the schema shown lists.
-        {tab_master, "students_write", "no", row_kind::toggle, "group_distillation"},
-        // They write examples on their documents as well (D30), and the tasks on passages of a generation.
-        {tab_master, "students_documents", "no", row_kind::toggle, "group_distillation"},
-        {tab_master, "tasks", "summary;explanation;questions", row_kind::text, "group_distillation"},
-        {tab_master, "teacher_rule", "draw", row_kind::choice, "group_distillation", "", "draw;assigned"},
-        {tab_master, "teacher_assigned", "", row_kind::choice, "group_distillation", "", ""},
-        {tab_settings, "relay_url", "https://cydral-technology.eu/api/training/v1/", row_kind::text,
-            "group_relay"},
-        {tab_settings, "grant", "", row_kind::text, "group_relay"},
-        // The identity of the master of the infrastructure: its fingerprint, which this computer pins.
-        {tab_settings, "master_fingerprint", "", row_kind::text, "group_identity"},
-        // This computer as its master sees it, and whether it asks to join the sessions of its master on its own.
-        {tab_student, "computer_name", "", row_kind::text, "group_computer"},
-        {tab_student, "available", "yes", row_kind::toggle, "group_computer"},
-    };
-    std::vector<action> actions = {
-        {tab_data, "save_policy"},
-        {tab_master, "create"}, {tab_master, "new_version"}, {tab_master, "destroy_schema"},
-        {tab_master, "assign"}, {tab_master, "assign_teacher"}, {tab_master, "accept"}, {tab_master, "exclude"},
-        {tab_master, "readmit"}, {tab_master, "pause"}, {tab_master, "resume"}, {tab_master, "show_key"},
-        {tab_master, "dissolve"},
-        {tab_master, "export"}, {tab_master, "purge"}, {tab_master, "generate"},
-        {tab_master, "stop_generation"}, {tab_master, "clear_generation"},
-        {tab_student, "save_computer"}, {tab_student, "join"}, {tab_student, "leave"}, {tab_student, "inventory"},
-        {tab_settings, "save"}, {tab_settings, "lead"}, {tab_settings, "follow"},
-    };
-    json last_status;
-
-    std::wstring number(double v, const char* unit)
+    // The rows and the actions of the pages, as the layout of the model gives them, with their controls once made.
+    std::vector<field> make_fields()
     {
-        if (v < 0) return L"-";
-        wchar_t b[64];
-        swprintf(b, 64, L"%.1f %S", v, unit);
-        return b;
+        std::vector<field> out;
+        for (const window_model::row_spec& r : window_model::rows())
+        {
+            field f;
+            f.tab = static_cast<int>(r.where);
+            f.label = r.label;
+            f.initial = r.initial;
+            f.kind = r.kind;
+            f.group = r.group;
+            f.unit = r.unit;
+            f.values = r.values;
+            f.single = r.single;
+            out.push_back(f);
+        }
+        return out;
     }
 
-    // The dialogues of the distillation of this computer and the generation under way or ended, without its teachers.
-    std::wstring distillation_text(const json& d)
+    std::vector<action> make_actions()
     {
-        if (!d.is_object())
-            return std::wstring();
-        std::wstring t = L"\r\n\r\n" + tr("generation") + L": " + std::to_wstring(d["held"].as_int(0)) + L" " +
-            tr("held") + L", " + std::to_wstring(d["generated"].as_int(0)) + L" " + tr("generated_count") + L"\r\n";
-        if (!d.contains("step"))
-            return t;
-        const std::string step = d["step"].as_string();
-        static const std::vector<std::string> steps = {"preparing", "reading", "downloading", "loading", "generating",
-                                                       "done", "stopped", "failed"};
-        t += L"  " + (std::find(steps.begin(), steps.end(), step) != steps.end() ? tr("step_" + step) : widen(step));
-        if (d["teacher"].as_int(0) > 0)
-            t += L", " + tr("teacher_rank") + L" " + std::to_wstring(d["teacher"].as_int()) + L" " + tr("of") + L" " +
-                 std::to_wstring(d["teachers"].as_int());
-        if (step == "downloading" && d.contains("download_percent"))
-            t += L", " + std::to_wstring(d["download_percent"].as_int(0)) + L" %";
-        t += L"\r\n";
-        const json& c = d["counts"];
-        if (c.is_object())
-            t += L"  " + tr("kept") + L" " + std::to_wstring(c["kept"].as_int(0)) + L" " + tr("of") + L" " +
-                 std::to_wstring(d["target"].as_int(0)) + L", " + tr("questions") + L" " +
-                 std::to_wstring(c["questions"].as_int(0)) + L", " + tr("refused") + L" " +
-                 widen(c["rejected"].dump()) + L"\r\n";
-        if (d.contains("error"))
-            t += L"  " + tr("error_label") + L": " + widen(d["error"].as_string()) + L"\r\n";
-        return t;
+        std::vector<action> out;
+        for (const window_model::action_spec& a : window_model::actions())
+        {
+            action b;
+            b.tab = static_cast<int>(a.where);
+            b.label = a.label;
+            out.push_back(b);
+        }
+        return out;
+    }
+
+    std::vector<field> fields = make_fields();
+    std::vector<action> actions = make_actions();
+    json last_status;
+
+    // The language of the window as the model names it.
+    window_model::language model_language()
+    {
+        return static_cast<window_model::language>(language());
+    }
+
+    // A reading with its unit as the window writes it (window_model::reading()).
+    std::wstring number(double v, const char* unit)
+    {
+        return widen(window_model::reading(v, unit, model_language()));
     }
 
     // A text of the window with its marks replaced by their values.
@@ -1677,251 +352,24 @@ namespace
         return out;
     }
 
-    // Why a session or a subscription ended, in words where the window has them, as the service says it otherwise.
-    std::wstring end_words(const std::string& reason)
-    {
-        static const std::set<std::string> told = {"objective_reached", "excluded", "master_stopped", "student_left",
-            "policy_changed", "privacy_budget", "converged", "time_limit", "moved", "inactive", "harmful_updates"};
-        return told.count(reason) ? tr(("end_" + reason).c_str()) : widen(reason.empty() ? std::string("-") : reason);
-    }
-
     // The session of the pool the page of the master shows (below).
     const json& shown_master(const json& roles);
-    std::wstring teacher_words(const std::string& model);
-    // The tasks of a generation as the language of the window names them (below).
-    std::wstring task_words(const json& tasks);
+    // The schema the page of the master shows (below).
+    std::string selected_schema();
 
+    // The text of a page, from the sentences of the model, its lines ended as an edit control ends them.
     std::wstring tab_text(int tab, const json& s)
     {
-        std::wstring t;
-        if (!s.is_object() || !s.contains("compute")) return tr("no_service");
-        if (tab == 0)
+        const std::string t = window_model::page_text(static_cast<window_model::page>(tab), s, selected_schema(),
+            model_language());
+        std::wstring out;
+        for (const wchar_t c : widen(t))
         {
-            t = s["compute"].as_bool() ? tr("computing") : (s["enabled"].as_bool() ? tr("paused") : tr("disabled"));
-            t += L"\r\n\r\n";
-            const json& reasons = s["reasons"];
-            if (!s["compute"].as_bool())
-            {
-                if (reasons.size() == 0) t += tr("waiting") + L"\r\n";
-                else
-                {
-                    t += tr("reasons") + L":\r\n";
-                    for (const json& r : reasons.elements()) t += L"  - " + tr(r.as_string()) + L"\r\n";
-                }
-            }
-            const json& r = s["readings"];
-            t += L"\r\n" + tr("cap") + L": " + std::to_wstring(s["cpu_cap"].as_int()) + L" %\r\n";
-            t += L"CPU: " + number(r["cpu_celsius"].as_double(-1), "C") + L"   GPU: " +
-                 number(r["gpu_celsius"].as_double(-1), "C") + L"\r\n";
-            t += L"Memory: " + number(r["memory_available"].as_double(-1) * 100, "%") + L"\r\n";
-            const double other_gpu = r["other_gpu"].as_double(-1);
-            t += tr("other_gpu_use") + L": " + number(other_gpu < 0 ? -1 : other_gpu * 100, "%") + L"\r\n";
-            // The updates of the component: the version installing, or the one ready to install, and what went wrong.
-            const json& u = s["update"];
-            if (u.contains("installing"))
-                t += L"\r\n" + say("update_installing", {{L"{v}", widen(u["installing"].as_string())}}) + L"\r\n";
-            else if (u.contains("staged"))
-                t += L"\r\n" + say(u["automatic"].as_bool(false) ? "update_ready" : "update_ready_menu",
-                    {{L"{v}", widen(u["staged"].as_string())}}) + L"\r\n";
-            if (!u["install_error"].as_string().empty())
-                t += L"\r\n" + tr("update_error") + L": " + widen(u["install_error"].as_string()) + L"\r\n";
-            if (!u["error"].as_string().empty())
-                t += L"\r\n" + tr("update_error") + L": " + widen(u["error"].as_string()) + L"\r\n";
+            if (c == L'\n')
+                out += L'\r';
+            out += c;
         }
-        else if (tab == 1)
-        {
-            t = tr("folder") + L": " + widen(s["workspace"].as_string()) + L"\r\n";
-            t += tr("budget") + L": " + number(s["budget"].as_double() / (1 << 30), "GiB") + L"\r\n";
-            t += tr("reserve") + L": " + number(s["reserve"].as_double() / (1 << 30), "GiB") + L"\r\n";
-        }
-        else if (tab == 2)
-        {
-            for (const auto& kv : s["resources"].items())
-                t += widen(kv.first) + L": " + widen(kv.second.dump()) + L"\r\n";
-        }
-        else if (tab == tab_master || tab == tab_student || tab == tab_observation)
-        {
-            const json& roles = s["roles"];
-            if (!roles.is_object())
-                return tr("roles_off") + (tab == tab_master ? distillation_text(s["distillation"]) : std::wstring());
-            if (tab == tab_master)
-            {
-                const json& m = shown_master(roles);
-                if (!m.is_object() || !m.contains("session"))
-                    return tr("no_master") + distillation_text(s["distillation"]);
-                // The schema of the pool the page shows, and its version.
-                t += say("say_schema", {{L"{s}", widen(m["schema"].as_string())},
-                    {L"{n}", std::to_wstring(m["version"].as_int(1))}}) + L"\r\n";
-                // The session in sentences: where it stands, who takes part, how the model goes, what went wrong.
-                const std::wstring title = widen(m["title"].as_string());
-                const std::wstring r = std::to_wstring(m["rounds"].as_int(0));
-                const std::wstring n = std::to_wstring(m["rounds_planned"].as_int(0));
-                if (!m["created"].as_bool(false))
-                    t += say("say_preparing", {{L"{t}", title}});
-                else if (m["ended"].as_bool(false) || m["closed"].as_bool(false))
-                    t += say("say_ended", {{L"{t}", title}, {L"{r}", r},
-                        {L"{e}", end_words(m["end_reason"].as_string())}});
-                else if (m["paused"].as_bool(false))
-                    t += say("say_paused", {{L"{t}", title}, {L"{r}", r}, {L"{n}", n}});
-                else
-                    t += say("say_running", {{L"{t}", title}, {L"{r}", r}, {L"{n}", n}});
-                if (m.contains("base_model"))
-                    t += L"\r\n" + say("say_adapters", {{L"{k}", std::to_wstring(m["rank"].as_int(0))},
-                        {L"{b}", widen(m["base_model"].as_string())}});
-                // The teachers of a distillation whose students write their dialogues, as the catalog of this Albireo
-                // names them.
-                if (m["teachers"].size() > 0)
-                {
-                    t += L"\r\n" + say("say_master_teachers", {{L"{d}",
-                        std::to_wstring(m["generation"]["dialogues"].as_int(0))}, {L"{r}",
-                        tr(m["teacher_rule"].as_string() == "assigned" ? "rule_assigned" : "rule_draw")}});
-                    // On their documents as well (D30), with the tasks on passages of the session.
-                    if (m["generation"]["documents"].as_bool(false))
-                        t += L"\r\n" + say("say_master_documents", {{L"{t}", task_words(m["generation"]["tasks"])}});
-                    long long k = 0;
-                    for (const json& teacher : m["teachers"].elements())
-                        t += L"\r\n   " + std::to_wstring(++k) + L". " + teacher_words(teacher["model"].as_string());
-                }
-                t += L"\r\n" + say("say_people", {{L"{m}", std::to_wstring(m["members"].as_int(0))},
-                    {L"{p}", std::to_wstring(m["pending_count"].as_int(static_cast<long long>(m["pending"].size())))}});
-                // The last loss a round validated, which a round without one leaves to the rounds before.
-                const json& rounds = m["last_rounds"];
-                for (size_t k = rounds.size(); k > 0; --k)
-                    if (rounds[k - 1].contains("validated"))
-                    {
-                        t += L"\r\n" + say("say_last_loss",
-                            {{L"{l}", widen(ui::format_decimal(rounds[k - 1]["validated"].as_double(), 4))}});
-                        break;
-                    }
-                const std::string trouble = m["create_error"].as_string().empty() ? m["last_error"].as_string() :
-                    m["create_error"].as_string();
-                if (!trouble.empty())
-                    t += L"\r\n" + say("say_trouble", {{L"{e}", widen(trouble)}});
-                t += L"\r\n";
-                t += distillation_text(s["distillation"]);
-            }
-            else if (tab == tab_student)
-            {
-                if (roles.contains("student"))
-                {
-                    // The subscription in a sentence: joined, waiting for its master, a member, or leaving.
-                    const json& st = roles["student"];
-                    const std::wstring title = widen(st["title"].as_string());
-                    if (st["leaving"].as_bool(false) || st.contains("ending"))
-                        t += say("say_leaving", {{L"{t}", title}});
-                    else if (st["accepted"].as_bool(false))
-                        t += say("say_member", {{L"{t}", title}, {L"{r}", std::to_wstring(st["round"].as_int(0))},
-                            {L"{d}", std::to_wstring(std::max<long long>(0, st["corpus_documents"].as_int(0)))}});
-                    else if (st["subscribed"].as_bool(false))
-                        t += say("say_waiting", {{L"{t}", title}});
-                    else
-                        t += say("say_joined", {{L"{t}", title}});
-                    if (st.contains("base_model"))
-                        t += L"\r\n" + say("say_student_adapters", {{L"{b}", widen(st["base_model"].as_string())}});
-                    // A distillation whose students write their dialogues: the task of the master, the teacher of this
-                    // computer as its own Albireo names it, and where the writing stands.
-                    if (st["teacher"].is_object())
-                    {
-                        const json& g = st["generation"];
-                        const json& te = st["teacher"];
-                        std::wstring languages;
-                        for (const json& l : g["languages"].elements())
-                            languages += (languages.empty() ? L"" : L", ") + widen(l.as_string());
-                        t += L"\r\n" + say("say_student_task", {{L"{n}", std::to_wstring(g["dialogues"].as_int(0))},
-                            {L"{l}", languages}});
-                        if (g["documents"].as_bool(false))
-                            t += L"\r\n" + say("say_student_documents", {{L"{t}", task_words(g["tasks"])}});
-                        const std::string name = te["name"].as_string().empty() ? te["model"].as_string() :
-                            te["name"].as_string();
-                        if (!name.empty())
-                            t += L"\r\n" + say("say_student_teacher", {{L"{t}", widen(name)},
-                                {L"{p}", widen(te["publisher"].as_string().empty() ? std::string("-") :
-                                    te["publisher"].as_string())},
-                                {L"{c}", widen(te["license"].as_string().empty() ? std::string("-") :
-                                    te["license"].as_string())}});
-                        const std::string state = te["state"].as_string();
-                        const std::wstring count = std::to_wstring(te["dialogues"].as_int(0));
-                        if (state == "generating" || state == "ready")
-                            t += L"\r\n" + say(("say_teacher_" + state).c_str(), {{L"{d}", count}});
-                        else if (state == "unavailable")
-                            t += L"\r\n" + say("say_teacher_unavailable", {{L"{r}",
-                                tr(("reason_" + te["reason"].as_string()).c_str())}});
-                        else
-                            t += L"\r\n" + tr("say_teacher_waiting");
-                    }
-                    if (!st["last_error"].as_string().empty() && st["accepted"].as_bool(false))
-                        t += L"\r\n" + say("say_trouble", {{L"{e}", widen(st["last_error"].as_string())}});
-                    t += L"\r\n";
-                }
-                else
-                    t = tr("no_student") + L"\r\n";
-                if (roles.contains("last_student"))
-                    t += say("say_last", {{L"{t}", widen(roles["last_student"]["title"].as_string())},
-                        {L"{e}", end_words(roles["last_student"]["end_reason"].as_string())}}) + L"\r\n";
-                // This computer as its master sees it, and what its last look for a session found.
-                const json& computer = roles["role"]["computer"];
-                if (computer.is_object())
-                {
-                    const std::string name = computer["name"].as_string();
-                    t += say("say_computer", {{L"{n}", widen(name.empty() ? std::string("-") : name)},
-                        {L"{f}", widen(computer["fingerprint"].as_string().substr(0, 16))}}) + L"\r\n";
-                    const std::string look = computer["look"].as_string();
-                    t += !computer["available"].as_bool(true) ? tr("say_asked_only") : look.empty() ?
-                        tr("say_on_its_own_alone") : say("say_on_its_own", {{L"{l}", widen(look)}});
-                    t += L"\r\n";
-                }
-            }
-            else
-            {
-                // The loop as it stands, then the last actions of the roles.
-                if (roles.contains("master"))
-                {
-                    const json& m = roles["master"];
-                    t += L"Master: iteration " + std::to_wstring(m["rounds"].as_int()) + L" of " +
-                         std::to_wstring(m["rounds_planned"].as_int()) + L", " +
-                         std::to_wstring(m["members"].as_int()) + L" members, " +
-                         std::to_wstring(m["queued"].as_int()) + L" sendings waiting\r\n";
-                }
-                if (roles.contains("student"))
-                {
-                    const json& st = roles["student"];
-                    t += L"Student: iteration " + std::to_wstring(st["round"].as_int()) +
-                         (st.contains("local_loss") ? L", loss " + std::to_wstring(st["local_loss"].as_double()) :
-                          std::wstring()) + L", " + std::to_wstring(st["corpus_documents"].as_int()) +
-                         L" documents\r\n";
-                }
-                t += L"\r\n";
-                const json& events = roles["events"];
-                for (size_t k = events.size(); k > 0; --k)
-                    t += widen(events[k - 1].as_string()) + L"\r\n";
-            }
-        }
-        else if (tab == tab_settings)
-        {
-            const json& r = s["relay"];
-            t = tr("relay_url") + L": " + widen(r["url"].as_string()) + L"\r\n";
-            t += tr("grant") + L": " + (r["grant"].is_object() ? widen(r["grant"].dump()) : std::wstring(L"-")) +
-                 L"\r\n";
-            const json& roles = s["roles"];
-            if (roles.is_object() && roles.contains("installations"))
-                t += L"\r\n" + tr("installation") + L":\r\n  " +
-                     widen(roles["installations"]["master"].as_string()) + L"\r\n";
-            else
-                t += L"\r\n" + tr("roles_off") + L"\r\n";
-        }
-        else if (tab == tab_data)
-        {
-            // The policy of the computer, then what the inventory of the subscription found.
-            const json& p = s["policy"];
-            for (const auto& kv : p.items())
-                t += widen(kv.first) + L": " + widen(kv.second.dump()) + L"\r\n";
-            const json& roles = s["roles"];
-            if (roles.is_object() && roles.contains("student"))
-                t += L"\r\n" + tr("frozen") + L"\r\ncorpus: " +
-                     std::to_wstring(roles["student"]["corpus_documents"].as_int(-1)) + L" documents" +
-                     (s["inventory_running"].as_bool() ? L" (inventory running)" : L"") + L"\r\n";
-        }
-        return t;
+        return out;
     }
 
     std::wstring field_text(const char* label)
@@ -1936,19 +384,6 @@ namespace
                 return w;
             }
         return std::wstring();
-    }
-
-    long long field_number(const char* label, long long fallback)
-    {
-        // The spaces around the number are left out; anything else that is no whole number gives the fallback.
-        std::wstring w = field_text(label);
-        const size_t first = w.find_first_not_of(L" \t");
-        const size_t last = w.find_last_not_of(L" \t");
-        w = first == std::wstring::npos ? std::wstring() : w.substr(first, last - first + 1);
-        wchar_t* end = nullptr;
-        errno = 0;
-        const long long v = std::wcstoll(w.c_str(), &end, 10);
-        return end && *end == L'\0' && !w.empty() && errno == 0 ? v : fallback;
     }
 
     void show_tab_controls(int tab)
@@ -2048,17 +483,7 @@ namespace
     // The session of the pool the page shows: the schema chosen, or else the current one of the default schema.
     const json& shown_master(const json& roles)
     {
-        const std::string chosen = selected_schema();
-        if (!chosen.empty())
-            for (const json& s : roles["schemas"].elements())
-                if (s["session"].as_string() == chosen)
-                    return s;
-        // The current session of the default schema, or else the first session of a pool without one.
-        if (roles.contains("master"))
-            return roles["master"];
-        for (const json& s : roles["schemas"].elements())
-            return s;
-        return roles["master"];
+        return window_model::shown_master(roles, selected_schema());
     }
 
     void fill_schemas(const json& roles)
@@ -2066,14 +491,8 @@ namespace
         std::vector<std::string> list;
         std::vector<std::wstring> lines;
         const auto add = [&](const json& s) {
-            std::wstring line = widen(s["schema"].as_string()) + L"   " +
-                say("schema_version", {{L"{n}", std::to_wstring(s["version"].as_int(1))}});
-            if (s["default"].as_bool(false))
-                line += L"   (" + tr("schema_default") + L")";
-            if (s["ended"].as_bool(false) || s["closed"].as_bool(false))
-                line += L"   - " + end_words(s["end_reason"].as_string());
             list.push_back(s["session"].as_string());
-            lines.push_back(line);
+            lines.push_back(widen(window_model::schema_line(s, model_language())));
         };
         for (const json& s : roles["schemas"].elements())
             if (s["default"].as_bool(false))
@@ -2108,95 +527,19 @@ namespace
     }
 
     /*
-        The computers of the list of the page of the master, in its order: those that wait for their master and
-        those that take part, schema by schema, the default one first, then those set aside, each with the key of
-        its request or membership, where it stands and the schema it is in. The list does not follow the schema
-        chosen above it, which is where an assignment sends the computer chosen: the choice made stays on its
-        computer while the list moves.
+        The computers of the list of the page of the master, in its order (window_model::pool_of()): those that wait
+        for their master and those that take part, schema by schema, the default one first, then those set aside. The
+        list does not follow the schema chosen above it, which is where an assignment sends the computer chosen: the
+        choice made stays on its computer while the list moves.
     */
-    struct pool_choice
-    {
-        std::string key, identity, state, name, session;
-    };
-    std::vector<pool_choice> pool_choices;
+    std::vector<window_model::pool_entry> pool_choices;
 
     void fill_pool(const json& roles)
     {
-        std::vector<pool_choice> list;
+        const std::vector<window_model::pool_entry> list = window_model::pool_of(roles);
         std::vector<std::wstring> lines;
-        const auto add = [&](const json& who, const std::string& key, const std::string& state, const json& schema) {
-            pool_choice c;
-            c.key = key;
-            c.identity = who["identity"].as_string();
-            c.state = state;
-            c.session = schema["session"].as_string();
-            for (const pool_choice& known : list)
-                if (!c.identity.empty() && known.identity == c.identity)
-                    return;
-            const std::string name = who["name"].as_string();
-            c.name = name;
-            std::wstring line = widen(name.empty() ? std::string("-") : name) + L"   " +
-                widen(c.identity.substr(0, 16)) + L"   " + tr(("state_" + state).c_str());
-            if (!c.session.empty())
-                line += L"   " + widen(schema["schema"].as_string()) + L" " +
-                    say("schema_version", {{L"{n}", std::to_wstring(schema["version"].as_int(1))}});
-            // In a distillation whose students write their dialogues: its teacher, and where its writing stands.
-            if (who.contains("teacher"))
-            {
-                const long long rank = who["teacher"].as_int(-1);
-                line += L"   " + say("say_pool_teacher", {{L"{t}", rank < 0 ? tr("teacher_draw") :
-                    std::to_wstring(rank + 1)}});
-                const std::string state = who["teacher_state"].as_string();
-                const std::wstring count = std::to_wstring(who["teacher_dialogues"].as_int(0));
-                if (state == "generating" || state == "ready")
-                    line += L" " + say(("pool_teacher_" + state).c_str(), {{L"{d}", count}});
-                else if (state == "unavailable")
-                    line += L" " + say("pool_teacher_unavailable", {{L"{r}",
-                        tr(("reason_" + who["teacher_reason"].as_string()).c_str())}});
-            }
-            // Its contribution (D31), once an iteration drew it: the score, and the iterations it stands on.
-            const json& contribution = who["contribution"];
-            const long long drawn = contribution["drawn"].as_int(0);
-            if (drawn > 0)
-            {
-                const double score = std::max(0.0, std::min(1.0, contribution["score"].as_double(1)));
-                line += L"   " + say("say_pool_contribution", {
-                    {L"{s}", std::to_wstring(static_cast<int>(std::lround(100 * score)))},
-                    {L"{n}", std::to_wstring(drawn)}});
-            }
-            lines.push_back(line);
-            list.push_back(c);
-        };
-        std::set<std::string> assigned_before;
-        for (const json& k : roles["students"].elements())
-            if (k["assigned"].as_bool(false))
-                assigned_before.insert(k["identity"].as_string());
-        std::vector<const json*> schemas;
-        for (const json& s : roles["schemas"].elements())
-            if (s["default"].as_bool(false))
-                schemas.push_back(&s);
-        for (const json& s : roles["schemas"].elements())
-            if (!s["default"].as_bool(false))
-                schemas.push_back(&s);
-        for (const json* s : schemas)
-            for (const json& p : (*s)["pending"].elements())
-                add(p, p["key"].as_string(), assigned_before.count(p["identity"].as_string()) ? "returning" :
-                    "waiting", *s);
-        for (const json* s : schemas)
-            for (const json& p : (*s)["pool"].elements())
-                add(p, p["key"].as_string(), p["leaving"].as_bool(false) ? "leaving" :
-                    p["joining"].as_bool(false) ? "joining" : "assigned", *s);
-        for (const json& k : roles["students"].elements())
-            if (k["excluded"].as_bool(false))
-                add(k, std::string(), "excluded", json());
-        // A name several computers give, which their fingerprints tell apart.
-        for (size_t i = 0; i < list.size(); ++i)
-            for (size_t j = 0; j < list.size(); ++j)
-                if (i != j && !list[i].name.empty() && list[i].name == list[j].name)
-                {
-                    lines[i] += L"   (" + tr("same_name") + L")";
-                    break;
-                }
+        for (const window_model::pool_entry& e : list)
+            lines.push_back(widen(window_model::pool_line(e, model_language())));
         // The lines and what they stand for: the same text for another computer or another key fills the list again.
         std::wstring listed;
         for (size_t i = 0; i < lines.size(); ++i)
@@ -2220,7 +563,7 @@ namespace
         pool_choices = list;
     }
 
-    const pool_choice* chosen_student()
+    const window_model::pool_entry* chosen_student()
     {
         for (const field& f : fields)
             if (std::string(f.label) == "pool_student" && f.edit)
@@ -2236,17 +579,7 @@ namespace
     // its identifier when the catalog does not list it.
     std::wstring teacher_words(const std::string& model)
     {
-        for (const json& m : last_status["albireo_models"].elements())
-            if (m["id"].as_string() == model)
-            {
-                std::wstring w = widen(m["name"].as_string().empty() ? model : m["name"].as_string());
-                if (!m["publisher"].as_string().empty())
-                    w += L", " + widen(m["publisher"].as_string());
-                if (!m["license"].as_string().empty())
-                    w += L", " + widen(m["license"].as_string());
-                return w;
-            }
-        return widen(model);
+        return widen(window_model::teacher_words(model, static_cast<const json&>(last_status)["albireo_models"]));
     }
 
     /*
@@ -2475,95 +808,15 @@ namespace
     std::vector<std::wstring> typed_list(const std::wstring& w)
     {
         std::vector<std::wstring> items;
-        size_t start = 0;
-        while (start <= w.size())
-        {
-            const size_t end = w.find(L';', start);
-            std::wstring item = w.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
-            while (!item.empty() && item.front() == L' ') item.erase(item.begin());
-            while (!item.empty() && item.back() == L' ') item.pop_back();
-            if (!item.empty())
-                items.push_back(item);
-            if (end == std::wstring::npos)
-                break;
-            start = end + 1;
-        }
+        for (const std::string& item : window_model::typed_list(narrow(w)))
+            items.push_back(widen(item));
         return items;
     }
 
-    // The teachers of the field, as model or model:weight separated by semicolons; false for a weight out of its form.
-    bool typed_teachers(json& teachers)
-    {
-        teachers = json::array();
-        for (const std::wstring& item : typed_list(field_text("teachers")))
-        {
-            json teacher = json::object();
-            const size_t colon = item.rfind(L':');
-            teacher["model"] = narrow(item.substr(0, colon));
-            if (colon != std::wstring::npos)
-            {
-                const std::wstring w = item.substr(colon + 1);
-                wchar_t* end = nullptr;
-                const double weight = std::wcstod(w.c_str(), &end);
-                if (w.empty() || !end || *end != L'\0' || !(weight > 0))
-                    return false;
-                teacher["weight"] = weight;
-            }
-            teachers.push_back(teacher);
-        }
-        return true;
-    }
-
-    // The tasks on passages typed in their field (D30), in lower case: known ones, each once, one at least, and a
-    // translation alone with two languages typed at least.
-    bool typed_tasks(json& tasks)
-    {
-        static const char* const known[] = {"summary", "explanation", "questions", "translation", "tool_calls"};
-        tasks = json::array();
-        std::vector<std::string> seen;
-        for (std::wstring item : typed_list(field_text("tasks")))
-        {
-            for (wchar_t& c : item) c = static_cast<wchar_t>(std::towlower(c));
-            const std::string task = narrow(item);
-            bool ok = std::find(seen.begin(), seen.end(), task) == seen.end();
-            bool listed = false;
-            for (const char* k : known)
-                listed = listed || task == k;
-            if (!ok || !listed)
-                return false;
-            seen.push_back(task);
-            tasks.push_back(task);
-        }
-        // A translation goes from one language of the page into another: alone, it needs two, an empty field
-        // giving the two of the component.
-        std::set<std::wstring> languages;
-        for (std::wstring language : typed_list(field_text("languages")))
-        {
-            for (wchar_t& c : language) c = static_cast<wchar_t>(std::towlower(c));
-            languages.insert(language);
-        }
-        if (tasks.size() == 1 && seen[0] == "translation" && languages.size() == 1)
-            return false;
-        return tasks.size() > 0;
-    }
-
-    // The tasks of a generation as the language of the window names them, separated by commas.
-    std::wstring task_words(const json& tasks)
-    {
-        std::wstring w;
-        for (const json& t : tasks.elements())
-            w += (w.empty() ? L"" : L", ") + tr(("task_" + t.as_string()).c_str());
-        return w;
-    }
-
-    // A choice typed in a field: its text without spaces around, in lower case.
+    // A choice typed in a field: its text without spaces around, in lower case (window_model::typed_choice()).
     std::string typed_choice(const char* label)
     {
-        std::wstring w = field_text(label);
-        while (!w.empty() && w.front() == L' ') w.erase(w.begin());
-        while (!w.empty() && w.back() == L' ') w.pop_back();
-        for (wchar_t& c : w) c = static_cast<wchar_t>(std::towlower(c));
-        return narrow(w);
+        return window_model::typed_choice(narrow(field_text(label)));
     }
 
     /*
@@ -2639,464 +892,73 @@ namespace
             }
     }
 
+    // The level of protection chosen anew on the page of the data, -1 when the list stays on the level read.
+    int chosen_protection()
+    {
+        for (const field& f : fields)
+            if (std::string(f.label) == "protection" && f.edit)
+            {
+                const LRESULT level = SendMessageW(f.edit, CB_GETCURSEL, 0, 0);
+                if (level >= 0 && level < protection_level_count && level != protection_read)
+                    return static_cast<int>(level);
+            }
+        return -1;
+    }
+
+    // A reason that asks for a choice in the page, rather than one that tells of a value out of its form.
+    bool asks_a_choice(const std::string& refusal)
+    {
+        return refusal == "schema_pick" || refusal == "schema_pick_new" || refusal == "pick_student" ||
+            refusal == "pick_teacher" || refusal == "no_pending" || refusal == "pick_folder";
+    }
+
+    /*
+        An action of a page: what the page holds becomes the requests of the model (window_model::requests_of()),
+        or the reason none is sent, which the window tells; the requests go through the elevated copy. The page asks
+        itself for what the model does not: the folder of an export, and the confirmation of a computer that becomes
+        the master of its infrastructure, whose identity it draws once and whose private half never leaves it.
+    */
     void on_action(const std::string& label)
     {
-        json requests = json::array();
-        json q = json::object();
-        if (label == "save_policy")
-        {
-            // The lists separated by semicolons; yes or oui (ja, si) turns a choice on.
-            const auto list = [](const std::wstring& w) {
-                json a = json::array();
-                size_t start = 0;
-                while (start <= w.size())
-                {
-                    const size_t end = w.find(L';', start);
-                    std::wstring item = w.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
-                    while (!item.empty() && item.front() == L' ') item.erase(item.begin());
-                    while (!item.empty() && item.back() == L' ') item.pop_back();
-                    if (!item.empty())
-                        a.push_back(narrow(item));
-                    if (end == std::wstring::npos)
-                        break;
-                    start = end + 1;
-                }
-                return a;
-            };
-            // yes, oui, ja, si (and true, 1) or no, non, nein (and false, 0), in any case: anything else is refused,
-            // so that a choice mistyped never turns the fictive values off.
-            const auto answer = [](std::wstring w, int& value) {
-                while (!w.empty() && w.front() == L' ') w.erase(w.begin());
-                while (!w.empty() && w.back() == L' ') w.pop_back();
-                for (wchar_t& c : w) c = static_cast<wchar_t>(std::towlower(c));
-                if (w == L"yes" || w == L"oui" || w == L"ja" || w == L"si" || w == L"s\u00ec" || w == L"s\u00ed" ||
-                        w == L"true" || w == L"1")
-                    value = 1;
-                else if (w == L"no" || w == L"non" || w == L"nein" || w == L"false" || w == L"0")
-                    value = 0;
-                else
-                    return false;
-                return true;
-            };
-            int pseudonymize = 1, import_pseudonymize = 1;
-            if (!answer(field_text("pseudonymize"), pseudonymize) ||
-                    !answer(field_text("import_pseudonymize"), import_pseudonymize))
-            {
-                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            // A quota of the day that does not read as a number would remove the bound: it is asked again.
-            const long long daily = field_number("daily_transfer_mb", -1);
-            if (daily < 0 || daily > (1LL << 24) || (daily > 0 && daily < 64))
-            {
-                MessageBoxW(window, tr("daily_quota_form").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            // The fields the window shows, the folders only when it read them: the elevated copy keeps every other
-            // choice of the current policy.
-            json p = json::object();
-            if (folders_known)
-            {
-                p["included_folders"] = list(field_text("included_folders"));
-                p["excluded_folders"] = list(field_text("excluded_folders"));
-                p["import_folder"] = narrow(field_text("import_folder"));
-            }
-            p["max_file_mb"] = std::max<long long>(1, std::min<long long>(4096, field_number("max_file_mb", 64)));
-            p["pseudonymize"] = pseudonymize == 1;
-            p["import_pseudonymize"] = import_pseudonymize == 1;
-            int local_documents = 1;
-            if (!answer(field_text("local_documents"), local_documents))
-            {
-                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            p["local_documents"] = local_documents == 1;
-            int teacher_generation = 1;
-            if (!answer(field_text("teacher_generation"), teacher_generation))
-            {
-                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            p["teacher_generation"] = teacher_generation == 1;
-            p["refused_licenses"] = list(field_text("refused_licenses"));
-            int teacher_documents = 1;
-            if (!answer(field_text("teacher_documents"), teacher_documents))
-            {
-                MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            p["teacher_documents"] = teacher_documents == 1;
-            // What a subscription exchanges with the relay in a day at most, in megabytes, 0 for no bound (D31).
-            p["daily_transfer_mb"] = daily;
-            // A level chosen anew sets its floor and its bound; the elevated copy keeps those of the policy otherwise.
-            for (const field& f : fields)
-                if (std::string(f.label) == "protection" && f.edit)
-                {
-                    const LRESULT level = SendMessageW(f.edit, CB_GETCURSEL, 0, 0);
-                    if (level >= 0 && level < protection_level_count && level != protection_read)
-                    {
-                        p["noise_floor"] = protection_levels[level].noise_floor;
-                        p["max_epsilon"] = protection_levels[level].max_epsilon;
-                    }
-                }
-            q["type"] = "policy";
-            q["fields"] = p;
-            q["read"] = policy_read;
-            requests.push_back(q);
-        }
-        else if (label == "create" || label == "new_version")
-        {
-            /*
-                A new schema of the pool opens from the entry "new schema" with its name, the first session of the
-                pool opening its default schema; the next version of the schema chosen takes the rules of the page
-                and starts from the state of that schema (D23, D24).
-            */
-            const std::string chosen = selected_schema();
-            const bool pooled = last_status["roles"]["schemas"].size() > 0;
-            const std::string schema_name = narrow(field_text("schema_name"));
-            if (label == "new_version" && chosen.empty())
-            {
-                MessageBoxW(window, tr("schema_pick").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
-                return;
-            }
-            if (label == "create" && pooled && (!chosen.empty() || schema_name.empty()))
-            {
-                MessageBoxW(window, tr("schema_pick_new").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
-                return;
-            }
-            json m = json::object();
-            if (label == "create" && !schema_name.empty())
-                m["schema"] = schema_name;
-            const std::string title = narrow(field_text("title"));
-            const std::string architecture = typed_choice("architecture"), objective = typed_choice("objective"),
-                folder = narrow(field_text("data_folder"));
-            if (objective != "foundation" && objective != "distillation" && objective != "fine_tuning" &&
-                    objective != "adapters")
-            {
-                MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            m["title"] = title.empty() ? std::string("Albireo-Training") : title;
-            m["architecture"] = architecture.empty() ? std::string("cygnus-s") : architecture;
-            // Adapters fine-tune the model of Albireo chosen in its list, at the rank given.
-            if (objective == "adapters")
-            {
-                const std::string model = narrow(field_text("base_model"));
-                if (model.empty() || model == "-")
-                {
-                    MessageBoxW(window, tr("pick_base_model").c_str(), L"Albireo-Training", MB_ICONERROR);
-                    return;
-                }
-                json adapters = json::object();
-                adapters["rank"] = std::max<long long>(1, std::min<long long>(256, field_number("adapter_rank", 16)));
-                adapters["alternate"] = field_text("adapter_exact") != L"no";
-                m["base_model"] = model;
-                m["adapters"] = adapters;
-            }
-            m["objective"] = objective == "adapters" ? std::string("fine_tuning") : objective;
-            if (!folder.empty())
-                m["data_folder"] = folder;
-            const std::string taken_up = narrow(field_text("start_from"));
-            if (!taken_up.empty())
-                m["start_from"] = taken_up;
-            m["rounds"] = std::max<long long>(1, field_number("rounds", 40));
-            m["round_seconds"] = std::max<long long>(60, 60 * field_number("round_minutes", 60));
-            m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
-            m["secure_aggregation"] = field_text("secure_aggregation") == L"yes";
-            // The contribution under which a student leaves the session, given in percent (D31).
-            m["min_contribution"] = static_cast<double>(std::max<long long>(0, std::min<long long>(90,
-                field_number("min_contribution", 0)))) / 100.0;
-            m["inner_steps"] = 20;
-            /*
-                A distillation whose students write their dialogues with the teachers of the page, each student
-                writing as many with each teacher it receives, in the languages of the page; a fine tuning, of
-                adapters or of an export, whose students write their examples so (D30). On their documents as well,
-                the students write on passages the tasks of the page.
-            */
-            const bool students_write = field_text("students_write") == L"yes";
-            if (field_text("students_documents") == L"yes" && (!students_write || objective == "foundation"))
-            {
-                MessageBoxW(window, tr("documents_need_students").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            if (objective != "foundation" && students_write)
-            {
-                json teachers, tasks;
-                const std::string rule = typed_choice("teacher_rule");
-                const bool documents = field_text("students_documents") == L"yes";
-                if (!typed_teachers(teachers) || (rule != "draw" && rule != "assigned"))
-                {
-                    MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
-                    return;
-                }
-                if (documents && !typed_tasks(tasks))
-                {
-                    MessageBoxW(window, tr("bad_tasks").c_str(), L"Albireo-Training", MB_ICONERROR);
-                    return;
-                }
-                if (teachers.size() == 0)
-                {
-                    MessageBoxW(window, tr("no_teacher").c_str(), L"Albireo-Training", MB_ICONERROR);
-                    return;
-                }
-                json generation = json::object(), languages = json::array();
-                generation["dialogues"] = std::max<long long>(10, std::min<long long>(100000,
-                    field_number("dialogues", 500)));
-                for (std::wstring language : typed_list(field_text("languages")))
-                {
-                    for (wchar_t& c : language) c = static_cast<wchar_t>(std::towlower(c));
-                    languages.push_back(narrow(language));
-                }
-                if (languages.size() > 0)
-                    generation["languages"] = languages;
-                // The answers and the passages after the window of the architecture, or after the 1024 tokens of an
-                // example of adapters, a passage, its task and an answer fitting in it.
-                const bool adapted = objective == "adapters";
-                generation["max_answer_tokens"] = adapted ? 256 : architecture == "cygnus-m" ? 640 :
-                    architecture == "cygnus-test" ? 64 : 192;
-                if (documents)
-                {
-                    generation["documents"] = true;
-                    generation["tasks"] = tasks;
-                    generation["passage_chars"] = adapted ? 600 : architecture == "cygnus-m" ? 1500 :
-                        architecture == "cygnus-test" ? 200 : 500;
-                }
-                m["teachers"] = teachers;
-                m["teacher_rule"] = rule;
-                m["generation"] = generation;
-            }
-            q["type"] = label == "create" ? "master_create" : "master_version";
-            if (label == "new_version")
-            {
-                // A version goes on from the state of its schema, and takes up no export.
-                m.erase("start_from");
-                q["session"] = chosen;
-            }
-            q["master"] = m;
-            requests.push_back(q);
-        }
-        else if (label == "accept")
-        {
-            // The requests the schema shown keeps for a decision, 64 at a time, which one confirmation takes.
-            const json& roles = last_status["roles"];
-            if (roles.is_object())
-                for (const json& p : shown_master(roles)["pending"].elements())
-                {
-                    if (requests.size() == 64)
-                    {
-                        MessageBoxW(window, tr("assign_first").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
-                        break;
-                    }
-                    json a = json::object();
-                    a["type"] = "master_accept";
-                    a["key"] = p["key"].as_string();
-                    requests.push_back(a);
-                }
-        }
-        else if (label == "assign" || label == "exclude" || label == "readmit")
-        {
-            // The computer chosen in the list, when the action applies to where it stands: a schema chosen takes any
-            // computer of the pool that is not excluded, moved there at once.
-            const pool_choice* c = chosen_student();
-            const std::string chosen = selected_schema();
-            const bool waiting = c && (c->state == "waiting" || c->state == "returning");
-            const bool assignable = c && !c->identity.empty() && c->state != "excluded";
-            const bool fits = c && (label == "assign" ? (chosen.empty() ? waiting : assignable) :
-                label == "readmit" ? c->state == "excluded" : (c->state != "excluded" && c->state != "leaving"));
-            if (!fits)
-            {
-                MessageBoxW(window, tr("pick_student").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
-                return;
-            }
-            if (label == "readmit")
-            {
-                q["type"] = "master_readmit";
-                q["identity"] = c->identity;
-            }
-            else if (label == "assign" && !chosen.empty())
-            {
-                q["type"] = "master_assign";
-                q["identity"] = c->identity;
-                q["session"] = chosen;
-            }
-            else
-            {
-                q["type"] = label == "assign" ? "master_accept" : "master_exclude";
-                q["key"] = c->key;
-            }
-            requests.push_back(q);
-        }
-        else if (label == "assign_teacher")
-        {
-            // The member chosen in the list, of the schema shown, and the teacher chosen among those of that schema.
-            const pool_choice* c = chosen_student();
-            const long long rank = chosen_teacher();
-            if (!c || c->key.empty() || (c->state != "assigned" && c->state != "joining"))
-            {
-                MessageBoxW(window, tr("pick_student").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
-                return;
-            }
-            if (rank < -1)
-            {
-                MessageBoxW(window, tr("pick_teacher").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
-                return;
-            }
-            q["type"] = "master_teacher";
-            q["key"] = c->key;
-            q["rank"] = rank;
-            requests.push_back(q);
-        }
-        else if (label == "pause" || label == "resume")
-        {
-            q["type"] = label == "pause" ? "master_pause" : "master_resume";
-            if (!selected_schema().empty())
-                q["session"] = selected_schema();
-            requests.push_back(q);
-        }
-        else if (label == "destroy_schema")
-        {
-            if (selected_schema().empty())
-            {
-                MessageBoxW(window, tr("schema_pick").c_str(), L"Albireo-Training", MB_ICONINFORMATION);
-                return;
-            }
-            q["type"] = "master_destroy";
-            q["session"] = selected_schema();
-            requests.push_back(q);
-        }
-        else if (label == "save_computer")
-        {
-            const std::string name = narrow(field_text("computer_name"));
-            bool clean = name.size() <= 64;
-            for (const char ch : name)
-                clean = clean && static_cast<unsigned char>(ch) >= 0x20 && ch != 0x7f;
-            if (!clean)
-            {
-                MessageBoxW(window, tr("name_form").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            q["type"] = "student_computer";
-            q["name"] = name;
-            q["available"] = field_text("available") != L"no";
-            requests.push_back(q);
-        }
-        else if (label == "generate")
-        {
-            // The teachers as model or model:weight, separated by semicolons; the length of the answers and of the
-            // passages after the window of the architecture.
-            json teachers;
-            if (!typed_teachers(teachers))
-            {
-                MessageBoxW(window, tr("bad_choice").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            const std::string architecture = typed_choice("architecture");
-            if (teachers.size() == 0)
-            {
-                MessageBoxW(window, tr("no_teacher").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            json settings = json::object(), languages = json::array();
-            settings["dialogues"] = std::max<long long>(1, std::min<long long>(200000, field_number("dialogues", 500)));
-            for (std::wstring language : typed_list(field_text("languages")))
-            {
-                for (wchar_t& c : language) c = static_cast<wchar_t>(std::towlower(c));
-                languages.push_back(narrow(language));
-            }
-            if (languages.size() > 0)
-                settings["languages"] = languages;
-            settings["max_answer_tokens"] = architecture == "cygnus-m" ? 640 : architecture == "cygnus-test" ? 64 : 192;
-            settings["passage_chars"] = architecture == "cygnus-m" ? 1500 : architecture == "cygnus-test" ? 200 : 500;
-            // The tasks on the passages of the folder of the data (D30), those of the component when none is typed.
-            if (!typed_list(field_text("tasks")).empty())
-            {
-                json tasks;
-                if (!typed_tasks(tasks))
-                {
-                    MessageBoxW(window, tr("bad_tasks").c_str(), L"Albireo-Training", MB_ICONERROR);
-                    return;
-                }
-                settings["tasks"] = tasks;
-            }
-            q["type"] = "distillation_start";
-            q["settings"] = settings;
-            q["teachers"] = teachers;
-            const std::string folder = narrow(field_text("data_folder"));
-            if (!folder.empty())
-                q["data_folder"] = folder;
-            requests.push_back(q);
-        }
-        else if (label == "stop_generation") { q["type"] = "distillation_stop"; requests.push_back(q); }
-        else if (label == "clear_generation") { q["type"] = "distillation_clear"; requests.push_back(q); }
-        else if (label == "show_key") { q["type"] = "master_key"; requests.push_back(q); }
-        else if (label == "dissolve" || label == "purge")
-        {
-            q["type"] = label == "dissolve" ? "master_dissolve" : "master_purge";
-            if (!selected_schema().empty())
-                q["session"] = selected_schema();
-            requests.push_back(q);
-        }
-        else if (label == "export")
+        window_model::form f;
+        if (label == "export")
         {
             BROWSEINFOW bi = {};
             bi.hwndOwner = window;
             bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
             PIDLIST_ABSOLUTE list = SHBrowseForFolderW(&bi);
             wchar_t path[MAX_PATH] = {};
-            if (!list || !SHGetPathFromIDListW(list, path))
+            const bool picked = list && SHGetPathFromIDListW(list, path);
+            if (list)
+                CoTaskMemFree(list);
+            if (!picked)
                 return;
-            CoTaskMemFree(list);
-            q["type"] = "master_export";
-            q["folder"] = narrow(path);
-            if (!selected_schema().empty())
-                q["session"] = selected_schema();
-            requests.push_back(q);
+            f.folder = narrow(path);
         }
-        else if (label == "join")
+        if (label == "lead" && MessageBoxW(window, tr("lead_warning").c_str(), L"Albireo-Training",
+                MB_ICONQUESTION | MB_OKCANCEL) != IDOK)
+            return;
+        for (const field& r : fields)
+            if (r.edit)
+                f.fields[r.label] = narrow(field_text(r.label));
+        f.schema = selected_schema();
+        if (const window_model::pool_entry* c = chosen_student())
+            f.chosen = *c;
+        f.teacher_rank = chosen_teacher();
+        f.protection_level = chosen_protection();
+        f.policy_read = policy_read;
+        f.folders_known = folders_known;
+        const window_model::action_requests a = window_model::requests_of(label, f, last_status);
+        if (!a.refusal.empty())
         {
-            json st = json::object();
-            q["type"] = "student_join";
-            q["student"] = st;
-            requests.push_back(q);
+            MessageBoxW(window, tr(a.refusal).c_str(), L"Albireo-Training",
+                asks_a_choice(a.refusal) ? MB_ICONINFORMATION : MB_ICONERROR);
+            return;
         }
-        else if (label == "leave") { q["type"] = "student_leave"; requests.push_back(q); }
-        else if (label == "inventory") { q["type"] = "inventory"; requests.push_back(q); }
-        else if (label == "save")
-        {
-            json r = json::object();
-            r["url"] = narrow(field_text("relay_url"));
-            r["grant"] = narrow(field_text("grant"));
-            q["type"] = "relay";
-            q["settings"] = r;
-            requests.push_back(q);
-        }
-        else if (label == "lead")
-        {
-            /*
-                This computer becomes the master of its infrastructure: the identity it draws here is the
-                one its students pin, and its private half never leaves this computer. It is drawn once,
-                and a computer that follows a master draws none.
-            */
-            if (MessageBoxW(window, tr("lead_warning").c_str(), L"Albireo-Training",
-                    MB_ICONQUESTION | MB_OKCANCEL) != IDOK)
-                return;
-            q["type"] = "master_become";
-            requests.push_back(q);
-        }
-        else if (label == "follow")
-        {
-            const std::wstring named = field_text("master_fingerprint");
-            if (named.size() != 64)
-            {
-                MessageBoxW(window, tr("fingerprint_form").c_str(), L"Albireo-Training", MB_ICONERROR);
-                return;
-            }
-            q["type"] = "master_pin";
-            q["fingerprint"] = narrow(named);
-            requests.push_back(q);
-        }
-        if (requests.size() > 0)
-            elevated(requests);
+        if (!a.note.empty())
+            MessageBoxW(window, tr(a.note).c_str(), L"Albireo-Training", MB_ICONINFORMATION);
+        if (a.requests.size() > 0)
+            elevated(a.requests);
     }
 
     // The fields and the buttons of each tab under its text, in as many rows as the width needs: the text leaves the
@@ -3194,8 +1056,6 @@ namespace
         RECT v = {sc(h, 56), sc(h, 36), rail_width(h) - sc(h, 8), sc(h, 52)};
         write(dc, widen(ALBIREO_TRAINING_VERSION), v, color_dim, ui::font_kind::note);
 
-        static const char* names[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
-                                      "tab_student", "tab_observation", "tab_settings"};
         for (int i : shown_tabs())
         {
             const RECT item = rail_item(h, i);
@@ -3204,7 +1064,8 @@ namespace
             else if (i == hovered_page)
                 card(dc, item, RGB(232, 235, 240), RGB(232, 235, 240), 7);
             RECT label = {item.left + sc(h, 12), item.top, item.right - sc(h, 8), item.bottom};
-            write(dc, tr(names[i]), label, i == current_page ? color_ink : RGB(43, 50, 66),
+            write(dc, tr(window_model::page_key(static_cast<window_model::page>(i))), label,
+                i == current_page ? color_ink : RGB(43, 50, 66),
                 i == current_page ? ui::font_kind::bold : ui::font_kind::normal, DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -3212,14 +1073,11 @@ namespace
     // The title of the page and the line that says what it is for.
     int paint_header(HDC dc, HWND h, const RECT& c)
     {
-        static const char* titles[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
-                                       "tab_student", "tab_observation", "tab_settings"};
-        static const char* notes[] = {"note_state", "note_workspace", "note_resources", "note_data", "note_master",
-                                      "note_student", "note_observation", "note_settings"};
+        const window_model::page shown = static_cast<window_model::page>(current_page);
         RECT t = {c.left, c.top, c.right, c.top + sc(h, 30)};
-        write(dc, tr(titles[current_page]), t, color_ink, ui::font_kind::title);
+        write(dc, tr(window_model::page_key(shown)), t, color_ink, ui::font_kind::title);
         RECT n = {c.left, c.top + sc(h, 30), c.right, c.top + sc(h, 50)};
-        write(dc, tr(notes[current_page]), n, color_dim, ui::font_kind::note);
+        write(dc, tr(window_model::page_note_key(shown)), n, color_dim, ui::font_kind::note);
         return c.top + sc(h, 62);
     }
 
@@ -3326,9 +1184,12 @@ namespace
             else
             {
                 write(dc, tr("readings"), k, color_dim, ui::font_kind::note);
-                write(dc, number(r["cpu_celsius"].as_double(-1), "C"), v, color_ink, ui::font_kind::subtitle);
-                write(dc, L"GPU " + number(r["gpu_celsius"].as_double(-1), "C") + L"   " + tr("memory") + L" " +
-                    number(r["memory_available"].as_double(-1) * 100, "%"), n, color_dim, ui::font_kind::note);
+                write(dc, number(r["cpu_celsius"].as_double(-1), "\xC2\xB0" "C"), v, color_ink,
+                    ui::font_kind::subtitle);
+                const double memory = r["memory_available"].as_double(-1);
+                write(dc, L"GPU " + number(r["gpu_celsius"].as_double(-1), "\xC2\xB0" "C") + L"   " +
+                    tr("memory_available") + L" " + number(memory < 0 ? -1 : memory * 100, "%"), n, color_dim,
+                    ui::font_kind::note);
             }
         }
     }
