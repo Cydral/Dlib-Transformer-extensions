@@ -119,10 +119,10 @@ namespace window_model
     struct action_requests
     {
         json requests = json::array();   // what the action sends, through the elevated window
-        // The key of the text that tells why nothing is sent ("yes_no", "daily_quota_form", "schema_pick",
-        // "schema_pick_new", "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher",
-        // "no_pending", "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder"), empty when
-        // requests holds what to send.
+        // The key of the text that tells why nothing is sent ("no_service", "yes_no", "daily_quota_form",
+        // "schema_pick", "schema_pick_new", "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks",
+        // "no_teacher", "no_pending", "pick_student", "pick_teacher", "name_form", "fingerprint_form",
+        // "pick_folder"), empty when requests holds what to send.
         std::string refusal;
         std::string note;                // a key of a text to tell beside what is sent ("assign_first"), or empty
     };
@@ -133,11 +133,16 @@ namespace window_model
               "save_policy", "create", "new_version", "accept", "assign", "exclude", "readmit", "assign_teacher",
               "pause", "resume", "destroy_schema", "save_computer", "generate", "stop_generation",
               "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "inventory", "save"
-              (the relay), "lead" and "follow"; status is the last answer of the service.
+              (the relay), "lead" and "follow"; status is the last answer of the service, null while the service
+              does not answer.
             - An action that does not apply to what the page holds returns no request and the key of the reason;
               an unknown action returns neither.
+            - While the service does not answer, every action of the pages returns "no_service" alone.
     !*/
     action_requests requests_of(const std::string& action, const form& f, const json& status);
+
+    // Whether a reason of requests_of() asks for a choice in the page, rather than telling of a value out of its form.
+    bool asks_a_choice(const std::string& refusal);
 }
 }
 }

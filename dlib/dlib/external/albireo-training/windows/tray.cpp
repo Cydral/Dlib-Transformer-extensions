@@ -80,6 +80,7 @@ namespace albireo { void set_ui_language(const std::string& code); }
 #include "../core/policy.h"
 #include "model/icon_view.h"
 #include "model/layout.h"
+#include "model/lists.h"
 #include "model/requests.h"
 #include "model/sentences.h"
 #include "model/texts.h"
@@ -352,8 +353,6 @@ namespace
         return out;
     }
 
-    // The session of the pool the page of the master shows (below).
-    const json& shown_master(const json& roles);
     // The schema the page of the master shows (below).
     std::string selected_schema();
 
@@ -441,19 +440,20 @@ namespace
     */
     void fill_architectures(const json& forms)
     {
-        if (!forms.is_array() || forms.size() == 0) return;
+        if (!forms.is_array()) return;
+        const window_model::choice_list list = window_model::architecture_list(forms);
+        if (list.lines.empty()) return;
         for (field& f : fields)
         {
             if (std::string(f.label) != "architecture" || !f.edit) continue;
             std::wstring listed;
-            for (const json& a : forms.elements())
-                listed += (listed.empty() ? L"" : L";") + widen(a.as_string());
+            for (const std::string& line : list.lines)
+                listed += (listed.empty() ? L"" : L";") + widen(line);
             if (listed == f.filled) return;
             const std::wstring chosen = field_text(f.label);
             SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
-            for (const json& a : forms.elements())
-                SendMessageW(f.edit, CB_ADDSTRING, 0,
-                    reinterpret_cast<LPARAM>(widen(a.as_string()).c_str()));
+            for (const std::string& line : list.lines)
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(widen(line).c_str()));
             if (SendMessageW(f.edit, CB_SELECTSTRING, static_cast<WPARAM>(-1),
                     reinterpret_cast<LPARAM>(chosen.c_str())) == CB_ERR)
                 SendMessageW(f.edit, CB_SETCURSEL, 0, 0);
@@ -464,9 +464,12 @@ namespace
 
     /*
         The sessions of the pool in the list of schemas, in its order, the default schema first, then a last
-        entry for a new schema; the choice made stays on its session while the list moves.
+        entry for a new schema (window_model::schema_list()); the choice made stays on its session while the list
+        moves, and on the entry of a new schema when the user chose it (schema_picked), the default schema taking
+        its place otherwise.
     */
     std::vector<std::string> schema_choices;
+    bool schema_picked = false;
 
     std::string selected_schema()
     {
@@ -480,50 +483,29 @@ namespace
         return std::string();
     }
 
-    // The session of the pool the page shows: the schema chosen, or else the current one of the default schema.
-    const json& shown_master(const json& roles)
-    {
-        return window_model::shown_master(roles, selected_schema());
-    }
-
     void fill_schemas(const json& roles)
     {
-        std::vector<std::string> list;
-        std::vector<std::wstring> lines;
-        const auto add = [&](const json& s) {
-            list.push_back(s["session"].as_string());
-            lines.push_back(widen(window_model::schema_line(s, model_language())));
-        };
-        for (const json& s : roles["schemas"].elements())
-            if (s["default"].as_bool(false))
-                add(s);
-        for (const json& s : roles["schemas"].elements())
-            if (!s["default"].as_bool(false))
-                add(s);
-        list.push_back(std::string());
-        lines.push_back(tr("schema_new"));
+        const window_model::choice_list list = window_model::schema_list(roles, model_language());
         // The lines and the sessions they stand for: two schemas that read the same fill the list again when either
         // changes, and the choice follows its session.
         std::wstring listed;
-        for (size_t i = 0; i < lines.size(); ++i)
-            listed += lines[i] + L"\t" + widen(list[i]) + L"\n";
+        for (size_t i = 0; i < list.lines.size(); ++i)
+            listed += widen(list.lines[i]) + L"\t" + widen(list.values[i]) + L"\n";
         for (field& f : fields)
         {
             if (std::string(f.label) != "schema" || !f.edit || listed == f.filled)
                 continue;
             const std::string chosen = selected_schema();
+            const int kept = !chosen.empty() || schema_picked ? list.index_of(chosen) : -1;
             SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
-            size_t at = 0;
-            for (size_t i = 0; i < lines.size(); ++i)
-            {
-                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lines[i].c_str()));
-                if (!chosen.empty() && list[i] == chosen)
-                    at = i;
-            }
-            SendMessageW(f.edit, CB_SETCURSEL, at, 0);
+            for (const std::string& line : list.lines)
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(widen(line).c_str()));
+            SendMessageW(f.edit, CB_SETCURSEL, static_cast<WPARAM>(kept < 0 ? 0 : kept), 0);
+            if (kept < 0)
+                schema_picked = false;
             f.filled = listed;
         }
-        schema_choices = list;
+        schema_choices = list.values;
     }
 
     /*
@@ -537,9 +519,10 @@ namespace
     void fill_pool(const json& roles)
     {
         const std::vector<window_model::pool_entry> list = window_model::pool_of(roles);
+        const window_model::choice_list shown = window_model::pool_list(list, model_language());
         std::vector<std::wstring> lines;
-        for (const window_model::pool_entry& e : list)
-            lines.push_back(widen(window_model::pool_line(e, model_language())));
+        for (const std::string& line : shown.lines)
+            lines.push_back(widen(line));
         // The lines and what they stand for: the same text for another computer or another key fills the list again.
         std::wstring listed;
         for (size_t i = 0; i < lines.size(); ++i)
@@ -575,34 +558,25 @@ namespace
         return nullptr;
     }
 
-    // The name a teacher has in the catalog of the Albireo of this computer, with its publisher and its license, or
-    // its identifier when the catalog does not list it.
-    std::wstring teacher_words(const std::string& model)
-    {
-        return widen(window_model::teacher_words(model, static_cast<const json&>(last_status)["albireo_models"]));
-    }
-
     /*
         The teachers of the schema shown, for the assignment of the student chosen in the pool: the draw first, then
-        each teacher of the list by its rank and its name. A list is written again only when the teachers change.
+        each teacher of the list by its rank and its name in the catalog of the Albireo of this computer
+        (window_model::teacher_list()). A list is written again only when the teachers change.
     */
     void fill_teachers(const json& roles)
     {
-        std::vector<std::wstring> lines = {tr("teacher_draw")};
-        const json& m = shown_master(roles);
-        long long k = 0;
-        for (const json& t : m["teachers"].elements())
-            lines.push_back(std::to_wstring(++k) + L". " + teacher_words(t["model"].as_string()));
+        const window_model::choice_list list = window_model::teacher_list(roles, selected_schema(),
+            static_cast<const json&>(last_status)["albireo_models"], model_language());
         std::wstring listed;
-        for (const std::wstring& line : lines)
-            listed += line + L"\n";
+        for (const std::string& line : list.lines)
+            listed += widen(line) + L"\n";
         for (field& f : fields)
         {
             if (std::string(f.label) != "teacher_assigned" || !f.edit || listed == f.filled)
                 continue;
             SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
-            for (const std::wstring& line : lines)
-                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+            for (const std::string& line : list.lines)
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(widen(line).c_str()));
             f.filled = listed;
         }
     }
@@ -631,44 +605,26 @@ namespace
 
     void show_protection(HWND list, double noise_floor, double max_epsilon)
     {
-        protection_read = protection_level_of(noise_floor, max_epsilon);
-        while (SendMessageW(list, CB_GETCOUNT, 0, 0) > protection_level_count)
-            SendMessageW(list, CB_DELETESTRING, protection_level_count, 0);
-        if (protection_read < 0)
-        {
-            const std::wstring own = say("protection_own", {{L"{n}", widen(ui::format_decimal(noise_floor, 2))},
-                {L"{e}", max_epsilon > 0 ? widen(ui::format_decimal(max_epsilon, 2)) : std::wstring(L"-")}});
-            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(own.c_str()));
-        }
-        SendMessageW(list, CB_SETCURSEL, static_cast<WPARAM>(protection_read < 0 ? protection_level_count :
-            protection_read), 0);
+        int level = 0;
+        const window_model::choice_list levels = window_model::protection_list(noise_floor, max_epsilon,
+            model_language(), level);
+        protection_read = level < protection_level_count ? level : -1;
+        SendMessageW(list, CB_RESETCONTENT, 0, 0);
+        for (const std::string& line : levels.lines)
+            SendMessageW(list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(widen(line).c_str()));
+        SendMessageW(list, CB_SETCURSEL, static_cast<WPARAM>(level), 0);
     }
 
+    // The rows of the policy (window_model::policy_values()), the folders when the service gives them.
     void fill_policy_fields(const json& p)
     {
-        if (!p.is_object() || !p.contains("pseudonymize"))
+        bool folders = false;
+        const std::map<std::string, std::string> values = window_model::policy_values(p, folders);
+        if (values.empty())
             return;
-        const auto joined = [](const json& list) {
-            std::wstring w;
-            for (const json& item : list.elements())
-                w += (w.empty() ? L"" : L"; ") + widen(item.as_string());
-            return w;
-        };
-        folders_known = p["included_folders"].is_array() && p["excluded_folders"].is_array();
-        if (folders_known)
-        {
-            set_field("included_folders", joined(p["included_folders"]));
-            set_field("excluded_folders", joined(p["excluded_folders"]));
-            set_field("import_folder", widen(p["import_folder"].as_string()));
-        }
-        set_field("max_file_mb", std::to_wstring(p["max_file_mb"].as_int(64)));
-        set_field("pseudonymize", p["pseudonymize"].as_bool(true) ? L"yes" : L"no");
-        set_field("import_pseudonymize", p["import_pseudonymize"].as_bool(true) ? L"yes" : L"no");
-        set_field("local_documents", p["local_documents"].as_bool(true) ? L"yes" : L"no");
-        set_field("teacher_generation", p["teacher_generation"].as_bool(true) ? L"yes" : L"no");
-        set_field("refused_licenses", joined(p["refused_licenses"]));
-        set_field("teacher_documents", p["teacher_documents"].as_bool(true) ? L"yes" : L"no");
-        set_field("daily_transfer_mb", std::to_wstring(p["daily_transfer_mb"].as_int(0)));
+        folders_known = folders;
+        for (const auto& v : values)
+            set_field(v.first.c_str(), widen(v.second));
         for (field& f : fields)
             if (std::string(f.label) == "protection" && f.edit)
                 show_protection(f.edit, p["noise_floor"].as_double(0), p["max_epsilon"].as_double(0));
@@ -689,33 +645,40 @@ namespace
         // Read through a constant: a member read adds nothing to the status, which stays as the service gave it.
         const json& s = last_status;
         /*
-            The role this computer holds: a computer that stops leading its infrastructure, or that pinned
-            a master after leading none, loses or gains the page of the master between two readings, and
-            the page shown gives way when it is the one that goes.
+            A reading the service did not answer (a restart, an update) leaves the pages and their lists as they
+            were, the choices made in them included: the text of the page says that the service does not answer.
         */
-        const bool led = s["roles"]["role"]["master"].as_bool(false);
-        if (led != leads)
+        if (s.is_object())
         {
-            leads = led;
-            if (current_page == tab_master && !leads)
-                select_page(window, tab_state);
-            show_tab_controls(current_page);
-            RECT all = {0, 0, 10000, 10000};
-            InvalidateRect(window, &all, FALSE);
-        }
-        if (!policy_filled || (s["policy"].is_object() && sha256_hex(s["policy"].dump()) != policy_read))
-            fill_policy_fields(s["policy"]);
-        fill_architectures(s["roles"]["architectures"]);
-        fill_schemas(s["roles"]);
-        fill_pool(s["roles"]);
-        fill_models(s["albireo_models"]);
-        fill_teachers(s["roles"]);
-        const json& computer = s["roles"]["role"]["computer"];
-        if (computer.is_object() && computer.dump() != computer_read)
-        {
-            set_field("computer_name", widen(computer["name"].as_string()));
-            set_field("available", computer["available"].as_bool(true) ? L"yes" : L"no");
-            computer_read = computer.dump();
+            /*
+                The role this computer holds: a computer that stops leading its infrastructure, or that pinned
+                a master after leading none, loses or gains the page of the master between two readings, and
+                the page shown gives way when it is the one that goes.
+            */
+            const bool led = s["roles"]["role"]["master"].as_bool(false);
+            if (led != leads)
+            {
+                leads = led;
+                if (current_page == tab_master && !leads)
+                    select_page(window, tab_state);
+                show_tab_controls(current_page);
+                RECT all = {0, 0, 10000, 10000};
+                InvalidateRect(window, &all, FALSE);
+            }
+            if (!policy_filled || (s["policy"].is_object() && sha256_hex(s["policy"].dump()) != policy_read))
+                fill_policy_fields(s["policy"]);
+            fill_architectures(s["roles"]["architectures"]);
+            fill_schemas(s["roles"]);
+            fill_pool(s["roles"]);
+            fill_models(s["albireo_models"]);
+            fill_teachers(s["roles"]);
+            const json& computer = s["roles"]["role"]["computer"];
+            if (computer.is_object() && computer.dump() != computer_read)
+            {
+                set_field("computer_name", widen(computer["name"].as_string()));
+                set_field("available", computer["available"].as_bool(true) ? L"yes" : L"no");
+                computer_read = computer.dump();
+            }
         }
         const std::wstring t = tab_text(current_page, s);
         if (t != shown)
@@ -831,34 +794,23 @@ namespace
     {
         if (!models.is_array())
             return;
-        std::vector<std::wstring> teachers, installed;
-        std::vector<std::string> ids;
-        installed.push_back(L"-");
-        for (const json& m : models.elements())
-        {
-            const std::string id = m["id"].as_string();
-            const bool held = m["installed"].as_bool(false);
-            ids.push_back(id);
-            teachers.push_back(widen(id) + L"   (" + tr(held ? "installed" : "to_download") +
-                (m["served"].as_bool(false) ? L", " + tr("served") : std::wstring()) + L")");
-            if (held)
-                installed.push_back(widen(id));
-        }
+        const window_model::choice_list teachers = window_model::teacher_pick_list(models, model_language());
+        const window_model::choice_list installed = window_model::base_model_list(models);
         for (field& f : fields)
         {
             const std::string label = f.label;
             if ((label != "teacher_pick" && label != "base_model") || !f.edit)
                 continue;
-            const std::vector<std::wstring>& lines = label == "teacher_pick" ? teachers : installed;
+            const std::vector<std::string>& lines = label == "teacher_pick" ? teachers.lines : installed.lines;
             std::wstring listed;
-            for (const std::wstring& l : lines)
-                listed += l + L"\n";
+            for (const std::string& l : lines)
+                listed += widen(l) + L"\n";
             if (listed == f.filled)
                 continue;
             const std::wstring chosen = label == "base_model" ? field_text("base_model") : std::wstring();
             SendMessageW(f.edit, CB_RESETCONTENT, 0, 0);
-            for (const std::wstring& l : lines)
-                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(l.c_str()));
+            for (const std::string& l : lines)
+                SendMessageW(f.edit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(widen(l).c_str()));
             if (label == "base_model")
             {
                 // The model chosen stays chosen while it is listed, found by its whole identifier.
@@ -868,7 +820,7 @@ namespace
             }
             f.filled = listed;
         }
-        teacher_ids = ids;
+        teacher_ids = teachers.values;
     }
 
     // A teacher chosen in the list joins the teachers of the field, with a weight of one, once.
@@ -905,13 +857,6 @@ namespace
         return -1;
     }
 
-    // A reason that asks for a choice in the page, rather than one that tells of a value out of its form.
-    bool asks_a_choice(const std::string& refusal)
-    {
-        return refusal == "schema_pick" || refusal == "schema_pick_new" || refusal == "pick_student" ||
-            refusal == "pick_teacher" || refusal == "no_pending" || refusal == "pick_folder";
-    }
-
     /*
         An action of a page: what the page holds becomes the requests of the model (window_model::requests_of()),
         or the reason none is sent, which the window tells; the requests go through the elevated copy. The page asks
@@ -920,6 +865,12 @@ namespace
     */
     void on_action(const std::string& label)
     {
+        // A service that does not answer takes no request (window_model::requests_of()): no dialog opens for it.
+        if (!last_status.is_object())
+        {
+            MessageBoxW(window, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+            return;
+        }
         window_model::form f;
         if (label == "export")
         {
@@ -952,7 +903,7 @@ namespace
         if (!a.refusal.empty())
         {
             MessageBoxW(window, tr(a.refusal).c_str(), L"Albireo-Training",
-                asks_a_choice(a.refusal) ? MB_ICONINFORMATION : MB_ICONERROR);
+                window_model::asks_a_choice(a.refusal) ? MB_ICONINFORMATION : MB_ICONERROR);
             return;
         }
         if (!a.note.empty())
@@ -2286,6 +2237,11 @@ namespace
                          std::string(fields[static_cast<size_t>(LOWORD(wp) - id_field0)].label) == "teacher_pick" &&
                          !SendMessageW(reinterpret_cast<HWND>(lp), CB_GETDROPPEDSTATE, 0, 0))
                     SendMessageW(reinterpret_cast<HWND>(lp), CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+                // A schema the user chose, the new one included, stays chosen while the list moves (fill_schemas()).
+                else if (LOWORD(wp) >= id_field0 && LOWORD(wp) < id_field0 + static_cast<int>(fields.size()) &&
+                         HIWORD(wp) == CBN_SELCHANGE &&
+                         std::string(fields[static_cast<size_t>(LOWORD(wp) - id_field0)].label) == "schema")
+                    schema_picked = true;
                 else if (LOWORD(wp) >= id_pick0 && LOWORD(wp) < id_pick0 + static_cast<int>(fields.size()) &&
                          HIWORD(wp) == BN_CLICKED &&
                          fields[static_cast<size_t>(LOWORD(wp) - id_pick0)].kind == row_kind::toggle)

@@ -966,6 +966,10 @@ namespace
         settings.clip_step = step;
         // The students train on the data of their master: their answers carry no noise.
         settings.clip_noise = 0;
+        // Every round runs: the clipped rounds gain little, which the plateau rule could take for a convergence.
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
         const double opened_with = settings.clip_norm;
         const double factor = std::exp(too_high ? -step / 2 : step / 2);
         const double floor_of = opened_with / 100, ceiling_of = opened_with * 100;

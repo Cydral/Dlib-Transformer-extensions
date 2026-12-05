@@ -1,0 +1,10 @@
+# What Visual Studio and NuGet write beside the project of the window.
+/packages/
+/x64/
+/ARM64/
+/Debug/
+/Release/
+/.vs/
+/Generated Files/
+*.user
+*.aps

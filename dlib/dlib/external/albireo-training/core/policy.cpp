@@ -6,7 +6,6 @@
 #include <initializer_list>
 
 #include <algorithm>
-#include <cmath>
 
 #include "../../albireo/host/crypto.h"
 #include "schema.h"
@@ -402,15 +401,6 @@ namespace training
             e.privacy.max_epsilon = std::max(local.max_epsilon, rules.privacy.max_epsilon);
         e.privacy.delta = std::min(local.delta, rules.privacy.delta);
         return e;
-    }
-
-    int protection_level_of(double noise_floor, double max_epsilon)
-    {
-        for (int k = 0; k < protection_level_count; ++k)
-            if (std::fabs(noise_floor - protection_levels[k].noise_floor) < 1e-9 &&
-                    std::fabs(max_epsilon - protection_levels[k].max_epsilon) < 1e-9)
-                return k;
-        return -1;
     }
 
 }

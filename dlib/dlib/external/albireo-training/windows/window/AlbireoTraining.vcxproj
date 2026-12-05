@@ -1,0 +1,196 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+     License: Boost Software License   See LICENSE.txt for the full license.
+     The window of Windows of the component, in WinUI 3 (C++/WinRT), unpackaged and self-contained: the
+     folder it is built to holds the runtime of the Windows App SDK it needs. Its pages come from the
+     portable model of the component (windows/model), built here as they are in the build of CMake. -->
+<Project ToolsVersion="17.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- The folders of the NuGet packages of packages.config, which the restore writes under packages. -->
+  <PropertyGroup Label="Packages">
+    <AlbireoCppWinRT>packages\Microsoft.Windows.CppWinRT.2.0.250303.1\build\native</AlbireoCppWinRT>
+    <AlbireoSdkBuildTools>packages\Microsoft.Windows.SDK.BuildTools.10.0.26100.4188\build</AlbireoSdkBuildTools>
+    <AlbireoWindowsAppSdk>packages\Microsoft.WindowsAppSDK.1.7.260224002\build\native</AlbireoWindowsAppSdk>
+    <AlbireoWebView2>packages\Microsoft.Web.WebView2.1.0.2903.40\build\native</AlbireoWebView2>
+  </PropertyGroup>
+  <Import Project="$(AlbireoCppWinRT)\Microsoft.Windows.CppWinRT.props"
+          Condition="Exists('$(AlbireoCppWinRT)\Microsoft.Windows.CppWinRT.props')" />
+  <Import Project="$(AlbireoSdkBuildTools)\Microsoft.Windows.SDK.BuildTools.props"
+          Condition="Exists('$(AlbireoSdkBuildTools)\Microsoft.Windows.SDK.BuildTools.props')" />
+  <Import Project="$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.props"
+          Condition="Exists('$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.props')" />
+  <PropertyGroup Label="Globals">
+    <CppWinRTOptimized>true</CppWinRTOptimized>
+    <CppWinRTRootNamespaceAutoMerge>true</CppWinRTRootNamespaceAutoMerge>
+    <MinimalCoreWin>true</MinimalCoreWin>
+    <ProjectGuid>{7C3E5A19-4B2D-4F6E-9A81-2D5B6C0E8F31}</ProjectGuid>
+    <ProjectName>AlbireoTraining</ProjectName>
+    <RootNamespace>AlbireoTraining</RootNamespace>
+    <TargetName>$(RootNamespace)</TargetName>
+    <DefaultLanguage>en-US</DefaultLanguage>
+    <MinimumVisualStudioVersion>17.0</MinimumVisualStudioVersion>
+    <AppContainerApplication>false</AppContainerApplication>
+    <AppxPackage>false</AppxPackage>
+    <ApplicationType>Windows Store</ApplicationType>
+    <ApplicationTypeRevision>10.0</ApplicationTypeRevision>
+    <WindowsTargetPlatformVersion Condition="'$(WindowsTargetPlatformVersion)'==''">10.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformMinVersion>10.0.18362.0</WindowsTargetPlatformMinVersion>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <DesktopCompatible>true</DesktopCompatible>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <LinkIncremental>true</LinkIncremental>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props"
+            Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <!-- The libraries of Windows the window calls, which MinimalCoreWin leaves to the project to name. -->
+  <PropertyGroup>
+    <AlbireoLibraries>advapi32.lib;bcrypt.lib;kernel32.lib;ole32.lib;shell32.lib;user32.lib;uuid.lib</AlbireoLibraries>
+  </PropertyGroup>
+  <!-- The standard library and the runtime of C++ linked in, the universal CRT of Windows linked dynamically (the
+       hybrid CRT of the self-contained deployment): the window needs no redistributable of Visual C++. -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <PrecompiledHeaderOutputFile>$(IntDir)pch.pch</PrecompiledHeaderOutputFile>
+      <WarningLevel>Level4</WarningLevel>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalOptions>%(AdditionalOptions) /bigobj /utf-8</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>$(AlbireoLibraries);%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(UseDebugLibraries)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <IgnoreSpecificDefaultLibraries>%(IgnoreSpecificDefaultLibraries);libucrtd.lib</IgnoreSpecificDefaultLibraries>
+      <AdditionalOptions>%(AdditionalOptions) /defaultlib:ucrtd.lib</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(UseDebugLibraries)'!='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <IgnoreSpecificDefaultLibraries>%(IgnoreSpecificDefaultLibraries);libucrt.lib</IgnoreSpecificDefaultLibraries>
+      <AdditionalOptions>%(AdditionalOptions) /defaultlib:ucrt.lib</AdditionalOptions>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <Manifest Include="app.manifest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="pch.h" />
+    <ClInclude Include="App.xaml.h">
+      <DependentUpon>App.xaml</DependentUpon>
+    </ClInclude>
+    <ClInclude Include="link.h" />
+    <ClInclude Include="shell.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ApplicationDefinition Include="App.xaml" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="pch.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="App.xaml.cpp">
+      <DependentUpon>App.xaml</DependentUpon>
+    </ClCompile>
+    <ClCompile Include="link.cpp" />
+    <ClCompile Include="shell.cpp" />
+    <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
+    <ClCompile Include="..\model\texts.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\model\layout.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\model\requests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\model\sentences.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\model\lists.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\core\channel.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="AlbireoTraining.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="packages.config" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+    <Import Project="$(AlbireoWebView2)\Microsoft.Web.WebView2.targets"
+            Condition="Exists('$(AlbireoWebView2)\Microsoft.Web.WebView2.targets')" />
+    <Import Project="$(AlbireoCppWinRT)\Microsoft.Windows.CppWinRT.targets"
+            Condition="Exists('$(AlbireoCppWinRT)\Microsoft.Windows.CppWinRT.targets')" />
+    <Import Project="$(AlbireoSdkBuildTools)\Microsoft.Windows.SDK.BuildTools.targets"
+            Condition="Exists('$(AlbireoSdkBuildTools)\Microsoft.Windows.SDK.BuildTools.targets')" />
+    <Import Project="$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.targets"
+            Condition="Exists('$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.targets')" />
+  </ImportGroup>
+  <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
+    <PropertyGroup>
+      <AlbireoRestore>msbuild AlbireoTraining.sln -t:restore -p:RestorePackagesConfig=true</AlbireoRestore>
+      <ErrorText>The NuGet packages of the window are missing: restore them first ($(AlbireoRestore)).</ErrorText>
+    </PropertyGroup>
+    <ItemGroup>
+      <AlbireoPackageFile Include="$(AlbireoCppWinRT)\Microsoft.Windows.CppWinRT.props" />
+      <AlbireoPackageFile Include="$(AlbireoCppWinRT)\Microsoft.Windows.CppWinRT.targets" />
+      <AlbireoPackageFile Include="$(AlbireoSdkBuildTools)\Microsoft.Windows.SDK.BuildTools.props" />
+      <AlbireoPackageFile Include="$(AlbireoSdkBuildTools)\Microsoft.Windows.SDK.BuildTools.targets" />
+      <AlbireoPackageFile Include="$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.props" />
+      <AlbireoPackageFile Include="$(AlbireoWindowsAppSdk)\Microsoft.WindowsAppSDK.targets" />
+      <AlbireoPackageFile Include="$(AlbireoWebView2)\Microsoft.Web.WebView2.targets" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(AlbireoPackageFile.Identity)')"
+           Text="$(ErrorText) The missing file is %(AlbireoPackageFile.Identity)." />
+  </Target>
+</Project>

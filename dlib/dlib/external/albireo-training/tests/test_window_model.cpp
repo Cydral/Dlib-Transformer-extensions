@@ -23,6 +23,7 @@
 
 #include "../windows/model/icon_view.h"
 #include "../windows/model/layout.h"
+#include "../windows/model/lists.h"
 #include "../windows/model/requests.h"
 #include "../windows/model/sentences.h"
 #include "../windows/model/texts.h"
@@ -234,6 +235,61 @@ namespace
             "the languages by their codes, English for any other");
     }
 
+    void lists_of_the_rows()
+    {
+        const json models = json::parse_or_null(R"([{"id": "m-held", "installed": true, "served": true},
+            {"id": "m-far", "name": "Far", "publisher": "Org", "license": "MIT"}])");
+        const choice_list picks = teacher_pick_list(models, language::english);
+        check(picks.values == std::vector<std::string>({"m-held", "m-far"}) && picks.lines[0] == "m-held   (" +
+            text("installed", language::english) + ", " + text("served", language::english) + ")" &&
+            picks.lines[1] == "m-far   (" + text("to_download", language::english) + ")",
+            "every model of Albireo may teach, held or to download, served or not");
+        const choice_list bases = base_model_list(models);
+        check(bases.values == std::vector<std::string>({"-", "m-held"}) && bases.index_of("m-far") == -1,
+            "only a model Albireo holds is adapted, after the line for none");
+        check(architecture_list(json::parse_or_null(R"(["cygnus-s", "cygnus-m"])")).lines.size() == 2 &&
+            architecture_list(json()).lines.empty(), "the architectures the service holds, none without a list");
+        json roles = json::parse_or_null(R"({"schemas": [{"session": "s2", "schema": "legal", "version": 2},
+            {"session": "s1", "schema": "main", "default": true, "teachers": [{"model": "m-far"}, {"model": "m-x"}]}],
+            "master": {"session": "s1", "teachers": [{"model": "m-far"}, {"model": "m-x"}]}})");
+        const choice_list schemas = schema_list(roles, language::english);
+        check(schemas.values == std::vector<std::string>({"s1", "s2", ""}) &&
+            schemas.lines[2] == text("schema_new", language::english) && schemas.index_of("s2") == 1,
+            "the schemas, the default first, then the entry of a new one");
+        const choice_list teachers = teacher_list(roles, "", models, language::english);
+        check(teachers.values == std::vector<std::string>({"-1", "0", "1"}) &&
+            teachers.lines[0] == text("teacher_draw", language::english) && teachers.lines[1] == "1. Far, Org, MIT" &&
+            teachers.lines[2] == "2. m-x" && teacher_list(roles, "s2", models, language::english).lines.size() == 1,
+            "the teachers of the schema shown by their rank from 1 and their names, after the draw");
+        int level = -2;
+        const choice_list levels = protection_list(5.5, 10, language::english, level);
+        check(levels.lines.size() == 4 && level == 1 && levels.values[1] == "1", "a policy of a level shows it");
+        const choice_list own = protection_list(7, 0, language::french, level);
+        check(own.lines.size() == 5 && level == 4 && own.values[4] == "own" &&
+            own.lines[4] == say("protection_own", language::french, {{"{n}", "7,00"}, {"{e}", "-"}}),
+            "a policy of no level shows its own values after the four levels");
+        bool folders = true;
+        const json policy = json::parse_or_null(R"({"pseudonymize": false, "refused_licenses": ["a", "b"],
+            "max_file_mb": 12, "daily_transfer_mb": 128})");
+        std::map<std::string, std::string> v = policy_values(policy, folders);
+        check(!folders && !v.count("included_folders") && v["pseudonymize"] == "no" && v["local_documents"] == "yes" &&
+            v["refused_licenses"] == "a; b" && v["max_file_mb"] == "12" && v["daily_transfer_mb"] == "128",
+            "the policy fills its rows, its folders left out unless the service gives them");
+        json with_folders = policy;
+        with_folders["included_folders"] = json::parse_or_null(R"(["C:\\Docs"])");
+        with_folders["excluded_folders"] = json::array();
+        v = policy_values(with_folders, folders);
+        check(folders && v["included_folders"] == "C:\\Docs" && v["excluded_folders"].empty() &&
+            policy_values(json(), folders).empty() && !folders, "the folders when the service gives them, nothing "
+            "without a policy");
+        pool_entry e;
+        e.identity = "id-1";
+        e.state = "waiting";
+        const choice_list pool = pool_list({e}, language::english);
+        check(pool.values == std::vector<std::string>({"id-1"}) && pool.lines[0] == pool_line(e, language::english),
+            "each computer of the pool stands for its identity");
+    }
+
     void pages_of_the_windows()
     {
         const std::vector<std::string> keys = text_keys();
@@ -269,21 +325,33 @@ namespace
         size_t silent = 0;
         for (const action_spec& a : actions())
         {
-            const action_requests r = requests_of(a.label, f, json());
+            const action_requests r = requests_of(a.label, f, json::object());
             if (r.requests.size() == 0 && r.refusal.empty())
                 ++silent;
         }
-        check(silent == 0 && requests_of("no such action", f, json()).refusal.empty() &&
-            requests_of("no such action", f, json()).requests.size() == 0,
+        check(silent == 0 && requests_of("no such action", f, json::object()).refusal.empty() &&
+            requests_of("no such action", f, json::object()).requests.size() == 0,
             "every action of the pages gives requests or a reason, an unknown action neither");
+        // While the service does not answer, every action of the pages says so and sends nothing.
+        size_t told = 0;
+        for (const action_spec& a : actions())
+        {
+            const action_requests r = requests_of(a.label, f, json());
+            told += r.refusal == "no_service" && r.requests.size() == 0 ? 1 : 0;
+        }
+        check(told == actions().size() && requests_of("no such action", f, json()).refusal.empty() &&
+            requests_of("no such action", f, json()).requests.size() == 0,
+            "while the service does not answer, every action of the pages says so and sends nothing");
         // Every reason and note the requests give has its text, which the windows show.
         std::string unnamed;
-        for (const char* k : {"yes_no", "daily_quota_form", "schema_pick", "schema_pick_new", "bad_choice",
-                "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher", "no_pending", "pick_student",
-                "pick_teacher", "name_form", "fingerprint_form", "pick_folder", "assign_first"})
+        for (const char* k : {"no_service", "yes_no", "daily_quota_form", "schema_pick", "schema_pick_new",
+                "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher", "no_pending",
+                "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder", "assign_first"})
             if (!known.count(k))
                 unnamed += std::string(" ") + k;
         check(unnamed.empty(), "every reason a request gives is named by a text" + unnamed);
+        check(asks_a_choice("pick_student") && asks_a_choice("pick_folder") && !asks_a_choice("yes_no") &&
+            !asks_a_choice("bad_tasks"), "a reason asks for a choice, or tells of a value out of its form");
     }
 
     // An element of an array read through a constant reference, as the json of the component reads them.
@@ -338,7 +406,7 @@ namespace
     void policy_requests()
     {
         form f = policy_form();
-        action_requests r = requests_of("save_policy", f, json());
+        action_requests r = requests_of("save_policy", f, json::object());
         const json& p = first(r)["fields"];
         check(r.refusal.empty() && r.requests.size() == 1 && first(r)["type"].as_string() == "policy" &&
             first(r)["read"].as_string() == "abc" && p["max_file_mb"].as_int() == 4096 &&
@@ -347,24 +415,24 @@ namespace
             "a policy saved keeps its folders out unless the page read them, and bounds the size of a file");
         f.folders_known = true;
         f.protection_level = 2;
-        r = requests_of("save_policy", f, json());
+        r = requests_of("save_policy", f, json::object());
         const json& q = first(r)["fields"];
         check(q["included_folders"].size() == 2 && q["excluded_folders"].size() == 0 &&
             q["import_folder"].as_string().empty() && q["noise_floor"].as_double() == 13 &&
             q["max_epsilon"].as_double() == 4, "the folders read, and a level of protection chosen anew, go with it");
         f = policy_form();
         f.fields["pseudonymize"] = "maybe";
-        check(requests_of("save_policy", f, json()).refusal == "yes_no", "a choice mistyped saves nothing");
+        check(requests_of("save_policy", f, json::object()).refusal == "yes_no", "a choice mistyped saves nothing");
         for (const char* quota : {"-1", "12", "abc", "20000000"})
         {
             f = policy_form();
             f.fields["daily_transfer_mb"] = quota;
-            check(requests_of("save_policy", f, json()).refusal == "daily_quota_form",
+            check(requests_of("save_policy", f, json::object()).refusal == "daily_quota_form",
                 std::string("a daily quota of ") + quota + " is asked again");
         }
         f = policy_form();
         f.fields["daily_transfer_mb"] = " 64 ";
-        check(first(requests_of("save_policy", f, json()))["fields"]["daily_transfer_mb"].as_int() == 64,
+        check(first(requests_of("save_policy", f, json::object()))["fields"]["daily_transfer_mb"].as_int() == 64,
             "a daily quota of 64 MB is taken");
     }
 
@@ -575,7 +643,7 @@ namespace
         check(r.requests.size() == 64 && r.note == "assign_first" && first(r)["key"].as_string() == "k-wait",
             "the requests waiting in the schema shown are accepted 64 at a time");
         f.schema = "no such session";
-        r = requests_of("accept", f, json());
+        r = requests_of("accept", f, json::object());
         check(r.requests.size() == 0 && r.refusal == "no_pending", "no request waiting is said so");
         json first = many;
         first.erase("master");
@@ -591,51 +659,53 @@ namespace
         form f;
         f.fields["computer_name"] = "Bureau 12";
         f.fields["available"] = "no";
-        action_requests r = requests_of("save_computer", f, json());
+        action_requests r = requests_of("save_computer", f, json::object());
         check(first(r)["name"].as_string() == "Bureau 12" && !first(r)["available"].as_bool(),
             "the name of the computer and its participation go together");
         f.fields["computer_name"] = std::string("a\tb");
-        check(requests_of("save_computer", f, json()).refusal == "name_form", "a name with a tabulation is refused");
+        check(requests_of("save_computer", f, json::object()).refusal == "name_form",
+            "a name with a tabulation is refused");
         f.fields["computer_name"] = std::string(65, 'x');
-        check(requests_of("save_computer", f, json()).refusal == "name_form", "a name of 65 bytes is refused");
+        check(requests_of("save_computer", f, json::object()).refusal == "name_form",
+            "a name of 65 bytes is refused");
         f.fields["teachers"] = "m1";
         f.fields["architecture"] = "cygnus-m";
         f.fields["dialogues"] = "0";
         f.fields["tasks"] = "";
-        r = requests_of("generate", f, json());
+        r = requests_of("generate", f, json::object());
         check(first(r)["type"].as_string() == "distillation_start" &&
             first(r)["settings"]["dialogues"].as_int() == 1 &&
             first(r)["settings"]["max_answer_tokens"].as_int() == 640 &&
             !first(r)["settings"].contains("tasks"), "a generation goes with its teachers and its lengths");
         f.fields["teachers"] = "m1:inf";
-        check(requests_of("generate", f, json()).refusal == "bad_choice", "an infinite weight is refused");
+        check(requests_of("generate", f, json::object()).refusal == "bad_choice", "an infinite weight is refused");
         f.fields["teachers"] = " ; ";
-        check(requests_of("generate", f, json()).refusal == "no_teacher", "a generation needs a teacher");
+        check(requests_of("generate", f, json::object()).refusal == "no_teacher", "a generation needs a teacher");
         f.fields["teachers"] = "m1";
         f.fields["tasks"] = "poems";
-        check(requests_of("generate", f, json()).refusal == "bad_tasks", "a task the component does not know is "
-            "refused");
+        check(requests_of("generate", f, json::object()).refusal == "bad_tasks",
+            "a task the component does not know is refused");
         f.fields["tasks"] = "";
-        check(requests_of("export", f, json()).refusal == "pick_folder", "an export needs its folder");
+        check(requests_of("export", f, json::object()).refusal == "pick_folder", "an export needs its folder");
         f.folder = "D:\\exports";
         f.schema = "s2";
-        r = requests_of("export", f, json());
+        r = requests_of("export", f, json::object());
         check(first(r)["folder"].as_string() == "D:\\exports" && first(r)["session"].as_string() == "s2",
             "an export goes to its folder, for the schema chosen");
         f.fields["master_fingerprint"] = std::string(64, 'A');
-        check(first(requests_of("follow", f, json()))["fingerprint"].as_string() == std::string(64, 'a') &&
-            requests_of("follow", form(), json()).refusal == "fingerprint_form",
+        check(first(requests_of("follow", f, json::object()))["fingerprint"].as_string() == std::string(64, 'a') &&
+            requests_of("follow", form(), json::object()).refusal == "fingerprint_form",
             "a fingerprint is 64 hexadecimal digits, in small letters");
         f.fields["relay_url"] = " https://example.org/api/ ";
-        r = requests_of("save", f, json());
+        r = requests_of("save", f, json::object());
         check(first(r)["type"].as_string() == "relay" &&
             first(r)["settings"]["url"].as_string() == "https://example.org/api/", "the relay goes trimmed");
         bool plain = true;
         for (const char* a : {"stop_generation", "clear_generation", "show_key", "leave", "inventory", "lead", "join",
                  "pause", "resume", "dissolve", "purge"})
-            plain = plain && requests_of(a, form(), json()).requests.size() == 1;
-        check(plain && requests_of("nothing", form(), json()).requests.size() == 0 &&
-            requests_of("nothing", form(), json()).refusal.empty(), "each other action sends its request");
+            plain = plain && requests_of(a, form(), json::object()).requests.size() == 1;
+        check(plain && requests_of("nothing", form(), json::object()).requests.size() == 0 &&
+            requests_of("nothing", form(), json::object()).refusal.empty(), "each other action sends its request");
     }
 
     json sample_status()
@@ -738,6 +808,7 @@ int main()
         checks_of_the_updates();
         texts_of_the_windows();
         pages_of_the_windows();
+        lists_of_the_rows();
         typed_values();
         policy_requests();
         master_requests();

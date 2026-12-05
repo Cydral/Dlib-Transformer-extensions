@@ -143,7 +143,7 @@ target_compile_options(training_collect PRIVATE ${TRAINING_WARNINGS})
 # service: their texts in five languages (windows/texts.inc), the rows and actions of their pages, the sentences of
 # the pages and the requests of their actions. Portable, tested on every system, and free of any window.
 add_library(training_window_model STATIC windows/model/icon_view.cpp windows/model/texts.cpp
-   windows/model/layout.cpp windows/model/requests.cpp windows/model/sentences.cpp)
+   windows/model/layout.cpp windows/model/requests.cpp windows/model/sentences.cpp windows/model/lists.cpp)
 target_include_directories(training_window_model PUBLIC ${TRAINING_INCLUDE_DIR})
 target_compile_options(training_window_model PRIVATE ${TRAINING_WARNINGS})
 

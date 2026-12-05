@@ -240,8 +240,24 @@ namespace window_model
         return end && *end == '\0' && errno == 0 ? v : def;
     }
 
+    bool asks_a_choice(const std::string& refusal)
+    {
+        return refusal == "schema_pick" || refusal == "schema_pick_new" || refusal == "pick_student" ||
+            refusal == "pick_teacher" || refusal == "no_pending" || refusal == "pick_folder";
+    }
+
     action_requests requests_of(const std::string& action, const form& f, const json& status)
     {
+        /*
+            A service that does not answer takes no request: the elevated copy would reach no one, and a form
+            checked against no status could refuse a choice the page holds or send what the pool does not hold.
+            The action is read on an empty status to know whether it is one of the pages.
+        */
+        if (!status.is_object())
+        {
+            const action_requests known = requests_of(action, f, json::object());
+            return known.requests.size() > 0 || !known.refusal.empty() ? refused("no_service") : known;
+        }
         json q = json::object();
         if (action == "save_policy")
         {

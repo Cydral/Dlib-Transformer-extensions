@@ -45,8 +45,13 @@ namespace win
 
     inline HANDLE open_service_pipe(const wchar_t* name, DWORD access, bool impersonation = false)
     {
-        HANDLE pipe = CreateFileW(name, access, 0, nullptr, OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | (impersonation ? SECURITY_IMPERSONATION : SECURITY_IDENTIFICATION), nullptr);
+        const DWORD quality = SECURITY_SQOS_PRESENT |
+            (impersonation ? SECURITY_IMPERSONATION : SECURITY_IDENTIFICATION);
+        HANDLE pipe = CreateFileW(name, access, 0, nullptr, OPEN_EXISTING, quality, nullptr);
+        // The service makes the next instance of its pipe once a client took the last one: a client that comes in
+        // between, as the icon and the window that read it each second may, waits a moment for it, once.
+        if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeW(name, 200))
+            pipe = CreateFileW(name, access, 0, nullptr, OPEN_EXISTING, quality, nullptr);
         if (pipe == INVALID_HANDLE_VALUE)
             return pipe;
         ULONG server = 0;

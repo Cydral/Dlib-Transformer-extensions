@@ -1295,6 +1295,15 @@
                          "sessione parte da zero.",
                          "El parameters.bin de una sesi\xC3\xB3n exportada, de la misma arquitectura; "
                          "vac\xC3\xADo, la sesi\xC3\xB3n empieza de cero."}},
+    // The cards and the buttons of the window of Windows (windows/window).
+    {"group_overview", {"Overview", "Vue d'ensemble", "\xC3\x9C" "berblick", "Panoramica", "Vista general"}},
+    {"group_actions", {"Actions", "Actions", "Aktionen", "Azioni", "Acciones"}},
+    {"cancel", {"Cancel", "Annuler", "Abbrechen", "Annulla", "Cancelar"}},
+    {"elevation_failed", {"The window of the administrator could not take the request: {e}",
+                          "La fen\xC3\xAAtre de l'administrateur n'a pas pu prendre la demande : {e}",
+                          "Das Fenster des Administrators konnte die Anfrage nicht \xC3\xBC" "bernehmen: {e}",
+                          "La finestra dell'amministratore non ha potuto prendere la richiesta: {e}",
+                          "La ventana del administrador no pudo tomar la solicitud: {e}"}},
     // The labels of the pages that the sentences of the model write (windows/model/sentences.cpp).
     {"memory_available", {"Available memory", "M\xC3\xA9moire disponible", "Verf\xC3\xBCgbarer Arbeitsspeicher",
                           "Memoria disponibile", "Memoria disponible"}},

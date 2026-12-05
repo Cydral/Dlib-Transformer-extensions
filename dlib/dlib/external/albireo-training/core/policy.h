@@ -3,6 +3,7 @@
 #ifndef ALBIREO_TRAINING_CORE_POLICY_H_
 #define ALBIREO_TRAINING_CORE_POLICY_H_
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -151,8 +152,17 @@ namespace training
     };
     const int protection_level_count = 4;
     const protection_level protection_levels[protection_level_count] = {{0, 0}, {5.5, 10}, {13, 4}, {48, 1}};
-    // The level a floor and a bound make, or -1 when they are those of no level.
-    int protection_level_of(double noise_floor, double max_epsilon);
+    // The level a floor and a bound make, or -1 when they are those of no level; defined here with the internal
+    // linkage of the table it reads, so that the model of the windows finds the levels as the policy does without
+    // linking the policy.
+    static inline int protection_level_of(double noise_floor, double max_epsilon)
+    {
+        for (int k = 0; k < protection_level_count; ++k)
+            if (std::fabs(noise_floor - protection_levels[k].noise_floor) < 1e-9 &&
+                    std::fabs(max_epsilon - protection_levels[k].max_epsilon) < 1e-9)
+                return k;
+        return -1;
+    }
 
     struct effective_policy
     {
