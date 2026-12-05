@@ -1123,6 +1123,9 @@ namespace training
         bool take_evaluations(long long now);
         void refuse(const std::string& why);
         void discard(const std::string& student, const envelope& e);
+        // Counts a message of a member, its signature checked, that the master refused (max_member_faults), each
+        // signed text once in its hour, by the SHA-256 digest given.
+        void count_fault(const std::string& key_id, const std::string& digest);
         bool own_object(const std::string& object_id) const;
 
         relay& relay_;
@@ -1172,6 +1175,13 @@ namespace training
         json direction_manifest_;
         std::deque<std::string> directions_;      // the objects of the last directions published
         std::map<std::string, long long> discarded_;   // the last round whose refused objects a student had
+        // By member, the start of its hour of refused messages and the digests of their texts (max_member_faults).
+        struct fault_hour
+        {
+            long long start = 0;
+            std::set<std::string> texts;
+        };
+        std::map<std::string, fault_hour> faults_;
         bool direction_posted_ = false;           // whether the round in progress posted one
         bool rekey_ = false;                      // a member left since the key of the epoch went out
         bool cohort_all_ = true;                  // the round in progress draws every member
@@ -1546,6 +1556,13 @@ namespace training
     // between is excluded (out_of_sync).
     const size_t kept_directions = 8;
     const int max_resyncs = 3;
+    /*
+        A member whose messages, its own signature checked, the master refuses more than this within an hour sends
+        what no program of Albireo-Training sends: a message for another session or another recipient, of a type a
+        member never sends, or out of form. Its master excludes it (excluded), the refusals saying why. A replay
+        counts against no one: the relay, which holds the sealed messages of a member, could replay them.
+    */
+    const int max_member_faults = 32;
 
     // The largest objects a layout can give: a compressed delta and a summary of curvature.
     long long delta_bound(const dlib::parameter_layout& layout);

@@ -11,7 +11,8 @@
 #     relay/tests/serve.sh stop <scratch folder>
 # The relay of the tests holds the public key of an operator made for it (authority.pem and authority.pub of
 # the scratch folder, by openssl) under the name 127.0.0.1, and creates sessions without grant unless a test
-# asks for them (require_grant in overrides.json).
+# asks for them (require_grant in overrides.json). Its gate counts no request, refusal or registration of an
+# address, the tests all coming from the loopback, unless a test asks for it; it keeps its slots.
 # check compares the counters of the relay (sessions, members, totals, rows of the database) with the rows
 # they count. The server of PHP runs four workers, PHP_CLI_SERVER_WORKERS workers when it is set, so that
 # requests run at once.
@@ -86,6 +87,7 @@ return array_merge(['dsn' => 'mysql:unix_socket=$work/mysql.sock;dbname=training
         'registrations_per_address' => 1000, 'max_member_bytes' => 64 << 20, 'max_session' => 150 << 20,
         'max_member_db_bytes' => 64 << 20,
         'directory_owner_age' => 0, 'min_free_disk' => 0,
+        'gate_requests_per_minute' => 0, 'gate_failures_per_minute' => 0, 'gate_registrations_per_hour' => 0,
         'require_grant' => false, 'relay_name' => '127.0.0.1', 'loopback_without_https' => true,
         'authority_keys' => [(string)file_get_contents('$work/authority.pub')]],
     is_file(\$overrides) ? (json_decode((string)file_get_contents(\$overrides), true) ?: []) : []);

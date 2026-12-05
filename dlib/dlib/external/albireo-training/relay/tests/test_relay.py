@@ -24,7 +24,10 @@ TRAINING_GRANT_TOOL naming
 the program albireo-training-grant, a grant it issues creates a session. The relay under test runs with the configuration of serve.sh, whose share of
 a member is 64 MiB and quota of a session 150 MiB; with its scratch folder, the settings a test changes
 (rate, reserves of the disk and of the database, bound of the directory, a database out of reach) are
-checked too.
+checked too, with the gate before the database: what no program sends refused before the base, the requests, the
+refusals out of form and the registrations of one address bounded, the requests at once bounded, floods of garbage
+and of valid requests sent at once reaching the base within those bounds alone, and the messages a member leaves its
+master unread bounded.
 """
 import hashlib
 import base64
@@ -107,6 +110,12 @@ def from_other_address(token, route, extra=None, method="GET", body=None):
     raw = r.read()
     c.close()
     return r.status, json.loads(raw or b"{}")
+
+
+def fresh_minute():
+    # The counters of a minute: a check that counts them starts with at least 20 seconds of its minute left.
+    if 60 - time.time() % 60 < 20:
+        time.sleep(61 - time.time() % 60)
 
 
 def override(values):
@@ -524,6 +533,142 @@ if WORK:
         paused = last_headers.get("Retry-After", "")
         check(status == 503 and j.get("error") == "busy" and paused.isdigit() and 5 <= int(paused) <= 30,
               "a database out of reach answers busy, with the pause before a new attempt")
+        # The gate refuses before the database what no program sends: with the base out of reach, each refusal says
+        # what it is, never busy.
+        override({"dsn": "mysql:unix_socket=%s;dbname=training" % os.path.join(WORK, "absent.sock"),
+                  "max_chunk": 1000})
+        refusals = [call(space_member, "GET", "nowhere/at/all")[1].get("error"),
+                    call("not-a-token", "GET", "sessions")[1].get("error"),
+                    call(space_member, "GET", "sessions/NOT-A-SESSION/space")[1].get("error"),
+                    call(space_member, "POST", "sessions/%s/boxes/nobody" % sp, b"x", True)[1].get("error"),
+                    call(space_member, "DELETE", "sessions/%s/objects/xyz" % sp)[1].get("error"),
+                    call(space_member, "GET", "sessions/%s/objects/%s/chunks/99999999" % (sp, secrets.token_hex(16)))
+                    [1].get("error"),
+                    call(space_member, "PUT", "sessions/%s/objects/%s/chunks/0" % (sp, secrets.token_hex(16)),
+                         b"x" * 2000, True)[1].get("error"),
+                    call(None, "GET", "status", extra={"X-Training-Operator": "0" * 64})[1].get("error")]
+        check(refusals == ["route", "token", "session", "box", "object", "chunk", "too_large", "route"],
+              "the gate refuses a route, a token, a part and a body out of form before the database")
+        gate = os.path.join(WORK, "store", "gate")
+        # Requests a page of a browser sends, and refusals a program may draw (an installation the relay forgot),
+        # count against no one: nobody sharing the address of a client closes it.
+        override({"gate_failures_per_minute": 5, "gate_block_seconds": 30})
+        fresh_minute()
+        browsers = [call(space_member, "GET", "sessions", extra={"Origin": "https://example.com"})[1].get("error")
+                    for _ in range(4)]
+        browsers += [call(None, "GET", "sessions", extra={"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"})
+                     [1].get("error") for _ in range(4)]
+        forgotten = [call(secrets.token_hex(32), "GET", "sessions")[1].get("error") for _ in range(4)]
+        still = call("bad", "GET", "sessions")[1].get("error")
+        check(browsers == ["origin"] * 8 and forgotten == ["unknown"] * 4 and still == "token",
+              "requests of a page of a browser and installations the relay forgot count against no one")
+        for name in os.listdir(gate):
+            if name.startswith("c."):
+                os.remove(os.path.join(gate, name))
+        # An address past its requests out of form in a minute has them refused for a while; its valid requests go
+        # on, and another address is not touched.
+        fresh_minute()
+        bad = [call("bad", "GET", "sessions")[0] for _ in range(6)]
+        status, j = call("bad", "GET", "sessions")
+        paused = last_headers.get("Retry-After", "")
+        valid = call(space_member, "GET", "sessions/%s/space" % sp)[0]
+        other = from_other_address(space_member, "sessions/%s/space" % sp)
+        check(bad == [401] * 6 and status == 429 and j.get("error") == "refused" and paused.isdigit() and
+              1 <= int(paused) <= 30 and valid == 200 and other[0] == 403 and other[1].get("error") == "https",
+              "an address past its requests out of form has them refused for a while, its valid requests going on")
+        # The counters of the gate are files of its folder: removed, the address is free again.
+        for name in os.listdir(gate):
+            if name.startswith("c."):
+                os.remove(os.path.join(gate, name))
+        override({"gate_requests_per_minute": 5})
+        fresh_minute()
+        codes = [call(space_member, "GET", "sessions/%s/space" % sp)[0] for _ in range(7)]
+        paused = last_headers.get("Retry-After", "")
+        check(codes == [200] * 5 + [429] * 2 and paused.isdigit() and 1 <= int(paused) <= 70,
+              "the requests of one address in a minute are bounded, with the pause to the next minute")
+        for name in os.listdir(gate):
+            if name.startswith("c."):
+                os.remove(os.path.join(gate, name))
+        override({"gate_registrations_per_hour": 2})
+        registered = [call(secrets.token_hex(32), "POST", "installations")[0] for _ in range(3)]
+        check(registered == [200, 200, 429], "the registrations of one address in an hour are bounded")
+        for name in os.listdir(gate):
+            if name.startswith("c."):
+                os.remove(os.path.join(gate, name))
+        # A slot held by another request: none left for the address, the relay answers busy with a short pause.
+        override({"gate_concurrent": 1})
+        import fcntl
+        with open(os.path.join(gate, "slot.0"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            status, j = call(space_member, "GET", "sessions/%s/space" % sp)
+            paused = last_headers.get("Retry-After", "")
+            fcntl.flock(held, fcntl.LOCK_UN)
+        check(status == 503 and j.get("error") == "busy" and paused.isdigit() and 2 <= int(paused) <= 10 and
+              call(space_member, "GET", "sessions/%s/space" % sp)[0] == 200,
+              "the requests that run at once are bounded: beyond, the relay is busy for a moment")
+        # Saturation: a flood from one address, sent at once by sixteen clients, never reaches the base beyond the
+        # bounds of the gate. Tokens out of form open no connection of the base, and the address is refused once
+        # past its refusals of a minute; valid requests past the requests of a minute are refused before it.
+        def connections():
+            v = sql("SHOW GLOBAL STATUS LIKE 'Connections'")
+            return int(v.split()[1]) if v else 0
+
+        def flood(token, count, out):
+            for _ in range(count):
+                out.append(call(token, "GET", "sessions")[0])
+
+        def run_flood(token, count):
+            out = []
+            workers = [threading.Thread(target=flood, args=(token, count, out)) for _ in range(16)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            return out
+
+        for name in os.listdir(gate):
+            if name.startswith("c."):
+                os.remove(os.path.join(gate, name))
+        override({"gate_failures_per_minute": 60, "gate_block_seconds": 30})
+        fresh_minute()
+        before = connections()
+        garbage = run_flood("x" * 64, 25)
+        opened = connections() - before
+        check(len(garbage) == 400 and 61 <= garbage.count(401) <= 70 and garbage.count(429) == 400 -
+              garbage.count(401) and opened <= 1,
+              "a flood of tokens out of form opens no connection of the base, and its address is refused past its "
+              "bound (%d refusals, %d connections)" % (garbage.count(401), opened))
+        for name in os.listdir(gate):
+            if name.startswith("c."):
+                os.remove(os.path.join(gate, name))
+        override({"gate_requests_per_minute": 50})
+        fresh_minute()
+        before = connections()
+        valid = run_flood(space_member, 10)
+        opened = connections() - before
+        check(len(valid) == 160 and valid.count(200) == 50 and valid.count(429) == 110 and opened <= 51,
+              "a flood of valid requests reaches the base within the requests of a minute of its address alone "
+              "(%d connections)" % opened)
+        for name in os.listdir(gate):
+            if name.startswith("c."):
+                os.remove(os.path.join(gate, name))
+        # A member leaves its master a bounded number of messages unread, and leaves more once its master read them.
+        override({"master_box_per_member": 2})
+        status, j = call(space_owner, "GET", "sessions/%s/boxes/master?after=0" % sp)
+        last = max([m[0] for m in j.get("messages", [])] or [0])
+        if last:
+            call(space_owner, "DELETE", "sessions/%s/boxes/master?through=%d" % (sp, last))
+        box_codes = [call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"m%d" % n, True)[0]
+                     for n in range(3)]
+        status, j = call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"m9", True)
+        paused = last_headers.get("Retry-After", "")
+        read = call(space_owner, "GET", "sessions/%s/boxes/master?after=0" % sp)[1]
+        last = max([m[0] for m in read.get("messages", [])] or [0])
+        call(space_owner, "DELETE", "sessions/%s/boxes/master?through=%d" % (sp, last))
+        again = call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"m10", True)[0]
+        check(box_codes == [200, 200, 507] and status == 507 and j.get("error") == "master_box" and
+              paused == "120" and again == 200,
+              "a member leaves its master a bounded number of messages unread, more once its master read them")
     finally:
         override({})
     # The refusals for the rate counted in this minute go with it.
@@ -673,13 +818,17 @@ if WORK:
               "a relay bound to its masters creates the sessions of their infrastructures alone")
         # The installation of that check counts among those the relay holds.
         installations = call(None, "GET", "status", extra={"X-Training-Operator": operator})[1].get("installations", 0)
-        override({"max_installations": installations})
+        # Installations of earlier tests on the same relay could make room once an hour old: none does here.
+        override({"max_installations": installations, "evictable_after_seconds": 1 << 40})
+        # The relay counts its installations once a minute between registrations: the test lifts that count.
+        sql("DELETE FROM tr_meta WHERE name = 'installations'")
         status, j = call(secrets.token_hex(32), "POST", "installations")
         check(status == 507 and j.get("error") == "installations" and
               call(space_owner, "POST", "installations")[0] == 200,
               "the relay holds a bounded number of installations, the ones it holds registering again")
         lone = secrets.token_hex(32)
-        override({"max_installations": installations + 1})
+        override({"max_installations": installations + 1, "evictable_after_seconds": 1 << 40})
+        sql("DELETE FROM tr_meta WHERE name = 'installations'")
         status, j = call(lone, "POST", "installations")
         token_hash = hashlib.sha256(lone.encode()).hexdigest()
         check(status == 200 and j.get("installation") == hashlib.sha256(("installation|" + token_hash).encode())

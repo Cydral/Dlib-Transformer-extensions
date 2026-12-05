@@ -141,6 +141,9 @@ final class training_relay
             'daily_owner_transfer_bytes' => 400000000000,
             'joins_per_session_hour' => 600,
             'joins_per_address_hour' => 100,
+            // The messages of one member that wait in the box of the master, which the master has not read: a
+            // member cannot fill the box its master reads at each step; 0: no bound.
+            'master_box_per_member' => 64,
         ];
         $this->cfg = array_merge($defaults, $cfg);
         foreach (['authority_keys', 'revoked_grants', 'banned_installations', 'masters'] as $list) {
@@ -1533,6 +1536,17 @@ final class training_relay
         return $this->transaction(function () use ($me, $id, $box, $data) {
             // The position counts within the session: a member learns nothing of the others.
             $s = $this->open_session($id, true);
+            // The session locked, the messages of a member waiting for its master are counted exactly.
+            $most = (int)$this->cfg['master_box_per_member'];
+            if ($box === 'master' && $most > 0) {
+                $q = $this->db->prepare("SELECT COUNT(*) FROM tr_messages WHERE session = ? AND sender = ? "
+                    . "AND box = 'master'");
+                $q->execute([$id, $me]);
+                if ((int)$q->fetchColumn() >= $most) {
+                    throw new relay_error(507, 'master_box', 'the master has not read the messages this '
+                        . 'installation left it yet', (int)$this->cfg['full_retry_seconds']);
+                }
+            }
             $this->add_bytes($s, strlen($data), $me, true);
             $position = (int)$s['next_position'] + 1;
             $this->db->prepare('UPDATE tr_sessions SET next_position = ? WHERE id = ?')->execute([$position, $id]);
@@ -2016,6 +2030,414 @@ final class training_relay
 
 // Whether the request came over HTTPS, as the web server tells it; X-Forwarded-Proto, which any client may
 // send, counts only when the settings say that a front server of the hosting sets it itself.
+/*
+    The gate of the relay, which every request passes before the relay opens its database: the requests of one
+    address of client in a minute; the requests out of form it sends (a route, a part of a route, a token, a type
+    or a size of body that no program of Albireo-Training sends, a token of the operator that fails), past which
+    its requests out of form are refused for a while, its other requests going on; its registrations in an hour;
+    and the requests that run at once, of all the addresses together and of each. Its counters live in the folder
+    gate/ of the storage folder, under a hash of the address salted for the relay and for the day, as the rates of
+    the database: no address is written. A flood of requests of garbage or of tokens, from one address or from
+    many, opens no connection of the base; the requests at once of all the addresses stay under the connections a
+    shared base takes, and one address takes no more than its share of them, which a few addresses together may
+    still hold. A request a page of a browser sends (Origin, Sec-Fetch-*) is refused and counts against no one,
+    nor does a refusal a program of Albireo-Training may draw (an installation the relay forgot, or banned), so
+    that nobody sharing the address of a client closes it. REMOTE_ADDR names the client: behind a front server of
+    the hosting, the front gives the address of the client. A bound at 0 is off; a gate whose files cannot be
+    written lets the requests through, the bounds of the database still applying, and says so in the log of the
+    server.
+*/
+final class training_relay_gate
+{
+    // A counter: the key of the address (16 bytes), then the minute and the number of its requests, the minute
+    // and the number of its refusals, the time until which it is refused, the hour and the number of its
+    // registrations, and a word kept for later.
+    private const RECORD = 48;
+    private const SHARDS = 16;
+    private const RECORDS = 512;
+    private const PROBES = 8;
+
+    private $cfg;
+    private $dir = '';
+    private $key = '';
+    // The file of the slot this request holds, its lock released with the end of the request.
+    private static $slot = null;
+
+    public function __construct(array $cfg)
+    {
+        $this->cfg = array_merge([
+            'gate' => true,
+            'gate_requests_per_minute' => 6000,
+            'gate_failures_per_minute' => 60,
+            'gate_block_seconds' => 600,
+            'gate_registrations_per_hour' => 60,
+            'gate_concurrent' => 24,
+            'gate_concurrent_per_address' => 8,
+            'storage' => '',
+            'max_message' => 1 << 20,
+            'max_chunk' => (8 << 20) + 4096,
+            'max_batch' => 4 << 20,
+            'max_chunks' => 512,
+            'operator_token_hash' => '',
+        ], $cfg);
+        if (!$this->cfg['gate'] || $this->cfg['storage'] === '' || !is_dir($this->cfg['storage'])) {
+            return;
+        }
+        $dir = $this->cfg['storage'] . '/gate';
+        if (!is_dir($dir) && !@mkdir($dir, 0700) && !is_dir($dir)) {
+            error_log('training relay: the gate cannot make its folder; requests pass without it');
+            return;
+        }
+        $salt = $this->salt($dir);
+        if ($salt === '') {
+            error_log('training relay: the gate cannot read its salt; requests pass without it');
+            return;
+        }
+        $this->dir = $dir;
+        $this->key = substr(hash_hmac('sha256', intdiv(time(), 86400) . '|'
+            . self::address_prefix((string)($_SERVER['REMOTE_ADDR'] ?? '')), $salt, true), 0, 16);
+    }
+
+    /*
+        The salt of the gate, made once in its folder, readable by the account of the website alone: written whole
+        aside, then renamed into place, so that a request cut short leaves no salt in part; a salt out of its size
+        is made again.
+    */
+    private function salt(string $dir): string
+    {
+        $path = $dir . '/salt';
+        for ($attempt = 0; $attempt < 2; ++$attempt) {
+            $salt = @file_get_contents($path);
+            if (is_string($salt) && strlen($salt) === 32) {
+                return $salt;
+            }
+            $aside = $path . '.' . bin2hex(random_bytes(8));
+            if (@file_put_contents($aside, random_bytes(32), LOCK_EX) === 32) {
+                @chmod($aside, 0600);
+                // Two requests that make it at once each rename theirs; the last one stays, and both read it.
+                @rename($aside, $path);
+            }
+            @unlink($aside);
+        }
+        $salt = @file_get_contents($path);
+        return is_string($salt) && strlen($salt) === 32 ? $salt : '';
+    }
+
+    // An address of IPv4 whole, one of IPv6 by its first 48 bits, as the rates of the database count them.
+    public static function address_prefix(string $address): string
+    {
+        $packed = @inet_pton($address);
+        if ($packed === false) {
+            return $address;
+        }
+        if (strlen($packed) === 16 && substr($packed, 0, 12) === str_repeat("\0", 10) . "\xff\xff") {
+            $packed = substr($packed, 12);
+        }
+        return strlen($packed) === 16 ? bin2hex(substr($packed, 0, 6)) . '::/48' : inet_ntop($packed);
+    }
+
+    /*
+        Checks a request before the relay opens its database, and takes the slot it runs in; throws the refusal of
+        the relay, with the pause before a new attempt where waiting lifts it. The path is the route as the relay
+        reads it.
+    */
+    public function admit(string $method, string $path): void
+    {
+        if ($this->dir === '') {
+            return;
+        }
+        $now = time();
+        $limit = (int)$this->cfg['gate_requests_per_minute'];
+        $blocked = 0;
+        $this->update(function (array &$r) use ($now, $limit, &$blocked): ?relay_error {
+            $blocked = $r['blocked'];
+            $minute = intdiv($now, 60);
+            if ($r['minute'] !== $minute) {
+                $r['minute'] = $minute;
+                $r['requests'] = 0;
+            }
+            ++$r['requests'];
+            if ($limit > 0 && $r['requests'] > $limit) {
+                return new relay_error(429, 'rate', 'too many requests from this address: try again in a minute',
+                    60 - $now % 60 + random_int(0, 10));
+            }
+            return null;
+        });
+        try {
+            $route = $this->route($method, $path);
+            $hex64 = function ($s): bool {
+                return is_string($s) && strlen($s) === 64 && ctype_xdigit($s) && strtolower($s) === $s;
+            };
+            if ($route === 'GET status') {
+                // The counts of the operator: a relay without the hash of its token has no such route.
+                if (!$hex64((string)$this->cfg['operator_token_hash'])) {
+                    throw new relay_error(404, 'route', 'no such route');
+                }
+                if (!$hex64($_SERVER['HTTP_X_TRAINING_OPERATOR'] ?? '')) {
+                    throw new relay_error(401, 'operator', 'the token of the operator is expected');
+                }
+            } elseif (!$hex64($_SERVER['HTTP_X_TRAINING_TOKEN'] ?? '')) {
+                throw new relay_error(401, 'token', 'a token of 64 hexadecimal digits is expected');
+            }
+            $length = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
+            $bound = self::body_bound($route, $this->cfg);
+            if ($length < 0 || $length > $bound) {
+                throw new relay_error(413, 'too_large', 'the body exceeds ' . $bound . ' bytes');
+            }
+        } catch (relay_error $e) {
+            // An address past its requests out of form is told to wait, for those alone.
+            if ($blocked > $now) {
+                throw new relay_error(429, 'refused', 'this address sent too many requests out of form: try again '
+                    . 'later', $blocked - $now);
+            }
+            throw $e;
+        }
+        if ($route === 'POST installations' && (int)$this->cfg['gate_registrations_per_hour'] > 0) {
+            $most = (int)$this->cfg['gate_registrations_per_hour'];
+            $this->update(function (array &$r) use ($now, $most): ?relay_error {
+                $hour = intdiv($now, 3600);
+                if ($r['hour'] !== $hour) {
+                    $r['hour'] = $hour;
+                    $r['registrations'] = 0;
+                }
+                if ($r['registrations'] >= $most) {
+                    return new relay_error(429, 'registrations', 'too many registrations from this address: try '
+                        . 'again in an hour', 3600 - $now % 3600 + random_int(0, 60));
+                }
+                ++$r['registrations'];
+                return null;
+            });
+        }
+        $this->take_slot();
+    }
+
+    /*
+        Counts a refusal that no program of Albireo-Training draws (out_of_form()) against the address, unless a page
+        of a browser sent the request (browser_request()).
+    */
+    public function refusal(relay_error $e): void
+    {
+        if ($this->dir === '' || (int)$this->cfg['gate_failures_per_minute'] <= 0 || !self::out_of_form($e) ||
+            self::browser_request()) {
+            return;
+        }
+        $now = time();
+        $most = (int)$this->cfg['gate_failures_per_minute'];
+        $block = max(1, (int)$this->cfg['gate_block_seconds']);
+        try {
+            $this->update(function (array &$r) use ($now, $most, $block): ?relay_error {
+                $minute = intdiv($now, 60);
+                if ($r['fail_minute'] !== $minute) {
+                    $r['fail_minute'] = $minute;
+                    $r['failures'] = 0;
+                }
+                if (++$r['failures'] > $most) {
+                    $r['blocked'] = $now + $block;
+                }
+                return null;
+            });
+        } catch (Throwable $t) {
+            error_log('training relay: the gate cannot count a refusal: ' . $t->getMessage());
+        }
+    }
+
+    /*
+        Whether a refusal of the relay is one that no program of Albireo-Training draws: a request out of form. An
+        installation the relay forgot (401 unknown), or banned, and a transport out of HTTPS are no such refusal.
+    */
+    public static function out_of_form(relay_error $e): bool
+    {
+        return in_array($e->status, [400, 405, 413, 415], true)
+            || ($e->status === 401 && in_array($e->code_name, ['token', 'operator'], true))
+            || ($e->status === 404 && $e->code_name === 'route');
+    }
+
+    // Whether a page of a browser sent the request: the headers a browser adds, which a page cannot take away.
+    public static function browser_request(): bool
+    {
+        foreach (['HTTP_ORIGIN', 'HTTP_SEC_FETCH_SITE', 'HTTP_SEC_FETCH_MODE', 'HTTP_SEC_FETCH_DEST'] as $header) {
+            if (isset($_SERVER[$header])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /*
+        The route of a request as the relay matches it, with the refusals the relay gives a route it does not know
+        and the parts it reads out of form: a session, a key and an object are named by 32 hexadecimal digits, a box
+        is all, master or s.<key>, and a chunk by its index, below the bound of an object.
+    */
+    private function route(string $method, string $path): string
+    {
+        $parts = array_values(array_filter(explode('/', $path), 'strlen'));
+        $count = count($parts);
+        $route = $method . ' ' . implode('/', array_map(function ($p, $i) {
+            return $i === 0 || in_array($p, ['members', 'boxes', 'objects', 'chunks', 'space'], true) ? $p : '*';
+        }, $parts, array_keys($parts)));
+        $known = ['POST installations', 'GET status', 'POST sessions', 'GET sessions', 'GET sessions/*',
+            'GET sessions/*/space', 'DELETE sessions/*', 'POST sessions/*/members', 'DELETE sessions/*/members/*',
+            'POST sessions/*/boxes/*', 'POST sessions/*/boxes', 'GET sessions/*/boxes/*', 'DELETE sessions/*/boxes/*',
+            'PUT sessions/*/objects/*/chunks/*', 'GET sessions/*/objects/*/chunks/*', 'DELETE sessions/*/objects/*',
+            'POST sessions/*/objects'];
+        if (!in_array($route, $known, true)) {
+            throw new relay_error(404, 'route', 'no such route');
+        }
+        $hex = function (string $s): bool {
+            return strlen($s) === 32 && ctype_xdigit($s) && strtolower($s) === $s;
+        };
+        if ($count > 1 && !$hex($parts[1])) {
+            throw new relay_error(400, 'session', 'a session is named by 32 hexadecimal digits');
+        }
+        if ($count > 3 && $parts[2] === 'members' && !$hex($parts[3])) {
+            throw new relay_error(400, 'key', 'a key identifier holds 32 hexadecimal digits');
+        }
+        if ($count > 3 && $parts[2] === 'boxes' && $parts[3] !== 'all' && $parts[3] !== 'master'
+            && !(strncmp($parts[3], 's.', 2) === 0 && $hex(substr($parts[3], 2)))) {
+            throw new relay_error(400, 'box', 'a box is all, master or s.<key>');
+        }
+        if ($count > 3 && $parts[2] === 'objects' && !$hex($parts[3])) {
+            throw new relay_error(400, 'object', 'an object is named by 32 hexadecimal digits');
+        }
+        if ($count === 6 && (!ctype_digit($parts[5]) || strlen($parts[5]) > 6
+            || (int)$parts[5] >= (int)$this->cfg['max_chunks'])) {
+            throw new relay_error(400, 'chunk', 'a chunk is named by its index, below the bound of an object');
+        }
+        return $route;
+    }
+
+    // The largest body a route takes: sealed bytes for the messages and the chunks, JSON for the others.
+    public static function body_bound(string $route, array $cfg): int
+    {
+        switch ($route) {
+            case 'POST sessions/*/boxes/*':
+                return (int)$cfg['max_message'];
+            case 'POST sessions/*/boxes':
+                return (int)$cfg['max_batch'];
+            case 'PUT sessions/*/objects/*/chunks/*':
+                return (int)$cfg['max_chunk'];
+            case 'POST installations':
+            case 'POST sessions':
+            case 'POST sessions/*/members':
+            case 'POST sessions/*/objects':
+                return 1 << 20;
+        }
+        return 0;
+    }
+
+    /*
+        Takes one of the slots of the requests that run at once, among those of the address of the client, which
+        its key draws: none free answers that the relay is busy, with a short pause. A file system without locks
+        takes no slot.
+    */
+    private function take_slot(): void
+    {
+        $all = (int)$this->cfg['gate_concurrent'];
+        if ($all <= 0) {
+            return;
+        }
+        $mine = max(1, min($all, (int)$this->cfg['gate_concurrent_per_address']));
+        $first = unpack('N', substr($this->key, 0, 4))[1] % $all;
+        $start = random_int(0, $mine - 1);
+        for ($i = 0; $i < $mine; ++$i) {
+            $slot = ($first + ($start + $i) % $mine) % $all;
+            $f = @fopen($this->dir . '/slot.' . $slot, 'cb');
+            if ($f === false) {
+                error_log('training relay: the gate cannot open a slot; the request passes without one');
+                return;
+            }
+            $would = 0;
+            if (flock($f, LOCK_EX | LOCK_NB, $would)) {
+                self::$slot = $f;
+                return;
+            }
+            fclose($f);
+            if (!$would) {
+                error_log('training relay: the file system of the gate takes no lock; requests pass without slots');
+                return;
+            }
+        }
+        throw new relay_error(503, 'busy', 'the relay is busy', random_int(2, 10));
+    }
+
+    /*
+        Runs f on the counter of the address, under the lock of its file, and writes it back; throws what f
+        returns once the counter is written. The counter of another address takes its place in the file when
+        every place it may take holds a counter in use, the one least recently used giving way.
+    */
+    private function update(callable $f): void
+    {
+        $shard = ord($this->key[0]) % self::SHARDS;
+        $path = $this->dir . '/c.' . $shard;
+        $h = @fopen($path, 'c+b');
+        if ($h === false) {
+            error_log('training relay: the gate cannot open its counters; the request passes');
+            return;
+        }
+        $refusal = null;
+        try {
+            $locked = flock($h, LOCK_EX);
+            $size = self::RECORDS * self::RECORD;
+            $stat = fstat($h);
+            if ($stat !== false && $stat['size'] < $size) {
+                ftruncate($h, $size);
+            }
+            $first = unpack('N', substr($this->key, 4, 4))[1] % (self::RECORDS - self::PROBES + 1);
+            fseek($h, $first * self::RECORD);
+            $window = (string)fread($h, self::PROBES * self::RECORD);
+            $window = str_pad($window, self::PROBES * self::RECORD, "\0");
+            $now = time();
+            $at = -1;
+            $free = -1;
+            $oldest = -1;
+            $oldest_seen = PHP_INT_MAX;
+            for ($i = 0; $i < self::PROBES; ++$i) {
+                $r = self::read_record(substr($window, $i * self::RECORD, self::RECORD));
+                if ($r['key'] === $this->key) {
+                    $at = $i;
+                    break;
+                }
+                $seen = max($r['minute'] * 60, $r['fail_minute'] * 60, $r['hour'] * 3600, $r['blocked']);
+                $stale = $seen + 3600 < $now && $r['blocked'] <= $now;
+                if ($free < 0 && ($r['key'] === str_repeat("\0", 16) || $stale)) {
+                    $free = $i;
+                }
+                if ($seen < $oldest_seen) {
+                    $oldest_seen = $seen;
+                    $oldest = $i;
+                }
+            }
+            $fresh = $at < 0;
+            if ($fresh) {
+                $at = $free >= 0 ? $free : $oldest;
+            }
+            $r = $fresh ? ['key' => $this->key, 'minute' => 0, 'requests' => 0, 'fail_minute' => 0, 'failures' => 0,
+                'blocked' => 0, 'hour' => 0, 'registrations' => 0]
+                : self::read_record(substr($window, $at * self::RECORD, self::RECORD));
+            $refusal = $f($r);
+            fseek($h, ($first + $at) * self::RECORD);
+            fwrite($h, pack('a16NNNNNNNN', $r['key'], $r['minute'], $r['requests'], $r['fail_minute'],
+                $r['failures'], $r['blocked'], $r['hour'], $r['registrations'], 0));
+            fflush($h);
+            if ($locked) {
+                flock($h, LOCK_UN);
+            }
+        } finally {
+            fclose($h);
+        }
+        if ($refusal !== null) {
+            throw $refusal;
+        }
+    }
+
+    private static function read_record(string $bytes): array
+    {
+        $v = unpack('a16key/Nminute/Nrequests/Nfail_minute/Nfailures/Nblocked/Nhour/Nregistrations', $bytes);
+        $v['key'] = str_pad((string)$v['key'], 16, "\0");
+        return $v;
+    }
+}
+
 function training_relay_https(bool $trust_forwarded): bool
 {
     $https = strtolower((string)($_SERVER['HTTPS'] ?? ''));
@@ -2036,15 +2458,17 @@ function training_relay_main(array $cfg): void
     header('Referrer-Policy: no-referrer');
     header('Cross-Origin-Resource-Policy: same-origin');
     header('X-Robots-Tag: noindex, nofollow');
+    $gate = null;
     try {
+        $gate = new training_relay_gate($cfg);
         $method = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
         if (!in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true)) {
             header('Allow: GET, POST, PUT, DELETE');
             throw new relay_error(405, 'method', 'the relay takes GET, POST, PUT and DELETE');
         }
-        // The programs of Albireo-Training send no Origin: a page of a browser does, and is refused, so
-        // that no web site uses the relay through the browsers of its visitors.
-        if (isset($_SERVER['HTTP_ORIGIN'])) {
+        // The programs of Albireo-Training send no Origin nor Sec-Fetch-*: a page of a browser does, and is
+        // refused, so that no web site uses the relay through the browsers of its visitors.
+        if (training_relay_gate::browser_request()) {
             throw new relay_error(403, 'origin', 'the relay answers the programs of Albireo-Training alone');
         }
         // The loopback goes without HTTPS for the relay of the tests alone: on a hosting, a front that hands
@@ -2064,6 +2488,8 @@ function training_relay_main(array $cfg): void
             $at = strpos((string)$uri, '/index.php/');
             $path = $at === false ? '' : substr((string)$uri, $at + 10);
         }
+        // What a flood would send is refused here, before the database is reached.
+        $gate->admit($method, (string)$path);
         $relay = new training_relay($cfg);
         $out = $relay->handle($method, $path);
         if (isset($out['__binary'])) {
@@ -2076,6 +2502,9 @@ function training_relay_main(array $cfg): void
         header('Content-Type: application/json');
         echo json_encode($out, JSON_UNESCAPED_SLASHES);
     } catch (relay_error $e) {
+        if ($gate !== null) {
+            $gate->refusal($e);
+        }
         http_response_code($e->status);
         if ($e->retry_after > 0) {
             header('Retry-After: ' . $e->retry_after);

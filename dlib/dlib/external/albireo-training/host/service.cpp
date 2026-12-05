@@ -84,6 +84,7 @@ int main()
 #include <wincrypt.h>
 #include <objbase.h>
 #include <sddl.h>
+#include <shlobj.h>
 #include <userenv.h>
 #include <wtsapi32.h>
 #include <atomic>
@@ -124,6 +125,7 @@ int main()
 #include "../core/schema.h"
 #include "../core/training_host.h"
 #include "../core/workspace.h"
+#include "../windows/admin_only.h"
 #include "../windows/confine.h"
 #include "../windows/setup_lock.h"
 #include "../windows/sensors.h"
@@ -137,12 +139,21 @@ namespace
     SERVICE_STATUS_HANDLE status_handle = nullptr;
     HANDLE stop_event = nullptr;
 
+    /*
+        The data folder of the component where its installer makes it: in ProgramData as Windows names it for the
+        computer (FOLDERID_ProgramData, which the installer reads too, windows/setup.cpp), never as the environment
+        names it, which an administrator elevated shares with its unelevated programs.
+    */
     std::string data_folder()
     {
-        wchar_t raw[MAX_PATH] = {};
-        const DWORD n = GetEnvironmentVariableW(L"ProgramData", raw, MAX_PATH);
-        const std::string base = n && n < MAX_PATH ? narrow(raw) : std::string("C:\\ProgramData");
-        return join_path(base, "Albireo-Training");
+        static const GUID program_data = {0x62ab5d82, 0xfdc1, 0x4dc3, {0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97}};
+        PWSTR raw = nullptr;
+        std::string base;
+        if (SUCCEEDED(SHGetKnownFolderPath(program_data, 0, nullptr, &raw)) && raw)
+            base = narrow(raw);
+        if (raw)
+            CoTaskMemFree(raw);
+        return join_path(base.empty() ? std::string("C:\\ProgramData") : base, "Albireo-Training");
     }
 
     std::string program(const char* name)
@@ -2418,6 +2429,29 @@ namespace
                 workspace::create(folder, id);
         }
         journal_.reset(new journal(join_path(state, "training.db")));
+        // A journal of a former version came to this one (migrate_journal()): what it kept and what it could not.
+        const json& migrated = journal_->migration();
+        if (migrated["from"].as_int() != migrated["to"].as_int())
+        {
+            long long written = 0, refused = 0;
+            for (const auto& t : migrated["tables"].items())
+            {
+                written += t.second["written"].as_int();
+                refused += t.second["refused"].as_int();
+            }
+            log_info("state: the journal came from version " + std::to_string(migrated["from"].as_int()) +
+                " to version " + std::to_string(migrated["to"].as_int()) + ", " + std::to_string(written) +
+                " rows kept, " + std::to_string(refused) + " refused; export and report in " +
+                migrated["folder"].as_string());
+            for (const json& n : migrated["notes"].elements())
+                log_warning("state: " + n.as_string());
+            if (migrated["partial"].as_bool(false))
+                log_error("state: rows of the journal could not be read; what remained readable is kept, as the "
+                    "report says");
+        }
+        // The copies of the rows of a migration go once the new version ran its days (migration_copy_days).
+        if (retire_migration_copies(journal_->path(), now_unix() - migration_copy_days * 86400))
+            log_warning("state: copies of a migration of the journal could not be removed; they go later");
         ULARGE_INTEGER free_bytes = {}, total = {}, free_total = {};
         GetDiskFreeSpaceExW(widen(folder).c_str(), &free_bytes, &total, &free_total);
         const disk_budget budget = automatic_disk_budget(total.QuadPart, free_bytes.QuadPart);
@@ -2552,6 +2586,18 @@ namespace
             const purge_report r = ws_->purge(area);
             journal_->erase_documents(area);
             forget_corpus(*journal_, *pseudalis_, area);
+            // The copies a migration made of the rows outlive no purge, and the pages the purge freed go back to the
+            // disk, a failure of which leaves the purge done.
+            if (retire_migration_copies(journal_->path(), now_unix() + 1))
+                log_warning("purge: copies of a migration of the journal could not be removed; they go later");
+            try
+            {
+                journal_->compact();
+            }
+            catch (const std::exception& e)
+            {
+                log_warning(std::string("purge: the journal keeps the pages it freed (") + e.what() + ")");
+            }
             log_info("purge: area " + area + ", " + std::to_string(r.removed) + " files removed");
         };
         hs.ws = ws_.get();
@@ -2919,8 +2965,10 @@ namespace
         }
         ws_.reset();
         journal_.reset();
-        // The folder of the state, which SYSTEM and the administrators alone change, empties whole.
+        // The folder of the state, which SYSTEM and the administrators alone change, empties whole, the exports of the
+        // migrations of its journal included.
         const std::string state = join_path(folder_, "state");
+        remove_tree(join_path(state, "migration"));
         WIN32_FIND_DATAW found = {};
         HANDLE walk = FindFirstFileW(widen(join_path(state, "*")).c_str(), &found);
         if (walk != INVALID_HANDLE_VALUE)
@@ -4106,7 +4154,18 @@ namespace
         */
         if (!after_setup_ && installer_runs())
         {
-            log_info("update: an installer of the component runs; the update staged waits");
+            /*
+                A start while an installer of the component runs, which an interactive user may make, waits for its
+                end before the workspace opens, half an hour at most: the installer brings the journal of the state
+                to its version meanwhile (--migrate-state), then stops this service and starts its own.
+            */
+            log_info("update: an installer of the component runs; the service and the update staged wait for its "
+                "end");
+            const double until = now() + 1800;
+            while (!stop && now() < until && installer_runs())
+                WaitForSingleObject(stop_event, 1000);
+            if (stop)
+                return;
         }
         else if (!after_setup_)
         {
@@ -5156,9 +5215,65 @@ int wmain(int argc, wchar_t** argv)
     }
     if (mode == L"--selftest")
     {
-        training_service s;
-        std::printf("%s\n", s.selftest().dump().c_str());
-        return s.secure() ? 0 : 1;
+        // Run by hand, elevated: the data folder must be one the installation made, which SYSTEM and the
+        // administrators alone change, held while the test runs; nothing is made otherwise.
+        const HANDLE held = win::hold_admin_only_folder(data_folder());
+        if (held == INVALID_HANDLE_VALUE)
+        {
+            json refused = json::object();
+            refused["error"] = "the data folder " + data_folder() + " is not one that SYSTEM and the administrators "
+                "alone change: install the component first";
+            std::printf("%s\n", refused.dump().c_str());
+            return 1;
+        }
+        int code = 1;
+        {
+            training_service s;
+            std::printf("%s\n", s.selftest().dump().c_str());
+            code = s.secure() ? 0 : 1;
+        }
+        CloseHandle(held);
+        return code;
+    }
+    if (mode == L"--migrate-state")
+    {
+        /*
+            The installer of an update brings the journal of the state to the version of this program before the
+            service starts (migrate_journal()). It runs this program elevated, with its own environment, which its
+            account shares with its unelevated programs: the data folder comes from Windows (data_folder()), nothing
+            is made, and the data folder and its folder state must be folders that SYSTEM and the administrators alone
+            change, held from their check to the end of the migration. The report goes to the standard output on one
+            line, 0 once the journal is of this version, 1 otherwise, the former journal then left as it was.
+        */
+        const std::string folder = data_folder();
+        const std::string state = join_path(folder, "state");
+        json report = json::object();
+        int code = 1;
+        const HANDLE held_data = win::hold_admin_only_folder(folder);
+        const HANDLE held_state = held_data == INVALID_HANDLE_VALUE ? INVALID_HANDLE_VALUE :
+            win::hold_admin_only_folder(state);
+        if (held_state == INVALID_HANDLE_VALUE)
+            report["error"] = "the data folder " + folder + " or its folder state is not one that SYSTEM and the "
+                "administrators alone change";
+        else
+        {
+            try
+            {
+                report = migrate_journal(join_path(state, "training.db"));
+                code = 0;
+            }
+            catch (const std::exception& e)
+            {
+                report["error"] = std::string(e.what());
+            }
+        }
+        if (held_state != INVALID_HANDLE_VALUE)
+            CloseHandle(held_state);
+        if (held_data != INVALID_HANDLE_VALUE)
+            CloseHandle(held_data);
+        std::printf("%s\n", report.dump().c_str());
+        std::fflush(stdout);
+        return code;
     }
     wchar_t name[] = L"AlbireoTraining";
     SERVICE_TABLE_ENTRYW table[] = {{name, service_main}, {nullptr, nullptr}};

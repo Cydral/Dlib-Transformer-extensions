@@ -810,17 +810,39 @@ namespace training
         return from.size() == 32 ? from : std::string();
     }
 
-    envelope open_signed(const std::string& signed_blob, const std::string& signer_public_der)
+    std::string verified_text(const std::string& signed_blob, const std::string& signer_public_der)
     {
         std::string text, sig;
         if (!split_signed(signed_blob, text, sig))
             throw schema_error("malformed signed message");
         if (!verify(signer_public_der, text, sig))
             throw schema_error("signature not valid");
+        return text;
+    }
+
+    envelope read_signed(const std::string& text, const std::string& signer_public_der, bool* other_version)
+    {
+        if (other_version)
+        {
+            /*
+                Read loosely, before any check: a text out of form, or without the version of the protocol that every
+                program writes as an integer, is no text of another version.
+            */
+            json loose;
+            sender_role role;
+            *other_version = json::parse(text, loose, nullptr, 12, 1 << 20) && loose.is_object() &&
+                loose["v"].is_integer() && (loose["v"].as_int() != ALBIREO_TRAINING_PROTOCOL ||
+                (loose["type"].is_string() && !known_message_type(loose["type"].as_string(), role)));
+        }
         envelope e = read_envelope(parse_canonical(text, max_message_bytes, 12, 1 << 20));
         if (e.from != key_id_of(signer_public_der))
             throw schema_error("message signed by another key than its sender");
         return e;
+    }
+
+    envelope open_signed(const std::string& signed_blob, const std::string& signer_public_der)
+    {
+        return read_signed(verified_text(signed_blob, signer_public_der), signer_public_der, nullptr);
     }
 
     namespace

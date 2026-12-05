@@ -59,6 +59,47 @@ namespace training
         long long updated = 0;
     };
 
+    // The days an intent done stays in the journal: a short history of the transitions, the table kept short.
+    const long long intent_days = 30;
+
+    /*
+        The version of the tables of the journal this program writes (PRAGMA user_version of training.db); a
+        journal written before the versions counts as version 1. Version 2: the index of the intents done, the
+        pages freed by a purge given back to the disk (auto_vacuum incremental).
+    */
+    const int journal_version = 2;
+    // The migrations of the journal kept in the folder migration beside it, the last ones.
+    const int migrations_kept = 3;
+
+    /*
+        Brings the journal at path to journal_version, and returns the report of the migration: from and to, the
+        versions; for a migration, folder, the folder of the migration under migration/ beside the journal, which
+        holds export.json, every row of every table of the former journal with its columns (blobs in base64), the
+        former file (backup) and report.json; tables, for each table, the rows read, written and refused and the
+        columns dropped and added; notes, what could not be kept; partial, whether rows of a table of this version
+        could not be read, what remained readable being kept. Each row read goes to the export and at once to the
+        new file, which takes the tables of this version, by the names of their columns: a column the new tables
+        lack is dropped, a column they add takes its default, a table they lack is dropped, a row they refuse (a
+        constraint, the type of a column, a column without default) is counted, a table or a row that cannot be
+        read is said, and what remains readable is kept; any other failure to write the new file throws. It takes
+        the place of the former file in one rename, once whole: a migration cut short leaves the former file as it
+        was, and runs again. One migration of a journal runs at a time, under a lock beside it (<journal>.lock):
+        a second one throws at once. The folder of a migration whose program ended before its report goes at the
+        next call. The folder, the export, the former file and the reports are written for SYSTEM and the
+        administrators alone (mode 0600 and 0700 elsewhere). The last migrations_kept folders stay. Nothing to do
+        for a journal of this version or a missing file; a journal of a later version is refused (throws).
+    */
+    json migrate_journal(const std::string& path);
+
+    /*
+        Removes the export and the former file of the migrations of the journal at path made before the time given
+        (seconds since 1970), their reports staying: the copies of the rows of a migration outlive no purge, nor
+        the days the new version takes to prove itself (migration_copy_days). Returns the files it could not
+        remove, which a later call removes.
+    */
+    size_t retire_migration_copies(const std::string& path, long long before);
+    const long long migration_copy_days = 7;
+
     class journal
     {
         /*!
@@ -86,8 +127,13 @@ namespace training
         journal& operator=(const journal&) = delete;
 
         long long begin(const std::string& kind, const std::string& session, const json& payload);
+        // Marks an intent done; the intents done before intent_days go with it, so that the table stays short.
         void finish(long long id);
         std::vector<intent> pending();
+        // Removes the intents done before the time given (seconds since 1970); those pending stay.
+        void prune(long long before);
+        // The intents the journal holds, done or pending.
+        long long intents_held();
 
         void put(const std::string& name, const std::string& value);
         bool get(const std::string& name, std::string& value);
@@ -120,10 +166,16 @@ namespace training
 
         void transaction(const std::function<void()>& f);
 
+        // Gives the pages that purges freed back to the disk.
+        void compact();
+
         const std::string& path() const { return path_; }
+        // What migrate_journal() reported when this object opened the journal.
+        const json& migration() const { return migration_; }
 
     private:
         std::string path_;
+        json migration_;
         std::unique_ptr<dlib::database> db_;
         std::recursive_mutex m_;
     };

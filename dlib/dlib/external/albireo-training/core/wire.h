@@ -98,6 +98,19 @@ namespace training
     !*/
     envelope open_signed(const std::string& signed_blob, const std::string& signer_public_der);
 
+    /*!
+        ensures
+            - open_signed() in two steps: verified_text() checks the signature of the blob with
+              signer_public_der and gives the text it signs, throwing schema_error when the blob is
+              malformed or the signature does not verify; read_signed() reads that text as
+              open_signed() does, throwing schema_error.
+            - other_version, when given, receives whether the text names a version of the protocol
+              or a type of message that this program does not know, as an honest program of another
+              version may send: a refusal of such a text says nothing against its signer.
+    !*/
+    std::string verified_text(const std::string& signed_blob, const std::string& signer_public_der);
+    envelope read_signed(const std::string& text, const std::string& signer_public_der, bool* other_version);
+
     // Checks body against the schema of the type; throws schema_error.
     void check_body(const std::string& type, const json& body);
 

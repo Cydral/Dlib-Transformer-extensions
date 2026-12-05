@@ -37,6 +37,8 @@
 #include "../core/keys.h"
 #include "../core/policy.h"
 #include "../core/round.h"
+#include "../core/wire.h"
+#include "../common/version.h"
 #include "small_student.h"
 
 using namespace dlib;
@@ -52,6 +54,26 @@ namespace
     {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
         if (!ok) ++failures;
+    }
+
+    void put_u32(std::string& out, uint32_t v)
+    {
+        for (int shift = 24; shift >= 0; shift -= 8)
+            out += static_cast<char>((v >> shift) & 0xff);
+    }
+
+    // A message signed by signer whatever its envelope and its body, as a changed program could send it.
+    std::string raw_signed(const key_pair& signer, const json& envelope_text)
+    {
+        const std::string text = envelope_text.dump();
+        const std::string sig = signer.sign(text);
+        std::string out = "ATS1";
+        put_u32(out, static_cast<uint32_t>(text.size()));
+        out += text;
+        out += static_cast<char>((sig.size() >> 8) & 0xff);
+        out += static_cast<char>(sig.size() & 0xff);
+        out += sig;
+        return out;
     }
 
     // A small form of Cygnus: bytes, two blocks of width 32, four query heads on two, two experts.
@@ -382,6 +404,115 @@ namespace
         check(excluded && s1.stopped() && s1.end_reason() == "harmful_updates" && judge.members() == 0 &&
               judge.history().size() == 2 && !judge.finished(),
             "the excluded student stops, and the session waits for its quorum");
+
+        /*
+            A member whose program was changed sends its master messages that no program sends, signed by it: past
+            max_member_faults within an hour, its master excludes it. Messages that only claim its key, signed by
+            another, count against no one.
+        */
+        {
+            memory_relay relay4;
+            const std::string session4 = new_identifier();
+            session_settings four = settings;
+            four.min_students = 2;
+            master_engine guard(relay4, session4, seed_model.layout(), initial, four);
+            const key_pair rogue_sign = key_pair::generate(), rogue_agree = key_pair::generate();
+            const key_pair forger = key_pair::generate();
+            guard.admit(rogue_sign.public_der(), rogue_agree.public_der());
+            long long t = 7000;
+            guard.step(t);
+            long long seq = 0;
+            // Evaluations addressed to another recipient: a type members send, which their master never takes so.
+            const auto send = [&](const key_pair& signer, int count) {
+                for (int k = 0; k < count; ++k)
+                {
+                    envelope e;
+                    e.session = session4;
+                    e.type = "evaluation";
+                    e.epoch = 1;
+                    e.seq = ++seq;
+                    e.from = rogue_sign.key_id();
+                    e.to = forger.key_id();
+                    e.time = t;
+                    e.body = json::object();
+                    e.body["round"] = 0;
+                    e.body["losses"] = json::array();
+                    e.body["losses"].push_back(0.0);
+                    relay4.deposit(session4, "master", seal_for_key(sign_envelope(e, signer), guard.agree_public(),
+                        session4));
+                }
+            };
+            send(forger, 3 * max_member_faults);
+            guard.step(t);
+            const bool forged_kept = guard.members() == 1;
+            send(rogue_sign, max_member_faults);
+            guard.step(t);
+            const bool kept = guard.members() == 1;
+            // An hour later the count starts again: its bound is reached anew before the member goes.
+            t += 3601;
+            send(rogue_sign, max_member_faults);
+            guard.step(t);
+            const bool kept_later = guard.members() == 1;
+            send(rogue_sign, 1);
+            guard.step(t);
+            bool said = false;
+            for (const std::string& why : guard.refusals())
+                said = said || why.find("excluded: more than") != std::string::npos;
+            check(forged_kept && kept && kept_later && guard.members() == 0 && said,
+                "a member that sends its master messages no program sends is excluded past its bound within an "
+                "hour, and messages that only claim its key count against no one");
+            // Raw messages signed by a member: a version of the protocol or a type of another program counts
+            // against no one; a body out of its schema, or a message without a version, counts.
+            memory_relay relay5;
+            const std::string session5 = new_identifier();
+            master_engine guard5(relay5, session5, seed_model.layout(), initial, four);
+            guard5.admit(rogue_sign.public_der(), rogue_agree.public_der());
+            guard5.step(t);
+            long long seq5 = 0;
+            // same: the relay brings one text again count times.
+            const auto send_raw = [&](int count, long long protocol, const std::string& type, bool bad_body,
+                bool same) {
+                std::string text;
+                for (int k = 0; k < count; ++k)
+                {
+                    if (!same || text.empty())
+                    {
+                        json e = json::object();
+                        if (protocol >= 0)
+                            e["v"] = protocol;
+                        e["session"] = session5;
+                        e["type"] = type;
+                        e["epoch"] = 1;
+                        e["seq"] = ++seq5;
+                        e["from"] = rogue_sign.key_id();
+                        e["to"] = key_id_of(guard5.sign_public());
+                        e["time"] = t;
+                        json body = json::object();
+                        body["round"] = bad_body ? json("not a number") : json(0);
+                        body["losses"] = json::array();
+                        body["losses"].push_back(0.0);
+                        e["body"] = body;
+                        text = raw_signed(rogue_sign, e);
+                    }
+                    relay5.deposit(session5, "master", seal_for_key(text, guard5.agree_public(), session5));
+                }
+            };
+            send_raw(2 * max_member_faults, ALBIREO_TRAINING_PROTOCOL + 1, "evaluation", false, false);
+            send_raw(2 * max_member_faults, ALBIREO_TRAINING_PROTOCOL, "heartbeat", false, false);
+            guard5.step(t);
+            const bool other_kept = guard5.members() == 1;
+            send_raw(2 * max_member_faults, ALBIREO_TRAINING_PROTOCOL, "evaluation", true, true);
+            guard5.step(t);
+            const bool again_kept = guard5.members() == 1;
+            send_raw(max_member_faults / 2, -1, "evaluation", false, false);
+            guard5.step(t);
+            const bool unversioned_kept = guard5.members() == 1;
+            send_raw(max_member_faults / 2, ALBIREO_TRAINING_PROTOCOL, "evaluation", true, false);
+            guard5.step(t);
+            check(other_kept && again_kept && unversioned_kept && guard5.members() == 0,
+                "a version or a type of another program counts against no member; a body out of its schema, or a "
+                "message without a version, counts, a text the relay brings again once");
+        }
 
         // A dissolution reaches the members at once; a master silent for the length of the lease loses them.
         for (int silent = 0; silent < 2; ++silent)

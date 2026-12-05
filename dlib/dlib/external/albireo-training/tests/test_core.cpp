@@ -28,9 +28,18 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <string>
+
+#include <dlib/sqlite.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
@@ -699,6 +708,222 @@ namespace
         check(o.size() == 1 && o[0].blob == std::string("\x00\x01\x02", 3), "the outbox keeps its messages as bytes");
         j.acknowledge(o[0].id);
         check(j.outbox().empty(), "an acknowledged message leaves it");
+        // The pages a purge frees go back to the disk.
+        for (int k = 0; k < 2000; ++k)
+        {
+            document_record d;
+            d.session = "s9";
+            d.id = std::to_string(k);
+            d.entry = std::string(400, 'x');
+            d.used = true;
+            j.put_document(d);
+        }
+        j.erase_documents("s9");
+        j.compact();
+        {
+            dlib::database db(path);
+            dlib::statement st(db, "PRAGMA freelist_count");
+            st.exec();
+            check(st.move_next() && st.get_column_as_int(0) == 0,
+                "a compaction gives every page freed back to the disk");
+        }
+        // The intents done go after intent_days, those pending stay whatever their age.
+        const long long held = j.intents_held();
+        j.prune(std::time(nullptr) + 1);
+        const std::vector<intent> still = j.pending();
+        check(held == 2 && j.intents_held() == 1 && still.size() == 1 && still[0].id == first,
+            "the intents done go from the journal after their days, the pending ones stay");
+    }
+
+    // A journal as the component wrote it before the versions of its tables, with what later versions lack or add.
+    void write_former_journal(const std::string& path)
+    {
+        dlib::database db(path);
+        db.exec("CREATE TABLE intents (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, session TEXT NOT NULL,"
+            " payload TEXT NOT NULL, created INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)");
+        // A value a later version requires, left empty here.
+        db.exec("CREATE TABLE named (name TEXT PRIMARY KEY, value TEXT)");
+        // A column the later versions dropped, and none of the one they added.
+        db.exec("CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, path TEXT NOT NULL "
+            "UNIQUE, temp TEXT NOT NULL, planned INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0, legacy TEXT, "
+            "complete INTEGER NOT NULL DEFAULT 0)");
+        db.exec("CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, kind TEXT NOT NULL,"
+            " blob BLOB NOT NULL, created INTEGER NOT NULL)");
+        db.exec("CREATE TABLE documents (session TEXT NOT NULL, id TEXT NOT NULL, entry BLOB NOT NULL, used INTEGER "
+            "NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY (session, id))");
+        // A table the later versions dropped.
+        db.exec("CREATE TABLE obsolete (x INTEGER)");
+        db.exec("INSERT INTO obsolete (x) VALUES (1), (2)");
+        db.exec("INSERT INTO intents (kind, session, payload, created, done) VALUES "
+            "('subscribe', 's1', '{\"step\":2}', 1000, 0), ('purge', 's1', '{}', 900, 1), ('gone', 's1', '{}', 9, 1)");
+        // The last number the table gave stays given: the new journal gives none of the numbers of the former one.
+        db.exec("DELETE FROM intents WHERE kind = 'gone'");
+        db.exec("INSERT INTO named (name, value) VALUES ('role', 'student'), ('policy.s1', '{}'), ('broken', NULL)");
+        db.exec("INSERT INTO files (session, path, temp, planned, size, legacy, complete) VALUES "
+            "('s1', 'models/s1/state.dat', 'models/s1/state.dat.part', 100, 90, 'old', 1)");
+        {
+            dlib::statement st(db, "INSERT INTO outbox (session, kind, blob, created) "
+                "VALUES ('s1', 'unsubscribe', ?, 5)");
+            const std::string bytes("\x00\x01\xff", 3);
+            st.bind_blob(1, std::vector<char>(bytes.begin(), bytes.end()));
+            st.exec();
+        }
+        {
+            dlib::statement st(db, "INSERT INTO documents (session, id, entry, used, updated) "
+                "VALUES ('s1', 'd1', ?, 1, 7)");
+            const std::string bytes("\x10\x00\x20", 3);
+            st.bind_blob(1, std::vector<char>(bytes.begin(), bytes.end()));
+            st.exec();
+        }
+    }
+
+    int file_version(const std::string& path)
+    {
+        dlib::database db(path);
+        dlib::statement st(db, "PRAGMA user_version");
+        st.exec();
+        return st.move_next() ? st.get_column_as_int(0) : -1;
+    }
+
+    void test_journal_migration(const std::string& work)
+    {
+        const std::string state = join_path(work, "migration-state");
+        make_dirs(state);
+        const std::string path = join_path(state, "training.db");
+        write_former_journal(path);
+        json report;
+        {
+            journal j(path);
+            report = j.migration();
+            const std::vector<intent> p = j.pending();
+            std::string role, v;
+            file_entry f;
+            const std::vector<outgoing> o = j.outbox();
+            const std::vector<document_record> d = j.documents("s1");
+            const long long next = j.begin("after", "s1", json::object());
+            j.finish(next);
+            check(next == 4, "the numbers the former journal gave are given no more");
+            check(report["from"].as_int() == 1 && report["to"].as_int() == journal_version && p.size() == 1 &&
+                  p[0].payload["step"].as_int() == 2 && j.get("role", role) && role == "student" &&
+                  !j.get("broken", v) && j.find_file("models/s1/state.dat", f) && f.complete && f.size == 90 &&
+                  f.sha256.empty() && o.size() == 1 && o[0].blob == std::string("\x00\x01\xff", 3) && d.size() == 1 &&
+                  d[0].entry == std::string("\x10\x00\x20", 3) && d[0].used,
+                "a journal of a former version comes to this one with every row it can keep, blobs included");
+        }
+        const json& files = report["tables"]["files"];
+        const json& named = report["tables"]["named"];
+        bool obsolete_said = false, refusal_said = false;
+        for (const json& n : report["notes"].elements())
+        {
+            obsolete_said = obsolete_said || n.as_string().find("table obsolete: dropped, its rows kept") == 0;
+            refusal_said = refusal_said || n.as_string().find("table named: row 3 refused") == 0;
+        }
+        check(files["read"].as_int() == 1 && files["written"].as_int() == 1 && files["dropped_columns"].size() == 1 &&
+              files["dropped_columns"][0].as_string() == "legacy" && files["added_columns"].size() == 1 &&
+              files["added_columns"][0].as_string() == "sha256" && named["read"].as_int() == 3 &&
+              named["written"].as_int() == 2 && named["refused"].as_int() == 1 && obsolete_said && refusal_said &&
+              !report["partial"].as_bool(true),
+            "its report counts the rows read, written and refused, and names the columns and tables dropped or added");
+        const std::string folder = report["folder"].as_string();
+        std::string text;
+        const json exported = read_file(join_path(folder, "export.json"), text) ? json::parse_or_null(text) : json();
+        check(file_exists(report["backup"].as_string()) && file_version(report["backup"].as_string()) == 0 &&
+              exported["tables"]["obsolete"]["rows"].size() == 2 && file_exists(join_path(folder, "report.json")) &&
+              file_exists(join_path(join_path(state, "migration"), "last.json")) &&
+              file_version(path) == journal_version,
+            "the export keeps every row of the former journal, the former file stays beside it, and the new one takes "
+            "the version of this program");
+        {
+            journal again(path);
+            check(again.migration()["from"].as_int() == journal_version && !again.migration().contains("folder"),
+                "a journal of this version opens without a migration");
+        }
+        // The copies of the rows go once their days passed or a purge came; the reports stay.
+        retire_migration_copies(path, std::time(nullptr) - migration_copy_days * 86400);
+        const bool copies_kept = file_exists(join_path(folder, "export.json")) &&
+            file_exists(report["backup"].as_string());
+        retire_migration_copies(path, std::time(nullptr) + 1);
+        check(copies_kept && !file_exists(join_path(folder, "export.json")) &&
+              !file_exists(report["backup"].as_string()) && file_exists(join_path(folder, "report.json")),
+            "the export and the former file of a migration go after their days or at a purge, its report stays");
+        // A migration that cannot write its export leaves the former journal as it was, and runs again later.
+        const std::string blocked = join_path(work, "migration-blocked");
+        make_dirs(blocked);
+        const std::string former = join_path(blocked, "training.db");
+        write_former_journal(former);
+        write_text(join_path(blocked, "migration"), "x");
+        check(throws([&] { journal j(former); }) && file_version(former) == 0, "a migration cut short leaves the "
+            "former journal as it was");
+        remove_file(join_path(blocked, "migration"));
+        // A migration that fails once its folder is made leaves no copy of the rows and no new file behind it: a
+        // folder that holds a file stands where its new file would go.
+        make_dirs(join_path(former + ".new", "held"));
+        const bool failed = throws([&] { journal j(former); });
+        size_t left = 0;
+        for (const std::string& name : list_dir(join_path(blocked, "migration")))
+            left += dir_exists(join_path(join_path(blocked, "migration"), name)) ? 1 : 0;
+        check(failed && left == 0 && file_version(former) == 0 && !file_exists(former + ".new-journal"),
+            "a migration that fails takes its copies of the rows away, the former journal as it was");
+        remove_tree(former + ".new");
+        {
+            journal j(former);
+            check(j.migration()["from"].as_int() == 1 && file_version(former) == journal_version,
+                "and runs again at the next opening");
+        }
+        // A migration whose program ended before its report (stopped at the end of its wait, killed) left its copies
+        // of the rows in a folder without a report: the next opening removes it.
+        const std::string unfinished = join_path(join_path(blocked, "migration"), "20000101-000000-0123abcd");
+        make_dirs(unfinished);
+        write_text(join_path(unfinished, "export.json.part"), "{");
+        write_text(join_path(unfinished, "training.db.v1"), "x");
+        remove_file(former);
+        write_former_journal(former);
+        {
+            journal j(former);
+            check(!dir_exists(unfinished) && j.migration()["from"].as_int() == 1 &&
+                  file_version(former) == journal_version,
+                "the copies of the rows that a migration ended before its report left go at the next opening");
+        }
+#if !defined(_WIN32)
+        // Two programs never migrate one journal together: the second one stops at once, the journal as it was.
+        {
+            remove_file(former);
+            write_former_journal(former);
+            const int fd = ::open((former + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            const bool held = fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+            bool stopped = false;
+            try
+            {
+                journal j(former);
+            }
+            catch (const std::exception& e)
+            {
+                stopped = std::string(e.what()).find("another program migrates") != std::string::npos;
+            }
+            if (fd >= 0)
+                ::close(fd);
+            const bool unchanged = file_version(former) == 0;
+            journal j(former);
+            check(held && stopped && unchanged && file_version(former) == journal_version,
+                "a second migration of one journal stops at once, the journal as it was, and runs once the first ends");
+        }
+#endif
+        // The last migrations stay; a journal of a later version is refused.
+        for (int k = 0; k < migrations_kept + 1; ++k)
+        {
+            remove_file(path);
+            write_former_journal(path);
+            journal j(path);
+        }
+        size_t folders = 0;
+        for (const std::string& name : list_dir(join_path(state, "migration")))
+            folders += dir_exists(join_path(join_path(state, "migration"), name)) ? 1 : 0;
+        {
+            dlib::database db(path);
+            db.exec("PRAGMA user_version = 99");
+        }
+        check(folders == static_cast<size_t>(migrations_kept) && throws([&] { journal j(path); }),
+            "the last migrations stay, and a journal of a later version is refused");
     }
 
     void test_workspace(const std::string& work)
@@ -1185,6 +1410,7 @@ int main(int argc, char** argv)
         test_keys();
         test_wire();
         test_journal(work);
+        test_journal_migration(work);
         test_workspace(work);
         test_feed(work);
         test_identity();

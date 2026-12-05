@@ -28,6 +28,17 @@ namespace training
 
     namespace
     {
+        /*
+            The refusals an engine keeps in memory between two checkpoints: the last half of max_refusals_kept once
+            they pass it, so that a long run keeps a bounded list, as its checkpoint keeps the last ones.
+        */
+        void keep_last_refusals(std::vector<std::string>& refusals)
+        {
+            const size_t max_refusals_kept = 1024;
+            if (refusals.size() > max_refusals_kept)
+                refusals.erase(refusals.begin(), refusals.end() - max_refusals_kept / 2);
+        }
+
         // A refusal of the relay in memory for lack of room.
         class memory_full : public relay_unavailable
         {
@@ -1717,6 +1728,7 @@ namespace training
         leaving_.erase(id);
         moved_to_.erase(id);
         lowest_loss_.erase(id);
+        faults_.erase(id);
         removed_.insert(id);
         // A stage of secure aggregation waits no more for it.
         const auto ranked = secure_rank_.find(id);
@@ -2203,9 +2215,11 @@ namespace training
         {
             after_ = b.first;
             moved = true;
+            // The member whose signature a message carries, once checked: a refusal of it counts against it.
+            std::string signed_by, inner;
             try
             {
-                const std::string inner = open_for_key(b.second, agree_, session_);
+                inner = open_for_key(b.second, agree_, session_);
                 const std::string signer = signer_of(inner);
                 const auto m = members_.find(signer);
                 if (m == members_.end())
@@ -2216,7 +2230,26 @@ namespace training
                     on_subscription(inner);
                     continue;
                 }
-                const envelope e = open_signed(inner, m->second.sign_der);
+                /*
+                    The signature of the member verified, what it sent out of form counts against it: a text out of
+                    canonical form, a body out of its schema, a message signed for another sender, session or
+                    recipient. A version of the protocol or a type this program does not know does not count, as an
+                    honest program of another version sends them.
+                */
+                const std::string text = verified_text(inner, m->second.sign_der);
+                signed_by = m->first;
+                bool other_version = false;
+                envelope e;
+                try
+                {
+                    e = read_signed(text, m->second.sign_der, &other_version);
+                }
+                catch (...)
+                {
+                    if (other_version)
+                        signed_by.clear();
+                    throw;
+                }
                 if (e.session != session_ || e.to != sign_.key_id())
                     throw schema_error("message for another session or another recipient");
                 if (e.seq <= m->second.seq)
@@ -2229,6 +2262,9 @@ namespace training
                         waiting = waiting || (item.first == m->first && item.second.seq == e.seq);
                     if (!waiting)
                         discard(m->first, e);
+                    // A replay counts against no one: the relay, which holds the sealed messages of a member, could
+                    // replay them, and a member restored from an older checkpoint sends some again.
+                    signed_by.clear();
                     throw schema_error("message replayed or out of order");
                 }
                 m->second.seq = e.seq;
@@ -2261,9 +2297,31 @@ namespace training
                 refuse(ex.what());
                 if (phase_ == phase::updates || phase_ == phase::evaluations)
                     ++history_.back().refused;
+                if (!signed_by.empty())
+                    count_fault(signed_by, sha256(inner));
             }
         }
         return moved;
+    }
+
+    void master_engine::count_fault(const std::string& key_id, const std::string& digest)
+    {
+        if (!members_.count(key_id) || leaving_.count(key_id))
+            return;
+        fault_hour& f = faults_[key_id];
+        if (f.texts.empty() || now_ - f.start >= 3600)
+        {
+            f.start = now_;
+            f.texts.clear();
+        }
+        // A text counts once in its hour: the relay, which holds the sealed messages of a member, could bring it again.
+        if (!f.texts.insert(digest).second || f.texts.size() <= static_cast<size_t>(max_member_faults))
+            return;
+        refuse("member " + key_id + " excluded: more than " + std::to_string(max_member_faults) +
+            " messages refused within an hour");
+        // Excluded first: a failure keeps the count, and the next refusal excludes it again.
+        exclude(key_id, "excluded");
+        faults_.erase(key_id);
     }
 
     bool master_engine::all_heard() const
@@ -2291,6 +2349,7 @@ namespace training
 
     bool master_engine::step(long long now)
     {
+        keep_last_refusals(refusals_);
         now = clock_now(now);
         now_ = now;
         if (started_ == 0)
@@ -4265,6 +4324,7 @@ namespace training
 
     bool student_engine::step(long long now)
     {
+        keep_last_refusals(refusals_);
         now_ = clock_now(now);
         if (subscribed_at_ == 0)
             subscribed_at_ = now_;

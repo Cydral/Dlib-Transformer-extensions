@@ -78,4 +78,25 @@ return [
     'daily_owner_transfer_bytes' => 400000000000,
     'joins_per_session_hour' => 600,
     'joins_per_address_hour' => 100,
+    // The messages of one member that wait in the box of its master, unread; 0 sets no bound.
+    'master_box_per_member' => 64,
+
+    // The gate, which every request passes before the database, with its counters in the folder gate/ of the
+    // storage folder under a hash of the address of the client salted for the day: the requests of one address
+    // in a minute; its requests out of form in a minute (a route, a token or a body that no program of
+    // Albireo-Training sends), beyond which its requests out of form are refused for gate_block_seconds, its
+    // other requests going on; its registrations in an hour; the requests that run at once, of all the addresses
+    // (kept under the connections of the base: 30 on the shared offers of OVHcloud) and of each one. A request of
+    // a page of a browser, an installation the relay forgot or banned count against no address. The addresses of
+    // a network behind one router count as one: a school or a company whose computers all take part may need more
+    // requests in a minute. REMOTE_ADDR must name the client: a front server of the hosting that ends TLS gives
+    // PHP the address of the client, as the shared offers of OVHcloud do, or every client counts as one address.
+    // 0 sets no bound; 'gate' => false turns the gate off.
+    'gate' => true,
+    'gate_requests_per_minute' => 6000,
+    'gate_failures_per_minute' => 60,
+    'gate_block_seconds' => 600,
+    'gate_registrations_per_hour' => 60,
+    'gate_concurrent' => 24,
+    'gate_concurrent_per_address' => 8,
 ];

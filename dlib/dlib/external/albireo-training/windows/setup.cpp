@@ -99,6 +99,7 @@
 #include "../common/version.h"
 #include "../core/channel.h"
 #include "../core/keys.h"
+#include "admin_only.h"
 #include "admin_token.h"
 #include "confine.h"
 #include "desktop_shell.h"
@@ -1109,6 +1110,9 @@ namespace
                            "Escritura de los programas"}},
             {"step_service", {"Registering the service", "Enregistrement du service", "Der Dienst wird eingetragen",
                               "Registrazione del servizio", "Registro del servicio"}},
+            {"step_migrate", {"Bringing the local data to this version", "Mise \xC3\xA0 niveau des donn\xC3\xA9" "es "
+                              "locales", "Die lokalen Daten werden angepasst", "Aggiornamento dei dati locali",
+                              "Actualizaci\xC3\xB3n de los datos locales"}},
             {"step_wait", {"Waiting for the service to answer", "Attente de la r\xC3\xA9ponse du service",
                            "Warten auf die Antwort des Dienstes", "Attesa della risposta del servizio",
                            "Espera de la respuesta del servicio"}},
@@ -1400,6 +1404,24 @@ namespace
     }
 
     /*
+        Removes what a migration of the journal of the state that ended before its report left (its program stopped at
+        the end of its wait, or failed): its folder in migration and the new file, which hold copies of the rows of the
+        journal that the previous version, which knows no migration, would keep.
+    */
+    void remove_unfinished_migrations(const std::string& state)
+    {
+        const std::string root = join_path(state, "migration");
+        for (const std::string& name : list_dir(root))
+        {
+            const std::string folder = join_path(root, name);
+            if (dir_exists(folder) && !file_exists(join_path(folder, "report.json")))
+                remove_tree(folder);
+        }
+        for (const char* suffix : {".new", ".new-journal"})
+            remove_or_defer(join_path(state, std::string("training.db") + suffix));
+    }
+
+    /*
         Removes the folders of a member of the payload that its removal left empty, from the deepest; a folder that
         holds anything else stays, and the folder of the programs is not among them.
     */
@@ -1574,25 +1596,8 @@ namespace
         return false;
     }
 
-    /*
-        SYSTEM, the administrators and TrustedInstaller. The account that runs this program is not among them: an
-        administrator elevated shares its account with its unelevated programs, which may have made a folder, or kept a
-        handle on it, before the installation. What the installer makes belongs to the administrators whatever the
-        policy of the owners of new objects says (win::own_as_administrators()).
-    */
-    bool trusted_account(PSID sid)
-    {
-        if (!sid || !IsValidSid(sid)) return false;
-        if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) return true;
-        LPWSTR text = nullptr;
-        bool installer = false;
-        if (ConvertSidToStringSidW(sid, &text))
-        {
-            installer = std::wcscmp(text, L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") == 0;
-            LocalFree(text);
-        }
-        return installer;
-    }
+    // The accounts and the folders that SYSTEM and the administrators alone change (windows/admin_only.h).
+    using win::trusted_account;
 
     /*
         Whether another account than those of trusted_account() may rename folder (a full path), or what it
@@ -1686,68 +1691,9 @@ namespace
 
     bool claim_folder(const std::string& path, bool aside, std::string& error, std::vector<std::string>* made);
 
-    /*
-        Whether the folder of h is a folder itself, no link nor junction, owned by SYSTEM, the administrators or
-        TrustedInstaller, whose permissions give a right to write, to delete or to change them to those accounts alone,
-        or to the creator of what it will hold, which only they can make: a folder that no other account could change,
-        nor open a handle on that would keep such rights.
-    */
-    bool admin_only_handle(HANDLE h)
-    {
-        FILE_ATTRIBUTE_TAG_INFO tag = {};
-        PSID owner = nullptr;
-        PACL dacl = nullptr;
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        bool ok = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
-            (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
-                FILE_ATTRIBUTE_DIRECTORY &&
-            GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
-                &dacl, nullptr, &sd) == ERROR_SUCCESS && dacl && trusted_account(owner);
-        const ACCESS_MASK writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD |
-            FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
-        for (WORD i = 0; ok && i < dacl->AceCount; ++i)
-        {
-            void* entry = nullptr;
-            if (!GetAce(dacl, i, &entry))
-            {
-                ok = false;
-                break;
-            }
-            const ACE_HEADER* header = static_cast<const ACE_HEADER*>(entry);
-            if (header->AceType == ACCESS_DENIED_ACE_TYPE || header->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
-                    header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE ||
-                    header->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE)
-                continue;
-            const ACCESS_ALLOWED_ACE* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(entry);
-            if ((allowed->Mask & writes) == 0) continue;
-            // An entry whose layout names no account here counts as one for any account.
-            const bool plain = header->AceType == ACCESS_ALLOWED_ACE_TYPE ||
-                header->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
-            const PSID sid = plain ? reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart)) : nullptr;
-            ok = sid && (trusted_account(sid) ||
-                ((header->AceFlags & INHERIT_ONLY_ACE) && IsWellKnownSid(sid, WinCreatorOwnerSid)));
-        }
-        if (sd) LocalFree(sd);
-        return ok;
-    }
-
-    // The entry path itself, a link not followed, opened to read its attributes and its security.
-    HANDLE open_entry_itself(const std::string& path)
-    {
-        return CreateFileW(widen(path).c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ |
-            FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
-            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    }
-
-    // admin_only_handle() for the folder path, read through a handle of the entry itself.
-    bool admin_only_entry(const std::string& path)
-    {
-        const HANDLE h = open_entry_itself(path);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        const bool ok = admin_only_handle(h);
-        CloseHandle(h);
-        return ok;
-    }
+    using win::admin_only_handle;
+    using win::open_entry_itself;
+    using win::admin_only_entry;
 
     /*
         The folders of the installation held open from their check to its end, the folder itself and never a link,
@@ -1766,14 +1712,10 @@ namespace
         // Holds path, which must be a folder that SYSTEM and the administrators alone change (admin_only_handle()).
         bool hold(const std::string& path, std::string& error)
         {
-            // Reading the folder, the handle counts in the shares that Windows weighs: no other handle may then
-            // rename it or delete it.
-            const HANDLE h = CreateFileW(widen(path).c_str(), FILE_LIST_DIRECTORY | READ_CONTROL |
-                FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (h == INVALID_HANDLE_VALUE || !admin_only_handle(h))
+            // The handle counts in the shares that Windows weighs: no other handle may then rename it or delete it.
+            const HANDLE h = win::hold_admin_only_folder(path);
+            if (h == INVALID_HANDLE_VALUE)
             {
-                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
                 error = narrow(fill(tr("folder_open"), {{L"d", widen(path)}}));
                 return false;
             }
@@ -2515,6 +2457,73 @@ namespace
         manifest["version"] = ALBIREO_TRAINING_VERSION;
         manifest["files"] = files;
         write_file_atomic(manifest_path, manifest.dump());
+        /*
+            An update brings the journal of the state to the version of the new service before it starts, through that
+            service (--migrate-state, migrate_journal()): the export of the former journal, the former file and the
+            report stay in the folder migration of the state. A migration that fails leaves the former journal as it
+            was, and the previous version comes back; one whose service then does not answer gives the former journal
+            back with the previous version.
+        */
+        const std::string journal_path = join_path(join_path(data_dir(), "state"), "training.db");
+        std::string journal_backup;
+        if (!in_place.empty() && file_exists(journal_path))
+        {
+            step(720, tr("step_migrate"));
+            std::string output;
+            const int code = run_process(join_path(dir, "albireo-training-service.exe"), {"--migrate-state"}, &output,
+                600000);
+            // The report is the last line the service wrote.
+            std::string last;
+            for (size_t at = 0; at < output.size();)
+            {
+                const size_t end = std::min(output.find('\n', at), output.size());
+                std::string l = output.substr(at, end - at);
+                if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (!l.empty()) last = l;
+                at = end + 1;
+            }
+            const json migrated = json::parse_or_null(last);
+            if (code != 0 || !migrated.is_object() || migrated.contains("error"))
+            {
+                say("the local data cannot come to this version (" + (migrated["error"].as_string().empty() ?
+                    std::string("the migration did not end") : migrated["error"].as_string()) + "): the previous "
+                    "version comes back", true);
+                remove_unfinished_migrations(parent_path(journal_path));
+                restore();
+                progress.end();
+                remove_new_folders();
+                restore_recovery();
+                if (was_running) start_service();
+                return 1;
+            }
+            if (migrated["from"].as_int() != migrated["to"].as_int())
+            {
+                long long written = 0, refused = 0;
+                for (const auto& t : migrated["tables"].items())
+                {
+                    written += t.second["written"].as_int();
+                    refused += t.second["refused"].as_int();
+                }
+                // The former file the migration kept, which the previous version takes back if the new service does
+                // not answer: in a folder of a migration beside the journal, named as migrate_journal() names it.
+                const std::string backup = migrated["backup"].as_string(), stamp = file_name(parent_path(backup));
+                if (parent_path(parent_path(backup)) == join_path(parent_path(journal_path), "migration") &&
+                        !stamp.empty() && stamp.find_first_not_of("0123456789abcdef-") == std::string::npos &&
+                        file_name(backup).compare(0, 13, "training.db.v") == 0)
+                    journal_backup = backup;
+                say("the local data came from version " + std::to_string(migrated["from"].as_int()) + " to version " +
+                    std::to_string(migrated["to"].as_int()) + ": " + std::to_string(written) + " rows kept, " +
+                    std::to_string(refused) + " refused; the export and its report stay in " +
+                    migrated["folder"].as_string(), refused > 0 || !migrated["notes"].empty());
+                if (migrated["partial"].as_bool(false))
+                    say("rows of the local data could not be read: what remained readable is kept, as the report in " +
+                        migrated["folder"].as_string() + " says", true);
+                size_t said = 0;
+                for (const json& n : migrated["notes"].elements())
+                    if (said++ < 5)
+                        say("not kept: " + n.as_string(), true);
+            }
+        }
         step(730, tr("step_service"));
         const bool started = register_service(dir, !in_place.empty(), error) && start_new_service(error);
         if (!started)
@@ -2523,6 +2532,23 @@ namespace
             suspend_recovery();
             stop_service(60);
             const bool restored = restore();
+            /*
+                The journal of the previous version comes back with it, as the migration kept it; the copies of its
+                rows go then, since the previous version, which knows no migration, would keep them past its purges.
+            */
+            if (!journal_backup.empty())
+            {
+                remove_file(journal_path + "-wal");
+                remove_file(journal_path + "-shm");
+                if (!copy_file(journal_backup, journal_path))
+                    say("the journal of the previous version cannot come back: copy " + journal_backup + " to " +
+                        journal_path, true);
+                else
+                {
+                    remove_or_defer(join_path(parent_path(journal_backup), "export.json"));
+                    remove_or_defer(journal_backup);
+                }
+            }
             if (!in_place.empty())
             {
                 // The previous version comes back, its service as it was.
