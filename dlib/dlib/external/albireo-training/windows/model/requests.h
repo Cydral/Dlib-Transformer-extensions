@@ -4,15 +4,15 @@
 #define ALBIREO_TRAINING_WINDOWS_MODEL_REQUESTS_H_
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "../../../albireo/common/json.h"
 
 /*
-    What the actions of the pages of the window send to the service: the fields of a page, as typed or chosen,
-    become the requests the service reads, or the reason none is sent, which the window says in its language. The
-    window of Windows and the window of the icon build the same requests from their own controls, and nothing here
-    reads a control, a file or the service, so that every rule is tested on any system.
+    What the actions of the pages of the window send to the service: the rows of the window, as typed or chosen,
+    become the requests the service reads, or the reason none is sent, which the window says in its language.
+    Nothing here reads a control, a file or the service, so that every rule is tested on any system.
 */
 
 namespace albireo
@@ -86,10 +86,13 @@ namespace window_model
     /*!
         ensures
             - Returns the session of the pool that a page shows: the schema chosen (its session), else the current
-              session of the default schema, else the first session of a pool without one; a null value when the
-              master holds none.
+              session of the default schema, else the first session of a pool without one; a null value for the
+              entry of a new schema (new_schema) and when the master holds none.
     !*/
     const json& shown_master(const json& roles, const std::string& schema);
+
+    // The value of the entry of a new schema in the list of the schemas, which no session takes.
+    const char* const new_schema = "-";
 
     /*
         What the pages hold when one of their actions is asked: the text of each field by the name of its row, the
@@ -100,8 +103,8 @@ namespace window_model
     struct form
     {
         std::map<std::string, std::string> fields;   // UTF-8, by the name of the row
-        // The session of the schema chosen, the default one included; empty for the entry "new schema", or when
-        // nothing is chosen.
+        // The session of the schema chosen, the default one included; new_schema for the entry of a new schema, and
+        // empty when nothing is chosen, which stands for the default schema.
         std::string schema;
         pool_entry chosen;                           // the computer chosen in the pool; an empty state for none
         long long teacher_rank = -2;                 // the teacher chosen for a member, -1 for the draw, -2 none
@@ -109,6 +112,8 @@ namespace window_model
         std::string folder;                          // the folder an export goes to, empty when none was chosen
         std::string policy_read;                     // the fingerprint of the policy the page read
         bool folders_known = false;                  // the page read the folders of the policy
+        // The names of the fields that field() was asked for, which the tests compare with rows_read().
+        mutable std::set<std::string> asked;
 
         // The text of a field, empty when the page holds no such field.
         std::string field(const std::string& name) const;
@@ -118,13 +123,16 @@ namespace window_model
 
     struct action_requests
     {
-        json requests = json::array();   // what the action sends, through the elevated window
+        json requests = json::array();   // what the action sends to the service
         // The key of the text that tells why nothing is sent ("no_service", "yes_no", "daily_quota_form",
         // "schema_pick", "schema_pick_new", "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks",
         // "no_teacher", "no_pending", "pick_student", "pick_teacher", "name_form", "fingerprint_form",
-        // "pick_folder"), empty when requests holds what to send.
+        // "pick_folder", "resource_bounds", "no_update", "teacher_schema", "whole_number"), empty when requests holds
+        // what to send.
         std::string refusal;
-        std::string note;                // a key of a text to tell beside what is sent ("assign_first"), or empty
+        std::string row;                 // the row a refusal names, whose hint gives its bounds; empty for none
+        // A key of a text to tell beside what is sent ("assign_first", "inventory_asked"), or empty.
+        std::string note;
     };
 
     /*!
@@ -133,16 +141,14 @@ namespace window_model
               "save_policy", "create", "new_version", "accept", "assign", "exclude", "readmit", "assign_teacher",
               "pause", "resume", "destroy_schema", "save_computer", "generate", "stop_generation",
               "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "inventory", "save"
-              (the relay), "lead" and "follow"; status is the last answer of the service, null while the service
-              does not answer.
+              (the relay, whose grant is sent only when one is typed), "remove_grant", "lead", "follow", "enable",
+              "disable", "selftest", "save_resources", "check_updates", "apply_update" and "download_update";
+              status is the last answer of the service, null while the service does not answer.
             - An action that does not apply to what the page holds returns no request and the key of the reason;
               an unknown action returns neither.
             - While the service does not answer, every action of the pages returns "no_service" alone.
     !*/
     action_requests requests_of(const std::string& action, const form& f, const json& status);
-
-    // Whether a reason of requests_of() asks for a choice in the page, rather than telling of a value out of its form.
-    bool asks_a_choice(const std::string& refusal);
 }
 }
 }

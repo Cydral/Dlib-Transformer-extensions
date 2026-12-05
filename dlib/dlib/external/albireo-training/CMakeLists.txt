@@ -12,12 +12,13 @@
 #   build-training/bin/test_resume
 #   build-training/bin/test_checkpoint
 #   build-training/bin/test_window_model
+#   build-training/bin/test_window_bounds
 #   build-training/bin/test_compute build-training/bin/albireo-training-worker <scratch folder>
 #
 # The core (core/) depends on no library of the system and is tested alone under Linux; the
 # service and the programs of the computers use it as it is.
 
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 project(albireo_training VERSION 0.2.0 LANGUAGES C CXX)
 
 # The version of project() and the one of common/version.h must agree.
@@ -139,17 +140,19 @@ add_library(training_collect STATIC core/corpus.cpp core/distillation.cpp)
 target_link_libraries(training_collect PUBLIC training_core dlib::dlib)
 target_compile_options(training_collect PRIVATE ${TRAINING_WARNINGS})
 
-# What the windows of the component and the icon of the zone of notification show and send, from the answers of the
-# service: their texts in five languages (windows/texts.inc), the rows and actions of their pages, the sentences of
-# the pages and the requests of their actions. Portable, tested on every system, and free of any window.
+# What the window of the component and the icon of the zone of notification show and send, from the answers of the
+# service: their texts in five languages (windows/texts.inc), the sections, pages, cards, rows and actions of the
+# window, the JSON of its layout and of its state that its page script renders, and the requests of its actions.
+# Portable, tested on every system, and free of any window.
 add_library(training_window_model STATIC windows/model/icon_view.cpp windows/model/texts.cpp
-   windows/model/layout.cpp windows/model/requests.cpp windows/model/sentences.cpp windows/model/lists.cpp)
+   windows/model/layout.cpp windows/model/requests.cpp windows/model/sentences.cpp windows/model/lists.cpp
+   windows/model/view.cpp)
 target_include_directories(training_window_model PUBLIC ${TRAINING_INCLUDE_DIR})
 target_compile_options(training_window_model PRIVATE ${TRAINING_WARNINGS})
 
-# The programs: the collector and the worker on every system, the service, the icon and the
-# installer on Windows, whose payload is a ZIP of the four programs, and of the window of WinUI 3 when it was built,
-# held as a resource.
+# The programs: the collector and the worker on every system, the service, the icon with its window and the installer
+# on Windows, whose payload is a ZIP of the four programs, the loader of WebView2 and the page of the window, held as
+# a resource.
 add_library(training_programs STATIC core/channel.cpp core/collector.cpp core/probe.cpp core/feed.cpp)
 target_link_libraries(training_programs PUBLIC training_collect)
 
@@ -255,31 +258,53 @@ if (WIN32)
       target_sources(albireo-training-${program} PRIVATE ${CMAKE_BINARY_DIR}/payload/${program}.rc)
    endforeach()
    configure_file(windows/tray.rc.in ${CMAKE_BINARY_DIR}/payload/tray.rc @ONLY)
-   # The window draws itself with the layer of interface that Albireo and Pseudalis share (scaling to the
-   # resolution of the monitor, fonts, controls, images of the resources); windows/ui_language.cpp gives that
-   # layer the language of this window, its table of texts being its own.
-   add_executable(albireo-training WIN32 windows/tray.cpp windows/ui_language.cpp
-      ${TRAINING_ALBIREO_DIR}/windows/ui.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
-   target_link_libraries(albireo-training PRIVATE training_programs training_window_model comctl32 windowscodecs
-      ole32 oleaut32 shell32 comdlg32 uuid advapi32)
+   # The icon, its agent and the window of the component, which hosts its page (windows/web) in WebView2: the header
+   # of its SDK, and its loader beside the program (cmake/webview2.cmake).
+   include(cmake/webview2.cmake)
+   add_executable(albireo-training WIN32 windows/tray.cpp windows/window_host.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
+   target_include_directories(albireo-training PRIVATE ${TRAINING_WEBVIEW2_INCLUDE})
+   target_compile_definitions(albireo-training PRIVATE ALBIREO_TRAINING_WEBVIEW2_TARGET="${TRAINING_WEBVIEW2_TARGET}")
+   target_link_libraries(albireo-training PRIVATE training_programs training_window_model ole32 oleaut32 shell32 uuid
+      advapi32 gdi32 dwmapi)
    target_compile_options(albireo-training PRIVATE ${TRAINING_WARNINGS})
+   if (MINGW)
+      # The header of WebView2 carries pragmas of MSVC alone.
+      target_compile_options(albireo-training PRIVATE -Wno-unknown-pragmas)
+   endif()
+   add_custom_command(TARGET albireo-training POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${TRAINING_WEBVIEW2_LOADER} $<TARGET_FILE_DIR:albireo-training>
+      VERBATIM)
+   # The page of the window beside the programs, copied again whole when one of its files changes, comes or goes: the
+   # list of its files, written only when it changes, is an input of the copy.
+   file(GLOB_RECURSE TRAINING_WEB_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/windows/web/*)
+   string(REPLACE ";" "\n" TRAINING_WEB_LIST "${TRAINING_WEB_FILES}")
+   file(WRITE ${CMAKE_BINARY_DIR}/payload/web-files.new "${TRAINING_WEB_LIST}\n")
+   configure_file(${CMAKE_BINARY_DIR}/payload/web-files.new ${CMAKE_BINARY_DIR}/payload/web-files.txt COPYONLY)
+   add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/payload/web.stamp
+      COMMAND ${CMAKE_COMMAND} -E rm -rf $<TARGET_FILE_DIR:albireo-training>/web
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/windows/web
+         $<TARGET_FILE_DIR:albireo-training>/web
+      COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/payload/web.stamp
+      DEPENDS ${TRAINING_WEB_FILES} ${CMAKE_BINARY_DIR}/payload/web-files.txt
+      VERBATIM)
+   add_custom_target(training-web ALL DEPENDS ${CMAKE_BINARY_DIR}/payload/web.stamp)
    if (MINGW)
       target_link_options(albireo-training-service PRIVATE -municode)
       target_link_options(albireo-training PRIVATE -municode)
    endif()
-   # The payload (windows/payload.cmake): the four programs, their licenses, and the window of WinUI 3 with its runtime
-   # when it was built in bin/window beforehand (README.md). It is made again at every build, since the build of the
-   # window is not one of this project, and written only when it changed.
+   # The payload (windows/payload.cmake): the four programs, the loader of WebView2, the page of the window and their
+   # licenses, checked at every build and written only when its content changed.
    set(TRAINING_PAYLOAD ${CMAKE_BINARY_DIR}/payload/training-payload.zip)
    add_custom_target(training-payload
       COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE_DIR:albireo-training-service> -DPAYLOAD=${TRAINING_PAYLOAD}
-         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR} -DDLIB=${TRAINING_DLIB_DIR}
+         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR} -DDLIB=${TRAINING_DLIB_DIR} -DWEBVIEW2=${TRAINING_WEBVIEW2_DIR}
+         -DWEBVIEW2_LOADER_SHA256=${TRAINING_WEBVIEW2_LOADER_SHA256}
          -P ${CMAKE_CURRENT_SOURCE_DIR}/windows/payload.cmake
       BYPRODUCTS ${TRAINING_PAYLOAD}
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/windows/payload.cmake
       VERBATIM)
    add_dependencies(training-payload albireo-training-service albireo-training-collector albireo-training-worker
-      albireo-training)
+      albireo-training training-web)
    configure_file(windows/setup.rc.in ${CMAKE_BINARY_DIR}/payload/setup.rc @ONLY)
    set_source_files_properties(${CMAKE_BINARY_DIR}/payload/setup.rc PROPERTIES OBJECT_DEPENDS ${TRAINING_PAYLOAD})
    # The wizard of the installer draws itself with the same layer of interface as the window.
@@ -299,14 +324,16 @@ if (WIN32)
          target_link_options(${t} PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0x800)
       endforeach()
    elseif (MINGW)
-      # The installer runs elevated from any folder, a folder of downloads for instance. MinGW has no
-      # /DEPENDENTLOADFLAG: the libraries it imports that Windows does not load from System32 by itself
-      # are delay-loaded instead, at their first call, once SetDefaultDllDirectories() limits the search
-      # to System32. The delay-import libraries are made from the import libraries of the toolchain.
+      # The installer runs elevated from any folder, a folder of downloads for instance, and the program of
+      # the window may be started elevated from one too; the service, the worker and the collector run from the
+      # folder of the programs. MinGW has no /DEPENDENTLOADFLAG: the libraries they import that Windows does not
+      # load from System32 by itself are delay-loaded instead, at their first call, once SetDefaultDllDirectories()
+      # limits the search to System32. The delay-import libraries are made from the import libraries of the
+      # toolchain.
       set(delay_dir ${CMAKE_BINARY_DIR}/delay-import)
       file(MAKE_DIRECTORY ${delay_dir})
       set(delay_libraries)
-      foreach (lib fwpuclnt userenv wtsapi32 bcrypt pdh crypt32)
+      foreach (lib fwpuclnt userenv wtsapi32 bcrypt pdh crypt32 dwmapi winhttp)
          find_library(TRAINING_IMPORT_${lib} ${lib})
          if (NOT TRAINING_IMPORT_${lib} OR NOT CMAKE_DLLTOOL OR NOT CMAKE_NM)
             message(FATAL_ERROR "The delay-import library of ${lib} needs the import library, nm and dlltool of MinGW")
@@ -324,9 +351,12 @@ if (WIN32)
          list(APPEND delay_libraries ${delay_dir}/lib${lib}.a)
       endforeach()
       add_custom_target(training-delay-import DEPENDS ${delay_libraries})
-      add_dependencies(albireo-training-setup training-delay-import)
-      target_link_directories(albireo-training-setup BEFORE PRIVATE ${delay_dir})
-      set_property(TARGET albireo-training-setup APPEND PROPERTY LINK_DEPENDS ${delay_libraries})
+      foreach (t albireo-training-setup albireo-training albireo-training-service albireo-training-worker
+            albireo-training-collector)
+         add_dependencies(${t} training-delay-import)
+         target_link_directories(${t} BEFORE PRIVATE ${delay_dir})
+         set_property(TARGET ${t} APPEND PROPERTY LINK_DEPENDS ${delay_libraries})
+      endforeach()
    endif()
 endif()
 
@@ -393,6 +423,10 @@ if (ALBIREO_TRAINING_TESTS)
    add_executable(test_window_model tests/test_window_model.cpp)
    target_link_libraries(test_window_model PRIVATE training_window_model)
    target_compile_options(test_window_model PRIVATE ${TRAINING_WARNINGS})
+   # The guides of the page of the window against the validators of the service.
+   add_executable(test_window_bounds tests/test_window_bounds.cpp)
+   target_link_libraries(test_window_bounds PRIVATE training_window_model training_net)
+   target_compile_options(test_window_bounds PRIVATE ${TRAINING_WARNINGS})
    add_executable(test_collect tests/test_collect.cpp)
    target_link_libraries(test_collect PRIVATE training_programs)
    add_dependencies(test_collect albireo-training-collector)

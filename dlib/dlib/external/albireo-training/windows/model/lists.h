@@ -7,15 +7,13 @@
 #include <string>
 #include <vector>
 #include "../../../albireo/common/json.h"
-#include "requests.h"
 #include "texts.h"
 
 /*
     What the rows of the pages hold from the status of the service: the lines of the lists the service fills (the
-    architectures, the schemas of the pool, the computers of the pool, the teachers of a schema, the models of
-    Albireo, the levels of protection) with the value each line stands for, and the values of the rows of the
-    policy. The window of the icon and the window of Windows fill their rows from them; nothing here reads a
-    control, a file or the service.
+    architectures, the schemas of the pool, the teachers of a schema, the models of Albireo, the levels of
+    protection) with the value each line stands for, and the values of the rows of the policy, which the state of
+    the window gives its page (view.h); nothing here reads a control, a file or the service.
 */
 
 namespace albireo
@@ -39,11 +37,8 @@ namespace window_model
     choice_list architecture_list(const json& architectures);
 
     // The schemas of the pool, the default one first (schema_line()), each standing for its session, then the
-    // entry of a new schema, which stands for an empty value.
+    // entry of a new schema, which stands for new_schema (requests.h).
     choice_list schema_list(const json& roles, language l);
-
-    // The computers of the pool in their order (pool_of(), pool_line()), each standing for its identity.
-    choice_list pool_list(const std::vector<pool_entry>& pool, language l);
 
     // The teachers of the schema shown, for the assignment of a member: the draw first, standing for "-1", then each
     // teacher by its rank from 1 and its name in the catalog of Albireo, standing for its rank from 0.

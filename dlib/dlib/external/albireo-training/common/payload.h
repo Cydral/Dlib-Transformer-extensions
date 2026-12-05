@@ -8,8 +8,8 @@
 /*
     The names of the files the installer carries in its payload and lists in training-files.json, which its
     uninstallation removes: paths relative to the folder of the programs, their parts separated by "/", since
-    the window of WinUI 3 brings its runtime in subfolders (window/, window/<language>/). Portable, so that the
-    rule is tested on every system.
+    the page of the window and the licenses travel in subfolders (web/, web/css/, licenses/). Portable, so that
+    the rule is tested on every system.
 */
 
 namespace albireo

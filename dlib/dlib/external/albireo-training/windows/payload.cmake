@@ -1,114 +1,86 @@
 # Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
-# The payload of the installer: a ZIP of the four programs of the component and, when the window of WinUI 3 was built
-# beside them (BIN/window/AlbireoTraining.exe, README.md), of the folder of that window with the runtime of the
-# Windows App SDK it carries, under window/. Every file the programs load at their start travels with them, so that
-# the installed folder runs on a computer that holds nothing else of the component. The licenses of the component and
-# of the libraries its programs hold go with them under licenses/, as their terms ask: Mbed TLS (Apache 2.0) and
-# cpp-httplib (MIT) ask for their text beside the programs, dlib (Boost) and SQLite (public domain) are named as well,
-# and the Windows App SDK and WebView2 join them when the window travels, their texts read from the NuGet packages of
-# the window (windows/window/packages).
+# The payload of the installer: a ZIP of the four programs of the component, of the loader of WebView2 that the window
+# of the component loads beside them, and of the page of that window (web/). Every file the programs load at their
+# start travels with them, so that the installed folder runs on a computer that holds nothing else of the component,
+# the runtime of WebView2 that Windows carries aside. The licenses of the component and of the libraries its programs
+# hold go with them under licenses/, as their terms ask: Mbed TLS (Apache 2.0), cpp-httplib (MIT) and the SDK of
+# WebView2 (BSD) ask for their text beside the programs, dlib (Boost) and SQLite (public domain) are named as well.
 #
 #    cmake -DBIN=<folder of the programs> -DPAYLOAD=<ZIP to write> -DSOURCE=<folder of the component>
-#          -DDLIB=<folder of dlib> -P windows/payload.cmake
+#          -DDLIB=<folder of dlib> -DWEBVIEW2=<folder of the verified files of the SDK of WebView2>
+#          -DWEBVIEW2_LOADER_SHA256=<SHA-256 of its loader> -P windows/payload.cmake
 #
 # The members follow the rule of common/payload.h, which the installer applies again: parts of letters, digits, ".",
 # "_" and "-", separated by "/", neither starting nor ending with a dot, no device name of Windows, 200 characters at
-# most. What a debugger or the linker writes beside a program stays out, and so does what the window writes when it
-# runs from that folder (a folder of data of WebView2). The ZIP is made again only when the names or the SHA-256 of its
-# members changed (PAYLOAD.content), the times of the files aside, so that the installer is linked again only when
-# the content of its payload changed.
+# most. The ZIP is made again only when the names or the SHA-256 of its members changed (PAYLOAD.content), the times
+# of the files aside, so that the installer is linked again only when the content of its payload changed.
 
 cmake_minimum_required(VERSION 3.16)
 
-foreach (v BIN PAYLOAD SOURCE DLIB)
+foreach (v BIN PAYLOAD SOURCE DLIB WEBVIEW2 WEBVIEW2_LOADER_SHA256)
    if (NOT DEFINED ${v} OR "${${v}}" STREQUAL "")
       message(FATAL_ERROR "payload.cmake needs -D${v}=...")
    endif()
 endforeach()
 
 set(members albireo-training-service.exe albireo-training-collector.exe albireo-training-worker.exe
-   albireo-training.exe)
+   albireo-training.exe WebView2Loader.dll)
 foreach (program ${members})
    if (NOT EXISTS "${BIN}/${program}")
       message(FATAL_ERROR "the payload needs ${BIN}/${program}")
    endif()
 endforeach()
 
-if (EXISTS "${BIN}/window/AlbireoTraining.exe")
-   file(GLOB_RECURSE window_files LIST_DIRECTORIES false RELATIVE "${BIN}/window" "${BIN}/window/*")
-   list(SORT window_files)
-   set(skipped 0)
-   foreach (file ${window_files})
-      string(TOLOWER "${file}" lower)
-      if (lower MATCHES "\\.(pdb|lib|exp|ilk|iobj|ipdb|log|tlog|lastbuildstate)$" OR lower MATCHES "\\.webview2(/|$)")
-         math(EXPR skipped "${skipped} + 1")
-         continue()
-      endif()
-      set(member "window/${file}")
-      string(LENGTH "${member}" length)
-      if (length GREATER 200)
-         message(FATAL_ERROR "the name of ${member} is longer than the 200 characters a payload takes")
-      endif()
-      string(REPLACE "/" ";" parts "${member}")
-      foreach (part ${parts})
-         string(TOUPPER "${part}" upper)
-         string(REGEX REPLACE "\\..*$" "" base "${upper}")
-         if (NOT part MATCHES "^[A-Za-z0-9_-]([A-Za-z0-9._-]*[A-Za-z0-9_-])?$" OR
-             base MATCHES "^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$")
-            message(FATAL_ERROR "${member} is no name of a payload (common/payload.h): rename it or leave it out")
-         endif()
-      endforeach()
-      list(APPEND members "${member}")
-   endforeach()
-   list(LENGTH window_files found)
-   math(EXPR carried "${found} - ${skipped}")
-   message(STATUS "Payload: the window of WinUI 3 and its runtime, ${carried} files")
-else()
-   message(STATUS "Payload: no window of WinUI 3 in ${BIN}/window, the icon opens its own window")
+# The loader of WebView2 beside the programs is the one of the SDK, checked again before it goes into the installer.
+file(SHA256 "${BIN}/WebView2Loader.dll" loader_digest)
+if (NOT loader_digest STREQUAL WEBVIEW2_LOADER_SHA256)
+   message(FATAL_ERROR "${BIN}/WebView2Loader.dll does not match the SHA-256 of the loader of the SDK "
+      "(${loader_digest})")
 endif()
 
-# The licenses, copied in BIN/licenses, which the ZIP takes from there as the programs.
-set(license_names albireo-training dlib mbedtls cpp-httplib sqlite)
-set(license_files "${SOURCE}/resources/license.txt" "${DLIB}/LICENSE.txt" "${DLIB}/external/mbedtls/LICENSE"
-   "${DLIB}/external/httplib/LICENSE" "${DLIB}/external/sqlite/README.txt")
-if (EXISTS "${BIN}/window/AlbireoTraining.exe")
-   # The text of each NuGet package whose libraries travel with the window, of its latest version restored: the
-   # Windows App SDK always, WebView2 when one of its libraries is in the folder of the window.
-   file(GLOB webview2 LIST_DIRECTORIES false "${BIN}/window/*WebView2*.dll")
-   set(window_packages Microsoft.WindowsAppSDK)
-   if (webview2)
-      list(APPEND window_packages Microsoft.Web.WebView2)
+# The page of the window, as the build copied it beside the programs: these files alone, which the installer requires
+# as well (window_members of windows/setup.cpp). Another file in the folder of the page stops the build, so that the
+# payload carries nothing that was not named.
+set(web_files css/app.css img/mark.svg index.html js/app.js js/backdrop.js js/icons.js)
+file(GLOB_RECURSE web_found LIST_DIRECTORIES false RELATIVE "${BIN}/web" "${BIN}/web/*")
+foreach (file ${web_found})
+   list(FIND web_files "${file}" known)
+   if (known EQUAL -1)
+      message(FATAL_ERROR "web/${file} is no file of the page: name it in windows/payload.cmake and in window_members "
+         "of windows/setup.cpp, or remove it from windows/web")
    endif()
-   foreach (package ${window_packages})
-      set(packages "${SOURCE}/windows/window/packages")
-      file(GLOB found LIST_DIRECTORIES false "${packages}/${package}.*/license.txt"
-         "${packages}/${package}.*/LICENSE.txt" "${packages}/${package}.*/LICENSE")
-      set(text "")
-      set(text_version "0")
-      foreach (candidate ${found})
-         get_filename_component(folder "${candidate}" DIRECTORY)
-         get_filename_component(folder "${folder}" NAME)
-         string(LENGTH "${package}." prefix)
-         string(SUBSTRING "${folder}" ${prefix} -1 version)
-         if (version MATCHES "^[0-9]+(\\.[0-9]+)*$" AND version VERSION_GREATER text_version)
-            set(text "${candidate}")
-            set(text_version "${version}")
-         endif()
-      endforeach()
-      if (text)
-         string(TOLOWER "${package}" lower)
-         string(REPLACE "microsoft.web.webview2" "webview2" lower "${lower}")
-         string(REPLACE "microsoft.windowsappsdk" "windows-app-sdk" lower "${lower}")
-         list(APPEND license_names "${lower}")
-         list(APPEND license_files "${text}")
-      else()
-         message(STATUS "Payload: no license of ${package} in ${SOURCE}/windows/window/packages: restore the packages "
-            "of the window before its build")
+endforeach()
+foreach (file ${web_files})
+   if (NOT EXISTS "${BIN}/web/${file}")
+      message(FATAL_ERROR "the payload needs ${BIN}/web/${file}")
+   endif()
+endforeach()
+foreach (file ${web_files})
+   set(member "web/${file}")
+   string(LENGTH "${member}" length)
+   if (length GREATER 200)
+      message(FATAL_ERROR "the name of ${member} is longer than the 200 characters a payload takes")
+   endif()
+   string(REPLACE "/" ";" parts "${member}")
+   foreach (part ${parts})
+      string(TOUPPER "${part}" upper)
+      string(REGEX REPLACE "\\..*$" "" base "${upper}")
+      if (NOT part MATCHES "^[A-Za-z0-9_-]([A-Za-z0-9._-]*[A-Za-z0-9_-])?$" OR
+          base MATCHES "^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$")
+         message(FATAL_ERROR "${member} is no name of a payload (common/payload.h): rename it or leave it out")
       endif()
    endforeach()
-endif()
+   list(APPEND members "${member}")
+endforeach()
+list(LENGTH web_files web_count)
+message(STATUS "Payload: the page of the window, ${web_count} files")
+
+# The licenses, copied in BIN/licenses, which the ZIP takes from there as the programs.
+set(license_names albireo-training dlib mbedtls cpp-httplib sqlite webview2)
+set(license_files "${SOURCE}/resources/license.txt" "${DLIB}/LICENSE.txt" "${DLIB}/external/mbedtls/LICENSE"
+   "${DLIB}/external/httplib/LICENSE" "${DLIB}/external/sqlite/README.txt" "${WEBVIEW2}/LICENSE.txt")
 file(MAKE_DIRECTORY "${BIN}/licenses")
 list(LENGTH license_names license_count)
 math(EXPR last "${license_count} - 1")
@@ -150,7 +122,7 @@ if (EXISTS "${PAYLOAD}" AND EXISTS "${PAYLOAD}.content")
    endif()
 endif()
 
-# The list goes in a file: the runtime of the window holds hundreds of names, more than a command line takes.
+# The list goes in a file, which a command line of any length takes.
 get_filename_component(payload_dir "${PAYLOAD}" DIRECTORY)
 file(MAKE_DIRECTORY "${payload_dir}")
 string(REPLACE ";" "\n" listed "${members}")

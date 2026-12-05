@@ -209,6 +209,8 @@ namespace
 int main()
 {
 #if defined(_WIN32)
+    // The libraries it loads by their name come from System32 alone (CMakeLists.txt).
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     channel ch = handle_channel(GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), data_frame_bytes);
 #else

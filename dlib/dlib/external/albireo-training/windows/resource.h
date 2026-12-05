@@ -14,7 +14,6 @@
 #define IDI_TRAY_OFF 103
 #define IDI_TRAY_UPDATE 104
 
-#define IDB_MARK 203
 #define IDB_SIDE 204
 
 #define IDR_LICENSE 301

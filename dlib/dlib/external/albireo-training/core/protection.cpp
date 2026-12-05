@@ -45,6 +45,7 @@ namespace training
         resource_settings s;
         strict_object o(value, "resources");
         s.enabled = o.boolean("enabled", s.enabled);
+        s.wait_idle = o.boolean("wait_idle", s.wait_idle);
         s.idle_minutes = o.number("idle_minutes", 1, 240, s.idle_minutes);
         s.pause_on_busy_display = o.boolean("pause_on_busy_display", s.pause_on_busy_display);
         s.battery_above_80 = o.boolean("battery_above_80", s.battery_above_80);
@@ -98,6 +99,7 @@ namespace training
         json j = json::object();
         j["enabled"] = enabled;
         j["idle_minutes"] = idle_minutes;
+        j["wait_idle"] = wait_idle;
         j["pause_on_busy_display"] = pause_on_busy_display;
         j["battery_above_80"] = battery_above_80;
         j["albireo_quiet_seconds"] = albireo_quiet_seconds;
@@ -198,10 +200,11 @@ namespace training
 
         if (!s_.enabled) add(why, "disabled");
 
-        // The user: any input within the idle delay holds the computation back.
+        // The user: any input within the idle delay holds the computation back, unless it does not wait for the
+        // idle computer.
         bool user = false;
         if (r.idle_seconds < 0) add(d.unavailable, "input");
-        else if (r.idle_seconds < s_.idle_minutes * 60) user = true;
+        else if (s_.wait_idle && r.idle_seconds < s_.idle_minutes * 60) user = true;
         if (user) add(why, "user_active");
         // The cards: a use by other programs over 5 s from other_gpu_active is an activity of the computer, which the
         // idle delay follows as it follows an input, its counters read or not since. The sensors read them while the
@@ -213,9 +216,16 @@ namespace training
         }
         else if (r.other_gpu_recent >= s_.other_gpu_active)
             gpu_active_at_ = now;
-        const bool card = now - gpu_active_at_ < s_.idle_minutes * 60;
+        // Without waiting for the idle computer, a card pauses the computation only while other programs use it, over
+        // the last minute: a use of a few seconds pauses nothing.
+        const bool card = s_.wait_idle ? now - gpu_active_at_ < s_.idle_minutes * 60 :
+            r.other_gpu_share >= s_.other_gpu_active;
         if (card) add(why, "gpu_active");
         if (s_.pause_on_busy_display && r.busy_display) add(why, "busy_display");
+        // An open session whose agent gives no report: its input and its display unknown, the computation waits as it
+        // would for either.
+        const bool agent = r.agent_missing && (s_.wait_idle || s_.pause_on_busy_display);
+        if (agent) add(why, "agent_missing");
 
         // Power.
         if (r.on_battery)
@@ -323,7 +333,7 @@ namespace training
         else
         {
             clear_since_ = -1;
-            const bool from_user = user || card || albireo;
+            const bool from_user = user || card || albireo || agent;
             if (computing_)
             {
                 computing_ = false;

@@ -6,8 +6,11 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 #include <set>
 #include "../../core/policy.h"
+#include "icon_view.h"
+#include "view.h"
 
 namespace albireo
 {
@@ -51,6 +54,34 @@ namespace window_model
             action_requests r;
             r.requests.push_back(q);
             return r;
+        }
+
+        // A refusal that names its row, which the page shows and marks.
+        action_requests refused_row(const char* why, const char* row)
+        {
+            action_requests r;
+            r.refusal = why;
+            r.row = row;
+            return r;
+        }
+
+        /*
+            The first of the rows named that holds something else than a whole number, as "100.0" or "1e3", which
+            form::number() would read as its default; empty when each is empty or a whole number.
+        */
+        const char* not_whole(const form& f, std::initializer_list<const char*> rows)
+        {
+            for (const char* row : rows)
+            {
+                const std::string w = trimmed(f.field(row));
+                size_t at = w.empty() || (w[0] != '+' && w[0] != '-') ? 0 : 1;
+                bool digits = at < w.size();
+                for (; at < w.size(); ++at)
+                    digits = digits && w[at] >= '0' && w[at] <= '9';
+                if (!w.empty() && !digits)
+                    return row;
+            }
+            return nullptr;
         }
     }
 
@@ -210,6 +241,10 @@ namespace window_model
 
     const json& shown_master(const json& roles, const std::string& schema)
     {
+        // The entry of a new schema shows no session.
+        static const json none;
+        if (schema == new_schema)
+            return none;
         if (!schema.empty())
             for (const json& s : roles["schemas"].elements())
                 if (s["session"].as_string() == schema)
@@ -224,6 +259,7 @@ namespace window_model
 
     std::string form::field(const std::string& name) const
     {
+        asked.insert(name);
         const auto at = fields.find(name);
         return at == fields.end() ? std::string() : at->second;
     }
@@ -240,18 +276,12 @@ namespace window_model
         return end && *end == '\0' && errno == 0 ? v : def;
     }
 
-    bool asks_a_choice(const std::string& refusal)
-    {
-        return refusal == "schema_pick" || refusal == "schema_pick_new" || refusal == "pick_student" ||
-            refusal == "pick_teacher" || refusal == "no_pending" || refusal == "pick_folder";
-    }
-
     action_requests requests_of(const std::string& action, const form& f, const json& status)
     {
         /*
-            A service that does not answer takes no request: the elevated copy would reach no one, and a form
-            checked against no status could refuse a choice the page holds or send what the pool does not hold.
-            The action is read on an empty status to know whether it is one of the pages.
+            A service that does not answer takes no request: a form checked against no status could refuse a choice
+            the page holds or send what the pool does not hold. The action is read on an empty status to know
+            whether it is one of the pages.
         */
         if (!status.is_object())
         {
@@ -261,7 +291,7 @@ namespace window_model
         json q = json::object();
         if (action == "save_policy")
         {
-            bool pseudonymize = true, import_pseudonymize = true, local_documents = true, teacher_generation = true,
+            bool pseudonymize = false, import_pseudonymize = false, local_documents = true, teacher_generation = true,
                 teacher_documents = true;
             if (!typed_answer(f.field("pseudonymize"), pseudonymize) ||
                     !typed_answer(f.field("import_pseudonymize"), import_pseudonymize) ||
@@ -269,12 +299,14 @@ namespace window_model
                     !typed_answer(f.field("teacher_generation"), teacher_generation) ||
                     !typed_answer(f.field("teacher_documents"), teacher_documents))
                 return refused("yes_no");
+            if (const char* row = not_whole(f, {"max_file_mb"}))
+                return refused_row("whole_number", row);
             // A quota of the day that does not read as a number would remove the bound: it is asked again.
             const long long daily = f.number("daily_transfer_mb", -1);
             if (daily < 0 || daily > (1LL << 24) || (daily > 0 && daily < 64))
-                return refused("daily_quota_form");
-            // The fields the page shows, the folders only when it read them: the elevated window keeps every other
-            // choice of the current policy.
+                return refused_row("daily_quota_form", "daily_transfer_mb");
+            // The fields the page shows, the folders only when it read them: the window keeps every other choice of
+            // the current policy.
             json p = json::object();
             if (f.folders_known)
             {
@@ -299,8 +331,7 @@ namespace window_model
             p["teacher_documents"] = teacher_documents;
             // What a subscription exchanges with the relay in a day at most, in megabytes, 0 for no bound (D31).
             p["daily_transfer_mb"] = daily;
-            // A level chosen anew sets its floor and its bound; the elevated window keeps those of the policy
-            // otherwise.
+            // A level chosen anew sets its floor and its bound; the window keeps those of the policy otherwise.
             if (f.protection_level >= 0 && f.protection_level < protection_level_count)
             {
                 p["noise_floor"] = protection_levels[f.protection_level].noise_floor;
@@ -319,11 +350,15 @@ namespace window_model
                 and starts from the state of that schema (D23, D24).
             */
             const bool pooled = status["roles"]["schemas"].size() > 0;
-            const std::string schema_name = trimmed(f.field("schema_name"));
-            if (action == "new_version" && f.schema.empty())
+            // The name of a new schema, which a new version of a schema keeps.
+            const std::string schema_name = action == "create" ? trimmed(f.field("schema_name")) : std::string();
+            if (action == "new_version" && (f.schema.empty() || f.schema == new_schema))
                 return refused("schema_pick");
-            if (action == "create" && pooled && (!f.schema.empty() || schema_name.empty()))
+            if (action == "create" && pooled && (f.schema != new_schema || schema_name.empty()))
                 return refused("schema_pick_new");
+            if (const char* row = not_whole(f, {"rounds", "round_minutes", "min_students", "min_contribution",
+                    "adapter_rank", "dialogues"}))
+                return refused_row("whole_number", row);
             json m = json::object();
             if (action == "create" && !schema_name.empty())
                 m["schema"] = schema_name;
@@ -351,7 +386,8 @@ namespace window_model
             m["objective"] = objective == "adapters" ? std::string("fine_tuning") : objective;
             if (!folder.empty())
                 m["data_folder"] = folder;
-            const std::string taken_up = trimmed(f.field("start_from"));
+            // A version goes on from the state of its schema: the export a new session takes up is read for it alone.
+            const std::string taken_up = action == "create" ? trimmed(f.field("start_from")) : std::string();
             if (!taken_up.empty())
                 m["start_from"] = taken_up;
             m["rounds"] = std::max<long long>(1, f.number("rounds", 40));
@@ -378,7 +414,7 @@ namespace window_model
                 if (!typed_teachers(f.field("teachers"), teachers) || (rule != "draw" && rule != "assigned"))
                     return refused("bad_choice");
                 if (documents && !typed_tasks(f.field("tasks"), f.field("languages"), tasks))
-                    return refused("bad_tasks");
+                    return refused_row("bad_tasks", "tasks");
                 if (teachers.size() == 0)
                     return refused("no_teacher");
                 json generation = json::object(), languages = json::array();
@@ -405,14 +441,15 @@ namespace window_model
             }
             q["type"] = action == "create" ? "master_create" : "master_version";
             if (action == "new_version")
-            {
-                // A version goes on from the state of its schema, and takes up no export.
-                m.erase("start_from");
                 q["session"] = f.schema;
-            }
             q["master"] = m;
             return one(q);
         }
+        // The actions on a schema of the pool, refused on the entry of a new schema, which holds no session yet.
+        if (f.schema == new_schema && (action == "accept" || action == "assign" || action == "assign_teacher" ||
+                action == "pause" || action == "resume" || action == "dissolve" || action == "purge" ||
+                action == "destroy_schema" || action == "export"))
+            return refused("schema_pick");
         if (action == "accept")
         {
             // The requests the schema shown keeps for a decision, 64 at a time, which one confirmation takes.
@@ -471,6 +508,11 @@ namespace window_model
             const pool_entry& c = f.chosen;
             if (c.key.empty() || (c.state != "assigned" && c.state != "joining"))
                 return refused("pick_student");
+            // The ranks of the list are those of the teachers of the schema shown: a member of another schema waits
+            // for its own schema to be chosen.
+            if (status["roles"].is_object() &&
+                    c.session != shown_master(status["roles"], f.schema)["session"].as_string())
+                return refused("teacher_schema");
             if (f.teacher_rank < -1)
                 return refused("pick_teacher");
             q["type"] = "master_teacher";
@@ -516,9 +558,11 @@ namespace window_model
                 return refused("bad_choice");
             if (teachers.size() == 0)
                 return refused("no_teacher");
+            if (const char* row = not_whole(f, {"dialogues"}))
+                return refused_row("whole_number", row);
             const std::string architecture = typed_choice(f.field("architecture"));
             json settings = json::object(), languages = json::array();
-            settings["dialogues"] = clamped(f.number("dialogues", 500), 1, 200000);
+            settings["dialogues"] = clamped(f.number("dialogues", 500), 10, 100000);
             for (const std::string& language : typed_list(f.field("languages")))
                 languages.push_back(lowered(language));
             if (languages.size() > 0)
@@ -530,7 +574,7 @@ namespace window_model
             {
                 json tasks;
                 if (!typed_tasks(f.field("tasks"), f.field("languages"), tasks))
-                    return refused("bad_tasks");
+                    return refused_row("bad_tasks", "tasks");
                 settings["tasks"] = tasks;
             }
             q["type"] = "distillation_start";
@@ -557,13 +601,55 @@ namespace window_model
             q["student"] = json::object();
             return one(q);
         }
-        if (action == "save")
+        if (action == "save" || action == "remove_grant")
         {
+            // The service never gives the grant back: an empty field keeps the grant in place, which the action of
+            // its removal alone takes away, the address of the relay kept as the service holds it.
             json r = json::object();
-            r["url"] = trimmed(f.field("relay_url"));
-            r["grant"] = trimmed(f.field("grant"));
+            r["url"] = action == "remove_grant" ? status["relay"]["url"].as_string() :
+                trimmed(f.field("relay_url"));
+            if (action == "remove_grant")
+                r["grant"] = std::string();
+            else if (!trimmed(f.field("grant")).empty())
+                r["grant"] = trimmed(f.field("grant"));
             q["type"] = "relay";
             q["settings"] = r;
+            return one(q);
+        }
+        if (action == "enable" || action == "disable")
+        {
+            q["type"] = "enable";
+            q["on"] = action == "enable";
+            return one(q);
+        }
+        if (action == "save_resources")
+        {
+            // The settings the service gives are the ground of the rows: the rules no row shows, the schedule, keep
+            // their values.
+            if (!status["resources"].is_object())
+                return refused("no_service");
+            std::string row;
+            const json settings = resources_of(f.fields, status["resources"], row);
+            if (!row.empty() || !settings.is_object())
+            {
+                action_requests r = refused("resource_bounds");
+                r.row = row;
+                return r;
+            }
+            q["type"] = "resources";
+            q["settings"] = settings;
+            return one(q);
+        }
+        if (action == "apply_update" || action == "download_update")
+        {
+            // The version the state of the updates names: the one staged, or the one the feed announces over a
+            // metered connection.
+            const icon_view v = view_of_icon(status, json(), 0, false);
+            const std::string version = action == "apply_update" ? v.ready : v.download;
+            if (version.empty())
+                return refused("no_update");
+            q["type"] = action == "apply_update" ? "update_apply" : "update_download";
+            q["version"] = version;
             return one(q);
         }
         if (action == "follow")
@@ -578,12 +664,17 @@ namespace window_model
         // The actions that send their request alone.
         static const std::map<std::string, std::string> plain = {{"stop_generation", "distillation_stop"},
             {"clear_generation", "distillation_clear"}, {"show_key", "master_key"}, {"leave", "student_leave"},
-            {"inventory", "inventory"}, {"lead", "master_become"}};
+            {"inventory", "inventory"}, {"lead", "master_become"}, {"selftest", "selftest"},
+            {"check_updates", "update_check"}};
         const auto at = plain.find(action);
         if (at == plain.end())
             return action_requests();
         q["type"] = at->second;
-        return one(q);
+        action_requests r = one(q);
+        // The inventory asked waits for the rules of the activity, which the service follows.
+        if (action == "inventory")
+            r.note = "inventory_asked";
+        return r;
     }
 }
 }

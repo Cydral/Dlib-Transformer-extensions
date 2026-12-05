@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 // License: Boost Software License   See LICENSE.txt for the full license.
 /*
-    Checks the portable model of the windows of the component (windows/model):
+    Checks the portable model of the window of the component (windows/model):
         test_window_model
     The icon of the zone of notification (icon_view.h): the service away, an update under way names its version,
     its step and the share of its copy, the frames off and at rest in turn, while its installer runs or within ten
@@ -9,24 +9,30 @@
     service answering, the component off, at work, leading a session or waiting shows its frames and its state, an
     update ready marks the frame at rest, an update that installs blinks, and the last check of the updates says
     its failure in its words. The texts (texts.h): every key in its five languages, the marks replaced in one pass,
-    the labels and the decimals as each language writes them. The pages (layout.h): every row, card, unit and
-    action named by a text. The requests (requests.h): the values typed, the policy, the sessions of the master,
-    its pool and the other actions, and the reason none is sent. The sentences (sentences.h): the pages as the
-    service answers, the lines of the pool and of the schemas, in English and in French.
+    the labels and the decimals as each language writes them. The layout (layout.h): every section, page, card,
+    row, hint, unit, choice, action and question named by a text, each row and action in a card of its page. The
+    requests (requests.h): the values typed, the policy, the sessions of the master, its pool and the other
+    actions, and the reason none is sent. The view (view.h): the layout and the state as the page of the window
+    receives them, in English and in French, the service answering or not, and the rules of the activity within
+    their bounds. The sentences (sentences.h): a schema and the end of a session.
 */
 
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "../common/version.h"
 #include "../windows/model/icon_view.h"
 #include "../windows/model/layout.h"
 #include "../windows/model/lists.h"
 #include "../windows/model/requests.h"
 #include "../windows/model/sentences.h"
 #include "../windows/model/texts.h"
+#include "../windows/model/view.h"
 
 using namespace albireo;
 using namespace albireo::training::window_model;
@@ -202,12 +208,6 @@ namespace
             !plain_version(std::string(33, '1')), "the versions keep their form");
     }
 
-    // Whether the text holds the part.
-    bool has(const std::string& text, const std::string& part)
-    {
-        return text.find(part) != std::string::npos;
-    }
-
     void texts_of_the_windows()
     {
         const std::vector<std::string> keys = text_keys();
@@ -218,18 +218,48 @@ namespace
                     untranslated += " " + k + "/" + code_of(static_cast<language>(l));
         check(keys.size() > 300 && untranslated.empty() && !translated("no such key", language::english),
             "every text of the table has its five languages, none borrowed from English" + untranslated);
-        check(text("tab_student", language::french) == "\xC3\x89l\xC3\xA8ve" &&
-            text("tab_student", language::german) == "Sch\xC3\xBCler" && text("no such key", language::italian) ==
+        check(text("role_student", language::french) == "\xC3\x89l\xC3\xA8ve" &&
+            text("role_student", language::german) == "Sch\xC3\xBCler" && text("no such key", language::italian) ==
             "no such key", "a text in its language, and the key itself for a text the table does not hold");
         check(say("install_update", language::english, {{"{v}", "0.2.1 {v}"}}) ==
             "Install version 0.2.1 {v} and restart (a few minutes)", "the marks are replaced once, in one pass");
-        check(label("folder", language::english) == "Folder: " && label("folder", language::french) == "Dossier : ",
+        check(label("fact_folder", language::english) == "Folder: " &&
+            label("fact_folder", language::french) == "Dossier : ",
             "a label ends with a colon, after a space in French");
         check(decimal(1.25, 1, language::english) == "1.2" || decimal(1.25, 1, language::english) == "1.3",
             "a decimal rounds to its digits");
         check(decimal(3.5, 2, language::french) == "3,50" && decimal(3.5, 2, language::english) == "3.50" &&
             decimal(std::numeric_limits<double>::infinity(), 2, language::english) == "-",
             "the decimals after a comma outside English, a dash for a value that is no number");
+        /*
+            Every name the service gives a family of texts has its text: the reasons of a pause, the reductions of the
+            intensity, the sensors without reading, the steps of a generation, the checks of the updates, the ends of
+            a session, the families of documents, the states of the pool, the reasons of a teacher unavailable and
+            those of a dialogue refused.
+        */
+        const std::vector<std::pair<std::string, std::vector<std::string>>> families = {
+            {"pause_", {"user_active", "gpu_active", "busy_display", "agent_missing", "on_battery", "battery_saver",
+                "albireo_busy", "other_programs", "memory", "gpu_heat", "cpu_heat", "rest", "disk_reserve",
+                "schedule"}},
+            {"reduced_", {"host_work", "other_programs", "cpu_warm", "gpu_warm", "memory_low"}},
+            {"sensor_", {"input", "gpu_engines", "albireo", "processor_load", "memory", "gpu_temperature",
+                "cpu_temperature", "disk"}},
+            {"step_", {"preparing", "reading", "downloading", "loading", "generating", "done", "stopped", "failed"}},
+            {"check_", {"checking", "up_to_date", "waits_for_albireo", "unreachable", "not_published", "download",
+                "metered", "failed"}},
+            {"end_", {"objective_reached", "excluded", "master_stopped", "student_left", "policy_changed",
+                "privacy_budget", "converged", "time_limit", "moved", "inactive", "harmful_updates"}},
+            {"family_", {"word", "powerpoint", "excel", "pdf", "text", "markdown", "html", "data", "code"}},
+            {"state_", {"waiting", "returning", "assigned", "joining", "leaving", "excluded"}},
+            {"reason_", {"albireo", "busy", "failed", "license", "policy", "space", "teacher"}},
+            {"rejected_", {"truncated", "length", "encoding", "reasoning", "name", "identity", "secret", "repetition",
+                "language", "tool", "copy", "duplicate", "question", "form"}}};
+        std::string unnamed;
+        for (const auto& f : families)
+            for (const std::string& name : f.second)
+                if (!translated(f.first + name, language::english))
+                    unnamed += " " + f.first + name;
+        check(unnamed.empty(), "every name the service gives a family of texts has its text" + unnamed);
         check(language_of_code("fr-FR") == language::french && language_of_code("es") == language::spanish &&
             language_of_code("pt") == language::english && std::string(code_of(language::german)) == "de",
             "the languages by their codes, English for any other");
@@ -253,7 +283,7 @@ namespace
             {"session": "s1", "schema": "main", "default": true, "teachers": [{"model": "m-far"}, {"model": "m-x"}]}],
             "master": {"session": "s1", "teachers": [{"model": "m-far"}, {"model": "m-x"}]}})");
         const choice_list schemas = schema_list(roles, language::english);
-        check(schemas.values == std::vector<std::string>({"s1", "s2", ""}) &&
+        check(schemas.values == std::vector<std::string>({"s1", "s2", new_schema}) &&
             schemas.lines[2] == text("schema_new", language::english) && schemas.index_of("s2") == 1,
             "the schemas, the default first, then the entry of a new one");
         const choice_list teachers = teacher_list(roles, "", models, language::english);
@@ -282,76 +312,125 @@ namespace
         check(folders && v["included_folders"] == "C:\\Docs" && v["excluded_folders"].empty() &&
             policy_values(json(), folders).empty() && !folders, "the folders when the service gives them, nothing "
             "without a policy");
-        pool_entry e;
-        e.identity = "id-1";
-        e.state = "waiting";
-        const choice_list pool = pool_list({e}, language::english);
-        check(pool.values == std::vector<std::string>({"id-1"}) && pool.lines[0] == pool_line(e, language::english),
-            "each computer of the pool stands for its identity");
     }
 
-    void pages_of_the_windows()
+    // A card of a page, by the page and the key of the card.
+    std::pair<int, std::string> card_at(page p, const char* key)
+    {
+        return std::make_pair(static_cast<int>(p), std::string(key));
+    }
+
+    void layout_of_the_window()
     {
         const std::vector<std::string> keys = text_keys();
         const std::set<std::string> known(keys.begin(), keys.end());
         std::vector<std::string> missing;
         std::set<std::string> labels;
-        size_t duplicates = 0;
+        std::set<std::pair<int, std::string>> placed;
+        size_t duplicates = 0, astray = 0, empty_forms = 0, bare_pages = 0;
+        for (const card_spec& c : cards())
+        {
+            placed.insert(card_at(c.where, c.key));
+            if (!known.count(c.key))
+                missing.push_back(c.key);
+        }
         for (const row_spec& r : rows())
         {
-            for (const char* k : {r.label, r.group, r.unit})
+            for (const char* k : {r.label, r.unit})
                 if (*k && !known.count(k))
                     missing.push_back(k);
-            // The line under each row, which the window of the icon writes.
             if (!known.count(std::string(r.label) + "_hint"))
                 missing.push_back(std::string(r.label) + "_hint");
+            if (r.kind == row_kind::choice || r.kind == row_kind::options)
+                for (const std::string& v : typed_list(r.values))
+                    if (v != "-" && !known.count(std::string("choice_") + r.label + "_" + v))
+                        missing.push_back(std::string("choice_") + r.label + "_" + v);
             if (!labels.insert(r.label).second)
                 ++duplicates;
+            // A row sits in a card of its page, the schema alone in the bar above the cards of the master.
+            if (*r.card ? !placed.count(card_at(r.where, r.card)) :
+                    std::string(r.label) != "schema" || !master_page(r.where))
+                ++astray;
+        }
+        for (const card_spec& c : cards())
+        {
+            bool holds = false;
+            for (const row_spec& r : rows())
+                holds = holds || (r.where == c.where && std::string(r.card) == c.key);
+            if (c.kind == card_kind::form && !holds)
+                ++empty_forms;
         }
         for (const action_spec& a : actions())
-            if (!known.count(a.label))
-                missing.push_back(a.label);
-        for (int p = 0; p < page_count; ++p)
-            for (const char* k : {page_key(static_cast<page>(p)), page_note_key(static_cast<page>(p))})
-                if (!known.count(k))
+        {
+            for (const char* k : {a.label, a.confirm})
+                if (*k && !known.count(k))
                     missing.push_back(k);
+            if (*a.card && !placed.count(card_at(a.where, a.card)))
+                ++astray;
+        }
+        for (int k = 0; k < section_count; ++k)
+        {
+            const std::string name = section_name(static_cast<section>(k));
+            for (const std::string& key : {"section_" + name, "section_note_" + name})
+                if (!known.count(key))
+                    missing.push_back(key);
+        }
+        for (int p = 0; p < page_count; ++p)
+        {
+            const page pg = static_cast<page>(p);
+            if (!known.count(std::string("page_") + page_name(pg)))
+                missing.push_back(std::string("page_") + page_name(pg));
+            bool any = false;
+            for (const card_spec& c : cards())
+                any = any || c.where == pg;
+            bare_pages += any ? 0 : 1;
+        }
         std::string named;
         for (const std::string& m : missing)
             named += " " + m;
-        check(missing.empty() && duplicates == 0 && rows().size() > 30 && actions().size() > 20,
-            "every row, its hint, card, unit, action and page is named by a text, each row once" + named);
-        // Every action of the pages is one the requests know: none answers with neither a request nor a reason.
+        check(missing.empty() && duplicates == 0 && rows().size() > 60 && actions().size() > 30,
+            "every section, page, card, row, hint, unit, choice, action and question is named by a text, each row "
+            "once" + named);
+        check(astray == 0 && empty_forms == 0 && bare_pages == 0,
+            "each row and action sits in a card of its page, each form holds rows and each page cards");
+        check(master_page(page::session) && master_page(page::pool) && master_page(page::distillation) &&
+            !master_page(page::computer) && section_of(page::pool) == section::training &&
+            section_of(page::journal) == section::monitoring && section_of(page::about) == section::settings,
+            "the pages of the master are those of the sessions it leads, each page in its section");
+        // Every action of the pages that asks the service is one the requests know: none answers with neither a
+        // request nor a reason. The actions of the window alone (a copy, a link) send nothing.
         form f;
-        size_t silent = 0;
+        size_t silent = 0, told = 0, asking = 0, local = 0;
         for (const action_spec& a : actions())
         {
             const action_requests r = requests_of(a.label, f, json::object());
+            const action_requests away = requests_of(a.label, f, json());
+            if (a.reach == action_reach::window)
+            {
+                local += r.requests.size() == 0 && r.refusal.empty() && away.refusal.empty() ? 1 : 0;
+                continue;
+            }
+            ++asking;
             if (r.requests.size() == 0 && r.refusal.empty())
                 ++silent;
+            told += away.refusal == "no_service" && away.requests.size() == 0 ? 1 : 0;
         }
-        check(silent == 0 && requests_of("no such action", f, json::object()).refusal.empty() &&
+        check(silent == 0 && local == 3 && requests_of("no such action", f, json::object()).refusal.empty() &&
             requests_of("no such action", f, json::object()).requests.size() == 0,
-            "every action of the pages gives requests or a reason, an unknown action neither");
-        // While the service does not answer, every action of the pages says so and sends nothing.
-        size_t told = 0;
-        for (const action_spec& a : actions())
-        {
-            const action_requests r = requests_of(a.label, f, json());
-            told += r.refusal == "no_service" && r.requests.size() == 0 ? 1 : 0;
-        }
-        check(told == actions().size() && requests_of("no such action", f, json()).refusal.empty() &&
+            "every action of the pages gives requests or a reason, the actions of the window and an unknown action "
+            "neither");
+        check(told == asking && requests_of("no such action", f, json()).refusal.empty() &&
             requests_of("no such action", f, json()).requests.size() == 0,
-            "while the service does not answer, every action of the pages says so and sends nothing");
-        // Every reason and note the requests give has its text, which the windows show.
+            "while the service does not answer, every action that asks it says so and sends nothing");
+        // Every reason and note the requests give has its text, which the window shows.
         std::string unnamed;
         for (const char* k : {"no_service", "yes_no", "daily_quota_form", "schema_pick", "schema_pick_new",
                 "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher", "no_pending",
-                "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder", "assign_first"})
+                "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder", "assign_first",
+                "resource_bounds", "no_update", "teacher_schema", "inventory_asked"})
             if (!known.count(k))
                 unnamed += std::string(" ") + k;
         check(unnamed.empty(), "every reason a request gives is named by a text" + unnamed);
-        check(asks_a_choice("pick_student") && asks_a_choice("pick_folder") && !asks_a_choice("yes_no") &&
-            !asks_a_choice("bad_tasks"), "a reason asks for a choice, or tells of a value out of its form");
     }
 
     // An element of an array read through a constant reference, as the json of the component reads them.
@@ -504,6 +583,10 @@ namespace
         check(requests_of("create", f, status).refusal == "schema_pick_new" &&
             requests_of("new_version", f, status).refusal == "schema_pick",
             "a pool opens a new schema by its name, and a version of the schema chosen");
+        f.schema = new_schema;
+        check(requests_of("pause", f, status).refusal == "schema_pick" &&
+            requests_of("new_version", f, status).refusal == "schema_pick",
+            "the entry of a new schema holds no session to pause or to version");
         f.fields["schema_name"] = "legal";
         r = requests_of("create", f, status);
         check(first(r)["master"]["schema"].as_string() == "legal", "a new schema goes with its name");
@@ -592,13 +675,21 @@ namespace
             pool[3].teacher_dialogues == 64 && pool[3].drawn == 3 && pool[3].score == 1.0 && !pool[1].teaches &&
             pool[1].drawn == 0 && pool[1].score == 1.0, "a member gives its teacher, where its writing stands and its "
             "contribution, the score bounded to 1");
-        const std::string teaching = pool_line(pool[3], language::english);
-        check(has(teaching, say("say_pool_teacher", language::english, {{"{t}", "2"}})) &&
-            has(teaching, say("pool_teacher_generating", language::english, {{"{d}", "64"}})) &&
-            has(teaching, say("say_pool_contribution", language::english, {{"{s}", "100"}, {"{n}", "3"}})),
-            "the line of a member names its teacher by its rank from 1, its writing and its contribution");
         json status = json::object();
+        status["compute"] = false;
         status["roles"] = roles;
+        const json table = state_json(status, view_choices(), language::english)["pool"];
+        const json& lines = table["lines"];
+        const json& teaching = c(lines)[size_t(3)]["cells"];
+        check(table["columns"].size() == 6 && lines.size() == 5 && c(lines)[size_t(0)]["identity"].as_string() ==
+            "id-wait" && c(c(lines)[size_t(0)]["cells"])[size_t(0)].as_string() == "PC-1  (" +
+            text("same_name", language::english) + ")" && c(teaching)[size_t(2)].as_string() ==
+            text("state_assigned", language::english) && c(teaching)[size_t(4)].as_string() == "2 " +
+            say("pool_teacher_generating", language::english, {{"{d}", "64"}}) &&
+            c(teaching)[size_t(5)].as_string() == say("pool_contribution", language::english, {{"{s}", "100"},
+            {"{n}", "3"}}) && c(lines)[size_t(4)]["tone"].as_string() == "critical",
+            "the table of the pool gives each computer its name, its state, its teacher by its rank from 1, its "
+            "writing and its contribution");
         form f;
         check(requests_of("assign", f, status).refusal == "pick_student", "an assignment needs a computer chosen");
         f.chosen = pool[0];
@@ -618,6 +709,10 @@ namespace
         check(requests_of("exclude", f, status).refusal == "pick_student", "a computer that leaves is not excluded");
         f.chosen = pool[1];
         f.chosen.state = "assigned";
+        f.teacher_rank = -1;
+        check(requests_of("assign_teacher", f, status).refusal == "teacher_schema",
+            "a teacher of the list of another schema is refused to a member of this one");
+        f.schema = "s1";
         f.teacher_rank = -2;
         check(requests_of("assign_teacher", f, status).refusal == "pick_teacher", "a teacher must be chosen");
         f.teacher_rank = -1;
@@ -674,9 +769,10 @@ namespace
         f.fields["tasks"] = "";
         r = requests_of("generate", f, json::object());
         check(first(r)["type"].as_string() == "distillation_start" &&
-            first(r)["settings"]["dialogues"].as_int() == 1 &&
+            first(r)["settings"]["dialogues"].as_int() == 10 &&
             first(r)["settings"]["max_answer_tokens"].as_int() == 640 &&
-            !first(r)["settings"].contains("tasks"), "a generation goes with its teachers and its lengths");
+            !first(r)["settings"].contains("tasks"), "a generation goes with its teachers and its lengths, its "
+            "dialogues within the bounds of the hint (10 at least)");
         f.fields["teachers"] = "m1:inf";
         check(requests_of("generate", f, json::object()).refusal == "bad_choice", "an infinite weight is refused");
         f.fields["teachers"] = " ; ";
@@ -708,83 +804,411 @@ namespace
             requests_of("nothing", form(), json::object()).refusal.empty(), "each other action sends its request");
     }
 
-    json sample_status()
+    // The value of the fact of a card that the label names, "?" for none.
+    std::string fact_of(const json& card, const std::string& label)
     {
-        json s = json::parse_or_null(R"({"compute": false, "enabled": true, "reasons": ["user_active", "gpu_active"],
-            "cpu_cap": 1, "readings": {"cpu_celsius": 55.5, "gpu_celsius": -1, "memory_available": 0.42,
-            "other_gpu": 0.31}, "update": {"staged": "0.2.1", "automatic": true}, "workspace": "D:\\work",
-            "budget": 10737418240, "reserve": -1,
-            "roles": {"student": {"title": "Astro", "accepted": true, "round": 4, "corpus_documents": 12,
-                "local_loss": 1.5}, "master": {"rounds": 3, "rounds_planned": 10, "members": 5, "queued": 2,
-                "session": "s1", "created": true, "title": "Cygnus", "schema": "main", "version": 2,
-                "pending": [{"key": "k1"}], "last_rounds": [{"validated": 2.5}, {"loss": 3}]},
-                "events": ["first", "second"]},
-            "distillation": {"held": 3, "generated": 7, "step": "downloading", "download_percent": 40,
-                "teacher": 1, "teachers": 2}})");
-        return s;
+        for (const json& f : card["facts"].elements())
+            if (f["label"].as_string() == label)
+                return f["value"].as_string();
+        return "?";
     }
 
-    void sentences_of_the_pages()
+    // Whether an array of the state holds a text.
+    bool lists(const json& array, const std::string& text)
     {
+        for (const json& e : array.elements())
+            if (e.as_string() == text)
+                return true;
+        return false;
+    }
+
+    void window_requests()
+    {
+        const json none = json::object();
+        check(first(requests_of("enable", form(), none))["type"].as_string() == "enable" &&
+            first(requests_of("enable", form(), none))["on"].as_bool(false) &&
+            !first(requests_of("disable", form(), none))["on"].as_bool(true) &&
+            first(requests_of("selftest", form(), none))["type"].as_string() == "selftest" &&
+            first(requests_of("check_updates", form(), none))["type"].as_string() == "update_check",
+            "the switch of the component, its self-test and the check of the updates");
+        json ready = service(true, false), metered = service(true, false);
+        check(requests_of("apply_update", form(), ready).refusal == "no_update" &&
+            requests_of("download_update", form(), ready).refusal == "no_update",
+            "an update neither staged nor held back by a metered connection is said so");
+        ready["update"]["state"] = "ready";
+        ready["update"]["staged"] = "0.2.1";
+        metered["update"]["state"] = "error";
+        metered["update"]["code"] = "metered";
+        metered["update"]["available"] = "0.2.2";
+        const action_requests apply = requests_of("apply_update", form(), ready);
+        const action_requests download = requests_of("download_update", form(), metered);
+        check(first(apply)["type"].as_string() == "update_apply" && first(apply)["version"].as_string() == "0.2.1" &&
+            first(download)["type"].as_string() == "update_download" &&
+            first(download)["version"].as_string() == "0.2.2", "the update staged is installed, and the one a "
+            "metered connection holds back downloaded, each by its version");
+        // The relay: a grant typed is sent, an empty row keeps the one in place, which its removal alone takes away.
+        form relay;
+        relay.fields["relay_url"] = "https://relay.example/api/";
+        relay.fields["grant"] = " ";
+        const json kept = first(requests_of("save", relay, none))["settings"];
+        relay.fields["grant"] = " abc.def ";
+        const json sent = first(requests_of("save", relay, none))["settings"];
+        json held = json::object();
+        held["relay"] = json::object();
+        held["relay"]["url"] = "https://held.example/api/";
+        const json removed = first(requests_of("remove_grant", relay, held))["settings"];
+        check(!kept.contains("grant") && sent["grant"].as_string() == "abc.def" && removed.contains("grant") &&
+            removed["grant"].as_string().empty() && removed["url"].as_string() == "https://held.example/api/",
+            "a grant typed goes to the service, an empty row keeps the grant in place, which its removal takes away "
+            "with the address the service holds");
+        // The rules of the activity go over the settings the service gives, and none without them.
+        form activity;
+        activity.fields["wait_idle"] = "no";
+        activity.fields["idle_minutes"] = "12";
+        json status = service(true, false);
+        status["resources"] = json::parse_or_null(R"({"idle_minutes": 5, "wait_idle": true,
+            "schedule": [{"weekdays": 31, "begin": 480, "end": 1080}]})");
+        const action_requests saved = requests_of("save_resources", activity, status);
+        check(first(saved)["type"].as_string() == "resources" && !first(saved)["settings"]["wait_idle"].as_bool(true) &&
+            first(saved)["settings"]["idle_minutes"].as_double() == 12 &&
+            first(saved)["settings"]["schedule"].size() == 1 &&
+            requests_of("save_resources", activity, none).refusal == "no_service",
+            "the rules of the activity go over the settings of the service, its schedule kept, and none without them");
+        activity.fields["idle_minutes"] = "0";
+        const action_requests low = requests_of("save_resources", activity, status);
+        check(low.refusal == "resource_bounds" && low.row == "idle_minutes" && low.requests.size() == 0,
+            "a rule out of its bounds is refused, its row named");
+    }
+
+    void layout_of_the_view()
+    {
+        const language en = language::english;
+        const json layout = layout_json(en), french = layout_json(language::french);
+        size_t listed = 0;
+        for (const json& sec : layout["sections"].elements())
+            listed += sec["pages"].size();
+        const json& session = layout["pages"]["session"];
+        const json& current = c(session["cards"])[size_t(0)];
+        check(layout["sections"].size() == 5 && listed == 15 && layout["pages"].size() == 15 &&
+            c(layout["sections"])[size_t(1)]["name"].as_string() == text("section_training", en) &&
+            session["master"].as_bool(false) && session["section"].as_string() == "training" &&
+            current["key"].as_string() == "card_current_session" && current["kind"].as_string() == "facts" &&
+            current["actions"].size() == 5,
+            "the layout gives the sections of the rail with their pages, each page its cards and their actions");
+        const json& wait = layout["rows"]["wait_idle"];
+        const json& objective = layout["rows"]["objective"];
+        check(wait["kind"].as_string() == "toggle" && wait["initial"].as_string() == "yes" &&
+            wait["page"].as_string() == "activity" && wait["hint"].as_string() == text("wait_idle_hint", en) &&
+            layout["rows"]["rounds"]["unit"].as_string() == text("unit_rounds", en) &&
+            objective["choices"]["values"].size() == 4 &&
+            c(objective["choices"]["lines"])[size_t(1)].as_string() == text("choice_objective_distillation", en),
+            "a row gives its kind, its first value, its page, its hint, its unit and the words of its choices");
+        // Each row says what guides its filling: the bounds of a number, those of a rule of the activity in the
+        // unit of its row, the form of a text, the values to tick and the most items of a list.
+        const json& rows_of = layout["rows"];
+        check(rows_of["idle_minutes"]["guide"]["min"].as_double() == 1 &&
+            rows_of["idle_minutes"]["guide"]["max"].as_double() == 240 &&
+            rows_of["memory_floor"]["guide"]["min"].as_double() == 5 &&
+            rows_of["memory_floor"]["guide"]["max"].as_double() == 90 &&
+            rows_of["rounds"]["guide"]["max"].as_double() == 1000000 &&
+            rows_of["daily_transfer_mb"]["guide"]["zero_or_min"].as_double() == 64 &&
+            rows_of["master_fingerprint"]["guide"]["pattern"].as_string() == "^[0-9a-f]{64}$" &&
+            rows_of["master_fingerprint"]["guide"]["lower"].as_bool(false) &&
+            rows_of["master_fingerprint"]["guide"]["form"].as_string() == text("guide_fingerprint", en) &&
+            rows_of["computer_name"]["guide"]["max_bytes"].as_int() == 64 &&
+            rows_of["languages"]["kind"].as_string() == "options" &&
+            rows_of["languages"]["choices"]["values"].size() == 5 &&
+            c(rows_of["tasks"]["choices"]["lines"])[size_t(3)].as_string() == text("choice_tasks_translation", en) &&
+            rows_of["teachers"]["kind"].as_string() == "teachers" &&
+            rows_of["teachers"]["guide"]["max_items"].as_int() == 8 &&
+            rows_of["refused_licenses"]["kind"].as_string() == "tags" &&
+            rows_of["refused_licenses"]["guide"]["max_bytes"].as_int() == 64 &&
+            !rows_of["pseudonymize"].contains("guide"),
+            "a row gives what guides its filling: bounds, forms, values to tick and the most items of a list");
+        const json& purge = layout["actions"]["purge"];
+        check(purge["style"].as_string() == "danger" && purge["reach"].as_string() == "administrator" &&
+            purge["confirm"].as_string() == text("confirm_purge", en) &&
+            layout["actions"]["check_updates"]["reach"].as_string() == "anyone" &&
+            layout["actions"]["open_site"]["reach"].as_string() == "window" &&
+            !layout["actions"]["create"].contains("confirm"),
+            "an action gives its style, who may run it and the question it asks first");
+        check(layout["texts"].size() == text_keys().size() && french["language"].as_string() == "fr" &&
+            french["texts"]["role_student"].as_string() == "\xC3\x89l\xC3\xA8ve" &&
+            french["pages"]["documents"]["bar"].size() == 1 &&
+            layout["version"].as_string() == ALBIREO_TRAINING_VERSION &&
+            layout["new_schema"].as_string() == std::string(new_schema),
+            "the layout carries every text in its language, the bar of a page, the version of the component and the "
+            "value of the entry of a new schema");
+    }
+
+    json sample_status()
+    {
+        return json::parse_or_null(R"({"compute": false, "enabled": true,
+            "reasons": ["disabled", "user_active", "gpu_active", "something_new"],
+            "unavailable": ["cpu_temperature", "a_new_sensor"], "resume_in": 125, "cpu_cap": 1,
+            "readings": {"cpu_celsius": 85.5, "gpu_celsius": -1, "memory_available": 0.42, "other_gpu": 0.31,
+                "disk_free": 53687091200},
+            "resources": {"enabled": true, "wait_idle": true, "idle_minutes": 5, "memory_floor": 0.2,
+                "memory_margin": 0.1, "cpu_max_celsius": 90, "cpu_warm_margin": 8, "cpu_cap_percent": 60,
+                "gpu_pause_margin": 5, "gpu_resume_margin": 15, "upload_bytes_per_second": 4000000},
+            "update": {"state": "ready", "staged": "0.2.1", "automatic": true}, "workspace": "D:\\work",
+            "budget": 10737418240, "reserve": -1, "relay": {"url": "https://relay.example/api/"},
+            "policy": {"pseudonymize": true, "max_file_mb": 64,
+                "families": ["text", "pdf", "spreadsheets_of_tomorrow"]},
+            "roles": {"role": {"master": true, "fingerprint": "0123456789abcdef0123456789abcdef"},
+                "installations": {"master": "0f0e0d0c0b0a09080706050403020100"},
+                "student": {"title": "Astro", "accepted": true, "round": 4, "corpus_documents": -1,
+                    "local_loss": 1.5},
+                "master": {"session": "s1", "created": true, "title": "Cygnus", "schema": "main", "version": 2,
+                    "objective": "distillation", "rounds": 3, "rounds_planned": 10, "members": 5, "queued": 2,
+                    "pending": [{"key": "k1"}], "last_rounds": [{"validated": 2.5, "accepted": true},
+                    {"loss": 3, "accepted": false}, {"validated": 2.25, "accepted": true}]},
+                "events": ["2026-12-05T08:00:00Z master: first", "2026-12-05T08:01:00Z student: second", "plain"]},
+            "distillation": {"held": 3, "step": "downloading", "download_percent": 40, "teacher": 1, "teachers": 2,
+                "target": 10, "counts": {"kept": 4, "questions": 9, "rejected": {"length": 2, "question_secret": 1,
+                "unknown_reason": 1}}}})");
+    }
+
+    void state_of_the_view()
+    {
+        const language en = language::english;
         const json s = sample_status();
-        const std::string state = page_text(page::state, s, "", language::english);
-        check(has(state, "Paused\n\n") && has(state, "Reasons: \n") == false && has(state, "Reasons:\n") &&
-            has(state, "Processor cap: 1 %") && has(state, "CPU: 55.5 \xC2\xB0" "C   GPU: -") &&
-            has(state, "Available memory: 42.0 %") && has(state, "Graphics card used by other programs: 31.0 %") &&
-            has(state, "Version 0.2.1 ready, installed automatically"),
-            "the state says why the computation waits, its readings and the update ready");
-        const std::string etat = page_text(page::state, s, "", language::french);
-        check(has(etat, "Plafond du processeur : 1 %") && has(etat, "M\xC3\xA9moire disponible : 42,0 %") &&
-            has(etat, "CPU : 55,5 \xC2\xB0" "C   GPU : -") && has(etat, "Raisons :\n"),
-            "French labels put a space before their colon and their decimals after a comma");
-        check(page_text(page::workspace, s, "", language::english) ==
-            "Folder: D:\\work\nBudget: 10.0 GiB\nFree space kept: -\n", "the workspace, its budget and its "
-            "reserve, a dash for a value the service does not give");
-        const std::string observed = page_text(page::observation, s, "", language::english);
-        check(has(observed, "Master: iteration 3 of 10, 5 members, 2 sendings waiting\n") &&
-            has(observed, "Student: iteration 4, loss 1.5000, 12 documents\n") &&
-            observed.find("second") < observed.find("first"), "the observation names the loop, then the newest "
-            "actions first");
-        const std::string master = page_text(page::master, s, "", language::english);
-        check(has(master, "main") && has(master, "Cygnus") && has(master, "2.5000") &&
-            has(master, "40 %") && has(master, "1 of 2"), "the page of the master says its session, its last "
-            "validated loss and the generation under way");
-        const std::string student = page_text(page::student, s, "", language::english);
-        check(has(student, say("say_member", language::english, {{"{t}", "Astro"}, {"{r}", "4"}, {"{d}", "12"}})) &&
-            has(student, text("no_student", language::english)) == false, "the page of the student says its "
-            "subscription");
-        json more = s;
-        more["policy"] = json::parse_or_null(R"({"max_file_mb": 64})");
-        more["inventory_running"] = true;
-        more["relay"] = json::parse_or_null(R"({"url": "https://relay.example/api/"})");
-        more["resources"] = json::parse_or_null(R"({"idle_minutes": 5})");
-        const std::string data = page_text(page::data, more, "", language::french);
-        check(has(data, "max_file_mb: 64\n") && has(data, text("frozen", language::french)) &&
-            has(data, "Corpus : 12 documents (inventaire en cours)"), "the page of the data gives the policy, then "
-            "the corpus of the subscription and its inventory under way");
-        const std::string settings = page_text(page::settings, more, "", language::english);
-        check(has(settings, "Address of the relay: https://relay.example/api/\n") && has(settings, "-\n") &&
-            has(settings, text("roles_off", language::english)), "the settings give the relay, a dash for no grant");
-        check(page_text(page::resources, more, "", language::english) == "idle_minutes: 5\n",
-            "the resources give their settings");
-        check(page_text(page::student, json(), "", language::german) == text("no_service", language::german) &&
-            page_text(page::state, json::object(), "", language::english) == text("no_service", language::english),
-            "a service that does not answer, or answers without the state of the computation, is said so");
-        pool_entry e;
-        e.name = "gpu-1";
-        e.identity = "0123456789abcdef0123";
-        e.state = "assigned";
-        e.session = "s1";
-        e.schema = "main";
-        e.version = 2;
-        e.drawn = 3;
-        e.score = 0.756;
-        e.same_name = true;
-        const std::string line = pool_line(e, language::english);
-        check(line == "gpu-1   0123456789abcdef   " + text("state_assigned", language::english) + "   main " +
-            say("schema_version", language::english, {{"{n}", "2"}}) + "   " + say("say_pool_contribution",
-            language::english, {{"{s}", "76"}, {"{n}", "3"}}) + "   (" + text("same_name", language::english) + ")",
-            "a computer of the pool with its state, its schema, its contribution and a name others give");
+        const json st = state_json(s, view_choices(), en);
+        const json& hero = st["hero"];
+        check(st["service"].as_bool(false) && st["leads"].as_bool(false) && !st["administrator"].as_bool(true) &&
+            hero["tone"].as_string() == "caution" && hero["title"].as_string() == text("paused", en) &&
+            hero["detail"].as_string() == say("hero_resume_in", en, {{"{m}", "3"}}) && hero["reasons"].size() == 3 &&
+            lists(hero["reasons"], text("pause_user_active", en)) && lists(hero["reasons"], "something_new") &&
+            lists(hero["missing"], text("sensor_cpu_temperature", en)) && lists(hero["missing"], "a_new_sensor") &&
+            hero["banner"]["text"].as_string() == say("banner_ready_automatic", en, {{"{v}", "0.2.1"}}),
+            "the head says why the computation waits, when it may resume, the sensors it lacks and the update ready, "
+            "a reason or a sensor the table does not name in the words of the service");
+        const json& cards = st["cards"];
+        const json& current = cards["card_current_session"];
+        check(cards["card_role"]["badge"].as_string() == text("role_master", en) &&
+            current["badge"].as_string() == text("badge_running", en) &&
+            fact_of(current, text("fact_schema", en)) == "main, " + say("schema_version", en, {{"{n}", "2"}}) &&
+            fact_of(current, text("fact_pending", en)) == "1" && fact_of(current, text("fact_last_loss", en)) ==
+            "2.2500" && fact_of(current, text("fact_objective", en)) == text("choice_objective_distillation", en),
+            "the card of the session shown gives where it stands, its schema, the requests waiting and its last loss");
+        check(fact_of(cards["card_subscription"], text("fact_documents", en)) == text("documents_not_counted", en) &&
+            fact_of(cards["card_corpus"], text("fact_documents", en)) == text("documents_not_counted", en) &&
+            fact_of(cards["card_workspace"], text("fact_budget", en)) == "10.0 " + text("unit_gib", en) &&
+            fact_of(cards["card_workspace"], text("fact_reserve", en)) == "-" &&
+            fact_of(cards["card_relay"], text("fact_grant", en)) == text("grant_none", en) &&
+            cards["card_relay"]["note"].as_string() == text("grant_needed_note", en) &&
+            fact_of(cards["card_relay"], text("fact_installation", en)) == "0f0e0d0c0b0a09080706050403020100" &&
+            fact_of(cards["card_updates"], text("fact_update", en)) == say("update_ready", en, {{"{v}", "0.2.1"}}),
+            "the cards give a corpus not counted yet, the workspace, the grant a master needs with the installation "
+            "it names, and the update ready");
+        const json& gauges = st["gauges"];
+        check(gauges.size() == 4 && c(gauges)[size_t(0)]["value"].as_string() == "85.5 \xC2\xB0" "C" &&
+            c(gauges)[size_t(0)]["tone"].as_string() == "caution" &&
+            c(gauges)[size_t(1)]["value"].as_string() == "42 %" && c(gauges)[size_t(2)]["value"].as_string() ==
+            "1 %" && c(gauges)[size_t(3)]["tone"].as_string() == "caution",
+            "the gauges give a warm processor, the memory left, the cap and the graphics card other programs take");
+        const json& events = st["events"];
+        check(events.size() == 3 && c(events)[size_t(0)]["text"].as_string() == "plain" &&
+            !c(events)[size_t(0)].contains("time") && c(events)[size_t(0)]["role"].as_string() == "service" &&
+            c(events)[size_t(1)]["role"].as_string() == "student" &&
+            c(events)[size_t(1)]["time"].as_string() == "2026-12-05T08:01:00Z" &&
+            c(events)[size_t(2)]["text"].as_string() == "first",
+            "the events come newest first, each with its time and the role that tells it");
+        const json& graph = st["graph"];
+        const json& loss = st["loss"];
+        check(graph["leads"].as_bool(false) && graph["at_work"].as_int(0) == 5 && graph["waiting"].as_int(0) == 1 &&
+            graph["iteration"].as_int(0) == 3 && graph["queued"].as_int(0) == 2 && !graph["running"].as_bool(true) &&
+            loss["losses"].size() == 2 && loss["accepted"].size() == 3 && loss["last"].as_string() == "2.250" &&
+            loss["delta"].as_string() == "\xE2\x88\x92 0.250 " + text("since_last", en) &&
+            loss["better"].as_bool(false), "the drawing of the session counts the members at work and the computers "
+            "waiting, the curve gives the losses validated, the iterations kept and the last change");
+        const json& g = st["generation"];
+        check(g["active"].as_bool(false) && g["step"].as_string() == text("step_downloading", en) &&
+            g["download"].as_int(0) == 40 && g["teacher"].as_string() == say("teacher_of", en, {{"{t}", "1"},
+            {"{n}", "2"}}) && std::fabs(g["part"].as_double() - 0.4) < 1e-9 && g["refused"].size() == 3 &&
+            lists(g["refused"], say("refused_reason", en, {{"{r}", text("rejected_length", en)}, {"{n}", "2"}})) &&
+            lists(g["refused"], say("refused_reason", en, {{"{r}", say("rejected_question", en,
+            {{"{r}", text("rejected_secret", en)}})}, {"{n}", "1"}})) &&
+            lists(g["refused"], say("refused_reason", en, {{"{r}", "unknown_reason"}, {"{n}", "1"}})),
+            "a generation gives its step, its download, its teacher, its share and the dialogues refused with their "
+            "reasons");
+        check(st["families"].size() == 3 && c(st["families"])[size_t(0)].as_string() == text("family_text", en) &&
+            c(st["families"])[size_t(2)].as_string() == "spreadsheets_of_tomorrow",
+            "the families of the policy in words, an unknown one as the service names it");
+        const json& values = st["values"];
+        check(values["wait_idle"].as_string() == "yes" && values["idle_minutes"].as_string() == "5" &&
+            values["memory_floor"].as_string() == "20" && values["upload_bytes_per_second"].as_string() == "4000" &&
+            values["relay_url"].as_string() == "https://relay.example/api/" &&
+            values["max_file_mb"].as_string() == "64" && !values.contains("master_fingerprint") &&
+            !st["folders_known"].as_bool(true), "the rows take the rules of the activity in their units, the relay "
+            "and the policy, its folders left out unless the service gives them");
+        const json& a = st["actions"];
+        check(!a["enable"].as_bool(true) && a["disable"].as_bool(false) && a["pause"].as_bool(false) &&
+            !a["resume"].as_bool(true) && !a["purge"].as_bool(true) && a["leave"].as_bool(false) &&
+            a["inventory"].as_bool(false) && !a["join"].as_bool(true) && a["apply_update"].as_bool(false) &&
+            !a["download_update"].as_bool(true) && a["show_key"].as_bool(false) &&
+            a["copy_installation"].as_bool(false), "the actions that apply to the state, the others held back");
+        const json french = state_json(s, view_choices(), language::french);
+        check(french["hero"]["title"].as_string() == text("paused", language::french) &&
+            c(french["gauges"])[size_t(0)]["value"].as_string() == "85,5 \xC2\xB0" "C" &&
+            fact_of(french["cards"]["card_workspace"], text("fact_budget", language::french)) == "10,0 " +
+            text("unit_gib", language::french), "the state in French, its decimals after a comma");
+        // A computation under way, in the mode of an administrator.
+        json computing = sample_status();
+        computing["compute"] = true;
+        computing["reduced"] = json::parse_or_null(R"(["cpu_warm"])");
+        computing["cpu_cap"] = 45;
+        view_choices administrator;
+        administrator.administrator = true;
+        const json busy = state_json(computing, administrator, en);
+        check(busy["hero"]["tone"].as_string() == "good" &&
+            busy["hero"]["detail"].as_string() == say("hero_computing_detail", en, {{"{c}", "45"}}) &&
+            lists(busy["hero"]["reasons"], text("reduced_cpu_warm", en)) && busy["administrator"].as_bool(false) &&
+            c(busy["gauges"])[size_t(2)]["tone"].as_string() == "accent",
+            "a computation under way says its cap and what lowers it");
+        // A component switched on whose worker cannot be confined, then a component switched off: the switch decides
+        // Enable and Disable, whatever the rules let compute.
+        json unconfined = sample_status();
+        unconfined["confined"] = false;
+        unconfined["switched_on"] = true;
+        unconfined["enabled"] = false;
+        const json locked = state_json(unconfined, view_choices(), en);
+        json off = sample_status();
+        off["switched_on"] = false;
+        const json switched_off = state_json(off, view_choices(), en);
+        check(locked["hero"]["tone"].as_string() == "critical" &&
+            locked["hero"]["title"].as_string() == text("hero_unconfined", en) &&
+            locked["hero"]["detail"].as_string() == text("hero_unconfined_detail", en) &&
+            !locked["actions"]["enable"].as_bool(true) && locked["actions"]["disable"].as_bool(false) &&
+            switched_off["actions"]["enable"].as_bool(false) && !switched_off["actions"]["disable"].as_bool(true),
+            "a worker that cannot be confined is said first, and the switch of the component decides Enable and "
+            "Disable");
+        // A pool longer than the lines the status lists: its counts complete them.
+        json large = sample_status();
+        large["roles"]["master"]["pool"] = json::parse_or_null(R"([{"identity": "i1", "key": "k2", "in_cohort": true},
+            {"identity": "i2", "joining": true}])");
+        large["roles"]["master"]["pool_count"] = 250;
+        large["roles"]["master"]["pending_count"] = 30;
+        const json counted = state_json(large, view_choices(), en);
+        check(counted["graph"]["at_work"].as_int(0) == 249 && counted["graph"]["waiting"].as_int(0) == 31 &&
+            fact_of(counted["cards"]["card_current_session"], text("fact_pending", en)) == "30" &&
+            counted["actions"]["accept"].as_bool(false),
+            "the counts of the pool and of the requests complete the lines the status lists");
+        // The computers that wait for the decision of the master, listed beside the drawing that counts them.
+        json waiting = sample_status();
+        waiting["roles"]["schemas"] = json::parse_or_null(R"([{"schema": "main", "version": 2, "default": true,
+            "pending": [{"key": "k7", "identity": "abcdef0123456789abcdef", "name": "Salon", "memory_mb": 16384,
+            "gpu_mb": 0}], "pool": [{"identity": "i3", "key": "k3", "joining": true}]}])");
+        const json listed = state_json(waiting, view_choices(), en);
+        const json& w = listed["waiting"];
+        check(w["lines"].size() == 2 && !w.contains("count") && w["columns"].size() == 6 &&
+            c(c(w["lines"])[size_t(0)]["cells"])[size_t(0)].as_string() == "Salon" &&
+            c(c(w["lines"])[size_t(0)]["cells"])[size_t(3)].as_string() == text("state_waiting", en) &&
+            c(c(w["lines"])[size_t(0)]["cells"])[size_t(4)].as_string() == "16.0 " + text("unit_gib", en) &&
+            c(c(w["lines"])[size_t(1)]["cells"])[size_t(3)].as_string() == text("state_joining", en) &&
+            w["note"].as_string() == text("waiting_note", en) &&
+            state_json(json::parse_or_null(R"({"compute": false, "roles": {"student": {"session": "s"}}})"),
+                view_choices(), en)["waiting"]["empty"].as_string() == text("waiting_master_only", en) &&
+            state_json(json::parse_or_null(R"({"roles": {"master": {}}})"), view_choices(), en)
+                ["waiting"]["empty"].as_string() == text("hero_no_service", en) &&
+            st["graph"]["waiting_label"].as_string() == text("pool_waiting_one", en) &&
+            st["graph"]["work_label"].as_string() == text("pool_at_work", en),
+            "the computers waiting for their master are listed with their schema and what they declared, on the "
+            "computer of the master alone, and the drawing names its boxes in the singular or the plural");
+        // The entry of a new schema: no session of the master shown, its teachers and its actions held back.
+        view_choices fresh;
+        fresh.schema = new_schema;
+        const json made = state_json(s, fresh, en);
+        check(made["lists"]["teacher_assigned"]["values"].size() == 1 &&
+            c(made["lists"]["teacher_assigned"]["values"])[size_t(0)].as_string() == "-1" &&
+            !made["actions"]["pause"].as_bool(true) && !made["actions"]["export"].as_bool(true) &&
+            !made["actions"]["dissolve"].as_bool(true),
+            "the entry of a new schema shows no session, the draw alone among the teachers and no action on a session");
+        // The service away.
+        const json away = state_json(json(), view_choices(), en);
+        bool held = true;
+        for (const auto& kv : away["actions"].items())
+            held = held && !kv.second.as_bool(false);
+        check(!away["service"].as_bool(true) && away["hero"]["tone"].as_string() == "critical" &&
+            away["gauges"].size() == 0 && away["events"].size() == 0 && away["values"].size() == 0 && held &&
+            away["pool"]["empty"].as_string() == text("roles_off", en),
+            "a service that does not answer is said so, with no reading, no value and no action");
+    }
+
+    void rules_of_the_activity()
+    {
+        const json current = json::parse_or_null(R"({"enabled": true, "idle_minutes": 5, "memory_floor": 0.2,
+            "gpu_pause_margin": 5, "gpu_resume_margin": 15,
+            "schedule": [{"weekdays": 31, "begin": 480, "end": 1080}]})");
+        std::string row = "?";
+        json r = resources_of({{"wait_idle", "no"}, {"idle_minutes", "12"}, {"memory_floor", "35"},
+            {"upload_bytes_per_second", "1 500,5"}, {"cpu_cap_percent", "70"}}, current, row);
+        check(row.empty() && !r["wait_idle"].as_bool(true) && r["idle_minutes"].as_double() == 12 &&
+            std::fabs(r["memory_floor"].as_double() - 0.35) < 1e-12 &&
+            std::fabs(r["upload_bytes_per_second"].as_double() - 1500500) < 1e-6 &&
+            r["cpu_cap_percent"].is_integer() && r["cpu_cap_percent"].as_int() == 70 && r["enabled"].as_bool(false) &&
+            r["schedule"].size() == 1, "the rows go into the settings in their units, a comma read as a point and "
+            "spaces left out, the other settings kept");
+        const std::vector<std::pair<std::string, std::string>> refused = {{"idle_minutes", "0"},
+            {"memory_floor", "95"}, {"cpu_cap_percent", "70.5"}, {"wait_idle", "perhaps"}, {"rest_minutes", "x"},
+            {"upload_bytes_per_second", "5"}};
+        for (const auto& bad : refused)
+        {
+            r = resources_of({{bad.first, bad.second}}, current, row);
+            check(r.is_null() && row == bad.first, "the rule " + bad.first + " at " + bad.second + " is refused");
+        }
+        r = resources_of({{"gpu_pause_margin", "20"}}, current, row);
+        check(r.is_null() && row == "gpu_resume_margin",
+            "a margin of resumption of the card that does not exceed its margin of pause is refused");
+        r = resources_of({{"memory_floor", "90"}}, current, row);
+        check(row.empty() && std::fabs(r["memory_floor"].as_double() - 0.9) < 1e-12, "a rule at its bound is taken");
+        // A rule between two whole numbers of its row shows as a whole number in digits, in every language, and a row
+        // that still shows it keeps the rule exactly.
+        json status = json::parse_or_null(R"({"compute": false, "resources": {"memory_floor": 0.255,
+            "upload_bytes_per_second": 1234567, "idle_minutes": 7}})");
+        const json fr = state_json(status, view_choices(), language::french)["values"];
+        r = resources_of({{"memory_floor", fr["memory_floor"].as_string()},
+            {"upload_bytes_per_second", fr["upload_bytes_per_second"].as_string()},
+            {"idle_minutes", fr["idle_minutes"].as_string()}}, status["resources"], row);
+        check(fr["memory_floor"].as_string() == "26" && fr["upload_bytes_per_second"].as_string() == "1235" &&
+            fr["idle_minutes"].as_string() == "7" && row.empty() &&
+            std::fabs(r["memory_floor"].as_double() - 0.255) < 1e-12 &&
+            std::fabs(r["upload_bytes_per_second"].as_double() - 1234567) < 1e-6,
+            "a rule shows as a whole number of its row in French too, and a row left as shown keeps it exactly");
+    }
+
+    // The computers waiting in several schemas, and those that the master accepted alone.
+    void waiting_in_the_pool()
+    {
+        const language en = language::english;
+        json status = json::parse_or_null(R"({"compute": false, "roles": {"role": {"master": true},
+            "master": {"members": 1, "pool": [{"identity": "i1", "key": "k1", "in_cohort": true}]},
+            "schemas": [{"schema": "main", "version": 1, "default": true, "pending": [{"key": "k7", "identity": "a7"}],
+            "pool": [{"identity": "i1", "key": "k1"}, {"identity": "i3", "key": "k3", "joining": true}]},
+            {"schema": "legal", "version": 2, "pending": [{"key": "k8", "identity": "a8"},
+            {"key": "k9", "identity": "a9"}]}]}})");
+        json st = state_json(status, view_choices(), en);
+        check(st["waiting"]["lines"].size() == 4 && st["graph"]["waiting"].as_int(0) == 4 &&
+            st["graph"]["at_work"].as_int(0) == 1 && st["graph"]["work_label"].as_string() == text("pool_at_work_one",
+            en) && st["waiting"]["note"].as_string() == text("waiting_note", en),
+            "the drawing counts the computers waiting in every schema, as the card under it lists them");
+        check(st["graph"]["footer"].as_string() == say("graph_footer", en, {{"{m}", "1"}, {"{q}", "0"}, {"{r}", "0"}}),
+            "the members of the session the drawing names leave the computers waiting out");
+        status["roles"]["schemas"] = json::parse_or_null(R"([{"schema": "main", "version": 1, "default": true,
+            "pending": [], "pool": [{"identity": "i3", "key": "k3", "joining": true}]}])");
+        st = state_json(status, view_choices(), en);
+        check(st["waiting"]["lines"].size() == 1 && !st["waiting"].contains("note") &&
+            st["graph"]["waiting"].as_int(0) == 1 && st["graph"]["waiting_label"].as_string() ==
+            text("pool_waiting_one", en),
+            "a computer the master accepted waits for the iteration: no decision is asked");
+        // The singular forms of the grant and of the contribution of a member.
+        check(say("grant_words_one", en, {{"{n}", "a"}, {"{s}", "1"}, {"{d}", "d"}}).find("1 session,") !=
+            std::string::npos && say("pool_contribution_one", en, {{"{s}", "50"}, {"{n}", "1"}}) ==
+            "50 % over 1 iteration", "one session and one iteration are said in the singular");
+    }
+
+    void sentences_of_the_window()
+    {
         json schema = json::object();
         schema["schema"] = "main";
         schema["version"] = 3;
@@ -807,14 +1231,19 @@ int main()
         service_answers();
         checks_of_the_updates();
         texts_of_the_windows();
-        pages_of_the_windows();
+        layout_of_the_window();
         lists_of_the_rows();
         typed_values();
         policy_requests();
         master_requests();
         pool_requests();
         other_requests();
-        sentences_of_the_pages();
+        window_requests();
+        layout_of_the_view();
+        state_of_the_view();
+        rules_of_the_activity();
+        waiting_in_the_pool();
+        sentences_of_the_window();
     }
     catch (const std::exception& e)
     {

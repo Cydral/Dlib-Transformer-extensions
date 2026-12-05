@@ -39,12 +39,14 @@
     subscription of the student, kept across restarts by their checkpoints, their secrets sealed by
     DPAPI for LocalSystem in the folder state. The worker computes the model of the student, and
     starts only while a subscription runs; the collector of the console session takes the inventory
-    of the documents of its account for the corpus of the subscription, every six hours at most and
-    while the computer computes, pseudonymized by Pseudalis as the policy of the session asks. A
-    master that brings its data has the collector read the folder its administrator chose
-    (master_data()), under the local policy and pseudonymized as it asks, in an area of
-    the workspace emptied before and after, and at the start of the service; a stop or an
-    uninstallation of the roles ends that reading and waits for it. The export of the model is
+    of the documents of its account for the corpus of the subscription, every hour at most while the
+    computer computes, or at once when the window asks for it or a student joins, while the computer
+    computes or the presence of the user alone holds the computation back, pseudonymized by Pseudalis
+    as the policy of the session asks. A master that
+    brings its data has the collector read the folder its administrator chose (master_data()), under
+    the local policy and pseudonymized as it asks, in an area of the workspace emptied before and
+    after, and at the start of the service; a stop or an uninstallation of the roles ends that reading
+    and waits for it. The export of the model is
     written as the client of the window, in a folder that is no link. The uninstallation ends both
     roles, gives their ends a minute to reach the relay, then purges here the checkpoints, the
     workspace, the corpora of Pseudalis, the journal and the folder of the state before it answers;
@@ -56,9 +58,9 @@
     requests to the relay in progress (http_cancel_all()) and those of the worker before the roles
     stop, and a stop of the roles ends the collector of an inventory under way, whose documents keep
     their decisions.
-    A session open without a fresh report of its agent counts as active: the computer computes
-    only while every open session reports its idleness, and a logon, an unlock or a connection to
-    a session counts as an input.
+    A session open without a fresh report of its agent holds the computation back (agent_missing)
+    while the settings wait for the idle computer or pause for a full screen: its input and its
+    display are unknown. A logon, an unlock or a connection to a session counts as an input.
     The data folder (%ProgramData%\Albireo-Training) is changed by SYSTEM and the administrators
     only (secure_folder()): the service refuses to run on a folder another account could have
     prepared, reads its settings only from a file that SYSTEM or the administrators own, and keeps
@@ -606,7 +608,14 @@ namespace
         std::atomic<bool> master_data_stop_{false};    // the roles stop or uninstall: no reading runs or starts
         void end_collector();
         std::thread corpus_thread_;
-        std::atomic<bool> corpus_running_{false}, corpus_requested_{false};
+        std::atomic<bool> corpus_running_{false};
+        // The inventories asked (by the window, or by a student that joins), counted, and the count the thread of the
+        // roles took or dropped: a request made after the roles were read is never dropped on their account.
+        std::atomic<unsigned long long> corpus_asks_{0};
+        unsigned long long corpus_served_ = 0;
+        // The presence of the user alone holds the computation back (the last decision of the protection).
+        std::atomic<bool> held_by_user_{false};
+        double corpus_tried_ = -1e9;           // the last start of an inventory, on the thread of the roles
         std::atomic<bool> corpus_stop_{false};
 
         /*
@@ -707,11 +716,11 @@ namespace
 
     void training_service::readings_of_sessions(host_readings& r)
     {
-        // Every active session needs a report younger than 5 s, else it counts as active.
+        // Every active session needs a report younger than 5 s, else its input and its display are unknown.
         WTS_SESSION_INFOW* sessions = nullptr;
         DWORD count = 0;
         double idle = 24 * 3600;
-        bool busy = false;
+        bool busy = false, missing = false;
         const double t = now();
         if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count))
         {
@@ -720,9 +729,11 @@ namespace
             {
                 if (sessions[i].State != WTSActive || sessions[i].SessionId == 0) continue;
                 const auto it = agents_.find(sessions[i].SessionId);
+                // Its input and its display unknown: the protection holds the computation back as it would for
+                // either (agent_missing).
                 if (it == agents_.end() || t - it->second.at > 5)
                 {
-                    idle = 0;
+                    missing = true;
                     continue;
                 }
                 idle = std::min(idle, it->second.idle_seconds);
@@ -732,12 +743,13 @@ namespace
         }
         else
         {
-            idle = 0;
+            missing = true;
         }
         // A logon, an unlock or a connection counts as an input.
         idle = std::min(idle, std::max(0.0, t - session_event_at_.load()));
         r.idle_seconds = idle;
         r.busy_display = busy;
+        r.agent_missing = missing;
     }
 
     void training_service::albireo_prober(std::atomic<bool>& stop)
@@ -2664,28 +2676,42 @@ namespace
             json roles;
             if (std::shared_ptr<training_host> h = host())
             {
+                // The inventories asked before the roles are read, which roles without a subscription drop.
+                const unsigned long long asks = corpus_asks_.load();
+                bool read = false;
                 try
                 {
                     h->tick();
                     roles = roles_status(*h);
+                    read = true;
                 }
                 catch (const std::exception& e)
                 {
                     log_error(std::string("roles: ") + e.what());
                 }
                 student_active_ = roles.contains("student");
-                // The inventory: asked, never taken, or older than six hours, while the computer computes, and never
-                // during an uninstallation.
-                if (student_active_ && !corpus_running_ && computing_ && !uninstalling_)
+                /*
+                    The inventory: asked from the window or by a student that joins, at once while the computer
+                    computes or nothing but the presence of the user holds the computation back, the administrator
+                    being at the computer; never taken, or older than an hour, while the computer computes, a quarter
+                    of an hour at least after the last attempt, so that a collector that cannot start (no console
+                    session) is not started again every two seconds; never during an uninstallation. A request made
+                    before roles without a subscription were read is dropped.
+                */
+                if (read && !student_active_)
+                    corpus_served_ = asks;
+                const bool asked = corpus_asks_.load() != corpus_served_ && (computing_ || held_by_user_);
+                if (student_active_ && !corpus_running_ && (computing_ || asked) && !uninstalling_)
                 {
                     const long long age = h->corpus_age();
-                    if (corpus_requested_ || age < 0 || age > 6 * 3600)
+                    if (asked || ((age < 0 || age > 3600) && now() - corpus_tried_ >= 900))
                     {
                         if (corpus_thread_.joinable())
                             corpus_thread_.join();
                         // A stop that an uninstallation left behind ends no later inventory.
                         corpus_stop_ = false;
-                        corpus_requested_ = false;
+                        corpus_served_ = corpus_asks_.load();
+                        corpus_tried_ = now();
                         corpus_running_ = true;
                         corpus_thread_ = std::thread([this, h] { corpus_inventory(h); });
                     }
@@ -4027,7 +4053,7 @@ namespace
             const student_request r = student_request::from_json(o.raw("student"));
             o.done();
             reply = h->join_session(r);
-            corpus_requested_ = true;
+            ++corpus_asks_;
         }
         else if (type == "student_leave")
         {
@@ -4039,7 +4065,7 @@ namespace
         else if (type == "inventory")
         {
             o.done();
-            corpus_requested_ = true;
+            ++corpus_asks_;
             reply["ok"] = true;
         }
         return reply;
@@ -4188,6 +4214,7 @@ namespace
         const disk_budget budget = automatic_disk_budget(total.QuadPart, free_bytes.QuadPart);
         resource_settings applied = resources;
         applied.enabled = enabled && confined;
+        bool switched_on = enabled;
         protection_engine engine(applied, budget.reserve);
         std::string last_reasons = "-";
         // The processor time Albireo takes while the student holds its teacher, charged to the student.
@@ -4211,6 +4238,7 @@ namespace
                 {
                     applied = settings_.resources;
                     applied.enabled = settings_.enabled && confined;
+                    switched_on = settings_.enabled;
                     engine.set_settings(applied);
                     settings_changed_ = false;
                 }
@@ -4243,6 +4271,13 @@ namespace
             const protection_decision d = engine.update(r);
             manage_worker(d);
             computing_ = d.compute;
+            // Whether the presence of the user alone holds the computation back, which an inventory the window asks
+            // for passes over.
+            bool by_user = !d.compute;
+            for (const auto& w : d.reasons)
+                by_user = by_user && (w == "user_active" || w == "gpu_active" || w == "busy_display" ||
+                    w == "agent_missing");
+            held_by_user_ = by_user;
             std::string reasons;
             for (const auto& w : d.reasons) reasons += (reasons.empty() ? "" : ",") + w;
             if (reasons != last_reasons)
@@ -4305,6 +4340,9 @@ namespace
             }
             s["update"] = update;
             s["enabled"] = applied.enabled;
+            // The switch of the component as its administrator set it, which a confinement that does not hold leaves
+            // without effect.
+            s["switched_on"] = switched_on;
             s["confined"] = confined;
             s["compute"] = d.compute;
             s["keep_worker"] = d.keep_worker;
@@ -4691,9 +4729,14 @@ namespace
             // The address of the relay and the grant of its operator, which the window enters.
             strict_object o(request, "request", 4);
             o.choice("type", {"relay"});
-            const relay_settings r = relay_settings::from_json(o.raw("settings"));
+            const json given = o.raw("settings");
+            relay_settings r = relay_settings::from_json(given);
             o.done();
             std::lock_guard<std::mutex> lock(m_);
+            // The window never reads the grant back: settings without one keep the grant in place, an empty one
+            // removes it.
+            if (!given.contains("grant"))
+                r.grant = settings_.relay.grant;
             settings_.relay = r;
             // What the window shows of it, read once per change: a signature checked every half second would
             // cost the computer for nothing.
@@ -5097,8 +5140,10 @@ namespace
 
 int wmain(int argc, wchar_t** argv)
 {
+    // The libraries it loads by their name come from System32 alone, those it imports that Windows does not load from
+    // there by itself included, which a build of MinGW loads at their first call (CMakeLists.txt).
     SetDllDirectoryW(L"");
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     const std::wstring mode = argc > 1 ? argv[1] : L"";
     if (mode == L"--console")

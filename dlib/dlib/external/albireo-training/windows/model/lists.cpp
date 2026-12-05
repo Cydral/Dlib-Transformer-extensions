@@ -3,6 +3,7 @@
 #include "lists.h"
 
 #include "../../core/policy.h"
+#include "requests.h"
 #include "sentences.h"
 
 namespace albireo
@@ -58,15 +59,7 @@ namespace window_model
         for (const json& s : roles["schemas"].elements())
             if (!s["default"].as_bool(false))
                 add(list, schema_line(s, l), s["session"].as_string());
-        add(list, text("schema_new", l), std::string());
-        return list;
-    }
-
-    choice_list pool_list(const std::vector<pool_entry>& pool, language l)
-    {
-        choice_list list;
-        for (const pool_entry& e : pool)
-            add(list, pool_line(e, l), e.identity);
+        add(list, text("schema_new", l), new_schema);
         return list;
     }
 
@@ -135,8 +128,8 @@ namespace window_model
             v["import_folder"] = p["import_folder"].as_string();
         }
         v["max_file_mb"] = std::to_string(p["max_file_mb"].as_int(64));
-        v["pseudonymize"] = yes_no(p["pseudonymize"].as_bool(true));
-        v["import_pseudonymize"] = yes_no(p["import_pseudonymize"].as_bool(true));
+        v["pseudonymize"] = yes_no(p["pseudonymize"].as_bool(false));
+        v["import_pseudonymize"] = yes_no(p["import_pseudonymize"].as_bool(false));
         v["local_documents"] = yes_no(p["local_documents"].as_bool(true));
         v["teacher_generation"] = yes_no(p["teacher_generation"].as_bool(true));
         v["refused_licenses"] = joined(p["refused_licenses"]);

@@ -1,6 +1,6 @@
 // Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 // License: Boost Software License   See LICENSE.txt for the full license.
-// Resources of albireo-training.exe, the icon and its window (generated from windows/tray.rc.in).
+// Resources of albireo-training.exe, the icon and the window (generated from windows/tray.rc.in).
 // The version resource gives the version of common/version.h, which tools/publish_training.py
 // checks against the version it publishes.
 
@@ -17,7 +17,6 @@ IDI_TRAY ICON "@TRAINING_SOURCE_DIR@/resources/tray.ico"
 IDI_TRAY_BUSY ICON "@TRAINING_SOURCE_DIR@/resources/tray-busy.ico"
 IDI_TRAY_OFF ICON "@TRAINING_SOURCE_DIR@/resources/tray-off.ico"
 IDI_TRAY_UPDATE ICON "@TRAINING_SOURCE_DIR@/resources/tray-update.ico"
-IDB_MARK RCDATA "@TRAINING_SOURCE_DIR@/resources/mark.png"
 
 
 VS_VERSION_INFO VERSIONINFO

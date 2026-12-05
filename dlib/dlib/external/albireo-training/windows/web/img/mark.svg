@@ -1,0 +1,40 @@
+<!-- Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+     License: Boost Software License   See LICENSE.txt for the full license. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2550"/>
+      <stop offset="1" stop-color="#0e1430"/>
+    </linearGradient>
+    <radialGradient id="core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffe2a8"/>
+      <stop offset="0.45" stop-color="#f2b544"/>
+      <stop offset="1" stop-color="#e88f3c" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="node" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.4" stop-color="#8fb0ff"/>
+      <stop offset="1" stop-color="#3d6bff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#ground)"/>
+  <g stroke="#f2b544" stroke-opacity="0.75" stroke-width="1.6" stroke-linecap="round">
+    <path d="M32 33 L33 13 M32 33 L14 25 M32 33 L50 25 M32 33 L21 48 M32 33 L44 48"/>
+  </g>
+  <circle cx="32" cy="33" r="10" fill="url(#core)"/>
+  <circle cx="32" cy="33" r="3.6" fill="#fff4dc"/>
+  <g fill="url(#node)">
+    <circle cx="33" cy="13" r="6"/>
+    <circle cx="14" cy="25" r="6"/>
+    <circle cx="50" cy="25" r="5"/>
+    <circle cx="21" cy="48" r="5"/>
+    <circle cx="44" cy="48" r="6"/>
+  </g>
+  <g fill="#ffffff">
+    <circle cx="33" cy="13" r="2"/>
+    <circle cx="14" cy="25" r="2"/>
+    <circle cx="50" cy="25" r="1.6"/>
+    <circle cx="21" cy="48" r="1.6"/>
+    <circle cx="44" cy="48" r="2"/>
+  </g>
+</svg>

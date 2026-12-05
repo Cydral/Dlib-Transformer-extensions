@@ -39,9 +39,9 @@
                                                     that carries no payload uninstalls and does nothing
                                                     else, whether it is started with /uninstall or without
                                                     options from the list of the installed programs
-    The programs travel in the installer as a ZIP resource (PAYLOAD), with the window of WinUI 3 and its
-    runtime in window\ and the licenses in licenses\ (windows/payload.cmake), which the installer weighs
-    before anything changes. Each file is written beside the one it replaces, then the two swap names; the
+    The programs travel in the installer as a ZIP resource (PAYLOAD), with the loader of WebView2, the page of
+    the window in web\ and the licenses in licenses\ (windows/payload.cmake), which the installer weighs before
+    anything changes. Each file is written beside the one it replaces, then the two swap names; the
     service AlbireoTraining (LocalSystem, automatic delayed start) is registered or updated, the icon is
     registered in the Run key of the machine and started at once in the session of the user, with its window
     open where the installation is not silent, and training-files.json lists what was installed, which the
@@ -99,7 +99,9 @@
 #include "../common/version.h"
 #include "../core/channel.h"
 #include "../core/keys.h"
+#include "admin_token.h"
 #include "confine.h"
+#include "desktop_shell.h"
 #include "resource.h"
 #include "service_pipe.h"
 #include "setup_lock.h"
@@ -118,6 +120,8 @@ namespace
 {
     const wchar_t* const service_name = L"AlbireoTraining";
     bool silent = false;
+    // Whether COM holds the security of wWinMain(), which the installer needs before it asks the desktop anything.
+    bool com_hardened = false;
     // With the wizard, what the installation says waits for its last page; without it, every line goes to
     // the console that the shell gave the installer, and an error to a message box.
     bool wizard_shown = false;
@@ -369,6 +373,23 @@ namespace
     {
         opened_service o(SERVICE_CHANGE_CONFIG | SERVICE_START);
         if (o.s.h) set_failure_actions(o.s.h, true);
+    }
+
+    /*
+        Whether the restarts after a failure are on, as the installation sets them; true when they cannot be read.
+        An administrator may turn them off: a stop that no installation makes puts them back only when they were on.
+    */
+    bool recovery_on()
+    {
+        opened_service o(SERVICE_QUERY_CONFIG);
+        if (!o.s.h) return true;
+        DWORD size = 0;
+        QueryServiceConfig2W(o.s.h, SERVICE_CONFIG_FAILURE_ACTIONS, nullptr, 0, &size);
+        if (size == 0) return true;
+        std::vector<unsigned long long> storage(size / sizeof(unsigned long long) + 1);
+        const SERVICE_FAILURE_ACTIONSW* failure = reinterpret_cast<const SERVICE_FAILURE_ACTIONSW*>(storage.data());
+        return !QueryServiceConfig2W(o.s.h, SERVICE_CONFIG_FAILURE_ACTIONS, reinterpret_cast<LPBYTE>(storage.data()),
+            static_cast<DWORD>(storage.size() * sizeof(storage[0])), &size) || failure->cActions > 0;
     }
 
     // Whether the service waits for its deletion, which the next start of Windows ends: a change that changes
@@ -716,67 +737,40 @@ namespace
         desktop of its shell starts the program, so that the window does not inherit the rights of the
         installer. Returns false when no desktop answers, which a session without Explorer does.
     */
+    /*
+        The security of COM for the whole installer, set before any call: SYSTEM and the administrators alone, at the
+        high level of integrity, may call what it gives out; no object that another process hands back loads a
+        marshaler of its own, no server starts as this program, and a server may identify it but not act as it.
+    */
+    bool harden_com()
+    {
+        PSECURITY_DESCRIPTOR relative = nullptr;
+        const wchar_t* const callers = L"O:BAG:BAD:(A;;0x3;;;SY)(A;;0x3;;;BA)S:(ML;;NX;;;HI)";
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(callers, SDDL_REVISION_1, &relative, nullptr))
+            return false;
+        // COM takes a descriptor in its absolute form, which lives as long as the process.
+        static std::vector<BYTE> absolute, dacl, sacl, owner, group;
+        DWORD sizes[5] = {0, 0, 0, 0, 0};
+        MakeAbsoluteSD(relative, nullptr, &sizes[0], nullptr, &sizes[1], nullptr, &sizes[2], nullptr, &sizes[3],
+            nullptr, &sizes[4]);
+        absolute.assign(sizes[0] + 1, 0);
+        dacl.assign(sizes[1] + 1, 0);
+        sacl.assign(sizes[2] + 1, 0);
+        owner.assign(sizes[3] + 1, 0);
+        group.assign(sizes[4] + 1, 0);
+        const bool made = MakeAbsoluteSD(relative, absolute.data(), &sizes[0], reinterpret_cast<PACL>(dacl.data()),
+            &sizes[1], reinterpret_cast<PACL>(sacl.data()), &sizes[2], owner.data(), &sizes[3], group.data(),
+            &sizes[4]) != FALSE;
+        LocalFree(relative);
+        return made && SUCCEEDED(CoInitializeSecurity(absolute.data(), -1, nullptr, nullptr,
+            RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IDENTIFY, nullptr, EOAC_NO_CUSTOM_MARSHAL | EOAC_DISABLE_AAA,
+            nullptr));
+    }
+
     bool open_window_for_user(const std::string& program, const std::string& args)
     {
-        bool ok = false;
-        // The apartment comes from wmain(), which holds it for the whole installation.
-        IShellWindows* windows = nullptr;
-        if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_IShellWindows,
-                reinterpret_cast<void**>(&windows))))
-        {
-            VARIANT empty;
-            VariantInit(&empty);
-            long window = 0;
-            IDispatch* desktop = nullptr;
-            if (SUCCEEDED(windows->FindWindowSW(&empty, &empty, SWC_DESKTOP, &window, SWFO_NEEDDISPATCH, &desktop)) &&
-                desktop != nullptr)
-            {
-                IServiceProvider* provider = nullptr;
-                IShellBrowser* browser = nullptr;
-                IShellView* view = nullptr;
-                IDispatch* background = nullptr;
-                IShellFolderViewDual* folder = nullptr;
-                IDispatch* application = nullptr;
-                IShellDispatch2* shell = nullptr;
-                if (SUCCEEDED(desktop->QueryInterface(IID_IServiceProvider,
-                        reinterpret_cast<void**>(&provider))) &&
-                    SUCCEEDED(provider->QueryService(SID_STopLevelBrowser, IID_IShellBrowser,
-                        reinterpret_cast<void**>(&browser))) &&
-                    SUCCEEDED(browser->QueryActiveShellView(&view)) &&
-                    SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_IDispatch,
-                        reinterpret_cast<void**>(&background))) &&
-                    SUCCEEDED(background->QueryInterface(IID_IShellFolderViewDual,
-                        reinterpret_cast<void**>(&folder))) &&
-                    SUCCEEDED(folder->get_Application(&application)) &&
-                    SUCCEEDED(application->QueryInterface(IID_IShellDispatch2,
-                        reinterpret_cast<void**>(&shell))))
-                {
-                    BSTR file = SysAllocString(widen(program).c_str());
-                    VARIANT line, directory, operation, show;
-                    VariantInit(&line);
-                    VariantInit(&directory);
-                    VariantInit(&operation);
-                    VariantInit(&show);
-                    line.vt = VT_BSTR;
-                    line.bstrVal = SysAllocString(widen(args).c_str());
-                    show.vt = VT_I4;
-                    show.lVal = SW_SHOWNORMAL;
-                    ok = SUCCEEDED(shell->ShellExecute(file, line, directory, operation, show));
-                    VariantClear(&line);
-                    SysFreeString(file);
-                }
-                if (shell) shell->Release();
-                if (application) application->Release();
-                if (folder) folder->Release();
-                if (background) background->Release();
-                if (view) view->Release();
-                if (browser) browser->Release();
-                if (provider) provider->Release();
-                desktop->Release();
-            }
-            windows->Release();
-        }
-        return ok;
+        // The apartment comes from wmain(), which holds it for the whole installation, with its security.
+        return com_hardened && win::open_as_user(widen(program), widen(args));
     }
 
     /*
@@ -984,6 +978,35 @@ namespace
                                 "da SYSTEM e dagli amministratori: scegliere un'altra cartella.",
                                 "{d}, o un v\xC3\xADnculo de su ruta, pertenece a una cuenta distinta de SYSTEM y de "
                                 "los administradores: elija otra carpeta."}},
+            {"folder_link", {"The path of {d} goes through a link or a junction: choose a folder whose path has none.",
+                             "Le chemin de {d} passe par un lien ou une jonction : choisissez un dossier dont le "
+                             "chemin n'en contient aucun.",
+                             "Der Pfad von {d} f\xC3\xBChrt \xC3\xBC" "ber einen Link oder eine Verbindung: "
+                             "W\xC3\xA4hlen Sie einen Ordner, dessen Pfad keine enth\xC3\xA4lt.",
+                             "Il percorso di {d} passa per un collegamento o una giunzione: scegliere una cartella "
+                             "il cui percorso non ne contenga.",
+                             "La ruta de {d} pasa por un v\xC3\xADnculo o una uni\xC3\xB3n: elija una carpeta cuya "
+                             "ruta no contenga ninguno."}},
+            {"folder_busy", {"{d} is in use by a program and cannot be made anew: close that program, or choose "
+                             "another folder.",
+                             "{d} est utilis\xC3\xA9 par un programme et ne peut pas \xC3\xAAtre refait : fermez ce "
+                             "programme, ou choisissez un autre dossier.",
+                             "{d} wird von einem Programm verwendet und kann nicht neu angelegt werden: "
+                             "Schlie\xC3\x9F" "en Sie dieses Programm, oder w\xC3\xA4hlen Sie einen anderen Ordner.",
+                             "{d} \xC3\xA8 in uso da parte di un programma e non pu\xC3\xB2 essere ricreata: chiudere "
+                             "il programma, oppure scegliere un'altra cartella.",
+                             "{d} est\xC3\xA1 en uso por un programa y no puede crearse de nuevo: cierre ese programa, "
+                             "o elija otra carpeta."}},
+            {"folder_open", {"Other accounts than SYSTEM and the administrators could change {d} before the "
+                             "installation: delete it, or choose another folder.",
+                             "D'autres comptes que SYSTEM et les administrateurs pouvaient modifier {d} avant "
+                             "l'installation : supprimez-le, ou choisissez un autre dossier.",
+                             "Andere Konten als SYSTEM und die Administratoren konnten {d} vor der Installation "
+                             "\xC3\xA4ndern: L\xC3\xB6schen Sie den Ordner, oder w\xC3\xA4hlen Sie einen anderen.",
+                             "Account diversi da SYSTEM e dagli amministratori potevano modificare {d} prima "
+                             "dell'installazione: eliminarla, oppure scegliere un'altra cartella.",
+                             "Otras cuentas distintas de SYSTEM y de los administradores pod\xC3\xAD" "an "
+                             "modificar {d} antes de la instalaci\xC3\xB3n: elim\xC3\xADnela o elija otra carpeta."}},
             {"folder_long", {"{d} is too long a path: the files of the component would go beyond the length Windows "
                              "takes. Choose a shorter path.",
                              "{d} est un chemin trop long : les fichiers du composant d\xC3\xA9passeraient la "
@@ -1285,15 +1308,19 @@ namespace
         return total;
     }
 
-    // The programs that this installer builds, which carry its version; the libraries the window brings carry theirs.
+    // The programs that this installer builds, which carry its version; the loader of WebView2 carries its own.
     const char* const component_programs[] = {"albireo-training-service.exe", "albireo-training-worker.exe",
-        "albireo-training-collector.exe", "albireo-training.exe", "window/AlbireoTraining.exe"};
+        "albireo-training-collector.exe", "albireo-training.exe"};
+    // What the window needs beside the icon: the loader of WebView2 and its page.
+    const char* const window_members[] = {"webview2loader.dll", "web/index.html", "web/js/app.js",
+        "web/js/icons.js", "web/js/backdrop.js", "web/css/app.css", "web/img/mark.svg"};
 
     /*
         What makes the payload unfit, weighed before anything stops or changes: a member whose name is not one of a
         payload (common/payload.h), two members that Windows would write to one file, a file the installer writes
-        itself, one of the four programs missing, or a program of the component that carries another version than
-        this installer. Empty when the payload can be copied.
+        itself, one of the four programs, the loader of WebView2 or a file of the page of the window missing, or a
+        program of the component that carries another version than this installer. Empty when the payload can be
+        copied.
     */
     std::string payload_problem(const std::string& zip)
     {
@@ -1325,9 +1352,12 @@ namespace
                             ", not " + ALBIREO_TRAINING_VERSION;
                 }
             }
-            for (size_t i = 0; i < 4; ++i)
-                if (std::find(names.begin(), names.end(), std::string(component_programs[i])) == names.end())
-                    return std::string("the payload lacks ") + component_programs[i];
+            for (const char* program : component_programs)
+                if (std::find(names.begin(), names.end(), std::string(program)) == names.end())
+                    return std::string("the payload lacks ") + program;
+            for (const char* member : window_members)
+                if (std::find(names.begin(), names.end(), std::string(member)) == names.end())
+                    return std::string("the payload lacks ") + member;
         }
         catch (const std::exception& ex)
         {
@@ -1378,6 +1408,90 @@ namespace
         for (size_t at = name.rfind('/'); at != std::string::npos && at > 0; at = name.rfind('/', at - 1))
             if (!RemoveDirectoryW(widen(join_path(dir, payload_windows_path(name.substr(0, at)))).c_str()))
                 return;
+    }
+
+    // Deletes the entry of h, which goes once h closes at the latest; a file marked read-only loses that mark first.
+    bool delete_held(HANDLE h)
+    {
+        /*
+            With the semantics of POSIX where Windows has them (version 1709 on), the name goes at once, a file that a
+            program still holds included, and the folder that held it empties: FILE_DISPOSITION_INFO_EX, of the class
+            21 (FileDispositionInfoEx), with its flags DELETE, POSIX_SEMANTICS and IGNORE_READONLY_ATTRIBUTE, which
+            the headers give for those versions alone.
+        */
+        struct { DWORD flags; } posix = {0x1 | 0x2 | 0x10};
+        if (SetFileInformationByHandle(h, static_cast<FILE_INFO_BY_HANDLE_CLASS>(21), &posix, sizeof(posix)))
+            return true;
+        FILE_DISPOSITION_INFO gone = {TRUE};
+        if (SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof(gone))) return true;
+        if (GetLastError() != ERROR_ACCESS_DENIED) return false;
+        FILE_BASIC_INFO basic = {};
+        if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)) ||
+            !(basic.FileAttributes & FILE_ATTRIBUTE_READONLY))
+            return false;
+        basic.FileAttributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+        if (basic.FileAttributes == 0) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        // Times of zero leave the times of the entry as they are.
+        basic.CreationTime.QuadPart = basic.LastAccessTime.QuadPart = basic.LastWriteTime.QuadPart =
+            basic.ChangeTime.QuadPart = 0;
+        return SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic)) &&
+            SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof(gone));
+    }
+
+    bool remove_held(const std::wstring& path, int depth);
+
+    // Removes what the folder of h (at path) holds, its names read first through h.
+    bool remove_held_entries(HANDLE h, const std::wstring& path, int depth)
+    {
+        std::vector<std::wstring> names;
+        std::vector<unsigned char> block(64 * 1024);
+        FILE_INFO_BY_HANDLE_CLASS kind = FileIdBothDirectoryRestartInfo;
+        for (;;)
+        {
+            if (!GetFileInformationByHandleEx(h, kind, block.data(), static_cast<DWORD>(block.size())))
+            {
+                if (GetLastError() != ERROR_NO_MORE_FILES) return false;
+                break;
+            }
+            kind = FileIdBothDirectoryInfo;
+            for (size_t offset = 0;;)
+            {
+                const FILE_ID_BOTH_DIR_INFO* e = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(block.data() + offset);
+                const std::wstring name(e->FileName, e->FileNameLength / sizeof(wchar_t));
+                if (name != L"." && name != L"..") names.push_back(name);
+                if (e->NextEntryOffset == 0) break;
+                offset += e->NextEntryOffset;
+            }
+        }
+        bool ok = true;
+        for (const std::wstring& name : names) ok = remove_held(path + L"\\" + name, depth + 1) && ok;
+        return ok;
+    }
+
+    /*
+        Removes path and what it holds through handles: each folder is held open, its renaming and its deletion
+        denied to the other handles, while what it holds goes, so that no folder on the way can be replaced meanwhile;
+        each entry is opened as itself, a link without what it leads to, and a link goes as a link, its target
+        untouched. path is a full path with the prefix "\\?\". True when nothing is left, nothing there included.
+    */
+    bool remove_held(const std::wstring& path, int depth)
+    {
+        const HANDLE h = CreateFileW(path.c_str(), DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES |
+            FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            const DWORD e = GetLastError();
+            return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+        }
+        FILE_ATTRIBUTE_TAG_INFO tag = {};
+        bool ok = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) != FALSE;
+        if (ok && (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            ok = depth < 64 && remove_held_entries(h, path, depth);
+        ok = ok && delete_held(h);
+        CloseHandle(h);
+        return ok;
     }
 
     std::string known_folder_or(REFKNOWNFOLDERID id, const char* fallback)
@@ -1460,7 +1574,12 @@ namespace
         return false;
     }
 
-    // SYSTEM, the administrators, TrustedInstaller, and the account that runs this program.
+    /*
+        SYSTEM, the administrators and TrustedInstaller. The account that runs this program is not among them: an
+        administrator elevated shares its account with its unelevated programs, which may have made a folder, or kept a
+        handle on it, before the installation. What the installer makes belongs to the administrators whatever the
+        policy of the owners of new objects says (win::own_as_administrators()).
+    */
     bool trusted_account(PSID sid)
     {
         if (!sid || !IsValidSid(sid)) return false;
@@ -1472,15 +1591,7 @@ namespace
             installer = std::wcscmp(text, L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") == 0;
             LocalFree(text);
         }
-        if (installer) return true;
-        HANDLE token = nullptr;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-        alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-        DWORD size = 0;
-        const bool same = GetTokenInformation(token, TokenUser, user, sizeof(user), &size) &&
-            EqualSid(reinterpret_cast<TOKEN_USER*>(user)->User.Sid, sid);
-        CloseHandle(token);
-        return same;
+        return installer;
     }
 
     /*
@@ -1529,27 +1640,6 @@ namespace
     // administrators own them whatever the policy of the owners of new objects says.
     const wchar_t* const made_folder_sddl = L"O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
-    // Whether the owner of an entry is SYSTEM, the administrators or TrustedInstaller, the account that installs
-    // aside; false when it cannot be read.
-    bool owner_system_or_administrators(const std::string& path)
-    {
-        PSID owner = nullptr;
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        if (GetNamedSecurityInfoW(widen(path).c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr,
-                nullptr, nullptr, &sd) != ERROR_SUCCESS)
-            return false;
-        bool ok = owner && IsValidSid(owner) && (IsWellKnownSid(owner, WinLocalSystemSid) ||
-            IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
-        LPWSTR text = nullptr;
-        if (!ok && owner && ConvertSidToStringSidW(owner, &text))
-        {
-            ok = std::wcscmp(text, L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") == 0;
-            LocalFree(text);
-        }
-        LocalFree(sd);
-        return ok;
-    }
-
     // Whether the owner of an entry is one of trusted_account(); false when it cannot be read.
     bool owner_trusted(const std::string& path)
     {
@@ -1563,21 +1653,220 @@ namespace
         return trusted;
     }
 
-    // Gives the administrators an entry the account that installs owns, so that an update run by SYSTEM or by
-    // another administrator finds it theirs.
-    bool give_to_administrators(const std::string& path)
+    // Whether the entry path itself, a link not followed, is a link or a junction; false when it does not exist.
+    bool link_entry(const std::wstring& path)
     {
-        BYTE sid[SECURITY_MAX_SID_SIZE];
-        DWORD size = sizeof(sid);
-        return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
-            SetNamedSecurityInfoW(&widen(path)[0], SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sid, nullptr, nullptr,
-                nullptr) == ERROR_SUCCESS;
+        const HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        FILE_ATTRIBUTE_TAG_INFO tag = {};
+        const bool link = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+            (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+        CloseHandle(h);
+        return link;
     }
 
     /*
-        Makes a folder that the installation writes in, or takes one already there that a trusted account owns,
-        a link of SYSTEM or of the administrators included, as secure_folder() takes it: a folder that another
-        account made is never taken over, since a handle its maker opened beforehand would keep its rights over it.
+        The first folder of the path of folder (a full path) after its drive root that is a link or a junction, the
+        folder itself included; empty when none is. The folders of the component take no link on their way, whoever
+        made it: a link that its owner, or the permissions it inherited, let another account point elsewhere would
+        lead the installation, and the service it registers, to a folder of that account.
+    */
+    std::wstring link_on_path(const std::wstring& full)
+    {
+        for (size_t at = 3; at <= full.size(); ++at)
+        {
+            if (at < full.size() && full[at] != L'\\') continue;
+            const std::wstring prefix = full.substr(0, at);
+            if (link_entry(prefix)) return prefix;
+        }
+        return std::wstring();
+    }
+
+    bool claim_folder(const std::string& path, bool aside, std::string& error, std::vector<std::string>* made);
+
+    /*
+        Whether the folder of h is a folder itself, no link nor junction, owned by SYSTEM, the administrators or
+        TrustedInstaller, whose permissions give a right to write, to delete or to change them to those accounts alone,
+        or to the creator of what it will hold, which only they can make: a folder that no other account could change,
+        nor open a handle on that would keep such rights.
+    */
+    bool admin_only_handle(HANDLE h)
+    {
+        FILE_ATTRIBUTE_TAG_INFO tag = {};
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        bool ok = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+            (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+                FILE_ATTRIBUTE_DIRECTORY &&
+            GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
+                &dacl, nullptr, &sd) == ERROR_SUCCESS && dacl && trusted_account(owner);
+        const ACCESS_MASK writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD |
+            FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+        for (WORD i = 0; ok && i < dacl->AceCount; ++i)
+        {
+            void* entry = nullptr;
+            if (!GetAce(dacl, i, &entry))
+            {
+                ok = false;
+                break;
+            }
+            const ACE_HEADER* header = static_cast<const ACE_HEADER*>(entry);
+            if (header->AceType == ACCESS_DENIED_ACE_TYPE || header->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+                    header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE ||
+                    header->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE)
+                continue;
+            const ACCESS_ALLOWED_ACE* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(entry);
+            if ((allowed->Mask & writes) == 0) continue;
+            // An entry whose layout names no account here counts as one for any account.
+            const bool plain = header->AceType == ACCESS_ALLOWED_ACE_TYPE ||
+                header->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+            const PSID sid = plain ? reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart)) : nullptr;
+            ok = sid && (trusted_account(sid) ||
+                ((header->AceFlags & INHERIT_ONLY_ACE) && IsWellKnownSid(sid, WinCreatorOwnerSid)));
+        }
+        if (sd) LocalFree(sd);
+        return ok;
+    }
+
+    // The entry path itself, a link not followed, opened to read its attributes and its security.
+    HANDLE open_entry_itself(const std::string& path)
+    {
+        return CreateFileW(widen(path).c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ |
+            FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    }
+
+    // admin_only_handle() for the folder path, read through a handle of the entry itself.
+    bool admin_only_entry(const std::string& path)
+    {
+        const HANDLE h = open_entry_itself(path);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        const bool ok = admin_only_handle(h);
+        CloseHandle(h);
+        return ok;
+    }
+
+    /*
+        The folders of the installation held open from their check to its end, the folder itself and never a link,
+        without sharing their renaming or their deletion: the folder checked is the one the installation writes in
+        and the service is registered in. Released before a folder made goes again.
+    */
+    struct folder_holds
+    {
+        std::vector<HANDLE> held;
+        ~folder_holds() { release(); }
+        void release()
+        {
+            for (HANDLE h : held) CloseHandle(h);
+            held.clear();
+        }
+        // Holds path, which must be a folder that SYSTEM and the administrators alone change (admin_only_handle()).
+        bool hold(const std::string& path, std::string& error)
+        {
+            // Reading the folder, the handle counts in the shares that Windows weighs: no other handle may then
+            // rename it or delete it.
+            const HANDLE h = CreateFileW(widen(path).c_str(), FILE_LIST_DIRECTORY | READ_CONTROL |
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE || !admin_only_handle(h))
+            {
+                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                error = narrow(fill(tr("folder_open"), {{L"d", widen(path)}}));
+                return false;
+            }
+            held.push_back(h);
+            return true;
+        }
+    };
+
+    /*
+        For a new installation, a folder of the programs, of the data or of the workspace that was there before it,
+        which a handle opened while other accounts could change it would keep their rights over: an empty one goes,
+        through a handle of its own, so that claim_folder() makes it anew with its permissions; one that holds
+        anything is taken only when SYSTEM and the administrators alone change it, the files of an earlier
+        installation of the component. With aside, a folder another account makes there in the meantime is set aside
+        as claim_folder() does: under ProgramData, any account may make one. True when the folder is new, made anew
+        or taken.
+    */
+    bool made_anew_if_open(const std::string& path, bool aside, std::string& error, std::vector<std::string>* made)
+    {
+        if (!dir_exists(path) || (made && std::find(made->begin(), made->end(), path) != made->end())) return true;
+        if (!list_dir(path).empty())
+        {
+            if (admin_only_entry(path)) return true;
+            error = narrow(fill(tr("folder_open"), {{L"d", widen(path)}}));
+            return false;
+        }
+        const HANDLE h = CreateFileW(widen(path).c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        // A program that keeps it open, as its current folder for one, keeps it there: a text of its own says so.
+        const bool busy = h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
+        bool gone = false;
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            FILE_ATTRIBUTE_TAG_INFO tag = {};
+            gone = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+                    FILE_ATTRIBUTE_DIRECTORY && delete_held(h);
+            CloseHandle(h);
+        }
+        if (!gone || dir_exists(path))
+        {
+            error = narrow(fill(tr(busy ? "folder_busy" : "folder_open"), {{L"d", widen(path)}}));
+            return false;
+        }
+        return claim_folder(path, aside, error, made);
+    }
+
+    /*
+        The owner of the folder path itself, a link not followed: 1 SYSTEM or the administrators, given to the
+        administrators on the same handle when TrustedInstaller owns it, 0 another account or no folder, -1 an owner
+        that could not be given.
+    */
+    int owner_of_folder(const std::string& path)
+    {
+        const HANDLE h = CreateFileW(widen(path).c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        FILE_ATTRIBUTE_TAG_INFO tag = {};
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        int answer = 0;
+        if (GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+            (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+                FILE_ATTRIBUTE_DIRECTORY &&
+            GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) ==
+                ERROR_SUCCESS && trusted_account(owner))
+        {
+            answer = 1;
+            if (!IsWellKnownSid(owner, WinLocalSystemSid) && !IsWellKnownSid(owner, WinBuiltinAdministratorsSid))
+            {
+                // The same folder opened again by its handle, with the right to change its owner.
+                const HANDLE w = ReOpenFile(h, READ_CONTROL | WRITE_OWNER | FILE_READ_ATTRIBUTES, FILE_SHARE_READ |
+                    FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+                BYTE sid[SECURITY_MAX_SID_SIZE];
+                DWORD size = sizeof(sid);
+                answer = w != INVALID_HANDLE_VALUE &&
+                    CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
+                    SetSecurityInfo(w, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sid, nullptr, nullptr, nullptr) ==
+                        ERROR_SUCCESS ? 1 : -1;
+                if (w != INVALID_HANDLE_VALUE) CloseHandle(w);
+            }
+        }
+        if (sd) LocalFree(sd);
+        CloseHandle(h);
+        return answer;
+    }
+
+    /*
+        Makes a folder that the installation writes in, or takes one already there that a trusted account owns, a
+        link never: a folder that another account made is never taken over, since a handle its maker opened
+        beforehand would keep its rights over it.
         Made by this elevated program, a new folder belongs to the administrators and has the permissions of
         secure_folder() from its creation; one the account that installs owns is given to the administrators. A
         folder, link or file of another account at that path is refused, or, with aside, renamed itself with the
@@ -1585,18 +1874,16 @@ namespace
         which any user may make under ProgramData before it. Adds a folder it made to made. False, with error,
         when the folder cannot be had.
     */
-    bool claim_folder(const std::string& path, bool aside, std::string& error,
-        std::vector<std::string>* made = nullptr)
+    bool claim_folder(const std::string& path, bool aside, std::string& error, std::vector<std::string>* made)
     {
         for (int attempt = 0; attempt < 4; ++attempt)
         {
-            const bool link = is_link(path), folder = dir_exists(path);
+            const bool link = link_entry(widen(path)), folder = dir_exists(path);
             const bool present = link || folder || file_exists(path);
-            // A link of SYSTEM or of the administrators to a folder of theirs, as secure_folder() follows it.
-            if (link && folder && owned_by_system(path) && owned_by_system(final_path(path))) return true;
-            if (!link && folder && owner_trusted(path))
+            const int owner = !link && folder ? owner_of_folder(path) : 0;
+            if (owner == 1) return true;
+            if (owner < 0)
             {
-                if (owner_system_or_administrators(path) || give_to_administrators(path)) return true;
                 error = "the owner of " + path + " cannot be given to the administrators";
                 return false;
             }
@@ -1604,7 +1891,8 @@ namespace
             {
                 if (!aside)
                 {
-                    error = folder ? narrow(fill(tr("folder_foreign"), {{L"d", widen(path)}})) :
+                    error = link ? narrow(fill(tr("folder_link"), {{L"d", widen(path)}})) :
+                        folder ? narrow(fill(tr("folder_foreign"), {{L"d", widen(path)}})) :
                         path + " is not a folder";
                     return false;
                 }
@@ -1686,7 +1974,7 @@ namespace
         the other kind (empty when it is the default one): a folder of a local drive named by its letter, fixed,
         whose file system keeps permissions; neither a drive root nor a folder of Windows or of the users, nor
         one that holds them; apart from the other folder and from the data folder of the component, the workspace
-        alone may be the data folder itself, its default place; reached through no link of another account;
+        alone may be the data folder itself, its default place; reached through no link nor junction;
         on a path whose folders no other account may rename to put its own in their place; and new, empty,
         or one that the component already used, owned by SYSTEM or the administrators. The service applies its
         own rule to the workspace it is given, and falls back to its data folder when it cannot.
@@ -1711,12 +1999,7 @@ namespace
             for (const std::wstring& a : apart)
                 if (same_or_inside(full, a) || same_or_inside(a, full)) return fill(tr("folder_overlap"), named);
         }
-        for (size_t at = 3; at <= full.size(); ++at)
-        {
-            if (at < full.size() && full[at] != L'\\') continue;
-            const std::string prefix = narrow(full.substr(0, at));
-            if (is_link(prefix) && !owned_by_system(prefix)) return fill(tr("folder_foreign"), named);
-        }
+        if (!link_on_path(full).empty()) return fill(tr("folder_link"), named);
         if (movable_parents(full)) return fill(tr("folder_parent_unsafe"), named);
         // The files of the payload under the folder of the programs, with the suffixes of their writing (".new" and a
         // temporary name, ".old" and a deferred one, 17 characters) and a margin, stay within the paths Windows
@@ -2015,7 +2298,9 @@ namespace
             folder that another account made beforehand is refused, the data folder set aside (claim_folder()).
         */
         std::vector<std::string> folders_made;
+        folder_holds holds;
         const auto remove_new_folders = [&]() {
+            holds.release();
             for (auto f = folders_made.rbegin(); f != folders_made.rend(); ++f)
             {
                 if (same_text(full_folder(*f), full_folder(data_dir())))
@@ -2024,15 +2309,47 @@ namespace
                 RemoveDirectoryW(widen(*f).c_str());
             }
         };
-        // The data folder of an installation in place holds its state: a folder of another account there is refused.
+        /*
+            The data folder of an installation in place holds its state: a folder of another account there is refused.
+            For a new installation, a folder of the programs, of the data or of the workspace there before it is made
+            anew when empty, and taken when it holds anything only if SYSTEM and the administrators alone change it
+            (made_anew_if_open()), the data folder set aside otherwise. Each folder is held from its check to the end
+            of the installation (folder_holds).
+        */
+        const bool fresh = in_place.empty();
+        const auto data_ready = [&]() {
+            if (!claim_folder(data_dir(), fresh, error, &folders_made)) return false;
+            if (fresh && !admin_only_entry(data_dir()))
+            {
+                const std::string moved = data_dir() + ".untrusted-" + to_hex(random_bytes(4));
+                if (!MoveFileExW(widen(data_dir()).c_str(), widen(moved).c_str(), 0))
+                {
+                    error = narrow(fill(tr("folder_open"), {{L"d", widen(data_dir())}}));
+                    return false;
+                }
+                say(data_dir() + " could be changed by other accounts: it is set aside as " + moved, true);
+                if (!claim_folder(data_dir(), false, error, &folders_made)) return false;
+            }
+            if (fresh && !made_anew_if_open(data_dir(), true, error, &folders_made)) return false;
+            return holds.hold(data_dir(), error) && secure_folder(data_dir(), error, true);
+        };
         if (!secure_parents(dir, error, &folders_made) || !claim_folder(dir, false, error, &folders_made) ||
-            !secure_folder(dir, error, true) || !claim_folder(data_dir(), in_place.empty(), error, &folders_made) ||
-            !secure_folder(data_dir(), error, true))
+            (fresh && !made_anew_if_open(dir, false, error, &folders_made)) || !holds.hold(dir, error) ||
+            !secure_folder(dir, error, true) || !data_ready())
         {
             say("installation: " + error, true);
             remove_new_folders();
             return 1;
         }
+        // The service is registered by the path of the programs and reads the data folder: neither takes a link on
+        // its way, which another account could point elsewhere afterwards.
+        for (const std::string& folder : {dir, data_dir()})
+            if (!link_on_path(full_folder(folder)).empty())
+            {
+                say("installation: " + narrow(fill(tr("folder_link"), {{L"d", widen(folder)}})), true);
+                remove_new_folders();
+                return 1;
+            }
         // Where the installation stands, for the icons of the users and for the service, until its end.
         update_progress progress(in_place);
         progress_hook = [&progress](int permille) { progress.step(permille); };
@@ -2044,9 +2361,19 @@ namespace
             The workspace the installation names, written before the service starts: it holds the models and
             the corpora of a session, in a subfolder of its own, and the service makes it when it opens.
         */
-        if (!chosen.workspace.empty() && (!secure_parents(chosen.workspace, error, &folders_made) ||
-                !claim_folder(chosen.workspace, false, error, &folders_made) ||
-                !secure_folder(chosen.workspace, error, true)))
+        const auto workspace_ready = [&]() {
+            if (chosen.workspace.empty()) return true;
+            if (!secure_parents(chosen.workspace, error, &folders_made) ||
+                    !claim_folder(chosen.workspace, false, error, &folders_made) ||
+                    (fresh && !made_anew_if_open(chosen.workspace, false, error, &folders_made)) ||
+                    !holds.hold(chosen.workspace, error) || !secure_folder(chosen.workspace, error, true))
+                return false;
+            // The service writes in it: no link on its way, as for the folders of the programs and of the data.
+            if (link_on_path(full_folder(chosen.workspace)).empty()) return true;
+            error = narrow(fill(tr("folder_link"), {{L"d", widen(chosen.workspace)}}));
+            return false;
+        };
+        if (!workspace_ready())
         {
             say("installation: " + error, true);
             progress.end();
@@ -2061,11 +2388,11 @@ namespace
         // No restart of the service manager comes in the middle of the copy; the registration sets them again.
         suspend_recovery();
         const bool was_running = stop_service(60);
-        // The worker and the collector end with the service: one that outlived it goes now. The windows of WinUI 3
-        // of the sessions go too: they hold files of their folder that the copy replaces.
+        // The worker and the collector end with the service: one that outlived it goes now. The icons and the
+        // windows of the sessions run on: each file they hold is written beside the one it replaces, and the window
+        // of a program an update replaced gives its place to the new one once the service of that version answers.
         for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
             end_processes(dir, program);
-        end_processes(join_path(dir, "window"), "AlbireoTraining.exe");
         std::vector<std::string> written, kept, made;
         json files = json::array();
         /*
@@ -2273,6 +2600,48 @@ namespace
         return 0;
     }
 
+    /*
+        The service that the uninstallation asks to end its roles and purge the data: when it does not answer, an
+        installed service that is not disabled starts again, a stop under way waited for, as an installer starts it
+        (--after-setup: no update staged installs), and answers within a minute. True when it answers; started
+        receives whether this start made it run.
+    */
+    bool service_for_uninstall(bool& started)
+    {
+        started = false;
+        if (service_answers(1)) return true;
+        if (service_disabled()) return false;
+        {
+            opened_service o(SERVICE_QUERY_STATUS);
+            if (!o.s.h) return false;
+            for (int i = 0; i < 120; ++i)
+            {
+                SERVICE_STATUS st = {};
+                if (!QueryServiceStatus(o.s.h, &st) || st.dwCurrentState != SERVICE_STOP_PENDING) break;
+                Sleep(250);
+            }
+        }
+        DWORD why = ERROR_SUCCESS;
+        started = start_service(&why) && why != ERROR_SERVICE_ALREADY_RUNNING;
+        if (!started && why != ERROR_SERVICE_ALREADY_RUNNING)
+        {
+            say("the service cannot start (error " + std::to_string(why) + ")", true);
+            say_service_log_tail();
+            return false;
+        }
+        return service_answers(60);
+    }
+
+    // The service that this uninstallation started, stopped again when nothing is removed: it stays as it was.
+    void stop_service_started(bool started)
+    {
+        if (!started) return;
+        const bool recovery = recovery_on();
+        suspend_recovery();
+        stop_service(60);
+        if (recovery) restore_recovery();
+    }
+
     int uninstall()
     {
         win::setup_lock lock;
@@ -2283,17 +2652,23 @@ namespace
         const std::string dir = recorded.empty() ? install_dir() : recorded;
         json request = json::object(), reply;
         request["type"] = "uninstall";
+        // A service stopped before the uninstallation, from the icon or from the services of Windows, starts again.
+        step(10, tr("step_wait"));
+        bool started = false;
+        const bool answers = service_for_uninstall(started);
         step(30, tr("step_roles"));
         bool incomplete = false, purged = false;
         // The service answers once the roles ended and the data purged: what did not reach the relay is told.
-        if (!ask_service(request, reply))
+        if (!answers || !ask_service(request, reply))
         {
-            say("the service did not answer: its data stays in " + data_dir(), true);
+            say(service_disabled() ? "the service is disabled: its data stays in " + data_dir() :
+                "the service did not answer: its data stays in " + data_dir(), true);
             incomplete = true;
         }
         else if (reply["busy"].as_bool(false))
         {
             say("another uninstallation is under way: run this one again once it ended", true);
+            stop_service_started(started);
             return 1;
         }
         else if (reply.contains("error"))
@@ -2308,6 +2683,7 @@ namespace
             // uninstallation can run again once the roles are free.
             say("the service could not end its roles (" + reply["error"].as_string() + "): nothing is removed; run "
                 "the uninstallation again", true);
+            stop_service_started(started);
             return 1;
         }
         else
@@ -2351,7 +2727,6 @@ namespace
         // The icons and the windows of the sessions hold the programs they run: they end before the files go.
         end_window_of_user();
         end_processes(dir, "albireo-training.exe");
-        end_processes(join_path(dir, "window"), "AlbireoTraining.exe");
         if (!remove_service())
         {
             say("the service could not be deleted: delete the service AlbireoTraining in an elevated console with "
@@ -2422,6 +2797,23 @@ namespace
         {
             for (const char* name : {"settings.json", "service.log", "service.log.1"})
                 remove_file(join_path(data_dir(), name));
+            /*
+                The profiles of WebView2 of the windows of the administrators, with what a window set aside, removed
+                through handles without following a link (remove_held()).
+            */
+            std::vector<std::string> profiles = {join_path(data_dir(), "webview2")};
+            for (const std::string& name : list_dir(data_dir()))
+                if (name.compare(0, 15, "webview2.aside-") == 0) profiles.push_back(join_path(data_dir(), name));
+            for (const std::string& profile : profiles)
+            {
+                std::wstring held = widen(profile);
+                std::replace(held.begin(), held.end(), L'/', L'\\');
+                if (!remove_held(L"\\\\?\\" + held, 0))
+                {
+                    say("the profiles of the window of the administrators could not be deleted: " + profile, true);
+                    incomplete = true;
+                }
+            }
             if (file_exists(join_path(data_dir(), "settings.json")))
             {
                 say("the settings could not be deleted: " + join_path(data_dir(), "settings.json"), true);
@@ -2466,9 +2858,10 @@ namespace
         if (action != "start")
         {
             // A process ended at the end of the wait would count as a failure, which the manager restarts.
+            const bool recovery = recovery_on();
             suspend_recovery();
             stop_service(60);
-            restore_recovery();
+            if (recovery) restore_recovery();
             for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
                 end_processes(folder_in_place(), program);
         }
@@ -3110,16 +3503,28 @@ namespace
     /*
         The uninstaller of the installation removes the folder it runs from, its own file among them: a copy
         of it does the work instead, and this one ends at once.  That copy goes in a folder of its own under
-        the temporary files, whose name is drawn and which must not exist, given to SYSTEM and the
-        administrators alone before anything is written in it: no other account can leave a program of its
-        own where an elevated copy is started from.  The copy waits for this one to end before it removes
-        the files, and takes its own folder away at the next start of Windows.
+        the temporary files of Windows, whose name is drawn and which must not exist, made for SYSTEM and the
+        administrators alone: no other account can leave a program of its own where an elevated copy is
+        started from.  The copy waits for this one to end before it removes the files, and takes its own
+        folder away at the next start of Windows.
     */
     bool hand_over_to_temp_copy(const std::vector<std::wstring>& args)
     {
-        wchar_t base[MAX_PATH + 1] = L"";
-        const DWORD length = GetTempPathW(MAX_PATH + 1, base);
+        /*
+            The temporary files of Windows (%SystemRoot%\Temp), whose entries the users make but neither rename nor
+            delete: those of the account, which its unelevated programs may change, are no place for a program that
+            runs elevated. The folder is made with its permissions, never inherited, and held without sharing its
+            renaming or its deletion until the copy has started.
+        */
+        wchar_t windows[MAX_PATH + 1] = L"";
+        const UINT length = GetSystemWindowsDirectoryW(windows, MAX_PATH + 1);
         if (length == 0 || length > MAX_PATH) return false;
+        const std::wstring base = std::wstring(windows) + L"\\Temp";
+        if (!link_on_path(base).empty() || !dir_exists(narrow(base))) return false;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(made_folder_sddl, SDDL_REVISION_1, &sd, nullptr))
+            return false;
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
         std::string folder;
         try
         {
@@ -3127,20 +3532,27 @@ namespace
             {
                 const std::string drawn = join_path(narrow(base),
                     "albireo-training-uninstall-" + to_hex(random_bytes(8)));
-                if (dir_exists(drawn) || file_exists(drawn)) continue;
-                if (CreateDirectoryW(widen(drawn).c_str(), nullptr)) folder = drawn;
+                if (CreateDirectoryW(widen(drawn).c_str(), &sa)) folder = drawn;
             }
         }
         catch (const std::exception&)
         {
-            return false;
         }
-        std::string error;
+        LocalFree(sd);
         if (folder.empty()) return false;
+        const HANDLE held = CreateFileW(widen(folder).c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_SHARE_READ |
+            FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        struct holder
+        {
+            HANDLE h;
+            ~holder() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        } hold = {held};
         const std::wstring copy = widen(join_path(folder, "albireo-training-setup.exe"));
-        if (!secure_folder(folder, error, true) ||
+        if (held == INVALID_HANDLE_VALUE || !folder_admin_only(folder) ||
             !CopyFileW(widen(executable_path()).c_str(), copy.c_str(), TRUE))
         {
+            DeleteFileW(copy.c_str());
             RemoveDirectoryW(widen(folder).c_str());
             return false;
         }
@@ -3260,6 +3672,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         say(narrow(tr("need_admin")), true);
         return 5;
     }
+    // What the installer makes belongs to the administrators, whatever the policy of the owners of new objects says.
+    if (!win::own_as_administrators())
+    {
+        say("the owner of what the installer makes cannot be given to the administrators", true);
+        return 1;
+    }
+    /*
+        COM for the whole installer, made harder before any call, since the start of the icon goes through the desktop
+        of the session (win::open_as_user()): no object that another process hands back loads a marshaler of its
+        own, no server starts as this program, and a server may identify this program but not act as it. Without it,
+        the installer asks the desktop for nothing.
+    */
+    struct com_scope
+    {
+        bool on = false;
+        ~com_scope() { if (on) CoUninitialize(); }
+    } com;
+    com.on = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+    com_hardened = com.on && harden_com();
     // The control of the service that the icon asks for, the copy without payload included.
     if (!service_action.empty())
         return control_service_command(service_action);

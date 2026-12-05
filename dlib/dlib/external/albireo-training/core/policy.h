@@ -83,12 +83,14 @@ namespace training
         std::vector<std::string> excluded_folders;
         std::vector<std::string> excluded_extensions;  // without their dot, in lower case
         long long max_file_mb = 64;
-        bool pseudonymize = true;
+        // The values of the same kind that Pseudalis writes in place of the personal data, long on a large corpus:
+        // off by default, a master that requires it turning it on for its sessions.
+        bool pseudonymize = false;
         // The folder where the user puts raw data for the corpus on purpose, empty for none: the walk
         // of the computer never enters it, and its own pseudonymization prevails over the rules of a
         // master (section 6).
         std::string import_folder;
-        bool import_pseudonymize = true;
+        bool import_pseudonymize = false;
         // The fictive values of Pseudalis: the cities of 50,000 inhabitants or more kept with their postal
         // code (every other place replaced), and the bound of the shift of the dates of a document, in days.
         bool keep_cities = true;

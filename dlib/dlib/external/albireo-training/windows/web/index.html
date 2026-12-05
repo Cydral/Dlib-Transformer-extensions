@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<!-- Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+     License: Boost Software License   See LICENSE.txt for the full license. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self';
+  img-src 'self'; font-src 'self'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none';
+  worker-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Albireo-Training</title>
+<link rel="stylesheet" href="css/app.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div id="app" class="app" hidden>
+  <aside class="rail">
+    <div class="backdrop rail-backdrop" id="rail-backdrop" aria-hidden="true"></div>
+    <div class="brand">
+      <img class="mark" src="img/mark.svg" alt="">
+      <div class="brand-text">
+        <div class="product" id="product"></div>
+        <div class="version" id="version"></div>
+      </div>
+    </div>
+    <nav class="sections" id="sections" aria-label=""></nav>
+    <div class="rail-foot">
+      <div class="service-line" id="service-line"><span class="dot"></span><span class="service-text"></span></div>
+    </div>
+  </aside>
+  <main class="main">
+    <div class="backdrop main-backdrop" id="main-backdrop" aria-hidden="true"></div>
+    <header class="head">
+      <div class="head-row">
+        <div class="titles">
+          <h1 id="title"></h1>
+          <p id="note"></p>
+        </div>
+        <div class="mode" id="mode"></div>
+      </div>
+      <div class="tabs" id="tabs" role="tablist"></div>
+    </header>
+    <div class="content" id="content">
+      <div class="schema-bar" id="schema-bar" hidden></div>
+      <div class="grid" id="cards"></div>
+    </div>
+    <footer class="bar" id="bar" hidden></footer>
+  </main>
+</div>
+<div class="starting" id="starting"><img class="mark" src="img/mark.svg" alt=""></div>
+<div class="dialog-back" id="dialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-text"></p>
+    <pre id="dialog-detail" hidden></pre>
+    <div class="dialog-list" id="dialog-list" hidden></div>
+    <div class="dialog-actions" id="dialog-actions"></div>
+  </div>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

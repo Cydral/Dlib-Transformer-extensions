@@ -90,7 +90,7 @@ def main():
         system = os.path.join(work, "System32")
         tree = os.path.join(work, "bin")
         os.makedirs(system)
-        os.makedirs(os.path.join(tree, "window"))
+        os.makedirs(os.path.join(tree, "tools"))
         for library in ["kernel32.dll", "user32.dll", "msvcp140.dll", "vcruntime140.dll"]:
             open(os.path.join(system, library), "wb").close()
 
@@ -101,37 +101,37 @@ def main():
         write("albireo-training.exe", program(["KERNEL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "ext-ms-win-x.dll",
                                                "helper.dll"]))
         write("helper.dll", program(["kernel32.dll"], bits=32))
-        write("window/AlbireoTraining.exe", program(["USER32.dll", "Microsoft.UI.Xaml.dll", "VCRUNTIME140.dll"]))
-        write("window/Microsoft.UI.Xaml.dll", program(["kernel32.dll"]))
-        write("window/VCRUNTIME140.dll", program(["kernel32.dll"]))
+        write("tools/helper-tool.exe", program(["USER32.dll", "widgets.dll", "VCRUNTIME140.dll"]))
+        write("tools/widgets.dll", program(["kernel32.dll"]))
+        write("tools/VCRUNTIME140.dll", program(["kernel32.dll"]))
         code, out = run(tree, system)
         check(code == 0 and "PASSED: 5 program(s)" in out,
               "the libraries beside each program, of Windows and of its sets of interface are carried")
 
-        write("window/AlbireoTraining.exe", program(["USER32.dll", "Microsoft.UI.Xaml.dll", "MSVCP140.dll"]))
+        write("tools/helper-tool.exe", program(["USER32.dll", "widgets.dll", "MSVCP140.dll"]))
         code, out = run(tree, system)
-        check(code == 1 and "window/AlbireoTraining.exe: import MSVCP140.dll, a runtime" in out.replace("\\", "/"),
+        check(code == 1 and "tools/helper-tool.exe: import MSVCP140.dll, a runtime" in out.replace("\\", "/"),
               "a runtime that only the libraries of Windows of this computer hold is not carried")
 
-        write("window/AlbireoTraining.exe", program(["USER32.dll", "Microsoft.UI.Xaml.dll", "helper.dll"]))
+        write("tools/helper-tool.exe", program(["USER32.dll", "widgets.dll", "helper.dll"]))
         code, out = run(tree, system)
         check(code == 1 and "import helper.dll, absent from its folder and from the libraries" in out,
               "a library that another folder of the tree holds is not beside the program")
 
-        write("window/AlbireoTraining.exe", program(["USER32.dll"], delayed=["missing.dll"]))
+        write("tools/helper-tool.exe", program(["USER32.dll"], delayed=["missing.dll"]))
         code, out = run(tree, system)
         check(code == 0 and "warn" in out and "delayed import missing.dll" in out and "1 warning(s)" in out,
               "a missing library loaded at its first call warns")
         code, out = run(tree, system, "--strict")
         check(code == 1 and "FAIL" in out and "delayed import missing.dll" in out, "and fails with --strict")
 
-        write("window/AlbireoTraining.exe", program(["USER32.dll"], delayed=["user32.dll", "cudart64_12.dll"], bits=32,
+        write("tools/helper-tool.exe", program(["USER32.dll"], delayed=["user32.dll", "cudart64_12.dll"], bits=32,
                                                     image_addresses=True))
         code, out = run(tree, system)
         check(code == 0 and "delayed import cudart64_12.dll, a runtime" in out and "user32" not in out.lower().split(
             "passed")[0], "delayed imports given by addresses of the image are read, in a program of 32 bits")
 
-        write("window/AlbireoTraining.exe", program(["USER32.dll"])[:300])
+        write("tools/helper-tool.exe", program(["USER32.dll"])[:300])
         code, out = run(tree, system)
         check(code == 2 and "cannot be read" in out, "a program cut short is named and stops the check")
 

@@ -2,105 +2,358 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "layout.h"
 
+#include <map>
+
 namespace albireo
 {
 namespace training
 {
 namespace window_model
 {
+    section section_of(page p)
+    {
+        switch (p)
+        {
+            case page::overview: return section::overview;
+            case page::session: case page::pool: case page::distillation: case page::computer:
+                return section::training;
+            case page::documents: case page::privacy: case page::sharing: return section::data;
+            case page::monitor: case page::sensors: case page::journal: return section::monitoring;
+            default: return section::settings;
+        }
+    }
+
+    bool master_page(page p)
+    {
+        return p == page::session || p == page::pool || p == page::distillation;
+    }
+
+    const std::vector<card_spec>& cards()
+    {
+        static const std::vector<card_spec> list = {
+            {page::overview, card_kind::hero, "card_hero", true, "pulse"},
+            {page::overview, card_kind::facts, "card_role", false, "computer"},
+            {page::overview, card_kind::facts, "card_session_summary", false, "rounds"},
+            {page::overview, card_kind::gauges, "card_gauges", false, "gauge"},
+            {page::overview, card_kind::facts, "card_workspace_summary", false, "disk"},
+            {page::overview, card_kind::events, "card_events", true, "list"},
+            // The pages of the master: the session the schema chosen runs, then a session to open.
+            {page::session, card_kind::facts, "card_current_session", true, "rounds"},
+            {page::session, card_kind::form, "card_new_session", false, "plus"},
+            {page::session, card_kind::form, "card_rounds", false, "clock"},
+            {page::pool, card_kind::pool, "card_pool", true, "people"},
+            {page::pool, card_kind::form, "card_teacher_assignment", false, "teacher"},
+            {page::distillation, card_kind::form, "card_teachers", false, "teacher"},
+            {page::distillation, card_kind::form, "card_dialogues", false, "chat"},
+            {page::distillation, card_kind::generation, "card_generation", true, "spark"},
+            // This computer as a student, whether it leads or follows.
+            {page::computer, card_kind::facts, "card_subscription", true, "link"},
+            {page::computer, card_kind::form, "card_computer", false, "computer"},
+            {page::computer, card_kind::facts, "card_last_session", false, "history"},
+            {page::documents, card_kind::form, "card_documents", false, "folder"},
+            {page::documents, card_kind::families, "card_corpus", false, "files"},
+            // The levels of protection are said in a sentence each, which the width of the page holds; the card of the
+            // personal data takes it as well, above it.
+            {page::privacy, card_kind::form, "card_fictive", true, "mask"},
+            {page::privacy, card_kind::form, "card_protection", true, "shield"},
+            {page::sharing, card_kind::form, "card_distillation_policy", false, "teacher"},
+            {page::sharing, card_kind::form, "card_exchanges", false, "transfer"},
+            {page::monitor, card_kind::graph, "card_graph", false, "people"},
+            {page::monitor, card_kind::loss, "card_loss", false, "chart"},
+            // The computers that wait for the decision of the master, beside the members the drawing counts.
+            {page::monitor, card_kind::waiting, "card_waiting", true, "hourglass"},
+            {page::monitor, card_kind::generation, "card_generation", true, "spark"},
+            {page::sensors, card_kind::gauges, "card_gauges", true, "gauge"},
+            {page::sensors, card_kind::facts, "card_budget", false, "shield"},
+            {page::sensors, card_kind::facts, "card_transfer", false, "transfer"},
+            {page::journal, card_kind::events, "card_journal", true, "list"},
+            {page::activity, card_kind::form, "card_start", false, "clock"},
+            {page::activity, card_kind::form, "card_caps", false, "gauge"},
+            {page::activity, card_kind::form, "card_heat", false, "heat"},
+            {page::activity, card_kind::form, "card_cycle", false, "cycle"},
+            {page::activity, card_kind::form, "card_advanced", true, "tune"},
+            {page::connection, card_kind::form, "card_relay", false, "relay"},
+            {page::connection, card_kind::form, "card_infrastructure", false, "key"},
+            {page::workspace, card_kind::facts, "card_workspace", true, "disk"},
+            {page::about, card_kind::facts, "card_about", false, "info"},
+            {page::about, card_kind::facts, "card_updates", false, "download"},
+        };
+        return list;
+    }
+
     const std::vector<row_spec>& rows()
     {
         static const std::vector<row_spec> list = {
-            {page::data, "included_folders", "", row_kind::folder, "group_documents"},
-            {page::data, "excluded_folders", "", row_kind::folder, "group_documents"},
-            {page::data, "max_file_mb", "64", row_kind::number, "group_documents", "unit_mb"},
-            {page::data, "pseudonymize", "yes", row_kind::toggle, "group_fictive"},
-            {page::data, "import_folder", "", row_kind::folder, "group_fictive", "", "", true},
-            {page::data, "import_pseudonymize", "yes", row_kind::toggle, "group_fictive"},
-            // What this computer gives of its documents, and how blurred its updates on them are, in words.
-            {page::data, "local_documents", "yes", row_kind::toggle, "group_protection"},
-            {page::data, "protection", "", row_kind::choice, "group_protection", "", ""},
-            // Whether this computer writes the dialogues of a distillation of its master, and the licenses it refuses.
-            {page::data, "teacher_generation", "yes", row_kind::toggle, "group_distillation"},
-            {page::data, "refused_licenses", "", row_kind::text, "group_distillation"},
-            {page::data, "teacher_documents", "yes", row_kind::toggle, "group_distillation"},
-            // What a subscription of this computer exchanges with the relay in a day at most (D31), 0 for no bound.
-            {page::data, "daily_transfer_mb", "0", row_kind::number, "group_exchanges", "unit_mb"},
-            // The schema of the pool the page shows and acts on, or a new schema of the name given (D23).
-            {page::master, "schema", "", row_kind::choice, "group_session", "", ""},
-            {page::master, "schema_name", "", row_kind::text, "group_session"},
-            {page::master, "title", "Albireo-Training", row_kind::text, "group_session"},
-            {page::master, "architecture", "cygnus-s", row_kind::choice, "group_session", "", ""},
-            {page::master, "objective", "foundation", row_kind::choice, "group_session", "",
+            // The schema of the pool the pages of the master show and act on, or a new schema of the name given (D23):
+            // the bar above the cards of these pages.
+            {page::session, "schema", "", row_kind::choice, "", "", ""},
+            {page::session, "schema_name", "", row_kind::text, "card_new_session"},
+            {page::session, "title", "Albireo-Training", row_kind::text, "card_new_session"},
+            {page::session, "architecture", "cygnus-s", row_kind::choice, "card_new_session", "", ""},
+            {page::session, "objective", "foundation", row_kind::choice, "card_new_session", "",
                 "foundation;distillation;fine_tuning;adapters"},
-            {page::master, "start_from", "", row_kind::file, "group_session", "", "", true},
+            {page::session, "start_from", "", row_kind::file, "card_new_session", "", "", true},
             // A session of adapters: the model of Albireo it adapts, among those Albireo installed, and their rank.
-            {page::master, "base_model", "-", row_kind::choice, "group_session", "", "-"},
-            {page::master, "adapter_rank", "16", row_kind::number, "group_session"},
-            {page::master, "adapter_exact", "yes", row_kind::toggle, "group_session"},
-            {page::master, "rounds", "40", row_kind::number, "group_rounds", "unit_rounds"},
-            {page::master, "round_minutes", "60", row_kind::number, "group_rounds", "unit_minutes"},
-            {page::master, "min_students", "2", row_kind::number, "group_rounds", "unit_students"},
-            {page::master, "secure_aggregation", "no", row_kind::toggle, "group_rounds"},
+            {page::session, "base_model", "-", row_kind::choice, "card_new_session", "", "-"},
+            {page::session, "adapter_rank", "16", row_kind::number, "card_new_session"},
+            {page::session, "adapter_exact", "yes", row_kind::toggle, "card_new_session"},
+            {page::session, "rounds", "40", row_kind::number, "card_rounds", "unit_rounds"},
+            {page::session, "round_minutes", "60", row_kind::number, "card_rounds", "unit_minutes"},
+            {page::session, "min_students", "2", row_kind::number, "card_rounds", "unit_students"},
+            {page::session, "secure_aggregation", "no", row_kind::toggle, "card_rounds"},
             // The contribution, in percent, under which a student drawn three iterations leaves the session (D31).
-            {page::master, "min_contribution", "0", row_kind::number, "group_rounds", "unit_percent"},
-            // The computers of the infrastructure, which the service lists: those waiting, those of the session and
-            // those set aside.
-            {page::master, "pool_student", "", row_kind::choice, "group_pool", "", ""},
+            {page::session, "min_contribution", "0", row_kind::number, "card_rounds", "unit_percent"},
+            // The teacher assigned to the computer chosen in the pool, which the schema shown lists (D25).
+            {page::pool, "teacher_assigned", "", row_kind::choice, "card_teacher_assignment", "", ""},
             // The generative models of Albireo, which the service lists: the one chosen joins the teachers.
-            {page::master, "teacher_pick", "", row_kind::choice, "group_distillation", "", ""},
-            {page::master, "teachers", "", row_kind::text, "group_distillation"},
-            {page::master, "dialogues", "500", row_kind::number, "group_distillation", "unit_dialogues"},
-            {page::master, "languages", "fr;en", row_kind::text, "group_distillation"},
-            {page::master, "data_folder", "", row_kind::folder, "group_distillation", "", "", true},
-            // A distillation whose students write their dialogues (D25): the rule of their teachers, and the teacher
-            // assigned to the student chosen in the pool, which the schema shown lists.
-            {page::master, "students_write", "no", row_kind::toggle, "group_distillation"},
-            // They write examples on their documents as well (D30), and the tasks on passages of a generation.
-            {page::master, "students_documents", "no", row_kind::toggle, "group_distillation"},
-            {page::master, "tasks", "summary;explanation;questions", row_kind::text, "group_distillation"},
-            {page::master, "teacher_rule", "draw", row_kind::choice, "group_distillation", "", "draw;assigned"},
-            {page::master, "teacher_assigned", "", row_kind::choice, "group_distillation", "", ""},
-            {page::settings, "relay_url", "https://cydral-technology.eu/api/training/v1/", row_kind::text,
-                "group_relay"},
-            {page::settings, "grant", "", row_kind::text, "group_relay"},
-            // The identity of the master of the infrastructure: its fingerprint, which this computer pins.
-            {page::settings, "master_fingerprint", "", row_kind::text, "group_identity"},
+            {page::distillation, "teacher_pick", "", row_kind::choice, "card_teachers", "", ""},
+            {page::distillation, "teachers", "", row_kind::teachers, "card_teachers"},
+            {page::distillation, "teacher_rule", "draw", row_kind::choice, "card_teachers", "", "draw;assigned"},
+            {page::distillation, "dialogues", "500", row_kind::number, "card_dialogues", "unit_dialogues"},
+            {page::distillation, "languages", "fr;en", row_kind::options, "card_dialogues", "",
+                "en;fr;de;es;it"},
+            {page::distillation, "data_folder", "", row_kind::folder, "card_dialogues", "", "", true},
+            // A distillation whose students write their dialogues (D25), on their documents as well (D30), and the
+            // tasks on passages of a generation.
+            {page::distillation, "students_write", "no", row_kind::toggle, "card_dialogues"},
+            {page::distillation, "students_documents", "no", row_kind::toggle, "card_dialogues"},
+            {page::distillation, "tasks", "summary;explanation;questions", row_kind::options, "card_dialogues", "",
+                "summary;explanation;questions;translation;tool_calls"},
             // This computer as its master sees it, and whether it asks to join the sessions of its master on its own.
-            {page::student, "computer_name", "", row_kind::text, "group_computer"},
-            {page::student, "available", "yes", row_kind::toggle, "group_computer"},
+            {page::computer, "computer_name", "", row_kind::text, "card_computer"},
+            {page::computer, "available", "yes", row_kind::toggle, "card_computer"},
+            {page::documents, "included_folders", "", row_kind::folder, "card_documents"},
+            {page::documents, "excluded_folders", "", row_kind::folder, "card_documents"},
+            {page::documents, "max_file_mb", "64", row_kind::number, "card_documents", "unit_mb"},
+            {page::privacy, "pseudonymize", "no", row_kind::toggle, "card_fictive"},
+            {page::privacy, "import_folder", "", row_kind::folder, "card_fictive", "", "", true},
+            {page::privacy, "import_pseudonymize", "no", row_kind::toggle, "card_fictive"},
+            // What this computer gives of its documents, and how blurred its updates on them are, in words.
+            {page::privacy, "local_documents", "yes", row_kind::toggle, "card_protection"},
+            {page::privacy, "protection", "", row_kind::choice, "card_protection", "", ""},
+            // Whether this computer writes the dialogues of a distillation of its master, and the licenses it refuses.
+            {page::sharing, "teacher_generation", "yes", row_kind::toggle, "card_distillation_policy"},
+            {page::sharing, "refused_licenses", "", row_kind::tags, "card_distillation_policy"},
+            {page::sharing, "teacher_documents", "yes", row_kind::toggle, "card_distillation_policy"},
+            // What a subscription of this computer exchanges with the relay in a day at most (D31), 0 for no bound.
+            {page::sharing, "daily_transfer_mb", "0", row_kind::number, "card_exchanges", "unit_mb"},
+            /*
+                The rules of the activity of the computer (core/protection.h), each row a member of the settings of the
+                resources: shares as percents, rates of the network in kilobytes a second.
+            */
+            {page::activity, "wait_idle", "yes", row_kind::toggle, "card_start"},
+            {page::activity, "idle_minutes", "5", row_kind::number, "card_start", "unit_minutes"},
+            {page::activity, "pause_on_busy_display", "yes", row_kind::toggle, "card_start"},
+            {page::activity, "battery_above_80", "no", row_kind::toggle, "card_start"},
+            {page::activity, "albireo_quiet_seconds", "60", row_kind::number, "card_start", "unit_seconds"},
+            {page::activity, "cpu_cap_percent", "60", row_kind::number, "card_caps", "unit_percent"},
+            {page::activity, "gpu_cap_percent", "70", row_kind::number, "card_caps", "unit_percent"},
+            {page::activity, "memory_floor", "20", row_kind::number, "card_caps", "unit_percent"},
+            {page::activity, "other_cpu_pause", "80", row_kind::number, "card_caps", "unit_percent"},
+            {page::activity, "cpu_max_celsius", "90", row_kind::number, "card_heat", "unit_celsius"},
+            {page::activity, "cpu_warm_margin", "8", row_kind::number, "card_heat", "unit_celsius"},
+            {page::activity, "gpu_pause_margin", "5", row_kind::number, "card_heat", "unit_celsius"},
+            {page::activity, "gpu_resume_margin", "15", row_kind::number, "card_heat", "unit_celsius"},
+            {page::activity, "cpu_heat_pause_minutes", "10", row_kind::number, "card_heat", "unit_minutes"},
+            {page::activity, "work_minutes", "50", row_kind::number, "card_cycle", "unit_minutes"},
+            {page::activity, "rest_minutes", "10", row_kind::number, "card_cycle", "unit_minutes"},
+            {page::activity, "upload_bytes_per_second", "4000", row_kind::number, "card_cycle", "unit_kbps"},
+            {page::activity, "download_bytes_per_second", "16000", row_kind::number, "card_cycle", "unit_kbps"},
+            {page::activity, "other_cpu_limit", "25", row_kind::number, "card_advanced", "unit_percent"},
+            {page::activity, "other_gpu_active", "25", row_kind::number, "card_advanced", "unit_percent"},
+            {page::activity, "headroom_margin", "10", row_kind::number, "card_advanced", "unit_percent"},
+            {page::activity, "min_intensity", "10", row_kind::number, "card_advanced", "unit_percent"},
+            {page::activity, "memory_margin", "10", row_kind::number, "card_advanced", "unit_percent"},
+            {page::activity, "cpu_min_performance", "70", row_kind::number, "card_advanced", "unit_percent"},
+            {page::activity, "resume_hold_seconds", "60", row_kind::number, "card_advanced", "unit_seconds"},
+            {page::activity, "keep_worker_seconds", "30", row_kind::number, "card_advanced", "unit_seconds"},
+            {page::connection, "relay_url", "https://cydral-technology.eu/api/training/v1/", row_kind::text,
+                "card_relay"},
+            {page::connection, "grant", "", row_kind::text, "card_relay"},
+            // The identity of the master of the infrastructure: its fingerprint, which this computer pins.
+            {page::connection, "master_fingerprint", "", row_kind::text, "card_infrastructure"},
         };
         return list;
+    }
+
+    const row_guide* guide_of(const std::string& label)
+    {
+        /*
+            The bounds the service takes (core/wire.cpp, core/training_host.cpp, core/policy.cpp, core/grant.cpp),
+            a text without a character of control, those of C1 included, and the forms of an address of the relay in
+            HTTPS (in HTTP on the loopback alone), printable ASCII without spaces as core/grant.cpp reads it, of a
+            grant of the operator and of the fingerprint of a master.
+        */
+        static const char* const plain = "^[^\\u0000-\\u001f\\u007f-\\u009f]*$";
+        static const std::vector<row_guide> list = [] {
+            std::vector<row_guide> g;
+            const auto number = [&g](const char* label, double low, double high) {
+                row_guide r;
+                r.label = label;
+                r.low = low;
+                r.high = high;
+                r.step = 1;
+                g.push_back(r);
+            };
+            number("adapter_rank", 1, 256);
+            number("rounds", 1, 1000000);
+            number("round_minutes", 1, 43200);
+            number("min_students", 1, 100000);
+            number("min_contribution", 0, 90);
+            number("dialogues", 10, 100000);
+            number("max_file_mb", 1, 4096);
+            number("daily_transfer_mb", 0, 16777216);
+            g.back().zero_or_min = 64;
+            const auto text = [&g](const char* label, int bytes, const char* pattern, const char* form) {
+                row_guide r;
+                r.label = label;
+                r.max_bytes = bytes;
+                r.pattern = pattern;
+                r.form = form;
+                g.push_back(r);
+            };
+            text("schema_name", 120, plain, "guide_plain");
+            text("title", 120, plain, "guide_plain");
+            text("computer_name", 64, plain, "guide_plain");
+            // The scheme and the name of the loopback in either case, letter by letter: a search without regard to
+            // case would take letters beyond ASCII that fold into them.
+            text("relay_url", 512, "^(?=[!-~]+$)([Hh][Tt][Tt][Pp][Ss]://(\\[[^\\]/?#@]*\\]|[^\\[\\]/?#@:]+)|"
+                "[Hh][Tt][Tt][Pp]://(127\\.0\\.0\\.1|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|\\[::1\\]))"
+                "(:[^/?#@]*)?([/?#].*)?$", "guide_url");
+            g.back().required = true;
+            // Two parts in base64url, as core/grant.cpp reads them: neither empty nor of a length of 4n+1, the
+            // second of 128 bytes at most.
+            text("grant", 4096, "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{4}|[A-Za-z0-9_-]{2,3})\\."
+                "(?=[A-Za-z0-9_-]{2,171}$)(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{4}|[A-Za-z0-9_-]{2,3})$",
+                "guide_grant");
+            text("master_fingerprint", 64, "^[0-9a-f]{64}$", "guide_fingerprint");
+            g.back().lower = true;
+            const auto items = [&g](const char* label, int most, int least, int bytes) {
+                row_guide r;
+                r.label = label;
+                r.max_items = most;
+                r.least = least;
+                r.max_bytes = bytes;
+                g.push_back(r);
+            };
+            items("languages", 5, 1, 0);
+            items("tasks", 5, 0, 0);
+            items("refused_licenses", 16, 0, 64);
+            items("included_folders", 256, 0, 0);
+            items("excluded_folders", 256, 0, 0);
+            // The teachers: eight at most, each with a weight of 1 to 100.
+            items("teachers", 8, 0, 0);
+            g.back().low = 1;
+            g.back().high = 100;
+            g.back().step = 1;
+            return g;
+        }();
+        for (const row_guide& r : list)
+            if (label == r.label)
+                return &r;
+        return nullptr;
     }
 
     const std::vector<action_spec>& actions()
     {
+        using st = action_style;
+        using r = action_reach;
         static const std::vector<action_spec> list = {
-            {page::data, "save_policy"},
-            {page::master, "create"}, {page::master, "new_version"}, {page::master, "destroy_schema"},
-            {page::master, "assign"}, {page::master, "assign_teacher"}, {page::master, "accept"},
-            {page::master, "exclude"}, {page::master, "readmit"}, {page::master, "pause"}, {page::master, "resume"},
-            {page::master, "show_key"}, {page::master, "dissolve"}, {page::master, "export"}, {page::master, "purge"},
-            {page::master, "generate"}, {page::master, "stop_generation"}, {page::master, "clear_generation"},
-            {page::student, "save_computer"}, {page::student, "join"}, {page::student, "leave"},
-            {page::student, "inventory"},
-            {page::settings, "save"}, {page::settings, "lead"}, {page::settings, "follow"},
+            {page::overview, "enable", "card_hero", st::primary},
+            {page::overview, "disable", "card_hero", st::standard, r::administrator, "confirm_disable"},
+            {page::overview, "selftest", "card_hero"},
+            {page::session, "pause", "card_current_session"},
+            {page::session, "resume", "card_current_session"},
+            {page::session, "export", "card_current_session"},
+            {page::session, "dissolve", "card_current_session", st::danger, r::administrator, "confirm_dissolve"},
+            {page::session, "purge", "card_current_session", st::danger, r::administrator, "confirm_purge"},
+            {page::session, "create", "card_new_session", st::primary},
+            {page::session, "new_version", "card_new_session"},
+            {page::session, "destroy_schema", "card_new_session", st::danger, r::administrator,
+                "confirm_destroy_schema"},
+            {page::pool, "accept", "card_pool", st::primary},
+            {page::pool, "assign", "card_pool"},
+            {page::pool, "readmit", "card_pool"},
+            {page::pool, "exclude", "card_pool", st::danger, r::administrator, "confirm_exclude"},
+            {page::pool, "assign_teacher", "card_teacher_assignment", st::primary},
+            {page::distillation, "generate", "card_dialogues", st::primary},
+            {page::distillation, "stop_generation", "card_dialogues"},
+            {page::distillation, "clear_generation", "card_dialogues", st::danger, r::administrator,
+                "confirm_clear_generation"},
+            {page::computer, "join", "card_subscription", st::primary},
+            {page::computer, "inventory", "card_subscription"},
+            {page::computer, "leave", "card_subscription", st::danger, r::administrator, "confirm_leave"},
+            {page::computer, "save_computer", "card_computer", st::primary},
+            {page::documents, "inventory", "card_corpus"},
+            {page::documents, "save_policy", "", st::primary},
+            {page::privacy, "save_policy", "", st::primary},
+            {page::sharing, "save_policy", "", st::primary},
+            {page::activity, "save_resources", "", st::primary},
+            {page::connection, "save", "card_relay", st::primary},
+            {page::connection, "copy_installation", "card_relay", st::standard, r::window},
+            {page::connection, "remove_grant", "card_relay", st::danger, r::administrator, "confirm_remove_grant"},
+            {page::connection, "follow", "card_infrastructure", st::primary, r::administrator, "confirm_follow"},
+            {page::connection, "show_key", "card_infrastructure"},
+            {page::connection, "lead", "card_infrastructure", st::standard, r::administrator, "confirm_lead"},
+            {page::about, "open_site", "card_about", st::standard, r::window},
+            {page::about, "open_project", "card_about", st::standard, r::window},
+            {page::about, "check_updates", "card_updates", st::standard, r::anyone},
+            {page::about, "apply_update", "card_updates", st::primary, r::administrator, "confirm_apply_update"},
+            {page::about, "download_update", "card_updates"},
         };
         return list;
     }
 
-    const char* page_key(page p)
+    std::vector<std::string> rows_read(const std::string& action)
     {
-        static const char* const keys[] = {"tab_state", "tab_workspace", "tab_resources", "tab_data", "tab_master",
-            "tab_student", "tab_observation", "tab_settings"};
-        return keys[static_cast<int>(p)];
+        static const std::map<std::string, std::vector<std::string>> read = {
+            {"save_policy", {"included_folders", "excluded_folders", "import_folder", "max_file_mb", "pseudonymize",
+                "import_pseudonymize", "local_documents", "teacher_generation", "teacher_documents",
+                "refused_licenses", "daily_transfer_mb", "protection"}},
+            {"create", {"schema_name", "title", "architecture", "objective", "data_folder", "base_model",
+                "adapter_rank", "adapter_exact", "start_from", "rounds", "round_minutes", "min_students",
+                "secure_aggregation", "min_contribution", "students_write", "students_documents", "teacher_rule",
+                "teachers", "tasks", "languages", "dialogues"}},
+            {"new_version", {"title", "architecture", "objective", "data_folder", "base_model", "adapter_rank",
+                "adapter_exact", "rounds", "round_minutes", "min_students", "secure_aggregation", "min_contribution",
+                "students_write", "students_documents", "teacher_rule", "teachers", "tasks", "languages",
+                "dialogues"}},
+            {"generate", {"teachers", "architecture", "dialogues", "languages", "tasks", "data_folder"}},
+            {"save_computer", {"computer_name", "available"}},
+            {"save", {"relay_url", "grant"}},
+            {"follow", {"master_fingerprint"}},
+            {"assign_teacher", {"teacher_assigned"}},
+        };
+        if (action == "save_resources")
+        {
+            // The rules of the activity, which its page shows alone.
+            std::vector<std::string> out;
+            for (const row_spec& r : rows())
+                if (r.where == page::activity)
+                    out.push_back(r.label);
+            return out;
+        }
+        const auto at = read.find(action);
+        return at == read.end() ? std::vector<std::string>() : at->second;
     }
 
-    const char* page_note_key(page p)
+    const char* section_name(section s)
     {
-        static const char* const keys[] = {"note_state", "note_workspace", "note_resources", "note_data",
-            "note_master", "note_student", "note_observation", "note_settings"};
-        return keys[static_cast<int>(p)];
+        static const char* const names[] = {"overview", "training", "data", "monitoring", "settings"};
+        return names[static_cast<int>(s)];
+    }
+
+    const char* page_name(page p)
+    {
+        static const char* const names[] = {"overview", "session", "pool", "distillation", "computer", "documents",
+            "privacy", "sharing", "monitor", "sensors", "journal", "activity", "connection", "workspace", "about"};
+        return names[static_cast<int>(p)];
+    }
+
+    const char* section_icon(section s)
+    {
+        static const char* const icons[] = {"home", "school", "folder", "chart", "gear"};
+        return icons[static_cast<int>(s)];
     }
 }
 }

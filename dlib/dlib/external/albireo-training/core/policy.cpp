@@ -209,14 +209,14 @@ namespace training
         if (o.has("excluded_extensions"))
             p.excluded_extensions = extension_list(o.array("excluded_extensions", 256), path + ".excluded_extensions");
         p.max_file_mb = o.integer("max_file_mb", 1, 4096, 64);
-        p.pseudonymize = o.boolean("pseudonymize", true);
+        p.pseudonymize = o.boolean("pseudonymize", false);
         if (o.has("import_folder"))
         {
             json one = json::array();
             one.push_back(o.text("import_folder", 1024));
             p.import_folder = folder_list(one, path + ".import_folder")[0];
         }
-        p.import_pseudonymize = o.boolean("import_pseudonymize", true);
+        p.import_pseudonymize = o.boolean("import_pseudonymize", false);
         p.keep_cities = o.boolean("keep_cities", true);
         p.date_shift_days = o.integer("date_shift_days", 7, 3650, 180);
         p.local_documents = o.boolean("local_documents", true);

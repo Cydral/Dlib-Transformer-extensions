@@ -6,13 +6,15 @@
     The protection engine gets made-up readings, one test per rule: inactivity, busy display,
     battery, Albireo, other programs, memory, the temperature of the card and of the processor,
     the rest after a long computation, the disk reserve and the schedule, with the hold before a
-    resumption and the release of the worker. The inventory walks a tree of files without opening
-    any, refuses links, hidden and excluded folders, sensitive and unknown types, and gives each
-    file its reason. The extraction reads Office packages, PDF, HTML and text by their content and
-    refuses what does not match its family. The filters remove secrets and apply the criteria of a
-    policy. The corpus builder keeps what an inventory admits, follows changes, duplicates and
-    deletions, seals each document and each entry, removes nothing when an inventory is stopped in
-    its walk or at a reading, and leaves nothing after a purge. The collector
+    resumption and the release of the worker; without waiting for the idle computer (wait_idle), an
+    input pauses nothing and a card only its use over the last minute, the other rules holding. The
+    inventory walks a tree of files without opening any, refuses links, hidden and excluded folders,
+    sensitive and unknown types, and gives each file its reason. The extraction reads Office
+    packages, PDF, HTML and text by their content and refuses what does not match its family. The
+    filters remove secrets and apply the criteria of a policy. The corpus builder keeps what an
+    inventory admits, follows changes, duplicates and deletions, seals each document and each entry,
+    removes nothing when an inventory is stopped in its walk or at a reading, and leaves nothing
+    after a purge. The collector
     program walks and reads the same tree through its pipes as the core does in process, and a
     collector that lies (a file outside the scope, a text of another size, an answer of another
     type) breaks its client, which reads nothing more from it.
@@ -140,6 +142,73 @@ namespace
         d = e.update(r);
         check(!d.compute && !d.keep_worker && d.cpu_cap_percent == 1 && has(d.reasons, "user_active"),
             "an input brings the cap to 1 % at the next tick and releases the worker");
+
+        // Without waiting for the idle computer: an input holds nothing back, the hold of a minute alone delays the
+        // start, a card pauses the computation only while other programs use it over the last minute, and every
+        // other rule holds.
+        {
+            resource_settings busy = s;
+            busy.wait_idle = false;
+            protection_engine w(busy);
+            host_readings u = calm(0);
+            u.idle_seconds = 1;
+            d = w.update(u);
+            check(!d.compute && d.reasons.empty() && d.resume_at == 60, "without waiting for the idle computer, an "
+                "input holds nothing back and the hold of 60 s starts");
+            u.time = 60;
+            d = w.update(u);
+            check(d.compute && d.cpu_cap_percent == 60, "the computation starts while the computer is in use");
+            u.time = 60.5;
+            u.other_gpu_recent = 0.9;
+            d = w.update(u);
+            check(d.compute && !has(d.reasons, "gpu_active"), "a use of a card of a few seconds pauses nothing");
+            u.time = 61;
+            u.other_gpu_share = 0.6;
+            d = w.update(u);
+            check(!d.compute && !d.keep_worker && has(d.reasons, "gpu_active"),
+                "a card other programs use over the last minute pauses it and releases the worker");
+            u.time = 62;
+            u.other_gpu_share = 0.1;
+            u.other_gpu_recent = 0.1;
+            d = w.update(u);
+            check(!has(d.reasons, "gpu_active") && d.resume_at == 122, "and no longer once they leave it");
+            u.time = 63;
+            u.busy_display = true;
+            d = w.update(u);
+            check(has(d.reasons, "busy_display"), "a full screen still pauses it");
+            u.busy_display = false;
+            u.on_battery = true;
+            u.battery_percent = 95;
+            d = w.update(u);
+            check(has(d.reasons, "on_battery"), "and so does the battery");
+            check(resource_settings::from_json(busy.to_json()).wait_idle == false &&
+                resource_settings::from_json(json::object()).wait_idle, "the setting goes through JSON, on by "
+                "default");
+        }
+        {
+            // An open session whose agent gives no report: its input and its display unknown, the computation waits
+            // as for either, the worker released, while the settings wait for the idle computer or pause for a full
+            // screen, and under a reason of its own.
+            protection_engine a(s);
+            const double at = start(a, 0);
+            host_readings u = calm(at);
+            u.agent_missing = true;
+            d = a.update(u);
+            check(!d.compute && !d.keep_worker && d.cpu_cap_percent == 1 && has(d.reasons, "agent_missing") &&
+                !has(d.reasons, "user_active") && !has(d.reasons, "busy_display"),
+                "a session without its agent holds the computation back under its own reason and releases the worker");
+            resource_settings in_use = s;
+            in_use.wait_idle = false;
+            protection_engine w(in_use);
+            u = calm(0);
+            u.agent_missing = true;
+            check(has(w.update(u).reasons, "agent_missing"), "without waiting for the idle computer, it still holds it "
+                "back for the full screen it may hide");
+            in_use.pause_on_busy_display = false;
+            protection_engine free_screen(in_use);
+            check(!has(free_screen.update(u).reasons, "agent_missing"), "and nothing once neither an input nor a full "
+                "screen pauses the computation");
+        }
 
         // Busy display: the worker stays 30 s in memory, then is released.
         protection_engine b(s);

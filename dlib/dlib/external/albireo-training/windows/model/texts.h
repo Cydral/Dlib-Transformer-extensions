@@ -9,9 +9,9 @@
 #include <vector>
 
 /*
-    The texts of the windows of the component in their five languages (windows/texts.inc), which the window of
-    Windows and the window of the icon share: English, French, German, Italian and Spanish, in UTF-8. A text names
-    its values by marks ({v}, {t}, ...), which say() replaces in one pass.
+    The texts of the icon and of the window of the component in their five languages (windows/texts.inc): English,
+    French, German, Italian and Spanish, in UTF-8. A text names its values by marks ({v}, {t}, ...), which say()
+    replaces in one pass.
 */
 
 namespace albireo

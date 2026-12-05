@@ -8,8 +8,8 @@
 
 /*
     What the icon of the zone of notification shows, from what the service answers and from the progress
-    that the installer of an update writes: the window of the component and its icon draw it, each in its own
-    way. Nothing here reads a file, a process or the clock, so that every rule is tested on any system.
+    that the installer of an update writes; the window of the component tells the same update in its own words.
+    Nothing here reads a file, a process or the clock, so that every rule is tested on any system.
 */
 
 namespace albireo

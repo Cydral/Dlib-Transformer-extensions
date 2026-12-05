@@ -19,11 +19,11 @@
     service does, is no activity of the user. A card that other programs use is an activity of the
     computer, as an input is: a game played with a pad, a rendering, another computation. The rules
     that hold the student back for good (input of the user, a card in use, full screen, battery,
-    Albireo, heat and memory at their limits) pause it; the load
-    of other programs and of the work of the master, a processor or a card getting warm and memory
-    getting short lower its intensity, the share of its cap it uses, which the worker applies by
-    pauses between its steps; only a load of other programs above other_cpu_pause on average over the last
-    minute pauses it.
+    Albireo, heat and memory at their limits) pause it, the input and a short use of a card aside
+    when the settings do not wait for the idle computer (wait_idle); the load of other programs and
+    of the work of the master, a processor or a card getting warm and memory getting short lower its
+    intensity, the share of its cap it uses, which the worker applies by pauses between its steps;
+    only a load of other programs above other_cpu_pause on average over the last minute pauses it.
 */
 
 namespace albireo
@@ -39,6 +39,7 @@ namespace training
         int minute = 0;                      // local minute of the day, 0 to 1439
         double idle_seconds = -1;            // since the last input of any open session
         bool busy_display = false;           // full screen, presentation or busy state in a session
+        bool agent_missing = false;          // an open session whose agent gave no report: input and display unknown
         bool on_battery = false;
         double battery_percent = -1;
         bool battery_saver = false;
@@ -76,9 +77,15 @@ namespace training
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                The settings of the Resources tab, with the defaults of the specification.
+                The settings of the activity (the page Settings, Activity of the window), with the defaults of the
+                specification.
         !*/
         bool enabled = true;
+        // Whether the computation waits until the computer is idle; off, an input of the user pauses nothing and a
+        // card pauses the computation only while other programs use it beyond other_gpu_active over the last minute,
+        // every other rule holding (full screen, battery, Albireo, load, memory, temperatures, rest, disk reserve,
+        // schedule).
+        bool wait_idle = true;
         double idle_minutes = 5;
         bool pause_on_busy_display = true;
         bool battery_above_80 = false;       // computes on battery above 80 % when set
@@ -167,9 +174,12 @@ namespace training
                 The rules of section 7. The computation starts once every condition has held
                 for resume_hold_seconds, the first time included. A use of a card by other
                 programs that reaches other_gpu_active over 5 s holds the computation back as an
-                input does, until idle_minutes passed since the last one. A pause keeps the worker
+                input does, until idle_minutes passed since the last one; without waiting for the
+                idle computer (wait_idle), an input holds nothing back and a card holds it back
+                while its use by other programs over the last minute reaches other_gpu_active. A pause keeps the worker
                 in memory for keep_worker_seconds; a pause that comes from the user, from a card in
-                use or from Albireo releases it at once, with the cap of the job brought to 1 %, so
+                use, from a session without its agent or from Albireo releases it at once, with the
+                cap of the job brought to 1 %, so
                 that the program that took the card finds its memory free. A thermal pause of
                 the card ends at gpu_resume_margin, and each recurrence within the hour lowers
                 the cap of the card by 10 points. A thermal pause of the processor lasts
@@ -182,8 +192,12 @@ namespace training
                 of resumption; the memory available above its floor over memory_margin; never below
                 min_intensity. It lowers at once and rises by 0.05 a second at most.
 
-                Reasons: "disabled", "user_active", "gpu_active", "busy_display", "on_battery",
-                "battery_saver", "albireo_busy", "other_programs", "memory", "gpu_heat",
+                An open session whose agent gives no report holds the computation back as an input or
+                a full screen would, while the settings wait for the idle computer or pause for a full
+                screen (agent_missing).
+
+                Reasons: "disabled", "user_active", "gpu_active", "busy_display", "agent_missing",
+                "on_battery", "battery_saver", "albireo_busy", "other_programs", "memory", "gpu_heat",
                 "cpu_heat", "rest", "disk_reserve", "schedule".
                 Reductions: "other_programs", "host_work", "cpu_warm", "gpu_warm", "memory_low".
         !*/

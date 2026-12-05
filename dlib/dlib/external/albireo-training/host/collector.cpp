@@ -22,6 +22,8 @@
 int main()
 {
 #if defined(_WIN32)
+    // The libraries it loads by their name come from System32 alone (CMakeLists.txt).
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     albireo::training::channel ch = albireo::training::handle_channel(GetStdHandle(STD_INPUT_HANDLE),

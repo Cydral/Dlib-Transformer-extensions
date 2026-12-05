@@ -126,6 +126,17 @@ namespace
 
         local_policy local;
         {
+            // The fictive values of Pseudalis wait for the computer or its master to ask for them: off in a policy
+            // made or read without them, on for the session whose master requires them.
+            const local_policy read = local_policy::from_json(parse("{}"));
+            master_rules asks;
+            asks.pseudonymize = true;
+            check(!local.pseudonymize && !local.import_pseudonymize && !read.pseudonymize &&
+                  !read.import_pseudonymize && !intersect(local, master_rules()).pseudonymize &&
+                  intersect(local, asks).pseudonymize,
+                "the fictive values are off by default, on where the master requires them");
+        }
+        {
             // By default the computer bounds no budget and adds no noise: the updates of a student are
             // exact unless its master or its administrator asks for noise.
             master_rules none;
@@ -1138,21 +1149,22 @@ namespace
     void test_payload_names()
     {
         size_t taken = 0;
-        for (const char* name : {"albireo-training-service.exe", "window/AlbireoTraining.exe", "window/resources.pri",
-                                 "window/fr-FR/Microsoft.ui.xaml.dll.mui", "window/Microsoft.UI.Xaml/Assets/a_b.png",
-                                 "window/zh-Hans/x.mui", "_x", "a-b.c-d"})
+        for (const char* name : {"albireo-training-service.exe", "WebView2Loader.dll", "web/index.html",
+                                 "web/css/app.css", "web/js/app.js", "web/js/backdrop.js", "web/img/mark.svg",
+                                 "licenses/webview2.txt", "_x", "a-b.c-d"})
             taken += payload_name(name) ? 1 : 0;
-        check(taken == 8, "the programs, the window and the files of its runtime are names of the payload");
+        check(taken == 10, "the programs, the loader of WebView2, the page of the window and the licenses are names of "
+            "the payload");
         size_t refused = 0;
-        const char* const refusals[] = {"", "../x.exe", "window/../../x", "/x", "window//x", "window/", "C:/x",
-            "c:x", "window\\x.dll", ".hidden", "window/.x", "x.", "window/x.", "..", ".", "a b", "a+b", "x*",
-            "con", "CON.txt", "window/Nul", "aux.dll", "prn", "COM1", "lpt9.log", "x\xC3\xA9", "x\n"};
+        const char* const refusals[] = {"", "../x.exe", "web/../../x", "/x", "web//x", "web/", "C:/x",
+            "c:x", "web\\x.js", ".hidden", "web/.x", "x.", "web/x.", "..", ".", "a b", "a+b", "x*",
+            "con", "CON.txt", "web/Nul", "aux.dll", "prn", "COM1", "lpt9.log", "x\xC3\xA9", "x\n"};
         for (const char* name : refusals)
             refused += payload_name(name) ? 0 : 1;
         check(refused == sizeof(refusals) / sizeof(refusals[0]) && !payload_name(std::string(201, 'a')) &&
             payload_name(std::string(200, 'a')) && payload_name("COM10") && payload_name("console.exe") &&
             payload_name("LPT0"), "a name that would leave the folder or that Windows reads otherwise is refused");
-        check(payload_windows_path("window/fr-FR/x.mui") == "window\\fr-FR\\x.mui" &&
+        check(payload_windows_path("web/css/app.css") == "web\\css\\app.css" &&
             payload_windows_path("a.exe") == "a.exe", "a name is written with the separator of Windows");
     }
 }

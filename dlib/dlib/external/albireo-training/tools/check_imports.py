@@ -7,10 +7,10 @@ installer copies runs on a computer that holds nothing else of the component:
 Every program and library of the folder and of its subfolders (.exe, .dll) is read: each library its table of
 imports names must lie in the same folder as it, or be a library of Windows, a set of the interface of Windows
 (api-ms-*, ext-ms-*) or a library of the folder of the libraries of Windows (System32). The runtimes that Windows
-does not bring by itself (the C++ runtime of Visual Studio and of MinGW, CUDA and its libraries, the Windows App SDK,
-OpenVINO, the ONNX Runtime) count as carried only beside their program, even when the computer that runs the check
-holds them in System32, which an installation of another program put there. A library a program loads at its first
-call only (its table of delayed imports) that is missing is a warning, an error with --strict.
+does not bring by itself (the C++ runtime of Visual Studio and of MinGW, CUDA and its libraries, the loader of
+WebView2, OpenVINO, the ONNX Runtime) count as carried only beside their program, even when the computer that runs
+the check holds them in System32, which an installation of another program put there. A library a program loads at
+its first call only (its table of delayed imports) that is missing is a warning, an error with --strict.
 
 The folder of the libraries of Windows is System32 under Windows, /mnt/c/Windows/System32 under WSL, or the folder
 given; a Python of 32 bits under Windows reads it through Sysnative, which Windows does not redirect. Exits with 0
@@ -19,9 +19,9 @@ Studio writes the directory of the delayed imports; GNU ld writes none for the l
 the delayed imports of a build of MinGW are not read.
 
 The check follows the layout of the component, where each program lies beside the libraries it loads, those
-libraries beside their own (the window of WinUI 3 and its runtime in one folder): Windows looks for the libraries
-of a library in the folder of the program first, which is the folder of the library here. The libraries of the
-drivers that System32 of the computer holds (OpenCL, Vulkan, CUDA) count as libraries of Windows.
+libraries beside their own: Windows looks for the libraries of a library in the folder of the program first, which
+is the folder of the library here. The libraries of the drivers that System32 of the computer holds (OpenCL,
+Vulkan, CUDA) count as libraries of Windows.
 """
 import fnmatch
 import os
@@ -33,9 +33,7 @@ CARRIED = ["vcruntime140*.dll", "msvcp140*.dll", "concrt140*.dll", "vccorlib140*
            "mfc140*.dll", "ucrtbased.dll", "libstdc++-*.dll", "libgcc_s_*.dll", "libwinpthread-*.dll",
            "libgomp-*.dll", "cudart64_*.dll", "cublas64_*.dll", "cublaslt64_*.dll", "cudnn*.dll", "curand64_*.dll",
            "cusolver64_*.dll", "cusparse64_*.dll", "cufft64_*.dll", "nvrtc64_*.dll", "nvrtc-builtins64_*.dll",
-           "nvjitlink*.dll", "microsoft.windowsappruntime*.dll", "microsoft.ui.xaml*.dll", "dwritecore.dll",
-           "mrm.dll", "webview2loader.dll", "microsoft.web.webview2.core.dll", "openvino*.dll", "tbb*.dll",
-           "onnxruntime*.dll"]
+           "nvjitlink*.dll", "webview2loader.dll", "openvino*.dll", "tbb*.dll", "onnxruntime*.dll"]
 
 
 class pe_error(Exception):
