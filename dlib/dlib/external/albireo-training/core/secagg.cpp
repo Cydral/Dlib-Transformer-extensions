@@ -660,6 +660,7 @@ namespace secure_aggregation
                 fault f;
                 f.rank = !u2_[e.first] && before[e.first] ? e.first : e.second;
                 f.other = f.rank == e.first ? e.second : e.first;
+                f.conflict = true;
                 f.what = "left out of the round: its commitment to the seed of a pair and the one of the other "
                     "member differ, and nothing tells which of the two is wrong";
                 faults_.push_back(f);
@@ -734,6 +735,7 @@ namespace secure_aggregation
                 fault f;
                 f.rank = !kept[e.first] && before[e.first] ? e.first : e.second;
                 f.other = f.rank == e.first ? e.second : e.first;
+                f.conflict = true;
                 f.what = "left out of the sum: a box between it and the other member did not open, and nothing "
                     "tells which of the two failed";
                 faults_.push_back(f);

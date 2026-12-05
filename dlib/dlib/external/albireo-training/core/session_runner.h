@@ -291,8 +291,10 @@ namespace training
             // The pool of the session, for the window that lists it and revokes one of its members.
             std::vector<master_engine::member_state> pool;
             std::vector<subscription_request> pending;
-            // The members that left of their own will (master_engine::departures()).
+            // The members that left of their own will (master_engine::departures()), and the computers turned away
+            // for harmful updates (master_engine::contribution_bars()).
             std::deque<master_engine::departure> departures;
+            std::map<std::string, long long> contribution_bars;
             std::vector<round_record> last_rounds;   // the last twenty
             std::string digest;
             size_t queued = 0;

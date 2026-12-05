@@ -118,6 +118,10 @@ final class training_relay
             'authority_keys' => [],            // public keys (PEM, ECDSA P-256) that sign the grants
             'revoked_grants' => [],            // identifiers of grants whose sessions close
             'banned_installations' => [],      // installations refused, whose sessions close
+            // The fingerprints of the identities of the masters whose infrastructures the relay serves: a
+            // session is created under the lookup and the key of admission that one of them derives alone.
+            // None: every infrastructure whose master holds a grant.
+            'masters' => [],
             'max_grant_days' => 400,           // longest validity of a grant
             'operator_token_hash' => '',       // SHA-256 of the token of GET status, '' for no such route
             'require_https' => true,           // a request without HTTPS is refused
@@ -130,11 +134,24 @@ final class training_relay
             'evictable_after_seconds' => 3600, // at the bound, one unseen this long makes room for a new one
             'migrate' => true,                 // false: the tables are brought up to date from the command
                                                // line alone (php relay.php migrate <settings>)
+            // The bytes of chunks an installation writes and reads in a day of UTC, the owner of an open
+            // session taking the second bound, the members a session takes in an hour, and those it takes in an
+            // hour from the installations of one address of client; 0: no bound.
+            'daily_transfer_bytes' => 32000000000,
+            'daily_owner_transfer_bytes' => 400000000000,
+            'joins_per_session_hour' => 600,
+            'joins_per_address_hour' => 100,
         ];
         $this->cfg = array_merge($defaults, $cfg);
-        foreach (['authority_keys', 'revoked_grants', 'banned_installations'] as $list) {
+        foreach (['authority_keys', 'revoked_grants', 'banned_installations', 'masters'] as $list) {
             if (!is_array($this->cfg[$list])) {
                 throw new relay_error(500, 'configuration', 'the setting ' . $list . ' is a list');
+            }
+        }
+        foreach ($this->cfg['masters'] as $fingerprint) {
+            if (!is_string($fingerprint) || !self::hex($fingerprint, 64)) {
+                throw new relay_error(500, 'configuration', 'a master is named by the 64 hexadecimal digits of the '
+                    . 'fingerprint of its identity');
             }
         }
         if ($this->cfg['storage'] === '' || !is_dir($this->cfg['storage'])) {
@@ -180,7 +197,7 @@ final class training_relay
         }
         if ($this->cfg['migrate'] || PHP_SAPI === 'cli') {
             $this->migrate();
-        } elseif ($this->schema_version() !== '6') {
+        } elseif ($this->schema_version() !== '7') {
             // An account of the database without the right to change its tables: the operator migrates.
             throw new relay_error(503, 'schema', 'the tables of the relay wait for their update', 600);
         }
@@ -226,14 +243,15 @@ final class training_relay
     }
 
     /*
-        Brings the tables to version 6 (version 4, the grant of each session and the indexes that find the
-        installations to forget, version 5 lacking the latter). One request at a time
-        migrates, under a lock of the database,
-        and every step checks what it finds, so that a migration cut short resumes where it stopped.
+        Brings the tables to version 7 (version 4, the grant of each session and the indexes that find the
+        installations to forget, version 5 lacking the latter, version 6 the bytes an installation transfers in
+        a day and the members a session takes in an hour, by address of client). One request at a time migrates,
+        under a lock of the database, and every step checks what it finds, so that a migration cut short resumes
+        where it stopped.
     */
     private function migrate(): void
     {
-        if ($this->schema_version() === '6') {
+        if ($this->schema_version() === '7') {
             return;
         }
         $lock = $this->db->query("SELECT GET_LOCK('albireo_training_migration', 60)");
@@ -242,7 +260,7 @@ final class training_relay
         }
         try {
             $version = $this->schema_version();
-            if ($version === '6') {
+            if ($version === '7') {
                 return;
             }
             // Tables without their version: the columns tell it.
@@ -355,7 +373,7 @@ final class training_relay
                 . "SELECT 'bytes', COALESCE(SUM(bytes), 0) FROM tr_sessions");
             $this->db->exec("REPLACE INTO tr_totals (name, value) "
                 . "SELECT 'db', COALESCE(SUM(db_bytes), 0) FROM tr_usage");
-            $this->db->exec("REPLACE INTO tr_meta (name, value) VALUES ('schema', '6')");
+            $this->db->exec("REPLACE INTO tr_meta (name, value) VALUES ('schema', '7')");
         } finally {
             $this->db->query("SELECT RELEASE_LOCK('albireo_training_migration')");
         }
@@ -428,6 +446,40 @@ final class training_relay
         $this->rate($owner ? 'o' . substr($row['id'], 1) : $row['id'],
             (int)$this->cfg[$owner ? 'owner_rate_per_minute' : 'rate_per_minute']);
         return $row['id'];
+    }
+
+    /*
+        The bytes of chunks an installation writes or reads, counted against its day of UTC: the owner of the
+        session takes the larger bound. A transfer refused is not counted, and its pause ends after the day, at a
+        moment drawn for it. The day counted is returned, null when nothing was, so that a transfer that fails
+        afterwards gives its bytes back (untransfer()).
+    */
+    private function transfer(string $who, int $bytes, bool $owner): ?int
+    {
+        $limit = (int)$this->cfg[$owner ? 'daily_owner_transfer_bytes' : 'daily_transfer_bytes'];
+        if ($limit <= 0 || $bytes <= 0) {
+            return null;
+        }
+        $day = intdiv(time(), 86400);
+        $this->db->prepare('INSERT IGNORE INTO tr_transfer (installation, day, bytes) VALUES (?, ?, 0)')
+            ->execute([$who, $day]);
+        $u = $this->db->prepare('UPDATE tr_transfer SET bytes = bytes + ? WHERE installation = ? AND day = ? '
+            . 'AND bytes + ? <= ?');
+        $u->execute([$bytes, $who, $day, $bytes, $limit]);
+        if ($u->rowCount() === 0) {
+            throw new relay_error(429, 'daily_transfer', 'this installation transferred the bytes of its day: '
+                . 'try again the next day', 86400 - time() % 86400 + random_int(0, 600));
+        }
+        return $day;
+    }
+
+    private function untransfer(string $who, int $bytes, ?int $day): void
+    {
+        if ($day === null) {
+            return;
+        }
+        $this->db->prepare('UPDATE tr_transfer SET bytes = IF(bytes > ?, bytes - ?, 0) WHERE installation = ? '
+            . 'AND day = ?')->execute([$bytes, $bytes, $who, $day]);
     }
 
     private function rate(string $who, int $limit): void
@@ -703,6 +755,8 @@ final class training_relay
             });
         }
         $this->db->prepare('DELETE FROM tr_rate WHERE minute < ?')->execute([intdiv(time(), 60) - 5]);
+        $this->db->prepare('DELETE FROM tr_transfer WHERE day < ?')->execute([intdiv(time(), 86400) - 2]);
+        $this->db->prepare('DELETE FROM tr_joins WHERE hour < ?')->execute([intdiv(time(), 3600) - 2]);
         // An installation that owns no session, takes part in none and stores nothing is forgotten after
         // idle_installation_days of silence, or unused_installation_hours after a registration it never used
         // again: it registers again when it returns, under the same identifier. The walk of the table runs every
@@ -843,8 +897,9 @@ final class training_relay
         throw new relay_error(404, 'route', 'no such route');
     }
 
-    // A bucket of the rate of registrations per address of a client, named by a hash of that address
-    // salted for the relay and for the day, kept nowhere else and erased with the rows of the rate.
+    // A bucket of an address of a client, for the rate of its registrations and its share of the joins of a
+    // session, named by a hash of that address salted for the relay and for the day, kept nowhere else and erased
+    // with the rows of the rate and of the joins.
     private function address_bucket(): string
     {
         $q = $this->db->query("SELECT value FROM tr_meta WHERE name = 'salt'");
@@ -965,6 +1020,20 @@ final class training_relay
         return ['installation' => $id];
     }
 
+    /*
+        What the fingerprint of the identity of a master derives, as the programs derive it
+        (derive_infrastructure_keys() of core/keys.h): the lookup under which the relay lists the sessions of
+        its infrastructure, and the hash of the key that writes a subscription to them.
+    */
+    private static function infrastructure(string $fingerprint): array
+    {
+        $salt = 'albireo-training infrastructure';
+        return [
+            'lookup' => bin2hex(hash_hkdf('sha256', $fingerprint, 16, 'lookup', $salt)),
+            'join' => hash('sha256', hash_hkdf('sha256', $fingerprint, 32, 'join', $salt)),
+        ];
+    }
+
     private function create_session(string $me): array
     {
         $j = $this->json_body();
@@ -988,6 +1057,26 @@ final class training_relay
             throw new relay_error(400, 'description', 'the description holds 1 to 65536 bytes');
         }
         $grant = $this->cfg['require_grant'] ? $this->grant($j['grant'] ?? null, $me) : null;
+        /*
+            A relay whose operator names its masters serves their infrastructures alone: the lookup and the hash
+            of the key of admission of the session are those that the identity of one of them derives, so that
+            no grant, given or leaked, lists a session of another master on this relay, nor opens a session of
+            these masters to another key.
+        */
+        if (count($this->cfg['masters']) > 0) {
+            $served = false;
+            foreach ($this->cfg['masters'] as $fingerprint) {
+                $keys = self::infrastructure($fingerprint);
+                if (hash_equals($keys['lookup'], $lookup) && hash_equals($keys['join'], $join)) {
+                    $served = true;
+                    break;
+                }
+            }
+            if (!$served) {
+                throw new relay_error(403, 'infrastructure', 'this relay serves the infrastructures of its masters '
+                    . 'alone');
+            }
+        }
         $this->check_database(strlen($description), false);
         // The master may name its session, so that its signed description can name it too.
         $id = $j['id'] ?? null;
@@ -1139,6 +1228,7 @@ final class training_relay
             'max_database_bytes' => (int)$this->cfg['max_database_bytes'],
             'free_disk' => $free === false ? -1 : (int)$free,
             'require_grant' => (bool)$this->cfg['require_grant'],
+            'masters' => count($this->cfg['masters']),
         ];
     }
 
@@ -1233,7 +1323,67 @@ final class training_relay
         $shown = $j['join_key'] ?? null;
         // Outside the transaction first, where a session its operator withdrew closes.
         $this->open_session($id);
-        return $this->transaction(function () use ($me, $id, $key, $shown) {
+        /*
+            The keys a session takes in an hour, counted outside the transaction as the rate is, so that the joins
+            of other sessions never wait on its row: the share of the address of the client first, so that the
+            installations of one address, which anyone holding the published fingerprint may register, cannot
+            take the hour of the session whole, then the hour of the session. A key the session holds already
+            joins again uncounted, and a join that ends without a new member gives its counts back, so that
+            refused attempts cannot use up the hour of a session.
+        */
+        $bounds = [];
+        if ((int)$this->cfg['joins_per_address_hour'] > 0) {
+            $bounds[] = [$this->address_bucket(), (int)$this->cfg['joins_per_address_hour'],
+                'the session takes no more members from this address this hour'];
+        }
+        if ((int)$this->cfg['joins_per_session_hour'] > 0) {
+            $bounds[] = ['', (int)$this->cfg['joins_per_session_hour'], 'the session takes no more members this hour'];
+        }
+        $hour = intdiv(time(), 3600);
+        $counted = [];
+        $give_back = function () use (&$counted, $id, $hour) {
+            foreach ($counted as $source) {
+                $this->db->prepare('UPDATE tr_joins SET count = count - 1 WHERE session = ? AND hour = ? '
+                    . 'AND source = ? AND count > 0')->execute([$id, $hour, $source]);
+            }
+            $counted = [];
+        };
+        if ($bounds) {
+            $held = $this->db->prepare('SELECT COUNT(*) FROM tr_members WHERE session = ? AND key_id = ?');
+            $held->execute([$id, $key]);
+            if ((int)$held->fetchColumn() === 0) {
+                foreach ($bounds as $bound) {
+                    $this->db->prepare('INSERT IGNORE INTO tr_joins (session, hour, source, count) VALUES (?, ?, ?, 0)')
+                        ->execute([$id, $hour, $bound[0]]);
+                    $u = $this->db->prepare('UPDATE tr_joins SET count = count + 1 WHERE session = ? AND hour = ? '
+                        . 'AND source = ? AND count < ?');
+                    $u->execute([$id, $hour, $bound[0], $bound[1]]);
+                    if ($u->rowCount() === 0) {
+                        $give_back();
+                        throw new relay_error(429, 'joins', $bound[2], 3600 - time() % 3600 + random_int(0, 120));
+                    }
+                    $counted[] = $bound[0];
+                }
+            }
+        }
+        $inserted = false;
+        $joined = false;
+        try {
+            $out = $this->join_member($me, $id, $key, $shown, $inserted);
+            $joined = $inserted;
+            return $out;
+        } finally {
+            if (!$joined) {
+                $give_back();
+            }
+        }
+    }
+
+    // The membership of a key in the transaction of a join; $inserted tells whether it made a new member.
+    private function join_member(string $me, string $id, string $key, $shown, bool &$inserted): array
+    {
+        return $this->transaction(function () use ($me, $id, $key, $shown, &$inserted) {
+            $inserted = false;
             $s = $this->open_session($id, true);
             if ($s['owner'] === $me) {
                 throw new relay_error(409, 'owner', 'the owner of a session is not one of its members');
@@ -1278,6 +1428,7 @@ final class training_relay
                 }
                 $this->db->prepare('INSERT INTO tr_members (session, key_id, installation, created, wrote) '
                     . 'VALUES (?, ?, ?, ?, 0)')->execute([$id, $key, $me, time()]);
+                $inserted = true;
             }
             return ['member' => $key];
         });
@@ -1723,28 +1874,40 @@ final class training_relay
             throw new relay_error(403, 'session', 'this installation takes no part in the session');
         }
         $data = $this->body((int)$this->cfg['max_chunk']);
-        $free = @disk_free_space($this->cfg['storage']);
-        if ($free !== false && $free - strlen($data) < (float)$this->cfg['min_free_disk']) {
-            throw new relay_error(507, 'disk', 'the disk of the relay keeps its reserve',
-                (int)$this->cfg['relay_retry_seconds']);
-        }
-        // The bytes reach the disk before the transaction, in the folder of the files in progress, and the
-        // transaction only names the file in the folder of its object at its end: no row stays locked
-        // while a chunk of 8 MiB is written, a refusal removes the file and creates no folder, and the
-        // cleanup removes what a request cut short leaves.
-        $tmp = $this->cfg['storage'] . '/tmp';
-        if (!is_dir($tmp) && !@mkdir($tmp, 0700, true) && !is_dir($tmp)) {
-            throw new relay_error(500, 'storage', 'the chunk cannot be stored');
-        }
-        $temp = $tmp . '/' . $id . '.' . $object . '.' . $n . '.' . bin2hex(random_bytes(8));
-        if (@file_put_contents($temp, $data, LOCK_EX) !== strlen($data)) {
-            @unlink($temp);
-            throw new relay_error(500, 'storage', 'the chunk cannot be stored');
-        }
+        // Counted before it is stored, so that the bound of the day refuses it at once; a chunk refused afterwards
+        // gives its bytes back.
+        $day = $this->transfer($me, strlen($data), $s['owner'] === $me);
+        $stored = false;
         try {
-            return $this->store_chunk($me, $id, $object, $n, strlen($data), $temp);
+            $free = @disk_free_space($this->cfg['storage']);
+            if ($free !== false && $free - strlen($data) < (float)$this->cfg['min_free_disk']) {
+                throw new relay_error(507, 'disk', 'the disk of the relay keeps its reserve',
+                    (int)$this->cfg['relay_retry_seconds']);
+            }
+            // The bytes reach the disk before the transaction, in the folder of the files in progress, and the
+            // transaction only names the file in the folder of its object at its end: no row stays locked
+            // while a chunk of 8 MiB is written, a refusal removes the file and creates no folder, and the
+            // cleanup removes what a request cut short leaves.
+            $tmp = $this->cfg['storage'] . '/tmp';
+            if (!is_dir($tmp) && !@mkdir($tmp, 0700, true) && !is_dir($tmp)) {
+                throw new relay_error(500, 'storage', 'the chunk cannot be stored');
+            }
+            $temp = $tmp . '/' . $id . '.' . $object . '.' . $n . '.' . bin2hex(random_bytes(8));
+            if (@file_put_contents($temp, $data, LOCK_EX) !== strlen($data)) {
+                @unlink($temp);
+                throw new relay_error(500, 'storage', 'the chunk cannot be stored');
+            }
+            try {
+                $out = $this->store_chunk($me, $id, $object, $n, strlen($data), $temp);
+                $stored = true;
+                return $out;
+            } finally {
+                @unlink($temp);
+            }
         } finally {
-            @unlink($temp);
+            if (!$stored) {
+                $this->untransfer($me, strlen($data), $day);
+            }
         }
     }
 
@@ -1810,11 +1973,14 @@ final class training_relay
         }
         $q = $this->db->prepare('SELECT bytes FROM tr_chunks WHERE session = ? AND object = ? AND idx = ?');
         $q->execute([$id, $object, $n]);
-        if ($q->fetchColumn() === false) {
+        $bytes = $q->fetchColumn();
+        if ($bytes === false) {
             throw new relay_error(404, 'chunk', 'no such chunk');
         }
-        $data = file_get_contents($this->chunk_path($id, $object, $n));
+        $day = $this->transfer($me, (int)$bytes, $s['owner'] === $me);
+        $data = @file_get_contents($this->chunk_path($id, $object, $n));
         if ($data === false) {
+            $this->untransfer($me, (int)$bytes, $day);
             throw new relay_error(404, 'chunk', 'no such chunk');
         }
         return ['__binary' => $data];

@@ -8,12 +8,15 @@ Checks the relay once the website publishes it, leaving only rows that the relay
         any repository of git), and prints its identifier, for which the operator issues a grant of
         test (albireo-training-grant issue ... --sessions 1 --days 1);
     python3 check_hosted.py <url> --token-file <token file> [--grant-file <grant file>]
-                            [--operator-token-file <file>]
+                            [--operator-token-file <file>] [--master <fingerprint>]
         checks the transport, the headers, the refusals and the files the relay never serves; with
         the grant, a session under a lookup drawn here (listed to nobody else) created, a chunk of
         the largest size written in it, read back and dropped, and the session closed whatever
         happens in between, which the relay then reports closed; with the token of the operator, its
-        counts.
+        counts. A relay whose setting masters names the infrastructures it serves takes the session
+        under the infrastructure of the master named by --master alone, where the students of that
+        master pass it over, its description being signed by no master, and refuses one under a
+        lookup drawn here.
 
 <url> is the address of the relay, https://cydral-technology.eu/api/training/v1/. --allow-http
 serves the tests of the component against the relay of serve.sh, on the loopback alone: the server
@@ -23,6 +26,7 @@ host only. Each failure names the status and the error the relay gave.
 import argparse
 import base64
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -156,6 +160,20 @@ def local_file(name):
         return None
 
 
+def infrastructure(fingerprint):
+    # What the fingerprint of the identity of a master derives, as derive_infrastructure_keys() of core/keys.h
+    # does it: HKDF-SHA-256 of the fingerprint in hexadecimal, under a salt and a label of each value.
+    def hkdf(info, n):
+        prk = hmac.new(b"albireo-training infrastructure", fingerprint.encode(), hashlib.sha256).digest()
+        out, block, counter = b"", b"", 1
+        while len(out) < n:
+            block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+            out += block
+            counter += 1
+        return out[:n]
+    return hkdf(b"lookup", 16).hex(), hashlib.sha256(hkdf(b"join", 32)).hexdigest()
+
+
 def main(argv):
     p = argparse.ArgumentParser(description="Checks the relay of Albireo-Training on the hosting.")
     p.add_argument("url")
@@ -164,7 +182,10 @@ def main(argv):
     p.add_argument("--grant-file")
     p.add_argument("--operator-token-file")
     p.add_argument("--allow-http", action="store_true")
+    p.add_argument("--master")
     a = p.parse_args(argv[1:])
+    if a.master is not None and not re.fullmatch(r"[0-9a-f]{64}", a.master):
+        raise SystemExit("--master: the fingerprint of the identity of a master holds 64 hexadecimal digits")
     base = a.url if a.url.endswith("/") else a.url + "/"
     parts = urllib.parse.urlsplit(base)
     loopback = parts.hostname in LOOPBACK
@@ -245,9 +266,10 @@ def main(argv):
         r = call(api + "status", extra={"X-Training-Operator": operator})
         schema = expected_schema()
         check(r.status == 200 and (not schema or r.json.get("schema") == schema) and
-              r.json.get("installations", 0) >= 1 and r.json.get("require_grant") is True,
-              "the operator reads the counts of the relay, schema %s, grants required (%s)" %
-              (r.json.get("schema"), r))
+              r.json.get("installations", 0) >= 1 and r.json.get("require_grant") is True and
+              (a.master is None or r.json.get("masters", 0) >= 1),
+              "the operator reads the counts of the relay, schema %s, grants required, %s master(s) named (%s)" %
+              (r.json.get("schema"), r.json.get("masters", 0), r))
         r = call(api + "status", extra={"X-Training-Operator": secrets.token_hex(32)})
         check(r.status == 401 and r.error() == "operator", "another token reads nothing (%s)" % r)
 
@@ -266,6 +288,16 @@ def main(argv):
     check(r.status == 403 and r.error() == "grant", "a session needs a grant of the operator (%s)" % r)
     if r.status != 403:
         close(session["id"], "the session created without grant")
+    if grant and a.master:
+        # A relay bound to its masters refuses, even with a grant, a session of an infrastructure it does not serve.
+        sid = secrets.token_hex(16)
+        r = call(api + "sessions", "POST", token, dict(session, grant=grant, id=sid))
+        check(r.status == 403 and r.error() == "infrastructure",
+              "a session of another infrastructure is refused despite the grant (%s)" % r)
+        if r.status != 403:
+            close(sid, "the session of another infrastructure")
+        lookup, join = infrastructure(a.master)
+        session = dict(session, lookup=lookup, join=join)
     if grant:
         sid = secrets.token_hex(16)
         r = call(api + "sessions", "POST", token, dict(session, grant=grant, id=sid))

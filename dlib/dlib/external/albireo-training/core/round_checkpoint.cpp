@@ -7,8 +7,10 @@
 
 #include "round.h"
 
+#include <atomic>
 #include <cstring>
 #include <sstream>
+#include <stdexcept>
 
 #include "../../albireo/host/crypto.h"
 
@@ -94,14 +96,20 @@ namespace training
         }
 
         const std::string record_magic = "albireo-training checkpoint";
-        // Version 3 adds the data of the master, version 4 the tokenizer of the session, version 5 the
-        // clipping norm that follows the updates, version 8 the computers of the members and of the
-        // requests, the departures awaited, the computers turned away and the pause, version 9 the groups of the
-        // blocks of a session that aggregates its adapters exactly, their clipping norms, the secure aggregation
-        // with the residual of a member and the masked inputs its master keeps, and no longer the generator of
-        // the noise of a student, version 10 the teachers of a distillation whose students write their dialogues
-        // (D25); a record of an earlier version is read without them.
-        const int record_version = 10;
+        /*
+            Version 3 adds the data of the master, version 4 the tokenizer of the session, version 5 the clipping
+            norm that follows the updates, version 8 the computers of the members and of the requests, the
+            departures awaited, the computers turned away and the pause, version 9 the groups of the blocks of a
+            session that aggregates its adapters exactly, their clipping norms, the secure aggregation with the
+            residual of a member and the masked inputs its master keeps, and no longer the generator of the noise
+            of a student, version 10 the teachers of a distillation whose students write their dialogues (D25),
+            version 11 the scores of the contributions of the members and the members of the updates a round
+            took, version 12 the members that sent an update of the round under way and the computers turned
+            away for harmful updates (D31); a record of an earlier version is read without them.
+        */
+        const int record_version = 12;
+        // The layout the records take, record_version unless a test asks for an earlier one.
+        std::atomic<int> written_version(record_version);
 
         // The values of a record, written and read in the same order.
         // Unqualified, so that the serializations a class of dlib declares as its friends are found.
@@ -197,6 +205,11 @@ namespace training
             put(out, s.secure_stage_seconds);
             put(out, s.secure_noise_limit);
             put(out, s.teachers);
+            if (written_version >= 11)
+            {
+                put(out, s.min_contribution);
+                put(out, s.contribution_rounds);
+            }
         }
 
         session_settings get_settings(std::istream& in, int version)
@@ -233,6 +246,11 @@ namespace training
             }
             if (version >= 10)
                 s.teachers = get<bool>(in);
+            if (version >= 11)
+            {
+                s.min_contribution = get<double>(in);
+                s.contribution_rounds = get<long long>(in);
+            }
             s.check();
             return s;
         }
@@ -312,7 +330,7 @@ namespace training
         void begin_record(std::ostream& out, const std::string& role)
         {
             put(out, record_magic);
-            put(out, record_version);
+            put(out, static_cast<int>(written_version));
             put(out, role);
         }
 
@@ -363,6 +381,14 @@ namespace training
                 throw schema_error(std::string("checkpoint: ") + e.what());
             }
         }
+    }
+
+    void write_checkpoints_as(int version)
+    {
+        if (version != 0 && (version < 10 || version > record_version))
+            throw std::invalid_argument("checkpoints are written in the layout of version 10 to " +
+                std::to_string(record_version));
+        written_version = version == 0 ? record_version : version;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -650,6 +676,31 @@ namespace training
                 put(out, m.second.teacher_revision);
                 put_json(out, m.second.teacher_report);
             }
+        /*
+            The contribution of each member and of each computer about to enter, the member of each update the
+            round took, the members that sent an update of the round under way and the computers turned away for
+            harmful updates (D31).
+        */
+        if (written_version >= 11)
+        {
+            for (const auto* group : {&members_, &joining_})
+                for (const auto& m : *group)
+                {
+                    put(out, m.second.drawn);
+                    put(out, m.second.taken);
+                    put(out, m.second.refused);
+                    put(out, m.second.aligned);
+                    put(out, m.second.reliability);
+                    put(out, m.second.validity);
+                    put(out, m.second.alignment);
+                }
+            put(out, taken_members_);
+        }
+        if (written_version >= 12)
+        {
+            put(out, sent_);
+            put(out, contribution_bars_);
+        }
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -923,6 +974,39 @@ namespace training
                             throw schema_error("checkpoint: the teacher of a member out of its bounds");
                     }
             }
+            if (version >= 11)
+            {
+                const auto unit = [](double v) { return v >= 0 && v <= 1; };
+                for (auto* group : {&e->members_, &e->joining_})
+                    for (auto& m : *group)
+                    {
+                        m.second.drawn = get<long long>(in);
+                        m.second.taken = get<long long>(in);
+                        m.second.refused = get<long long>(in);
+                        m.second.aligned = get<long long>(in);
+                        m.second.reliability = get<double>(in);
+                        m.second.validity = get<double>(in);
+                        m.second.alignment = get<double>(in);
+                        if (m.second.drawn < 0 || m.second.taken < 0 || m.second.refused < 0 || m.second.aligned < 0 ||
+                                !unit(m.second.reliability) || !unit(m.second.validity) ||
+                                !(m.second.alignment >= -1 && m.second.alignment <= 1))
+                            throw schema_error("checkpoint: the contribution of a member out of its bounds");
+                    }
+                read_into(in, e->taken_members_);
+            }
+            if (version >= 12)
+            {
+                read_into(in, e->sent_);
+                read_into(in, e->contribution_bars_);
+                for (const auto& b : e->contribution_bars_)
+                    if (b.first.empty() || b.first.size() > 128 || b.second < 0)
+                        throw schema_error("checkpoint: a computer turned away out of its form");
+                for (const auto& b : e->contribution_bars_)
+                    e->barred_.insert(b.first);
+            }
+            // The members of the updates a round took: one each, or none for a record that did not keep them.
+            if (e->taken_members_.size() != e->taken_.size())
+                e->taken_members_.clear();
             e->outbox_.load(in, store);
             end_record(in);
             // The round of secure aggregation that the stop cut short ends here: its masked inputs leave the relay.

@@ -32,6 +32,12 @@ return [
     ],
     'revoked_grants' => [],
     'banned_installations' => [],
+    // The fingerprints (64 hexadecimal digits) of the identities of the masters whose infrastructures the relay
+    // serves, which the page Settings of the window of a master shows: a session is then created under the lookup
+    // and the key of admission that one of them derives alone, whatever grant it carries. Empty: every
+    // infrastructure whose master holds a grant. After an act of succession, the fingerprint of the successor
+    // joins the list before its first session.
+    'masters' => [],
     // SHA-256 (hexadecimal) of the token that GET status asks for in X-Training-Operator; '' for none.
     'operator_token_hash' => '',
 
@@ -65,4 +71,11 @@ return [
     'max_database_bytes' => 800 << 20,
     // The storage folder shares the disk of the website.
     'min_free_disk' => 2 << 30,
+    // The bytes of chunks an installation writes and reads in a day of UTC, the owner of an open session
+    // taking the second bound, the members a session takes in an hour, and those it takes in an hour from the
+    // installations of one address of client; 0 sets no bound.
+    'daily_transfer_bytes' => 32000000000,
+    'daily_owner_transfer_bytes' => 400000000000,
+    'joins_per_session_hour' => 600,
+    'joins_per_address_hour' => 100,
 ];

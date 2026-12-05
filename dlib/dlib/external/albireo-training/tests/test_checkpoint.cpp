@@ -18,7 +18,7 @@
     once only; the local policy of the computer makes the privacy of a restored student stricter. The
     store of the workspace keeps the parts of a master sealed, in an area of their own, readable with
     the key of their record alone. A decision of the administrator taken before a stop is applied by the
-    runner of the next start, once.
+    runner of the next start, once. Records written in the layouts of earlier versions are restored.
 */
 
 #include <chrono>
@@ -595,6 +595,74 @@ namespace
         check(st.orders == 0 && st.members == 1 && st.pending.empty() && !albireo::file_exists(orders),
             "the runner of the next start applies it once, and it leaves the file");
     }
+
+    /*
+        The records of earlier versions: a master and a student checkpointed in the layouts of versions 10, 11
+        and 12 are restored by this code, the master with the contributions of its members from version 11 on.
+    */
+    void earlier_records()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        const session_settings settings = test_settings(4);
+        student_privacy privacy;
+        privacy.local_data = false;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (int k = 0; k < 3; ++k)
+        {
+            models.emplace_back(new cygnus_student(texts[k], static_cast<unsigned long>(11 + k)));
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models.back(), settings, privacy, static_cast<unsigned long>(5 + k)));
+            master.admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        // Two rounds decided, the third under way.
+        long long now = 1000;
+        for (int iteration = 0; iteration < 200000 && master.history().size() < 3; ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& st : students)
+                moved = st->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        // The layout of the version goes back to the current one on every way out of the test.
+        struct current_layout_at_end
+        {
+            ~current_layout_at_end() { write_checkpoints_as(0); }
+        } reset;
+        const std::vector<master_engine::member_state> scored = master.pool();
+        bool restored = true, contributions = true;
+        for (int version : {10, 11, 12})
+        {
+            write_checkpoints_as(version);
+            memory_checkpoint_store master_store, student_store;
+            master.checkpoint(master_store);
+            students[0]->checkpoint(student_store);
+            write_checkpoints_as(0);
+            std::unique_ptr<master_engine> back = master_engine::restore(relay, master_store);
+            cygnus_student model(texts[0], 77);
+            std::unique_ptr<student_engine> student = student_engine::restore(relay, model, student_store);
+            const std::vector<master_engine::member_state> read = back->pool();
+            restored = restored && read.size() == scored.size() && back->state() == master.state() &&
+                student->state() == students[0]->state() && student->round() == students[0]->round();
+            for (size_t k = 0; k < read.size() && k < scored.size(); ++k)
+                contributions = contributions && (version >= 11 ? read[k].drawn == scored[k].drawn &&
+                    read[k].taken == scored[k].taken : read[k].drawn == 0 && read[k].taken == 0);
+        }
+        bool drawn = !scored.empty();
+        for (const master_engine::member_state& m : scored)
+            drawn = drawn && m.drawn >= 2;
+        bool refused = false;
+        try { write_checkpoints_as(9); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(restored && contributions && drawn && refused, "records written in the layouts of versions 10, 11 "
+            "and 12 are restored, the contributions of the members read from version 11 on");
+    }
 }
 
 int main()
@@ -606,6 +674,7 @@ int main()
         subscription_after_restore();
         sealed_parts();
         orders_survive_a_stop();
+        earlier_records();
         restarts();
     }
     catch (const std::exception& e)

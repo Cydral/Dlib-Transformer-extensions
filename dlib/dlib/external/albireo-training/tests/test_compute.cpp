@@ -24,6 +24,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -74,6 +75,20 @@ namespace
     void wait_ms(int ms)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+
+    // Whether holds comes true within ms, read every 10 ms: a test waits for what the worker does, on a computer that
+    // may be slow or loaded, never for a delay fixed beforehand.
+    bool eventually(const std::function<bool()>& holds, int ms = 20000)
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (!holds())
+        {
+            if (std::chrono::steady_clock::now() >= until)
+                return false;
+            wait_ms(10);
+        }
+        return true;
     }
 
     std::string repeated(const std::string& sentence, int times)
@@ -252,8 +267,12 @@ namespace
                 "of its blocks, and its worker trains on");
         }
 
-        // At a lower intensity, the worker pauses between its steps: the same steps take longer, about as
-        // long as the intensity asks.
+        /*
+            At a lower intensity, the worker pauses between its steps, three times as long as a step took at a
+            quarter of its intensity. A processor that lowers its frequency while the worker rests lengthens the
+            steps that follow, by half or more on a laptop: the bounds hold the pause, from two and a half to
+            sixteen times the time at full intensity, rather than the length of a step.
+        */
         const auto timed = [&](double intensity) {
             json m = json::object();
             m["type"] = "run";
@@ -267,8 +286,8 @@ namespace
         const double quarter = timed(0.25);
         timed(1.0);
         std::printf("     20 steps in %.3f s at full intensity, %.3f s at a quarter\n", full, quarter);
-        check(quarter > 2.5 * full && quarter < 6 * full + 1,
-            "at a quarter of its intensity the worker takes about four times as long");
+        check(quarter > 2.5 * full && quarter < 16 * full + 1,
+            "at a quarter of its intensity the worker pauses three times as long as its steps take");
 
         // A pause holds the request in progress until the worker may compute again.
         w.command("pause");
@@ -280,14 +299,17 @@ namespace
         held.join();
         check(waited && done, "a pause holds a request until the worker may compute again");
 
-        // A cancelled request fails as a transient failure, and the next one succeeds.
+        // A cancelled request fails as a transient failure, and the next one succeeds. The request reaches the worker,
+        // where the pause holds it, before its client acts on it.
         w.command("pause");
         std::atomic<bool> cancelled(false);
+        unsigned long long sent_before = w.sent();
         std::thread stopped([&] {
             try { remote.train_steps(1, 1, nullptr); }
             catch (const worker_failure& e) { cancelled = e.transient(); }
         });
-        wait_ms(500);
+        eventually([&] { return w.sent() > sent_before; });
+        wait_ms(200);
         c.cancel();
         stopped.join();
         w.command("run");
@@ -298,17 +320,18 @@ namespace
 
         // A request received while another one runs is refused for a retry, and the worker serves the next.
         w.command("pause");
+        sent_before = w.sent();
         std::thread running([&] {
             try { remote.train_steps(1, 1, nullptr); }
             catch (const worker_failure&) {}
         });
-        wait_ms(500);
+        eventually([&] { return w.sent() > sent_before; });
+        wait_ms(200);
         json extra = json::object();
         extra["type"] = "evaluate";
         extra["id"] = 999999;
         w.send(std::vector<std::string>(1, extra.dump()));
-        wait_ms(300);
-        const bool busy = w.stray("busy");
+        const bool busy = eventually([&] { return w.stray("busy"); });
         c.cancel();
         running.join();
         w.command("run");
@@ -318,22 +341,26 @@ namespace
         check(busy && served,
             "a request received while another runs is refused for a retry and the worker serves the next");
 
-        // A request its client abandons is cancelled in the worker, which serves the next.
+        // A request its client abandons is cancelled in the worker, which answers it to no one and serves the next.
         w.command("pause");
         std::atomic<bool> abandoned(false);
+        const size_t cancelled_before = w.strays("cancelled");
+        sent_before = w.sent();
         std::thread left([&] {
             try { remote.train_steps(1, 1, nullptr); }
             catch (const worker_failure& e) { abandoned = e.transient(); }
         });
-        wait_ms(500);
+        eventually([&] { return w.sent() > sent_before; });
+        wait_ms(200);
         c.abandon("abandoned by the test");
         left.join();
-        wait_ms(300);
-        const bool cancelled_there = w.stray("cancelled");
+        const bool cancelled_there = eventually([&] { return w.strays("cancelled") > cancelled_before; });
         c.reset();
         w.command("run");
+        // A request refused while the worker ends the one it cancelled is tried again, 20 s at most.
         bool next_served = false;
-        for (int attempt = 0; attempt < 100 && !next_served; ++attempt)
+        const auto serve_until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!next_served && std::chrono::steady_clock::now() < serve_until)
         {
             try { next_served = std::isfinite(remote.evaluation_loss()); }
             catch (const worker_failure& e)
@@ -344,7 +371,9 @@ namespace
             }
         }
         check(abandoned && cancelled_there && next_served,
-            "an abandoned request is cancelled in the worker, which serves the next");
+            "an abandoned request is cancelled in the worker, which serves the next (abandoned " +
+            std::to_string(abandoned ? 1 : 0) + ", cancelled " + std::to_string(cancelled_there ? 1 : 0) +
+            ", served " + std::to_string(next_served ? 1 : 0) + ")");
 
         // A worker killed during a request fails it as a transient failure.
         w.command("pause");

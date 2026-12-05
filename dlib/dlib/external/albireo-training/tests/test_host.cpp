@@ -922,6 +922,88 @@ namespace
             "a workspace without the room of a batch written again lets the batch go whole, and the inventory ends");
     }
 
+    /*
+        The quotas of R5 (D31): the relay of the student role admits an object whole against what is left of a
+        day of UTC and lets its messages pass, counted; an object that the day cannot take waits for the next
+        day, one that a whole day cannot take is refused for good, and a count given back to a new meter goes
+        on. In the outbox of a student, an operation whose chunks the day refuses goes at once, and the message
+        behind it leaves. A master asks the exclusion of students under a contribution of 0.9 at most.
+    */
+    void check_quotas()
+    {
+        memory_relay inner;
+        const std::string session = to_hex(random_bytes(16));
+        long long now = 86400 * 20000 + 3600;
+        metered_relay meter(inner, [&] { return now; }, 3 << 20);
+        const std::string chunk(1 << 20, 'c');
+        meter.admit_object(session, 2 << 20);
+        meter.put_chunk(session, "object-a", 0, chunk);
+        meter.put_chunk(session, "object-a", 1, chunk);
+        meter.deposit(session, "master", std::string(1000, 'm'));
+        std::string read;
+        meter.get_chunk(session, "object-a", 0, read);
+        bool waits = false, whole = false;
+        long long wait = 0;
+        try { meter.admit_object(session, 16); }
+        catch (const quota_refusal& e)
+        {
+            waits = e.quota() && e.transient() && e.answered() && !e.whole();
+            wait = e.retry_after();
+        }
+        try { meter.admit_object(session, 4 << 20); }
+        catch (const quota_refusal& e) { whole = e.quota() && !e.transient() && e.whole(); }
+        bool message_passes = true;
+        try { meter.deposit(session, "master", std::string(1000, 'm')); }
+        catch (const std::exception&) { message_passes = false; }
+        const long long spent = meter.used();
+        now += 86400;
+        bool next_day = true;
+        try
+        {
+            meter.admit_object(session, 1 << 20);
+            meter.put_chunk(session, "object-a", 2, chunk);
+        }
+        catch (const std::exception&) { next_day = false; }
+        metered_relay again(inner, [&] { return now; }, 3 << 20);
+        again.set_used(meter.day(), meter.used());
+        bool kept = false;
+        try { again.admit_object(session, 5 << 19); }
+        catch (const quota_refusal& e) { kept = e.transient(); }
+        check(waits && wait == 86400 - 3600 && whole && message_passes && spent == (3 << 20) + 2000 && next_day &&
+              again.used() == (1 << 20) && kept,
+            "the relay of a student admits an object whole against the rest of its day, a whole day being the bound "
+            "of an object, and lets its messages pass, the count of a day going on in a new meter");
+
+        // The outbox of a student under a day spent: the operation goes whole, its values back to its engine, and
+        // the message held behind it leaves.
+        relay_outbox outbox(false, 7);
+        const long long group = outbox.begin_group();
+        for (size_t k = 0; k < 3; ++k)
+            outbox.put_chunk("object-c", k, chunk);
+        outbox.deposit("master", "an update");
+        outbox.end_group();
+        outbox.deposit("master", "a report");
+        const size_t before = inner.held(session, "master");
+        std::vector<std::string> refused;
+        bool flowed = true;
+        try { refused = outbox.flush(again, session, nullptr, now); }
+        catch (const std::exception&) { flowed = false; }
+        std::vector<long long> sent, withdrawn;
+        outbox.take_finished(sent, withdrawn);
+        check(flowed && refused.size() == 1 && outbox.empty() && withdrawn == std::vector<long long>(1, group) &&
+              sent.empty() && inner.held(session, "master") == before + 1 && inner.objects(session) == 1,
+            "an operation that the day of a student cannot take goes whole at once, and the message behind it "
+            "leaves");
+        json request = json::object();
+        request["min_contribution"] = 0.95;
+        bool bounded = false;
+        try { master_request::from_json(request); }
+        catch (const schema_error&) { bounded = true; }
+        request["min_contribution"] = 0.4;
+        check(bounded && master_request::from_json(request).min_contribution == 0.4,
+            "a master excludes the students under a contribution of 0.9 at most");
+    }
+
     bool wait_until(const std::function<bool()>& done, int seconds_at_most, std::vector<computer*> computers)
     {
         for (int k = 0; k < seconds_at_most * 2; ++k)
@@ -946,6 +1028,7 @@ int main(int argc, char** argv)
             check_student_generation(scratch);
             check_student_passages(scratch);
             check_student_restarts(scratch);
+            check_quotas();
         }
         catch (const std::exception& e)
         {
@@ -966,6 +1049,7 @@ int main(int argc, char** argv)
         check_student_generation(root);
         check_student_passages(root);
         check_student_restarts(root);
+        check_quotas();
         computer master(root, "master", std::string(), relay, std::string());
         computer first(root, "first", worker, relay, texts[0]);
         computer second(root, "second", worker, relay, texts[1]);
@@ -1536,13 +1620,21 @@ int main(int argc, char** argv)
         check(started, "the session takes its first rounds (" + std::to_string(master_rounds()) + ")");
 
         // The master and a student go down, and hosts started again on their folders go on.
+        const json transfer_before = first.host->status()["transfer"];
         master.restart(relay);
         first.restart(relay);
         const json after = master.host->status();
         check(after["master"]["session"].as_string() == session && after["master"]["running"].as_bool(),
             "the master started again resumes its session from its checkpoint");
-        check(first.host->status()["student"]["running"].as_bool(),
+        const json first_after = first.host->status();
+        check(first_after["student"]["running"].as_bool(),
             "the student started again resumes its subscription from its checkpoint");
+        const json& transfer_after = first_after["transfer"];
+        check(transfer_before["used"].as_int(0) > 0 && transfer_before["quota"].as_int(-1) == 0 &&
+              (transfer_after["day"].as_int(-1) != transfer_before["day"].as_int(-1) ||
+               transfer_after["used"].as_int(0) >= transfer_before["used"].as_int(0)),
+            "the bytes the student exchanged with the relay in the day (" +
+            std::to_string(transfer_before["used"].as_int(0)) + ") stay counted across a restart of its service");
 
         const auto ended = [&]() {
             const json s1 = first.host->status(), s2 = second.host->status();
@@ -1965,6 +2057,12 @@ int main(int argc, char** argv)
                     two["teacher_reason"].as_string() == "license";
             }, 600, all);
             const json second_view = second.host->status()["student"]["teacher"];
+            // Each line of the pool tells the contribution of its member (D31).
+            const json contribution = pool_line(key_first)["contribution"];
+            check(contribution.is_object() && contribution["score"].as_double(-1) >= 0 &&
+                  contribution["score"].as_double(-1) <= 1 && contribution["drawn"].as_int(-1) >= 0 &&
+                  contribution["refused"].as_int(-1) == 0,
+                "the pool of the master tells the contribution of each member");
             // What the master and the second computer saw, told when the check fails.
             std::string seen;
             if (!refusal_seen)
@@ -1983,6 +2081,12 @@ int main(int argc, char** argv)
                 seen);
             if (both_in)
                 master.host->assign_teacher(key_second, 0);
+            // Once a round closed, the pool counts it for each member it asked, the update taken (D31).
+            const bool drawn_seen = both_in && wait_until([&] {
+                const json c = pool_line(key_first)["contribution"];
+                return c["drawn"].as_int(0) >= 1 && c["taken"].as_int(0) >= 1 && c["reliability"].as_double(0) > 0.99;
+            }, 900, all);
+            check(drawn_seen, "once a round closed, the pool of the master counts it for each member it asked");
             const bool taught_ended = wait_until([&] {
                 return !first.host->status().contains("student") && !second.host->status().contains("student");
             }, 900, all);
@@ -2042,6 +2146,40 @@ int main(int argc, char** argv)
             examples.generation.passage_chars = 200;
             examples.generation.documents = true;
             examples.generation.tasks = {"summary", "explanation"};
+            /*
+                The secure aggregation of R5 applies to such a session, three students a round at least, and to no
+                session whose students write the dialogues of the questions of the component alone.
+            */
+            master_request secured = examples;
+            secured.secure_aggregation = true;
+            secured.min_students = 3;
+            secured.generation.documents = false;
+            bool dialogues_alone_refused = false;
+            try { master.host->create_session(secured); }
+            catch (const std::runtime_error& e)
+            {
+                dialogues_alone_refused = std::string(e.what()).find("dialogues alone") != std::string::npos;
+            }
+            secured.generation.documents = true;
+            bool secured_opened = false;
+            try
+            {
+                master.host->create_session(secured);
+                secured_opened = master.host->status()["master"]["secure_aggregation"].as_bool(false);
+            }
+            catch (const std::exception& e)
+            {
+                std::printf("     the secure session is refused: %s\n", e.what());
+            }
+            check(dialogues_alone_refused && secured_opened,
+                "the secure aggregation applies to a session whose students write examples on their documents, and "
+                "to none whose students write the dialogues of the component alone");
+            if (secured_opened)
+            {
+                master.host->dissolve();
+                wait_until([&] { return master.host->status()["master"]["closed"].as_bool(false); }, 120, all);
+                master.host->purge_master();
+            }
             const std::string examples_session = master.host->create_session(examples)["session"].as_string();
             const json examples_master = master.host->status()["master"];
             check(examples_master["generation"]["documents"].as_bool(false) &&

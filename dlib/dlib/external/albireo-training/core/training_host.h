@@ -116,6 +116,58 @@ namespace training
         std::string installation_;
     };
 
+    class metered_relay : public relay
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The relay of the student of this computer, bounded to the bytes its administrator lets it
+                exchange in a day of UTC (local_policy::daily_transfer_mb): the messages it deposits and
+                collects and the chunks of the objects it puts and gets count. An object is admitted whole
+                before its first chunk (admit_object()): one that the rest of the day cannot take is refused
+                (quota_refusal) before any of its bytes is spent, a sending of the outbox then withdrawn at once
+                and a download waiting for the next day, and one that the quota of a whole day cannot take is
+                refused for good. The messages pass, counted, so that a departure, a report or an answer never
+                waits for the next day; the day may thus end a few messages or one object beyond its quota. 0
+                sets no bound and counts all the same. The count of the day goes into the record of the host,
+                whole at its stop, so that a restart keeps it.
+        !*/
+    public:
+        metered_relay(relay& inner, std::function<long long()> clock, long long quota_bytes)
+            : inner_(inner), clock_(std::move(clock)), quota_(quota_bytes) {}
+        // The count of a day, from the record of the host, and the quota of a day in bytes, 0 for no bound.
+        void set_used(long long day, long long bytes);
+        void set_quota(long long bytes);
+        // The day of UTC of the clock, and what it spent so far.
+        long long day() const;
+        long long used() const;
+        long long quota() const;
+
+        long long deposit(const std::string& session, const std::string& box, const std::string& blob) override;
+        std::vector<std::pair<long long, std::string>> collect(const std::string& session, const std::string& box,
+            long long after) override;
+        void put_chunk(const std::string& session, const std::string& object_id, size_t index,
+            const std::string& bytes) override;
+        bool get_chunk(const std::string& session, const std::string& object_id, size_t index,
+            std::string& bytes) override;
+        void drop_object(const std::string& session, const std::string& object_id) override;
+        void join(const std::string& session, const std::string& key_id) override;
+        void leave(const std::string& session, const std::string& key_id) override;
+        relay_space space(const std::string& session) override;
+        void acknowledge(const std::string& session, const std::string& box, long long through) override;
+        void deposit_many(const std::string& session,
+            const std::vector<std::pair<std::string, std::string>>& records) override;
+        void drop_objects(const std::string& session, const std::vector<std::string>& object_ids) override;
+        void admit_object(const std::string& session, long long bytes) override;
+
+    private:
+        void count(long long bytes);
+        relay& inner_;
+        std::function<long long()> clock_;
+        long long quota_;
+        mutable std::mutex m_;
+        long long day_ = -1, used_ = 0;
+    };
+
     // A request that waits for the relay to be told something first: with force, it is done on this computer alone.
     class waiting_for_relay : public std::runtime_error
     {
@@ -259,6 +311,14 @@ namespace training
         */
         bool secure_aggregation = false;
         double secure_noise_limit = 13;
+        /*
+            The scoring of the contributions of the students (D31): a student whose score stays under this bound,
+            from 0 to 0.9, once three rounds asked it for an update leaves the session, as inactive when its
+            absences alone put it there, its computer free to join again, and for harmful updates otherwise, its
+            computer kept out of the pool until its administrator readmits it; 0 excludes no one, the pool
+            showing the scores all the same.
+        */
+        double min_contribution = 0;
         /*
             The schema of the pool of this master the session runs (D23): its first session opens the default
             schema, which every computer of the pool joins unless its master assigns it elsewhere; a name opens
@@ -433,7 +493,9 @@ namespace training
         void tick();
         // The window shows the installations of both roles ("installations"), the one of the master to give to
         // the operator of the relay, which issues its grant for it: the identifier the relay derives from the
-        // token, which the host draws here when it has none yet, without contacting the relay.
+        // token, which the host draws here when it has none yet, without contacting the relay; and what the
+        // student exchanged with the relay in the day of UTC against the quota of its policy ("transfer": day,
+        // used, quota, in bytes, 0 for no bound).
         json status();
 
         /*!
@@ -536,6 +598,16 @@ namespace training
         std::string folder_;
         mutable std::recursive_mutex m_;
         std::unique_ptr<installation> master_role_, student_role_;
+        /*
+            The relay of the student role, bounded to what the policy lets it exchange in a day (D31), made once
+            with that role and kept as long as it: the runners of the subscriptions it outlives go through it.
+            meter_transfer() gives it the quota of the policy and keeps its count in the record, under m_, whole
+            at the stop of the service (whole).
+        */
+        std::unique_ptr<metered_relay> student_meter_;
+        long long metered_saved_ = 0;
+        metered_relay& student_meter();
+        void meter_transfer(bool whole = false);
         json record_ = json::object();   // identity; masters: by session; student: session, keys...
         std::unique_ptr<workspace_checkpoint_store> student_store_;
         std::unique_ptr<student_runner> student_runner_;
@@ -559,6 +631,9 @@ namespace training
         void ensure_computer();
         // The computers the session of this master heard of, kept across its sessions.
         void track_students(const std::string& session, const master_runner::status& s);
+        // Writes in the record, and turns away from every session of the pool, the computers the engine of the
+        // session turned away for harmful updates (D31) since their last readmission; true when the record changed.
+        bool keep_contribution_bars(const std::string& session, const std::map<std::string, long long>& bars);
         // A computer that takes part on its own asks to join the open session of its master.
         void look_for_session();
         // Why a subscription of this computer ended, for its next looks.

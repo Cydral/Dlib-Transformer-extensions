@@ -97,6 +97,9 @@ namespace training
         // Whether the relay answered with a refusal, which tells that it did not take the request; false
         // when no answer came, the request perhaps taken.
         virtual bool answered() const { return false; }
+        // Whether the quota of a day of this computer refused the bytes (quota_refusal): the outbox withdraws
+        // the operation whose sending it refused, and the engine reads on.
+        virtual bool quota() const { return false; }
     };
 
     // A failure of the relay.
@@ -104,6 +107,31 @@ namespace training
     {
     public:
         explicit relay_unavailable(const std::string& what) : unavailable(what) {}
+    };
+
+    class quota_refusal : public relay_unavailable
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The refusal of the relay of a computer that bounds what it exchanges with the relay in a
+                day (D31, metered_relay of training_host.h): the day cannot take the bytes of an object.
+                The outbox withdraws at once the operation of a sending it refuses, its values going back
+                to what the engine keeps, so that the messages behind it leave and the engine reads on; a
+                download waits for the next day (transient()), unless the object passes the quota of a
+                whole day (whole()), which no day can take.
+        !*/
+    public:
+        quota_refusal(const std::string& what, long long retry_after, bool whole)
+            : relay_unavailable(what), retry_after_(retry_after), whole_(whole) {}
+        bool transient() const override { return !whole_; }
+        long long retry_after() const override { return retry_after_; }
+        bool answered() const override { return true; }
+        bool quota() const override { return true; }
+        bool whole() const { return whole_; }
+
+    private:
+        long long retry_after_;
+        bool whole_;
     };
 
     struct relay_space
@@ -145,6 +173,13 @@ namespace training
         virtual void leave(const std::string& session, const std::string& key_id) { (void)session; (void)key_id; }
         // The room the caller has left in the session; a relay without quotas tells nothing.
         virtual relay_space space(const std::string& session) { (void)session; return relay_space(); }
+        /*
+            Before the first chunk of an object this computer puts or fetches, the bytes of all its chunks: a
+            relay that bounds what a computer exchanges in a day throws a quota_refusal when the day cannot take
+            them all, so that no part of the object is spent for nothing. A relay without such a bound takes
+            everything.
+        */
+        virtual void admit_object(const std::string& session, long long bytes) { (void)session; (void)bytes; }
         // Removes the messages of a box up to a position, once read: the owner of the session those
         // of the boxes of the master, of all and of a student, a member those of its own box.
         virtual void acknowledge(const std::string& session, const std::string& box, long long through)
@@ -268,7 +303,10 @@ namespace training
                 given an expiry goes whole once it passes, wherever it stands in the order, its
                 stored chunks removed, and take_finished() reports it, so that its engine reinstates
                 what it held; one whose deposit may have reached the relay, its answer lost, is
-                reported apart, since its recipient may have read it.
+                reported apart, since its recipient may have read it. Before the first chunk of an
+                object, the relay admits its bytes whole (relay::admit_object()); a sending that the
+                quota of a day of the computer refuses (unavailable::quota()) withdraws its operation
+                at once, and the sendings behind it go on.
         !*/
     public:
         explicit relay_outbox(bool wait_for_room = false, unsigned long long seed = 1)
@@ -324,6 +362,9 @@ namespace training
         bool empty() const { return items_.empty(); }
         // Until when the first sending waits for room, 0 when it does not.
         long long waiting_until() const { return waiting_until_; }
+        // Until when the quota of a day of the computer refuses what this outbox sends, after a refusal of it
+        // during a flush given the time, 0 before any.
+        long long quota_until() const { return quota_until_; }
 
     private:
         enum class kind { deposit, batch, chunk, drop, ack, join, leave };
@@ -354,8 +395,10 @@ namespace training
         std::map<long long, long long> expires_;               // of the operations under way
         std::vector<long long> sent_, withdrawn_, uncertain_;
         std::set<long long> unanswered_;                       // operations a deposit of which got no answer
+        std::set<std::string> admitted_;                       // objects admitted whole, while their chunks go
         unsigned long groups_refused_ = 0;
         long long waiting_until_ = 0;
+        long long quota_until_ = 0;
         unsigned long long random_;
         unsigned long long revision_ = 0;
     };
@@ -547,6 +590,16 @@ namespace training
             from the description; master_engine::set_teachers() sets it on the master.
         */
         bool teachers = false;
+        /*
+            The scoring of the contributions of the members (D31), which the master alone reads: a member whose
+            score (master_engine::contribution_score()) stays under min_contribution once contribution_rounds
+            rounds have asked it for an update is excluded: as inactive when its absences alone put it there, as
+            at the end of its lease, its computer free to join again; for harmful updates otherwise, its computer
+            turned away by the session and kept out of the pool as an exclusion of the administrator keeps it.
+            0, from 0 to 0.9, excludes no one. contribution_rounds goes from 1 to 1000.
+        */
+        double min_contribution = 0;
+        long long contribution_rounds = 5;
         long long group_count() const;
         // The blocks of group trains, one entry per block: all of them when block_groups is empty.
         std::vector<bool> trained_blocks(long long group, size_t blocks) const;
@@ -794,8 +847,20 @@ namespace training
                   sessions of such a computer, until it is lifted.
         !*/
         void bar(const std::string& identity) { barred_.insert(identity); }
-        void unbar(const std::string& identity) { barred_.erase(identity); }
+        void unbar(const std::string& identity)
+        {
+            barred_.erase(identity);
+            if (contribution_bars_.erase(identity))
+                saved_ = false;
+        }
         const std::set<std::string>& barred() const { return barred_; }
+        /*
+            The computers this engine turned away itself for the harmful updates of their member (D31), by the
+            fingerprint of their identity, with when: the checkpoint keeps each one until unbar() lifts it, so
+            that the host of the master writes it in its record, after a stop of the service too, and keeps the
+            computer out of every session of its pool until its administrator readmits it.
+        */
+        const std::map<std::string, long long>& contribution_bars() const { return contribution_bars_; }
 
         /*!
             ensures
@@ -853,16 +918,36 @@ namespace training
             long long teacher = -1;
             std::string teacher_state, teacher_reason;
             long long teacher_dialogues = 0;
+            /*
+                Its contribution (D31): the rounds that asked it for an update (the cohort a round waited for, or
+                the roster of a secure round, which a round rejected for the fault of a member counts too), its
+                updates taken and refused, and the moving averages, a fifth for each new value, of the updates it
+                sent when asked, taken or not, or of its boxes in a secure round (reliability), of those taken
+                among those it sent, a fault of the protocol imputed to it counting as a refusal (validity) and,
+                outside a secure aggregation, of the cosine of each update taken with the direction of its round
+                (alignment, over aligned updates), with the score they give (contribution_score()). A noised update
+                has a cosine near zero, which lowers no score: only a negative alignment does.
+            */
+            long long drawn = 0, taken = 0, refused = 0, aligned = 0;
+            double reliability = 1, validity = 1, alignment = 0, score = 1;
         };
 
         // Its members and those joining, by their key, oldest first.
         std::vector<member_state> pool() const;
 
         /*
+            The score of a contribution (D31), from 0 to 1: reliability times validity, times a factor of the
+            alignment that is 1 while the alignment is not negative (or no update was aligned) and falls to 0 at
+            an alignment of -0.5.
+        */
+        static double contribution_score(double reliability, double validity, double alignment, long long aligned);
+
+        /*
             The members that left of their own will, an unsubscription and its reason, by the identity of
             their computer: the last 64, oldest first, each numbered from 1 since the engine was made or
             restored, so that the host of the master releases the assignment of each computer once. A move or
-            an exclusion of the master is no departure.
+            an exclusion of the master is no departure; one for harmful updates (D31) is told by
+            contribution_bars().
         */
         struct departure
         {
@@ -956,6 +1041,9 @@ namespace training
             long long teacher = -1;            // the rank of the teacher its master assigned it, -1 for the draw
             long long teacher_revision = 1;    // of its "teacher" message, which an assignment alone changes
             json teacher_report;               // the "teacher" member of its last report, null before one
+            // Its contribution (D31), as member_state tells it.
+            long long drawn = 0, taken = 0, refused = 0, aligned = 0;
+            double reliability = 1, validity = 1, alignment = 0;
         };
 
         struct data_share
@@ -998,6 +1086,13 @@ namespace training
         // The teachers of a member, in a new revision, in a distillation whose students write their dialogues.
         void send_teacher(const std::string& id, const member& m);
         void read_report(member& m, const json& body);
+        // The contributions of the members (D31): an update refused, the alignment of the updates of the round
+        // with its direction, and the exclusion of the members whose score stays under min_contribution.
+        void note_refusal(const std::string& id);
+        // The members the round asked for an update, each one's reliability moved by whether it sent one.
+        void score_round();
+        void align_round();
+        void exclude_weak();
         static void teacher_of(const member& from, member_state& to);
         void decide(bool accepted, double step, const std::vector<float>& direction, const json& manifest);
         bool read_inbox();
@@ -1050,6 +1145,7 @@ namespace training
         // The body of an exclusion of key, which names the session a move sends it to.
         json exclusion_body(const std::string& key, const std::string& reason) const;
         std::set<std::string> barred_;            // identities of the computers turned away
+        std::map<std::string, long long> contribution_bars_;   // those turned away for harmful updates, and when
         bool paused_ = false;                     // no round opens until the administrator resumes
         long long paused_since_ = 0;              // when the pause began
         // The members asked to leave whose update did not come go, before a round opens or extends.
@@ -1105,9 +1201,9 @@ namespace training
         /*
             The round of secure aggregation under way, which no checkpoint keeps: whether it opened since this
             master started, its attempt, its members by rank, the coordinates they send, the bound of their
-            values, the stage reached with its deadline and the ranks it still waits for, the masked inputs
-            it read, kept on the relay until the round ends in case one has to be taken out of the sum, and
-            the noise multiplier each survivor declared.
+            values, the stage reached with its deadline, the ranks it still waits for and those whose boxes
+            came, the masked inputs it read, kept on the relay until the round ends in case one has to be
+            taken out of the sum, and the noise multiplier each survivor declared.
         */
         bool secure_open_ = false;
         std::string secure_attempt_;
@@ -1119,7 +1215,7 @@ namespace training
         double secure_bound_ = 0;
         int secure_stage_ = 0;                  // 0 boxes, 1 inputs, 2 answers
         long long secure_deadline_ = 0;
-        std::set<size_t> secure_waiting_;
+        std::set<size_t> secure_waiting_, secure_boxed_;
         struct kept_input
         {
             object_manifest manifest;
@@ -1147,6 +1243,8 @@ namespace training
         unsigned long long saved_revision_ = 0;
         bool saved_ = false;
         std::vector<std::pair<long long, std::string>> taken_;
+        std::vector<std::string> taken_members_;  // the member of each update of taken_ (D31)
+        std::set<std::string> sent_;              // the members that sent an update of the round, taken or not
         std::string tag_;
         unsigned long long state_rev_ = 1, downlink_rev_ = 1, saved_downlink_rev_ = 1, consolidator_rev_ = 1,
             direction_rev_ = 1;
@@ -1198,8 +1296,9 @@ namespace training
 
         bool step(long long now);
         // Seconds before the next step has something to do: the pause of the relay when an update waits
-        // for room, the deadline of the training of a round this student does not take part in, six hours
-        // at most, or the pause between two polls that the master published (0 when it published none).
+        // for room, the deadline of the training of a round this student does not take part in or the day
+        // whose quota takes a download refused, six hours at most, or the pause between two polls that the
+        // master published (0 when it published none).
         long long poll_after(long long now) const;
         // How the storage of the computer stands, which the daily report tells the master: "ok", "low"
         // or "full".
@@ -1312,7 +1411,8 @@ namespace training
         std::string fetch_object(const object_manifest& m, const std::string& key);
         const std::string& epoch_key(long long epoch) const;
         json seal_object_for_master(const std::string& kind, const std::string& data);
-        bool read_own_box();
+        // Reads the box of this member; held tells that a message waits there for the quota of a later day.
+        bool read_own_box(bool& held);
         void on_state(const envelope& e);
         void ask_resync(const std::string& why);
         void on_data(const envelope& e);
@@ -1328,6 +1428,14 @@ namespace training
         bool join_secure(const envelope& e);
         void failed_training();
         void on_decision(const envelope& e);
+        /*
+            Whether the quota of a day of the computer can store the update of the round under way (D31), its
+            size taken by expected_update_bytes(): false while a refusal of the day holds, the round then left
+            to the others; an update that the quota of a whole day cannot store ends the membership.
+        */
+        bool admits_update();
+        // Notes once a day among the refusals what the quota of a day of the computer holds back.
+        void note_quota(const std::string& what);
 
         relay& relay_;
         relay_outbox outbox_;
@@ -1369,6 +1477,8 @@ namespace training
         long long stuck_since_ = 0;               // since when the master writes what this member cannot read
         long long skipped_round_ = -1;            // a round whose cohort leaves this member out
         long long withdrawn_round_ = -1;          // a round whose update could not be stored in time
+        long long quota_until_ = 0;               // until when a download the quota of the day refused waits
+        long long quota_noted_day_ = -1;          // the last day whose quota a refusal noted
         long long deadline_ = 0;                  // of the round in progress
         long long poll_ = 0;                      // the pause between two polls the master published
         long long acked_own_ = 0;
@@ -1446,6 +1556,12 @@ namespace training
     long long expected_delta_bytes(const dlib::parameter_layout& layout, const dlib::delta_codec_options& codec);
     long long expected_update_bytes(const dlib::parameter_layout& layout, const session_settings& settings,
         bool curvature);
+
+    /*
+        For the tests of the reading of earlier checkpoints: the records the engines write from then on take the
+        layout of version (10 to the current one, 0 setting the current one back), which a test then restores.
+    */
+    void write_checkpoints_as(int version);
 
 }
 }

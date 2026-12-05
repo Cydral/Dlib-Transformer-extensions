@@ -13,6 +13,7 @@ in mode 0777, which the check of the secret files refuses):
     python3 make_settings.py --out <folder>/training-relay.php --db-host <host> --db-name <name>
         --db-user <user> --db-password-file <file> --authority <public key in PEM> [--authority <...>]
         --operator-token-file <file> [--relay-name cydral-technology.eu] [--trust-forwarded-proto]
+        [--master <fingerprint> ...]
 
 The password of the database and the token of the operator are read from files of mode 600, so that
 they stand on no command line and in no history; the settings keep the SHA-256 of the token alone.
@@ -20,7 +21,12 @@ Nothing is written in a folder of a repository of git (a folder .git above it), 
 their name, which the .gitignore of the component and tools/check_secrets.py refuse, and an
 authority that holds a private key is refused. The storage of the relay is the folder training-store
 beside private/, resolved by PHP on the hosting. --trust-forwarded-proto serves a hosting whose front
-server sets X-Forwarded-Proto itself and hands the requests to PHP without the scheme.
+server sets X-Forwarded-Proto itself and hands the requests to PHP without the scheme. --master names
+the fingerprint of the identity of a master (64 hexadecimal digits, which the page Settings of its
+window shows): the relay then creates the sessions of the infrastructures of the masters named alone.
+The settings of a relay in place take the same line by hand:
+
+    'masters' => ['<fingerprint>'],
 """
 import argparse
 import hashlib
@@ -111,6 +117,7 @@ def main(argv):
     p.add_argument("--operator-token-file")
     p.add_argument("--relay-name", default="cydral-technology.eu")
     p.add_argument("--trust-forwarded-proto", action="store_true")
+    p.add_argument("--master", action="append", default=[])
     a = p.parse_args(argv[1:])
     if a.draw_secrets:
         return draw_secrets(a.draw_secrets)
@@ -127,6 +134,9 @@ def main(argv):
             raise SystemExit("%s: %s is not of the form %s" % (name, value, pattern))
     if not 0 < a.db_port < 65536:
         raise SystemExit("--db-port: a port is expected")
+    for master in a.master:
+        if not re.fullmatch(r"[0-9a-f]{64}", master):
+            raise SystemExit("--master: %s is no fingerprint of 64 hexadecimal digits" % master)
     if os.path.basename(a.out) != "training-relay.php":
         raise SystemExit("--out: the settings keep the name training-relay.php, which no commit takes")
     if not os.path.isdir(os.path.dirname(os.path.abspath(a.out))):
@@ -171,6 +181,7 @@ def main(argv):
         "    ],",
         "    'revoked_grants' => [],",
         "    'banned_installations' => [],",
+        "    'masters' => [%s]," % ", ".join(php_string(m) for m in a.master),
         "    'operator_token_hash' => %s," % php_string(hashlib.sha256(token.encode()).hexdigest()),
         "    'require_https' => true,",
         "    'trust_forwarded_proto' => %s," % ("true" if a.trust_forwarded_proto else "false"),

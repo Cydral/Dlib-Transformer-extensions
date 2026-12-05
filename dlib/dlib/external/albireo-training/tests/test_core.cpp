@@ -290,6 +290,15 @@ namespace
                   throws([] { local_policy::from_json(parse("{\"refused_licenses\":[\"" + std::string(65, 'x') +
                       "\"]}")); }),
                 "a list of licenses holds 16 texts of 64 bytes at most, on one line, each once");
+            // What the student may exchange with the relay in a day (D31): none by default, kept by the JSON.
+            const local_policy daily = local_policy::from_json(parse("{\"daily_transfer_mb\":512}"));
+            check(d.daily_transfer_mb == 0 && daily.daily_transfer_mb == 512 &&
+                  local_policy::from_json(daily.to_json()).daily_transfer_mb == 512 &&
+                  throws([] { local_policy::from_json(parse("{\"daily_transfer_mb\":-1}")); }) &&
+                  throws([] { local_policy::from_json(parse("{\"daily_transfer_mb\":63}")); }) &&
+                  local_policy::from_json(parse("{\"daily_transfer_mb\":64}")).daily_transfer_mb == 64,
+                "the bytes a computer exchanges with the relay in a day are bounded by its policy alone, without "
+                "bound by default and at 64 MB at least");
         }
     }
 

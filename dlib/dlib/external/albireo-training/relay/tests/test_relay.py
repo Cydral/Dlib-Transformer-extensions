@@ -39,6 +39,8 @@ import threading
 import urllib.error
 import urllib.request
 
+from check_hosted import infrastructure
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8099/api/training/v1/"
 WORK = sys.argv[2] if len(sys.argv) > 2 else None
 failures = 0
@@ -88,18 +90,23 @@ def sql(query):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def from_other_address(token, route, extra=None):
+def from_other_address(token, route, extra=None, method="GET", body=None):
     # A request from 127.0.0.2, which the relay of the tests takes for another computer.
     import http.client
     host, port = BASE.split("//", 1)[1].split("/", 1)[0].split(":")
     c = http.client.HTTPConnection(host, int(port), timeout=30, source_address=("127.0.0.2", 0))
     headers = {"User-Agent": "test-relay", "X-Training-Token": token}
     headers.update(extra or {})
-    c.request("GET", "/" + BASE.split("//", 1)[1].split("/", 1)[1] + "index.php/" + route, headers=headers)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    c.request(method, "/" + BASE.split("//", 1)[1].split("/", 1)[1] + "index.php/" + route, body=data,
+              headers=headers)
     r = c.getresponse()
-    body = r.read()
+    raw = r.read()
     c.close()
-    return r.status, json.loads(body or b"{}")
+    return r.status, json.loads(raw or b"{}")
 
 
 def override(values):
@@ -458,6 +465,60 @@ if WORK:
         check(status == 200 and j["sessions"] and
               all(x["description"] == "" and x["bytes"] > 0 for x in j["sessions"]),
               "beyond the bound of an answer, the directory gives the size of each description")
+        # The bytes of chunks an installation transfers in a day: a member reaches its bound and waits for the
+        # next day, the owner of the session keeping a bound of its own; a transfer refused is not counted.
+        override({"daily_transfer_bytes": 3000, "daily_owner_transfer_bytes": 100000})
+        sql("DELETE FROM tr_transfer")
+        # A chunk the relay refuses once counted, here in an object of another installation, gives its bytes back.
+        owned = secrets.token_hex(16)
+        call(space_owner, "PUT", "sessions/%s/objects/%s/chunks/0" % (sp, owned), b"o" * 10, True)
+        foreign_put = call(space_member, "PUT", "sessions/%s/objects/%s/chunks/1" % (sp, owned), b"m" * 1000,
+                           True)[0]
+        call(space_owner, "DELETE", "sessions/%s/objects/%s" % (sp, owned))
+        daily = secrets.token_hex(16)
+        daily_codes = [call(space_member, "PUT", "sessions/%s/objects/%s/chunks/%d" % (sp, daily, n), b"d" * 1000,
+                            True)[0] for n in range(4)]
+        paused = last_headers.get("Retry-After", "")
+        refused_error = call(space_member, "PUT", "sessions/%s/objects/%s/chunks/9" % (sp, daily), b"d" * 1000,
+                             True)[1].get("error")
+        owner_read = call(space_owner, "GET", "sessions/%s/objects/%s/chunks/0" % (sp, daily))[0]
+        override({"daily_transfer_bytes": 3000, "daily_owner_transfer_bytes": 500})
+        owner_refused = call(space_owner, "GET", "sessions/%s/objects/%s/chunks/1" % (sp, daily))[0]
+        transferred = sql("SELECT bytes FROM tr_transfer WHERE installation = '%s' AND day = %d" %
+                          (derived(space_member), int(time.time()) // 86400))
+        check(foreign_put == 403 and daily_codes == [200, 200, 200, 429] and refused_error == "daily_transfer" and
+              paused.isdigit() and 86400 - int(time.time()) % 86400 - 5 <= int(paused) <= 86400 + 600 and
+              owner_read == 200 and owner_refused == 429 and transferred == "3000",
+              "an installation transfers the bytes of chunks of its day, the owner of the session within its own "
+              "bound, and waits for the next day; a chunk refused once counted gives its bytes back")
+        call(space_member, "DELETE", "sessions/%s/objects/%s" % (sp, daily))
+        # The members a session takes in an hour.
+        override({"joins_per_session_hour": 1})
+        sql("DELETE FROM tr_joins")
+        # Attempts the session refuses give their count back: they cannot use up its hour.
+        refused_joins = [call(outsider, "POST", "sessions/%s/members" % sp,
+                              {"key_id": secrets.token_hex(16), "join_key": "00" * 32})[0] for _ in range(3)]
+        first_join = call(outsider, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))[0]
+        status, j = call(outsider, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))
+        hour_pause = last_headers.get("Retry-After", "")
+        counted = sql("SELECT SUM(count) FROM tr_joins WHERE session = '%s' AND source = ''" % sp)
+        check(refused_joins == [403, 403, 403] and first_join == 200 and status == 429 and j.get("error") == "joins" and
+              hour_pause.isdigit() and int(hour_pause) <= 3600 + 120 and counted == "1",
+              "a session takes a bounded number of members in an hour, the attempts it refuses not counted")
+        # The installations of one address take a share of that hour, and those of another address, reached here
+        # as behind a trusted front, still join.
+        override({"joins_per_session_hour": 5, "joins_per_address_hour": 2, "trust_forwarded_proto": True})
+        sql("DELETE FROM tr_joins")
+        near = [call(outsider, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))[0]
+                for _ in range(3)]
+        far = from_other_address(outsider, "sessions/%s/members" % sp, {"X-Forwarded-Proto": "https"},
+                                 method="POST", body=joining(secrets.token_hex(16)))[0]
+        session_count = sql("SELECT SUM(count) FROM tr_joins WHERE session = '%s' AND source = ''" % sp)
+        address_counts = sql("SELECT GROUP_CONCAT(count ORDER BY count) FROM tr_joins WHERE session = '%s' AND "
+                             "source <> ''" % sp)
+        check(near == [200, 200, 429] and far == 200 and session_count == "3" and address_counts == "1,2",
+              "the installations of one address take their share of the members of an hour, and those of another "
+              "address still join")
         override({"dsn": "mysql:unix_socket=%s;dbname=training" % os.path.join(WORK, "absent.sock")})
         status, j = call(space_member, "GET", "sessions/%s/space" % sp)
         paused = last_headers.get("Retry-After", "")
@@ -581,11 +642,37 @@ if WORK:
         operator = secrets.token_hex(32)
         override({"operator_token_hash": hashlib.sha256(operator.encode()).hexdigest()})
         status, j = call(None, "GET", "status", extra={"X-Training-Operator": operator})
-        check(status == 200 and j.get("schema") == "6" and j.get("installations", 0) > 0 and "bytes" in j and
+        check(status == 200 and j.get("schema") == "7" and j.get("installations", 0) > 0 and "bytes" in j and
               "free_disk" in j, "the operator reads the counts of the relay with its token")
         check(call(None, "GET", "status", extra={"X-Training-Operator": secrets.token_hex(32)})[0] == 401,
               "another token reads nothing")
         installations = j.get("installations", 0)
+        # A relay whose operator names its masters creates the sessions of their infrastructures alone, under the
+        # lookup and the key of admission that the identity of one of them derives, and says how many it names;
+        # a setting out of its form stops the relay.
+        fingerprint = secrets.token_hex(32)
+        bound_lookup, bound_join = infrastructure(fingerprint)
+        operator_hash = hashlib.sha256(operator.encode()).hexdigest()
+        bound_owner = installation()
+        override({"operator_token_hash": operator_hash, "masters": [fingerprint]})
+        named = call(None, "GET", "status", extra={"X-Training-Operator": operator})[1].get("masters")
+        foreign = call(bound_owner, "POST", "sessions", body())
+        mixed = call(bound_owner, "POST", "sessions", {"lookup": bound_lookup, "join": join_hash,
+                                                       "description": "eA=="})
+        status, j = call(bound_owner, "POST", "sessions", {"lookup": bound_lookup, "join": bound_join,
+                                                           "description": "eA=="})
+        served = j.get("session", "")
+        override({"operator_token_hash": operator_hash, "masters": [fingerprint.upper()]})
+        broken = call(bound_owner, "GET", "sessions")
+        override({"operator_token_hash": operator_hash})
+        if served:
+            call(bound_owner, "DELETE", "sessions/%s" % served)
+        check(named == 1 and foreign[0] == 403 and foreign[1].get("error") == "infrastructure" and
+              mixed[0] == 403 and mixed[1].get("error") == "infrastructure" and status == 200 and
+              len(served) == 32 and broken[0] == 500 and broken[1].get("error") == "configuration",
+              "a relay bound to its masters creates the sessions of their infrastructures alone")
+        # The installation of that check counts among those the relay holds.
+        installations = call(None, "GET", "status", extra={"X-Training-Operator": operator})[1].get("installations", 0)
         override({"max_installations": installations})
         status, j = call(secrets.token_hex(32), "POST", "installations")
         check(status == 507 and j.get("error") == "installations" and
@@ -658,15 +745,19 @@ if WORK:
                   derived(left) and sql("SELECT keys_used FROM tr_usage WHERE session = '%s' AND installation = '%s'"
                                         % (sp, derived(left))) == "1",
                   "a member that left makes room at the bound, its keys still counted when it returns")
-            # A base of schema 5, without the indexes of the forgetting, comes to schema 6 at the next request.
+            # A base of schema 5, without the indexes of the forgetting nor the counts of schema 7, comes to schema 7
+            # at the next request.
             sql("ALTER TABLE tr_installations DROP INDEX tr_installations_seen; "
                 "ALTER TABLE tr_members DROP INDEX tr_members_by_installation; "
+                "DROP TABLE tr_transfer; DROP TABLE tr_joins; "
                 "UPDATE tr_meta SET value = '5' WHERE name = 'schema'")
             call(outsider, "GET", "sessions")
-            check(sql("SELECT value FROM tr_meta WHERE name = 'schema'") == "6" and
+            check(sql("SELECT value FROM tr_meta WHERE name = 'schema'") == "7" and
                   sql("SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = "
-                      "'training' AND INDEX_NAME IN ('tr_installations_seen', 'tr_members_by_installation')") == "2",
-                  "a base of schema 5 gets the indexes of schema 6 at the next request")
+                      "'training' AND INDEX_NAME IN ('tr_installations_seen', 'tr_members_by_installation')") == "2" and
+                  sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'training' AND "
+                      "TABLE_NAME IN ('tr_transfer', 'tr_joins')") == "2",
+                  "a base of schema 5 gets the indexes of schema 6 and the counts of schema 7 at the next request")
     finally:
         override({})
 call(space_owner, "DELETE", "sessions/%s" % sp)

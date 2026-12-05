@@ -119,6 +119,14 @@ namespace training
             its local interface. Off, the computer joins no session that asks for it.
         */
         bool teacher_documents = true;
+        /*
+            What the student of this computer may exchange with the relay in a day of UTC, in MiB: an object it
+            sends or receives waits for the next day once the rest of the day cannot take it whole, its messages
+            passing all the same (metered_relay of training_host.h), and a round whose update the day cannot store
+            is left to the others before any training; 0 sets no bound, and a bound holds 64 MiB at least, eight
+            chunks of the largest size. Like the rest of the policy, it changes between two subscriptions.
+        */
+        long long daily_transfer_mb = 0;
 
         static local_policy from_json(const json& value, const std::string& path = "policy");
         json to_json() const;

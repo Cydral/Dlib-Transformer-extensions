@@ -273,10 +273,151 @@ namespace training
 
     // ---------------------------------------------------------------------------------------
 
+    void metered_relay::set_used(long long day, long long bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        day_ = day;
+        used_ = std::max(0LL, bytes);
+    }
+
+    void metered_relay::set_quota(long long bytes)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        quota_ = std::max(0LL, bytes);
+    }
+
+    long long metered_relay::quota() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return quota_;
+    }
+
+    long long metered_relay::day() const
+    {
+        const long long now = clock_();
+        return now >= 0 ? now / 86400 : -1;
+    }
+
+    long long metered_relay::used() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return day_ == day() ? used_ : 0;
+    }
+
+    void metered_relay::admit_object(const std::string& session, long long bytes)
+    {
+        (void)session;
+        const long long now = clock_(), today = now / 86400;
+        std::lock_guard<std::mutex> lock(m_);
+        if (day_ != today)
+        {
+            day_ = today;
+            used_ = 0;
+        }
+        if (quota_ <= 0)
+            return;
+        if (bytes > quota_)
+            throw quota_refusal("an object of " + std::to_string(bytes) + " bytes passes what the policy of this "
+                "computer lets it exchange with the relay in a whole day", 0, true);
+        if (used_ + std::max(0LL, bytes) > quota_)
+            throw quota_refusal("this computer exchanged with the relay the bytes its policy allows in a day: the "
+                "next day takes this object", (today + 1) * 86400 - now, false);
+    }
+
+    void metered_relay::count(long long bytes)
+    {
+        const long long today = clock_() / 86400;
+        std::lock_guard<std::mutex> lock(m_);
+        if (day_ != today)
+        {
+            day_ = today;
+            used_ = 0;
+        }
+        used_ += std::max(0LL, bytes);
+    }
+
+    long long metered_relay::deposit(const std::string& session, const std::string& box, const std::string& blob)
+    {
+        // The messages pass, counted: a departure, a report or an answer of a member never waits for the next day.
+        const long long position = inner_.deposit(session, box, blob);
+        count(static_cast<long long>(blob.size()));
+        return position;
+    }
+
+    std::vector<std::pair<long long, std::string>> metered_relay::collect(const std::string& session,
+        const std::string& box, long long after)
+    {
+        std::vector<std::pair<long long, std::string>> got = inner_.collect(session, box, after);
+        long long bytes = 0;
+        for (const auto& b : got)
+            bytes += static_cast<long long>(b.second.size());
+        count(bytes);
+        return got;
+    }
+
+    // The chunks of an object admitted whole pass, counted: refusing one in the middle would lose the others.
+    void metered_relay::put_chunk(const std::string& session, const std::string& object_id, size_t index,
+        const std::string& bytes)
+    {
+        inner_.put_chunk(session, object_id, index, bytes);
+        count(static_cast<long long>(bytes.size()));
+    }
+
+    bool metered_relay::get_chunk(const std::string& session, const std::string& object_id, size_t index,
+        std::string& bytes)
+    {
+        const bool found = inner_.get_chunk(session, object_id, index, bytes);
+        count(found ? static_cast<long long>(bytes.size()) : 0);
+        return found;
+    }
+
+    void metered_relay::drop_object(const std::string& session, const std::string& object_id)
+    {
+        inner_.drop_object(session, object_id);
+    }
+
+    void metered_relay::join(const std::string& session, const std::string& key_id)
+    {
+        inner_.join(session, key_id);
+    }
+
+    void metered_relay::leave(const std::string& session, const std::string& key_id)
+    {
+        // A departure leaves whatever the day spent: the master is told, and no round waits for the member.
+        inner_.leave(session, key_id);
+    }
+
+    relay_space metered_relay::space(const std::string& session)
+    {
+        return inner_.space(session);
+    }
+
+    void metered_relay::acknowledge(const std::string& session, const std::string& box, long long through)
+    {
+        inner_.acknowledge(session, box, through);
+    }
+
+    void metered_relay::deposit_many(const std::string& session,
+        const std::vector<std::pair<std::string, std::string>>& records)
+    {
+        long long bytes = 0;
+        for (const auto& r : records)
+            bytes += static_cast<long long>(r.second.size());
+        inner_.deposit_many(session, records);
+        count(bytes);
+    }
+
+    void metered_relay::drop_objects(const std::string& session, const std::vector<std::string>& object_ids)
+    {
+        inner_.drop_objects(session, object_ids);
+    }
+
+    // ---------------------------------------------------------------------------------------
+
     master_request master_request::from_json(const json& value)
     {
         master_request r;
-        strict_object o(value, "master", 24);
+        strict_object o(value, "master", 25);
         r.title = o.text("title", 200, r.title);
         if (o.has("architecture"))
             r.architecture = o.token("architecture", 32, "-");
@@ -318,6 +459,7 @@ namespace training
         r.adaptive_clipping = o.boolean("adaptive_clipping", r.adaptive_clipping);
         r.secure_aggregation = o.boolean("secure_aggregation", r.secure_aggregation);
         r.secure_noise_limit = o.number("secure_noise_limit", 0, 100, r.secure_noise_limit);
+        r.min_contribution = o.number("min_contribution", 0, 0.9, r.min_contribution);
         r.schema = o.text("schema", 120, r.schema);
         // The teachers of a distillation whose students write their dialogues (D25), their rule and what each
         // student writes with each of them.
@@ -608,10 +750,11 @@ namespace training
             own. A session that turned it away, or that it left on a failure that may pass (its training
             failing, a checkpoint it could not read, a state it lost, a master silent), is looked at again
             later, less and less often, so that a readmission by its master brings the computer back within
-            hours; it is given up after eight times. Every other end sets the session aside for good: the
-            administrator left it, the subscription spent its privacy budget or its days, the relay or the
-            worker refused it, or the session itself ended. Such a session is joined again on request only,
-            so that no look starts a new budget on the same documents.
+            hours, and a day later for one that let it go for its absences (inactive, D31), whose state a new
+            membership downloads again; it is given up after eight times. Every other end sets the session aside
+            for good: the administrator left it, the subscription spent its privacy budget or its days, the relay
+            or the worker refused it, or the session itself ended. Such a session is joined again on request
+            only, so that no look starts a new budget on the same documents.
         */
         static const std::set<std::string> passing = {"excluded", "abandoned", "restore_failed", "out_of_sync",
             "lease_expired", "inactive"};
@@ -625,7 +768,8 @@ namespace training
         const long long count = e["count"].as_int(0) + 1;
         e["count"] = count;
         e["left"] = left || !passing.count(reason) || count >= 8;
-        e["until"] = services_.clock() + std::min<long long>(8 * 3600, 900LL << std::min<long long>(count - 1, 5));
+        e["until"] = services_.clock() + (reason == "inactive" ? 86400 :
+            std::min<long long>(8 * 3600, 900LL << std::min<long long>(count - 1, 5)));
         while (ends.size() > 32)
             ends.items().erase(ends.items().begin());
     }
@@ -749,8 +893,10 @@ namespace training
         std::unique_ptr<student_runner> student;
         std::unique_ptr<student_generation> generation;
         std::shared_ptr<student_corpus> corpus;
+        bool first = false;
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
+            first = !stopped_;
             stopped_ = true;
             for (auto& entry : slots_)
                 if (entry.second->runner)
@@ -780,7 +926,22 @@ namespace training
                 for (const auto& entry : slots_)
                     busy = busy || entry.second->publishing || entry.second->closing;
                 if (!busy)
+                {
+                    // The count of the day of the student, its runner stopped, reaches the record whole at the
+                    // first stop, an uninstallation removing the record after it; a record that cannot be written
+                    // keeps the count of its last writing, and the stop goes on.
+                    if (first)
+                    {
+                        try
+                        {
+                            meter_transfer(true);
+                        }
+                        catch (const std::exception&)
+                        {
+                        }
+                    }
                     break;
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -859,7 +1020,19 @@ namespace training
             engine.swap(s.pending);
         else
             engine = master_engine::restore(*r.relay, *s.store);
-        // The computers its administrator turned away, as the record of this master holds them.
+        // The computers its administrator turned away, as the record of this master holds them, with those the
+        // engine turned away for harmful updates (D31) before a stop kept them from the record.
+        if (keep_contribution_bars(session, engine->contribution_bars()))
+        {
+            // A record that cannot be written now is written at its next change; the checkpoint keeps the bars.
+            try
+            {
+                save_record();
+            }
+            catch (const std::exception&)
+            {
+            }
+        }
         const json& students = record_["students"];
         const std::set<std::string> barred = engine->barred();
         for (const std::string& identity : barred)
@@ -1811,6 +1984,8 @@ namespace training
             settings.rounds = req.rounds;
             settings.round_seconds = req.round_seconds;
             settings.min_students = req.min_students;
+            settings.min_contribution = req.min_contribution;
+            settings.contribution_rounds = 3;
             /*
                 The clipping norm follows the updates when the master asks for it: the median of what the
                 students send, which no student can read of another. A round that hears fewer answers than
@@ -1820,14 +1995,16 @@ namespace training
             settings.clip_quantile = req.adaptive_clipping && req.min_students >= least_under_reports ? 0.5 : 0;
             /*
                 The secure aggregation hides the updates of students on their own documents, three a round at
-                least. Its clipping norm stays where the session opens it: the answers on the norm would be read
-                within the sum alone, where one student could move the norm of all.
+                least, those who write their examples on their documents included (D30). Its clipping norm stays
+                where the session opens it: the answers on the norm would be read within the sum alone, where one
+                student could move the norm of all.
             */
             if (req.secure_aggregation)
             {
-                if (!shares.empty() || generated || at_students)
+                if (!shares.empty() || generated || (at_students && !req.generation.documents))
                     throw std::runtime_error("the secure aggregation applies to a session on the documents of its "
-                        "students, not on the data of its master nor on dialogues");
+                        "students, those who write their examples on their documents included, not on the data of "
+                        "its master nor on dialogues alone");
                 if (req.min_students < 3)
                     throw std::runtime_error("the secure aggregation needs three students a round at least");
                 settings.secure_aggregation = true;
@@ -1916,6 +2093,9 @@ namespace training
             m["objective"] = req.objective;
             if (at_students)
                 m["distillation"] = distillation;
+            // Whether its rounds aggregate securely, and the contribution under which a student is excluded (D31).
+            m["secure_aggregation"] = req.secure_aggregation;
+            m["min_contribution"] = req.min_contribution;
             m["created"] = false;
             m["grant"] = req.grant;
             m["rounds"] = req.rounds;
@@ -2083,6 +2263,8 @@ namespace training
         json& known = record_["students"][identity];
         known["excluded"] = false;
         known["assigned"] = false;
+        // A bar for harmful updates decided before this readmission is lifted with it (keep_contribution_bars()).
+        known["readmitted"] = services_.clock();
         known.erase("schema");
         known.erase("schema_since");
         save_record();
@@ -2137,6 +2319,9 @@ namespace training
             joins the default schema a day after it asks for it, unless its master assigns it first.
         */
         master_slot& own = slot(session);
+        // A computer the session turned away for harmful updates (D31) stays out of the pool, as one its
+        // administrator excluded, until it is readmitted.
+        changed = keep_contribution_bars(session, s.contribution_bars) || changed;
         for (const master_engine::departure& d : s.departures)
         {
             if (d.number <= own.departures_seen)
@@ -2210,6 +2395,50 @@ namespace training
         }
         if (changed)
             save_record();
+    }
+
+    bool training_host::keep_contribution_bars(const std::string& session,
+        const std::map<std::string, long long>& bars)
+    {
+        /*
+            The caller holds m_. A bar older than the last readmission of its computer is one that readmission
+            lifted, the order of which the engine has not applied yet. Each computer is turned away from every
+            session of the pool, an order that fails now being given again at the next request of the computer,
+            which the excluded record turns away as well.
+        */
+        bool changed = false;
+        json& students = record_["students"];
+        if (!students.is_object())
+            students = json::object();
+        for (const auto& b : bars)
+        {
+            if (!is_fingerprint(b.first))
+                continue;
+            json& known = students[b.first];
+            if (known["excluded"].as_bool(false) || known["readmitted"].as_int(-1) >= b.second)
+                continue;
+            if (!known.contains("first"))
+                known["first"] = services_.clock();
+            known["excluded"] = true;
+            known["assigned"] = false;
+            known.erase("schema");
+            known.erase("schema_since");
+            changed = true;
+            for (auto& entry : slots_)
+                if (entry.second->runner)
+                {
+                    try
+                    {
+                        entry.second->runner->bar(b.first);
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                }
+            event("master: computer " + b.first.substr(0, 16) + " excluded from session " + session +
+                " for the harmful updates of its member; readmit it to let it take part again");
+        }
+        return changed;
     }
 
     void training_host::look_for_session()
@@ -2661,8 +2890,9 @@ namespace training
                 }
                 corpus->feed(client, architecture, container, examples);
             };
-        std::unique_ptr<student_runner> runner(new student_runner(*r.relay, *services_.worker, *services_.generation,
-            give, ss, services_.clock));
+        // Through the meter of the student role: the bytes of a day stay within what the policy lets it exchange.
+        std::unique_ptr<student_runner> runner(new student_runner(student_meter(), *services_.worker,
+            *services_.generation, give, ss, services_.clock));
         const bool resumed = resume && store->exists();
         if (resumed)
         {
@@ -3157,6 +3387,50 @@ namespace training
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         services_.policy = policy;
+        if (student_meter_)
+            student_meter_->set_quota(policy.daily_transfer_mb << 20);
+    }
+
+    metered_relay& training_host::student_meter()
+    {
+        // The caller holds m_. The count of the day the record kept goes on.
+        if (!student_meter_)
+        {
+            student_meter_.reset(new metered_relay(*role("student").relay, services_.clock,
+                services_.policy.daily_transfer_mb << 20));
+            const json& record = record_;
+            const json& kept = record["transfer"];
+            if (kept.is_object())
+                student_meter_->set_used(kept["day"].as_int(-1), kept["bytes"].as_int(0));
+            metered_saved_ = student_meter_->used();
+        }
+        return *student_meter_;
+    }
+
+    void training_host::meter_transfer(bool whole)
+    {
+        /*
+            The caller holds m_. The quota of the policy of the moment, and the count of the day in the record once
+            it grew by 16 MiB or the day changed, whole at the stop of the service, so that a restart keeps it and
+            a fall of the service loses 16 MiB of it at most.
+        */
+        // A host stopped, its record purged perhaps, writes nothing more after its stop.
+        if (!student_meter_ || (stopped_ && !whole))
+            return;
+        student_meter_->set_quota(services_.policy.daily_transfer_mb << 20);
+        const long long day = student_meter_->day(), used = student_meter_->used();
+        const json& record = record_;
+        const json& kept = record["transfer"];
+        if (!kept.is_object() || kept["day"].as_int(-1) != day || used - metered_saved_ >= (16LL << 20) ||
+                (whole && used != metered_saved_))
+        {
+            json t = json::object();
+            t["day"] = day;
+            t["bytes"] = used;
+            record_["transfer"] = t;
+            save_record();
+            metered_saved_ = used;
+        }
     }
 
     bool training_host::has_subscription()
@@ -3706,6 +3980,10 @@ namespace training
     {
         finish_student();
         follow_generation();
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            meter_transfer();
+        }
         look_for_session();
         std::vector<std::string> sessions, to_publish, to_purge;
         {
@@ -3914,6 +4192,22 @@ namespace training
                 installations[name] = slot->id;
         }
         out["installations"] = installations;
+        // What the student role exchanged with the relay in the day of UTC, and the daily quota of the policy, 0 for
+        // no bound (D31).
+        {
+            json t = json::object();
+            const long long today = services_.clock() / 86400;
+            const json& kept = static_cast<const json&>(record_)["transfer"];
+            long long used = 0;
+            if (student_meter_)
+                used = student_meter_->used();
+            else if (kept["day"].as_int(-1) == today)
+                used = kept["bytes"].as_int(0);
+            t["day"] = today;
+            t["used"] = used;
+            t["quota"] = services_.policy.daily_transfer_mb << 20;
+            out["transfer"] = t;
+        }
         // What this component can train: the window reads them rather than naming them itself.
         json forms = json::array();
         for (const architecture& a : architectures())
@@ -3953,6 +4247,8 @@ namespace training
             // The bytes of the shares, the dialogues written beforehand counted in each of them.
             o["data_bytes"] = m["data_bytes"].as_int(0);
             o["objective"] = m["objective"].str("foundation");
+            o["secure_aggregation"] = m["secure_aggregation"].as_bool(false);
+            o["min_contribution"] = m["min_contribution"].as_double(0);
             master_runner* runner = slot(session).runner.get();
             if (runner)
             {
@@ -4011,6 +4307,17 @@ namespace training
                     one["joining"] = m.joining;
                     one["in_cohort"] = m.in_cohort;
                     one["contributed"] = m.contributed;
+                    // Its contribution (D31): the score, its three parts, and the rounds that drew it.
+                    json c = json::object();
+                    c["score"] = m.score;
+                    c["reliability"] = m.reliability;
+                    c["validity"] = m.validity;
+                    if (m.aligned > 0)
+                        c["alignment"] = m.alignment;
+                    c["drawn"] = m.drawn;
+                    c["taken"] = m.taken;
+                    c["refused"] = m.refused;
+                    one["contribution"] = c;
                     // Its teacher, -1 for the draw, and where its generation stands as it reported.
                     if (!s.teachers.empty())
                     {
@@ -4120,6 +4427,14 @@ namespace training
                 o["last_error"] = st.last_error;
                 if (std::isfinite(st.local_loss)) o["local_loss"] = st.local_loss;
                 o["local_round"] = st.local_round;
+                // What the student exchanged with the relay today, against the quota of the policy (0: none).
+                if (student_meter_)
+                {
+                    json t = json::object();
+                    t["bytes"] = student_meter_->used();
+                    t["quota"] = student_meter_->quota();
+                    o["transfer"] = t;
+                }
                 /*
                     A distillation whose students write their dialogues: the task the master gives (dialogues by
                     teacher, languages), the teacher this computer writes with, named by the catalog of its own

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <iterator>
@@ -416,7 +417,30 @@ namespace training
                         break;
                     }
                     case kind::batch: r.deposit_many(session, i.records); break;
-                    case kind::chunk: r.put_chunk(session, i.name, i.index, i.bytes); break;
+                    case kind::chunk:
+                    {
+                        /*
+                            The bytes of every chunk of the object still held, before the first of them that
+                            this process tries: a relay bounded by the quota of a day of its computer refuses
+                            the object whole rather than a part of it (D31).
+                        */
+                        if (!admitted_.count(i.name))
+                        {
+                            long long total = 0;
+                            for (const item& f : items_)
+                                if (f.k == kind::chunk && f.name == i.name)
+                                    total += static_cast<long long>(f.bytes.size());
+                            r.admit_object(session, total);
+                            admitted_.insert(i.name);
+                        }
+                        r.put_chunk(session, i.name, i.index, i.bytes);
+                        bool rest = false;
+                        for (size_t k = 1; k < items_.size() && !rest; ++k)
+                            rest = items_[k].k == kind::chunk && items_[k].name == i.name;
+                        if (!rest)
+                            admitted_.erase(i.name);
+                        break;
+                    }
                     case kind::drop:
                     {
                         // Consecutive removals outside any operation leave in one request.
@@ -438,6 +462,22 @@ namespace training
             }
             catch (const unavailable& ex)
             {
+                // The quota of the day of this computer refused the sending (D31): its operation goes now, its
+                // values back to its engine, and the sendings behind it leave, its messages first of all.
+                if (ex.quota())
+                {
+                    refused.push_back(std::string("the quota of a day of this computer refused a sending: ") +
+                        ex.what());
+                    if (now > 0)
+                        quota_until_ = std::max(quota_until_, now + std::max<long long>(60, ex.retry_after()));
+                    if (i.k == kind::chunk)
+                        admitted_.erase(i.name);
+                    if (group != 0)
+                        withdraw(group);
+                    else
+                        items_.pop_front();
+                    continue;
+                }
                 if (ex.transient())
                 {
                     // A deposit of an operation left without an answer may have reached the relay.
@@ -916,6 +956,8 @@ namespace training
         if (min_students < 1 || min_students > 100000) fail("min_students out of [1, 100000]");
         if (max_cohort < 0) fail("max_cohort below 0");
         if (round_memory_bytes < (1LL << 20)) fail("round_memory_bytes below 1 MiB");
+        if (!(min_contribution >= 0 && min_contribution <= 0.9)) fail("min_contribution out of [0, 0.9]");
+        if (contribution_rounds < 1 || contribution_rounds > 1000) fail("contribution_rounds out of [1, 1000]");
         if (!(relay_requests_per_second > 0 && relay_requests_per_second <= 1000))
             fail("relay_requests_per_second out of (0, 1000]");
         // The stop conditions within the bounds of their schema.
@@ -1523,6 +1565,37 @@ namespace training
         }
     }
 
+    double master_engine::contribution_score(double reliability, double validity, double alignment,
+        long long aligned)
+    {
+        const double factor = aligned > 0 && alignment < 0 ? std::max(0.0, 1.0 + 2.0 * alignment) : 1.0;
+        return std::max(0.0, std::min(1.0, reliability * validity * factor));
+    }
+
+    namespace
+    {
+        // The contribution of a member, as the pool tells it (D31).
+        template <typename member_type>
+        void contribution_of(const member_type& from, master_engine::member_state& to)
+        {
+            to.drawn = from.drawn;
+            to.taken = from.taken;
+            to.refused = from.refused;
+            to.aligned = from.aligned;
+            to.reliability = from.reliability;
+            to.validity = from.validity;
+            to.alignment = from.alignment;
+            to.score = master_engine::contribution_score(from.reliability, from.validity, from.alignment,
+                from.aligned);
+        }
+
+        // A moving average that gives a fifth of its weight to each new value (D31).
+        double moving(double average, double value)
+        {
+            return 0.8 * average + 0.2 * value;
+        }
+    }
+
     std::vector<master_engine::member_state> master_engine::pool() const
     {
         std::vector<member_state> out;
@@ -1540,6 +1613,7 @@ namespace training
             m.in_cohort = cohort_all_ || cohort_rank(cohort_seed_, entry.first) < cohort_below_;
             m.contributed = heard_.count(entry.first) != 0;
             teacher_of(entry.second, m);
+            contribution_of(entry.second, m);
             out.push_back(m);
         }
         for (const auto& entry : joining_)
@@ -1552,6 +1626,7 @@ namespace training
             m.share = entry.second.share;
             m.joining = true;
             teacher_of(entry.second, m);
+            contribution_of(entry.second, m);
             out.push_back(m);
         }
         std::stable_sort(out.begin(), out.end(), [](const member_state& a, const member_state& b) {
@@ -2320,6 +2395,7 @@ namespace training
                 rises_.clear();
                 consolidator_.clear_contributions();
                 taken_.clear();
+                taken_members_.clear();
                 history_.push_back(round_record());
                 history_.back().round = round_;
                 announce_round(now);
@@ -2383,6 +2459,7 @@ namespace training
         expected_ = selected_;
         for (const std::string& id : resyncing_)
             expected_.erase(id);
+        sent_.clear();
     }
 
     void master_engine::end_session(const std::string& reason)
@@ -2558,6 +2635,7 @@ namespace training
         secure_inputs_.clear();
         secure_noise_.clear();
         secure_waiting_.clear();
+        secure_boxed_.clear();
         secure_reported_ = 0;
         secure_ = secure_aggregation::master_round();
     }
@@ -2575,6 +2653,10 @@ namespace training
             const secure_aggregation::fault& f = faults[secure_reported_];
             refuse("member " + name(f.rank) + (f.other < secure_roster_.size() ? " (the other member " +
                 name(f.other) + ")" : std::string()) + ": " + f.what);
+            // A fault imputed to its author counts against its contribution; a conflict of two members, where
+            // nothing tells which of them failed, names neither (D31).
+            if (!f.conflict && f.rank < secure_roster_.size())
+                note_refusal(secure_roster_[f.rank]);
         }
     }
 
@@ -2592,6 +2674,10 @@ namespace training
     void master_engine::reject_round(const std::string& why)
     {
         refuse(why);
+        // A round rejected for what one of its members did is a round that drew them all (D31): a member whose
+        // faults sink every round falls under the bound as surely as one whose updates are refused.
+        if (settings_.secure_aggregation && !secure_roster_.empty())
+            score_round();
         end_secure();
         decide(false, 0, std::vector<float>(), json());
     }
@@ -2641,6 +2727,7 @@ namespace training
                             "commit")))
                         throw schema_error("boxes of shares refused: late, repeated, or not one per neighbour");
                     secure_waiting_.erase(rank);
+                    secure_boxed_.insert(rank);
                 }
                 else if (e.type == "secure_input")
                 {
@@ -2668,6 +2755,9 @@ namespace training
                     secure_noise_[rank] = e.body["noise"].as_double();
                     saved_ = false;
                     secure_waiting_.erase(rank);
+                    // A member whose masked input came sent its update: what leaves it out of the sum afterwards
+                    // may be owed to another member, and its own faults count against its validity (D31).
+                    sent_.insert(id);
                     update_bytes_round_ = std::max(update_bytes_round_, m.size + 64 *
                         static_cast<long long>(m.chunks.size()) + 2048);
                 }
@@ -2712,6 +2802,19 @@ namespace training
             // The boxes are in: none tells of a round its members were away from, which waits on as any other.
             const std::vector<size_t> u2 = secure_.close_boxes();
             report_secure();
+            /*
+                A member whose boxes came, left out of the round for lack of neighbours whose boxes came, had no
+                input to send: it counts as sending (D31). One left out by a conflict counts as absent, so that a
+                member cannot spare its input by breaking its pairs.
+            */
+            std::set<size_t> conflicted;
+            for (const secure_aggregation::fault& f : secure_.faults())
+                if (f.conflict)
+                    conflicted.insert(f.rank);
+            for (size_t r : secure_boxed_)
+                if (!std::binary_search(u2.begin(), u2.end(), r) && !conflicted.count(r) &&
+                        r < secure_roster_.size())
+                    sent_.insert(secure_roster_[r]);
             if (u2.empty())
                 return close_round(now, moved);
             for (size_t r : u2)
@@ -2764,10 +2867,17 @@ namespace training
                 if (i == secure_inputs_.end() || plain.empty() || sha256(plain) != i->second.digest ||
                         !secure_.subtract_input(r, values_of(plain)))
                 {
-                    // A member that left the session took its objects with it; any other is named for its input.
-                    reject_round(members_.count(secure_roster_[r]) ? "the input of member " + secure_roster_[r] +
-                        ", left out of the sum, is gone or changed since it was read" : "the input of member " +
-                        secure_roster_[r] + ", left out of the sum, went with the member when it left the session");
+                    // A member that left the session took its objects with it; any other is named for its input,
+                    // which counts as no update and as a fault of its own (D31).
+                    const std::string& id = secure_roster_[r];
+                    if (members_.count(id))
+                    {
+                        sent_.erase(id);
+                        note_refusal(id);
+                    }
+                    reject_round(members_.count(id) ? "the input of member " + id + ", left out of the sum, is gone "
+                        "or changed since it was read" : "the input of member " + id + ", left out of the sum, went "
+                        "with the member when it left the session");
                     return true;
                 }
             }
@@ -2789,9 +2899,13 @@ namespace training
             report_secure();
             if (!unmasked)
             {
-                // The survivors whose answers did not come by the deadline are named: one of them sinks the sum.
+                // The survivors whose answers did not come by the deadline are named: one of them sinks the sum, and
+                // counts as absent from the round (D31).
                 for (size_t r : secure_.silent())
+                {
                     refuse("member " + secure_roster_[r] + ": no answer of a survivor before the deadline");
+                    sent_.erase(secure_roster_[r]);
+                }
                 reject_round("the sum of the round cannot be unmasked: a survivor did not answer, or what one "
                     "revealed does not match its commitment");
                 return true;
@@ -2836,7 +2950,10 @@ namespace training
                 if (members_.count(secure_roster_[r]))
                 {
                     contributed(secure_roster_[r]);
-                    members_[secure_roster_[r]].resyncs = 0;
+                    member& m = members_[secure_roster_[r]];
+                    m.resyncs = 0;
+                    ++m.taken;
+                    m.validity = moving(m.validity, 1.0);
                 }
             }
             // The mean of the survivors, every one weighed alike, is the one update the consolidator takes.
@@ -2855,6 +2972,8 @@ namespace training
                 dlib::serialize(serialized(packed), taken);
                 dlib::serialize(std::string(), taken);
                 taken_.push_back(std::make_pair(round_, taken.str()));
+                // A sum, of no member by itself.
+                taken_members_.push_back(std::string());
             }
             end_secure();
             return close_round(now, true);
@@ -2875,6 +2994,9 @@ namespace training
             const std::string& id = items[k].first;
             const envelope& e = items[k].second;
             moved = true;
+            // An update of the round from its cohort, whose refusal tells of its member (D31): a late one or a
+            // second one tells nothing.
+            bool current = false;
             try
             {
                 if (!members_.count(id))
@@ -2897,6 +3019,8 @@ namespace training
                     throw schema_error("second update of the round");
                 if (!selected_.count(id))
                     throw schema_error("update of a member outside the cohort of the round");
+                current = true;
+                sent_.insert(id);
                 const auto started = std::chrono::steady_clock::now();
                 // An update is read within the size the codec of the session gives, before any chunk.
                 const object_manifest dm = object_manifest::from_json(e.body["delta"],
@@ -2963,6 +3087,7 @@ namespace training
                     dlib::serialize(delta_plain, taken);
                     dlib::serialize(curvature_plain, taken);
                     taken_.push_back(std::make_pair(round_, taken.str()));
+                    taken_members_.push_back(id);
                 }
                 /*
                     What the student said of its update against the norm, which moves the norm.  A
@@ -2974,6 +3099,8 @@ namespace training
                 heard_[id] = true;
                 contributed(id);
                 members_[id].resyncs = 0;
+                ++members_[id].taken;
+                members_[id].validity = moving(members_[id].validity, 1.0);
                 // The pace of this master and the size of the updates, which size the next cohorts.
                 const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
                 fold_seconds_ = fold_seconds_ > 0 ? 0.8 * fold_seconds_ + 0.2 * took : took;
@@ -3023,6 +3150,8 @@ namespace training
             {
                 refuse(ex.what());
                 ++history_.back().refused;
+                if (current)
+                    note_refusal(id);
                 discard(id, e);
             }
         }
@@ -3083,6 +3212,7 @@ namespace training
 
         round_record& rec = history_.back();
         rec.updates = heard_.size();
+        score_round();
         /*
             The clipping norm of the next round: the students that stayed under it, against the quantile
             the session targets, move it by a step of its own size.  The median of their answers decides,
@@ -3160,6 +3290,7 @@ namespace training
             decide(false, 0, std::vector<float>(), json());
             return true;
         }
+        align_round();
         // The oldest direction kept goes before the new one is posted: the share of the master on the
         // relay never has to hold one more than it keeps.
         while (directions_.size() >= kept_directions)
@@ -3337,6 +3468,7 @@ namespace training
             consolidator_.reject();
         ++consolidator_rev_;
         taken_.clear();
+        taken_members_.clear();
         rec.accepted = accepted;
         rec.step = step;
         json body = json::object();
@@ -3376,6 +3508,132 @@ namespace training
         }
         ++round_;
         phase_ = phase::train;
+        exclude_weak();
+    }
+
+    void master_engine::score_round()
+    {
+        /*
+            The members the round asked for an update, and whether each sent one, taken or refused (D31): outside
+            a secure aggregation, the cohort the round still waits for, a member that waits for the state of the
+            session being asked nothing; in a secure aggregation, the members of its roster, each counted as
+            sending once its masked input came, or once its boxes came when too few neighbours of its boxes came
+            to leave it an input to send, and as absent when, a survivor, its answer did not come. A refused
+            update lowers the validity alone.
+        */
+        std::set<std::string> asked;
+        if (settings_.secure_aggregation)
+            asked.insert(secure_roster_.begin(), secure_roster_.end());
+        else
+            asked = expected_;
+        for (const std::string& id : asked)
+        {
+            const auto m = members_.find(id);
+            if (m == members_.end())
+                continue;
+            ++m->second.drawn;
+            m->second.reliability = moving(m->second.reliability, sent_.count(id) ? 1.0 : 0.0);
+        }
+        sent_.clear();
+    }
+
+    void master_engine::note_refusal(const std::string& id)
+    {
+        const auto m = members_.find(id);
+        if (m == members_.end())
+            return;
+        ++m->second.refused;
+        m->second.validity = moving(m->second.validity, 0.0);
+    }
+
+    void master_engine::align_round()
+    {
+        /*
+            The cosine of each update the round took with the direction it publishes (D31), outside a secure
+            aggregation, whose sum is of no member: the updates of the round, as the checkpoint keeps them, read
+            again one at a time.
+        */
+        if (settings_.secure_aggregation || taken_members_.size() != taken_.size())
+            return;
+        double direction_norm = 0;
+        for (float v : direction_)
+            direction_norm += static_cast<double>(v) * v;
+        if (!(direction_norm > 0))
+            return;
+        for (size_t k = 0; k < taken_.size(); ++k)
+        {
+            const auto m = members_.find(taken_members_[k]);
+            if (taken_[k].first != round_ || m == members_.end())
+                continue;
+            try
+            {
+                std::istringstream in(taken_[k].second);
+                std::string delta_plain;
+                dlib::deserialize(delta_plain, in);
+                dlib::compressed_delta packed;
+                read_serialized(delta_plain, packed);
+                std::vector<float> values;
+                dlib::decode_delta(packed, values);
+                if (values.size() != direction_.size())
+                    continue;
+                double dot = 0, norm = 0;
+                for (size_t i = 0; i < values.size(); ++i)
+                {
+                    dot += static_cast<double>(values[i]) * direction_[i];
+                    norm += static_cast<double>(values[i]) * values[i];
+                }
+                if (!(norm > 0) || !std::isfinite(dot))
+                    continue;
+                const double cosine = std::max(-1.0, std::min(1.0, dot / std::sqrt(norm * direction_norm)));
+                m->second.alignment = m->second.aligned == 0 ? cosine : moving(m->second.alignment, cosine);
+                ++m->second.aligned;
+            }
+            catch (const std::exception&)
+            {
+                // An update the consolidator took reads again; one that does not is aligned with nothing.
+            }
+        }
+    }
+
+    void master_engine::exclude_weak()
+    {
+        // The members whose score stays under min_contribution once enough rounds drew them (D31).
+        if (!(settings_.min_contribution > 0) || phase_ == phase::done)
+            return;
+        std::vector<std::string> weak;
+        for (const auto& m : members_)
+            if (m.second.drawn >= settings_.contribution_rounds && !leaving_.count(m.first) &&
+                    contribution_score(m.second.reliability, m.second.validity, m.second.alignment,
+                        m.second.aligned) < settings_.min_contribution)
+                weak.push_back(m.first);
+        for (const std::string& id : weak)
+        {
+            const auto m = members_.find(id);
+            if (m == members_.end())
+                continue;
+            /*
+                A member whose updates the rounds took and followed falls under the bound by its absences alone:
+                it leaves as inactive, as at the end of its lease, its computer free to join again, since nothing
+                tells a pause of its protection from a free rider. Updates refused, faults of the protocol, or
+                updates against the direction of the rounds make it leave for its harmful updates, its computer
+                turned away by this session and, through contribution_bars(), kept out of the pool by the host of
+                its master until its administrator readmits it.
+            */
+            const bool absent = contribution_score(1.0, m->second.validity, m->second.alignment,
+                m->second.aligned) >= settings_.min_contribution;
+            const std::string reason = absent ? "inactive" : "harmful_updates";
+            char told[160];
+            std::snprintf(told, sizeof(told), "member %s excluded: its contribution scores %.2f, under %.2f",
+                id.c_str(), contribution_score(m->second.reliability, m->second.validity, m->second.alignment,
+                    m->second.aligned), settings_.min_contribution);
+            refuse(told);
+            if (!absent && !m->second.identity.empty())
+            {
+                barred_.insert(m->second.identity);
+                contribution_bars_[m->second.identity] = now_;
+            }
+            exclude(id, reason);
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -3503,6 +3761,9 @@ namespace training
         // A member outside the cohort of a round has nothing to do before its end.
         if (skipped_round_ == round_ && deadline_ > now)
             wait = std::max(wait, std::min<long long>(deadline_ - now, 6 * 3600));
+        // A download the quota of the day of this computer refused waits for the day that takes it.
+        if (quota_until_ > now)
+            wait = std::max(wait, std::min<long long>(quota_until_ - now, 6 * 3600));
         // An update that waits for room is tried again at the pause the relay gave.
         const long long until = outbox_.waiting_until();
         if (until > now)
@@ -3599,6 +3860,46 @@ namespace training
         }
     }
 
+    bool student_engine::admits_update()
+    {
+        if (outbox_.quota_until() > now_)
+        {
+            refusals_.push_back("round " + std::to_string(round_) + ": left to the others, the quota of the day "
+                "of this computer refusing what it sends");
+            return false;
+        }
+        try
+        {
+            relay_.admit_object(session_, expected_update_bytes(layout_, settings_, !privacy_.local_data &&
+                !settings_.secure_aggregation));
+            return true;
+        }
+        catch (const unavailable& ex)
+        {
+            if (!ex.quota())
+                throw;
+            if (!ex.transient())
+            {
+                refusals_.push_back(std::string("the daily quota of this computer cannot take an update of the "
+                    "session: ") + ex.what());
+                unsubscribe("policy_changed");
+                return false;
+            }
+            refusals_.push_back("round " + std::to_string(round_) + ": left to the others, the quota of the day "
+                "of this computer cannot store its update: " + ex.what());
+            return false;
+        }
+    }
+
+    void student_engine::note_quota(const std::string& what)
+    {
+        if (now_ / 86400 == quota_noted_day_)
+            return;
+        quota_noted_day_ = now_ / 86400;
+        refusals_.push_back(std::string("a message of the master waits for the quota of a later day of this "
+            "computer: ") + what);
+    }
+
     void student_engine::unsubscribe(const std::string& reason)
     {
         if (stopped_)
@@ -3622,6 +3923,26 @@ namespace training
 
     std::string student_engine::fetch_object(const object_manifest& m, const std::string& key)
     {
+        /*
+            The bytes of the whole object, its chunks sealed, admitted before its first chunk (D31): a computer
+            that bounds what it exchanges in a day downloads no part of an object that its day cannot take, and
+            waits for the next day. An object that the quota of a whole day cannot take ends the membership, as
+            a policy that cannot hold the session does.
+        */
+        try
+        {
+            relay_.admit_object(session_, m.size + 64 * static_cast<long long>(m.chunks.size()));
+        }
+        catch (const unavailable& ex)
+        {
+            if (ex.quota() && !ex.transient())
+            {
+                refusals_.push_back(std::string("the daily quota of this computer cannot take an object of the "
+                    "session: ") + ex.what());
+                unsubscribe("policy_changed");
+            }
+            throw;
+        }
         std::vector<std::string> chunks(m.chunks.size());
         for (size_t i = 0; i < chunks.size(); ++i)
             if (!relay_.get_chunk(session_, m.object_id, i, chunks[i]))
@@ -3640,12 +3961,14 @@ namespace training
         return so.manifest.to_json();
     }
 
-    bool student_engine::read_own_box()
+    bool student_engine::read_own_box(bool& held)
     {
         bool moved = false;
+        held = false;
         for (const auto& b : relay_.collect(session_, "s." + sign_.key_id(), after_own_))
         {
             const long long previous_position = after_own_, previous_seq = master_seq_own_;
+            const bool moved_before = moved;
             after_own_ = b.first;
             moved = true;
             try
@@ -3721,10 +4044,19 @@ namespace training
             {
                 if (ex.transient())
                 {
-                    // Read again at the next step.
+                    /*
+                        Read again at the next step. A download that the quota of the day of this computer holds
+                        back keeps this message and those behind it for a later day, and the step goes on (D31).
+                    */
                     after_own_ = previous_position;
                     master_seq_own_ = previous_seq;
-                    throw;
+                    if (!ex.quota())
+                        throw;
+                    moved = moved_before;
+                    held = true;
+                    quota_until_ = now_ + std::max<long long>(60, ex.retry_after());
+                    note_quota(ex.what());
+                    break;
                 }
                 refusals_.push_back(ex.what());
             }
@@ -3942,7 +4274,18 @@ namespace training
         const size_t before = outbox_.size();
         flush();
         const bool sent = outbox_.size() < before;
-        const bool moved = advance();
+        bool moved = false;
+        try
+        {
+            moved = advance();
+        }
+        catch (const unavailable&)
+        {
+            // What the step decided before the failure leaves all the same: a report, a request of the state, the
+            // boxes of a secure aggregation.
+            flush_quietly();
+            throw;
+        }
         flush_quietly();
         return moved || sent;
     }
@@ -3959,7 +4302,8 @@ namespace training
             end_reason_ = "lease_expired";
             return true;
         }
-        bool moved = read_own_box();
+        bool held = false;
+        bool moved = read_own_box(held);
         if (stopped_)
             return moved;
         if (keys_.empty())
@@ -3974,8 +4318,9 @@ namespace training
             }
             return moved;
         }
-        // A member that waits for the state of the session asks again every day.
-        if (syncing_ && now_ - resync_at_ >= lease_seconds)
+        // A member that waits for the state of the session asks again every day, unless the state waits for the
+        // quota of a later day in its box.
+        if (syncing_ && !held && now_ - resync_at_ >= lease_seconds)
             ask_resync("the state of the session has not come");
         // The session ends here past the days its description announced, a day of grace given, whatever
         // its master does.
@@ -4010,6 +4355,10 @@ namespace training
             if (teacher_changed)
                 teacher_told_at_ = now_;
         }
+        // The messages of the box of this member come before those to all: one that waits for the quota of a later
+        // day holds the rounds back with it.
+        if (held)
+            return moved;
         bool stuck = false;   // the master writes in an epoch whose key, or to a state, this member lacks
         for (const auto& b : relay_.collect(session_, "all", after_all_))
         {
@@ -4059,6 +4408,7 @@ namespace training
                 break;
             }
             const long long previous_position = after_all_, previous_seq = master_seq_;
+            const bool moved_before = moved;
             after_all_ = b.first;
             moved = true;
             try
@@ -4086,10 +4436,16 @@ namespace training
             {
                 if (ex.transient())
                 {
-                    // Read again at the next step.
+                    // Read again at the next step; one whose download the quota of the day holds back waits for a
+                    // later day, the step going on (D31).
                     after_all_ = previous_position;
                     master_seq_ = previous_seq;
-                    throw;
+                    if (!ex.quota())
+                        throw;
+                    moved = moved_before;
+                    quota_until_ = now_ + std::max<long long>(60, ex.retry_after());
+                    note_quota(ex.what());
+                    break;
                 }
                 refusals_.push_back(ex.what());
             }
@@ -4180,6 +4536,24 @@ namespace training
         return true;
     }
 
+    namespace
+    {
+        // The sendings decided in its scope form one operation of the outbox, which expires at the time given.
+        class outbox_operation
+        {
+        public:
+            outbox_operation(relay_outbox& out, long long expires) : out_(out), id_(out.begin_group(expires)) {}
+            ~outbox_operation() { out_.end_group(); }
+            long long id() const { return id_; }
+
+        private:
+            outbox_operation(const outbox_operation&);
+            outbox_operation& operator=(const outbox_operation&);
+            relay_outbox& out_;
+            long long id_;
+        };
+    }
+
     void student_engine::release_secure(const envelope& e, std::vector<float>& delta, const std::vector<bool>& trained)
     {
         namespace sa = secure_aggregation;
@@ -4248,12 +4622,18 @@ namespace training
         body["round"] = round_;
         body["attempt"] = secure_attempt_;
         body["digest"] = digest_hex(state_);
-        body["input"] = seal_object_for_master("masked", bytes_of(secure_member_.mask(agree_, secure_input_)));
         body["complaints"] = ranks_json(complaints);
         // The noise multiplier of this release, against which the master bounds the norm of the sum.
         body["noise"] = privacy_.local_data ? privacy_.noise_multiplier : 0.0;
+        {
+            // The masked input and its message go as one operation, until the end of the stage: a part refused,
+            // the quota of the day of this computer included, or not stored in time, takes the whole with it, so
+            // that no message names an input the relay does not hold.
+            outbox_operation whole(outbox_, now_ + std::max<long long>(60, settings_.secure_stage_seconds));
+            body["input"] = seal_object_for_master("masked", bytes_of(secure_member_.mask(agree_, secure_input_)));
+            send("secure_input", body);
+        }
         secure_input_.clear();
-        send("secure_input", body);
     }
 
     void student_engine::on_secure_unmask(const envelope& e)
@@ -4358,6 +4738,17 @@ namespace training
             }
             if (exhausted_)
                 return;
+            /*
+                An update that the quota of a day of this computer cannot store leaves its round to the others
+                before any training (D31): no work of the worker and no release of the privacy budget goes to
+                an update the relay would refuse, and a round its master extends trains again once a later day
+                can store its update.
+            */
+            if (!admits_update())
+            {
+                skipped_round_ = round_;
+                return;
+            }
             // What this round releases must fit the budget: the update and, on local documents, the vote of its
             // evaluation; a student whose budget is bounded gives no answer on the clipping norm.
             if (privacy_.local_data && privacy_.max_epsilon > 0)
@@ -4501,13 +4892,7 @@ namespace training
                     // of the round: refused for good in part, or not stored in time, the update goes
                     // whole, its stored chunks removed, so that no object it left holds the share of
                     // this member on the relay, and its values return to the residual.
-                    struct operation
-                    {
-                        relay_outbox& o;
-                        long long id;
-                        operation(relay_outbox& out, long long expires) : o(out), id(out.begin_group(expires)) {}
-                        ~operation() { o.end_group(); }
-                    } whole(outbox_, std::max(deadline_, now_ + 60));
+                    outbox_operation whole(outbox_, std::max(deadline_, now_ + 60));
                     body["delta"] = seal_object_for_master("delta", serialized(packed));
                     if (!privacy_.local_data)
                     {
@@ -4517,7 +4902,7 @@ namespace training
                         body["curvature"] = seal_object_for_master("curvature", serialized(curvature));
                     }
                     send("update", body);
-                    unsent_[whole.id] = std::make_pair(round_, packed);
+                    unsent_[whole.id()] = std::make_pair(round_, packed);
                 }
                 trained_round_ = round_;
                 withdrawn_round_ = -1;

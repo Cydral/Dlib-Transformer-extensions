@@ -126,12 +126,14 @@ namespace secure_aggregation
               the sum is the sum of the values scaled.
     !*/
     double scale_for(double bound, size_t members);
-    // What a member of a round did against the protocol: the member it names, the other member of a conflict
-    // between two (none when it names one alone), and what.
+    // What a member of a round did against the protocol: the member it names, the other member it involves
+    // (none when it involves no other), whether nothing tells which of the two failed (a conflict, which the
+    // master settles by leaving one of them out), and what.
     struct fault
     {
         size_t rank = 0;
         size_t other = static_cast<size_t>(-1);
+        bool conflict = false;
         std::string what;
     };
     std::vector<uint32_t> encode(const std::vector<float>& values, double bound, size_t members, secure_random& rnd);

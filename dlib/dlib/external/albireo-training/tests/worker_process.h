@@ -101,6 +101,13 @@ namespace test_support
             return std::find(stray_.begin(), stray_.end(), error) != stray_.end();
         }
 
+        // How many answers that no request waited for gave this error.
+        size_t strays(const std::string& error)
+        {
+            std::lock_guard<std::mutex> lock(stray_m_);
+            return static_cast<size_t>(std::count(stray_.begin(), stray_.end(), error));
+        }
+
         void kill_now() { ::kill(pid_, SIGKILL); }
 
         // Closes the pipe of the commands and returns the exit code, -1 when the worker was killed.

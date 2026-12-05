@@ -24,6 +24,12 @@
 
         albireo-training-grant verify <grant> <public key>
             Checks the signature of a grant.
+
+        albireo-training-grant infrastructure <fingerprint>
+            Prints what the fingerprint of the identity of a master derives (core/keys.h): the lookup
+            under which the relay lists the sessions of its infrastructure and the hash of the key that
+            writes a subscription to them. A relay whose setting masters names this fingerprint creates
+            the sessions of this infrastructure alone.
 */
 
 #include <cerrno>
@@ -56,7 +62,8 @@ namespace
                      "       albireo-training-grant issue <private key> <installation> <relay> \n"
                      "                                    [--sessions 4] [--days 365] [--name <text>]\n"
                      "       albireo-training-grant show <grant>\n"
-                     "       albireo-training-grant verify <grant> <public key>\n";
+                     "       albireo-training-grant verify <grant> <public key>\n"
+                     "       albireo-training-grant infrastructure <fingerprint>\n";
         return 2;
     }
 
@@ -204,6 +211,12 @@ int main(int argc, char** argv)
             const bool ok = grant_signed_by(argv[2], read_text(argv[3]));
             std::cout << (ok ? "the grant is signed by this key\n" : "the grant is not signed by this key\n");
             return ok ? 0 : 1;
+        }
+        if (action == "infrastructure" && argc == 3)
+        {
+            const infrastructure_keys k = derive_infrastructure_keys(argv[2]);
+            std::cout << "lookup " << k.lookup_id << "\njoin " << to_hex(sha256(k.join_key)) << "\n";
+            return 0;
         }
     }
     catch (const std::exception& e)

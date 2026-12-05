@@ -1,11 +1,11 @@
 -- Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 -- License: Boost Software License   See LICENSE.txt for the full license.
 --
--- The tables of the relay of Albireo-Training (api/training/v1), version 6 of its schema. No table
+-- The tables of the relay of Albireo-Training (api/training/v1), version 7 of its schema. No table
 -- holds an address, an e-mail or a name: installations are identifiers derived from the hash of
 -- their token, by which they are known, sessions and objects random identifiers, messages and
 -- chunks opaque bytes sealed end to end. The relay creates these tables itself at its first
--- request, and brings the tables of versions 1 to 5 to version 6; this file documents them.
+-- request, and brings the tables of versions 1 to 6 to version 7; this file documents them.
 
 CREATE TABLE IF NOT EXISTS tr_installations (
     id CHAR(32) NOT NULL PRIMARY KEY,       -- derived from the hash of its token
@@ -100,6 +100,21 @@ CREATE TABLE IF NOT EXISTS tr_rate (
     minute BIGINT NOT NULL,
     count INT NOT NULL,
     PRIMARY KEY (installation, minute)
+);
+
+CREATE TABLE IF NOT EXISTS tr_transfer (
+    installation CHAR(32) NOT NULL,
+    day BIGINT NOT NULL,                    -- the day of UTC, counted from 1970
+    bytes BIGINT NOT NULL,                  -- the bytes of chunks the installation wrote and read that day
+    PRIMARY KEY (installation, day)
+);
+
+CREATE TABLE IF NOT EXISTS tr_joins (
+    session CHAR(32) NOT NULL,
+    hour BIGINT NOT NULL,                   -- the hour of UTC, counted from 1970
+    source CHAR(32) NOT NULL,               -- empty for the session, or the bucket of an address of client
+    count INT NOT NULL,                     -- the members the session took that hour, from that address
+    PRIMARY KEY (session, hour, source)
 );
 
 CREATE TABLE IF NOT EXISTS tr_totals (

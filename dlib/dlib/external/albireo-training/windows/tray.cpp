@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <cwctype>
@@ -474,6 +475,15 @@ namespace
                 "d\xC3\xA9plac\xC3\xA9 par son ma\xC3\xAEtre vers un autre sch\xC3\xA9ma",
                 "von seinem Meister in ein anderes Schema verschoben",
                 "spostato dal suo maestro in un altro schema", "trasladado por su maestro a otro esquema"}},
+            {"end_inactive", {"let go by its master for its absences, free to join again a day later",
+                "retir\xC3\xA9 par son ma\xC3\xAEtre pour ses absences, libre de revenir un jour plus tard",
+                "von seinem Meister wegen seiner Abwesenheiten entlassen, nach einem Tag frei, wieder beizutreten",
+                "congedato dal suo maestro per le sue assenze, libero di rientrare dopo un giorno",
+                "retirado por su maestro por sus ausencias, libre de volver un d\xC3\xAD" "a despu\xC3\xA9s"}},
+            {"end_harmful_updates", {"excluded by its master for its updates",
+                "exclu par son ma\xC3\xAEtre pour ses mises \xC3\xA0 jour",
+                "von seinem Meister wegen seiner Aktualisierungen ausgeschlossen",
+                "escluso dal suo maestro per i suoi aggiornamenti", "excluido por su maestro por sus actualizaciones"}},
             {"end_policy_changed", {"left by the policy of this computer", "sur la politique de ce poste",
                 "durch die Richtlinie dieses Rechners verlassen", "per la politica di questo computer",
                 "por la pol\xC3\xADtica de este equipo"}},
@@ -581,22 +591,56 @@ namespace
                 "Sichere Aggregation", "Aggregazione sicura", "Agregaci\xC3\xB3n segura"}},
             {"secure_aggregation_hint", {
                 "The master reads only the sum of the updates of each iteration, as long as its students follow the "
-                "protocol, in a session on the documents of the students, three of them an iteration at least; a "
-                "computer of maximum protection does not join it.",
+                "protocol, in a session on the documents of the students, those who write their examples on them "
+                "included, three of them an iteration at least; a computer of maximum protection does not join it.",
                 "Le ma\xC3\xAEtre ne lit que la somme des mises \xC3\xA0 jour de chaque it\xC3\xA9ration, tant que "
                 "ses \xC3\xA9l\xC3\xA8ves suivent le protocole, dans une session sur les documents des "
-                "\xC3\xA9l\xC3\xA8ves, trois au moins par it\xC3\xA9ration ; un poste en protection maximale ne la "
-                "rejoint pas.",
+                "\xC3\xA9l\xC3\xA8ves, ceux qui y \xC3\xA9" "crivent leurs exemples compris, trois au moins par "
+                "it\xC3\xA9ration ; un poste en protection maximale ne la rejoint pas.",
                 "Der Meister liest nur die Summe der Aktualisierungen jeder Iteration, solange seine Sch\xC3\xBCler "
-                "dem Protokoll folgen, in einer Sitzung auf den Dokumenten der Sch\xC3\xBCler, mindestens drei pro "
-                "Iteration; ein Rechner mit maximalem Schutz tritt ihr nicht bei.",
+                "dem Protokoll folgen, in einer Sitzung auf den Dokumenten der Sch\xC3\xBCler, auch derer, die darauf "
+                "ihre Beispiele schreiben, mindestens drei pro Iteration; ein Rechner mit maximalem Schutz tritt ihr "
+                "nicht bei.",
                 "Il maestro legge solo la somma degli aggiornamenti di ogni iterazione, purch\xC3\xA9 i suoi allievi "
-                "seguano il protocollo, in una sessione sui documenti degli allievi, almeno tre per iterazione; un "
-                "computer a protezione massima non vi partecipa.",
+                "seguano il protocollo, in una sessione sui documenti degli allievi, compresi quelli che vi scrivono i "
+                "loro esempi, almeno tre per iterazione; un computer a protezione massima non vi partecipa.",
                 "El maestro solo lee la suma de las actualizaciones de cada iteraci\xC3\xB3n, mientras sus alumnos "
-                "sigan el protocolo, en una sesi\xC3\xB3n sobre los documentos de los alumnos, tres por "
-                "iteraci\xC3\xB3n como m\xC3\xADnimo; un equipo con protecci\xC3\xB3n m\xC3\xA1xima no se une a "
-                "ella."}},
+                "sigan el protocolo, en una sesi\xC3\xB3n sobre los documentos de los alumnos, incluidos los que "
+                "escriben en ellos sus ejemplos, tres por iteraci\xC3\xB3n como m\xC3\xADnimo; un equipo con "
+                "protecci\xC3\xB3n m\xC3\xA1xima no se une a ella."}},
+            {"min_contribution", {"Least contribution", "Contribution minimale", "Mindestbeitrag",
+                "Contributo minimo", "Contribuci\xC3\xB3n m\xC3\xADnima"}},
+            {"min_contribution_hint", {
+                "A student whose contribution stays under it, after three iterations that drew it, leaves the "
+                "session, turned away for harmful updates, or free to come back a day later when it was only "
+                "absent. 0 keeps them all.",
+                "Un \xC3\xA9l\xC3\xA8ve dont la contribution reste en dessous, apr\xC3\xA8s trois it\xC3\xA9rations "
+                "qui l'ont tir\xC3\xA9, quitte la session, \xC3\xA9" "cart\xC3\xA9 s'il a envoy\xC3\xA9 des mises "
+                "\xC3\xA0 jour nuisibles, ou libre de revenir un jour plus tard s'il n'a \xC3\xA9t\xC3\xA9 qu'absent. "
+                "0 les garde tous.",
+                "Ein Sch\xC3\xBCler, dessen Beitrag nach drei Iterationen, die ihn zogen, darunter bleibt, "
+                "verl\xC3\xA4sst die Sitzung, ausgeschlossen bei sch\xC3\xA4" "dlichen Aktualisierungen, oder nach "
+                "einem Tag frei zur\xC3\xBC" "ckzukehren, wenn er nur abwesend war. 0 beh\xC3\xA4lt alle.",
+                "Un allievo il cui contributo resta al di sotto, dopo tre iterazioni che lo hanno estratto, lascia "
+                "la sessione, escluso se ha inviato aggiornamenti dannosi, o libero di rientrare dopo un giorno se "
+                "era solo assente. 0 li tiene tutti.",
+                "Un alumno cuya contribuci\xC3\xB3n queda por debajo, tras tres iteraciones que lo sortearon, deja "
+                "la sesi\xC3\xB3n, excluido si envi\xC3\xB3 actualizaciones da\xC3\xB1inas, o libre de volver un "
+                "d\xC3\xAD" "a despu\xC3\xA9s si solo estuvo ausente. 0 los conserva a todos."}},
+            {"daily_transfer_mb", {"Daily quota", "Quota quotidien", "Tageskontingent", "Quota giornaliera",
+                "Cuota diaria"}},
+            {"daily_transfer_mb_hint", {
+                "What a subscription sends and receives in a day at most; reached, it waits for the next day. 0: no "
+                "bound, 64 MB at least otherwise.",
+                "Ce qu'un abonnement envoie et re\xC3\xA7oit au plus en un jour ; atteint, il attend le lendemain. 0 : "
+                "aucune limite, 64 Mo au moins sinon.",
+                "Was ein Abonnement an einem Tag h\xC3\xB6" "chstens sendet und empf\xC3\xA4ngt; erreicht, wartet es "
+                "auf den n\xC3\xA4" "chsten Tag. 0: keine Grenze, sonst mindestens 64 MB.",
+                "Ci\xC3\xB2 che un abbonamento invia e riceve al massimo in un giorno; raggiunto, attende il giorno "
+                "dopo. 0: nessun limite, altrimenti almeno 64 MB.",
+                "Lo que una suscripci\xC3\xB3n env\xC3\xAD" "a y recibe como m\xC3\xA1ximo en un d\xC3\xAD" "a; "
+                "alcanzado, espera al d\xC3\xAD" "a siguiente. 0: sin l\xC3\xADmite; si no, 64 MB como "
+                "m\xC3\xADnimo."}},
             {"schema", {"Schema", "Sch\xC3\xA9ma", "Schema", "Schema", "Esquema"}},
             {"schema_hint", {
                 "The schema of the pool this page shows and acts on; the last entry opens another one.",
@@ -733,6 +777,11 @@ namespace
                        "Das Relais wurde noch nicht informiert. Nur auf diesem Computer ausf\xC3\xBChren?",
                        "Il relay non \xC3\xA8 ancora stato informato. Farlo solo su questo computer?",
                        "El relevo a\xC3\xBAn no ha sido informado. \xC2\xBFHacerlo solo en este equipo?"}},
+            {"daily_quota_form", {"The daily quota is 0, for no bound, or a whole number of MB from 64 to 16777216.",
+                "Le quota quotidien vaut 0, sans limite, ou un nombre entier de Mo de 64 \xC3\xA0 16777216.",
+                "Das Tageskontingent ist 0, ohne Grenze, oder eine ganze Zahl von MB zwischen 64 und 16777216.",
+                "La quota giornaliera vale 0, senza limite, o un numero intero di MB da 64 a 16777216.",
+                "La cuota diaria es 0, sin l\xC3\xADmite, o un n\xC3\xBAmero entero de MB de 64 a 16777216."}},
             {"yes_no", {"Answer yes or no for the fictive values.", "R\xC3\xA9pondez oui ou non pour les valeurs "
                         "fictives.", "Antworten Sie ja oder nein f\xC3\xBCr die fiktiven Werte.",
                         "Rispondete s\xC3\xAC o no per i valori fittizi.",
@@ -892,12 +941,15 @@ namespace
                 "Un'impronta conta 64 cifre esadecimali.",
                 "Una huella tiene 64 cifras hexadecimales."}},
             {"group_relay", {"The relay", "Le relais", "Das Relais", "Il rel\xC3\xA8", "El rel\xC3\xA9"}},
+            {"group_exchanges", {"Exchanges with the relay", "\xC3\x89" "changes avec le relais",
+                "Austausch mit dem Relais", "Scambi con il rel\xC3\xA8", "Intercambios con el rel\xC3\xA9"}},
             {"choose", {"Choose", "Choisir", "W\xC3\xA4hlen", "Scegli", "Elegir"}},
             {"unit_mb", {"MB", "Mo", "MB", "MB", "MB"}},
             {"unit_rounds", {"rounds", "tours", "Runden", "turni", "turnos"}},
             {"unit_minutes", {"minutes", "minutes", "Minuten", "minuti", "minutos"}},
             {"unit_students", {"students", "\xC3\xA9l\xC3\xA8ves", "Sch\xC3\xBCler", "allievi", "alumnos"}},
             {"unit_dialogues", {"dialogues", "dialogues", "Dialoge", "dialoghi", "di\xC3\xA1logos"}},
+            {"unit_percent", {"%", "%", "%", "%", "%"}},
             {"included_folders_hint", {"Empty: the document folders of the account.",
                                        "Vide : les dossiers de documents du compte.",
                                        "Leer: die Dokumentordner des Kontos.",
@@ -1136,6 +1188,9 @@ namespace
                 "Scegli l'insegnante da assegnare.",
                 "Elija el profesor que asignar."}},
             {"say_pool_teacher", {"teacher {t}", "enseignant {t}", "Lehrer {t}", "insegnante {t}", "profesor {t}"}},
+            {"say_pool_contribution", {"contribution {s} % over {n} iterations",
+                "contribution {s} % sur {n} it\xC3\xA9rations", "Beitrag {s} % \xC3\xBC" "ber {n} Iterationen",
+                "contributo {s} % su {n} iterazioni", "contribuci\xC3\xB3n {s} % en {n} iteraciones"}},
             {"pool_teacher_generating", {"writing ({d})", "\xC3\xA9" "crit ({d})", "schreibt ({d})", "scrive ({d})",
                 "escribe ({d})"}},
             {"pool_teacher_ready", {"ready ({d})", "pr\xC3\xAAt ({d})", "bereit ({d})", "pronto ({d})", "listo ({d})"}},
@@ -1273,6 +1328,8 @@ namespace
             {"word_budget", {"Protected participation used",
                 "Participation prot\xC3\xA9g\xC3\xA9" "e utilis\xC3\xA9" "e", "Genutzte gesch\xC3\xBCtzte Teilnahme",
                 "Partecipazione protetta usata", "Participaci\xC3\xB3n protegida usada"}},
+            {"word_transfer", {"Exchanged today", "\xC3\x89" "chang\xC3\xA9 ce jour", "Heute ausgetauscht",
+                "Scambiato oggi", "Intercambiado hoy"}},
             {"start_from", {"Model taken up", "Mod\xC3\xA8le repris", "\xC3\x9C" "bernommenes Modell",
                             "Modello ripreso", "Modelo retomado"}},
             {"start_from_hint", {"The parameters.bin of a session exported, of the same architecture; empty, the "
@@ -1431,6 +1488,8 @@ namespace
         {tab_data, "teacher_generation", "yes", row_kind::toggle, "group_distillation"},
         {tab_data, "refused_licenses", "", row_kind::text, "group_distillation"},
         {tab_data, "teacher_documents", "yes", row_kind::toggle, "group_distillation"},
+        // What a subscription of this computer exchanges with the relay in a day at most (D31), 0 for no bound.
+        {tab_data, "daily_transfer_mb", "0", row_kind::number, "group_exchanges", "unit_mb"},
         // The schema of the pool the page shows and acts on, or a new schema of the name given (D23).
         {tab_master, "schema", "", row_kind::choice, "group_session", "", ""},
         {tab_master, "schema_name", "", row_kind::text, "group_session"},
@@ -1447,6 +1506,8 @@ namespace
         {tab_master, "round_minutes", "60", row_kind::number, "group_rounds", "unit_minutes"},
         {tab_master, "min_students", "2", row_kind::number, "group_rounds", "unit_students"},
         {tab_master, "secure_aggregation", "no", row_kind::toggle, "group_rounds"},
+        // The contribution, in percent, under which a student drawn three iterations leaves the session (D31).
+        {tab_master, "min_contribution", "0", row_kind::number, "group_rounds", "unit_percent"},
         // The computers of the infrastructure, which the service lists: those waiting, those of the session and
         // those set aside.
         {tab_master, "pool_student", "", row_kind::choice, "group_pool", "", ""},
@@ -1554,7 +1615,7 @@ namespace
     std::wstring end_words(const std::string& reason)
     {
         static const std::set<std::string> told = {"objective_reached", "excluded", "master_stopped", "student_left",
-            "policy_changed", "privacy_budget", "converged", "time_limit", "moved"};
+            "policy_changed", "privacy_budget", "converged", "time_limit", "moved", "inactive", "harmful_updates"};
         return told.count(reason) ? tr(("end_" + reason).c_str()) : widen(reason.empty() ? std::string("-") : reason);
     }
 
@@ -1810,10 +1871,15 @@ namespace
 
     long long field_number(const char* label, long long fallback)
     {
-        const std::wstring w = field_text(label);
+        // The spaces around the number are left out; anything else that is no whole number gives the fallback.
+        std::wstring w = field_text(label);
+        const size_t first = w.find_first_not_of(L" \t");
+        const size_t last = w.find_last_not_of(L" \t");
+        w = first == std::wstring::npos ? std::wstring() : w.substr(first, last - first + 1);
         wchar_t* end = nullptr;
+        errno = 0;
         const long long v = std::wcstoll(w.c_str(), &end, 10);
-        return end && *end == L'\0' && !w.empty() ? v : fallback;
+        return end && *end == L'\0' && !w.empty() && errno == 0 ? v : fallback;
     }
 
     void show_tab_controls(int tab)
@@ -2019,6 +2085,16 @@ namespace
                     line += L" " + say("pool_teacher_unavailable", {{L"{r}",
                         tr(("reason_" + who["teacher_reason"].as_string()).c_str())}});
             }
+            // Its contribution (D31), once an iteration drew it: the score, and the iterations it stands on.
+            const json& contribution = who["contribution"];
+            const long long drawn = contribution["drawn"].as_int(0);
+            if (drawn > 0)
+            {
+                const double score = std::max(0.0, std::min(1.0, contribution["score"].as_double(1)));
+                line += L"   " + say("say_pool_contribution", {
+                    {L"{s}", std::to_wstring(static_cast<int>(std::lround(100 * score)))},
+                    {L"{n}", std::to_wstring(drawn)}});
+            }
             lines.push_back(line);
             list.push_back(c);
         };
@@ -2190,6 +2266,7 @@ namespace
         set_field("teacher_generation", p["teacher_generation"].as_bool(true) ? L"yes" : L"no");
         set_field("refused_licenses", joined(p["refused_licenses"]));
         set_field("teacher_documents", p["teacher_documents"].as_bool(true) ? L"yes" : L"no");
+        set_field("daily_transfer_mb", std::to_wstring(p["daily_transfer_mb"].as_int(0)));
         for (field& f : fields)
             if (std::string(f.label) == "protection" && f.edit)
                 show_protection(f.edit, p["noise_floor"].as_double(0), p["max_epsilon"].as_double(0));
@@ -2539,6 +2616,13 @@ namespace
                 MessageBoxW(window, tr("yes_no").c_str(), L"Albireo-Training", MB_ICONERROR);
                 return;
             }
+            // A quota of the day that does not read as a number would remove the bound: it is asked again.
+            const long long daily = field_number("daily_transfer_mb", -1);
+            if (daily < 0 || daily > (1LL << 24) || (daily > 0 && daily < 64))
+            {
+                MessageBoxW(window, tr("daily_quota_form").c_str(), L"Albireo-Training", MB_ICONERROR);
+                return;
+            }
             // The fields the window shows, the folders only when it read them: the elevated copy keeps every other
             // choice of the current policy.
             json p = json::object();
@@ -2573,6 +2657,8 @@ namespace
                 return;
             }
             p["teacher_documents"] = teacher_documents == 1;
+            // What a subscription exchanges with the relay in a day at most, in megabytes, 0 for no bound (D31).
+            p["daily_transfer_mb"] = daily;
             // A level chosen anew sets its floor and its bound; the elevated copy keeps those of the policy otherwise.
             for (const field& f : fields)
                 if (std::string(f.label) == "protection" && f.edit)
@@ -2648,6 +2734,9 @@ namespace
             m["round_seconds"] = std::max<long long>(60, 60 * field_number("round_minutes", 60));
             m["min_students"] = std::max<long long>(1, field_number("min_students", 2));
             m["secure_aggregation"] = field_text("secure_aggregation") == L"yes";
+            // The contribution under which a student leaves the session, given in percent (D31).
+            m["min_contribution"] = static_cast<double>(std::max<long long>(0, std::min<long long>(90,
+                field_number("min_contribution", 0)))) / 100.0;
             m["inner_steps"] = 20;
             /*
                 A distillation whose students write their dialogues with the teachers of the page, each student
@@ -3774,6 +3863,34 @@ namespace
         return true;
     }
 
+    /*
+        What a subscription exchanged with the relay today, against the daily quota of the policy of this
+        computer (D31), which holds its sendings and its downloads until the next day once reached.  Nothing
+        is drawn where the policy sets no quota.
+    */
+    bool roles_hold_transfer(const json& roles)
+    {
+        if (!roles.is_object() || !roles.contains("student")) return false;
+        return roles["student"]["transfer"]["quota"].as_int(0) > 0;
+    }
+
+    bool paint_transfer(HDC dc, HWND h, const RECT& box, const json& roles)
+    {
+        if (!roles_hold_transfer(roles)) return false;
+        const json& t = roles["student"]["transfer"];
+        const double quota = static_cast<double>(t["quota"].as_int(0));
+        const double used = static_cast<double>(std::max<long long>(0, t["bytes"].as_int(0)));
+        const double part = std::min(1.0, used / quota);
+        RECT name = {box.left, box.top, box.right, box.top + sc(h, 16)};
+        write(dc, tr("word_transfer"), name, color_dim, ui::font_kind::note, DT_SINGLELINE);
+        RECT value = {box.left, box.top + sc(h, 16), box.right, box.top + sc(h, 38)};
+        write(dc, std::to_wstring(static_cast<int>(std::lround(100 * part))) + L" %", value, color_ink,
+            ui::font_kind::bold, DT_SINGLELINE);
+        const RECT gauge = {box.left, box.top + sc(h, 42), box.right, box.top + sc(h, 48)};
+        bar(dc, h, gauge, part, part > 0.8 ? RGB(217, 178, 58) : color_student);
+        return true;
+    }
+
     // What this computer gives to the session: its computation and the readings that bound it.
     void paint_gauges_card(HDC dc, HWND h, const RECT& box, const json& s)
     {
@@ -3794,15 +3911,21 @@ namespace
             gpu > 0 ? gpu / 100.0 : (memory >= 0 ? memory : 0.0)};
         const COLORREF colors[3] = {color_student, cpu > 75 ? RGB(217, 178, 58) : color_good,
             gpu > 75 ? RGB(217, 178, 58) : color_good};
-        // The budget of a subscription takes a column of its own, beside the readings.
-        const int columns = roles_hold_budget(s["roles"]) ? 4 : 3;
+        // The budget of a subscription, and what it exchanged today under a quota, take a column each beside the
+        // readings.
+        const bool budget = roles_hold_budget(s["roles"]), transfer = roles_hold_transfer(s["roles"]);
+        const int columns = 3 + (budget ? 1 : 0) + (transfer ? 1 : 0);
         const int third = (box.right - box.left - sc(h, 32)) / columns;
-        if (columns == 4)
-        {
-            const RECT where = {box.left + sc(h, 16) + 3 * third, box.top + sc(h, 36),
-                box.right - sc(h, 16), box.top + sc(h, 90)};
-            paint_budget(dc, h, where, s["roles"]);
-        }
+        int column = 3;
+        const auto place = [&](int at) {
+            const int left = box.left + sc(h, 16) + at * third;
+            return RECT{left, box.top + sc(h, 36), at + 1 == columns ? box.right - sc(h, 16) :
+                left + third - sc(h, 10), box.top + sc(h, 90)};
+        };
+        if (budget)
+            paint_budget(dc, h, place(column++), s["roles"]);
+        if (transfer)
+            paint_transfer(dc, h, place(column), s["roles"]);
         for (int i = 0; i < 3; ++i)
         {
             const int left = box.left + sc(h, 16) + i * third;

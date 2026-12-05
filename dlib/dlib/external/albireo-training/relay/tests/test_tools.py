@@ -13,6 +13,7 @@ closing the session it was given.
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,8 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_TOOL = os.path.join(HERE, "..", "tools", "make_settings.py")
 CHECK_TOOL = os.path.join(HERE, "check_hosted.py")
+sys.path.insert(0, HERE)
+from check_hosted import infrastructure  # noqa: E402
 failures = 0
 
 
@@ -93,6 +96,20 @@ def main():
                                  public))
         check(r.returncode != 0 and not os.path.exists(os.path.join(scratch, "settings.php")),
               "make_settings.py keeps the name of the settings, which no commit takes")
+        # The masters whose infrastructures the relay serves, each named by the fingerprint of its identity.
+        fingerprint = secrets.token_hex(32)
+        os.makedirs(os.path.join(scratch, "m"))
+        bound = os.path.join(scratch, "m", "training-relay.php")
+        r = run(settings_command(bound, odd, os.path.join(scratch, "operator.token"), public, "--master", fingerprint))
+        php = subprocess.run(["php", "-r", "echo json_encode(require $argv[1]);", bound], capture_output=True,
+                             text=True)
+        os.makedirs(os.path.join(scratch, "n"))
+        wrong = run(settings_command(os.path.join(scratch, "n", "training-relay.php"), odd,
+                                     os.path.join(scratch, "operator.token"), public, "--master", "ab" * 16))
+        check(r.returncode == 0 and json.loads(php.stdout or "{}").get("masters") == [fingerprint] and
+              settings.get("masters") == [] and wrong.returncode != 0 and
+              not os.listdir(os.path.join(scratch, "n")),
+              "make_settings.py names the masters of the relay by their fingerprints, none by default")
 
         # A repository of git: a folder .git above the file, whatever git would answer.
         repo = os.path.join(scratch, "repo")
@@ -147,6 +164,25 @@ def main():
               "check_hosted.py passes against the relay" + ("" if r.returncode == 0 else ":\n" + r.stdout))
         r = run(command + ["--grant-file", os.path.join(scratch, "check.grant")])
         check(r.returncode == 0, "check_hosted.py passes again with the same grant, its session closed")
+
+        # What the fingerprint of a master derives, as the tool of the grants prints it and as the relay and the
+        # check compute it; a relay bound to that master passes the check under its infrastructure alone.
+        derived_keys = subprocess.run([tool, "infrastructure", fingerprint], capture_output=True, text=True)
+        lookup, join = infrastructure(fingerprint)
+        check(derived_keys.returncode == 0 and derived_keys.stdout.split() == ["lookup", lookup, "join", join] and
+              subprocess.run([tool, "infrastructure", "ab" * 16], capture_output=True, text=True).returncode != 0,
+              "the tool of the grants prints what the fingerprint of a master derives, as the check derives it")
+        with open(overrides + ".tmp", "w") as f:
+            json.dump({"require_grant": True, "operator_token_hash": hashlib.sha256(token.encode()).hexdigest(),
+                       "masters": [fingerprint]}, f)
+        os.replace(overrides + ".tmp", overrides)
+        r = run(command + ["--grant-file", os.path.join(scratch, "check.grant"), "--master", fingerprint])
+        check(r.returncode == 0 and "ok   a session of another infrastructure is refused despite the grant" in r.stdout
+              and "ok   a chunk of 8 MiB and 4 KiB is written" in r.stdout,
+              "check_hosted.py passes against a relay bound to its master" +
+              ("" if r.returncode == 0 else ":\n" + r.stdout))
+        r = run(command + ["--grant-file", os.path.join(scratch, "check.grant")])
+        check(r.returncode != 0, "without the master, the check fails against a relay bound to it")
 
         # A relay that creates sessions without grant fails the check, which closes the session it was given.
         with open(overrides + ".tmp", "w") as f:

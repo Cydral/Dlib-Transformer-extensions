@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <sstream>
 #include <string>
 
@@ -1359,6 +1360,366 @@ namespace
         check(drawn_refused, "a master assigns no teacher in a session whose students draw them");
     }
 
+    // A student that sends the opposite of what it trains (D31).
+    class reversed_student : public trainable
+    {
+    public:
+        explicit reversed_student(trainable& inner) : inner_(inner) {}
+        dlib::parameter_layout layout() override { return inner_.layout(); }
+        void get_parameters(std::vector<float>& out) override { inner_.get_parameters(out); }
+        void set_parameters(const std::vector<float>& in) override { inner_.set_parameters(in); }
+        double train_step(std::vector<float>* squares) override { return inner_.train_step(squares); }
+        double train_steps(long long count, long long every, std::vector<float>* squares) override
+        {
+            std::vector<float> before, after;
+            inner_.get_parameters(before);
+            const double loss = inner_.train_steps(count, every, squares);
+            inner_.get_parameters(after);
+            for (size_t i = 0; i < before.size() && i < after.size(); ++i)
+                after[i] = before[i] - (after[i] - before[i]);
+            inner_.set_parameters(after);
+            return loss;
+        }
+        double evaluation_loss() override { return inner_.evaluation_loss(); }
+        double tokens_per_step() override { return inner_.tokens_per_step(); }
+
+    private:
+        trainable& inner_;
+    };
+
+    /*
+        The contributions of the members (D31): three students train on the data of their master, a fourth
+        sends each round the opposite of what it trained and a fifth falls silent after its first round. The
+        honest ones keep a score near one and an alignment above zero; the fourth aligns against the direction
+        of its rounds, and the master excludes it for its harmful updates once three rounds drew it, turning its
+        computer away among the bars its host keeps; the fifth leaves as inactive once its absences put its
+        reliability under the bound, as at the end of a lease, its computer neither turned away nor told as a
+        departure. The checkpoint keeps the contributions and the bars, which a readmission lifts.
+    */
+    void contribution_scores()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 6;
+        settings.min_students = 3;
+        settings.round_seconds = 600;
+        settings.min_contribution = 0.5;
+        settings.contribution_rounds = 3;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        settings.stop.empty_days = 0;
+        settings.stop.quorum_days = 0;
+        settings.check();
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        student_privacy privacy;
+        privacy.local_data = false;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (int k = 0; k < 5; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(71 + k)));
+        reversed_student reversed(*models[3]);
+        std::vector<key_pair> computers;
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (int k = 0; k < 5; ++k)
+        {
+            computers.push_back(key_pair::generate());
+            trainable& model = k == 3 ? static_cast<trainable&>(reversed) : static_cast<trainable&>(*models[k]);
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                model, settings, privacy, static_cast<unsigned long>(81 + k)));
+            subscription_offer offer;
+            offer.memory_mb = 4096;
+            offer.identity_pem = computers.back().private_pem();
+            offer.name = "PC-" + std::to_string(k);
+            students.back()->subscribe(offer);
+        }
+        const std::string rogue = fingerprint_of(computers[3].public_der());
+        const std::string silent = fingerprint_of(computers[4].public_der());
+        // The alignment of the fourth student, as the master scored it before it left.
+        double rogue_alignment = 0;
+        long long rogue_aligned = 0;
+        long long now = 1000;
+        for (int iteration = 0; iteration < 200000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            // The fifth student stops once the state of the second round reaches it.
+            for (size_t k = 0; k < students.size(); ++k)
+                if (k != 4 || students[k]->round() < 1)
+                    moved = students[k]->step(now) || moved;
+            for (const master_engine::member_state& m : master.pool())
+                if (m.identity == rogue)
+                {
+                    rogue_alignment = m.alignment;
+                    rogue_aligned = m.aligned;
+                }
+            if (!moved)
+                now += 60;
+        }
+        const bool told = master.contribution_bars().size() == 1 && master.contribution_bars().count(rogue) == 1;
+        bool told_silent = false;
+        for (const master_engine::departure& d : master.departures())
+            told_silent = told_silent || d.identity == silent;
+        bool honest = true;
+        size_t members = 0;
+        for (const master_engine::member_state& m : master.pool())
+        {
+            ++members;
+            honest = honest && m.identity != rogue && m.identity != silent && m.score >= 0.8 && m.alignment > 0 &&
+                m.aligned >= 3 && m.drawn >= 3 && m.taken == m.drawn && m.refused == 0;
+        }
+        check(master.finished() && students[3]->stopped() && students[3]->end_reason() == "harmful_updates" && told &&
+              rogue_alignment < 0 && rogue_aligned >= 1 && members == 3 && honest,
+            "a member that sends the opposite of what it trains aligns against its rounds (" +
+            std::to_string(rogue_alignment) + ") and is excluded once three rounds drew it, its computer among the "
+            "bars of its master, the honest ones keeping a score near one");
+        bool silent_member = false;
+        for (const master_engine::member_state& m : master.pool())
+            silent_member = silent_member || m.identity == silent;
+        // Both exclusions are told among the refusals of the master, the rogue one and the silent one.
+        size_t excluded = 0;
+        for (const std::string& r : master.refusals())
+            excluded += r.find("excluded: its contribution scores") != std::string::npos ? 1 : 0;
+        check(master.barred().count(rogue) == 1 && master.barred().count(silent) == 0 && !told_silent &&
+              !silent_member && excluded == 2,
+            "a member that falls silent leaves as inactive once its absences put it under the bound, its computer "
+            "free to join again, while the one of harmful updates is turned away");
+        if (std::getenv("TEST_ROUND_VERBOSE"))
+            for (const master_engine::member_state& m : master.pool())
+                std::printf("     %s score %.2f reliability %.2f validity %.2f alignment %.2f over %lld, drawn "
+                    "%lld\n", m.name.c_str(), m.score, m.reliability, m.validity, m.alignment, m.aligned, m.drawn);
+        memory_checkpoint_store store;
+        master.checkpoint(store);
+        std::unique_ptr<master_engine> back = master_engine::restore(relay, store);
+        const std::vector<master_engine::member_state> before = master.pool(), after = back->pool();
+        bool kept = after.size() == before.size();
+        for (size_t k = 0; kept && k < after.size(); ++k)
+            kept = before[k].drawn == after[k].drawn && before[k].taken == after[k].taken &&
+                before[k].aligned == after[k].aligned && before[k].score == after[k].score &&
+                before[k].alignment == after[k].alignment;
+        const bool bar_kept = back->contribution_bars() == master.contribution_bars() && back->barred().count(rogue);
+        back->unbar(rogue);
+        check(kept && bar_kept && back->contribution_bars().empty() && !back->barred().count(rogue),
+            "the checkpoint of the master keeps the contribution of each member and the computers it turned away "
+            "for harmful updates, until a readmission lifts the bar");
+        check(master_engine::contribution_score(1, 1, -0.5, 1) == 0 &&
+              master_engine::contribution_score(1, 1, -0.5, 0) == 1 &&
+              master_engine::contribution_score(0.5, 0.8, 0.3, 4) == 0.4 &&
+              master_engine::contribution_score(1, 1, -0.25, 2) == 0.5,
+            "the score multiplies reliability and validity, and only a negative alignment lowers it");
+    }
+
+    // The relay of computers whose day is spent while blocked is true: every object, put or fetched, waits for the
+    // next day, as the relay bounded by the daily quota of a policy refuses it (D31).
+    class spent_day_relay : public relay
+    {
+    public:
+        explicit spent_day_relay(relay& inner) : inner_(inner) {}
+        bool blocked = false;
+        long long deposit(const std::string& session, const std::string& box, const std::string& blob) override
+        {
+            return inner_.deposit(session, box, blob);
+        }
+        std::vector<std::pair<long long, std::string>> collect(const std::string& session, const std::string& box,
+            long long after) override
+        {
+            return inner_.collect(session, box, after);
+        }
+        void put_chunk(const std::string& session, const std::string& object_id, size_t index,
+            const std::string& bytes) override
+        {
+            inner_.put_chunk(session, object_id, index, bytes);
+        }
+        bool get_chunk(const std::string& session, const std::string& object_id, size_t index,
+            std::string& bytes) override
+        {
+            return inner_.get_chunk(session, object_id, index, bytes);
+        }
+        void drop_object(const std::string& session, const std::string& object_id) override
+        {
+            inner_.drop_object(session, object_id);
+        }
+        void join(const std::string& session, const std::string& key_id) override { inner_.join(session, key_id); }
+        void leave(const std::string& session, const std::string& key_id) override { inner_.leave(session, key_id); }
+        void admit_object(const std::string& session, long long bytes) override
+        {
+            if (blocked)
+                throw quota_refusal("this computer exchanged with the relay the bytes its policy allows in a day",
+                    7200, false);
+            inner_.admit_object(session, bytes);
+        }
+        void acknowledge(const std::string& session, const std::string& box, long long through) override
+        {
+            inner_.acknowledge(session, box, through);
+        }
+
+    private:
+        relay& inner_;
+    };
+
+    // A worker that counts the trainings it runs.
+    class counting_student : public trainable
+    {
+    public:
+        explicit counting_student(trainable& inner) : inner_(inner) {}
+        long long trainings = 0;
+        dlib::parameter_layout layout() override { return inner_.layout(); }
+        void get_parameters(std::vector<float>& out) override { inner_.get_parameters(out); }
+        void set_parameters(const std::vector<float>& in) override { inner_.set_parameters(in); }
+        double train_step(std::vector<float>* squares) override { return inner_.train_step(squares); }
+        double train_steps(long long count, long long every, std::vector<float>* squares) override
+        {
+            ++trainings;
+            return inner_.train_steps(count, every, squares);
+        }
+        double evaluation_loss() override { return inner_.evaluation_loss(); }
+        double tokens_per_step() override { return inner_.tokens_per_step(); }
+        void select_blocks(const std::vector<bool>& trained) override { inner_.select_blocks(trained); }
+
+    private:
+        trainable& inner_;
+    };
+
+    /*
+        The quota of a day of the students (D31): once their days are spent, the three students of a session leave
+        its rounds to the others before any training, the master extending the round that takes no update, and a
+        fourth that subscribes meanwhile waits for its state in its box; no step of theirs stops on what their days
+        refuse. The next day they train the round again, the fourth receives its state, and all end on the state
+        of their master.
+    */
+    void quota_holds_rounds()
+    {
+        memory_relay inner;
+        spent_day_relay day(inner);
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 4;
+        settings.min_students = 2;
+        settings.round_seconds = 600;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        settings.stop.empty_days = 0;
+        settings.stop.quorum_days = 0;
+        settings.check();
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(inner, session, seed_model.layout(), initial, settings);
+        student_privacy privacy;
+        privacy.local_data = false;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<counting_student>> workers;
+        std::vector<std::unique_ptr<student_engine>> students;
+        const auto subscribe = [&](size_t k) {
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(51 + k)));
+            workers.emplace_back(new counting_student(*models.back()));
+            students.emplace_back(new student_engine(day, session, master.sign_public(), master.agree_public(),
+                *workers.back(), settings, privacy, static_cast<unsigned long>(61 + k)));
+            subscription_offer offer;
+            offer.memory_mb = 4096;
+            offer.identity_pem = key_pair::generate().private_pem();
+            offer.name = "PC-" + std::to_string(k);
+            students.back()->subscribe(offer);
+        };
+        for (size_t k = 0; k < 3; ++k)
+            subscribe(k);
+        long long now = 1000;
+        bool threw = false;
+        const auto step_all = [&]() {
+            bool moved = master.step(now);
+            for (auto& st : students)
+            {
+                try
+                {
+                    moved = st->step(now) || moved;
+                }
+                catch (const unavailable&)
+                {
+                    threw = true;
+                }
+            }
+            return moved;
+        };
+        // The first round is decided, and the second opens before its students read it.
+        for (int iteration = 0; iteration < 200000; ++iteration)
+        {
+            bool moved = master.step(now);
+            if (!master.history().empty() && master.history().back().round >= 1)
+                break;
+            for (auto& st : students)
+                moved = st->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        long long before = 0;
+        for (auto& w : workers)
+            before += w->trainings;
+        // The days of the students are spent for three extensions of the round, a fourth student subscribing.
+        day.blocked = true;
+        subscribe(3);
+        for (const long long until = now + 3 * settings.round_seconds + 120; now < until; now += 60)
+            step_all();
+        long long during = 0;
+        for (auto& w : workers)
+            during += w->trainings;
+        const round_record waiting = master.history().back();
+        bool told = true, standing = true;
+        for (size_t k = 0; k < 3; ++k)
+        {
+            bool left = false;
+            for (const std::string& why : students[k]->refusals())
+                left = left || why.find("left to the others") != std::string::npos;
+            told = told && left;
+            standing = standing && !students[k]->stopped();
+        }
+        bool waits = false;
+        for (const std::string& why : students[3]->refusals())
+            waits = waits || why.find("waits for the quota of a later day") != std::string::npos;
+        if (std::getenv("TEST_ROUND_VERBOSE"))
+        {
+            std::printf("     before %lld, round %lld, threw %d, told %d, standing %d, waits %d\n", before,
+                waiting.round, threw ? 1 : 0, told ? 1 : 0, standing ? 1 : 0, waits ? 1 : 0);
+            for (auto& st : students)
+                for (const std::string& why : st->refusals())
+                    std::printf("     student refused: %s\n", why.c_str());
+        }
+        check(before >= 3 && during == before && waiting.round == 1 && waiting.extensions >= 2 && !threw && told &&
+              standing && waits && !students[3]->stopped(),
+            "students whose day is spent leave the rounds to the others before training them (" +
+            std::to_string(during - before) + " trainings while " + std::to_string(waiting.extensions) +
+            " extensions), a fourth waits for its state in its box, and no step stops on what their day refuses");
+        // The next day.
+        day.blocked = false;
+        for (int iteration = 0; iteration < 200000 && !master.finished(); ++iteration)
+            if (!step_all())
+                now += 60;
+        for (auto& st : students)
+            for (int k = 0; k < 40 && !st->stopped(); ++k)
+                st->step(now += 60);
+        bool same = true;
+        for (auto& st : students)
+            same = same && st->state() == master.state();
+        long long after = 0;
+        for (auto& w : workers)
+            after += w->trainings;
+        check(master.finished() && same && after > during && workers[3]->trainings > 0 && !threw,
+            "the next day the students train the round again, the fourth receives its state, and all end on the "
+            "state of their master");
+    }
+
     /*
         A session of secure aggregation of ten students on their documents: three of them are away from the
         second round before they send anything, three others drop out of the third once their boxes are
@@ -1366,13 +1727,16 @@ namespace
         pairs the dropped leave unmatched. Without noise the rounds take their steps, every student ends on
         the state of the master, and nothing is refused but the inputs the dropped mask once they come back;
         with the noise of a policy, of a multiplier of one, every sum stays within what its survivors declare.
+        With teachers, the session is one whose students write examples on their documents (D30): each member
+        receives its teachers sealed for it, and the rounds sum as they do without them.
     */
-    void secure_aggregation_session(double noise)
+    void secure_aggregation_session(double noise, bool teachers = false)
     {
         memory_relay relay;
         const std::string session = new_identifier();
         session_settings settings;
         settings.secure_aggregation = true;
+        settings.teachers = teachers;
         settings.secure_stage_seconds = 600;
         settings.uplink.keep_fraction = 0.25;
         settings.downlink.bits = 8;
@@ -1396,6 +1760,8 @@ namespace
         cygnus_student seed_model(texts[0], 99);
         seed_model.get_parameters(initial);
         master_engine master(relay, session, seed_model.layout(), initial, settings);
+        if (teachers)
+            master.set_teachers("draw", {{"qwen3-8b-instruct", 2}, {"mistral-small-3.1", 1}});
         std::vector<std::unique_ptr<student_engine>> students;
         for (size_t k = 0; k < count; ++k)
         {
@@ -1446,7 +1812,7 @@ namespace
         for (const round_record& r : h)
             std::printf("     secure round %lld  %s  step %.2f  updates %zu  evaluations %zu\n", r.round,
                 r.accepted ? "accepted" : "rejected", r.step, r.updates, r.evaluations);
-        const std::string kind = noise > 0 ? " with noise" : "";
+        const std::string kind = noise > 0 ? " with noise" : teachers ? " of students that write examples" : "";
         check(master.finished() && h.size() >= 4 && h[0].updates == count && h[1].updates == 7 && h[2].updates == 7,
             "secure rounds" + kind + " sum the updates of all ten students, then of the seven that stay when three "
             "are away and when three drop out after their boxes");
@@ -1461,9 +1827,42 @@ namespace
             check(same && late_only && refused == 0, "every student of the secure session with noise ends on the "
                 "state of its master, whose sums stay within what their survivors declare");
         else
-            check(same && late_only && refused == 0 && accepted >= 3, "every student of the secure session ends on "
-                "the state of its master, which takes steps, and nothing is refused but the late inputs of the "
-                "dropped");
+            check(same && late_only && refused == 0 && accepted >= 3, "every student of the secure session" + kind +
+                " ends on the state of its master, which takes steps, and nothing is refused but the late inputs of "
+                "the dropped");
+        if (noise == 0 && !teachers)
+        {
+            /*
+                The contributions of a secure round (D31): each member of the roster is asked, and counts as
+                sending once its masked input came; the three away from round 1 and the three that drop out of
+                round 2 once their boxes are sent lose reliability, and no member is aligned.
+            */
+            std::map<std::string, size_t> rank_of;
+            for (size_t k = 0; k < count; ++k)
+                rank_of[key_id_of(students[k]->sign_public())] = k;
+            bool scored = true;
+            size_t seen = 0;
+            for (const master_engine::member_state& m : master.pool())
+            {
+                const auto at = rank_of.find(m.key_id);
+                if (at == rank_of.end())
+                    continue;
+                ++seen;
+                const bool absent = at->second >= 4;
+                scored = scored && m.drawn >= 4 && m.aligned == 0 && m.refused == 0 &&
+                    (absent ? m.reliability < 0.9 : m.reliability > 0.999);
+            }
+            check(scored && seen == count, "the roster of each secure round is asked for its updates, the members "
+                "away from a round, or whose masked input did not come after their boxes, losing reliability");
+        }
+        if (teachers)
+        {
+            bool drawn = true;
+            for (auto& st : students)
+                drawn = drawn && st->teacher_body()["teachers"].size() == 2 && !st->teacher().empty();
+            check(drawn, "each member of a secure session whose students write examples on their documents "
+                "receives its teachers sealed for it and draws its own");
+        }
     }
 
     /*
@@ -1906,8 +2305,11 @@ int main()
 
         secure_aggregation_session(0);
         secure_aggregation_session(1);
+        secure_aggregation_session(0, true);
         secure_noise_limit();
         teachers_of_a_distillation();
+        contribution_scores();
+        quota_holds_rounds();
 
         const run_result avg = run(consolidation_method::average, 4, false, master_data);
         check(avg.finished && avg.history.size() == 4 && avg.history.back().loss < avg.history.front().loss &&

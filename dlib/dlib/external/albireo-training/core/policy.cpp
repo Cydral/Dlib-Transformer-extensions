@@ -230,6 +230,10 @@ namespace training
         if (o.has("refused_licenses"))
             p.refused_licenses = license_list(o.array("refused_licenses", 16), path + ".refused_licenses");
         p.teacher_documents = o.boolean("teacher_documents", true);
+        p.daily_transfer_mb = o.integer("daily_transfer_mb", 0, 1 << 24, 0);
+        // A quota under a few chunks of 8 MiB would hold the student back every day.
+        if (p.daily_transfer_mb != 0 && p.daily_transfer_mb < 64)
+            throw schema_error(path + ".daily_transfer_mb: 0 for no bound, or 64 MB at least");
         o.done();
         return p;
     }
@@ -266,6 +270,7 @@ namespace training
         o["teacher_generation"] = teacher_generation;
         o["refused_licenses"] = string_array(refused_licenses);
         o["teacher_documents"] = teacher_documents;
+        o["daily_transfer_mb"] = daily_transfer_mb;
         return o;
     }
 

@@ -658,6 +658,7 @@ namespace training
         status_.members = engine_->members();
         status_.pool = engine_->pool();
         status_.departures = engine_->departures();
+        status_.contribution_bars = engine_->contribution_bars();
         status_.pending = engine_->pending();
         status_.paused = engine_->paused();
         status_.last_rounds.assign(history.size() > 20 ? history.end() - 20 : history.begin(), history.end());
