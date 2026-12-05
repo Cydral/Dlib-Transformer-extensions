@@ -6,9 +6,9 @@
 // Version of the programs of Albireo-Training, compared by its update feed and by its installer
 // over an installation. It moves on its own, apart from the version of Albireo.
 #define ALBIREO_TRAINING_VERSION_MAJOR 0
-#define ALBIREO_TRAINING_VERSION_MINOR 1
+#define ALBIREO_TRAINING_VERSION_MINOR 2
 #define ALBIREO_TRAINING_VERSION_PATCH 0
-#define ALBIREO_TRAINING_VERSION "0.1.0"
+#define ALBIREO_TRAINING_VERSION "0.2.0"
 
 #define ALBIREO_TRAINING_PRODUCT_NAME "Albireo-Training"
 #define ALBIREO_TRAINING_COPYRIGHT "Copyright (C) 2026 Cydral Technology, France"

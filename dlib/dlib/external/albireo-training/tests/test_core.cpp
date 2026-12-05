@@ -40,6 +40,7 @@
 #include "../core/schema.h"
 #include "../core/wire.h"
 #include "../core/workspace.h"
+#include "../host/updater.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -859,6 +860,67 @@ namespace
         check(installer_matches(installer, e), "the installer matches its size and its hash");
         write_text(installer, "hello world?");
         check(!installer_matches(installer, e), "a changed installer does not");
+        check(update_retry_minutes(0) == 15 && update_retry_minutes(15) == 30 && update_retry_minutes(120) == 240 &&
+            update_retry_minutes(240) == 360 && update_retry_minutes(360) == 360,
+            "a check that could not read the website comes again after 15 minutes, twice longer each time, six hours "
+            "at most");
+        // When the service reads the feed: two minutes after its start, six hours after each check, at once on a
+        // request, sooner after a failure, never on its own while the connection is metered.
+        update_schedule u(1000);
+        bool download = false;
+        const bool early = u.due(1100, false, false, download);
+        const bool first = u.due(1120, false, false, download) && download;
+        u.ended(1130, 1700000000, "unreachable");
+        const bool not_yet = !u.due(1130 + 899, false, false, download);
+        const bool retried = u.due(1130 + 900, false, false, download);
+        u.ended(2040, 1700000900, "unreachable");
+        const bool doubled = u.retry_minutes() == 30 && !u.due(2040 + 1799, false, false, download) &&
+            u.due(2040 + 1800, false, false, download);
+        u.ended(3850, 1700002700, "");
+        const bool back = u.retry_minutes() == 0 && !u.due(3850 + 3600, false, false, download) &&
+            std::abs(u.next() - (3840 + 6 * 3600)) < 1e-9;
+        check(!early && first && not_yet && retried && doubled && back,
+            "the feed is read two minutes after the start, again after 15 then 30 minutes when the website does not "
+            "answer, and six hours after a check that ended otherwise");
+        update_schedule m(0);
+        const bool held = !m.due(500, true, false, download);
+        const bool asked = m.due(510, true, true, download) && !download;
+        m.ended(520, 1700000000, "metered");
+        const bool waits = !m.due(530, true, false, download);
+        const bool free_again = m.due(540, false, false, download) && download;
+        u.ended(4000, 1700002700, "unreachable");
+        check(held && asked && waits && free_again && u.retry_minutes() == 0,
+            "a metered connection holds the checks, a check asked meanwhile reads the feed without downloading, the "
+            "installer waits for a free connection, and the end of a check counts once");
+        // When a version staged installs while the service runs: at the first resume after it was staged, or after
+        // a day, once the service could stop; one attempt each time.
+        staged_install_moment w;
+        const bool nothing = !w.due(0, "", true, true, 5);
+        const bool staged_quiet = !w.due(10, "0.2.1", false, true, 5);
+        const bool resumed_busy = !w.due(20, "0.2.1", true, false, 5);
+        const bool resumed_quiet = w.due(30, "0.2.1", false, true, 5);
+        const bool once = !w.due(40, "0.2.1", false, true, 5);
+        const bool day = !w.due(30 + 86399, "0.2.1", false, true, 5) && w.due(30 + 86400, "0.2.1", false, true, 5);
+        staged_install_moment n;
+        const bool before = !n.due(0, "", true, true, 5) && !n.due(10, "0.2.1", false, true, 5);
+        const bool newer = !n.due(20, "0.2.2", false, true, 5) && n.due(30, "0.2.2", true, true, 5) &&
+            !n.due(40, "", true, true, 5) && !n.due(50, "0.2.2", false, true, 5);
+        check(nothing && staged_quiet && resumed_busy && resumed_quiet && once && day && before && newer,
+            "a version staged installs at the first resume of the computer or after a day, once the service could "
+            "stop, a resume before it was staged counting for nothing");
+        // An attempt the updater refused: the resumes try nothing more until a check judged the version again, a day
+        // still does.
+        staged_install_moment f;
+        const bool first_try = f.due(0, "0.2.1", true, true, 5);
+        f.refused();
+        const bool resume_held = !f.due(10, "0.2.1", true, true, 5) && !f.due(20, "0.2.1", false, true, 5);
+        const bool after_check = f.due(30, "0.2.1", true, true, 6);
+        f.refused();
+        const bool day_after = !f.due(30 + 86399, "0.2.1", false, true, 6) &&
+            f.due(30 + 86400, "0.2.1", false, true, 6);
+        check(first_try && resume_held && after_check && day_after,
+            "after an attempt the updater refused, a resume tries again only once a check of the updates judged the "
+            "version again, and a day still gives an attempt");
     }
 
     /*

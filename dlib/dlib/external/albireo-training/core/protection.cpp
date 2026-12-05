@@ -3,6 +3,8 @@
 #include "protection.h"
 
 #include <algorithm>
+#include <cwchar>
+#include <map>
 #include "schema.h"
 
 namespace albireo
@@ -49,6 +51,7 @@ namespace training
         s.albireo_quiet_seconds = o.number("albireo_quiet_seconds", 10, 3600, s.albireo_quiet_seconds);
         s.other_cpu_limit = o.number("other_cpu_limit", 0.05, 1, s.other_cpu_limit);
         s.other_cpu_pause = o.number("other_cpu_pause", 0.3, 1, s.other_cpu_pause);
+        s.other_gpu_active = o.number("other_gpu_active", 0.05, 1, s.other_gpu_active);
         s.headroom_margin = o.number("headroom_margin", 0, 0.5, s.headroom_margin);
         s.min_intensity = o.number("min_intensity", 0.05, 1, s.min_intensity);
         s.memory_floor = o.number("memory_floor", 0.05, 0.9, s.memory_floor);
@@ -100,6 +103,7 @@ namespace training
         j["albireo_quiet_seconds"] = albireo_quiet_seconds;
         j["other_cpu_limit"] = other_cpu_limit;
         j["other_cpu_pause"] = other_cpu_pause;
+        j["other_gpu_active"] = other_gpu_active;
         j["headroom_margin"] = headroom_margin;
         j["min_intensity"] = min_intensity;
         j["memory_floor"] = memory_floor;
@@ -129,6 +133,29 @@ namespace training
         }
         j["schedule"] = windows;
         return j;
+    }
+
+    double busiest_gpu_engine(const std::vector<std::pair<std::wstring, double>>& instances,
+        const std::vector<unsigned long>& own)
+    {
+        std::map<std::wstring, double> engines;
+        for (const auto& item : instances)
+        {
+            const std::wstring& name = item.first;
+            const size_t card = name.find(L"_luid_");
+            if (name.compare(0, 4, L"pid_") != 0 || card == std::wstring::npos || card == 4 ||
+                    name.find_first_not_of(L"0123456789", 4) != card || card - 4 > 10)
+                continue;
+            const unsigned long process = std::wcstoul(name.c_str() + 4, nullptr, 10);
+            if (std::find(own.begin(), own.end(), process) != own.end())
+                continue;
+            const double use = item.second;
+            engines[name.substr(card + 1)] += use > 0 ? std::min(100.0, use) : 0.0;
+        }
+        double busiest = 0;
+        for (const auto& e : engines)
+            busiest = std::max(busiest, e.second);
+        return std::min(1.0, busiest / 100.0);
     }
 
     disk_budget automatic_disk_budget(uint64_t volume_bytes, uint64_t free_bytes, uint64_t max_bytes)
@@ -176,6 +203,18 @@ namespace training
         if (r.idle_seconds < 0) add(d.unavailable, "input");
         else if (r.idle_seconds < s_.idle_minutes * 60) user = true;
         if (user) add(why, "user_active");
+        // The cards: a use by other programs over 5 s from other_gpu_active is an activity of the computer, which the
+        // idle delay follows as it follows an input, its counters read or not since. The sensors read them while the
+        // component is on alone: off, they are no missing sensor.
+        if (r.other_gpu_recent < 0)
+        {
+            if (s_.enabled)
+                add(d.unavailable, "gpu_engines");
+        }
+        else if (r.other_gpu_recent >= s_.other_gpu_active)
+            gpu_active_at_ = now;
+        const bool card = now - gpu_active_at_ < s_.idle_minutes * 60;
+        if (card) add(why, "gpu_active");
         if (s_.pause_on_busy_display && r.busy_display) add(why, "busy_display");
 
         // Power.
@@ -284,7 +323,7 @@ namespace training
         else
         {
             clear_since_ = -1;
-            const bool from_user = user || albireo;
+            const bool from_user = user || card || albireo;
             if (computing_)
             {
                 computing_ = false;

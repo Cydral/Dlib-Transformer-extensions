@@ -7,6 +7,7 @@
 #include <sddl.h>
 #include <userenv.h>
 #include <wtsapi32.h>
+#include <cstddef>
 #include <cstring>
 #include <vector>
 #include "../../albireo/common/platform.h"
@@ -235,6 +236,28 @@ namespace win
         if (!h_ || !QueryInformationJobObject(h_, JobObjectBasicAccountingInformation, &a, sizeof(a), nullptr))
             return false;
         return a.ActiveProcesses > 0;
+    }
+
+    bool job::idle() const
+    {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION a = {};
+        return h_ && QueryInformationJobObject(h_, JobObjectBasicAccountingInformation, &a, sizeof(a), nullptr) &&
+            a.ActiveProcesses == 0;
+    }
+
+    std::vector<unsigned long> job::process_ids() const
+    {
+        std::vector<unsigned long> ids;
+        std::vector<unsigned char> buffer(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + 64 * sizeof(ULONG_PTR));
+        const auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer.data());
+        if (!h_ || !QueryInformationJobObject(h_, JobObjectBasicProcessIdList, list,
+                static_cast<DWORD>(buffer.size()), nullptr))
+            return ids;
+        const auto first = reinterpret_cast<const ULONG_PTR*>(buffer.data() +
+            offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList));
+        for (DWORD i = 0; i < list->NumberOfProcessIdsInList && i < 64; ++i)
+            ids.push_back(static_cast<unsigned long>(first[i]));
+        return ids;
     }
 
     bool job::assign(HANDLE process, std::string& error)

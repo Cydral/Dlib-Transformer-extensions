@@ -6,6 +6,7 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <algorithm>
+#include <chrono>
 #include <vector>
 
 namespace albireo
@@ -60,6 +61,12 @@ namespace win
         }
         wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         slow_ = std::thread([this] { measure_slow(); });
+        // The counters of the engines opened once, so that the start of the service names them; their thread opens
+        // them again while the component is on.
+        if (open_card_counters())
+            close_card_counters();
+        cards_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        cards_ = std::thread([this] { sample_cards(); });
     }
 
     void host_sensors::measure_slow()
@@ -84,8 +91,11 @@ namespace win
     {
         stop_slow_ = true;
         if (wake_) SetEvent(wake_);
+        if (cards_wake_) SetEvent(cards_wake_);
         if (slow_.joinable()) slow_.join();
+        if (cards_.joinable()) cards_.join();
         if (wake_) CloseHandle(wake_);
+        if (cards_wake_) CloseHandle(cards_wake_);
         if (query_) PdhCloseQuery(static_cast<PDH_HQUERY>(query_));
         if (nvml_)
         {
@@ -139,12 +149,134 @@ namespace win
         PdhCollectQueryData(query);
     }
 
+    bool host_sensors::open_card_counters()
+    {
+        // The engines of the cards, in a query of their own: their instances, one for each engine of each card and
+        // each process that uses it, may count in hundreds.
+        PDH_HQUERY gpu = nullptr;
+        if (PdhOpenQueryW(nullptr, 0, &gpu) != ERROR_SUCCESS)
+            return false;
+        PDH_HCOUNTER engines = nullptr;
+        if (PdhAddEnglishCounterW(gpu, L"\\GPU Engine(*)\\Utilization Percentage", 0, &engines) != ERROR_SUCCESS)
+        {
+            PdhCloseQuery(gpu);
+            return false;
+        }
+        gpu_query_ = gpu;
+        gpu_engines_ = engines;
+        cards_found_ = true;
+        // A rate: the first collection gives the reference of the next one.
+        PdhCollectQueryData(gpu);
+        return true;
+    }
+
+    void host_sensors::close_card_counters()
+    {
+        if (gpu_query_)
+            PdhCloseQuery(static_cast<PDH_HQUERY>(gpu_query_));
+        gpu_query_ = nullptr;
+        gpu_engines_ = nullptr;
+    }
+
+    void host_sensors::sample_cards()
+    {
+        typedef std::chrono::steady_clock clock;
+        // A rate needs a second between two collections: the one that opens the query is the reference of the
+        // next one, which a wake of the thread may not hasten.
+        clock::time_point opened, collected, next_open = clock::now();
+        while (!stop_slow_)
+        {
+            bool on = false;
+            std::vector<unsigned long> own;
+            {
+                std::lock_guard<std::mutex> lock(cards_m_);
+                on = cards_on_;
+                own = own_;
+            }
+            const clock::time_point t = clock::now();
+            // A query of wildcards opened for an hour opens again, which drops the instances of the processes gone;
+            // a computer without these counters is asked again once a minute.
+            if (gpu_query_ && (!on || t - opened > std::chrono::hours(1)))
+                close_card_counters();
+            if (on && !gpu_query_ && t >= next_open)
+            {
+                next_open = t + std::chrono::minutes(1);
+                if (open_card_counters())
+                    opened = collected = t;
+            }
+            double use = -1;
+            if (on && gpu_query_ && t - collected >= std::chrono::milliseconds(900))
+            {
+                use = other_gpu(own);
+                collected = t;
+            }
+            {
+                std::lock_guard<std::mutex> lock(cards_m_);
+                const double now = std::chrono::duration<double>(t.time_since_epoch()).count();
+                if (!on)
+                    other_gpu_window_.clear();
+                else if (use >= 0)
+                    other_gpu_window_.push_back(std::make_pair(now, use));
+                while (!other_gpu_window_.empty() && now - other_gpu_window_.front().first > 60)
+                    other_gpu_window_.pop_front();
+            }
+            if (cards_wake_) WaitForSingleObject(cards_wake_, 1000);
+            else Sleep(1000);
+        }
+        close_card_counters();
+    }
+
+    void host_sensors::watch_cards(bool on, const std::vector<unsigned long>& own)
+    {
+        bool woken = false;
+        {
+            std::lock_guard<std::mutex> lock(cards_m_);
+            woken = on && !cards_on_;
+            cards_on_ = on;
+            own_ = own;
+        }
+        if (woken && cards_wake_)
+            SetEvent(cards_wake_);
+    }
+
+    double host_sensors::other_gpu(const std::vector<unsigned long>& own)
+    {
+        if (PdhCollectQueryData(static_cast<PDH_HQUERY>(gpu_query_)) != ERROR_SUCCESS)
+            return -1;
+        const PDH_HCOUNTER c = static_cast<PDH_HCOUNTER>(gpu_engines_);
+        const DWORD format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+        DWORD size = 0, count = 0;
+        const PDH_STATUS first = PdhGetFormattedCounterArrayW(c, format, &size, &count, nullptr);
+        if (first == ERROR_SUCCESS && count == 0)
+            return 0;
+        if (static_cast<DWORD>(first) != PDH_MORE_DATA)
+            return -1;
+        std::vector<unsigned char> buffer(size);
+        auto items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+        if (PdhGetFormattedCounterArrayW(c, format, &size, &count, items) != ERROR_SUCCESS)
+            return -1;
+        // An instance new since the last collection has no value yet; the others sum by engine (busiest_gpu_engine()),
+        // and a collection without any valid value is no reading.
+        std::vector<std::pair<std::wstring, double>> instances;
+        instances.reserve(count);
+        for (DWORD k = 0; k < count; ++k)
+        {
+            const PDH_FMT_COUNTERVALUE& v = items[k].FmtValue;
+            if ((v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA) && items[k].szName)
+                instances.push_back(std::make_pair(std::wstring(items[k].szName), v.doubleValue));
+        }
+        if (instances.empty())
+            return -1;
+        return busiest_gpu_engine(instances, own);
+    }
+
     std::string host_sensors::description() const
     {
         std::string d;
         if (device_) d += "nvml";
         if (thermal_) d += d.empty() ? "thermal zones" : ", thermal zones";
         if (performance_) d += d.empty() ? "performance counter" : ", performance counter";
+        if (cards_found_) d += d.empty() ? "gpu engines" : ", gpu engines";
         return d;
     }
 
@@ -279,6 +411,30 @@ namespace win
                         ERROR_SUCCESS && v.CStatus == ERROR_SUCCESS && v.doubleValue > 0)
                     r.cpu_performance_share = v.doubleValue / 100.0;
             }
+        }
+
+        // The cards as other programs use them, which their thread samples once a second, averaged over the last
+        // minute and the last 5 s: no sample within 5 s leaves them unread.
+        {
+            std::lock_guard<std::mutex> lock(cards_m_);
+            const double t = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            double minute = 0, recent = 0;
+            size_t minute_count = 0, recent_count = 0;
+            for (const auto& g : other_gpu_window_)
+            {
+                if (t - g.first > 60)
+                    continue;
+                minute += g.second;
+                ++minute_count;
+                if (t - g.first <= 5)
+                {
+                    recent += g.second;
+                    ++recent_count;
+                }
+            }
+            r.other_gpu_share = minute_count ? minute / minute_count : -1;
+            r.other_gpu_recent = recent_count ? recent / recent_count : -1;
         }
 
         r.network_metered = metered_;

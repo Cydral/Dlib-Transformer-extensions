@@ -11,13 +11,14 @@
 #   build-training/bin/test_secagg
 #   build-training/bin/test_resume
 #   build-training/bin/test_checkpoint
+#   build-training/bin/test_window_model
 #   build-training/bin/test_compute build-training/bin/albireo-training-worker <scratch folder>
 #
 # The core (core/) depends on no library of the system and is tested alone under Linux; the
 # service and the programs of the computers use it as it is.
 
 cmake_minimum_required(VERSION 3.16)
-project(albireo_training VERSION 0.1.0 LANGUAGES C CXX)
+project(albireo_training VERSION 0.2.0 LANGUAGES C CXX)
 
 # The version of project() and the one of common/version.h must agree.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/common/version.h" version_lines REGEX "^#define ALBIREO_TRAINING_VERSION")
@@ -138,6 +139,12 @@ add_library(training_collect STATIC core/corpus.cpp core/distillation.cpp)
 target_link_libraries(training_collect PUBLIC training_core dlib::dlib)
 target_compile_options(training_collect PRIVATE ${TRAINING_WARNINGS})
 
+# What the window and the icon of the zone of notification show, from the answers of the service: portable,
+# tested on every system.
+add_library(training_window_model STATIC windows/model/icon_view.cpp)
+target_include_directories(training_window_model PUBLIC ${TRAINING_INCLUDE_DIR})
+target_compile_options(training_window_model PRIVATE ${TRAINING_WARNINGS})
+
 # The programs: the collector and the worker on every system, the service, the icon and the
 # installer on Windows, whose payload is a ZIP of the four programs held as a resource.
 add_library(training_programs STATIC core/channel.cpp core/collector.cpp core/probe.cpp core/feed.cpp)
@@ -250,8 +257,8 @@ if (WIN32)
    # layer the language of this window, its table of texts being its own.
    add_executable(albireo-training WIN32 windows/tray.cpp windows/ui_language.cpp
       ${TRAINING_ALBIREO_DIR}/windows/ui.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
-   target_link_libraries(albireo-training PRIVATE training_programs comctl32 windowscodecs ole32 oleaut32 shell32
-      comdlg32 uuid advapi32)
+   target_link_libraries(albireo-training PRIVATE training_programs training_window_model comctl32 windowscodecs
+      ole32 oleaut32 shell32 comdlg32 uuid advapi32)
    target_compile_options(albireo-training PRIVATE ${TRAINING_WARNINGS})
    if (MINGW)
       target_link_options(albireo-training-service PRIVATE -municode)
@@ -374,6 +381,9 @@ if (ALBIREO_TRAINING_TESTS)
    target_link_libraries(test_pseudalis PRIVATE training_net)
    target_compile_options(test_pseudalis PRIVATE ${TRAINING_WARNINGS})
 
+   add_executable(test_window_model tests/test_window_model.cpp)
+   target_link_libraries(test_window_model PRIVATE training_window_model)
+   target_compile_options(test_window_model PRIVATE ${TRAINING_WARNINGS})
    add_executable(test_collect tests/test_collect.cpp)
    target_link_libraries(test_collect PRIVATE training_programs)
    add_dependencies(test_collect albireo-training-collector)

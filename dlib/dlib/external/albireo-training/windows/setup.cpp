@@ -37,13 +37,18 @@
     delayed start) is registered or updated, the icon is registered in the Run key of the machine and
     started at once in the session of the user, with its window open where the installation is not
     silent, and training-files.json lists what was installed, which the uninstallation removes and
-    nothing else. A copy of the installer without its payload stays in the folder of the programs: it is
-    the uninstaller that the list of the installed programs of Windows names. Albireo and Pseudalis are
-    never touched. The folders of the programs and of the data are made folders that only SYSTEM and the
-    administrators change (secure_folder()) before anything is written in them, and the libraries the
-    installer loads come from System32 only, wherever it was started from. Return codes: 0 done, which
-    covers an installation that found a newer version in place and did nothing, 1 failure, 3 update
-    reverted, 5 elevation missing. A shell does not wait for a program of the windowed subsystem: a caller
+    nothing else. An installation or an uninstallation holds the mutex Global\AlbireoTraining-setup for its
+    whole run (windows/setup_lock.h): it waits half an hour at most for the one under way, and the service
+    installs no update meanwhile. An installation writes where it stands in setup-progress.json of the data
+    folder until its end, which the icons of the users show while the service is away, and starts the
+    service with --after-setup, a start that installs no update either. A copy of the installer without
+    its payload stays in the folder of the programs: it is the uninstaller that the list of the installed
+    programs of Windows names. Albireo and Pseudalis are never touched. The folders of the programs and
+    of the data are made folders that only SYSTEM and the administrators change (secure_folder()) before
+    anything is written in them, and the libraries the installer loads come from System32 only, wherever
+    it was started from. Return codes: 0 done, which covers an installation that found a newer version in
+    place and did nothing, 1 failure, which covers another installation still under way after half an hour,
+    3 update reverted, 5 elevation missing. A shell does not wait for a program of the windowed subsystem: a caller
     that reads these codes waits for the process itself (Start-Process -Wait, start /wait, CreateProcess
     and WaitForSingleObject). An uninstallation started from the folder of the programs answers 0 as soon
     as it has handed the work to its copy, whose own code no caller sees.
@@ -67,6 +72,7 @@
 #include <cwchar>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -82,6 +88,7 @@
 #include "confine.h"
 #include "resource.h"
 #include "service_pipe.h"
+#include "setup_lock.h"
 
 using namespace albireo;
 using namespace albireo::training;
@@ -135,15 +142,19 @@ namespace
         under way, or, with detail, the file being written. Without a wizard nothing is reported.
     */
     std::function<void(int permille, const std::wstring& text, bool detail)> report;
+    // The thousandths of an installation for the progress it writes in the data folder (update_progress).
+    std::function<void(int permille)> progress_hook;
 
     void step(int permille, const std::wstring& text)
     {
         if (report) report(permille, text, false);
+        if (progress_hook) progress_hook(permille);
     }
 
     void detail(int permille, const std::wstring& text)
     {
         if (report) report(permille, text, true);
+        if (progress_hook) progress_hook(permille);
     }
 
     // What an installation puts in place beyond the programs, which the pages of the wizard ask for.
@@ -198,6 +209,77 @@ namespace
     std::string install_dir() { return join_path(known_folder(FOLDERID_ProgramFiles), "Albireo-Training"); }
     std::string data_dir() { return join_path(known_folder(FOLDERID_ProgramData), "Albireo-Training"); }
 
+    /*
+        Where an installation stands, for the icons of the users, which show an update while the service is away, and
+        for the service, which installs no update while an installer runs (setup-progress.json in the data folder,
+        which the users read and SYSTEM and the administrators alone write): the operation, "update" over an
+        installation in place, "install" otherwise, the version installed and the version it replaces, the step,
+        "stop", "copy" with its thousandths, "configure" or "start", the process of the installer with the time it
+        was created, and the time of its last change, which a step that reports its progress writes again every 15 s.
+        The file is written and goes only while the data folder is changed by SYSTEM and the administrators alone,
+        and it goes at the end of the installation, whatever its result.
+    */
+    class update_progress
+    {
+    public:
+        explicit update_progress(const std::string& previous) : previous_(previous), started_(now_unix())
+        {
+            FILETIME c, e, k, u;
+            if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u))
+                created_ = static_cast<long long>(static_cast<unsigned long long>(c.dwHighDateTime) << 32 |
+                    c.dwLowDateTime);
+            write("stop", 0);
+        }
+
+        ~update_progress()
+        {
+            if (folder_admin_only(data_dir()))
+                remove_file(path());
+        }
+
+        update_progress(const update_progress&) = delete;
+        update_progress& operator=(const update_progress&) = delete;
+
+        // Follows the thousandths of install(): the stop of the service, the copy of the programs, the registration
+        // of the service, then its start and the registrations that follow.
+        void step(int permille)
+        {
+            const std::string now = permille < 100 ? "stop" : permille < 730 ? "copy" : permille < 760 ? "configure"
+                : "start";
+            if (now == step_ && (now != "copy" || permille - permille_ < 50) && now_unix() - written_ < 15)
+                return;
+            write(now, permille);
+        }
+
+    private:
+        static std::string path() { return join_path(data_dir(), "setup-progress.json"); }
+
+        void write(const std::string& step, int permille)
+        {
+            step_ = step;
+            permille_ = permille;
+            written_ = now_unix();
+            if (!folder_admin_only(data_dir()))
+                return;
+            json p = json::object();
+            p["operation"] = previous_.empty() ? "install" : "update";
+            p["version"] = ALBIREO_TRAINING_VERSION;
+            p["previous"] = previous_;
+            p["started"] = static_cast<long long>(started_);
+            p["time"] = static_cast<long long>(written_);
+            p["step"] = step;
+            p["permille"] = static_cast<long long>(permille);
+            p["pid"] = static_cast<long long>(GetCurrentProcessId());
+            p["created"] = created_;
+            write_file_atomic(path(), p.dump());
+        }
+
+        const std::string previous_;
+        std::string step_;
+        int permille_ = 0;
+        long long started_ = 0, written_ = 0, created_ = 0;
+    };
+
     // Whether the programs travel in this copy, without reading the dozen megabytes they take.
     bool has_payload()
     {
@@ -245,11 +327,15 @@ namespace
         return running;
     }
 
+    // The argument of a start that an installer makes: the service then installs no update staged, which another
+    // installer would copy over the folder this one writes.
+    LPCWSTR after_setup[] = {L"--after-setup"};
+
     void start_service()
     {
         service_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
         service_handle s(scm.h ? OpenServiceW(scm.h, service_name, SERVICE_START) : nullptr);
-        if (s.h) StartServiceW(s.h, 0, nullptr);
+        if (s.h) StartServiceW(s.h, 1, after_setup);
     }
 
     bool ask_service(const json& request, json& reply)
@@ -317,7 +403,7 @@ namespace
         failure.cActions = 2;
         failure.lpsaActions = actions;
         ChangeServiceConfig2W(s.h, SERVICE_CONFIG_FAILURE_ACTIONS, &failure);
-        if (!StartServiceW(s.h, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+        if (!StartServiceW(s.h, 1, after_setup) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
         {
             error = "the service cannot start (error " + std::to_string(GetLastError()) + ")";
             return false;
@@ -637,6 +723,11 @@ namespace
             {"update_progress", {"Update", "Mise \xC3\xA0 jour", "Aktualisierung", "Aggiornamento",
                                  "Actualizaci\xC3\xB3n"}},
             {"uninstall_progress", {"Removal", "Suppression", "Entfernung", "Rimozione", "Eliminaci\xC3\xB3n"}},
+            {"step_other_setup", {"Waiting for the end of another installation of Albireo-Training",
+                                  "Attente de la fin d'une autre installation d'Albireo-Training",
+                                  "Warten auf das Ende einer anderen Installation von Albireo-Training",
+                                  "Attesa della fine di un'altra installazione di Albireo-Training",
+                                  "Espera del final de otra instalaci\xC3\xB3n de Albireo-Training"}},
             {"step_folders", {"Preparing the folders", "Pr\xC3\xA9paration des dossiers",
                               "Die Ordner werden vorbereitet", "Preparazione delle cartelle",
                               "Preparaci\xC3\xB3n de las carpetas"}},
@@ -1047,6 +1138,26 @@ namespace
         return true;
     }
 
+    /*
+        One installation at a time: another wizard, the update that the service starts, an uninstallation. This one
+        waits half an hour at most for the one under way, before it reads the version in place, which that one
+        may change.
+    */
+    bool wait_other_setups(win::setup_lock& lock)
+    {
+        if (lock.acquire(0))
+            return true;
+        // The wizard shows the step; a silent installation says it on its console.
+        step(5, tr("step_other_setup"));
+        if (!report)
+            say("another installation of Albireo-Training is under way: this one waits for its end, half an hour at "
+                "most");
+        if (lock.acquire(30 * 60 * 1000))
+            return true;
+        say("another installation of Albireo-Training is under way: run this one again once it ended", true);
+        return false;
+    }
+
     int install(bool update, const options& chosen)
     {
         const std::string zip = payload();
@@ -1055,6 +1166,9 @@ namespace
             say("the installer holds no programs", true);
             return 1;
         }
+        win::setup_lock lock;
+        if (!wait_other_setups(lock))
+            return 1;
         // A newer version in place is left as it is, the wizard and the silent installation alike.
         const std::string in_place = version_in_place();
         if (!in_place.empty() && compare_versions(in_place, ALBIREO_TRAINING_VERSION) > 0)
@@ -1082,6 +1196,13 @@ namespace
             say("installation: " + error, true);
             return 1;
         }
+        // Where the installation stands, for the icons of the users and for the service, until its end.
+        update_progress progress(in_place);
+        progress_hook = [&progress](int permille) { progress.step(permille); };
+        struct unhook
+        {
+            ~unhook() { progress_hook = nullptr; }
+        } unhooked;
         /*
             The workspace the installation names, written before the service starts: it holds the models and
             the corpora of a session, in a subfolder of its own, and the service makes it when it opens.
@@ -1272,6 +1393,9 @@ namespace
 
     int uninstall()
     {
+        win::setup_lock lock;
+        if (!wait_other_setups(lock))
+            return 1;
         // The folder the installation recorded, which is not the default one when it was chosen.
         const std::string recorded = folder_in_place();
         const std::string dir = recorded.empty() ? install_dir() : recorded;

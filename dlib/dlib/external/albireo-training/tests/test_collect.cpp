@@ -98,6 +98,8 @@ namespace
         r.other_cpu_share = 0.02;
         r.memory_available_share = 0.6;
         r.gpu_utilization = 0.5;
+        r.other_gpu_share = 0.02;
+        r.other_gpu_recent = 0.02;
         r.gpu_margin_celsius = 30;
         r.cpu_celsius = 60;
         r.disk_free_bytes = 500e9;
@@ -154,6 +156,77 @@ namespace
         r = calm(t + 31);
         d = b.update(r);
         check(!d.compute && d.resume_at == t + 91, "a resumption waits 60 s of calm");
+
+        // A card that other programs use beyond 25 % over 5 s: an activity, which the idle delay follows.
+        protection_engine card(s);
+        t = start(card, 0);
+        r = calm(t);
+        r.other_gpu_recent = 0.6;
+        r.other_gpu_share = 0.3;
+        d = card.update(r);
+        check(!d.compute && !d.keep_worker && d.cpu_cap_percent == 1 && has(d.reasons, "gpu_active"),
+            "a card that other programs use pauses at once and releases the worker");
+        check(!card.update(calm(t + 299)).compute && has(card.update(calm(t + 299.5)).reasons, "gpu_active"),
+            "for the idle delay after its last use");
+        d = card.update(calm(t + 300.5));
+        check(!has(d.reasons, "gpu_active") && d.resume_at == t + 360.5, "then the hold of 60 s starts");
+        r = calm(t + 301);
+        r.other_gpu_recent = 0.2;
+        check(card.update(r).reasons.empty(), "a use under 25 % is no activity");
+        r = calm(t + 301.5);
+        r.other_gpu_recent = -1;
+        r.other_gpu_share = -1;
+        d = card.update(r);
+        check(d.reasons.empty() && has(d.unavailable, "gpu_engines"),
+            "a computer whose cards give no counters is named, and nothing holds it back");
+        // The component off reads no card: its counters are no missing sensor then.
+        resource_settings off_settings = s;
+        off_settings.enabled = false;
+        protection_engine cards_off(off_settings);
+        d = cards_off.update(r);
+        check(has(d.reasons, "disabled") && !has(d.unavailable, "gpu_engines"),
+            "the component off names no counter of the cards as missing");
+        // Counters lost after a use of the card hold the computation for the idle delay all the same.
+        protection_engine lost(s);
+        t = start(lost, 0);
+        r = calm(t);
+        r.other_gpu_recent = 0.9;
+        lost.update(r);
+        r = calm(t + 10);
+        r.other_gpu_recent = -1;
+        r.other_gpu_share = -1;
+        d = lost.update(r);
+        r.time = t + 299.5;
+        const protection_decision later = lost.update(r);
+        r.time = t + 300.5;
+        check(has(d.reasons, "gpu_active") && has(later.reasons, "gpu_active") &&
+            !has(lost.update(r).reasons, "gpu_active"),
+            "counters lost after a use of the card hold the computation for the idle delay all the same");
+        // The busiest engine of the cards, summed over the processes outside those of the component.
+        const std::vector<std::pair<std::wstring, double>> instances = {
+            {L"pid_100_luid_0x00000000_0x0000D1B2_phys_0_eng_0_engtype_3D", 30},
+            {L"pid_200_luid_0x00000000_0x0000D1B2_phys_0_eng_0_engtype_3D", 25},
+            {L"pid_300_luid_0x00000000_0x0000D1B2_phys_0_eng_0_engtype_3D", 40},
+            {L"pid_100_luid_0x00000000_0x0000D1B2_phys_0_eng_3_engtype_VideoDecode", 50},
+            {L"pid_200_luid_0x00000000_0x0000E5A1_phys_0_eng_0_engtype_3D", 250},
+            {L"pid_300_luid_0x00000000_0x0000E5A1_phys_0_eng_1_engtype_Compute_0", -5},
+            {L"pid__luid_0x00000000_0x0000D1B2_phys_0_eng_0_engtype_3D", 90},
+            {L"pid_12x_luid_0x00000000_0x0000D1B2_phys_0_eng_0_engtype_3D", 90},
+            {L"luid_0x00000000_0x0000D1B2_phys_0_eng_0_engtype_3D", 90},
+            {L"pid_400", 90}};
+        check(std::abs(busiest_gpu_engine(instances, {200}) - 0.7) < 1e-9 &&
+            std::abs(busiest_gpu_engine(instances, {200, 300}) - 0.5) < 1e-9 &&
+            std::abs(busiest_gpu_engine(instances, {}) - 1.0) < 1e-9 &&
+            busiest_gpu_engine(instances, {100, 200, 300}) == 0 && busiest_gpu_engine({}, {}) == 0,
+            "the busiest engine sums the processes outside the component, each clamped, and a name out of its form "
+            "counts for nothing");
+        resource_settings loose = s;
+        loose.other_gpu_active = 0.7;
+        protection_engine played(loose);
+        t = start(played, 0);
+        r = calm(t);
+        r.other_gpu_recent = 0.6;
+        check(played.update(r).compute, "the threshold of the activity of the cards is a setting");
 
         // Battery and the option above 80 %.
         protection_engine p(s);

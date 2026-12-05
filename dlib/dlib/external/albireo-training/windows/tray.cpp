@@ -54,6 +54,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <cwctype>
 #include <map>
 #include <set>
@@ -77,6 +78,7 @@ namespace albireo { void set_ui_language(const std::string& code); }
 #include "../core/grant.h"
 #include "../core/keys.h"
 #include "../core/policy.h"
+#include "model/icon_view.h"
 
 using namespace albireo;
 using namespace albireo::training;
@@ -102,8 +104,8 @@ namespace
     const UINT_PTR motion_timer = 2;
     // The reading of the service by the icon, and the blinking of the icon while the component computes.
     const UINT_PTR state_timer = 3, blink_timer = 4;
-    enum { id_open = 100, id_quit, id_update, id_tab, id_text, id_enable, id_disable, id_selftest,
-           id_field0 = 200, id_action0 = 300, id_pick0 = 400 };
+    enum { id_open = 100, id_quit, id_update, id_tab, id_text, id_enable, id_disable, id_selftest, id_check,
+           id_check_failure, id_download, id_field0 = 200, id_action0 = 300, id_pick0 = 400 };
     enum { tab_state, tab_workspace, tab_resources, tab_data, tab_master, tab_student, tab_observation, tab_settings,
            tab_count };
 
@@ -240,12 +242,63 @@ namespace
                 "Se asignan los 64 primeros equipos en espera; los siguientes con el siguiente clic."}},
             {"same_name", {"name shared", "nom partag\xC3\xA9", "Name doppelt", "nome condiviso",
                 "nombre compartido"}},
-            {"update_ready", {"Version {v} is ready to install",
-                "La version {v} est pr\xC3\xAAte \xC3\xA0 installer", "Version {v} ist bereit zur Installation",
-                "La versione {v} \xC3\xA8 pronta da installare",
-                "La versi\xC3\xB3n {v} est\xC3\xA1 lista para instalarse"}},
-            {"install_update", {"Install version {v}", "Installer la version {v}", "Version {v} installieren",
-                "Installa la versione {v}", "Instalar la versi\xC3\xB3n {v}"}},
+            {"update_ready", {"Version {v} ready, installed automatically",
+                "Version {v} pr\xC3\xAAte, install\xC3\xA9" "e automatiquement",
+                "Version {v} bereit, wird automatisch installiert",
+                "Versione {v} pronta, installata automaticamente",
+                "Versi\xC3\xB3n {v} lista, se instala autom\xC3\xA1ticamente"}},
+            {"update_ready_menu", {"Version {v} ready, to install from the menu of the icon",
+                "Version {v} pr\xC3\xAAte, \xC3\xA0 installer depuis le menu de l'ic\xC3\xB4ne",
+                "Version {v} bereit, \xC3\xBC" "ber das Men\xC3\xBC des Symbols zu installieren",
+                "Versione {v} pronta, da installare dal menu dell'icona",
+                "Versi\xC3\xB3n {v} lista, para instalar desde el men\xC3\xBA del icono"}},
+            {"install_update", {"Install version {v} and restart (a few minutes)",
+                "Installer la version {v} et red\xC3\xA9marrer (quelques minutes)",
+                "Version {v} installieren und neu starten (einige Minuten)",
+                "Installa la versione {v} e riavvia (alcuni minuti)",
+                "Instalar la versi\xC3\xB3n {v} y reiniciar (unos minutos)"}},
+            {"check_updates", {"Check for updates", "Rechercher des mises \xC3\xA0 jour",
+                "Nach Aktualisierungen suchen", "Cerca aggiornamenti", "Buscar actualizaciones"}},
+            {"check_checking", {"Checking for updates", "Recherche en cours", "Suche l\xC3\xA4uft",
+                "Ricerca in corso", "B\xC3\xBAsqueda en curso"}},
+            {"check_unreachable", {"Website unreachable", "Site Web injoignable", "Website nicht erreichbar",
+                "Sito web irraggiungibile", "Sitio web inaccesible"}},
+            {"check_not_published", {"Update not online yet", "Mise \xC3\xA0 jour pas encore en ligne",
+                "Aktualisierung noch nicht online", "Aggiornamento non ancora online",
+                "Actualizaci\xC3\xB3n a\xC3\xBAn no publicada"}},
+            {"check_failed", {"Check for updates failed", "\xC3\x89" "chec de la recherche de mises \xC3\xA0 jour",
+                "Suche nach Aktualisierungen fehlgeschlagen", "Ricerca degli aggiornamenti non riuscita",
+                "Error en la b\xC3\xBAsqueda de actualizaciones"}},
+            {"check_download", {"Download of the update failed",
+                "\xC3\x89" "chec du t\xC3\xA9l\xC3\xA9" "chargement de la mise \xC3\xA0 jour",
+                "Download der Aktualisierung fehlgeschlagen", "Download dell'aggiornamento non riuscito",
+                "Error al descargar la actualizaci\xC3\xB3n"}},
+            {"check_metered", {"Metered connection: the download waits",
+                "Connexion factur\xC3\xA9" "e \xC3\xA0 l'usage : t\xC3\xA9l\xC3\xA9" "chargement diff\xC3\xA9r\xC3\xA9",
+                "Getaktete Verbindung: der Download wartet", "Connessione a consumo: download rinviato",
+                "Conexi\xC3\xB3n de uso medido: la descarga espera"}},
+            {"download_metered", {"Download version {v} now (metered connection)",
+                "T\xC3\xA9l\xC3\xA9" "charger la version {v} maintenant "
+                "(connexion factur\xC3\xA9" "e \xC3\xA0 l'usage)",
+                "Version {v} jetzt herunterladen (getaktete Verbindung)",
+                "Scarica ora la versione {v} (connessione a consumo)",
+                "Descargar ahora la versi\xC3\xB3n {v} (conexi\xC3\xB3n de uso medido)"}},
+            {"check_waits_for_albireo", {"Update waits for a newer Albireo",
+                "La mise \xC3\xA0 jour attend un Albireo plus r\xC3\xA9" "cent",
+                "Die Aktualisierung wartet auf ein neueres Albireo",
+                "L'aggiornamento attende un Albireo pi\xC3\xB9 recente",
+                "La actualizaci\xC3\xB3n espera un Albireo m\xC3\xA1s reciente"}},
+            {"tip_installing", {"Installing version {v}: {s}", "Installation de la version {v} : {s}",
+                "Installation der Version {v}: {s}", "Installazione della versione {v}: {s}",
+                "Instalaci\xC3\xB3n de la versi\xC3\xB3n {v}: {s}"}},
+            {"install_step_stop", {"stop of the service", "arr\xC3\xAAt du service", "Beenden des Dienstes",
+                "arresto del servizio", "detenci\xC3\xB3n del servicio"}},
+            {"install_step_copy", {"copy of the programs", "copie des programmes", "Kopieren der Programme",
+                "copia dei programmi", "copia de los programas"}},
+            {"install_step_configure", {"configuration", "configuration", "Konfiguration", "configurazione",
+                "configuraci\xC3\xB3n"}},
+            {"install_step_start", {"start of the service", "d\xC3\xA9marrage du service", "Start des Dienstes",
+                "avvio del servizio", "inicio del servicio"}},
             {"update_installing", {"Version {v} is being installed", "La version {v} s'installe",
                 "Version {v} wird installiert", "La versione {v} \xC3\xA8 in installazione",
                 "La versi\xC3\xB3n {v} se est\xC3\xA1 instalando"}},
@@ -258,6 +311,12 @@ namespace
             {"apply_update", {"Install the update that is ready", "Installer la mise \xC3\xA0 jour pr\xC3\xAAte",
                 "Die bereite Aktualisierung installieren", "Installa l'aggiornamento pronto",
                 "Instalar la actualizaci\xC3\xB3n lista"}},
+            {"download_update", {"Download the update over the metered connection",
+                "T\xC3\xA9l\xC3\xA9" "charger la mise \xC3\xA0 jour par la connexion "
+                "factur\xC3\xA9" "e \xC3\xA0 l'usage",
+                "Die Aktualisierung \xC3\xBC" "ber die getaktete Verbindung herunterladen",
+                "Scarica l'aggiornamento tramite la connessione a consumo",
+                "Descargar la actualizaci\xC3\xB3n por la conexi\xC3\xB3n de uso medido"}},
             {"group_protection", {"What this computer gives of its documents",
                 "Ce que cet ordinateur donne de ses documents", "Was dieser Computer von seinen Dokumenten gibt",
                 "Cosa d\xC3\xA0 questo computer dei suoi documenti", "Lo que este equipo da de sus documentos"}},
@@ -511,6 +570,13 @@ namespace
             {"user_active", {"Activity of a user", "Activit\xC3\xA9 d'un utilisateur",
                              "Aktivit\xC3\xA4t eines Benutzers",
                              "Attivit\xC3\xA0 di un utente", "Actividad de un usuario"}},
+            {"gpu_active", {"Other programs use the graphics card", "D'autres programmes occupent la carte graphique",
+                            "Andere Programme nutzen die Grafikkarte", "Altri programmi usano la scheda grafica",
+                            "Otros programas usan la tarjeta gr\xC3\xA1" "fica"}},
+            {"other_gpu_use", {"Graphics card used by other programs",
+                               "Carte graphique occup\xC3\xA9" "e par d'autres programmes",
+                               "Von anderen Programmen genutzte Grafikkarte", "Scheda grafica usata da altri programmi",
+                               "Tarjeta gr\xC3\xA1" "fica usada por otros programas"}},
             {"busy_display", {"Full screen or presentation", "Plein \xC3\xA9" "cran ou pr\xC3\xA9sentation",
                               "Vollbild oder Pr\xC3\xA4sentation", "Schermo intero o presentazione",
                               "Pantalla completa o presentaci\xC3\xB3n"}},
@@ -1648,12 +1714,15 @@ namespace
             t += L"CPU: " + number(r["cpu_celsius"].as_double(-1), "C") + L"   GPU: " +
                  number(r["gpu_celsius"].as_double(-1), "C") + L"\r\n";
             t += L"Memory: " + number(r["memory_available"].as_double(-1) * 100, "%") + L"\r\n";
+            const double other_gpu = r["other_gpu"].as_double(-1);
+            t += tr("other_gpu_use") + L": " + number(other_gpu < 0 ? -1 : other_gpu * 100, "%") + L"\r\n";
             // The updates of the component: the version installing, or the one ready to install, and what went wrong.
             const json& u = s["update"];
             if (u.contains("installing"))
                 t += L"\r\n" + say("update_installing", {{L"{v}", widen(u["installing"].as_string())}}) + L"\r\n";
             else if (u.contains("staged"))
-                t += L"\r\n" + say("update_ready", {{L"{v}", widen(u["staged"].as_string())}}) + L"\r\n";
+                t += L"\r\n" + say(u["automatic"].as_bool(false) ? "update_ready" : "update_ready_menu",
+                    {{L"{v}", widen(u["staged"].as_string())}}) + L"\r\n";
             if (!u["install_error"].as_string().empty())
                 t += L"\r\n" + tr("update_error") + L": " + widen(u["install_error"].as_string()) + L"\r\n";
             if (!u["error"].as_string().empty())
@@ -4555,9 +4624,11 @@ namespace
     /*
         The icon of the notification area, drawn as Albireo draws its own: its frame at rest, lit while the
         component computes, gray while the service does not answer or the component is off, marked while an
-        update is ready to install or installs, the component off or not. While it computes, the icon shows its
-        frame at rest and its lit frame in turn, 600 ms each, when Windows plays its animations; its tooltip
-        names the product, its version and what it does. The icon reads the service every five seconds, and
+        update is ready to install, the component off or not. While it computes, the icon shows its frame at rest
+        and its lit frame in turn, 600 ms each, when Windows plays its animations; while an update installs, its
+        gray and its frame at rest, the tooltip naming the step the installer wrote (window_model::view_of_icon()).
+        Its tooltip names the product, its version and what it does. Its menu checks the updates at once and says
+        in a few words what the last check found. The icon reads the service every five seconds, and
         the size and the time of writing of its program file once a minute, the version in its bytes when
         they changed: once an update replaced the program and the service of that version answers, the
         installation completed, and the icon starts the new program once, which takes its place (--replace)
@@ -4583,6 +4654,9 @@ namespace
         std::string relaunched;       // the version whose program this icon started
         std::string updated_from;     // the version an update replaced, told once the service answers
         std::string ready;            // the version of an update ready to install
+        std::string check, check_error;   // what the last check of the updates says (window_model::icon_view)
+        std::string download;         // the version whose download waits for a connection that is not metered
+        ULONGLONG fast_until = 0;     // after a check asked from the menu, the service read every second until then
     } icon;
 
     HICON frame_icon(int f)
@@ -4717,18 +4791,89 @@ namespace
         return icon.file_version;
     }
 
-    // The service as the icon tells it, and an update of the program, which the new icon takes over.
+    /*
+        The progress of an update that the installer writes in the data folder, which the users read and SYSTEM and
+        the administrators alone write; null without it. runs tells whether the process it names still runs, a
+        process that refuses to be opened being one that runs.
+    */
+    json read_update_progress(bool& runs)
+    {
+        runs = false;
+        PWSTR folder = nullptr;
+        std::string data;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &folder)) && folder)
+            data = narrow(folder);
+        if (folder)
+            CoTaskMemFree(folder);
+        std::string text;
+        if (data.empty() ||
+                !read_file(join_path(join_path(data, "Albireo-Training"), "setup-progress.json"), text, 4096))
+            return json();
+        const json p = json::parse_or_null(text);
+        const long long pid = p["pid"].as_int(0);
+        if (pid > 0 && pid <= 0xFFFFFFFFll)
+        {
+            const HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+            runs = h ? WaitForSingleObject(h, 0) == WAIT_TIMEOUT : GetLastError() == ERROR_ACCESS_DENIED;
+            if (h)
+                CloseHandle(h);
+        }
+        return p;
+    }
+
+    int frame_of(albireo::training::window_model::icon_frame f)
+    {
+        using albireo::training::window_model::icon_frame;
+        return f == icon_frame::busy ? frame_busy : f == icon_frame::off ? frame_off :
+            f == icon_frame::update ? frame_update : frame_rest;
+    }
+
+    // The state of the icon under the product and its version, then the update ready to install.
+    std::wstring tooltip_of(const albireo::training::window_model::icon_view& v)
+    {
+        std::wstring t;
+        if (v.state == "tip_installing")
+        {
+            std::wstring step = tr("install_step_" + v.step);
+            if (v.percent >= 0)
+                step += L", " + std::to_wstring(v.percent) + L" %";
+            t = say("tip_installing", {{L"{v}", widen(v.version)}, {L"{s}", step}});
+        }
+        else if (v.state == "update_installing")
+        {
+            t = say("update_installing", {{L"{v}", widen(v.version)}});
+        }
+        else
+        {
+            t = tr(v.state);
+        }
+        if (!v.ready.empty())
+            t += L"\n" + say(v.ready_automatic ? "update_ready" : "update_ready_menu", {{L"{v}", widen(v.ready)}});
+        return t;
+    }
+
+    // The service as the icon tells it, an update under way while the service is away, and an update of the program,
+    // which the new icon takes over.
     void read_state()
     {
         if (!icon.added)
             add_icon(icon.nid.hWnd);
         json request = json::object(), s;
         request["type"] = "status";
-        if (!ask_service(request, s))
+        // A service that answers without the state of the computation is starting: an update may still be under way.
+        const bool answered = ask_service(request, s) && s.contains("compute");
+        bool runs = false;
+        const json progress = answered ? json() : read_update_progress(runs);
+        const albireo::training::window_model::icon_view view = albireo::training::window_model::view_of_icon(
+            answered ? s : json(), progress, static_cast<long long>(std::time(nullptr)), runs);
+        icon.ready = view.ready;
+        icon.check = view.check;
+        icon.check_error = view.check_error;
+        icon.download = view.download;
+        if (!answered)
         {
-            icon.ready.clear();
-            set_icon(frame_off, frame_off, false);
-            set_tooltip(tr("tip_absent"));
+            set_icon(frame_of(view.first), frame_of(view.second), view.blink);
+            set_tooltip(tooltip_of(view));
             return;
         }
         // A program an update replaced takes over once the service of its version answers, which says that the
@@ -4768,36 +4913,8 @@ namespace
             Shell_NotifyIconW(NIM_MODIFY, &n);
             icon.updated_from.clear();
         }
-        const bool leads = s["roles"]["master"]["running"].as_bool(false) && !s["roles"]["master"]["ended"].as_bool();
-        // An update staged, ready to install, or installing marks the frame at rest, and the tooltip names its
-        // version.
-        icon.ready = s["update"]["staged"].as_string();
-        const std::string installing = s["update"]["installing"].as_string();
-        std::wstring ready_line;
-        const std::string named = installing.empty() ? icon.ready : installing;
-        if (!named.empty())
-        {
-            ready_line = L"\n" + tr(installing.empty() ? "update_ready" : "update_installing");
-            const size_t at = ready_line.find(L"{v}");
-            if (at != std::wstring::npos) ready_line.replace(at, 3, widen(named));
-        }
-        const int rest = ready_line.empty() ? frame_rest : frame_update;
-        if (!s["enabled"].as_bool())
-        {
-            const int off = ready_line.empty() ? frame_off : frame_update;
-            set_icon(off, off, false);
-            set_tooltip(tr("disabled") + ready_line);
-        }
-        else if (s["compute"].as_bool() || leads)
-        {
-            set_icon(rest, frame_busy, true);
-            set_tooltip((s["compute"].as_bool() ? tr("computing") : tr("tip_master")) + ready_line);
-        }
-        else
-        {
-            set_icon(rest, rest, false);
-            set_tooltip(tr("tip_waiting") + ready_line);
-        }
+        set_icon(frame_of(view.first), frame_of(view.second), view.blink);
+        set_tooltip(tooltip_of(view));
     }
 
     LRESULT CALLBACK tray_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -4819,8 +4936,17 @@ namespace
         }
         if (msg == WM_TIMER && (wp == state_timer || wp == blink_timer))
         {
-            if (wp == state_timer) read_state();
-            else blink_icon();
+            if (wp == blink_timer)
+            {
+                blink_icon();
+                return 0;
+            }
+            read_state();
+            if (icon.fast_until && GetTickCount64() >= icon.fast_until)
+            {
+                icon.fast_until = 0;
+                SetTimer(h, state_timer, state_ms, nullptr);
+            }
             return 0;
         }
         const UINT event = LOWORD(lp);
@@ -4837,11 +4963,22 @@ namespace
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, id_open, tr("open").c_str());
             if (!offered.empty())
+                AppendMenuW(menu, MF_STRING, id_update, say("install_update", {{L"{v}", widen(offered)}}).c_str());
+            // The check of the updates, and under it what the last one says in a few words, whose entry opens its
+            // whole text.
+            const std::string checked = icon.check, failure = icon.check_error, metered = icon.download;
+            if (checked != "off")
             {
-                std::wstring install = tr("install_update");
-                const size_t at = install.find(L"{v}");
-                if (at != std::wstring::npos) install.replace(at, 3, widen(offered));
-                AppendMenuW(menu, MF_STRING, id_update, install.c_str());
+                AppendMenuW(menu, MF_STRING, id_check, tr("check_updates").c_str());
+                if (checked == "checking" || checked == "unreachable" || checked == "not_published" ||
+                        checked == "download" || checked == "metered" || checked == "failed" ||
+                        checked == "waits_for_albireo")
+                    AppendMenuW(menu, MF_STRING | (failure.empty() ? MF_GRAYED : 0), id_check_failure,
+                        (L"      " + tr("check_" + checked)).c_str());
+                // A download that waits for a connection that is not metered, which an administrator may make now.
+                if (checked == "metered" && !metered.empty())
+                    AppendMenuW(menu, MF_STRING, id_download,
+                        (L"      " + say("download_metered", {{L"{v}", widen(metered)}})).c_str());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, id_quit, tr("quit").c_str());
@@ -4856,6 +4993,34 @@ namespace
             DestroyMenu(menu);
             if (cmd == id_open) show_window(GetModuleHandleW(nullptr));
             else if (cmd == id_quit) PostQuitMessage(0);
+            else if (cmd == id_check)
+            {
+                // Any user asks: the service reads the feed once a minute at most, and the icon says the outcome.
+                json q = json::object(), answer;
+                q["type"] = "update_check";
+                if (!ask_service(q, answer))
+                {
+                    MessageBoxW(nullptr, tr("no_service").c_str(), L"Albireo-Training", MB_ICONERROR);
+                }
+                else
+                {
+                    icon.fast_until = GetTickCount64() + 30000;
+                    SetTimer(h, state_timer, 1000, nullptr);
+                }
+            }
+            else if (cmd == id_check_failure && !failure.empty())
+            {
+                MessageBoxW(nullptr, widen(failure).c_str(), tr("update_error").c_str(), MB_ICONWARNING);
+            }
+            else if (cmd == id_download)
+            {
+                // Through the elevated copy too: no check downloads on its own while the connection is metered.
+                json requests = json::array(), q = json::object();
+                q["type"] = "update_download";
+                q["version"] = metered;
+                requests.push_back(q);
+                elevated(requests);
+            }
             else if (cmd == id_update)
             {
                 // Through the elevated copy, which shows the request and sends it once confirmed: the service
@@ -4933,7 +5098,8 @@ namespace
             {"master_assign", {"assign", {"identity", "session"}}}, {"master_destroy", {"destroy_schema", {"session"}}},
             {"master_teacher", {"assign_teacher", {"key", "rank"}}},
             {"master_pin", {"follow", {"fingerprint"}}}, {"student_computer", {"save_computer", {"name", "available"}}},
-            {"update_apply", {"apply_update", {"version"}}}, {"master_key", {"show_key", {}}},
+            {"update_apply", {"apply_update", {"version"}}}, {"update_download", {"download_update", {"version"}}},
+            {"master_key", {"show_key", {}}},
             {"master_dissolve", {"dissolve", {"session"}}}, {"master_export", {"export", {"folder", "session"}}},
             {"master_purge", {"purge", {"session"}}}, {"student_join", {"join", {"student"}}},
             {"student_leave", {"leave", {}}},
@@ -5096,7 +5262,7 @@ namespace
                 }
                 shown_values["schema"] = named;
             }
-            if (type == "update_apply")
+            if (type == "update_apply" || type == "update_download")
                 shown_values["version"] = q["version"].as_string();
             else if (type == "student_computer")
             {

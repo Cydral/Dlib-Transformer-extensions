@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 #include "../../albireo/common/json.h"
 
@@ -15,8 +16,10 @@
     500 ms and applies what it decides to the job objects and to the worker. Nothing here reads
     a sensor, so every rule is checked by a test with readings made up for it.
     A computer may carry the roles of master and student at once: the work of the master, which the
-    service does, is no activity of the user. The rules that hold the student back for good (input
-    of the user, full screen, battery, Albireo, heat and memory at their limits) pause it; the load
+    service does, is no activity of the user. A card that other programs use is an activity of the
+    computer, as an input is: a game played with a pad, a rendering, another computation. The rules
+    that hold the student back for good (input of the user, a card in use, full screen, battery,
+    Albireo, heat and memory at their limits) pause it; the load
     of other programs and of the work of the master, a processor or a card getting warm and memory
     getting short lower its intensity, the share of its cap it uses, which the worker applies by
     pauses between its steps; only a load of other programs above other_cpu_pause on average over the last
@@ -47,6 +50,10 @@ namespace training
         double host_work_minute = -1;        // the same over the last minute, the window of other_cpu_share
         double memory_available_share = -1;  // available physical memory over the total
         double gpu_utilization = -1;         // moving average over one minute, 0 to 1
+        // The busiest engine of the cards of the computer, by what the programs other than those of the component take
+        // of it, as the manager of tasks of Windows counts it: over the last minute and over the last 5 s, 0 to 1.
+        double other_gpu_share = -1;
+        double other_gpu_recent = -1;
         double gpu_margin_celsius = -1000;   // thermal margin of the card; below -999: unavailable
         double gpu_celsius = -1;             // temperature, used when the margin is unavailable
         double gpu_slowdown_celsius = -1;    // slowdown threshold of the card
@@ -78,6 +85,7 @@ namespace training
         double albireo_quiet_seconds = 60;
         double other_cpu_limit = 0.25;       // load of others and of the master the student keeps its cap under
         double other_cpu_pause = 0.80;       // load of other programs over a minute that pauses the student
+        double other_gpu_active = 0.25;      // use of a card by other programs over 5 s that is an activity
         double headroom_margin = 0.10;       // share of the processor kept free beyond that load
         double min_intensity = 0.10;
         double memory_floor = 0.20;
@@ -126,6 +134,17 @@ namespace training
     !*/
     std::string storage_state(long long used, long long budget, double free_bytes, double reserve_bytes);
 
+    /*!
+        ensures
+            - Returns the use of the busiest engine of the cards by the processes outside own, from 0 to 1, as the
+              manager of tasks of Windows counts it: instances holds the counters GPU Engine of Windows, each named
+              pid_<process>_luid_<card>_phys_<n>_eng_<n>_engtype_<kind> with its use in percent; the uses of an
+              engine, the name past its process, sum over its processes, each clamped to 0..100, and a name out of
+              that form counts for nothing.
+    !*/
+    double busiest_gpu_engine(const std::vector<std::pair<std::wstring, double>>& instances,
+        const std::vector<unsigned long>& own);
+
     struct protection_decision
     {
         bool compute = false;          // the worker may compute
@@ -146,9 +165,12 @@ namespace training
         /*!
             WHAT THIS OBJECT REPRESENTS
                 The rules of section 7. The computation starts once every condition has held
-                for resume_hold_seconds, the first time included. A pause keeps the worker in
-                memory for keep_worker_seconds; a pause that comes from the user or from Albireo
-                releases it at once, with the cap of the job brought to 1 %. A thermal pause of
+                for resume_hold_seconds, the first time included. A use of a card by other
+                programs that reaches other_gpu_active over 5 s holds the computation back as an
+                input does, until idle_minutes passed since the last one. A pause keeps the worker
+                in memory for keep_worker_seconds; a pause that comes from the user, from a card in
+                use or from Albireo releases it at once, with the cap of the job brought to 1 %, so
+                that the program that took the card finds its memory free. A thermal pause of
                 the card ends at gpu_resume_margin, and each recurrence within the hour lowers
                 the cap of the card by 10 points. A thermal pause of the processor lasts
                 cpu_heat_pause_minutes and lowers the cap of the job by 10 points. A computation
@@ -160,7 +182,7 @@ namespace training
                 of resumption; the memory available above its floor over memory_margin; never below
                 min_intensity. It lowers at once and rises by 0.05 a second at most.
 
-                Reasons: "disabled", "user_active", "busy_display", "on_battery",
+                Reasons: "disabled", "user_active", "gpu_active", "busy_display", "on_battery",
                 "battery_saver", "albireo_busy", "other_programs", "memory", "gpu_heat",
                 "cpu_heat", "rest", "disk_reserve", "schedule".
                 Reductions: "other_programs", "host_work", "cpu_warm", "gpu_warm", "memory_low".
@@ -195,6 +217,7 @@ namespace training
         int gpu_cap_ = 70;
         double intensity_ = 1;
         double host_minute_ = -1;      // the work of the master averaged over a minute, without its reading
+        double gpu_active_at_ = -1e18; // the last use of a card by other programs that was an activity
         double last_time_ = -1;
     };
 

@@ -13,7 +13,10 @@
     its start, its pause in memory or its end. Two pipes serve the sessions:
         \\.\pipe\albireo-training-agent   the agents of the sessions write the age of the last
                                           input and the full screen state, every 500 ms;
-        \\.\pipe\albireo-training         the window reads the state ("status"); an elevated
+        \\.\pipe\albireo-training         the window and the icon read the state ("status"), the
+                                          icon asks the feed of the updates at once
+                                          ("update_check", once a minute at most whoever asks);
+                                          an elevated
                                           administrator changes the settings ("enable",
                                           "resources", "relay", "policy"), runs the checks
                                           ("selftest"), installs the update staged
@@ -120,6 +123,7 @@ int main()
 #include "../core/training_host.h"
 #include "../core/workspace.h"
 #include "../windows/confine.h"
+#include "../windows/setup_lock.h"
 #include "../windows/sensors.h"
 
 using namespace albireo;
@@ -297,7 +301,8 @@ namespace
         The processor time of the service of Albireo, whose engine answers in its own process: charged to the
         student of this computer while it holds a teacher, as its own work, so that the protection does not take
         the questions of the student for a load of other programs. 0 while the service is not found, looked for
-        again every half minute.
+        again every half minute. Its process is also left out of the use of the cards by other programs while the
+        student or the master of this computer generates with it.
     */
     class albireo_process_time
     {
@@ -327,6 +332,9 @@ namespace
             process_ = nullptr;
             return 0;
         }
+
+        // The identifier of the process of Albireo found by the last read(), 0 without it.
+        unsigned long process_id() const { return process_ ? GetProcessId(process_) : 0; }
 
     private:
         static unsigned long long time_of(const FILETIME& t)
@@ -380,11 +388,15 @@ namespace
         }
 
         void run(std::atomic<bool>& stop);
+        // The service was started by an installer of the component (--after-setup): it installs no update at its start.
+        void started_by_setup() { after_setup_ = true; }
         json selftest();
         bool secure() const { return secure_; }
         const std::string& secure_error() const { return secure_error_; }
         // A logon, an unlock or a connection to a session: an input at once.
         void session_event() { session_event_at_ = now(); }
+        // A resume of the computer, which Windows also makes of a start under its fast startup.
+        void resume_event() { resumed_ = true; }
 
     private:
         double now() const
@@ -403,6 +415,13 @@ namespace
             bool administrator_account = false;
         };
         json answer(const json& request, const client_rights& rights, HANDLE pipe);
+        /*
+            Whether an installer of the component runs: one holds the mutex of the installations, or waits for it
+            (windows/setup_lock.h), or the progress it writes in the data folder (setup-progress.json) names a
+            process created at the time it names that still runs. A progress that an installer left behind, ended or
+            killed, goes.
+        */
+        bool installer_runs();
         json uninstall_purge();
         void readings_of_sessions(host_readings& r);
         void probe_albireo(host_readings& r);
@@ -483,8 +502,18 @@ namespace
         std::atomic<bool> roles_parked_{false};    // the loop of the roles left them, its inventory ended
         std::atomic<bool> uninstall_busy_{false};  // an uninstallation runs: one at a time
         std::atomic<bool> service_stops_{false};   // run() is ending: nothing takes requests again
-        // The updates of the component, read from its feed two minutes after the start and every six hours.
+        /*
+            The updates of the component, read from its feed two minutes after the start and every six hours, at once
+            on update_check: a check that could not read the website comes again 15 minutes later, then after twice
+            the wait before at each failure that follows, six hours at most. A version staged installs at the next
+            start of the service, or while it runs at the first resume of the computer, or after a day, once the
+            service could stop (staged_install_moment).
+        */
         std::unique_ptr<training_updater> updater_;
+        std::atomic<bool> update_check_asked_{false};
+        std::atomic<bool> resumed_{false};      // the computer resumed since the loop last read it
+        bool after_setup_ = false;   // an installer started the service (--after-setup): it installs no update
+        double update_check_answered_ = -1e9;   // when update_check last asked the feed; m_ held
         // The job of the collector of the inventory under way, which a stop of the roles ends: a reading that the
         // volume of a document holds back then fails at once.
         std::mutex collector_m_;
@@ -492,6 +521,17 @@ namespace
         win::job* master_job_ = nullptr;               // the collector reading the data of a master
         std::mutex master_data_m_;                     // one reading of the data of a master at a time
         std::mutex export_m_;                          // one export at a time
+        // The operations of an administrator under way, an export or a self-test, which an update installed while
+        // the service runs waits for.
+        std::atomic<int> admin_operations_{0};
+        struct admin_operation
+        {
+            explicit admin_operation(std::atomic<int>& n) : count(n) { ++count; }
+            ~admin_operation() { --count; }
+            admin_operation(const admin_operation&) = delete;
+            admin_operation& operator=(const admin_operation&) = delete;
+            std::atomic<int>& count;
+        };
         std::atomic<int> master_data_calls_{0};        // readings under way, which a stop of the roles waits for
         std::atomic<bool> master_data_stop_{false};    // the roles stop or uninstall: no reading runs or starts
         void end_collector();
@@ -578,6 +618,7 @@ namespace
         std::mutex teachers_m_;
         // The prober removes teachers: set under distillation_m_, no generation starts meanwhile.
         std::atomic<bool> removing_teachers_{false};
+        std::atomic<bool> albireo_restoring_{false};   // the general model of Albireo given back after a generation
         json read_teachers_locked();
         void write_teachers_locked(json record);
         // Removes from Albireo the teachers of the record but keep (a digest); all: the uninstallation, which
@@ -998,6 +1039,13 @@ namespace
             return false;
         if (from_prober && (distillation_running_ || student_teacher_))
             return false;
+        // The model Albireo loads again is the work of the component, which the use of the cards leaves out.
+        struct restoring
+        {
+            std::atomic<bool>& flag;
+            explicit restoring(std::atomic<bool>& f) : flag(f) { flag = true; }
+            ~restoring() { flag = false; }
+        } during(albireo_restoring_);
         return restore_locked(albireo, from_prober);
     }
 
@@ -3877,6 +3925,7 @@ namespace
             std::unique_lock<std::mutex> exporting(export_m_, std::try_to_lock);
             if (!exporting.owns_lock())
                 throw std::runtime_error("an export is under way");
+            const admin_operation operation(admin_operations_);
             std::string parameters, report;
             h->export_bytes(parameters, report, session);
             // A session of adapters, whose report names the model it adapted, gives that model merged too.
@@ -3951,7 +4000,44 @@ namespace
             return RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Albireo",
                 L"DisplayVersion", RRF_RT_REG_SZ, nullptr, v, &bytes) == ERROR_SUCCESS ? narrow(v) : std::string();
         }));
-        auto next_update_check = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+        /*
+            An update staged before this start installs now, before the roles start: its installer stops this
+            service, copies the programs and starts the new service, which the service waits for while the installer
+            runs, half an hour at most. An installer that ends without that stop leaves the start to go on, its
+            installation told as not completed, which the administrator takes up from the menu of the icon. A start
+            that an installer made (--after-setup), or one while an installer of the component runs, installs
+            nothing: the two would write the same folder.
+        */
+        if (!after_setup_ && installer_runs())
+        {
+            log_info("update: an installer of the component runs; the update staged waits");
+        }
+        else if (!after_setup_)
+        {
+            std::string version, why;
+            if (updater_->apply_staged(version, why))
+            {
+                log_info("update: the installer of version " + version + " starts with the service");
+                const double until = now() + 1800;
+                while (!stop && now() < until && updater_->status()["state"].as_string() == "installing")
+                    WaitForSingleObject(stop_event, 1000);
+                if (stop)
+                {
+                    updater_->cancel();
+                    return;
+                }
+                const bool still = updater_->status()["state"].as_string() == "installing";
+                log_error("update: the installer of version " + version + (still ?
+                    " still runs after half an hour; the service starts its roles" :
+                    " ended without stopping the service"));
+            }
+            else if (!why.empty())
+            {
+                log_error("update: " + why);
+            }
+        }
+        update_schedule updates(now());
+        staged_install_moment install_moment;
         std::string last_update_error;
         std::string last_install_error;
         std::string error;
@@ -4037,6 +4123,10 @@ namespace
         // The processor time Albireo takes while the student holds its teacher, charged to the student.
         albireo_process_time albireo_time;
         unsigned long long albireo_last = 0, albireo_charged = 0;
+        // Until when the use of the cards by Albireo is the work of the component: while the student or the master
+        // generates with it, while the service gives its general model back or takes a teacher away, and a minute
+        // after, so that the loads these leave count as theirs.
+        double albireo_ours_until = -1;
         while (!stop)
         {
             if (!confined && workspace_ok && now() - confinement_tried >= 60 && confine())
@@ -4065,6 +4155,18 @@ namespace
             if (student_teacher_ && albireo_last > 0 && albireo_now >= albireo_last)
                 albireo_charged += albireo_now - albireo_last;
             albireo_last = albireo_now;
+            // The processes whose use of the cards is the work of the component: the worker, this service, and Albireo
+            // while it works for the component; the system and its idle process, whose paging of the memory of a card
+            // follows the worker, are no other program either.
+            std::vector<unsigned long> own = job_->process_ids();
+            own.push_back(GetCurrentProcessId());
+            own.push_back(0);
+            own.push_back(4);
+            if (student_teacher_ || distillation_running_ || removing_teachers_ || albireo_restoring_)
+                albireo_ours_until = r.time + 60;
+            if (r.time < albireo_ours_until && albireo_time.process_id())
+                own.push_back(albireo_time.process_id());
+            sensors.watch_cards(applied.enabled, own);
             sensors.read(r, r.time, job_->cpu_time() + albireo_charged);
             readings_of_sessions(r);
             probe_albireo(r);
@@ -4078,21 +4180,51 @@ namespace
                 log_info(d.compute ? "compute" : "pause: " + (reasons.empty() ? std::string("waiting") : reasons));
                 last_reasons = reasons;
             }
-            if (std::chrono::steady_clock::now() >= next_update_check)
-            {
-                updater_->check_async();
-                next_update_check = std::chrono::steady_clock::now() + std::chrono::hours(6);
-            }
+            // The checks of the updates (update_schedule): due, asked by a user, sooner after a failure, held while the
+            // connection is metered, whose installer then waits for another connection.
+            bool download = true;
+            if (updates.due(r.time, r.network_metered, update_check_asked_.exchange(false), download))
+                updater_->check_async(download);
             json s = json::object();
             s["version"] = ALBIREO_TRAINING_VERSION;
             const json update = updater_->status();
-            // What went wrong with the updates, logged once each time it changes.
+            updates.ended(r.time, update["checked_at"].as_int(0), update["code"].as_string());
+            // What went wrong with the updates, logged once each time it changes; a download that waits for a
+            // connection that is not metered is no error.
             const std::string update_error = update["error"].as_string();
             if (update_error != last_update_error)
             {
-                if (!update_error.empty())
+                if (update["code"].as_string() == "metered")
+                    log_info("update: " + update_error);
+                else if (!update_error.empty())
                     log_error("update: " + update_error);
                 last_update_error = update_error;
+            }
+            // The version staged installs while the service runs at the first resume of the computer, or after a
+            // day, once the service could stop: no process of the worker, which manage_worker() may just have
+            // started, and no work of the roles or of an administrator. Windows keeps a service running for weeks.
+            const bool quiet = job_->idle() && !student_teacher_ && !distillation_running_ && !removing_teachers_ &&
+                !albireo_restoring_ && !corpus_running_ && master_data_calls_ == 0 && admin_operations_ == 0;
+            const std::string automatic = update.contains("staged") && update["automatic"].as_bool(false) ?
+                update["staged"].as_string() : std::string();
+            if (install_moment.due(r.time, automatic, resumed_.exchange(false), quiet, update["judged_at"].as_int(0)))
+            {
+                std::string version, why;
+                if (installer_runs())
+                {
+                    log_info("update: an installer of the component runs; version " + automatic + " waits");
+                }
+                else if (updater_->apply_staged(version, why))
+                {
+                    log_info("update: the installer of version " + version + " starts while the service runs");
+                }
+                else
+                {
+                    // Refused until a check judges the version again: the resumes meanwhile try nothing.
+                    install_moment.refused();
+                    if (!why.empty())
+                        log_error("update: " + why);
+                }
             }
             const std::string install_error = update["install_error"].as_string();
             if (install_error != last_install_error)
@@ -4125,6 +4257,8 @@ namespace
             readings["other_cpu_recent"] = r.other_cpu_recent;
             readings["host_work"] = r.host_work_share;
             readings["gpu_utilization"] = r.gpu_utilization;
+            readings["other_gpu"] = r.other_gpu_share;
+            readings["other_gpu_recent"] = r.other_gpu_recent;
             readings["gpu_celsius"] = r.gpu_celsius;
             readings["cpu_celsius"] = r.cpu_celsius;
             readings["battery"] = r.battery_percent;
@@ -4398,9 +4532,54 @@ namespace
         CloseHandle(pipe);
     }
 
+    bool training_service::installer_runs()
+    {
+        if (win::setup_running())
+            return true;
+        const std::string path = join_path(folder_, "setup-progress.json");
+        std::string text;
+        if (!read_file(path, text, 4096))
+            return false;
+        const json p = json::parse_or_null(text);
+        const long long pid = p["pid"].as_int(0), created = p["created"].as_int(0);
+        bool runs = false;
+        if (pid > 0 && pid <= 0xFFFFFFFFll && created > 0)
+        {
+            const HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                static_cast<DWORD>(pid));
+            if (h)
+            {
+                FILETIME c, e, k, u;
+                runs = WaitForSingleObject(h, 0) == WAIT_TIMEOUT && GetProcessTimes(h, &c, &e, &k, &u) &&
+                    (static_cast<unsigned long long>(c.dwHighDateTime) << 32 | c.dwLowDateTime) ==
+                        static_cast<unsigned long long>(created);
+                CloseHandle(h);
+            }
+        }
+        if (!runs)
+            remove_file(path);
+        return runs;
+    }
+
     json training_service::answer(const json& request, const client_rights& rights, HANDLE pipe)
     {
         const std::string type = request["type"].as_string();
+        if (type == "update_check")
+        {
+            // Asked by any user from the menu of the icon: the feed is read once a minute at most.
+            strict_object o(request, "request", 2);
+            o.choice("type", {"update_check"});
+            o.done();
+            json reply = json::object();
+            std::lock_guard<std::mutex> lock(m_);
+            reply["ok"] = now() - update_check_answered_ >= 60;
+            if (reply["ok"].as_bool())
+            {
+                update_check_answered_ = now();
+                update_check_asked_ = true;
+            }
+            return reply;
+        }
         if (type == "status")
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -4522,6 +4701,7 @@ namespace
         }
         else if (type == "selftest")
         {
+            const admin_operation operation(admin_operations_);
             reply = selftest();
         }
         else if (type == "update_apply")
@@ -4533,10 +4713,29 @@ namespace
             o.done();
             if (!updater_)
                 throw std::runtime_error("the updates are not read yet");
+            if (installer_runs())
+                throw std::runtime_error("an installation of the component is under way");
             std::string why;
             if (!updater_->apply(version, why))
                 throw std::runtime_error(why);
             log_info("update: the installer of version " + version + " starts");
+            reply["ok"] = true;
+        }
+        else if (type == "update_download")
+        {
+            // The download of the version the feed announces over a metered connection, which the administrator
+            // confirmed: no check downloads on its own while the connection is metered.
+            strict_object o(request, "request", 2);
+            o.choice("type", {"update_download"});
+            const std::string version = o.token("version", 32, ".");
+            o.done();
+            if (!updater_)
+                throw std::runtime_error("the updates are not read yet");
+            if (updater_->status()["available"].as_string() != version)
+                throw std::runtime_error("the feed no longer announces version " + version);
+            if (!updater_->check_async(true))
+                throw std::runtime_error("a check of the updates is under way: try again in a moment");
+            log_info("update: the download of version " + version + " starts, asked by an administrator");
             reply["ok"] = true;
         }
         else if (type == "uninstall")
@@ -4717,7 +4916,8 @@ namespace
         s.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
         s.dwCurrentState = state;
         s.dwControlsAccepted = state == SERVICE_RUNNING
-            ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE : 0;
+            ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_POWEREVENT
+            : 0;
         s.dwWin32ExitCode = code;
         s.dwWaitHint = 10000;
         SetServiceStatus(status_handle, &s);
@@ -4741,15 +4941,28 @@ namespace
                 service->session_event();
             return NO_ERROR;
         }
+        if (code == SERVICE_CONTROL_POWEREVENT)
+        {
+            // A resume, which a start of the computer under the fast startup of Windows is too: an update staged
+            // installs then.
+            training_service* service = active_service.load();
+            if (event == PBT_APMRESUMEAUTOMATIC && service)
+                service->resume_event();
+            return NO_ERROR;
+        }
         return code == SERVICE_CONTROL_INTERROGATE ? NO_ERROR : ERROR_CALL_NOT_IMPLEMENTED;
     }
 
-    void WINAPI service_main(DWORD, LPWSTR*)
+    void WINAPI service_main(DWORD argc, LPWSTR* argv)
     {
         status_handle = RegisterServiceCtrlHandlerExW(service_name, control, nullptr);
         if (!status_handle) return;
         report(SERVICE_START_PENDING);
         training_service* service = new training_service();
+        // The arguments of the start, after the name of the service: an installer gives --after-setup.
+        for (DWORD i = 1; i < argc; ++i)
+            if (argv[i] && std::wstring(argv[i]) == L"--after-setup")
+                service->started_by_setup();
         active_service = service;
         if (!service->secure())
         {

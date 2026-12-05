@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 /*
     The confinement of the processes that touch documents (section 7 of the specification):
@@ -64,6 +65,10 @@ namespace win
         void terminate(UINT code);
         // Whether a process of the job still runs.
         bool running() const;
+        // Whether the job holds no process; false when the system cannot tell.
+        bool idle() const;
+        // The identifiers of the processes the job holds, 64 at most.
+        std::vector<unsigned long> process_ids() const;
 
     private:
         HANDLE h_ = nullptr;

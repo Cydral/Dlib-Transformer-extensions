@@ -9,9 +9,11 @@
 #include <windows.h>
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 #include "../core/protection.h"
 
 /*
@@ -22,7 +24,11 @@
     space of the volume of the workspace, the card through NVML when the driver installs it
     (utilization over a minute, thermal margin or temperature against the slowdown threshold,
     thermal causes of slowdown), the ACPI thermal zones and the effective frequency of the
-    processor through the performance counters, and the cost of the connection. A sensor that
+    processor through the performance counters, the use of each engine of each card by each
+    process (the counters GPU Engine, which Windows gives from its version 1709 for the cards of a
+    WDDM 2 driver, read once a second by a thread of their own while the component is on, so that
+    a slow provider never holds the loop of the protection, their query opened again every hour),
+    and the cost of the connection. A sensor that
     gives nothing leaves its reading unavailable, which the protection engine reports.
     The input of the users, the full screen and Albireo come from elsewhere: the agents of the
     sessions and the local interface of Albireo.
@@ -48,12 +54,24 @@ namespace win
         // the worker, in units of 100 ns.
         void read(host_readings& r, double now, unsigned long long job_cpu);
 
-        // What the sensors found at their start: "nvml", "thermal zones", "performance counter".
+        // Whether the cards are read, while the component is on alone, their readings unavailable otherwise, and
+        // the processes whose use of the cards is the work of the component, which the use by other programs
+        // leaves out: given before the thread of the cards wakes, so that its first sample leaves them out too.
+        void watch_cards(bool on, const std::vector<unsigned long>& own);
+
+        // What the sensors found at their start: "nvml", "thermal zones", "performance counter", "gpu engines".
         std::string description() const;
 
     private:
         void open_nvml();
         void open_counters();
+        // The query of the engines of the cards, which the thread of the cards alone opens, reads and closes.
+        bool open_card_counters();
+        void close_card_counters();
+        // The busiest engine of the cards by what the processes outside own take of it, 0 to 1; below 0 unread,
+        // as when no instance gives a valid value.
+        double other_gpu(const std::vector<unsigned long>& own);
+        void sample_cards();
         void measure_slow();
 
         std::wstring folder_;
@@ -70,6 +88,14 @@ namespace win
         };
         std::deque<cpu_sample> cpu_window_;
         std::deque<std::pair<double, double>> gpu_window_;                      // time, utilization
+        // The cards as other programs use them: the thread that reads them and what it shares with read().
+        std::thread cards_;
+        HANDLE cards_wake_ = nullptr;
+        std::atomic<bool> cards_found_{false};      // the counters of the engines opened once at least
+        std::mutex cards_m_;                        // the members below
+        std::vector<unsigned long> own_;
+        bool cards_on_ = false;
+        std::deque<std::pair<double, double>> other_gpu_window_;                // steady seconds, use by others
         HMODULE nvml_ = nullptr;
         void* device_ = nullptr;
         void* get_utilization_ = nullptr;
@@ -80,6 +106,8 @@ namespace win
         void* query_ = nullptr;
         void* thermal_ = nullptr;
         void* performance_ = nullptr;
+        void* gpu_query_ = nullptr;
+        void* gpu_engines_ = nullptr;
     };
 }
 }

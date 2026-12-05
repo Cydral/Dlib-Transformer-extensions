@@ -110,21 +110,21 @@ namespace training
 #endif
     }
 
-    void training_updater::check_async()
+    bool training_updater::check_async(bool download)
     {
         std::lock_guard<std::mutex> lock(thread_m_);
         if (cancelled_ || busy_)
-            return;
+            return false;
         // The thread before has left busy_ under this lock: it ends without waiting for anything more.
         if (thread_.joinable())
             thread_.join();
         busy_ = true;
         try
         {
-            thread_ = std::thread([this] {
+            thread_ = std::thread([this, download] {
                 try
                 {
-                    check();
+                    check(download);
                 }
                 catch (const std::exception& e)
                 {
@@ -137,7 +137,9 @@ namespace training
         catch (const std::exception&)
         {
             busy_ = false;
+            return false;
         }
+        return true;
     }
 
     void training_updater::cancel()
@@ -200,21 +202,29 @@ namespace training
         json s = json::object();
         s["state"] = under_way ? std::string("installing") : state_;
         if (!under_way && !error_.empty())
+        {
             s["error"] = error_;
+            s["code"] = code_;
+        }
         s["version"] = ALBIREO_TRAINING_VERSION;
         if (!available_.empty())
             s["available"] = available_;
         if (under_way)
             s["installing"] = installing_version_;
         else if (!staged_.empty() && staged_ready_)
+        {
             s["staged"] = staged_;
+            // The version installs without anyone, unless an installation of it did not complete.
+            s["automatic"] = install_error_.empty();
+            s["judged_at"] = judged_at_;
+        }
         if (!install_error_.empty())
             s["install_error"] = install_error_;
         s["checked_at"] = checked_at_;
         return s;
     }
 
-    void training_updater::set_state(const std::string& state, const std::string& error)
+    void training_updater::set_state(const std::string& state, const std::string& error, const std::string& code)
     {
         std::lock_guard<std::mutex> lock(m_);
         // The installation under way stays the state told until it ends the service.
@@ -222,6 +232,7 @@ namespace training
             return;
         state_ = state;
         error_ = error;
+        code_ = error.empty() ? std::string() : code.empty() ? std::string("invalid") : code;
         if (state != "checking" && state != "downloading")
             checked_at_ = static_cast<long long>(now_unix());
     }
@@ -246,7 +257,7 @@ namespace training
         remove_tree(dir_);
     }
 
-    void training_updater::check()
+    void training_updater::check(bool download)
     {
         std::string staged;
         {
@@ -266,9 +277,16 @@ namespace training
         }
         set_state("checking");
         std::string body, signature, error;
-        if (!http_get(url_ + "/feed.json", body, error, 1u << 20) ||
-                !http_get(url_ + "/feed.json.sig", signature, error, 4096))
-            return set_state("error", "the feed of the updates cannot be read: " + without_queries(error));
+        http_answer answer;
+        if (!http_get(url_ + "/feed.json", body, error, 1u << 20, 20, 120, &answer) ||
+                !http_get(url_ + "/feed.json.sig", signature, error, 4096, 20, 120, &answer))
+        {
+            // A website that holds no feed, its own answer, publishes no version yet: nothing is wrong here.
+            if (answer.status == 404 && !answer.redirected)
+                return set_state("not_published");
+            return set_state("error", "the feed of the updates cannot be read: " + without_queries(error),
+                "unreachable");
+        }
         signature = trimmed(signature);
         feed_entry e;
         if (!read_feed(body, signature, training_feed_public_key_pem, e, error))
@@ -312,13 +330,14 @@ namespace training
             }
             std::lock_guard<std::mutex> lock(m_);
             staged_ready_ = staged_fits;
+            judged_at_ = static_cast<long long>(now_unix());
         }
         const bool newer_than_staged = staged.empty() || compare_versions(e.version, staged) > 0;
         if (verdict != update_verdict::newer || (!newer_than_staged && e.version != staged))
             return set_state(staged_fits ? "ready" : verdict == update_verdict::up_to_date && staged.empty() ?
                 "up_to_date" : "waits_for_albireo");
         if (!plain_version(e.version) || e.size > max_installer_bytes)
-            return set_state("error", "the feed names a version or a size out of their bounds");
+            return set_state("error", "the feed names a version or a size out of their bounds", "invalid");
         const std::string path = installer_path(e.version);
         std::lock_guard<std::mutex> stage(stage_m_);
         {
@@ -330,11 +349,22 @@ namespace training
         // of it that did not complete stays told.
         if (e.version == staged && installer_matches(path, e))
             return set_state("ready");
+        if (!download)
+            return set_state("error", "the connection is metered: the installer of version " + e.version +
+                " downloads once it is not", "metered");
         set_state("downloading");
         std::string installer;
+        answer = http_answer();
         if (cancelled_ || !http_get(url_ + "/" + e.file, installer, error, static_cast<size_t>(e.size) + 1, 20,
-                1800) || installer.size() != e.size || sha256_hex(installer) != e.sha256)
-            return set_state("error", "the installer cannot be downloaded whole: " + without_queries(error));
+                1800, &answer) || installer.size() != e.size || sha256_hex(installer) != e.sha256)
+        {
+            // The feed may come online before the installer it names, while a publication copies them.
+            if (!cancelled_ && answer.status == 404 && !answer.redirected)
+                return set_state("error", "the installer of version " + e.version + " is not online yet",
+                    "not_published");
+            return set_state("error", "the installer cannot be downloaded whole: " + without_queries(error),
+                "download");
+        }
         // The folder keeps the files of the version it stages alone.
         drop_staged();
         json named = json::object();
@@ -345,15 +375,27 @@ namespace training
                 !write_staged(named))
         {
             drop_staged();
-            return set_state("error", "the update cannot be written in the updates folder");
+            return set_state("error", "the update cannot be written in the updates folder", "write");
         }
         {
             std::lock_guard<std::mutex> lock(m_);
             staged_ = e.version;
             staged_ready_ = true;
+            judged_at_ = static_cast<long long>(now_unix());
             install_error_.clear();
         }
         set_state("ready");
+    }
+
+    bool training_updater::apply_staged(std::string& version, std::string& error)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (installing() || staged_.empty() || !staged_ready_ || !install_error_.empty())
+                return false;
+            version = staged_;
+        }
+        return apply(version, error);
     }
 
     bool training_updater::apply(const std::string& named, std::string& error)
