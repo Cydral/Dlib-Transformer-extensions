@@ -2,12 +2,20 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "icon_view.h"
 
+#include <algorithm>
+
 namespace albireo
 {
 namespace training
 {
 namespace window_model
 {
+    const char* engine_text(const std::string& variant)
+    {
+        return variant == "cpu" ? "accel_cpu" : variant == "cpu-avx2" ? "accel_cpu_avx2" : variant == "cuda" ?
+            "accel_cuda" : "accel_openvino";
+    }
+
     bool plain_version(const std::string& v)
     {
         return !v.empty() && v.size() <= 32 && v.find_first_not_of("0123456789.") == std::string::npos;
@@ -91,30 +99,41 @@ namespace window_model
 
         // The menu Accelerator, each value within its choices.
         const json& accelerator = status["accelerator"];
-        const std::string setting = accelerator["setting"].as_string();
-        if (setting == "auto" || setting == "cpu" || setting == "cpu-avx2")
-            view.accelerator = setting;
         const auto engine_of = [](const json& v) {
             const std::string e = v.as_string();
-            return e == "cpu" || e == "cpu-avx2" ? e : std::string();
+            return e == "cpu" || e == "cpu-avx2" || e == "cuda" || e == "openvino" ? e : std::string();
         };
+        const std::string setting = accelerator["setting"].as_string();
+        if (setting == "auto" || !engine_of(accelerator["setting"]).empty())
+            view.accelerator = setting;
         view.engine = engine_of(accelerator["engine"]);
         view.engine_running = !view.engine.empty();
         if (view.engine.empty())
             view.engine = engine_of(accelerator["next"]);
         for (const json& e : accelerator["engines"].elements())
         {
-            if (e["variant"].as_string() != "cpu-avx2" || e["usable"].as_bool(true))
+            const std::string variant = engine_of(e["variant"]);
+            if (variant.empty() || e["usable"].as_bool(true))
                 continue;
-            // An engine set aside for a while is tried again, whatever the reason; any other set-aside waits for a
-            // restart or a change.
+            /*
+                What the computer lacks, while the engine is not set aside: its instructions, its file or its device.
+                An engine set aside for a while is tried again, whatever the reason; any other set-aside waits for a
+                restart or a change.
+            */
             const std::string why = e["reason"].as_string();
+            std::string& problem = view.engine_problems[variant];
             if (e["retry_seconds"].is_number())
-                view.avx2_problem = "retry";
-            else if (why == "processor" || why == "missing")
-                view.avx2_problem = why;
+            {
+                problem = "retry";
+                const long long seconds = std::max(0LL, e["retry_seconds"].as_int(0));
+                view.retry_minutes[variant] = std::max(1LL, (seconds + 59) / 60);
+            }
+            else if (!e["set_aside"].as_bool(false) && (why == "processor" || why == "missing" || why == "device"))
+                problem = why;
+            else if (why == "processor")
+                problem = why;
             else
-                view.avx2_problem = "failed";
+                problem = "failed";
         }
 
         const json& update = status["update"];

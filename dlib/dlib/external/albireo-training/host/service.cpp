@@ -41,7 +41,8 @@
     subscription of the student, kept across restarts by their checkpoints, their secrets sealed by
     DPAPI for LocalSystem in the folder state. The worker computes the model of the student, and
     starts only while a subscription runs, with the engine of the accelerator of the settings or, for
-    the automatic one, the most capable engine that the processor runs (choose_engine()); the
+    the automatic one, the engine of a graphics processor of NVIDIA, then the most capable engine
+    that the processor runs (choose_engine()); the
     collector of the console session takes the inventory
     of the documents of its account for the corpus of the subscription, every hour at most while the
     computer computes, or at once when the window asks for it or a student joins, while the computer
@@ -177,7 +178,7 @@ namespace
     // The choices of the menu Accelerator of the icon: the engine of the worker, "auto" for the most capable one.
     bool accelerator_choice(const std::string& value)
     {
-        return value == "auto" || value == "cpu" || value == "cpu-avx2";
+        return value == "auto" || value == "cpu" || value == "cpu-avx2" || value == "cuda" || value == "openvino";
     }
 
     struct settings_file
@@ -215,7 +216,8 @@ namespace
                 if (j.contains("accelerator") && accelerator_choice(j["accelerator"].as_string()))
                     s.accelerator = j["accelerator"].as_string();
                 else if (j.contains("accelerator"))
-                    log_error("settings: an accelerator out of auto, cpu and cpu-avx2; the automatic one applies");
+                    log_error("settings: an accelerator out of auto, cpu, cpu-avx2, cuda and openvino; the automatic "
+                        "one applies");
             }
             catch (const std::exception& e)
             {
@@ -589,25 +591,40 @@ namespace
         bool cap_ok_ = false;
         std::string start_problem_;                // the loop alone: why the last start of the worker failed
         /*
-            The engines of the worker (core/engine_loader.h, D16): the one the accelerator of the settings asks, the
-            most capable one the processor runs for "auto", the one a worker was started with and the one it
-            reported. An engine the worker could not load, or with which it ended before its report, is set aside,
-            the next one taking its place: for ten minutes when the cause may pass (the library could not be mapped
-            or loaded, the memory lacked, the worker ended at its start, the file went), until the service starts
-            again or the accelerator changes otherwise (a processor without its instructions, another build or
-            interface). After its report the worker computed the data of the sessions, which may have taken it over:
-            an instruction the processor refused then sets the engine for AVX2 aside for ten minutes, and the engine
-            "cpu", whose SSE2 every x64 processor runs, never. With the engine "cpu" set aside as well, no worker
-            starts. choose_engine(), engines_status(), set_engine_aside() and engine_set_aside() run under m_.
+            The engines of the worker (core/engine_loader.h, D16, D17): the one the accelerator of the settings
+            asks, then those of the processor; for "auto", the engine of a graphics processor of NVIDIA, then the
+            most capable one the processor runs; the one a worker was started with and the one it reported. A device
+            engine runs only on a computer that holds its device (device_present()). An engine the worker could not
+            load, or with which it ended before its report, is set aside, the next one taking its place: for ten
+            minutes when the cause may pass (the library could not be mapped or loaded, the memory lacked, on the
+            device or for the session, the worker ended at its start, the file went), until the service starts
+            again or the accelerator changes otherwise (a processor without its instructions, a device the worker
+            cannot use, a runtime of the device that does not start, another build or interface). After its report
+            the worker computed the data of the sessions, which may have taken it over: an instruction the processor
+            refused then sets an engine compiled for AVX2 (cpu-avx2, cuda, openvino) aside for ten minutes, and the
+            engine "cpu", whose SSE2 every x64 processor runs, never; a device that failed in a request (the code 4
+            of the worker) sets its engine aside for ten minutes, for an hour when it failed so again without
+            answering a request in between. With the engine "cpu" set aside as well, no worker starts.
+            choose_engine(), engines_status(), set_engine_aside() and engine_set_aside() run under m_.
         */
         std::string choose_engine();
         json engines_status();
-        void set_engine_aside(const std::string& variant, const std::string& why, bool for_a_while);
+        bool device_present(const std::string& variant) const;
+        // seconds below 0: until the service starts again or the accelerator changes.
+        void set_engine_aside(const std::string& variant, const std::string& why, double seconds);
         bool engine_set_aside(const std::string& variant);
         std::string engine_started_;               // m_
         std::string engine_in_use_;                // m_, empty until the worker of the moment reported its engine
         // m_: each engine set aside, why, and until when (seconds of now()), below 0 until a restart or a change
         std::map<std::string, std::pair<std::string, double>> engine_refused_;
+        // m_: the device engines whose device failed in a request since the last answer one of them gave.
+        std::map<std::string, int> device_failures_;
+        /*
+            m_: the workers that ended by themselves after their report, for another reason, since the last answer a
+            worker gave; the loop alone: when the next worker may start (manage_worker()).
+        */
+        int worker_endings_ = 0;
+        double worker_restart_at_ = -1;
         std::atomic<bool> engine_reported_{false};
         std::atomic<bool> engine_change_{false};   // the accelerator changed since the loop read it
         // The worker reported a refusal, or a second engine: the loop ends it at once.
@@ -2253,7 +2270,17 @@ namespace
             // The answers of the requests of the student; the reports of the worker keep it heard.
             const std::string type = m["type"].as_string();
             if (type == "done" || type == "failed")
+            {
+                // A device engine that answered a request starts its count of failures again.
+                if (type == "done")
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    if (!engine_in_use_.empty())
+                        device_failures_.erase(engine_in_use_);
+                    worker_endings_ = 0;
+                }
                 client_->deliver(m, std::move(data));
+            }
             else if (type == "engine")
             {
                 /*
@@ -2263,7 +2290,7 @@ namespace
                     alone, never the words of a process the service does not trust.
                 */
                 static const std::set<std::string> reasons = {"variant", "processor", "missing", "build", "load",
-                    "interface", "arguments", "memory"};
+                    "interface", "arguments", "memory", "device", "runtime"};
                 // The causes that may pass: a library that could not be mapped or loaded, a memory that lacked, a
                 // file that went.
                 static const std::set<std::string> passing = {"load", "memory", "missing"};
@@ -2281,7 +2308,7 @@ namespace
                     continue;
                 }
                 const std::string why = reasons.count(refused) ? refused : "interface";
-                set_engine_aside(engine_started_, why, passing.count(why) != 0);
+                set_engine_aside(engine_started_, why, passing.count(why) ? 600 : -1);
                 log_error("worker: the engine " + engine_started_ + " did not load (" + why + ") and is set aside");
                 worker_out_of_protocol_ = true;
                 break;
@@ -2346,9 +2373,9 @@ namespace
         return true;
     }
 
-    void training_service::set_engine_aside(const std::string& variant, const std::string& why, bool for_a_while)
+    void training_service::set_engine_aside(const std::string& variant, const std::string& why, double seconds)
     {
-        engine_refused_[variant] = std::make_pair(why, for_a_while ? now() + 600 : -1.0);
+        engine_refused_[variant] = std::make_pair(why, seconds >= 0 ? now() + seconds : -1.0);
     }
 
     bool training_service::engine_set_aside(const std::string& variant)
@@ -2364,15 +2391,44 @@ namespace
         return true;
     }
 
+    bool training_service::device_present(const std::string& variant) const
+    {
+        // The cards that DXGI gave at the start (host_profile), with the driver of CUDA in System32 for NVIDIA.
+#if defined(_WIN32)
+        if (variant == "cuda")
+        {
+            wchar_t system[MAX_PATH] = {};
+            const UINT n = GetSystemDirectoryW(system, MAX_PATH);
+            return profile_.nvidia && n > 0 && n < MAX_PATH &&
+                file_exists(join_path(narrow(std::wstring(system, n)), "nvcuda.dll"));
+        }
+        if (variant == "openvino")
+            return profile_.intel_graphics;
+#else
+        if (variant == "cuda")
+            return file_exists("/proc/driver/nvidia/version");
+        if (variant == "openvino")
+            return true;
+#endif
+        return !device_variant(variant);
+    }
+
     std::string training_service::choose_engine()
     {
-        // "auto" and "cpu-avx2" both come down to "cpu" when the engine for AVX2 cannot run.
-        std::vector<std::string> order = engine_variants();
-        if (settings_.accelerator == "cpu")
-            order.assign(1, "cpu");
+        // A chosen engine that cannot run comes down to those of the processor, "cpu-avx2" then "cpu".
+        std::vector<std::string> order = automatic_variants();
+        const std::string& chosen = settings_.accelerator;
+        if (chosen != "auto")
+        {
+            order = processor_variants();
+            if (chosen == "cpu")
+                order.assign(1, "cpu");
+            else if (chosen != "cpu-avx2")
+                order.insert(order.begin(), chosen);
+        }
         for (const std::string& variant : order)
-            if (processor_runs(variant) && file_exists(program(engine_file_name(variant).c_str())) &&
-                    !engine_set_aside(variant))
+            if (processor_runs(variant) && file_exists(engine_path(executable_dir(), variant)) &&
+                    device_present(variant) && !engine_set_aside(variant))
                 return variant;
         return std::string();
     }
@@ -2392,12 +2448,15 @@ namespace
             std::string why;
             if (!processor_runs(variant))
                 why = "processor";
-            else if (!file_exists(program(engine_file_name(variant).c_str())))
+            else if (!file_exists(engine_path(executable_dir(), variant)))
                 why = "missing";
+            else if (!device_present(variant))
+                why = "device";
             else if (engine_set_aside(variant))
             {
                 const std::pair<std::string, double>& aside = engine_refused_.at(variant);
                 why = aside.first;
+                e["set_aside"] = true;
                 // An engine set aside for a while gives the seconds before it is tried again.
                 if (aside.second >= 0)
                     e["retry_seconds"] = static_cast<long long>(std::ceil(std::max(0.0, aside.second - now())));
@@ -2459,28 +2518,56 @@ namespace
         if (worker_.process && !worker_.alive())
         {
             const DWORD exit_code = worker_.exit_code();
+            const bool asked = worker_stop_at_ >= 0;   // the loop asked the worker to stop
             log_error("worker: ended by itself (code " + std::to_string(exit_code) + ")");
             // The reader reads every frame the worker wrote before it ended, its report among them, and ends.
             stop_worker(true);
             /*
                 A worker that ended before its report ran the programs of the installation alone, since it reads
                 the requests after its report: its engine is set aside, until a restart or a change when the
-                processor refused an instruction of the engine for AVX2 (STATUS_ILLEGAL_INSTRUCTION), for ten
-                minutes otherwise. After its report the worker read the data of the sessions, which may have taken
-                it over and can end it so on purpose: a refused instruction then sets the engine for AVX2 aside for
+                processor refused an instruction of an engine compiled for AVX2 (STATUS_ILLEGAL_INSTRUCTION), for
+                ten minutes otherwise. After its report the worker read the data of the sessions, which may have
+                taken it over and can end it so on purpose: a refused instruction then sets such an engine aside for
                 ten minutes, and the end of a worker of the engine "cpu", whose SSE2 every x64 processor runs, counts
                 as a crash, the next worker starting with the same engine.
             */
             const bool reported = engine_reported_;
             std::lock_guard<std::mutex> lock(m_);
-            const bool refused = exit_code == static_cast<DWORD>(0xC000001D) && engine_started_ == "cpu-avx2";
+            const bool refused = exit_code == static_cast<DWORD>(0xC000001D) && !engine_started_.empty() &&
+                engine_started_ != "cpu";
             if (!reported || refused)
             {
                 const std::string why = refused ? "processor" : "start";
                 const bool for_a_while = reported || !refused;
-                set_engine_aside(engine_started_, why, for_a_while);
+                set_engine_aside(engine_started_, why, for_a_while ? 600 : -1);
                 log_error("worker: the engine " + engine_started_ + " is set aside (" + why + (for_a_while ?
                     ", for ten minutes)" : ")"));
+            }
+            /*
+                A device that failed in a request (D17): its memory taken meanwhile by another program, a reset of its
+                driver. Its engine goes aside for ten minutes, for an hour when it failed so again without answering a
+                request in between, never longer: a worker that the data of a session took over can end with that
+                code too, which slows the computation and stops nothing.
+            */
+            else if (exit_code == 4 && device_variant(engine_started_))
+            {
+                const int failures = ++device_failures_[engine_started_];
+                set_engine_aside(engine_started_, "device", failures > 1 ? 3600 : 600);
+                log_error("worker: the device of the engine " + engine_started_ + " failed in a request; the engine is "
+                    "set aside for " + (failures > 1 ? "an hour" : "ten minutes"));
+            }
+            else if (!asked)
+            {
+                /*
+                    Any other end after the report that the loop did not ask, a request out of the protocol or a
+                    failure of the engine (the code 2) or a crash, starts a worker of the same engine again: after 5 s,
+                    twice as long at each such end that follows without an answer in between, five minutes at most, so
+                    that a worker that ends at once does not receive its session again every 500 ms.
+                */
+                worker_endings_ = std::min(worker_endings_ + 1, 7);
+                const double wait = std::min(300.0, 5.0 * (1 << (worker_endings_ - 1)));
+                worker_restart_at_ = now() + wait;
+                log_error("worker: the next one starts in " + std::to_string(static_cast<int>(wait)) + " s");
             }
         }
         else if (worker_.process && worker_out_of_protocol_.exchange(false))
@@ -2488,19 +2575,24 @@ namespace
             log_error("worker: reported no engine, or a second one, and is ended");
             stop_worker(true);
         }
-        // A worker whose engine is no longer the one the accelerator asks leaves its place.
-        if (engine_change_.exchange(false) && worker_.process && worker_stop_at_ < 0)
+        // A worker whose engine is no longer the one the accelerator asks leaves its place, and the next worker starts
+        // without the wait of the ends before.
+        if (engine_change_.exchange(false))
         {
-            std::string next;
+            worker_restart_at_ = -1;
+            if (worker_.process && worker_stop_at_ < 0)
             {
-                std::lock_guard<std::mutex> lock(m_);
-                next = choose_engine();
-            }
-            if (next != engine_started_)
-            {
-                log_info("worker: the accelerator asks the engine " + (next.empty() ? std::string("none") : next) +
-                    ", the worker of the engine " + engine_started_ + " ends");
-                stop_worker(false);
+                std::string next;
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    next = choose_engine();
+                }
+                if (next != engine_started_)
+                {
+                    log_info("worker: the accelerator asks the engine " + (next.empty() ? std::string("none") : next) +
+                        ", the worker of the engine " + engine_started_ + " ends");
+                    stop_worker(false);
+                }
             }
         }
         else if (worker_.process && worker_stop_at_ < 0 && now() - worker_heard_at_.load() > 60)
@@ -2517,6 +2609,8 @@ namespace
                 stop_worker(false);
                 return;
             }
+            if (!worker_.process && now() < worker_restart_at_)
+                return;
             if (!worker_.process && !start_worker(error))
             {
                 // The same reason is told once, at each start that fails, for a worker the loop tries every 500 ms.
@@ -2526,16 +2620,23 @@ namespace
                 return;
             }
             start_problem_.clear();
+            // A worker that computes on a device keeps the share of the card that its cap gives it, by the same pauses.
+            double intensity = d.intensity;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (device_variant(engine_started_))
+                    intensity = std::min(intensity, std::max(0.05, d.gpu_cap_percent / 100.0));
+            }
             // The intensity goes with run, again when it moves by a twentieth.
-            if (worker_channel_ && (worker_paused_ || std::abs(d.intensity - worker_intensity_) >= 0.05))
+            if (worker_channel_ && (worker_paused_ || std::abs(intensity - worker_intensity_) >= 0.05))
             {
                 json m = json::object();
                 m["type"] = "run";
-                m["intensity"] = d.intensity;
+                m["intensity"] = intensity;
                 const bool sent = send_control(m);
                 worker_paused_ = !sent;
                 if (sent)
-                    worker_intensity_ = d.intensity;
+                    worker_intensity_ = intensity;
             }
         }
         else if (student_active_ && (d.keep_worker || (d.compute && !cap_ok_)))
@@ -5086,11 +5187,13 @@ namespace
             // engines left during this run of the service are tried again.
             strict_object o(request, "request", 2);
             o.choice("type", {"accelerator"});
-            const std::string value = o.choice("value", {"auto", "cpu", "cpu-avx2"});
+            const std::string value = o.choice("value", {"auto", "cpu", "cpu-avx2", "cuda", "openvino"});
             o.done();
             std::lock_guard<std::mutex> lock(m_);
             settings_.accelerator = value;
             engine_refused_.clear();
+            device_failures_.clear();
+            worker_endings_ = 0;
             engine_change_ = true;
             reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
         }

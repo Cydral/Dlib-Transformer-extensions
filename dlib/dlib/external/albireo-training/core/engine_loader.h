@@ -15,9 +15,30 @@ namespace training
     const std::vector<std::string>& engine_variants();
     /*!
         ensures
-            - returns the variants of the engines of the worker (engine_api.h), from the most capable to the one
-              every x64 processor runs: "cpu-avx2", for AVX2, FMA and F16C with POPCNT, BMI1, BMI2, LZCNT and
-              MOVBE, then "cpu", for SSE2.
+            - returns the variants of the engines of the worker (engine_api.h): "cuda", for a graphics processor of
+              NVIDIA, "openvino", for the NPU or the graphics processor of Intel, "cpu-avx2", for AVX2, FMA and
+              F16C with POPCNT, BMI1, BMI2, LZCNT and MOVBE, then "cpu", for SSE2, which every x64 processor runs.
+    !*/
+
+    const std::vector<std::string>& automatic_variants();
+    /*!
+        ensures
+            - returns the variants that the accelerator "auto" tries, in their order: "cuda", "cpu-avx2", "cpu".
+              The engine "openvino" runs when the accelerator asks it: the time its devices save on the operations
+              of a training depends on the computer.
+    !*/
+
+    const std::vector<std::string>& processor_variants();
+    /*!
+        ensures
+            - returns the engines that compute on the processor alone, from the most capable: "cpu-avx2", "cpu".
+    !*/
+
+    bool device_variant(const std::string& variant);
+    /*!
+        ensures
+            - returns whether variant computes on a device besides the processor ("cuda", "openvino"): such an
+              engine lies in a folder of its own with the runtime of its device, engines/<variant>.
     !*/
 
     bool processor_runs(const std::string& variant);
@@ -27,15 +48,21 @@ namespace training
               system saves their registers (dlib::get_cpu_features(), which the environment variable
               DLIB_DISABLE_CPU_FEATURES narrows: "avx2" there leaves "cpu" alone). "cpu-avx2" asks for AVX2, FMA
               and F16C, and for POPCNT, BMI1, BMI2, LZCNT and MOVBE as well, which Visual Studio or clang-cl may
-              emit with /arch:AVX2.
+              emit with /arch:AVX2; "cuda" and "openvino", compiled for the same processors, ask the same.
     !*/
 
     std::string engine_file_name(const std::string& variant);
     /*!
         ensures
-            - returns the name of the file of the engine variant beside the programs:
-              "albireo-training-engine-cpu-avx2.dll" under Windows, "libalbireo-training-engine-cpu-avx2.so"
-              elsewhere.
+            - returns the name of the file of the engine variant: "albireo-training-engine-cpu-avx2.dll" under
+              Windows, "libalbireo-training-engine-cpu-avx2.so" elsewhere.
+    !*/
+
+    std::string engine_path(const std::string& folder, const std::string& variant);
+    /*!
+        ensures
+            - returns the path of the engine variant in the folder of the programs folder: the file beside the
+              programs for a processor engine, in engines/<variant> for a device engine (device_variant()).
     !*/
 
     std::string engine_build();
@@ -65,11 +92,14 @@ namespace training
 
         /*!
             ensures
-                - Loads the engine variant of folder and returns true; otherwise returns false with code and
-                  error: "variant" (not one of engine_variants()), "processor" (the processor does not run its
-                  instructions), "missing" (no file), "build" (an engine of another build), "load" (the system
+                - Loads the engine variant of folder (engine_path()) and returns true; otherwise returns false with
+                  code and error: "variant" (not one of engine_variants()), "processor" (the processor does not run
+                  its instructions), "missing" (no file), "build" (an engine of another build), "load" (the system
                   could not map or load the library, which may pass) or "interface" (not an engine of this
                   interface, or of another variant).
+                - Under Windows the libraries that a device engine and the runtime of its device load by their
+                  name, the parts of cuDNN and the plugins of OpenVINO among them, come from the folder of the
+                  engine and from System32 alone; the parts of cuDNN of that folder are loaded with the engine.
         !*/
         bool load(const std::string& folder, const std::string& variant, std::string& code, std::string& error);
 
@@ -83,6 +113,7 @@ namespace training
         */
         int (ALBIREO_TRAINING_ENGINE_CALL* api_version)(void) = nullptr;
         const char* (ALBIREO_TRAINING_ENGINE_CALL* engine_variant)(void) = nullptr;
+        int (ALBIREO_TRAINING_ENGINE_CALL* open_device)(void) = nullptr;
         const char* (ALBIREO_TRAINING_ENGINE_CALL* build)(void) = nullptr;
         albireo_training_engine* (ALBIREO_TRAINING_ENGINE_CALL* create)(void) = nullptr;
         void (ALBIREO_TRAINING_ENGINE_CALL* destroy)(albireo_training_engine*) = nullptr;

@@ -2,6 +2,7 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "updater.h"
 
+#include <chrono>
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
 #include "../../albireo/host/http_fetch.h"
@@ -35,8 +36,11 @@ namespace training
             return training_feed_public_key_pem[0] != 0;
         }
 
-        // The installers the component takes: an update is never larger.
-        const uint64_t max_installer_bytes = 512u << 20;
+        /*
+            The installers the component takes: an executable of Windows holds less than 4 GiB, and an installer that
+            carries the runtimes of the devices weighs a gigabyte (D17). make_feed.py refuses a larger one.
+        */
+        const uint64_t max_installer_bytes = (uint64_t(4) << 30) - 1;
 
 #if defined(_WIN32)
         unsigned long long creation_time(HANDLE process)
@@ -66,6 +70,8 @@ namespace training
         : url_(distribution_url), dir_(updates_dir), newest_path_(newest_path),
           albireo_version_(std::move(albireo_version))
     {
+        // A download that a stop or a crash cut leaves its file, which no download is writing now.
+        remove_tree(dir_ + ".download");
         std::string text;
         const json staged = read_file(join_path(dir_, "staged.json"), text, 4096) ? json::parse_or_null(text) : json();
         const std::string version = staged["version"].as_string();
@@ -162,6 +168,7 @@ namespace training
         cancel();
         std::lock_guard<std::mutex> stage(stage_m_);
         drop_staged();
+        remove_tree(dir_ + ".download");
         remove_file(newest_path_);
         std::lock_guard<std::mutex> lock(m_);
         newest_version_.clear();
@@ -353,11 +360,51 @@ namespace training
             return set_state("error", "the connection is metered: the installer of version " + e.version +
                 " downloads once it is not", "metered");
         set_state("downloading");
-        std::string installer;
         answer = http_answer();
-        if (cancelled_ || !http_get(url_ + "/" + e.file, installer, error, static_cast<size_t>(e.size) + 1, 20,
-                1800, &answer) || installer.size() != e.size || sha256_hex(installer) != e.sha256)
+        /*
+            The installer goes to a file as it arrives, in a folder beside the updates folder, which keeps the version
+            it stages until the new one is whole, its size bounded by the feed and its hash computed on the way: an
+            installer that carries the runtimes of the devices weighs a gigabyte, which never lies whole in memory.
+            A download takes half an hour, and as long again for each 128 KiB a second its size asks.
+        */
+        const std::string downloads = dir_ + ".download";
+        const std::string partial = join_path(downloads, "installer.partial");
+        remove_tree(downloads);
+#if defined(_WIN32)
+        // The volume of the data folder keeps a gigabyte free besides the installer, for the other programs.
+        ULARGE_INTEGER available = {};
+        if (GetDiskFreeSpaceExW(widen(parent_path(dir_)).c_str(), &available, nullptr, nullptr) &&
+                available.QuadPart < e.size + (1ull << 30))
+            return set_state("error", "the volume of the data folder lacks room for the installer of version " +
+                e.version, "write");
+#endif
+        new_file out;
+        if (!make_dirs(downloads) || !out.create(partial))
         {
+            remove_tree(downloads);
+            return set_state("error", "the update cannot be written in the updates folder", "write");
+        }
+        sha256_stream digest;
+        uint64_t received = 0;
+        bool written = true;
+        const auto allowed = std::chrono::seconds(1800 + static_cast<long long>(e.size / (128u << 10)));
+        const auto started = std::chrono::steady_clock::now();
+        const auto receive = [&](const char* data, size_t n) {
+            if (cancelled_ || n > e.size - received || std::chrono::steady_clock::now() - started > allowed)
+                return false;
+            digest.update(data, n);
+            received += n;
+            written = out.write(data, n);
+            return written;
+        };
+        const bool fetched = !cancelled_ && http_get_range(url_ + "/" + e.file, 0, -1, receive, error, nullptr,
+            &answer);
+        const bool closed = out.close();
+        if (!fetched || !written || !closed || received != e.size || digest.hex() != e.sha256)
+        {
+            remove_tree(downloads);
+            if (!written || !closed)
+                return set_state("error", "the update cannot be written in the updates folder", "write");
             // The feed may come online before the installer it names, while a publication copies them.
             if (!cancelled_ && answer.status == 404 && !answer.redirected)
                 return set_state("error", "the installer of version " + e.version + " is not online yet",
@@ -369,7 +416,9 @@ namespace training
         drop_staged();
         json named = json::object();
         named["version"] = e.version;
-        if (!make_dirs(dir_) || !write_file_atomic(path, installer) || !installer_matches(path, e) ||
+        const bool moved = make_dirs(dir_) && rename_file(partial, path);
+        remove_tree(downloads);
+        if (!moved || !installer_matches(path, e) ||
                 !write_file_atomic(join_path(dir_, "feed-" + e.version + ".json"), body) ||
                 !write_file_atomic(join_path(dir_, "feed-" + e.version + ".json.sig"), signature) ||
                 !write_staged(named))

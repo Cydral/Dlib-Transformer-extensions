@@ -48,6 +48,8 @@ namespace training
         j["battery"] = battery;
         j["card_memory_gib"] = card_memory_gib;
         j["volume_gib"] = volume_gib;
+        j["nvidia"] = nvidia;
+        j["intel_graphics"] = intel_graphics;
         return j;
     }
 

@@ -73,15 +73,32 @@ namespace training
 
     const std::vector<std::string>& engine_variants()
     {
+        static const std::vector<std::string> variants = {"cuda", "openvino", "cpu-avx2", "cpu"};
+        return variants;
+    }
+
+    const std::vector<std::string>& automatic_variants()
+    {
+        static const std::vector<std::string> variants = {"cuda", "cpu-avx2", "cpu"};
+        return variants;
+    }
+
+    const std::vector<std::string>& processor_variants()
+    {
         static const std::vector<std::string> variants = {"cpu-avx2", "cpu"};
         return variants;
+    }
+
+    bool device_variant(const std::string& variant)
+    {
+        return variant == "cuda" || variant == "openvino";
     }
 
     bool processor_runs(const std::string& variant)
     {
         if (variant == "cpu")
             return true;
-        if (variant == "cpu-avx2")
+        if (variant == "cpu-avx2" || device_variant(variant))
         {
             // POPCNT, BMI1, BMI2, LZCNT and MOVBE go with AVX2: Visual Studio or clang-cl may emit them with
             // /arch:AVX2.
@@ -98,6 +115,13 @@ namespace training
 #else
         return "libalbireo-training-engine-" + variant + ".so";
 #endif
+    }
+
+    std::string engine_path(const std::string& folder, const std::string& variant)
+    {
+        if (!device_variant(variant))
+            return join_path(folder, engine_file_name(variant));
+        return join_path(join_path(join_path(folder, "engines"), variant), engine_file_name(variant));
     }
 
     std::string engine_build()
@@ -130,11 +154,11 @@ namespace training
             error = "the processor does not run the instructions of the engine " + variant;
             return false;
         }
-        const std::string path = join_path(folder, engine_file_name(variant));
+        const std::string path = engine_path(folder, variant);
         if (!file_exists(path))
         {
             code = "missing";
-            error = "no engine " + variant + " beside the worker";
+            error = "no engine " + variant + " in the folder of the worker";
             return false;
         }
 #if defined(_WIN32)
@@ -161,6 +185,35 @@ namespace training
             error = "the library " + engine_file_name(variant) + " is the engine of another variant";
             return false;
         }
+        if (device_variant(variant))
+        {
+            /*
+                The runtime of a device loads more libraries by their name, the parts of cuDNN and the plugins of
+                OpenVINO with what they import: the folder of the engine joins System32 for the whole process, and
+                the parts of cuDNN of that folder are loaded by their full paths first, so that their names lead to
+                these copies.
+            */
+            const std::wstring dir = widen(join_path(join_path(folder, "engines"), variant));
+            if (!AddDllDirectory(dir.c_str()) ||
+                    !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS))
+            {
+                code = "load";
+                error = "Windows refused the folder of the engine " + variant + " (error " +
+                    std::to_string(GetLastError()) + ")";
+                return false;
+            }
+            if (variant == "cuda")
+            {
+                WIN32_FIND_DATAW f;
+                const HANDLE h = FindFirstFileW((dir + L"\\cudnn_*64_*.dll").c_str(), &f);
+                for (BOOL more = h != INVALID_HANDLE_VALUE; more; more = FindNextFileW(h, &f))
+                    if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                        LoadLibraryExW((dir + L"\\" + f.cFileName).c_str(), nullptr,
+                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (h != INVALID_HANDLE_VALUE)
+                    FindClose(h);
+            }
+        }
         void* m = LoadLibraryExW(wide.c_str(), nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!m)
@@ -181,6 +234,7 @@ namespace training
 #endif
         const bool complete = resolve(m, "albireo_training_engine_api_version", api_version) &&
             resolve(m, "albireo_training_engine_variant", engine_variant) &&
+            resolve(m, "albireo_training_engine_open_device", open_device) &&
             resolve(m, "albireo_training_engine_build", build) &&
             resolve(m, "albireo_training_engine_create", create) &&
             resolve(m, "albireo_training_engine_destroy", destroy) &&
@@ -192,6 +246,7 @@ namespace training
         const auto refuse = [this, &code, &error](const std::string& c, const std::string& why) {
             api_version = nullptr;
             engine_variant = nullptr;
+            open_device = nullptr;
             build = nullptr;
             create = nullptr;
             destroy = nullptr;

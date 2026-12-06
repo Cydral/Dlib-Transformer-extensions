@@ -10,6 +10,7 @@
 #include <sstream>
 #include <utility>
 
+#include <dlib/cuda/cuda_errors.h>
 #include <dlib/general_hash/murmur_hash3.h>
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
@@ -827,6 +828,11 @@ namespace training
                 s->model = low_rank ? make_adapter_trainable(s->base_path, adapters, s->documents, o, s->examples)
                                     : make_trainable(architecture_id, s->documents, o, s->examples);
             }
+            catch (const dlib::cuda_error&)
+            {
+                // A device that fails is the engine's to report (engine_api.h), not an answer of the request.
+                throw;
+            }
             catch (const std::exception& e)
             {
                 return failed(e.what());
@@ -900,6 +906,10 @@ namespace training
             {
                 s->model->select_blocks(trained);
             }
+            catch (const dlib::cuda_error&)
+            {
+                throw;
+            }
             catch (const std::exception& e)
             {
                 return failed(e.what());
@@ -915,6 +925,10 @@ namespace training
                     loss = s->model->train_step(with_squares && k % every == 0 ? &squares : nullptr);
                     ++steps_;
                 }
+            }
+            catch (const dlib::cuda_error&)
+            {
+                throw;
             }
             catch (const std::exception& e)
             {
@@ -941,6 +955,10 @@ namespace training
             try
             {
                 loss = s->model->evaluation_loss();
+            }
+            catch (const dlib::cuda_error&)
+            {
+                throw;
             }
             catch (const std::exception& e)
             {

@@ -127,10 +127,8 @@ namespace training
 
     bool installer_matches(const std::string& path, const feed_entry& e)
     {
-        std::string data;
-        if (!read_file(path, data, e.size + 1) || data.size() != e.size)
-            return false;
-        return sha256_hex(data) == e.sha256;
+        // Read in pieces: an installer that carries the runtimes of the devices weighs a gigabyte.
+        return file_exists(path) && file_size(path) == e.size && sha256_file(path) == e.sha256;
     }
 }
 }

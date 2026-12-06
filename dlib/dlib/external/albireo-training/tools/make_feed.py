@@ -43,6 +43,8 @@ LANGUAGES = ("en", "fr", "de", "it", "es")
 # The bounds of the reader of the feed in the component (core/feed.cpp).
 NOTE_BYTES = 4096
 FEED_BYTES = 1 << 16
+# The installers the services take (max_installer_bytes of host/updater.cpp): an executable of Windows holds less.
+INSTALLER_BYTES = (4 << 30) - 1
 VALID_DAYS = 365
 
 
@@ -217,12 +219,16 @@ def make_feed(version, installer, notes, size=None, sha256=None, valid_days=VALI
     check_notes(notes)
     min_albireo, integration = requirements()
     now = int(time.time() if now is None else now)
+    if size is None:
+        size = os.path.getsize(installer)
+    if not 1 <= size <= INSTALLER_BYTES:
+        raise ValueError("the installer weighs %d bytes, beyond the %d the services take" % (size, INSTALLER_BYTES))
     stable = {
         "version": version,
         "date": date.fromtimestamp(now).isoformat(),
         "installer": {
             "file": "albireo-training-setup-%s.exe" % version,
-            "size": size if size is not None else os.path.getsize(installer),
+            "size": size,
             "sha256": sha256 or sha256_of(installer),
         },
         "min_albireo": min_albireo,

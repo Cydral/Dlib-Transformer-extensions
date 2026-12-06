@@ -124,13 +124,16 @@ namespace training
                 What the settings of the activity of a computer take from it by default (D16): its logical
                 processors, its physical memory, whether it runs on a battery (a laptop), the memory of its own of
                 its largest graphics card, 0 without a card, and the size of the volume of its data. A value below 0
-                is unknown.
+                is unknown. Whether it holds a graphics processor of NVIDIA and one of Intel, which the device
+                engines need (D17).
         !*/
         int logical_processors = -1;
         double memory_gib = -1;
         bool battery = false;
         double card_memory_gib = -1;
         double volume_gib = -1;
+        bool nvidia = false;
+        bool intel_graphics = false;
 
         json to_json() const;
     };

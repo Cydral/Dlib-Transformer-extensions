@@ -307,7 +307,8 @@ namespace
         bool ended_ = false;
     };
 
-    // Whether the programs travel in this copy, without reading the dozen megabytes they take.
+    // Whether the programs travel in this copy, without reading them: with the runtimes of the devices they weigh a
+    // gigabyte.
     bool has_payload()
     {
         return FindResourceW(nullptr, L"PAYLOAD", MAKEINTRESOURCEW(10)) != nullptr;
@@ -320,6 +321,41 @@ namespace
         HGLOBAL g = LoadResource(nullptr, r);
         const void* p = g ? LockResource(g) : nullptr;
         return p ? std::string(static_cast<const char*>(p), SizeofResource(nullptr, r)) : std::string();
+    }
+
+    /*
+        The archive of the programs of this copy, read once from its resource and kept, the reader taking that copy
+        (D17): the runtimes of the devices weigh a gigabyte, held once in memory. The limits take a library of 2 GiB
+        and 8 GiB in all, the runtime of CUDA holding libraries of several hundred megabytes. Null when the copy holds
+        no programs or the archive cannot be read, error then saying why.
+    */
+    const dlib::zip_archive_reader* payload_reader(std::string& error)
+    {
+        static std::string why;
+        static const std::unique_ptr<dlib::zip_archive_reader> reader = []() {
+            std::unique_ptr<dlib::zip_archive_reader> r;
+            std::string zip = payload();
+            if (zip.empty())
+            {
+                why = "the installer holds no programs";
+                return r;
+            }
+            dlib::zip_limits limits;
+            limits.max_entry_size = 2048ull << 20;
+            limits.max_total_size = 8192ull << 20;
+            try
+            {
+                r.reset(new dlib::zip_archive_reader(std::move(zip), limits));
+            }
+            catch (const std::exception& ex)
+            {
+                why = std::string("the payload cannot be read: ") + ex.what();
+            }
+            return r;
+        }();
+        if (!reader)
+            error = why;
+        return reader.get();
     }
 
     // Defined with the texts of the wizard and with the rules of the folders, which come further on.
@@ -1297,18 +1333,13 @@ namespace
     }
 
     // The bytes the programs of the payload take once written.
-    unsigned long long payload_size(const std::string& zip)
+    unsigned long long payload_size()
     {
+        std::string error;
+        const dlib::zip_archive_reader* reader = payload_reader(error);
+        if (!reader) return 0;
         unsigned long long total = 0;
-        try
-        {
-            dlib::zip_archive_reader reader(zip);
-            for (const auto& e : reader.entries()) total += e.uncompressed_size;
-        }
-        catch (const std::exception&)
-        {
-            return 0;
-        }
+        for (const auto& e : reader->entries()) total += e.uncompressed_size;
         return total;
     }
 
@@ -1317,6 +1348,9 @@ namespace
     const char* const component_programs[] = {"albireo-training-service.exe", "albireo-training-worker.exe",
         "albireo-training-engine-cpu.dll", "albireo-training-engine-cpu-avx2.dll", "albireo-training-collector.exe",
         "albireo-training.exe"};
+    // The engines of the devices, which the payload carries when its build took them (D17): of this version as well.
+    const char* const device_engines[] = {"engines/cuda/albireo-training-engine-cuda.dll",
+        "engines/openvino/albireo-training-engine-openvino.dll"};
     // What the window needs beside the icon: the loader of WebView2 and its page.
     const char* const window_members[] = {"webview2loader.dll", "web/index.html", "web/js/app.js",
         "web/js/icons.js", "web/js/backdrop.js", "web/css/app.css", "web/img/mark.svg"};
@@ -1325,14 +1359,18 @@ namespace
         What makes the payload unfit, weighed before anything stops or changes: a member whose name is not one of a
         payload (common/payload.h), two members that Windows would write to one file, a file the installer writes
         itself, one of the four programs or of the two engines of the worker, the loader of WebView2 or a file of the
-        page of the window missing, or a program of the component that carries another version than this installer.
+        page of the window missing, or a program or an engine of the component that carries another version than
+        this installer.
         Empty when the payload can be copied.
     */
-    std::string payload_problem(const std::string& zip)
+    std::string payload_problem()
     {
+        std::string error;
+        const dlib::zip_archive_reader* archive = payload_reader(error);
+        if (!archive) return error;
+        const dlib::zip_archive_reader& reader = *archive;
         try
         {
-            dlib::zip_archive_reader reader(zip);
             std::vector<std::string> names;
             for (const auto& e : reader.entries())
             {
@@ -1349,9 +1387,13 @@ namespace
                 if (lower == "albireo-training-setup.exe" || lower == "training-files.json")
                     return "member the installer writes itself: " + e.name;
                 names.push_back(lower);
+                bool versioned = false;
                 for (const char* program : component_programs)
+                    versioned = versioned || _stricmp(name.c_str(), program) == 0;
+                for (const char* engine : device_engines)
+                    versioned = versioned || _stricmp(name.c_str(), engine) == 0;
+                if (versioned)
                 {
-                    if (_stricmp(name.c_str(), program) != 0) continue;
                     const std::string version = pe_file_version(reader.read(e.name));
                     if (compare_versions(version, ALBIREO_TRAINING_VERSION) != 0)
                         return e.name + " carries the version " + (version.empty() ? "none" : version) +
@@ -1377,16 +1419,10 @@ namespace
     {
         static const size_t longest = []() {
             size_t n = 0;
-            try
-            {
-                const std::string zip = payload();
-                if (zip.empty()) return n;
-                dlib::zip_archive_reader reader(zip);
-                for (const auto& e : reader.entries()) n = std::max(n, e.name.size());
-            }
-            catch (const std::exception&)
-            {
-            }
+            std::string error;
+            const dlib::zip_archive_reader* reader = payload_reader(error);
+            if (reader)
+                for (const auto& e : reader->entries()) n = std::max(n, e.name.size());
             return n;
         }();
         return longest;
@@ -2179,13 +2215,12 @@ namespace
 
     int install(const options& chosen)
     {
-        const std::string zip = payload();
-        if (zip.empty())
+        if (!has_payload())
         {
             say("the installer holds no programs", true);
             return 1;
         }
-        const std::string unfit = payload_problem(zip);
+        const std::string unfit = payload_problem();
         if (!unfit.empty())
         {
             say("installation: " + unfit, true);
@@ -2225,7 +2260,7 @@ namespace
             return 1;
         }
         // The new files stay beside those they replace until the service answers: room for both, and a margin.
-        const unsigned long long needed = payload_size(zip) + (64ull << 20);
+        const unsigned long long needed = payload_size() + (64ull << 20);
         const unsigned long long available = free_space(dir);
         if (available < needed)
         {
@@ -2388,7 +2423,11 @@ namespace
         step(100, tr("step_copy"));
         try
         {
-            dlib::zip_archive_reader reader(zip);
+            std::string unreadable;
+            const dlib::zip_archive_reader* archive = payload_reader(unreadable);
+            if (!archive)
+                throw std::runtime_error(unreadable);
+            const dlib::zip_archive_reader& reader = *archive;
             const size_t count = reader.entries().size();
             size_t done = 0;
             for (const auto& e : reader.entries())
@@ -2600,7 +2639,7 @@ namespace
                 static_cast<DWORD>((d.size() + 1) * sizeof(wchar_t)));
             RegCloseKey(key);
         }
-        register_uninstall(dir, payload_size(zip));
+        register_uninstall(dir, payload_size());
         // The computation left to the choice of the installation; without it the component stays idle.
         if (chosen.take_part)
         {
@@ -3490,7 +3529,7 @@ namespace
             wz.update = true;
             wz.newer = compare_versions(wz.installed, ALBIREO_TRAINING_VERSION) > 0;
         }
-        wz.required = payload_size(payload());
+        wz.required = payload_size();
         WNDCLASSEXW wc = {sizeof(wc)};
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = wizard_proc;

@@ -899,17 +899,12 @@ namespace
     }
 
     /*
-        The engine for AVX2 computes what the engine for every processor computes, its products in another order: the
-        held-out loss of one state within the rounding of single precision, and a training that brings it down alike,
-        within 5 %, two trainings of one engine already differing from one run to the next by the order of their sums.
+        Two engines compute alike, their products in another order: the held-out loss of one state within the rounding
+        of single precision, and a training that brings it down alike, within 5 %, two trainings of one engine already
+        differing from one run to the next by the order of their sums.
     */
-    void engines_agree(const std::string& program)
+    void compare_engines(const std::string& program, const char* first, const char* second)
     {
-        if (!processor_runs("cpu-avx2"))
-        {
-            std::printf("     the processor lacks the instructions of the engine for AVX2, which is not compared\n");
-            return;
-        }
         const std::string text = repeated(
             "Shall I compare thee to a summer's day? Thou art more lovely and more temperate. ", 30);
         training_options o;
@@ -917,7 +912,7 @@ namespace
         auto local = make_trainable("cygnus-test", std::vector<std::vector<int>>(1, bytes_of(text)), o);
         std::vector<float> state;
         local->get_parameters(state);
-        const char* const variants[2] = {"cpu", "cpu-avx2"};
+        const char* const variants[2] = {first, second};
         double held[2] = {0, 0}, trained[2] = {0, 0};
         for (int k = 0; k < 2; ++k)
         {
@@ -933,12 +928,100 @@ namespace
             remote.train_steps(20, 20, nullptr);
             trained[k] = remote.evaluation_loss();
         }
-        std::printf("     held-out loss %.7f with cpu, %.7f with cpu-avx2; after 20 steps %.5f and %.5f\n", held[0],
-            held[1], trained[0], trained[1]);
+        std::printf("     held-out loss %.7f with %s, %.7f with %s; after 20 steps %.5f and %.5f\n", held[0], first,
+            held[1], second, trained[0], trained[1]);
+        const std::string both = std::string(first) + " and " + second;
         check(std::abs(held[0] - held[1]) <= 1e-4 * std::max(1.0, std::abs(held[0])),
-            "both engines give the held-out loss of a state within the rounding of their products");
+            both + " give the held-out loss of a state within the rounding of their products");
         check(trained[0] < 0.7 * held[0] && trained[1] < 0.7 * held[1] &&
-            std::abs(trained[0] - trained[1]) <= 0.05 * std::abs(trained[0]), "both engines train alike");
+            std::abs(trained[0] - trained[1]) <= 0.05 * std::abs(trained[0]), both + " train alike");
+    }
+
+    // The engine for AVX2 computes what the engine for every processor computes.
+    void engines_agree(const std::string& program)
+    {
+        if (!processor_runs("cpu-avx2"))
+        {
+            std::printf("     the processor lacks the instructions of the engine for AVX2, which is not compared\n");
+            return;
+        }
+        compare_engines(program, "cpu", "cpu-avx2");
+    }
+
+    /*
+        The engines of the devices (D17), when the build brought them beside the worker (engines/<variant>): without
+        its library the engine is missing; with it, a device the worker cannot use is refused before any session,
+        the worker ending with the code 3, and the engine openvino on the plugin of OpenVINO for the processor
+        (DLIB_NPU_DEVICE=CPU), which plays its device here, computes what the engine for AVX2 computes.
+    */
+    void device_engines(const std::string& program)
+    {
+        const std::string folder = parent_path(program);
+        if (!file_exists(engine_path(folder, "cuda")))
+        {
+            // The processor comes first: without the instructions of cpu-avx2 the engine cuda is refused for them.
+            const std::string expected = processor_runs("cuda") ? "error:missing" : "error:processor";
+            worker_process w(program, nullptr, "cuda");
+            check(w.engine() == expected && w.wait() == 3, "without its library, or without the instructions it "
+                "needs, the engine cuda is refused (" + expected + ")");
+        }
+        if (!file_exists(engine_path(folder, "openvino")) || !processor_runs("openvino"))
+        {
+            std::printf("     no engine openvino beside the worker, or a processor without AVX2: its device is not "
+                "compared\n");
+            return;
+        }
+        setenv("DLIB_NPU", "0", 1);
+        {
+            worker_process w(program, nullptr, "openvino");
+            const std::string e = w.engine();
+            check(e == "error:device" && w.wait() == 3, "an engine openvino without a device it may use is refused "
+                "before any session, and the worker ends with the code 3 (" + e + ")");
+        }
+        unsetenv("DLIB_NPU");
+        setenv("DLIB_NPU_DEVICE", "CPU", 1);
+        compare_engines(program, "cpu-avx2", "openvino");
+        unsetenv("DLIB_NPU_DEVICE");
+    }
+
+    /*
+        A device that fails in a request ends the worker at once with the code 4, the request left unanswered, which
+        the service reads to set the engine aside: the engine of the tests (stub_engine.cpp), under the name of the
+        engine openvino in a copy of the worker, fails every request so.
+    */
+    void device_failure(const std::string& program, const std::string& scratch)
+    {
+        if (!processor_runs("openvino"))
+        {
+            std::printf("     a processor without AVX2: the failure of a device is not played\n");
+            return;
+        }
+        const std::string folder = join_path(scratch, "device-failure");
+        const std::string engines = join_path(join_path(folder, "engines"), "openvino");
+        remove_tree(folder);
+        make_dirs(engines);
+        const std::string copy = join_path(folder, "albireo-training-worker");
+        const bool copied = copy_file(program, copy) && ::chmod(copy.c_str(), 0755) == 0 &&
+            copy_file(TRAINING_STUB_ENGINE, engine_path(folder, "openvino"));
+        check(copied, "the worker and the engine of the tests are copied into a folder of the test");
+        {
+            worker_process w(copy, nullptr, "openvino");
+            check(w.engine() == "openvino", "the worker loads the engine of the tests under the name of openvino");
+            w.command("run");
+            json request = json::object();
+            request["type"] = "unload";
+            request["id"] = 1;
+            const auto started = std::chrono::steady_clock::now();
+            w.send(std::vector<std::string>(1, request.dump()));
+            // The pipe of the commands stays open, as the service holds it: the worker must end by itself.
+            const int code = w.wait_end(10);
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            if (code == -2)
+                w.kill_now();
+            check(code == 4, "a device that fails in a request ends the worker at once with the code 4 (code " +
+                std::to_string(code) + " after " + std::to_string(seconds) + " s)");
+        }
+        remove_tree(folder);
     }
 }
 
@@ -956,6 +1039,8 @@ int main(int argc, char** argv)
         test_support::worker_engine() = "cpu";
         engines(program, scratch);
         engines_agree(program);
+        device_engines(program);
+        device_failure(program, scratch);
         one_worker(program);
         tokenizer_of_a_session(program);
         session(program);

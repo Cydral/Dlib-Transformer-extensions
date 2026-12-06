@@ -31,6 +31,36 @@ if (NOT CMAKE_MATCH_1 STREQUAL PROJECT_VERSION)
 endif()
 
 option(ALBIREO_TRAINING_TESTS "Build the test programs" ON)
+# The engines of the devices (D17) are built in trees of their own, dlib being configured for one device per tree:
+#    cmake -S <component> -B build-training-cuda -DALBIREO_TRAINING_ENGINE_CUDA=ON
+#       -DALBIREO_TRAINING_PROGRAMS_TREE=<tree of the programs>
+#    cmake -S <component> -B build-training-ov -DALBIREO_TRAINING_ENGINE_OPENVINO=ON -DOpenVINO_DIR=<cmake folder>
+#       -DALBIREO_TRAINING_PROGRAMS_TREE=<tree of the programs>
+# Such a tree builds its engine alone (cmake/device_engine.cmake), of the build of the tree of the programs, whose
+# configuration it reads, in bin/engines/<variant> with the runtime of its device; the tree of the programs takes the
+# engines of the trees ALBIREO_TRAINING_DEVICE_TREES lists beside its programs and into its installer.
+option(ALBIREO_TRAINING_ENGINE_CUDA "Build the engine of the graphics processors of NVIDIA alone (CUDA)" OFF)
+option(ALBIREO_TRAINING_ENGINE_OPENVINO "Build the engine of the NPU and graphics processors of Intel alone (OpenVINO)"
+   OFF)
+set(ALBIREO_TRAINING_PROGRAMS_TREE "" CACHE PATH "The build tree of the programs, whose build a device engine takes")
+set(ALBIREO_TRAINING_DEVICE_TREES "" CACHE STRING
+   "The build trees of the device engines, whose engines join the programs and the installer")
+set(TRAINING_DEVICE_TREE OFF)
+if (ALBIREO_TRAINING_ENGINE_CUDA AND ALBIREO_TRAINING_ENGINE_OPENVINO)
+   message(FATAL_ERROR "The engines cuda and openvino need two build trees: dlib is configured for one device.")
+endif()
+if (ALBIREO_TRAINING_ENGINE_CUDA OR ALBIREO_TRAINING_ENGINE_OPENVINO)
+   set(TRAINING_DEVICE_TREE ON)
+   if (NOT EXISTS "${ALBIREO_TRAINING_PROGRAMS_TREE}/generated/training-build.cmake")
+      message(FATAL_ERROR "A tree of a device engine builds the engine of the build of the programs: configure the "
+         "tree of the programs first, then name its folder with -DALBIREO_TRAINING_PROGRAMS_TREE "
+         "(\"${ALBIREO_TRAINING_PROGRAMS_TREE}\" holds no generated/training-build.cmake).")
+   endif()
+   if (ALBIREO_TRAINING_DEVICE_TREES)
+      message(FATAL_ERROR "ALBIREO_TRAINING_DEVICE_TREES belongs to the tree of the programs, not to a tree of a "
+         "device engine.")
+   endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,7 +72,14 @@ endif()
 if (POLICY CMP0091)
    cmake_policy(SET CMP0091 NEW)
 endif()
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# The programs and the engines carry their runtime of C++. The engine openvino is the exception: it shares objects of
+# C++ with the runtime of OpenVINO, built with the shared runtime of a release, and takes the same in every
+# configuration, which its folder then receives.
+if (ALBIREO_TRAINING_ENGINE_OPENVINO)
+   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+else()
+   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 if (MSVC)
    foreach (option /utf-8 /bigobj /W3 /permissive-)
       add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${option}>)
@@ -70,9 +107,34 @@ endforeach()
 
 # dlib on the processor: the core computes the rounds with the code of dlib/dnn.
 set(DLIB_NO_GUI_SUPPORT ON CACHE BOOL "" FORCE)
-set(DLIB_USE_CUDA OFF CACHE BOOL "" FORCE)
-set(DLIB_USE_NPU OFF CACHE BOOL "" FORCE)
-set(DLIB_BACKENDS "CPU" CACHE STRING "" FORCE)
+# dlib computes on the processor in the tree of the programs, on the device of the engine in a tree of a device
+# engine, whose copy of dlib is compiled for the processors of cpu-avx2 (cmake/device_engine.cmake).
+set(DLIB_USE_CUDA ${ALBIREO_TRAINING_ENGINE_CUDA} CACHE BOOL "" FORCE)
+set(DLIB_USE_NPU ${ALBIREO_TRAINING_ENGINE_OPENVINO} CACHE BOOL "" FORCE)
+if (ALBIREO_TRAINING_ENGINE_CUDA)
+   set(DLIB_BACKENDS "CPU/CUDA" CACHE STRING "" FORCE)
+elseif (ALBIREO_TRAINING_ENGINE_OPENVINO)
+   set(DLIB_BACKENDS "CPU/NPU" CACHE STRING "" FORCE)
+else()
+   set(DLIB_BACKENDS "CPU" CACHE STRING "" FORCE)
+endif()
+if (TRAINING_DEVICE_TREE)
+   set(USE_AVX2_INSTRUCTIONS ON CACHE BOOL "" FORCE)
+endif()
+if (ALBIREO_TRAINING_ENGINE_CUDA AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+   # The machine code of the cards of desktops and laptops from the GeForce GTX 900 series on (Maxwell 5.0, Pascal
+   # 6.1, Volta 7.0, Turing 7.5, Ampere 8.6, Ada 8.9, Blackwell 12.0) and the intermediate code of the newest one,
+   # which the driver compiles for the cards that follow, as the engine cuda of Albireo. CUDA 13 compiles for Turing
+   # and later only, and cuDNN 9.11 and later runs on them only (cmake/device_engine.cmake).
+   find_package(CUDAToolkit)
+   if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13)
+      set(CMAKE_CUDA_ARCHITECTURES 75-real 86-real 89-real 120-real 120-virtual)
+   elseif (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
+      set(CMAKE_CUDA_ARCHITECTURES 50-real 61-real 70-real 75-real 86-real 89-real 120-real 120-virtual)
+   else()
+      set(CMAKE_CUDA_ARCHITECTURES 50-real 61-real 70-real 75-real 86-real 89-real 89-virtual)
+   endif()
+endif()
 set(DLIB_USE_BLAS OFF CACHE BOOL "" FORCE)
 set(DLIB_USE_LAPACK OFF CACHE BOOL "" FORCE)
 set(DLIB_JPEG_SUPPORT OFF CACHE BOOL "" FORCE)
@@ -127,6 +189,16 @@ target_include_directories(training_core PUBLIC ${TRAINING_INCLUDE_DIR})
 target_link_libraries(training_core PUBLIC training_albireo_shared training_sqlite)
 target_compile_options(training_core PRIVATE ${TRAINING_WARNINGS})
 
+# The sources of every engine of the worker (core/engine_api.h), dlib aside.
+set(TRAINING_ENGINE_CORE_SOURCES core/engine_api.cpp core/compute.cpp core/model.cpp core/model_cygnus_s.cpp
+   core/model_cygnus_test.cpp core/adapters.cpp core/round.cpp core/round_checkpoint.cpp)
+
+# A tree of a device engine builds that engine alone.
+if (TRAINING_DEVICE_TREE)
+   include(cmake/device_engine.cmake)
+   return()
+endif()
+
 # Cygnus-M takes several gigabytes of memory to compile; the option leaves it out on a small machine.
 option(ALBIREO_TRAINING_CYGNUS_M "Compile the architecture Cygnus-M into the component" ON)
 add_library(training_round STATIC core/round.cpp core/round_checkpoint.cpp core/model.cpp core/model_cygnus_s.cpp
@@ -162,6 +234,13 @@ string(TIMESTAMP ALBIREO_TRAINING_BUILD_TIME "%Y%m%d%H%M%S" UTC)
 string(RANDOM LENGTH 8 ALPHABET "0123456789abcdef" ALBIREO_TRAINING_BUILD_RANDOM)
 set(ALBIREO_TRAINING_BUILD_STAMP "${ALBIREO_TRAINING_BUILD_TIME}-${ALBIREO_TRAINING_BUILD_RANDOM}")
 configure_file(cmake/build_stamp.h.in ${CMAKE_BINARY_DIR}/generated/training_build_stamp.h @ONLY)
+# What a tree of a device engine takes from this one: the version, the build and whether the engines hold Cygnus-M.
+file(WRITE ${CMAKE_BINARY_DIR}/generated/training-build.cmake.new
+   "set(TRAINING_PROGRAMS_VERSION \"${PROJECT_VERSION}\")\n"
+   "set(TRAINING_PROGRAMS_STAMP \"${ALBIREO_TRAINING_BUILD_STAMP}\")\n"
+   "set(TRAINING_PROGRAMS_CYGNUS_M ${ALBIREO_TRAINING_CYGNUS_M})\n")
+configure_file(${CMAKE_BINARY_DIR}/generated/training-build.cmake.new ${CMAKE_BINARY_DIR}/generated/training-build.cmake
+   COPYONLY)
 
 # The programs: the collector and the worker on every system, the service, the icon with its window and the installer
 # on Windows, whose payload is a ZIP of the four programs, the engines of the worker, the loader of WebView2 and the
@@ -254,9 +333,7 @@ target_compile_options(albireo-training-worker PRIVATE ${TRAINING_WARNINGS})
 # whose matrix products are those of dlib/cuda/avx2_dlib.h (DLIB_AVX2_GEMM). The worker loads one of them at its
 # start. One engine compiles after the other, after the computation of the service: a model of Cygnus-M takes
 # gigabytes of memory to compile.
-set(TRAINING_ENGINE_SOURCES core/engine_api.cpp core/compute.cpp core/model.cpp core/model_cygnus_s.cpp
-   core/model_cygnus_test.cpp core/adapters.cpp core/round.cpp core/round_checkpoint.cpp
-   ${TRAINING_DLIB_DIR}/all/source.cpp)
+set(TRAINING_ENGINE_SOURCES ${TRAINING_ENGINE_CORE_SOURCES} ${TRAINING_DLIB_DIR}/all/source.cpp)
 if (ALBIREO_TRAINING_CYGNUS_M)
    list(APPEND TRAINING_ENGINE_SOURCES core/model_cygnus_m.cpp)
 endif()
@@ -311,6 +388,17 @@ foreach (variant cpu cpu-avx2)
    list(APPEND TRAINING_ENGINES ${engine})
 endforeach()
 add_dependencies(albireo-training-worker ${TRAINING_ENGINES})
+# The engines of the trees of the device engines beside the programs, in bin/engines/<variant>, of this build alone
+# (cmake/device_engines.cmake), at every build.
+set(TRAINING_DEVICE_ENGINES)
+if (ALBIREO_TRAINING_DEVICE_TREES)
+   string(REPLACE ";" "|" trees_arg "${ALBIREO_TRAINING_DEVICE_TREES}")
+   add_custom_target(training-device-engines ALL
+      COMMAND ${CMAKE_COMMAND} "-DTREES=${trees_arg}" "-DBIN=$<TARGET_FILE_DIR:albireo-training-worker>"
+         "-DSTAMP=${ALBIREO_TRAINING_BUILD_STAMP}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/device_engines.cmake
+      VERBATIM)
+   set(TRAINING_DEVICE_ENGINES training-device-engines)
+endif()
 if (WIN32)
    target_link_libraries(training_programs PUBLIC ws2_32)
    add_library(training_windows STATIC windows/confine.cpp windows/sensors.cpp)
@@ -376,13 +464,13 @@ if (WIN32)
    add_custom_target(training-payload
       COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE_DIR:albireo-training-service> -DPAYLOAD=${TRAINING_PAYLOAD}
          -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR} -DDLIB=${TRAINING_DLIB_DIR} -DWEBVIEW2=${TRAINING_WEBVIEW2_DIR}
-         -DWEBVIEW2_LOADER_SHA256=${TRAINING_WEBVIEW2_LOADER_SHA256}
+         -DWEBVIEW2_LOADER_SHA256=${TRAINING_WEBVIEW2_LOADER_SHA256} -DSTAMP=${ALBIREO_TRAINING_BUILD_STAMP}
          -P ${CMAKE_CURRENT_SOURCE_DIR}/windows/payload.cmake
       BYPRODUCTS ${TRAINING_PAYLOAD}
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/windows/payload.cmake
       VERBATIM)
    add_dependencies(training-payload albireo-training-service albireo-training-collector albireo-training-worker
-      ${TRAINING_ENGINES} albireo-training training-web)
+      ${TRAINING_ENGINES} ${TRAINING_DEVICE_ENGINES} albireo-training training-web)
    configure_file(windows/setup.rc.in ${CMAKE_BINARY_DIR}/payload/setup.rc @ONLY)
    set_source_files_properties(${CMAKE_BINARY_DIR}/payload/setup.rc PROPERTIES OBJECT_DEPENDS ${TRAINING_PAYLOAD})
    # The wizard of the installer draws itself with the same layer of interface as the window.
@@ -472,10 +560,21 @@ if (ALBIREO_TRAINING_TESTS)
    target_compile_options(test_checkpoint PRIVATE ${TRAINING_WARNINGS})
 
    if (NOT WIN32)
+      # An engine of the tests whose every request fails as a device that failed (tests/stub_engine.cpp), under the name
+      # of the engine openvino, in a folder of its own that test_compute copies.
+      add_library(training_stub_engine SHARED tests/stub_engine.cpp)
+      target_include_directories(training_stub_engine PRIVATE ${CMAKE_BINARY_DIR}/generated)
+      target_compile_definitions(training_stub_engine PRIVATE ALBIREO_TRAINING_ENGINE_BUILD
+         "ALBIREO_TRAINING_ENGINE_VARIANT=\"openvino\"")
+      target_compile_options(training_stub_engine PRIVATE ${TRAINING_WARNINGS})
+      set_target_properties(training_stub_engine PROPERTIES OUTPUT_NAME albireo-training-engine-openvino
+         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/stub CXX_VISIBILITY_PRESET hidden)
       # Starts the worker as a child process: test_compute <worker program>.
       add_executable(test_compute tests/test_compute.cpp)
       target_link_libraries(test_compute PRIVATE training_programs training_round)
-      add_dependencies(test_compute albireo-training-worker)
+      target_compile_definitions(test_compute PRIVATE
+         "TRAINING_STUB_ENGINE=\"$<TARGET_FILE:training_stub_engine>\"")
+      add_dependencies(test_compute albireo-training-worker training_stub_engine)
       target_compile_options(test_compute PRIVATE ${TRAINING_WARNINGS})
    endif()
 

@@ -2999,34 +2999,47 @@
                          "Auf diesem Computer l\xC3\xA4uft keine Engine",
                          "Nessun motore funziona su questo computer",
                          "Ning\xC3\xBAn motor funciona en este equipo"}},
-    {"accel_avx2_processor", {"CPU AVX2: the processor lacks AVX2, FMA or another instruction set of this engine",
-                              "CPU AVX2 : il manque au processeur AVX2, FMA ou un autre jeu d'instructions de ce "
-                              "moteur",
-                              "CPU AVX2: Dem Prozessor fehlt AVX2, FMA oder ein anderer Befehlssatz dieser Engine",
-                              "CPU AVX2: al processore manca AVX2, FMA o un altro set di istruzioni di questo motore",
-                              "CPU AVX2: al procesador le falta AVX2, FMA u otro conjunto de instrucciones de este "
-                              "motor"}},
-    {"accel_avx2_missing", {"CPU AVX2: engine missing from the installation",
-                            "CPU AVX2 : moteur absent de l'installation",
-                            "CPU AVX2: Engine fehlt in der Installation",
-                            "CPU AVX2: motore assente dall'installazione",
-                            "CPU AVX2: falta el motor en la instalaci\xC3\xB3n"}},
-    {"accel_avx2_retry", {"CPU AVX2: set aside after a failure, tried again within ten minutes",
-                          "CPU AVX2 : \xC3\xA9" "cart\xC3\xA9 apr\xC3\xA8s un \xC3\xA9" "chec, nouvel essai dans dix "
-                          "minutes au plus",
-                          "CPU AVX2: nach einem Fehler zur\xC3\xBC" "ckgestellt, neuer Versuch binnen zehn Minuten",
-                          "CPU AVX2: escluso dopo un errore, nuovo tentativo entro dieci minuti",
-                          "CPU AVX2: apartado tras un fallo, nuevo intento en diez minutos como m\xC3\xA1ximo"}},
-    {"accel_avx2_failed", {"CPU AVX2: set aside after a failure at its start, until the service restarts or another "
-                           "engine is chosen",
-                           "CPU AVX2 : \xC3\xA9" "cart\xC3\xA9 apr\xC3\xA8s un \xC3\xA9" "chec, jusqu'au "
-                           "red\xC3\xA9marrage du service ou \xC3\xA0 un autre choix",
-                           "CPU AVX2: nach einem Fehler beim Start zur\xC3\xBC" "ckgestellt, bis zum Neustart des "
-                           "Dienstes oder einer anderen Wahl",
-                           "CPU AVX2: escluso dopo un errore all'avvio, fino al riavvio del servizio o a un'altra "
-                           "scelta",
-                           "CPU AVX2: apartado tras un fallo al iniciarse, hasta que el servicio se reinicie o se "
-                           "elija otro motor"}},
+    {"accel_cuda", {"GPU NVIDIA (CUDA)",
+                    "GPU NVIDIA (CUDA)",
+                    "GPU NVIDIA (CUDA)",
+                    "GPU NVIDIA (CUDA)",
+                    "GPU NVIDIA (CUDA)"}},
+    {"accel_openvino", {"GPU/NPU Intel (OpenVINO)",
+                        "GPU/NPU Intel (OpenVINO)",
+                        "GPU/NPU Intel (OpenVINO)",
+                        "GPU/NPU Intel (OpenVINO)",
+                        "GPU/NPU Intel (OpenVINO)"}},
+    {"accel_problem_processor", {"{e}: the processor lacks instructions of this engine",
+                                 "{e} : il manque au processeur des instructions de ce moteur",
+                                 "{e}: Dem Prozessor fehlen Befehle dieser Engine",
+                                 "{e}: al processore mancano istruzioni di questo motore",
+                                 "{e}: al procesador le faltan instrucciones de este motor"}},
+    {"accel_problem_missing", {"{e}: engine missing from the installation",
+                               "{e} : moteur absent de l'installation",
+                               "{e}: Engine fehlt in der Installation",
+                               "{e}: motore assente dall'installazione",
+                               "{e}: falta el motor en la instalaci\xC3\xB3n"}},
+    {"accel_problem_device", {"{e}: this computer lacks the hardware of this engine",
+                              "{e} : le poste n'a pas le mat\xC3\xA9riel de ce moteur",
+                              "{e}: Diesem Computer fehlt die Hardware dieser Engine",
+                              "{e}: a questo computer manca l'hardware di questo motore",
+                              "{e}: a este equipo le falta el hardware de este motor"}},
+    {"accel_problem_retry", {"{e}: set aside after a failure, tried again within {m} min",
+                             "{e} : \xC3\xA9" "cart\xC3\xA9 apr\xC3\xA8s un \xC3\xA9" "chec, nouvel essai dans {m} min "
+                             "au plus",
+                             "{e}: nach einem Fehler zur\xC3\xBC" "ckgestellt, neuer Versuch binnen {m} Min.",
+                             "{e}: escluso dopo un errore, nuovo tentativo entro {m} min",
+                             "{e}: apartado tras un fallo, nuevo intento en {m} min como m\xC3\xA1ximo"}},
+    {"accel_problem_failed", {"{e}: set aside after a failure at its start, until the service restarts or another "
+                              "engine is chosen",
+                              "{e} : \xC3\xA9" "cart\xC3\xA9 apr\xC3\xA8s un \xC3\xA9" "chec, jusqu'au "
+                              "red\xC3\xA9marrage du service ou \xC3\xA0 un autre choix",
+                              "{e}: nach einem Fehler beim Start zur\xC3\xBC" "ckgestellt, bis zum Neustart des "
+                              "Dienstes oder einer anderen Wahl",
+                              "{e}: escluso dopo un errore all'avvio, fino al riavvio del servizio o a un'altra "
+                              "scelta",
+                              "{e}: apartado tras un fallo al iniciarse, hasta que el servicio se reinicie o se "
+                              "elija otro motor"}},
     {"accel_failed", {"The choice of the accelerator was not saved: the service did not take it.",
                       "Le choix de l'acc\xC3\xA9l\xC3\xA9rateur n'a pas \xC3\xA9t\xC3\xA9 enregistr\xC3\xA9 : le "
                       "service ne l'a pas pris en compte.",

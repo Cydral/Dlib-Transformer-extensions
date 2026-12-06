@@ -130,7 +130,35 @@ namespace test_support
             return static_cast<size_t>(std::count(stray_.begin(), stray_.end(), error));
         }
 
-        void kill_now() { ::kill(pid_, SIGKILL); }
+        void kill_now()
+        {
+            if (pid_ > 0)
+                ::kill(pid_, SIGKILL);
+        }
+
+        /*
+            Waits for the worker to end by itself, the pipe of its commands left open as the service holds it,
+            seconds at most: returns its exit code, -1 when it was killed, -2 when it still runs then.
+        */
+        int wait_end(int seconds)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+            while (pid_ > 0)
+            {
+                int status = 0;
+                const pid_t ended = waitpid(pid_, &status, WNOHANG);
+                if (ended == pid_)
+                {
+                    code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+                    pid_ = -1;
+                    break;
+                }
+                if (ended < 0 || std::chrono::steady_clock::now() > deadline)
+                    return -2;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return code_;
+        }
 
         // Closes the pipe of the commands and returns the exit code, -1 when the worker was killed.
         int wait()

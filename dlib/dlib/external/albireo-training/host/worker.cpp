@@ -4,14 +4,17 @@
     albireo-training-worker: the process that computes, started by the service under the token of
     LocalService with a low integrity, alone in a job whose hard cap of the processor the service
     moves with the protection rules, without network.
-        albireo-training-worker [--engine cpu|cpu-avx2]
+        albireo-training-worker [--engine cpu|cpu-avx2|cuda|openvino]
     At its start it loads the engine that computes the requests of a session (core/engine_api.h),
-    the one of its argument or, without it, the most capable one that the processor runs and that
-    loads (core/engine_loader.h), and reports it as its first frame:
+    the one of its argument or, without it, the most capable engine of the processor that the
+    processor runs and that loads (core/engine_loader.h), opens its device, and reports it as its
+    first frame:
         {"type":"engine","variant":v,"build":b}
                             or {"type":"engine","error":code,"message":m} before it ends with the
-                            code 3, code being one of those of engine_library::load(), "arguments"
-                            or "memory";
+                            code 3, code being one of those of engine_library::load(), "arguments",
+                            "device" (no device of the engine that the worker may use), "runtime"
+                            (the runtime of the device did not start) or "memory" (too little memory
+                            on the device, or for the session);
     then it reads its commands on its standard input and writes its answers and reports on its
     standard output, one frame of a channel each:
         {"type":"run","intensity":x}
@@ -32,7 +35,10 @@
         {"type":"cancel","id":n}
                             abandons the request n of the session before its next step;
     and the requests of the training of a session (core/compute.h), computed one at a time by the
-    engine on a thread of their own while this one keeps reading the commands. Every second it
+    engine on a thread of their own while this one keeps reading the commands. A request out of the
+    protocol or a failure of the engine ends the worker with the code 2, a device that failed in a
+    request (its memory taken meanwhile, a reset of its driver) with the code 4, the request left
+    unanswered. Every second it
     reports its progress: the steps trained, whether it may compute and whether a request is in
     progress.
 */
@@ -42,6 +48,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -59,6 +66,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 using namespace albireo;
@@ -66,6 +75,19 @@ using namespace albireo::training;
 
 namespace
 {
+    /*
+        Ends the process at once with code, from any thread: the main thread may wait on the pipe for a command that
+        never comes, no answer is due, and the runtime of a device that failed is not unloaded. The service reads the
+        code (2 or 4) as soon as the process ends.
+    */
+    [[noreturn]] void end_now(int code)
+    {
+#if defined(_WIN32)
+        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+        _exit(code);
+    }
+
     std::atomic<bool> computing(false);
     std::atomic<bool> measuring(false);
     std::atomic<double> intensity(1.0);
@@ -174,7 +196,7 @@ namespace
         }
     }
 
-    void run_session(channel& ch, std::atomic<int>& code)
+    void run_session(channel& ch)
     {
         // The pace of the computation, kept from one request to the next: each stretch of computation, from
         // one call of may_compute to the next or to the end of its request, owes a rest in proportion to it
@@ -264,9 +286,12 @@ namespace
                 sink.lock.unlock();
             if (outcome != ALBIREO_TRAINING_ENGINE_DONE)
             {
-                // A request out of the protocol or a failure of the engine ends the worker with the code 2.
+                // A request out of the protocol or a failure of the engine ends the worker at once with the code 2,
+                // a device that failed with the code 4, which the service tells apart; a pipe that broke ends it.
                 if (outcome == ALBIREO_TRAINING_ENGINE_INVALID)
-                    code = 2;
+                    end_now(2);
+                if (outcome == ALBIREO_TRAINING_ENGINE_DEVICE_FAILED)
+                    end_now(4);
                 ending = true;
                 wake();
                 return;
@@ -277,13 +302,13 @@ namespace
         }
     }
 
-    // The engine of the argument, or the most capable one that the processor runs and that loads.
+    // The engine of the argument, or the most capable engine of the processor that the processor runs and that loads.
     bool load_engine(const std::string& wanted, std::string& code, std::string& error)
     {
         const std::string folder = executable_dir();
         if (!wanted.empty())
             return engine.load(folder, wanted, code, error);
-        for (const std::string& variant : engine_variants())
+        for (const std::string& variant : processor_variants())
         {
             if (!processor_runs(variant))
                 continue;
@@ -317,12 +342,25 @@ int main(int argc, char** argv)
         }
         else if (load_engine(wanted, code, error))
         {
-            session = engine.create();
-            loaded = session != nullptr;
-            if (!loaded)
+            // The device of the engine before its session: a device the worker cannot use is refused at once.
+            const int device = engine.open_device();
+            if (device == ALBIREO_TRAINING_ENGINE_DEVICE_READY)
             {
-                code = "memory";
-                error = "the engine " + engine.variant() + " could not start its session";
+                session = engine.create();
+                loaded = session != nullptr;
+                if (!loaded)
+                {
+                    code = "memory";
+                    error = "the engine " + engine.variant() + " could not start its session";
+                }
+            }
+            else
+            {
+                code = device == ALBIREO_TRAINING_ENGINE_DEVICE_MEMORY ? "memory" :
+                    device == ALBIREO_TRAINING_ENGINE_DEVICE_NONE ? "device" : "runtime";
+                error = "the engine " + engine.variant() + " found " + (code == "memory" ?
+                    "too little free memory on its device" : code == "device" ? "no device it may use" :
+                    "a runtime of its device that does not start");
             }
         }
         json m = json::object();
@@ -343,12 +381,12 @@ int main(int argc, char** argv)
         if (!told)
             return 0;
     }
-    std::atomic<int> code(0);
+    int code = 0;   // 2 once the main thread reads a command out of the protocol
     std::vector<std::thread> threads;
     const unsigned n = std::max(1u, std::thread::hardware_concurrency());
     for (unsigned k = 0; k < n; ++k)
         threads.emplace_back(measure_load);
-    std::thread worker([&ch, &code] { run_session(ch, code); });
+    std::thread worker([&ch] { run_session(ch); });
     std::thread reporter([&ch] {
         unsigned long long last = 0;
         while (!ending)

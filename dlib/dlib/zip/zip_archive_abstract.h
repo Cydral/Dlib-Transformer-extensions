@@ -96,6 +96,18 @@ namespace dlib
                 - zip_error if the archive is malformed or exceeds limits.
         !*/
 
+        explicit zip_archive_reader(
+            std::string&& archive,
+            const zip_limits& limits = zip_limits()
+        );
+        /*!
+            ensures
+                - Parses the central directory of archive, which the reader takes without a copy:
+                  a large archive, such as the payload of an installer, then lives in memory once.
+            throws
+                - zip_error if the archive is malformed or exceeds limits.
+        !*/
+
         const std::vector<zip_entry_info>& entries() const;
         /*!
             ensures

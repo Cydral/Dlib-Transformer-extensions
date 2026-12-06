@@ -3,6 +3,7 @@
 #ifndef ALBIREO_TRAINING_WINDOWS_MODEL_ICON_VIEW_H_
 #define ALBIREO_TRAINING_WINDOWS_MODEL_ICON_VIEW_H_
 
+#include <map>
 #include <string>
 #include "../../../albireo/common/json.h"
 
@@ -50,18 +51,24 @@ namespace window_model
         // once over that connection.
         std::string download;
         /*
-            The menu Accelerator (D16): the choice of the settings, "auto", "cpu" or "cpu-avx2", empty while the
-            service gives none, which leaves the menu grayed; the engine the worker computes with ("cpu" or
-            "cpu-avx2"), or else the one it would start with, engine_running telling which, empty when no engine runs
-            on the computer; and why the engine for AVX2 cannot run, empty when it can: "processor" (the processor
-            lacks its instructions), "missing" (not installed), "retry" (set aside for a while, tried again within
-            ten minutes) or "failed" (set aside for another reason until a restart or another choice).
+            The menu Accelerator (D16, D17): the choice of the settings, "auto", "cpu", "cpu-avx2", "cuda" or
+            "openvino", empty while the service gives none, which leaves the menu grayed; the engine the worker
+            computes with, or else the one it would start with, engine_running telling which, empty when no engine
+            runs on the computer; and, for each engine that cannot run, why: "processor" (the processor lacks its
+            instructions), "missing" (not installed), "device" (no device of the engine on the computer), "retry"
+            (set aside for a while, tried again within retry_minutes, rounded up, one at least) or "failed" (set aside
+            for another reason until a restart or another choice).
         */
         std::string accelerator;
         std::string engine;
         bool engine_running = false;
-        std::string avx2_problem;
+        std::map<std::string, std::string> engine_problems;
+        std::map<std::string, long long> retry_minutes;
     };
+
+    // The key of the name of an engine in the table of the texts: "accel_cpu", "accel_cpu_avx2", "accel_cuda" or
+    // "accel_openvino", the last for any other variant.
+    const char* engine_text(const std::string& variant);
 
     /*!
         ensures

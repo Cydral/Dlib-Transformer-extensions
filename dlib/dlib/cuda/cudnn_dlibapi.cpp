@@ -28,6 +28,12 @@ static const char* cudnn_get_error_string(cudnnStatus_t s)
             return "CUDA Runtime API initialization failed.";
         case CUDNN_STATUS_ALLOC_FAILED: 
             return "CUDA Resources could not be allocated.";
+#if CUDNN_MAJOR >= 9
+        // cuDNN 9 tells the allocations of the device apart from those of the host, the second ones keeping the
+        // value of CUDNN_STATUS_ALLOC_FAILED.
+        case CUDNN_STATUS_INTERNAL_ERROR_DEVICE_ALLOCATION_FAILED:
+            return "CUDA Resources could not be allocated.";
+#endif
         case CUDNN_STATUS_BAD_PARAM:
             return "CUDNN_STATUS_BAD_PARAM";
         case CUDNN_STATUS_EXECUTION_FAILED:

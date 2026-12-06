@@ -172,6 +172,11 @@ namespace
         DLIB_TEST(z.read("word/document.xml") == text);
         DLIB_TEST(z.read("media/noise.bin") == noise);
         DLIB_TEST(z.read("empty.txt").empty());
+        // An archive the reader takes without a copy reads the same.
+        string taken = archive;
+        const zip_archive_reader zt(std::move(taken));
+        DLIB_TEST(zt.entries().size() == 4);
+        DLIB_TEST(zt.read("media/noise.bin") == noise);
 
         // Corrupted archives are rejected.
         int rejected = 0;

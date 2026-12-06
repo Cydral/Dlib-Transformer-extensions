@@ -15,7 +15,7 @@
                                          the window of the component (windows/window_host.h), a
                                          process of its own, elevated with --admin through the
                                          prompt of Windows, which takes every action of its page
-        albireo-training --accelerator auto|cpu|cpu-avx2
+        albireo-training --accelerator auto|cpu|cpu-avx2|cuda|openvino
                                          elevated through the prompt of Windows from the menu
                                          Accelerator of the icon: asks the service for that engine
                                          of the worker, and ends
@@ -38,6 +38,7 @@
 #include <atomic>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <string>
 #include <thread>
 #include "../../albireo/common/json.h"
@@ -80,7 +81,8 @@ namespace
     // The reading of the service by the icon, and the blinking of the icon while the component computes.
     const UINT_PTR state_timer = 3, blink_timer = 4;
     enum { id_open = 100, id_quit, id_update, id_check, id_check_failure, id_download, id_service_start,
-           id_service_stop, id_service_restart, id_about, id_accel_auto, id_accel_cpu, id_accel_avx2 };
+           id_service_stop, id_service_restart, id_about, id_accel_auto, id_accel_cpu, id_accel_avx2, id_accel_cuda,
+           id_accel_openvino };
 
     // ------------------------------------------------------------------------------------------
     // Texts: en, fr, de, it, es.
@@ -179,8 +181,10 @@ namespace
         std::string check, check_error;   // what the last check of the updates says (window_model::icon_view)
         std::string download;         // the version whose download waits for a connection that is not metered
         // The menu Accelerator (window_model::icon_view): the choice of the settings, the engine, whether it runs,
-        // and why the engine for AVX2 cannot run.
-        std::string accelerator, engine, avx2_problem;
+        // why each engine that cannot run cannot, and when an engine set aside for a while is tried again.
+        std::string accelerator, engine;
+        std::map<std::string, std::string> engine_problems;
+        std::map<std::string, long long> retry_minutes;
         bool engine_running = false;
         ULONGLONG fast_until = 0;     // after a check asked from the menu, the service read every second until then
     } icon;
@@ -415,7 +419,8 @@ namespace
         icon.accelerator = view.accelerator;
         icon.engine = view.engine;
         icon.engine_running = view.engine_running;
-        icon.avx2_problem = view.avx2_problem;
+        icon.engine_problems = view.engine_problems;
+        icon.retry_minutes = view.retry_minutes;
         if (!answered)
         {
             set_icon(frame_of(view.first), frame_of(view.second), view.blink);
@@ -565,35 +570,51 @@ namespace
     }
 
     /*
-        The menu Accelerator: the automatic engine, the engine for every processor and the one for AVX2, grayed where
-        the processor or the installation cannot run it, the choice of the settings checked; under them, grayed, the
-        engine in use or the one of the next start, and why the engine for AVX2 cannot run. The whole menu is grayed
-        while the service gives no choice.
+        The menu Accelerator: the automatic engine, the engines of the processor and those of the devices, each grayed
+        where the processor, the installation or the computer lacks what it needs, the choice of the settings checked;
+        under them, grayed, the engine in use or the one of the next start, then why the engine chosen cannot run and
+        why an engine set aside after a failure waits. The whole menu is grayed while the service gives no choice.
     */
     HMENU accelerator_menu()
     {
         HMENU m = CreatePopupMenu();
         const std::string chosen = icon.accelerator;
         const UINT known = chosen.empty() ? MF_GRAYED : 0;
-        const bool avx2_runs = icon.avx2_problem != "processor" && icon.avx2_problem != "missing";
+        const auto problem = [](const std::string& variant) {
+            const auto p = icon.engine_problems.find(variant);
+            return p == icon.engine_problems.end() ? std::string() : p->second;
+        };
+        const auto absent = [&problem](const std::string& variant) {
+            const std::string p = problem(variant);
+            return p == "processor" || p == "missing" || p == "device";
+        };
         AppendMenuW(m, MF_STRING | known | (chosen == "auto" ? MF_CHECKED : 0), id_accel_auto,
             tr("accel_auto").c_str());
-        AppendMenuW(m, MF_STRING | known | (chosen == "cpu" ? MF_CHECKED : 0), id_accel_cpu, tr("accel_cpu").c_str());
-        AppendMenuW(m, MF_STRING | (chosen.empty() || !avx2_runs ? MF_GRAYED : 0) |
-            (chosen == "cpu-avx2" ? MF_CHECKED : 0), id_accel_avx2, tr("accel_cpu_avx2").c_str());
+        const struct { const char* variant; UINT id; } engines[] = {{"cpu", id_accel_cpu}, {"cpu-avx2", id_accel_avx2},
+            {"cuda", id_accel_cuda}, {"openvino", id_accel_openvino}};
+        for (const auto& e : engines)
+            AppendMenuW(m, MF_STRING | (chosen.empty() || absent(e.variant) ? MF_GRAYED : 0) |
+                (chosen == e.variant ? MF_CHECKED : 0), e.id, tr(window_model::engine_text(e.variant)).c_str());
         if (chosen.empty())
             return m;
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         std::wstring engine = tr("accel_no_engine");
         if (!icon.engine.empty())
             engine = say(icon.engine_running ? "accel_running" : "accel_next",
-                {{"{e}", narrow(tr(icon.engine == "cpu" ? "accel_cpu" : "accel_cpu_avx2"))}});
+                {{"{e}", narrow(tr(window_model::engine_text(icon.engine)))}});
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, engine.c_str());
-        // An engine set aside for a while is tried again within ten minutes, another failure waits for a change.
-        const std::string& p = icon.avx2_problem;
-        if (!p.empty())
-            AppendMenuW(m, MF_STRING | MF_GRAYED, 0, tr(p == "processor" ? "accel_avx2_processor" : p == "missing" ?
-                "accel_avx2_missing" : p == "retry" ? "accel_avx2_retry" : "accel_avx2_failed").c_str());
+        // An engine set aside for a while says when it is tried again, another failure waits for a change.
+        for (const auto& e : engines)
+        {
+            const std::string p = problem(e.variant);
+            if (p.empty() || (e.variant != chosen && p != "retry" && p != "failed"))
+                continue;
+            const std::string key = "accel_problem_" + p;
+            const auto minutes = icon.retry_minutes.find(e.variant);
+            AppendMenuW(m, MF_STRING | MF_GRAYED, 0, say(key.c_str(),
+                {{"{e}", narrow(tr(window_model::engine_text(e.variant)))},
+                 {"{m}", std::to_string(minutes == icon.retry_minutes.end() ? 10 : minutes->second)}}).c_str());
+        }
         return m;
     }
 
@@ -799,9 +820,11 @@ namespace
             else if (cmd == id_service_stop) control_service("stop", h);
             else if (cmd == id_service_restart) control_service("restart", h);
             else if (cmd == id_about) open_window("about");
-            else if (cmd == id_accel_auto || cmd == id_accel_cpu || cmd == id_accel_avx2)
+            else if (cmd == id_accel_auto || cmd == id_accel_cpu || cmd == id_accel_avx2 || cmd == id_accel_cuda ||
+                cmd == id_accel_openvino)
             {
-                const std::string value = cmd == id_accel_auto ? "auto" : cmd == id_accel_cpu ? "cpu" : "cpu-avx2";
+                const std::string value = cmd == id_accel_auto ? "auto" : cmd == id_accel_cpu ? "cpu" :
+                    cmd == id_accel_avx2 ? "cpu-avx2" : cmd == id_accel_cuda ? "cuda" : "openvino";
                 if (value != icon.accelerator)
                     choose_accelerator(value, h);
             }

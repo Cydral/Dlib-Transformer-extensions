@@ -2563,7 +2563,8 @@ namespace window_host
 
     int set_accelerator(const std::wstring& value)
     {
-        if (!elevated() || (value != L"auto" && value != L"cpu" && value != L"cpu-avx2"))
+        if (!elevated() || (value != L"auto" && value != L"cpu" && value != L"cpu-avx2" && value != L"cuda" &&
+                value != L"openvino"))
             return 2;
         json q = json::object(), answer;
         q["type"] = "accelerator";

@@ -70,9 +70,9 @@ namespace window_host
     int change_accelerator(const std::string& value, HWND owner);
     /*!
         ensures
-            - The elevated program asks the service for the accelerator value ("auto", "cpu" or "cpu-avx2") and
-              returns 0 once the service took it, 1 when the service refused it or did not answer, 2 when this process
-              is not elevated or value is no choice of the menu.
+            - The elevated program asks the service for the accelerator value ("auto", "cpu", "cpu-avx2", "cuda" or
+              "openvino") and returns 0 once the service took it, 1 when the service refused it or did not answer, 2
+              when this process is not elevated or value is no choice of the menu.
     !*/
     int set_accelerator(const std::wstring& value);
 }

@@ -401,12 +401,12 @@ namespace window_model
             const icon_view v = view_of_icon(s, json(), 0, false);
             if (!v.accelerator.empty())
             {
-                // The engine chosen in the menu, the automatic one, or the engine for every processor in place of
-                // the engine for AVX2 chosen that cannot run.
+                // The engine chosen in the menu, the automatic one, or an engine of the processor in place of the
+                // engine chosen that cannot run.
                 std::string engine = text("accel_no_engine", l);
                 if (!v.engine.empty())
                     engine = say(v.accelerator == "auto" ? "engine_auto" : v.accelerator == v.engine ? "engine_chosen" :
-                        "engine_fallback", l, {{"{e}", text(v.engine == "cpu" ? "accel_cpu" : "accel_cpu_avx2", l)}});
+                        "engine_fallback", l, {{"{e}", text(engine_text(v.engine), l)}});
                 c.add(text("fact_engine", l), engine, v.engine.empty() ? "caution" : "");
             }
             // What the defaults of the activity took from the computer.

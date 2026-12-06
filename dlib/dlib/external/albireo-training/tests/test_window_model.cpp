@@ -1232,12 +1232,12 @@ namespace
         const language en = language::english, fr = language::french;
         json s = service(true, true);
         icon_view v = view_of_icon(s, json(), now, false);
-        check(v.accelerator.empty() && v.engine.empty() && v.avx2_problem.empty(),
+        check(v.accelerator.empty() && v.engine.empty() && v.engine_problems.empty(),
             "a service that gives no engines leaves the menu Accelerator without a choice");
         s["accelerator"] = json::parse_or_null(R"({"setting": "auto", "engine": "cpu-avx2", "next": "cpu-avx2",
             "engines": [{"variant": "cpu-avx2", "usable": true}, {"variant": "cpu", "usable": true}]})");
         v = view_of_icon(s, json(), now, false);
-        check(v.accelerator == "auto" && v.engine == "cpu-avx2" && v.engine_running && v.avx2_problem.empty(),
+        check(v.accelerator == "auto" && v.engine == "cpu-avx2" && v.engine_running && v.engine_problems.empty(),
             "the automatic choice and the engine in use");
         s["accelerator"]["engine"] = json();
         s["accelerator"]["next"] = "cpu";
@@ -1245,24 +1245,55 @@ namespace
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
             "reason": "processor"}, {"variant": "cpu", "usable": true}])");
         v = view_of_icon(s, json(), now, false);
-        check(v.accelerator == "cpu-avx2" && v.engine == "cpu" && !v.engine_running && v.avx2_problem == "processor",
+        const auto problem = [](const icon_view& w, const std::string& variant) {
+            const auto p = w.engine_problems.find(variant);
+            return p == w.engine_problems.end() ? std::string() : p->second;
+        };
+        check(v.accelerator == "cpu-avx2" && v.engine == "cpu" && !v.engine_running &&
+            problem(v, "cpu-avx2") == "processor" && problem(v, "cpu").empty(),
             "an engine for AVX2 asked on a processor without AVX2: the engine of the next start and the reason");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
-            "reason": "processor", "retry_seconds": 412}])");
-        check(view_of_icon(s, json(), now, false).avx2_problem == "retry",
-            "an engine set aside for a while is tried again, whatever the reason");
+            "reason": "processor", "set_aside": true, "retry_seconds": 412}])");
+        v = view_of_icon(s, json(), now, false);
+        check(problem(v, "cpu-avx2") == "retry" && v.retry_minutes.count("cpu-avx2") &&
+            v.retry_minutes.at("cpu-avx2") == 7, "an engine set aside for a while is tried again, whatever the reason, "
+            "within the minutes left, rounded up");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
-            "reason": "load", "retry_seconds": 0}])");
-        check(view_of_icon(s, json(), now, false).avx2_problem == "retry", "an engine tried again at once");
+            "reason": "load", "set_aside": true, "retry_seconds": 0}])");
+        v = view_of_icon(s, json(), now, false);
+        check(problem(v, "cpu-avx2") == "retry" && v.retry_minutes.at("cpu-avx2") == 1,
+            "an engine tried again at once is said within a minute");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
-            "reason": "arguments"}])");
-        check(view_of_icon(s, json(), now, false).avx2_problem == "failed",
+            "reason": "arguments", "set_aside": true}])");
+        check(problem(view_of_icon(s, json(), now, false), "cpu-avx2") == "failed",
             "any other reason is a set-aside until a restart or a change");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
             "reason": "missing"}])");
-        check(view_of_icon(s, json(), now, false).avx2_problem == "missing", "an engine missing from the installation");
+        check(problem(view_of_icon(s, json(), now, false), "cpu-avx2") == "missing",
+            "an engine missing from the installation");
+
+        // The engines of the devices (D17): one the computer lacks, one the worker could not use.
+        s["accelerator"] = json::parse_or_null(R"({"setting": "cuda", "engine": "cuda", "engines": [
+            {"variant": "cuda", "usable": true}, {"variant": "openvino", "usable": false, "reason": "device"},
+            {"variant": "cpu-avx2", "usable": true}, {"variant": "cpu", "usable": true}]})");
+        v = view_of_icon(s, json(), now, false);
+        check(v.accelerator == "cuda" && v.engine == "cuda" && v.engine_running && problem(v, "openvino") == "device" &&
+            v.engine_problems.size() == 1, "the engine of a graphics processor of NVIDIA in use, the computer "
+            "without the hardware of OpenVINO");
+        s["accelerator"]["setting"] = "openvino";
+        s["accelerator"]["engine"] = json();
+        s["accelerator"]["next"] = "cpu-avx2";
+        s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "openvino", "usable": false,
+            "reason": "runtime", "set_aside": true}, {"variant": "cuda", "usable": false, "reason": "device",
+            "set_aside": true}])");
+        v = view_of_icon(s, json(), now, false);
+        check(v.accelerator == "openvino" && v.engine == "cpu-avx2" && problem(v, "openvino") == "failed" &&
+            problem(v, "cuda") == "failed", "a device the worker could not use, or whose runtime did not start, is a "
+            "failure that waits for a restart or a change, not a computer without the device");
+        check(std::string(engine_text("cuda")) == "accel_cuda" && std::string(engine_text("openvino")) ==
+            "accel_openvino" && std::string(engine_text("cpu-avx2")) == "accel_cpu_avx2", "the names of the engines");
         s["accelerator"]["setting"] = "gpu";
-        s["accelerator"]["next"] = "cuda";
+        s["accelerator"]["next"] = "rocm";
         v = view_of_icon(s, json(), now, false);
         check(v.accelerator.empty() && v.engine.empty(), "a choice or an engine out of their lists is ignored");
 

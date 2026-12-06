@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include "deflate.h"
 #include "../crc32.h"
@@ -93,6 +94,14 @@ namespace dlib
             const std::string& archive,
             const zip_limits& limits = zip_limits()
         ) : data_(archive), limits_(limits)
+        {
+            parse();
+        }
+
+        explicit zip_archive_reader(
+            std::string&& archive,
+            const zip_limits& limits = zip_limits()
+        ) : data_(std::move(archive)), limits_(limits)
         {
             parse();
         }

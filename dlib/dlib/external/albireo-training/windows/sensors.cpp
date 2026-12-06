@@ -32,7 +32,7 @@ namespace win
         ULARGE_INTEGER free_bytes = {}, total = {}, free_total = {};
         if (!folder.empty() && GetDiskFreeSpaceExW(folder.c_str(), &free_bytes, &total, &free_total))
             h.volume_gib = static_cast<double>(total.QuadPart) / 1073741824.0;
-        // The cards that DXGI gives, the adapter of the software renderer of Windows aside.
+        // The cards that DXGI gives, the adapter of the software renderer of Windows aside, and their makers.
         typedef HRESULT (WINAPI* create_factory)(REFIID, void**);
         const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         const create_factory create = dxgi ? reinterpret_cast<create_factory>(
@@ -48,7 +48,13 @@ namespace win
                     break;
                 DXGI_ADAPTER_DESC1 d = {};
                 if (SUCCEEDED(adapter->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                {
                     largest = std::max(largest, static_cast<double>(d.DedicatedVideoMemory) / 1073741824.0);
+                    if (d.VendorId == 0x10DE)
+                        h.nvidia = true;
+                    else if (d.VendorId == 0x8086)
+                        h.intel_graphics = true;
+                }
                 adapter->Release();
                 adapter = nullptr;
             }

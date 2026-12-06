@@ -2,16 +2,18 @@
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
 # The payload of the installer: a ZIP of the four programs of the component, of the two engines that the worker loads
-# beside them, of the loader of WebView2 that the window of the component loads beside them, and of the page of that
-# window (web/). Every file the programs load at their
+# beside them, of the engines of the devices that the build took (engines/cuda, engines/openvino, with the runtime of
+# their device, D17), of the loader of WebView2 that the window of the component loads beside them, and of the page of
+# that window (web/). Every file the programs load at their
 # start travels with them, so that the installed folder runs on a computer that holds nothing else of the component,
 # the runtime of WebView2 that Windows carries aside. The licenses of the component and of the libraries its programs
 # hold go with them under licenses/, as their terms ask: Mbed TLS (Apache 2.0), cpp-httplib (MIT) and the SDK of
-# WebView2 (BSD) ask for their text beside the programs, dlib (Boost) and SQLite (public domain) are named as well.
+# WebView2 (BSD) ask for their text beside the programs, dlib (Boost) and SQLite (public domain) are named as well,
+# and so do the runtimes of the devices, whose licenses their engines bring in engines/<variant>/licenses.
 #
 #    cmake -DBIN=<folder of the programs> -DPAYLOAD=<ZIP to write> -DSOURCE=<folder of the component>
 #          -DDLIB=<folder of dlib> -DWEBVIEW2=<folder of the verified files of the SDK of WebView2>
-#          -DWEBVIEW2_LOADER_SHA256=<SHA-256 of its loader> -P windows/payload.cmake
+#          -DWEBVIEW2_LOADER_SHA256=<SHA-256 of its loader> -DSTAMP=<build of the programs> -P windows/payload.cmake
 #
 # The members follow the rule of common/payload.h, which the installer applies again: parts of letters, digits, ".",
 # "_" and "-", separated by "/", neither starting nor ending with a dot, no device name of Windows, 200 characters at
@@ -20,7 +22,7 @@
 
 cmake_minimum_required(VERSION 3.16)
 
-foreach (v BIN PAYLOAD SOURCE DLIB WEBVIEW2 WEBVIEW2_LOADER_SHA256)
+foreach (v BIN PAYLOAD SOURCE DLIB WEBVIEW2 WEBVIEW2_LOADER_SHA256 STAMP)
    if (NOT DEFINED ${v} OR "${${v}}" STREQUAL "")
       message(FATAL_ERROR "payload.cmake needs -D${v}=...")
    endif()
@@ -58,8 +60,8 @@ foreach (file ${web_files})
       message(FATAL_ERROR "the payload needs ${BIN}/web/${file}")
    endif()
 endforeach()
-foreach (file ${web_files})
-   set(member "web/${file}")
+# A member of the payload under the rule of common/payload.h.
+function(check_member member)
    string(LENGTH "${member}" length)
    if (length GREATER 200)
       message(FATAL_ERROR "the name of ${member} is longer than the 200 characters a payload takes")
@@ -73,10 +75,52 @@ foreach (file ${web_files})
          message(FATAL_ERROR "${member} is no name of a payload (common/payload.h): rename it or leave it out")
       endif()
    endforeach()
-   list(APPEND members "${member}")
+endfunction()
+foreach (file ${web_files})
+   check_member("web/${file}")
+   list(APPEND members "web/${file}")
 endforeach()
 list(LENGTH web_files web_count)
 message(STATUS "Payload: the page of the window, ${web_count} files")
+
+# The engines of the devices that the build brought beside the programs (cmake/device_engines.cmake), of this build
+# alone, with the runtime of their device; the licenses of that runtime join those of the installation.
+set(device_licenses)
+foreach (variant cuda openvino)
+   set(dir "${BIN}/engines/${variant}")
+   if (NOT IS_DIRECTORY "${dir}")
+      continue()
+   endif()
+   set(stamp "")
+   if (EXISTS "${dir}/build-stamp.txt")
+      file(READ "${dir}/build-stamp.txt" stamp)
+      string(STRIP "${stamp}" stamp)
+   endif()
+   if (NOT stamp STREQUAL STAMP)
+      message(FATAL_ERROR "${dir} holds an engine of the build ${stamp}, these programs of ${STAMP}: build its tree "
+         "again, then this one")
+   endif()
+   set(name albireo-training-engine-${variant}.dll)
+   if (NOT EXISTS "${dir}/${name}")
+      message(FATAL_ERROR "the payload needs ${dir}/${name}")
+   endif()
+   file(GLOB_RECURSE files LIST_DIRECTORIES false RELATIVE "${BIN}" "${dir}/*")
+   set(count 0)
+   foreach (file ${files})
+      if (file STREQUAL "engines/${variant}/build-stamp.txt" OR file MATCHES "^engines/${variant}/licenses/")
+         continue()
+      endif()
+      check_member("${file}")
+      list(APPEND members "${file}")
+      math(EXPR count "${count} + 1")
+   endforeach()
+   file(GLOB licenses LIST_DIRECTORIES false "${dir}/licenses/*")
+   if (NOT licenses)
+      message(FATAL_ERROR "${dir}/licenses holds no license of the runtime of the engine ${variant}")
+   endif()
+   list(APPEND device_licenses ${licenses})
+   message(STATUS "Payload: the engine ${variant} and the runtime of its device, ${count} files")
+endforeach()
 
 # The licenses, copied in BIN/licenses, which the ZIP takes from there as the programs.
 set(license_names albireo-training dlib mbedtls cpp-httplib sqlite webview2)
@@ -86,6 +130,13 @@ file(MAKE_DIRECTORY "${BIN}/licenses")
 list(LENGTH license_names license_count)
 math(EXPR last "${license_count} - 1")
 set(license_members)
+foreach (text ${device_licenses})
+   get_filename_component(name "${text}" NAME)
+   check_member("licenses/${name}")
+   configure_file("${text}" "${BIN}/licenses/${name}" COPYONLY)
+   list(APPEND license_members "${name}")
+   list(APPEND members "licenses/${name}")
+endforeach()
 foreach (i RANGE ${last})
    list(GET license_names ${i} name)
    list(GET license_files ${i} text)
