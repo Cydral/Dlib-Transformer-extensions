@@ -4,6 +4,7 @@
 #define ALBIREO_TRAINING_CORE_HTTP_RELAY_H_
 
 #include <chrono>
+#include <mutex>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -64,6 +65,16 @@ namespace training
         // base: "https://cydral-technology.eu/api/training/v1/"; token: 64 hexadecimal digits.
         http_relay(const std::string& base, const std::string& token, int timeout_seconds = 60);
 
+        /*
+            The average rates of the transfers of this process with the relay, in bytes per second, as the settings
+            of the activity give them (resource_settings), 0 for no bound: a request whose body or answer holds 64 KiB
+            or more waits, before its body leaves or after its answer arrived, what a bucket of one second of rate
+            asks, a minute at most, the bucket keeping a minute of rate as debt at most; smaller requests never wait.
+            http_cancel_all() (host/http_fetch.h), with which a stop of the roles ends the requests, ends the waits
+            as well.
+        */
+        static void set_transfer_rates(double upload_bytes_per_second, double download_bytes_per_second);
+
         std::string register_installation();
         /*
             id: 32 hexadecimal digits the master chooses, or empty for one the relay draws; join_key:
@@ -108,6 +119,8 @@ namespace training
         std::string origin_, prefix_, token_;
         int timeout_;
         std::map<std::string, std::string> join_keys_;
+        // The pause a refusal of the relay asked for, which every thread of the client reads (0.2.0).
+        std::mutex blocked_m_;
         std::chrono::steady_clock::time_point blocked_until_;
     };
 }

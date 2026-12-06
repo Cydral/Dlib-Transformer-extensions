@@ -1228,6 +1228,23 @@ namespace
               read_text(join_path(root, "models/" + s3 + "/taken.bin")) == "theirs", "and keeps no entry for it");
         check(throws([&] { w.write_file(s3, "models/" + s1 + "/x.bin", "x"); }) &&
               throws([&] { w.write_file(s3, "models/x.bin", "x"); }), "a file goes into the folder of its session");
+        /*
+            A crash between the rename and the completion (0.2.0): the entry planned the size and the SHA-256 of its
+            file, whose final name a new writing of the same path and a purge free again; another file under that name
+            stays, as a foreign file.
+        */
+        const std::string crashed = "models/" + s3 + "/crashed.bin";
+        j.enter_file(s3, crashed, crashed + ".part-1", 4, sha256_hex("ours"));
+        write_text(join_path(root, crashed), "ours");
+        check(!throws([&] { w.write_file(s3, crashed, "again"); }) && w.read_file(crashed, 64) == "again",
+            "a writing takes back a path that a crash left before its completion, with the file the entry planned");
+        const std::string planted = "models/" + s3 + "/planted.bin";
+        j.enter_file(s3, planted, planted + ".part-1", 4, sha256_hex("ours"));
+        write_text(join_path(root, planted), "else");
+        const purge_report r4 = w.purge(s3);
+        check(read_text(join_path(root, planted)) == "else" && !file_exists(join_path(root, crashed)) &&
+              std::find(r4.foreign.begin(), r4.foreign.end(), planted) != r4.foreign.end(),
+            "a purge removes what the workspace wrote, and leaves a file that differs from what its entry planned");
         // Prefixes compare bytes.
         j.put("politique.\xC3\xA9t\xC3\xA9.a", "1");
         j.put("politique.\xC3\xA9t\xC3\xA9.b", "2");

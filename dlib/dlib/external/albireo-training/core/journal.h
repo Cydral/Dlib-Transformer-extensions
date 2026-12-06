@@ -143,12 +143,18 @@ namespace training
         // The named values whose name starts with prefix, as (name, value) pairs in the order of their names.
         std::vector<std::pair<std::string, std::string>> values(const std::string& prefix);
 
-        // Enters a file before it exists; throws when the path is entered already.
+        /*
+            Enters a file before it exists, with the size and the SHA-256 it is planned to have when known, which
+            tell a file a crash left under its final name before its completion; throws when the path is entered
+            already.
+        */
         long long enter_file(const std::string& session, const std::string& path, const std::string& temp,
-            long long planned);
+            long long planned, const std::string& sha256 = std::string());
         void complete_file(long long id, long long size, const std::string& sha256);
         void forget_file(long long id);
         std::vector<file_entry> files(const std::string& session = std::string());
+        // The bytes of the files of one area: the size of a complete file, the planned one of a file being written.
+        long long area_bytes(const std::string& session);
         bool find_file(const std::string& path, file_entry& entry);
         // The bytes the registry holds: for each file, the larger of its reservation and its size.
         long long registered_bytes();
@@ -157,13 +163,12 @@ namespace training
         std::vector<outgoing> outbox();
         void acknowledge(long long id);
 
-        // Runs f in one transaction: either every change of f is kept, or none.
         void put_document(const document_record& d);
-        bool find_document(const std::string& session, const std::string& id, document_record& d);
         std::vector<document_record> documents(const std::string& session);
         void forget_document(const std::string& session, const std::string& id);
         void erase_documents(const std::string& session);
 
+        // Runs f in one transaction: either every change of f is kept, or none.
         void transaction(const std::function<void()>& f);
 
         // Gives the pages that purges freed back to the disk.

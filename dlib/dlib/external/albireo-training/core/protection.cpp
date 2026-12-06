@@ -433,7 +433,9 @@ namespace training
         }
         tokens_ = std::min(rate_, tokens_ + (now - last_) * rate_);
         last_ = now;
-        tokens_ -= static_cast<double>(bytes);
+        // The debt holds a minute of rate at most (0.2.0): after a transfer far beyond the rate, the next ones wait a
+        // minute at most.
+        tokens_ = std::max(tokens_ - static_cast<double>(bytes), -60.0 * rate_);
         return tokens_ >= 0 ? 0 : -tokens_ / rate_;
     }
 }

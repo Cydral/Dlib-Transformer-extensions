@@ -270,6 +270,12 @@ else()
    file(GLOB openvino_licenses "${openvino_dir}/../../openvino-*.dist-info/licenses/LICENSE"
       "${openvino_dir}/../../openvino-*.dist-info/LICENSE" "${openvino_dir}/../../../../docs/licensing/LICENSE")
    training_runtime_license(openvino-license.txt ${openvino_licenses})
+   # The notices of the programs of third parties the runtime carries (0.2.0): oneTBB, oneDNN and the runtime.
+   foreach (notice onetbb_third-party-programs onednn_third-party-programs runtime-third-party-programs)
+      file(GLOB notice_files "${openvino_dir}/../../openvino-*.dist-info/licenses/licensing/${notice}.txt"
+         "${openvino_dir}/../../../../docs/licensing/${notice}.txt")
+      training_runtime_license(openvino-${notice}.txt ${notice_files})
+   endforeach()
 endif()
 foreach (name ${delayed})
    target_link_options(${engine} PRIVATE "/DELAYLOAD:${name}")

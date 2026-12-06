@@ -537,7 +537,6 @@ namespace
         void started_by_setup() { after_setup_ = true; }
         json selftest();
         bool secure() const { return secure_; }
-        const std::string& secure_error() const { return secure_error_; }
         // A logon, an unlock or a connection to a session: an input at once.
         void session_event() { session_event_at_ = now(); }
         // A resume of the computer, which Windows also makes of a start under its fast startup.
@@ -575,12 +574,14 @@ namespace
         bool start_worker(std::string& error);
         void stop_worker(bool now);
         void read_worker(channel* ch);
-        bool send_worker(const json& m);
         std::string workspace_folder();
-        bool connection_slot();
+        // A slot for a connection of an agent or of a window, of the logon session of its client (0.2.0).
+        bool connection_slot(HANDLE pipe, bool agent, unsigned long& session);
+        void release_slot(bool agent, unsigned long session);
         void open_workspace(const std::string& folder);
         std::shared_ptr<training_host> make_host();
         void start_host();
+        std::string start_failure_;            // the last failure of start_host(), logged once
         void stop_host();
         void roles_loop(std::atomic<bool>& stop);
         void corpus_inventory(std::shared_ptr<training_host> host);
@@ -603,7 +604,14 @@ namespace
         host_profile profile_;                  // what the defaults of the activity take from this computer
         resource_settings defaults_;            // those defaults (host_defaults())
         std::atomic<double> session_event_at_{-100};
-        std::atomic<int> connections_{0};
+        /*
+            The connections at once (0.2.0): 16 of the agents and 32 of the windows, each logon session holding 2
+            of the agents and 8 of the windows at most, so that the connections an account holds open shut out
+            neither the other sessions nor the other pipe.
+        */
+        std::mutex slots_m_;
+        int agent_connections_ = 0, window_connections_ = 0;
+        std::map<unsigned long, int> agent_sessions_, window_sessions_;
         std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
         std::mutex m_;
         settings_file settings_;
@@ -720,6 +728,7 @@ namespace
             std::atomic<int>& count;
         };
         std::atomic<int> master_data_calls_{0};        // readings under way, which a stop of the roles waits for
+        std::atomic<int> purge_calls_{0};              // purges under way, which an uninstallation waits for
         std::atomic<bool> master_data_stop_{false};    // the roles stop or uninstall: no reading runs or starts
         void end_collector();
         std::thread corpus_thread_;
@@ -732,6 +741,8 @@ namespace
         std::atomic<bool> held_by_user_{false};
         double corpus_tried_ = -1e9;           // the last start of an inventory, on the thread of the roles
         std::atomic<bool> corpus_stop_{false};
+        // Whether the inventory under way was asked from the window, which the presence of the user lets run.
+        std::atomic<bool> corpus_asked_{false};
 
         /*
             The generation of the dialogues of a distillation (core/distillation.h), on a thread of its own: the
@@ -749,7 +760,7 @@ namespace
             std::string data_folder;        // its passages read under the local policy, pseudonymized as it asks
         };
         // Reads the generative models of Albireo again into albireo_models_; false when Albireo does not answer.
-        bool read_albireo_models(const service_client& albireo);
+        bool read_albireo_models(const albireo_link& albireo);
         json distillation_start(const json& request);
         void distillation_run(const distillation_job& job);
         // Asks the generation to stop and waits for its end, seconds at most; false when it runs still.
@@ -761,8 +772,8 @@ namespace
         // leaves a record to the generation under way and waits ten minutes between two requests, where a generation
         // and the uninstallation ask at once. restore_locked() is called under albireo_model_m_; both return false
         // when the record remains.
-        bool restore_albireo_model(service_client& albireo, bool from_prober = false);
-        bool restore_locked(service_client& albireo, bool throttled = false);
+        bool restore_albireo_model(albireo_link& albireo, bool from_prober = false);
+        bool restore_locked(albireo_link& albireo, bool throttled = false);
         /*
             The steps of a teacher, which the generation of the master and that of a student of this computer
             (D25) share: fetch_teacher() has Albireo download a model of its catalog it does not hold, telling
@@ -772,10 +783,10 @@ namespace
             std::runtime_error with what failed, and a stop ends a question at once, which Albireo then cancels,
             and a download, cancelled in Albireo when fetch_teacher() started it.
         */
-        void fetch_teacher(service_client& albireo, const std::string& model, json& overview,
+        void fetch_teacher(albireo_link& albireo, const std::string& model, json& overview,
             const std::function<bool()>& stopped, const std::function<void(long long)>& progress);
-        void serve_teacher(service_client& albireo, const std::string& model, const std::function<void()>& loading);
-        teacher_answer ask_teacher(service_client& albireo, const std::string& model, const std::string& instructions,
+        void serve_teacher(albireo_link& albireo, const std::string& model, const std::function<void()>& loading);
+        teacher_answer ask_teacher(albireo_link& albireo, const std::string& model, const std::string& instructions,
             const std::string& question, long long max_tokens, double temperature, unsigned long seed,
             const std::function<bool()>& stopped, bool student = false);
         /*
@@ -817,7 +828,7 @@ namespace
         void write_teachers_locked(json record);
         // Removes from Albireo the teachers of the record but keep (a digest); all: the uninstallation, which
         // cancels their downloads and removes the record. Returns the teachers of the record Albireo keeps.
-        size_t remove_teachers_locked(service_client& albireo, const std::string& keep, bool all);
+        size_t remove_teachers_locked(albireo_link& albireo, const std::string& keep, bool all);
         // The merged model of an export, written by the service before the client copies it.
         std::string export_staging_file() const { return join_path(folder_, "export-model.gguf"); }
         double restore_logged_ = -1e9;         // the last error of a restore in the log, under albireo_model_m_
@@ -870,7 +881,7 @@ namespace
     void training_service::albireo_prober(std::atomic<bool>& stop)
     {
         // The requests to Albireo may wait seconds: they stay out of the loop of 500 ms.
-        service_client albireo;
+        albireo_link albireo;
         double reloaded = now(), models_read = -1000;
         /*
             The requests Albireo had counted at the last look, those the student had counted before it, whether a
@@ -880,6 +891,7 @@ namespace
         unsigned long long seen_asked = 0;
         bool seen_transit = false;
         double others_at = -1, forgot = -1000;
+        std::string distrust_told;
         while (!stop)
         {
             if (now() - reloaded > 300)
@@ -887,6 +899,21 @@ namespace
                 albireo.reload();
                 reloaded = now();
             }
+            /*
+                An Albireo installed whose folder is not protected, or whose service has not written its token, receives
+                nothing and holds nothing back, as an Albireo absent; the log says so once (0.2.0).
+            */
+            std::string distrust;
+            const bool registered = albireo_link::installed();
+            const bool trusted = albireo.trusted(distrust);
+            if (registered && !trusted)
+            {
+                if (distrust != distrust_told)
+                    log_warning("albireo: " + distrust + "; the component sends it nothing");
+                distrust_told = distrust;
+            }
+            else
+                distrust_told.clear();
             // The models the window offers, read again every five minutes, and every minute while Albireo does not
             // answer.
             if (now() - models_read > 300)
@@ -898,8 +925,12 @@ namespace
             const bool answered = albireo.poll("/albireo/v1/status", status, error, 2);
             const long flight_after = student_in_flight_.load();
             const unsigned long long asked_after = student_asked_.load();
-            // Albireo installed that does not answer is taken as busy, so that training pauses.
-            const bool installed = answered || !albireo.data_dir().empty();
+            /*
+                Albireo installed that does not answer is taken as busy, so that training pauses; a computer without
+                Albireo, whose folder another account may have made, and an Albireo the component does not trust are
+                never held back by it (0.2.0).
+            */
+            const bool installed = answered || (registered && trusted);
             double idle = -1;
             if (answered)
             {
@@ -1076,7 +1107,7 @@ namespace
         }
     }
 
-    bool training_service::read_albireo_models(const service_client& albireo)
+    bool training_service::read_albireo_models(const albireo_link& albireo)
     {
         // The generative models of Albireo the window offers as teachers and as the models of a session of adapters:
         // what the web application of Albireo shows to every user of this computer, 64 at most, without the files.
@@ -1226,7 +1257,7 @@ namespace
         distillation_["generated"] = generated;
     }
 
-    bool training_service::restore_albireo_model(service_client& albireo, bool from_prober)
+    bool training_service::restore_albireo_model(albireo_link& albireo, bool from_prober)
     {
         // The prober does not wait behind a teacher that Albireo loads: it looks at the activity of Albireo meanwhile.
         std::unique_lock<std::mutex> lock(albireo_model_m_, std::defer_lock);
@@ -1246,7 +1277,7 @@ namespace
         return restore_locked(albireo, from_prober);
     }
 
-    bool training_service::restore_locked(service_client& albireo, bool throttled)
+    bool training_service::restore_locked(albireo_link& albireo, bool throttled)
     {
         std::string sealed;
         if (!read_file(albireo_restore_file(), sealed, 1 << 16))
@@ -1418,7 +1449,7 @@ namespace
         return true;
     }
 
-    void training_service::fetch_teacher(service_client& albireo, const std::string& model, json& overview,
+    void training_service::fetch_teacher(albireo_link& albireo, const std::string& model, json& overview,
         const std::function<bool()>& stopped, const std::function<void(long long)>& progress)
     {
         const json* entry = model_entry(overview, model);
@@ -1476,7 +1507,7 @@ namespace
         }
     }
 
-    void training_service::serve_teacher(service_client& albireo, const std::string& model,
+    void training_service::serve_teacher(albireo_link& albireo, const std::string& model,
         const std::function<void()>& loading)
     {
         std::string error;
@@ -1507,7 +1538,7 @@ namespace
             throw std::runtime_error("Albireo does not serve the teacher");
     }
 
-    teacher_answer training_service::ask_teacher(service_client& albireo, const std::string& model,
+    teacher_answer training_service::ask_teacher(albireo_link& albireo, const std::string& model,
         const std::string& instructions, const std::string& question, long long max_tokens, double temperature,
         unsigned long seed, const std::function<bool()>& stopped, bool student)
     {
@@ -1633,7 +1664,7 @@ namespace
             p.reason = "teacher";
             return p;
         }
-        service_client albireo;
+        albireo_link albireo;
         json overview;
         std::string error;
         if (!albireo.get("/albireo/v1/models", overview, error, 30))
@@ -1960,7 +1991,7 @@ namespace
             throw std::runtime_error("the record of the teachers downloaded for the subscriptions cannot be written");
     }
 
-    size_t training_service::remove_teachers_locked(service_client& albireo, const std::string& keep, bool all)
+    size_t training_service::remove_teachers_locked(albireo_link& albireo, const std::string& keep, bool all)
     {
         json record = read_teachers_locked();
         const size_t noted = record["teachers"].size();
@@ -2066,7 +2097,7 @@ namespace
         // does not answer now.
         try
         {
-            service_client albireo;
+            albireo_link albireo;
             restore_albireo_model(albireo);
         }
         catch (const std::exception& e)
@@ -2134,7 +2165,7 @@ namespace
         };
         distillation_counts counts;
         std::string failure;
-        service_client albireo;
+        albireo_link albireo;
         std::unique_ptr<dialogue_store> store;
         const auto show = [&](const std::string& step, size_t k) {
             json v = json::object();
@@ -2372,12 +2403,6 @@ namespace
             }
         }
         client_->abandon("the worker ended");
-    }
-
-    bool training_service::send_worker(const json& m)
-    {
-        std::lock_guard<std::mutex> lock(worker_send_m_);
-        return worker_channel_ && worker_channel_->send(m.dump());
     }
 
     bool training_service::send_control(const json& m)
@@ -2848,7 +2873,15 @@ namespace
         }
         const std::string id_path = join_path(state, "workspace.id");
         std::string id;
-        if (!file_exists(id_path) || !read_file(id_path, id, 64) || id.size() != 32)
+        // An identifier the disk does not give now is never drawn again: the marker of the workspace would no longer
+        // match it, and the roles would stay off for good. They stay off until the next start of the service, which
+        // reads it again.
+        if (file_exists(id_path))
+        {
+            if (!read_file(id_path, id, 64) || id.size() != 32)
+                throw std::runtime_error("the identifier of the workspace cannot be read now");
+        }
+        else
         {
             id = to_hex(random_bytes(16));
             if (!write_file_atomic(id_path, id))
@@ -2948,7 +2981,7 @@ namespace
             overview comes from the service of Albireo, whose certificate the client checks.
         */
         hs.base_model_path = [](const std::string& id) {
-            service_client albireo;
+            albireo_link albireo;
             json overview;
             std::string error;
             if (!albireo.get("/albireo/v1/models", overview, error, 15))
@@ -2960,7 +2993,7 @@ namespace
             return file;
         };
         hs.find_base_model = [](const std::string& digest, long long bytes) {
-            service_client albireo;
+            albireo_link albireo;
             json overview;
             std::string error;
             if (!albireo.get("/albireo/v1/models", overview, error, 15))
@@ -2989,6 +3022,12 @@ namespace
         };
         hs.generated_documents = [store_documents] { return store_documents(false); };
         hs.common_documents = [store_documents] { return store_documents(true); };
+        hs.generated_bytes = [this] {
+            if (!ws_ || !journal_)
+                return 0LL;
+            dialogue_store store(*ws_, *journal_, store_seal, store_open);
+            return store.bytes();
+        };
         // The generative models of Albireo as the teachers of a distillation whose students write their dialogues.
         hs.teachers.prepare = [this](const std::string& model, const local_policy& policy,
                                      const std::function<bool()>& stop) {
@@ -2997,7 +3036,7 @@ namespace
         hs.teachers.ask = [this](const std::string& model, const std::string& instructions, const std::string& question,
                                  long long max_tokens, double temperature, unsigned long seed,
                                  const std::function<bool()>& stop) {
-            service_client albireo;
+            albireo_link albireo;
             return ask_teacher(albireo, model, instructions, question, max_tokens, temperature, seed, [&] {
                 return stop() || uninstalling_.load() || service_stops_.load();
             }, true);
@@ -3007,11 +3046,12 @@ namespace
         // joins no such session; the end of a subscription removes the teachers it downloaded.
         hs.teachers.allowed = [this] { return computing_.load(); };
         hs.teachers.present = [this] {
-            // The prober may not have looked yet at a join that follows the start of the service.
+            // The prober may not have looked yet at a join that follows the start of the service: an Albireo the
+            // component does not trust is absent there as well (0.2.0).
             if (albireo_installed_)
                 return true;
-            const service_client albireo;
-            return !albireo.data_dir().empty();
+            std::string why;
+            return albireo_link::installed() && albireo_link().trusted(why);
         };
         hs.teachers.forget = [this] {
             // The teachers of the subscription that ended are held no more: the prober removes them an hour later,
@@ -3025,6 +3065,21 @@ namespace
             write_teachers_locked(record);
         };
         hs.purge = [this](const std::string& area) {
+            // An area the host names: 32 hexadecimal digits in lower case, never empty, which the journal would read
+            // as every area (0.2.0).
+            bool named = area.size() == 32;
+            for (char c : area)
+                named = named && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+            if (!named)
+                throw std::runtime_error("no area of the workspace is named " + area);
+            // Counted while it runs: a join purges outside the lock of the roles, and the uninstallation waits for it
+            // before it releases the workspace (0.2.0).
+            struct purging
+            {
+                std::atomic<int>& calls;
+                explicit purging(std::atomic<int>& c) : calls(c) { ++calls; }
+                ~purging() { --calls; }
+            } under_way(purge_calls_);
             const purge_report r = ws_->purge(area);
             journal_->erase_documents(area);
             forget_corpus(*journal_, *pseudalis_, area);
@@ -3062,11 +3117,15 @@ namespace
             h->start();
             std::lock_guard<std::mutex> lock(host_m_);
             host_ = h;
+            start_failure_.clear();
             log_info("roles: started");
         }
         catch (const std::exception& e)
         {
-            log_error(std::string("roles: ") + e.what());
+            // Tried again every two seconds: a failure that repeats is logged once (0.2.0).
+            if (e.what() != start_failure_)
+                log_error(std::string("roles: ") + e.what());
+            start_failure_ = e.what();
         }
     }
 
@@ -3132,7 +3191,8 @@ namespace
     {
         // Every two seconds: the roles follow the switch of the component (off, it reads nothing and contacts no
         // relay), the sessions that ended are purged or closed, the window gets their state, and the inventory of
-        // the subscription starts when it is due.
+        // the subscription starts when it is due. A failure that repeats from look to look is logged once (0.2.0).
+        std::string last_failure;
         while (!stop)
         {
             if (uninstalling_)
@@ -3172,10 +3232,13 @@ namespace
                     h->tick();
                     roles = roles_status(*h);
                     read = true;
+                    last_failure.clear();
                 }
                 catch (const std::exception& e)
                 {
-                    log_error(std::string("roles: ") + e.what());
+                    if (e.what() != last_failure)
+                        log_error(std::string("roles: ") + e.what());
+                    last_failure = e.what();
                 }
                 student_active_ = roles.contains("student");
                 /*
@@ -3200,6 +3263,7 @@ namespace
                         corpus_stop_ = false;
                         corpus_served_ = corpus_asks_.load();
                         corpus_tried_ = now();
+                        corpus_asked_ = asked;
                         corpus_running_ = true;
                         corpus_thread_ = std::thread([this, h] { corpus_inventory(h); });
                     }
@@ -3249,7 +3313,7 @@ namespace
         size_t teachers_left = 0;
         if (generation_ended)
         {
-            service_client albireo;
+            albireo_link albireo;
             {
                 std::lock_guard<std::mutex> lock(albireo_model_m_);
                 albireo_restored = restore_locked(albireo);
@@ -3350,13 +3414,20 @@ namespace
         }
         h.reset();
         student_active_ = false;
+        // A purge of the roles still under way outside their lock (a join that takes back what a former subscription
+        // left) holds the workspace and the journal: the uninstallation waits for it a minute at most, then keeps
+        // the data of the component (0.2.0).
+        for (int k = 0; k < 600 && purge_calls_ > 0; ++k)
+            Sleep(100);
         // What the roles leave: every area the registry of the workspace knows, the corpora of Pseudalis, the
         // journal and the folder of the state. The folder of the state, the marker of the workspace and the
         // settings, which name the workspace, stay unless the purge ran whole, and the installer names the
         // workspace whose files may remain.
         bool purged = false;
         const std::string workspace_root = ws_ ? ws_->root() : workspace_folder();
-        if (ws_ && journal_)
+        if (purge_calls_ > 0)
+            report["purge_error"] = "a purge of the roles did not end";
+        else if (ws_ && journal_)
         {
             try
             {
@@ -4738,6 +4809,7 @@ namespace
         applied.enabled = enabled && confined;
         bool switched_on = enabled;
         protection_engine engine(applied, budget.reserve);
+        http_relay::set_transfer_rates(applied.upload_bytes_per_second, applied.download_bytes_per_second);
         std::string last_reasons = "-";
         // The processor time Albireo takes while the student holds its teacher, charged to the student.
         albireo_process_time albireo_time;
@@ -4762,6 +4834,9 @@ namespace
                     applied.enabled = settings_.enabled && confined;
                     switched_on = settings_.enabled;
                     engine.set_settings(applied);
+                    // The rates of the transfers with the relay (0.2.0).
+                    http_relay::set_transfer_rates(applied.upload_bytes_per_second,
+                        applied.download_bytes_per_second);
                     settings_changed_ = false;
                 }
             }
@@ -4800,6 +4875,23 @@ namespace
                 by_user = by_user && (w == "user_active" || w == "gpu_active" || w == "busy_display" ||
                     w == "agent_missing");
             held_by_user_ = by_user;
+            /*
+                An inventory under way follows the rules of protection (0.2.0): a pause ends it, what it decided staying
+                for the next one, except the presence of the user alone for an inventory the window asked for; while
+                the computer computes, its collector takes the cap of the processors of the worker.
+            */
+            if (corpus_running_ && !corpus_stop_ && !d.compute && !(corpus_asked_ && by_user))
+            {
+                corpus_stop_ = true;
+                end_collector();
+                log_info("inventory: stopped by the protection of the computer; it is taken again later");
+            }
+            {
+                std::lock_guard<std::mutex> lock(collector_m_);
+                std::string cap_error;
+                if (collector_job_ && d.compute)
+                    collector_job_->set_cpu_cap(std::max(1, d.cpu_cap_percent), cap_error);
+            }
             std::string reasons;
             for (const auto& w : d.reasons) reasons += (reasons.empty() ? "" : ",") + w;
             if (reasons != last_reasons)
@@ -4960,15 +5052,32 @@ namespace
         return h;
     }
 
-    bool training_service::connection_slot()
+    bool training_service::connection_slot(HANDLE pipe, bool agent, unsigned long& session)
     {
-        // At most 32 connections at once: a flood of them is refused instead of exhausting the threads.
-        if (++connections_ > 32)
+        // A flood of connections is refused instead of exhausting the threads, an account at a time.
+        ULONG id = 0;
+        session = GetNamedPipeClientSessionId(pipe, &id) ? id : 0xFFFFFFFFul;
+        std::lock_guard<std::mutex> lock(slots_m_);
+        int& all = agent ? agent_connections_ : window_connections_;
+        int& mine = (agent ? agent_sessions_ : window_sessions_)[session];
+        if (all >= (agent ? 16 : 32) || mine >= (agent ? 2 : 8))
         {
-            --connections_;
+            if (mine == 0)
+                (agent ? agent_sessions_ : window_sessions_).erase(session);
             return false;
         }
+        ++all;
+        ++mine;
         return true;
+    }
+
+    void training_service::release_slot(bool agent, unsigned long session)
+    {
+        std::lock_guard<std::mutex> lock(slots_m_);
+        --(agent ? agent_connections_ : window_connections_);
+        std::map<unsigned long, int>& sessions = agent ? agent_sessions_ : window_sessions_;
+        if (--sessions[session] <= 0)
+            sessions.erase(session);
     }
 
     void training_service::agent_server(std::atomic<bool>& stop)
@@ -4985,15 +5094,20 @@ namespace
                 continue;
             }
             first = false;
-            if ((ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) && connection_slot())
+            unsigned long session = 0;
+            if ((ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) &&
+                connection_slot(pipe, true, session))
             {
                 try
                 {
-                    std::thread([this, pipe] { agent_connection(pipe); --connections_; }).detach();
+                    std::thread([this, pipe, session] {
+                        agent_connection(pipe);
+                        release_slot(true, session);
+                    }).detach();
                 }
                 catch (const std::exception&)
                 {
-                    --connections_;
+                    release_slot(true, session);
                     CloseHandle(pipe);
                 }
             }
@@ -5105,15 +5219,20 @@ namespace
                 continue;
             }
             first = false;
-            if ((ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) && connection_slot())
+            unsigned long session = 0;
+            if ((ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) &&
+                connection_slot(pipe, false, session))
             {
                 try
                 {
-                    std::thread([this, pipe] { ui_connection(pipe); --connections_; }).detach();
+                    std::thread([this, pipe, session] {
+                        ui_connection(pipe);
+                        release_slot(false, session);
+                    }).detach();
                 }
                 catch (const std::exception&)
                 {
-                    --connections_;
+                    release_slot(false, session);
                     CloseHandle(pipe);
                 }
             }
@@ -5296,10 +5415,9 @@ namespace
             const local_policy p = local_policy::from_json(o.raw("policy"));
             o.done();
             std::shared_ptr<training_host> h = host();
-            if (h && h->has_subscription())
+            // The check and the change under one lock of the host, which the end of a join holds too (0.2.0).
+            if (h && !h->set_policy_unless_subscribed(p))
                 throw std::runtime_error("the policy is frozen during a subscription: leave the session first");
-            if (h)
-                h->set_policy(p);
             {
                 std::lock_guard<std::mutex> lock(m_);
                 settings_.policy = p;
@@ -5309,7 +5427,7 @@ namespace
             // A host started meanwhile took the former policy: it takes this one for its next subscription.
             std::shared_ptr<training_host> now_host = host();
             if (now_host && now_host != h)
-                now_host->set_policy(p);
+                now_host->set_policy_unless_subscribed(p);
         }
         else if (type.compare(0, 7, "master_") == 0 || type.compare(0, 8, "student_") == 0 || type == "inventory")
         {

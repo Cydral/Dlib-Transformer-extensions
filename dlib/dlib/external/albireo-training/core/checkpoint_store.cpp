@@ -116,6 +116,23 @@ namespace training
         return names;
     }
 
+    void workspace_checkpoint_store::remove_unnamed(const std::set<std::string>& named)
+    {
+        for (const std::string& name : stored_parts())
+        {
+            if (named.count(name))
+                continue;
+            try
+            {
+                ws_.remove_file(part_path(name));
+            }
+            catch (const std::exception&)
+            {
+                // A file held by another program, or a link, stays for the next call.
+            }
+        }
+    }
+
     void workspace_checkpoint_store::commit(const std::string& record, const std::vector<std::string>& parts)
     {
         std::ostringstream out;
@@ -129,11 +146,10 @@ namespace training
         wipe_secret(plain);
         if (!write_file_atomic(record_path_, sealed))
             throw std::runtime_error("checkpoint: the record cannot be written in " + record_path_);
-        // The parts the record no longer names go once it is on the disk.
+        // The parts the record no longer names go once it is on the disk; one that cannot go now goes at the next
+        // checkpoint or load, and fails neither.
         const std::set<std::string> named(parts.begin(), parts.end());
-        for (const std::string& name : stored_parts())
-            if (!named.count(name))
-                ws_.remove_file(part_path(name));
+        remove_unnamed(named);
         known_ = named;
     }
 
@@ -181,9 +197,7 @@ namespace training
         wipe_secret(key);
         // What a checkpoint cut short wrote after the record goes.
         const std::set<std::string> named(parts.begin(), parts.end());
-        for (const std::string& name : stored_parts())
-            if (!named.count(name))
-                ws_.remove_file(part_path(name));
+        remove_unnamed(named);
         known_ = named;
         return true;
     }
@@ -192,8 +206,9 @@ namespace training
     {
         if (file_exists(record_path_) && !remove_file(record_path_))
             throw std::runtime_error("checkpoint: the record cannot be removed from " + record_path_);
-        for (const std::string& name : stored_parts())
-            ws_.remove_file(part_path(name));
+        // The parts, sealed under a key that went with the record; one that another program holds stays in the area,
+        // whose purge decides (0.2.0).
+        remove_unnamed(std::set<std::string>());
         known_.clear();
         // A checkpoint written after the erasure takes a key of its own.
         wipe_secret(key_);

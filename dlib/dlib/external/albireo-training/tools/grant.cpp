@@ -113,6 +113,39 @@ namespace
         return false;
     }
 
+    /*
+        Whether path lies in a repository of git: a folder .git, or the file .git of a worktree, in the folder of
+        path or above it (0.2.0). The private key of the operator stays outside every repository.
+    */
+    bool inside_repository(const std::string& path)
+    {
+#if defined(_WIN32)
+        wchar_t full[32768];
+        const DWORD n = GetFullPathNameW(widen(path).c_str(), 32768, full, nullptr);
+        if (n == 0 || n >= 32768)
+            return true;
+        std::string folder = narrow(full);
+        const char separator = '\\';
+#else
+        char* real = ::realpath(".", nullptr);
+        std::string folder = path.empty() || path[0] != '/' ? std::string(real ? real : ".") + "/" + path : path;
+        std::free(real);
+        const char separator = '/';
+#endif
+        for (;;)
+        {
+            const size_t at = folder.find_last_of(separator == '/' ? "/" : "\\/");
+            if (at == std::string::npos)
+                return false;
+            folder.erase(at);
+            const std::string git = (folder.empty() ? std::string(1, separator) : folder) + separator + ".git";
+            if (file_exists(git) || dir_exists(git))
+                return true;
+            if (folder.empty() || (folder.size() == 2 && folder[1] == ':'))
+                return false;
+        }
+    }
+
     // Overwrites a private key held in memory once it has served.
     void wipe(std::string& s)
     {
@@ -137,6 +170,12 @@ int main(int argc, char** argv)
     {
         if (action == "keygen" && argc == 4)
         {
+            if (inside_repository(argv[2]))
+            {
+                std::cerr << argv[2] << " lies in a repository of git: the private key stays outside every "
+                             "repository\n";
+                return 1;
+            }
             const key_pair k = key_pair::generate();
             if (file_exists(argv[3]))
             {

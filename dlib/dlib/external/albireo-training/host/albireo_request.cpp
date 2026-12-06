@@ -9,6 +9,8 @@
 
 #include "albireo_request.h"
 
+#include <windows.h>
+
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -20,7 +22,63 @@ namespace albireo
 {
 namespace training
 {
-    bool send_stoppable(const service_client& albireo, const std::string& path, const json& body, json& out,
+    bool albireo_link::installed()
+    {
+        std::wstring raw(32767, L'\0');
+        DWORD size = static_cast<DWORD>(raw.size() * sizeof(wchar_t));
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Albireo", L"DataDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                nullptr, &raw[0], &size) != ERROR_SUCCESS)
+            return false;
+        return raw[0] != L'\0';
+    }
+
+    bool albireo_link::trusted(std::string& why) const
+    {
+        const std::string dir = data_dir();
+        if (!installed() || dir.empty())
+        {
+            why = "Albireo is not installed";
+            return false;
+        }
+        const std::string certificates = join_path(dir, "certificates");
+        const std::string settings = join_path(dir, "settings.json");
+        if (!folder_admin_only(dir) || !folder_admin_only(certificates) ||
+            !owned_by_system(join_path(certificates, "albireo-authority.crt")) ||
+            !owned_by_system(join_path(dir, "admin.token")) || (file_exists(settings) && !owned_by_system(settings)))
+        {
+            why = "the data folder of Albireo is not protected";
+            return false;
+        }
+        return true;
+    }
+
+    bool albireo_link::get(const std::string& path, json& out, std::string& error, int timeout_seconds) const
+    {
+        out = json();
+        return trusted(error) && service_client::get(path, out, error, timeout_seconds);
+    }
+
+    bool albireo_link::send(const char* method, const std::string& path, const json& body, json& out,
+        std::string& error, int timeout_seconds) const
+    {
+        out = json();
+        return trusted(error) && service_client::send(method, path, body, out, error, timeout_seconds);
+    }
+
+    bool albireo_link::poll(const std::string& path, json& out, std::string& error, int timeout_seconds) const
+    {
+        out = json();
+        return trusted(error) && service_client::poll(path, out, error, timeout_seconds);
+    }
+
+    bool albireo_link::upload(const std::string& path, const std::string& file,
+        const std::function<bool(uint64_t, uint64_t)>& progress, json& out, std::string& error) const
+    {
+        out = json();
+        return trusted(error) && service_client::upload(path, file, progress, out, error);
+    }
+
+    bool send_stoppable(const albireo_link& albireo, const std::string& path, const json& body, json& out,
         std::string& error, int timeout_seconds, const std::function<bool()>& stopped)
     {
         out = json();
@@ -29,6 +87,8 @@ namespace training
             error = "stopped";
             return false;
         }
+        if (!albireo.trusted(error))
+            return false;
         // The token of the data folder of Albireo, read at each request as service_client reads it.
         std::string token;
         if (!read_file(join_path(albireo.data_dir(), "admin.token"), token, 4096))
@@ -86,8 +146,29 @@ namespace training
                 cut = cut || stop;
             }
         });
-        const httplib::Headers headers = {{"X-Albireo-Admin", token}};
-        httplib::Result r = client.Post(path, headers, body.dump(), "application/json");
+        /*
+            The answer is read within its bound as it arrives (16 MiB, far beyond an answer at the bound of tokens a
+            teacher receives), never buffered beyond it (0.2.0).
+        */
+        const size_t max_answer = 16u << 20;
+        std::string answer;
+        bool too_large = false;
+        httplib::Request req;
+        req.method = "POST";
+        req.path = path;
+        req.headers = {{"X-Albireo-Admin", token}, {"Content-Type", "application/json"}};
+        req.body = body.dump();
+        req.content_receiver = [&answer, &too_large, max_answer](const char* data, size_t length, uint64_t,
+                                                                 uint64_t) {
+            if (answer.size() + length > max_answer)
+            {
+                too_large = true;
+                return false;
+            }
+            answer.append(data, length);
+            return true;
+        };
+        httplib::Result r = client.send(req);
         {
             std::lock_guard<std::mutex> lock(m);
             done = true;
@@ -100,12 +181,17 @@ namespace training
             stopped_here = cut;
         }
         // An answer read whole before the stop is kept.
+        if (too_large)
+        {
+            error = "the answer of Albireo exceeds its bound";
+            return false;
+        }
         if (!r)
         {
             error = stopped_here ? std::string("stopped") : httplib::to_string(r.error());
             return false;
         }
-        out = json::parse_or_null(r->body);
+        out = json::parse_or_null(answer);
         if (r->status >= 400)
         {
             const json& e = out["error"];

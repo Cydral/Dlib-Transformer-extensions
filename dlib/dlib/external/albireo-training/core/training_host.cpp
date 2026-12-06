@@ -48,6 +48,18 @@ namespace training
 #endif
         }
 
+        // An area of the workspace that the host purges: 32 hexadecimal digits in lower case, never empty, which the
+        // journal would read as every area (0.2.0).
+        bool area_name(const std::string& area)
+        {
+            if (area.size() != 32)
+                return false;
+            for (char c : area)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                    return false;
+            return true;
+        }
+
         // The plan of the adapters of a session, as its record and its description keep it.
         json adapters_json(const adapter_settings& a)
         {
@@ -807,13 +819,21 @@ namespace training
         const std::string path = join_path(folder_, "host.record");
         std::string sealed;
         record_ = json::object();
-        if (!file_exists(path) || !read_file(path, sealed, 1 << 24))
+        if (!file_exists(path))
             return;
+        /*
+            A record the disk does not give now, or out of its form, is never taken for an absent one: written over,
+            it would lose the identity of the master, the spending of the privacy budgets and the subscription. The
+            roles stay off and the service tries again.
+        */
+        if (!read_file(path, sealed, 1 << 28))
+            throw std::runtime_error("the record of the roles cannot be read now");
         std::string plain = services_.open(sealed);
         const json j = json::parse_or_null(plain);
         wipe_secret(plain);
-        if (j.is_object())
-            record_ = j;
+        if (!j.is_object())
+            throw schema_error("the record of the roles is out of its form");
+        record_ = j;
         /*
             The single session of a master of a former version becomes the default schema of its pool, under the
             names of its checkpoint and of its orders, which stay; a session ending and purged as before.
@@ -910,7 +930,8 @@ namespace training
         for (const auto& entry : masters().items())
         {
             const std::string& session = entry.first;
-            if (slot(session).runner)
+            // A session whose purge stopped before its end is purged again by tick(), never restored.
+            if (slot(session).runner || entry.second["purging"].as_bool(false))
                 continue;
             try
             {
@@ -929,6 +950,10 @@ namespace training
             }
             catch (const std::exception& e)
             {
+                // A restore that fails (a disk or a seal not ready yet) is taken again by tick() a while later.
+                if (entry.second["created"].as_bool(false) && !slot(session).runner)
+                    slot(session).restore_retry_at = services_.clock() + std::max<long long>(1,
+                        services_.restart_seconds);
                 event(std::string("master: ") + e.what());
             }
         }
@@ -1314,6 +1339,17 @@ namespace training
             event("master: version " + version + " did not reach the relay; session " + entry.first +
                 " is the current version of its schema again" + (paused_here ? ", resumed" : ""));
         }
+    }
+
+    void training_host::check_generated_bytes()
+    {
+        // The sealed bytes of the batches, a little above their texts: a sixteenth more is taken.
+        if (!services_.generated_bytes)
+            return;
+        const long long held = services_.generated_bytes();
+        if (held > max_master_data_bytes + (max_master_data_bytes >> 4))
+            throw std::runtime_error("the dialogues of this computer hold " + std::to_string(held >> 20) +
+                " MiB, beyond the " + std::to_string(max_master_data_bytes >> 20) + " MiB a session carries");
     }
 
     json training_host::create_session(const master_request& req)
@@ -1945,6 +1981,7 @@ namespace training
                 */
                 if (services_.generated_documents)
                 {
+                    check_generated_bytes();
                     std::vector<std::string> dialogues = services_.generated_documents();
                     documents.insert(documents.end(), std::make_move_iterator(dialogues.begin()),
                         std::make_move_iterator(dialogues.end()));
@@ -1961,6 +1998,7 @@ namespace training
             {
                 if (!services_.generated_documents)
                     throw std::runtime_error("the generation of dialogues is not available on this computer");
+                check_generated_bytes();
                 std::vector<std::string> dialogues = services_.generated_documents();
                 if (services_.common_documents)
                     common = services_.common_documents();
@@ -2741,6 +2779,33 @@ namespace training
             if (!force && s.runner && !s.runner->snapshot().finished)
                 throw waiting_for_relay("the end of the session has not reached the relay yet: purge it once it "
                     "has, or purge it on this computer alone");
+            /*
+                A purge that stops before its end is taken again by tick(), at a start of the roles as well, here
+                alone once the administrator asked it so (0.2.0). The mark reaches the disk before anything changes:
+                a record that cannot be written leaves the session as it was.
+            */
+            json& m = masters()[session];
+            const bool purging = m["purging"].as_bool(false), alone = m["purge_alone"].as_bool(false);
+            if (!purging || (force && !alone))
+            {
+                m["purging"] = true;
+                m["purge_alone"] = force || alone;
+                try
+                {
+                    save_record();
+                }
+                catch (const std::exception&)
+                {
+                    if (purging)
+                        m["purge_alone"] = alone;
+                    else
+                    {
+                        m.erase("purging");
+                        m.erase("purge_alone");
+                    }
+                    throw;
+                }
+            }
             runner.swap(s.runner);
             closed = masters()[session]["closed"].as_bool(false);
             r = &role("master");
@@ -2778,6 +2843,19 @@ namespace training
         remove_file(join_path(folder_, masters()[session]["orders"].str("master-" + session + ".orders")));
         if (services_.purge)
             services_.purge(master_area(session));
+        /*
+            A file the workspace could not remove (held by another program) keeps the session to purge again, six
+            times; its area then goes to the leftovers that tick() purges again every hour (0.2.0).
+        */
+        if (services_.j && !services_.j->files(master_area(session)).empty())
+        {
+            if (++s.purge_tries < 6)
+            {
+                s.purge_retry_at = services_.clock() + 600;
+                throw std::runtime_error("files of the session could not be removed: purge the session again");
+            }
+            leave_for_later(master_area(session));
+        }
         {
             // A version purged before it reached the relay gives its schema back to the version it was to replace.
             const json& record = record_;
@@ -3393,6 +3471,9 @@ namespace training
         s["tokens_per_second"] = req.offer.tokens_per_second;
         s["batch"] = static_cast<long long>(req.training.batch);
         s["learning_rate"] = req.training.learning_rate;
+        // The files that a former subscription to the same session left, purged first outside the lock (0.2.0): no
+        // subscription writes among them.
+        take_back_leftover(found->session);
         std::lock_guard<std::recursive_mutex> lock(m_);
         check_running();
         if (record_.contains("student"))
@@ -3403,7 +3484,22 @@ namespace training
                 identity_in_force().fingerprint != identity.fingerprint ||
                 (req.moved && kept["next_session"].as_string() != req.session)))
             throw std::runtime_error("this computer no longer takes part on its own in the sessions of this master");
+        /*
+            A policy the administrator replaced while the join looked for its session is not the one to freeze: the
+            join stops, and the next look, or the next request of the administrator, takes the policy in force.
+        */
+        if (services_.policy.to_json().dump() != local.to_json().dump())
+            throw std::runtime_error("the local policy changed while this computer joined the session: join again");
         s["policy"] = local.to_json();
+        // The files a former subscription to the same session left went first, and no purge of them runs now.
+        {
+            bool listed = leftovers_busy_.count(found->session) > 0;
+            for (const json& a : kept["leftover_areas"].elements())
+                listed = listed || a.as_string() == found->session;
+            if (listed)
+                throw std::runtime_error("the files of a former subscription to this session are being purged: join "
+                    "it again in a moment");
+        }
         // The documents of this computer stay between the sessions of one schema of its master (D15).
         assign_dataset(s, local);
         record_["student"] = s;
@@ -3466,6 +3562,15 @@ namespace training
         if (student_runner_)
             student_runner_->leave("student_left");
         event("student: leaving the session; the subscription purges");
+    }
+
+    bool training_host::set_policy_unless_subscribed(const local_policy& policy)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (record_.contains("student"))
+            return false;
+        set_policy(policy);
+        return true;
     }
 
     void training_host::set_policy(const local_policy& policy)
@@ -3648,12 +3753,6 @@ namespace training
             save_record();
             metered_saved_ = used;
         }
-    }
-
-    bool training_host::has_subscription()
-    {
-        std::lock_guard<std::recursive_mutex> lock(m_);
-        return record_.contains("student");
     }
 
     void training_host::keep_spending(const std::string& lineage, const std::string& spending,
@@ -3935,6 +4034,19 @@ namespace training
             store->erase();
             if (services_.purge)
                 services_.purge(session);
+            /*
+                A file the workspace could not remove (held by another program) keeps the end to take again, thirty
+                times a minute apart; its area then goes to the leftovers that tick() purges again every hour, so that
+                the computer may join another session meanwhile (0.2.0).
+            */
+            if (services_.j && !services_.j->files(session).empty())
+            {
+                if (++finish_purge_tries_ < 30)
+                    throw std::runtime_error("files of the session could not be removed");
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                leave_for_later(session);
+            }
+            finish_purge_tries_ = 0;
         }
         catch (const std::exception& e)
         {
@@ -4208,10 +4320,173 @@ namespace training
             student_runner_->set_teacher_state(g.state, reason, highest);
     }
 
+    void training_host::leave_for_later(const std::string& area)
+    {
+        // The caller holds m_.
+        if (!area_name(area))
+            return;
+        json& leftovers = record_["leftover_areas"];
+        if (!leftovers.is_array())
+            leftovers = json::array();
+        for (const json& a : leftovers.elements())
+            if (a.as_string() == area)
+                return;
+        leftovers.push_back(area);
+        save_record();
+        // The next purge of the leftovers within the hour, never put off by a later one.
+        if (leftovers_retry_at_ <= services_.clock())
+            leftovers_retry_at_ = services_.clock() + 3600;
+        event("files of the area " + area + " could not be removed; they are purged again every hour");
+    }
+
+    bool training_host::forget_leftover(const std::string& area)
+    {
+        // The caller holds m_.
+        const json& kept = record_;
+        json left = json::array();
+        bool found = false;
+        for (const json& a : kept["leftover_areas"].elements())
+        {
+            if (a.as_string() == area)
+                found = true;
+            else
+                left.push_back(a);
+        }
+        if (!found)
+            return false;
+        record_["leftover_areas"] = left;
+        return true;
+    }
+
+    bool training_host::purge_area_now(const std::string& area)
+    {
+        // Outside m_: the files of the area, the corpora of Pseudalis and the pages of the journal.
+        try
+        {
+            if (services_.purge)
+                services_.purge(area);
+        }
+        catch (const std::exception&)
+        {
+        }
+        try
+        {
+            return services_.j && services_.j->files(area).empty();
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
+
+    void training_host::take_back_leftover(const std::string& area)
+    {
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            // Roles that stopped start no purge: an uninstallation may be releasing the workspace.
+            check_running();
+            const json& kept = record_;
+            bool listed = false;
+            for (const json& a : kept["leftover_areas"].elements())
+                listed = listed || a.as_string() == area;
+            if (!listed)
+                return;
+            if (!leftovers_busy_.insert(area).second)
+                throw std::runtime_error("the files of a former subscription to this session are being purged: join "
+                    "it again in a moment");
+        }
+        const bool cleared = purge_area_now(area);
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        leftovers_busy_.erase(area);
+        if (!cleared)
+            throw std::runtime_error("a program of this computer still holds files of a former subscription to this "
+                "session: join it again later");
+        if (stopped_ || !forget_leftover(area))
+            return;
+        save_record();
+        event("the files of the area " + area + " left by a purge were removed");
+    }
+
+    void training_host::purge_leftovers()
+    {
+        /*
+            The purges run outside the lock, each area marked as being purged meanwhile: a join of its session is
+            refused until the purge ends, and an area in use (the same session joined once more, a dataset, a
+            master) is left to the end of that use, whose purge takes its files as well. A failure ends this pass
+            alone.
+        */
+        std::vector<std::string> areas;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            const json& kept = record_;
+            if (stopped_ || services_.clock() < leftovers_retry_at_ || !kept["leftover_areas"].is_array() ||
+                    kept["leftover_areas"].size() == 0)
+                return;
+            leftovers_retry_at_ = services_.clock() + 3600;
+            std::set<std::string> in_use;
+            if (kept.contains("student"))
+            {
+                in_use.insert(kept["student"]["session"].as_string());
+                in_use.insert(kept["student"]["area"].as_string());
+            }
+            if (kept["masters"].is_object())
+                for (const auto& entry : kept["masters"].items())
+                    in_use.insert(master_area(entry.first));
+            if (kept["datasets"].is_object())
+                for (const auto& entry : kept["datasets"].items())
+                    in_use.insert(entry.first);
+            for (const json& a : kept["leftover_areas"].elements())
+            {
+                const std::string area = a.as_string();
+                if (area_name(area) && !in_use.count(area) && leftovers_busy_.insert(area).second)
+                    areas.push_back(area);
+            }
+        }
+        std::vector<std::string> cleared;
+        for (const std::string& area : areas)
+            if (purge_area_now(area))
+                cleared.push_back(area);
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        for (const std::string& area : areas)
+            leftovers_busy_.erase(area);
+        if (stopped_)
+            return;
+        bool changed = false;
+        for (const std::string& area : cleared)
+        {
+            if (!forget_leftover(area))
+                continue;
+            changed = true;
+            event("the files of the area " + area + " left by a purge were removed");
+        }
+        // An entry that names no area of the workspace goes, never purged.
+        const json& kept = record_;
+        json left = json::array();
+        for (const json& a : kept["leftover_areas"].elements())
+            if (area_name(a.as_string()))
+                left.push_back(a);
+        if (left.size() != kept["leftover_areas"].size())
+        {
+            record_["leftover_areas"] = left;
+            changed = true;
+        }
+        if (!changed)
+            return;
+        try
+        {
+            save_record();
+        }
+        catch (const std::exception& e)
+        {
+            event(std::string("the record of the leftovers waits (") + e.what() + ")");
+        }
+    }
+
     void training_host::tick()
     {
         finish_student();
         purge_datasets_due();
+        purge_leftovers();
         follow_generation();
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
@@ -4219,6 +4494,7 @@ namespace training
         }
         look_for_session();
         std::vector<std::string> sessions, to_publish, to_purge;
+        std::set<std::string> purged_alone;
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
             // A host that leads no session reads no pool, and adds nothing to its record for one.
@@ -4291,6 +4567,25 @@ namespace training
                             if (superseded && successor_created && closed && !s.publishing && !s.closing)
                                 to_purge.push_back(session);
                         }
+                        else if (m["purging"].as_bool(false))
+                        {
+                            // A purge stopped before its end: taken again every ten minutes.
+                            if (!s.publishing && services_.clock() >= s.purge_retry_at)
+                            {
+                                s.purge_retry_at = services_.clock() + 600;
+                                to_purge.push_back(session);
+                                if (m["purge_alone"].as_bool(false))
+                                    purged_alone.insert(session);
+                            }
+                        }
+                        else if (created && s.restore_retry_at > 0 && services_.clock() >= s.restore_retry_at)
+                        {
+                            // A session whose restore failed at the start of the roles is taken again.
+                            s.restore_retry_at = services_.clock() + std::max<long long>(60, services_.restart_seconds);
+                            start_master_runner(session, true);
+                            s.restore_retry_at = 0;
+                            event("master: session " + session + " restored after a failed start");
+                        }
                         else if (destroyed && !created && !s.publishing)
                         {
                             // Destroyed before it reached the relay: purged, the relay told if it holds it after all.
@@ -4345,7 +4640,7 @@ namespace training
             close_master(session);
         for (const std::string& session : to_purge)
         {
-            try { purge_master(false, session); }
+            try { purge_master(purged_alone.count(session) > 0, session); }
             catch (const std::exception&) {}   // taken again at the next tick
         }
     }
@@ -4712,8 +5007,7 @@ namespace training
                 }
                 ++count;
                 if (services_.j)
-                    for (const file_entry& f : services_.j->files(entry.first))
-                        bytes += f.complete ? f.size : f.planned;
+                    bytes += services_.j->area_bytes(entry.first);
             }
             json d = json::object();
             d["kept"] = count;
@@ -4840,6 +5134,19 @@ namespace training
         if (before_stop)
             before_stop();
         stop();
+        /*
+            A purge of leftovers that a join runs outside the lock ends before the files go, and before the service
+            releases its workspace (0.2.0): none starts once the roles stopped. A minute at most.
+        */
+        for (int k = 0; k < 600; ++k)
+        {
+            {
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                if (leftovers_busy_.empty())
+                    break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         std::shared_ptr<student_corpus> corpus;
         std::string student_session;
         std::vector<std::string> master_sessions;
@@ -4880,6 +5187,19 @@ namespace training
         if (kept["datasets"].is_object() && services_.purge)
             for (const auto& entry : kept["datasets"].items())
                 services_.purge(entry.first);
+        // And the files that earlier purges left, which a program held then (0.2.0).
+        if (kept["leftover_areas"].is_array() && services_.purge)
+            for (const json& area : kept["leftover_areas"].elements())
+            {
+                try
+                {
+                    services_.purge(area.as_string());
+                }
+                catch (const std::exception& e)
+                {
+                    event(std::string("uninstall: files left by a purge stay (") + e.what() + ")");
+                }
+            }
         record_ = json::object();
         for (const char* name : {"host.record", "master.orders", "corpus.secret", "installation-master.token",
                                  "installation-student.token", "master.checkpoint", "student.checkpoint"})

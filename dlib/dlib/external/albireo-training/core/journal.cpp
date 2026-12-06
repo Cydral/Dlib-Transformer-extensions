@@ -49,6 +49,8 @@ namespace training
             " id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, path TEXT NOT NULL UNIQUE,"
             " temp TEXT NOT NULL, planned INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0,"
             " sha256 TEXT NOT NULL DEFAULT '', complete INTEGER NOT NULL DEFAULT 0)",
+            // The files of one area, which a purge, a store and the status read (0.2.0).
+            "CREATE INDEX IF NOT EXISTS files_session ON files (session)",
             "CREATE TABLE IF NOT EXISTS outbox ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, kind TEXT NOT NULL,"
             " blob BLOB NOT NULL, created INTEGER NOT NULL)",
@@ -699,14 +701,15 @@ namespace training
     }
 
     long long journal::enter_file(const std::string& session, const std::string& path, const std::string& temp,
-        long long planned)
+        long long planned, const std::string& sha256)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
-        dlib::statement st(*db_, "INSERT INTO files (session, path, temp, planned) VALUES (?, ?, ?, ?)");
+        dlib::statement st(*db_, "INSERT INTO files (session, path, temp, planned, sha256) VALUES (?, ?, ?, ?, ?)");
         st.bind(1, session);
         st.bind(2, path);
         st.bind(3, temp);
         st.bind(4, static_cast<dlib::int64>(planned));
+        st.bind(5, sha256);
         st.exec();
         return static_cast<long long>(db_->last_insert_rowid());
     }
@@ -773,6 +776,16 @@ namespace training
             return false;
         entry = entry_of(st);
         return true;
+    }
+
+    long long journal::area_bytes(const std::string& session)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "SELECT COALESCE(SUM(CASE WHEN complete THEN size ELSE planned END), 0) FROM files "
+            "WHERE session = ?");
+        st.bind(1, session);
+        st.exec();
+        return st.move_next() ? st.get_column_as_int64(0) : 0;
     }
 
     long long journal::registered_bytes()
@@ -850,19 +863,6 @@ namespace training
             d.updated = st.get_column_as_int64(4);
             return d;
         }
-    }
-
-    bool journal::find_document(const std::string& session, const std::string& id, document_record& d)
-    {
-        std::lock_guard<std::recursive_mutex> lock(m_);
-        dlib::statement st(*db_,
-            "SELECT session, id, entry, used, updated FROM documents WHERE session = ? AND id = ?");
-        st.bind(1, session);
-        st.bind(2, id);
-        st.exec();
-        if (!st.move_next()) return false;
-        d = document_of(st);
-        return true;
     }
 
     std::vector<document_record> journal::documents(const std::string& session)

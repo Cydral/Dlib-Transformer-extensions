@@ -1,11 +1,11 @@
 -- Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 -- License: Boost Software License   See LICENSE.txt for the full license.
 --
--- The tables of the relay of Albireo-Training (api/training/v1), version 7 of its schema. No table
+-- The tables of the relay of Albireo-Training (api/training/v1), version 8 of its schema. No table
 -- holds an address, an e-mail or a name: installations are identifiers derived from the hash of
 -- their token, by which they are known, sessions and objects random identifiers, messages and
 -- chunks opaque bytes sealed end to end. The relay creates these tables itself at its first
--- request, and brings the tables of versions 1 to 6 to version 7; this file documents them.
+-- request, and brings the tables of versions 1 to 7 to version 8; this file documents them.
 
 CREATE TABLE IF NOT EXISTS tr_installations (
     id CHAR(32) NOT NULL PRIMARY KEY,       -- derived from the hash of its token
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS tr_members (
     installation CHAR(32) NOT NULL,
     created BIGINT NOT NULL,
     wrote TINYINT NOT NULL DEFAULT 0,       -- whether its installation wrote to the master since
+    heard TINYINT NOT NULL DEFAULT 0,       -- whether the owner wrote to its box since: it stores objects
     PRIMARY KEY (session, key_id),
     INDEX tr_members_installation (session, installation),
     INDEX tr_members_by_installation (installation),

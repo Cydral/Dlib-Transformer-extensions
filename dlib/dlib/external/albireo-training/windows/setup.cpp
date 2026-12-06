@@ -3670,10 +3670,20 @@ namespace
     void forget_temp_copy()
     {
         const std::string self = executable_path();
+        /*
+            Only a copy that does lie under the temporary files takes itself away: those of the account, or those of
+            Windows (%SystemRoot%\Temp), where hand_over_to_temp_copy() puts the copy of an elevated
+            uninstallation (0.2.0), in a folder of its own whose name it drew.
+        */
         wchar_t base[MAX_PATH + 1] = L"";
         const DWORD length = GetTempPathW(MAX_PATH + 1, base);
-        // Only a copy that does lie under the temporary files takes itself away.
-        if (length == 0 || length > MAX_PATH || !path_inside(self, narrow(base))) return;
+        bool inside = length > 0 && length <= MAX_PATH && path_inside(self, narrow(base));
+        wchar_t windows[MAX_PATH + 1] = L"";
+        const UINT windows_length = GetSystemWindowsDirectoryW(windows, MAX_PATH + 1);
+        if (windows_length > 0 && windows_length <= MAX_PATH)
+            inside = inside || (path_inside(self, narrow(std::wstring(windows) + L"\\Temp")) &&
+                file_name(parent_path(self)).compare(0, 27, "albireo-training-uninstall-") == 0);
+        if (!inside) return;
         MoveFileExW(widen(self).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         MoveFileExW(widen(parent_path(self)).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
     }

@@ -252,6 +252,12 @@ def main():
                          "--version", version, "--dry-run"])
         check(code == 1 and "make the pair once with --create-key" in out,
               "without the public key in the sources, no installer is published: %s" % out)
+        # A private key in a repository of git is refused, nothing written (0.2.0).
+        tracked = os.path.join(work, "repository")
+        os.makedirs(os.path.join(tracked, ".git"))
+        code, out = run(["--create-key", "--key", os.path.join(tracked, "keys", "feed.key"), "--sign", signer])
+        check(code == 1 and "repository of git" in out and not os.path.exists(os.path.join(tracked, "keys")) and
+              not os.path.exists(public), "a private key in a repository of git is refused: %s" % out)
         code, out = run(["--create-key", "--key", key, "--sign", signer])
         check(code == 0 and os.path.isfile(key) and os.path.isfile(public), "the pair of keys is made: %s" % out)
         check(b"PUBLIC KEY" in read(public) and b"PRIVATE" not in read(public) and b"\r" not in read(public),

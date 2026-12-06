@@ -1376,26 +1376,31 @@
                                  "Upload-Rate",
                                  "Velocit\xC3\xA0 di invio",
                                  "Velocidad de env\xC3\xADo"}},
-    {"upload_bytes_per_second_hint", {"Maximum rate toward the relay, in kilobytes per second (at least 10).",
-                                      "D\xC3\xA9" "bit maximal vers le relais, en kilo-octets par seconde (10 au "
-                                      "minimum).",
-                                      "H\xC3\xB6" "chstrate zum Relay in Kilobyte pro Sekunde (mindestens 10).",
-                                      "Velocit\xC3\xA0 massima verso il rel\xC3\xA8, in kilobyte al secondo (almeno "
-                                      "10).",
-                                      "Velocidad m\xC3\xA1xima hacia el rel\xC3\xA9, en kilobytes por segundo "
-                                      "(m\xC3\xADnimo 10)."}},
+    {"upload_bytes_per_second_hint", {"Average rate toward the relay, in kilobytes per second (at least 10); a "
+                                      "transfer waits a minute at most.",
+                                      "D\xC3\xA9" "bit moyen vers le relais, en kilo-octets par seconde (10 au "
+                                      "minimum) ; un transfert attend une minute au plus.",
+                                      "Durchschnittliche Rate zum Relay in Kilobyte pro Sekunde (mindestens 10); "
+                                      "eine \xC3\x9C" "bertragung wartet h\xC3\xB6" "chstens eine Minute.",
+                                      "Velocit\xC3\xA0 media verso il rel\xC3\xA8, in kilobyte al secondo (almeno "
+                                      "10); un trasferimento attende al massimo un minuto.",
+                                      "Velocidad media hacia el rel\xC3\xA9, en kilobytes por segundo "
+                                      "(m\xC3\xADnimo 10); una transferencia espera un minuto como m\xC3\xA1ximo."}},
     {"download_bytes_per_second", {"Download rate",
                                    "D\xC3\xA9" "bit de r\xC3\xA9" "ception",
                                    "Download-Rate",
                                    "Velocit\xC3\xA0 di ricezione",
                                    "Velocidad de descarga"}},
-    {"download_bytes_per_second_hint", {"Maximum rate from the relay, in kilobytes per second (at least 10).",
-                                        "D\xC3\xA9" "bit maximal depuis le relais, en kilo-octets par seconde (10 au "
-                                        "minimum).",
-                                        "H\xC3\xB6" "chstrate vom Relay in Kilobyte pro Sekunde (mindestens 10).",
-                                        "Velocit\xC3\xA0 massima dal rel\xC3\xA8, in kilobyte al secondo (almeno 10).",
-                                        "Velocidad m\xC3\xA1xima desde el rel\xC3\xA9, en kilobytes por segundo "
-                                        "(m\xC3\xADnimo 10)."}},
+    {"download_bytes_per_second_hint", {"Average rate from the relay, in kilobytes per second (at least 10); a "
+                                        "transfer waits a minute at most.",
+                                        "D\xC3\xA9" "bit moyen depuis le relais, en kilo-octets par seconde (10 au "
+                                        "minimum) ; un transfert attend une minute au plus.",
+                                        "Durchschnittliche Rate vom Relay in Kilobyte pro Sekunde (mindestens 10); "
+                                        "eine \xC3\x9C" "bertragung wartet h\xC3\xB6" "chstens eine Minute.",
+                                        "Velocit\xC3\xA0 media dal rel\xC3\xA8, in kilobyte al secondo (almeno 10); "
+                                        "un trasferimento attende al massimo un minuto.",
+                                        "Velocidad media desde el rel\xC3\xA9, en kilobytes por segundo "
+                                        "(m\xC3\xADnimo 10); una transferencia espera un minuto como m\xC3\xA1ximo."}},
     {"other_cpu_limit", {"Load that slows the computation",
                          "Charge qui ralentit le calcul",
                          "Last, die die Berechnung bremst",

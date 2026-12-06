@@ -243,7 +243,6 @@ namespace training
             uint64_t disk_reserve_bytes = 0);
 
         void set_settings(const resource_settings& settings);
-        void set_disk_reserve(uint64_t bytes) { reserve_ = bytes; }
         const resource_settings& settings() const { return s_; }
 
         // Takes the readings of one tick, in increasing time, and returns what to apply.
@@ -276,7 +275,8 @@ namespace training
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                A token bucket for the transfers with the relay: one second of rate as burst.
+                A token bucket for the transfers with the relay: one second of rate as burst, a minute of rate as
+                debt at most.
         !*/
     public:
         explicit rate_limiter(double bytes_per_second) : rate_(bytes_per_second) {}

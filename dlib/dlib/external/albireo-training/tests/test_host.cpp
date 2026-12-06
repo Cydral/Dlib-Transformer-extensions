@@ -176,7 +176,7 @@ namespace
     // worker; the secrets are sealed by a mark that open() checks.
     struct computer
     {
-        std::string folder, text, session_purged;
+        std::string folder, text;
         std::unique_ptr<journal> j;
         std::unique_ptr<workspace> ws;
         std::unique_ptr<worker_process> worker;
@@ -1044,6 +1044,28 @@ namespace
             "a master excludes the students under a contribution of 0.9 at most");
     }
 
+    /*
+        A file of an area that a program holds, as the workspace sees it (0.2.0): its name made a folder that holds a
+        file, which no removal of the workspace takes, nor the purge of the empty folders of an area, until
+        hold_file() is called again with release, which gives the name back. Returns the path of the name held.
+    */
+    std::string hold_file(computer& c, const std::string& area, bool release = false, const std::string& held = "")
+    {
+        if (release)
+        {
+            remove_tree(held);
+            return held;
+        }
+        const std::vector<file_entry> files = c.j->files(area);
+        if (files.empty())
+            return std::string();
+        const std::string path = join_path(join_path(c.folder, "workspace"), files.front().path);
+        remove_file(path);
+        make_dirs(path);
+        write_file_atomic(join_path(path, "held"), "held");
+        return path;
+    }
+
     bool wait_until(const std::function<bool()>& done, int seconds_at_most, std::vector<computer*> computers)
     {
         for (int k = 0; k < seconds_at_most * 2; ++k)
@@ -1747,11 +1769,39 @@ int main(int argc, char** argv)
         check(file_exists(join_path(out, "parameters.bin")) && file_exists(join_path(out, "report.json")),
             "the master exports its final model and its report");
         check(!master.j->files(master_area(session)).empty(), "the master keeps its checkpoint in an area of its own");
-        master.host->purge_master();
-        check(!master.host->status().contains("master") && master.j->files().empty() &&
-              master.purged == std::vector<std::string>{master_area(session)} &&
+        /*
+            A program that holds the files of the area keeps the session to purge again (0.2.0): a start of the roles
+            does not restore it, tick() purges it again every ten minutes, six times in all, and its area then waits
+            for the purge of the leftovers, every hour.
+        */
+        const std::string held_part = hold_file(master, master_area(session));
+        std::string refusal;
+        try { master.host->purge_master(); }
+        catch (const std::exception& e) { refusal = e.what(); }
+        master.restart(relay);
+        const json kept_to_purge = master.host->status();
+        check(!held_part.empty() && refusal.find("purge the session again") != std::string::npos &&
+              kept_to_purge.contains("master") && !kept_to_purge["master"].contains("running") &&
               !file_exists(join_path(master.folder, "state/master.checkpoint")),
-            "the master purges its session, the area of its checkpoint alone");
+            "a purge that leaves a part of the checkpoint a program holds keeps the session, which a start of the "
+            "roles does not restore, and its record goes");
+        for (int k = 0; k < 10 && master.host->status().contains("master"); ++k)
+        {
+            master.offset += 601;
+            master.host->tick();
+        }
+        const bool left_over = !master.host->status().contains("master") &&
+            master.j->files(master_area(session)).size() == 1;
+        hold_file(master, master_area(session), true, held_part);
+        master.host->tick();
+        const bool waits = !master.j->files(master_area(session)).empty();
+        master.offset += 3601;
+        master.host->tick();
+        check(left_over && waits && master.j->files().empty() && !master.purged.empty() &&
+              std::count(master.purged.begin(), master.purged.end(), master_area(session)) ==
+                  static_cast<std::ptrdiff_t>(master.purged.size()),
+            "the master purges its session, the area of its checkpoint alone, six times while a program holds a "
+            "file of it, then every hour until it no longer does");
         /*
             A session of fine tuning takes up the model that was exported: the parameters of the export,
             of the same architecture and with the tokenizer they were learned for, in place of a model
@@ -2493,8 +2543,9 @@ int main(int argc, char** argv)
         student_request join2;
         join2.offer.memory_mb = 4096;
         third.host->join_session(join2);
-        check(third.host->has_subscription() && !first.host->has_subscription(),
-            "a host tells whether a subscription freezes its policy");
+        check(!third.host->set_policy_unless_subscribed(third.services(relay).policy) &&
+              first.host->set_policy_unless_subscribed(first.services(relay).policy),
+            "a subscription freezes the policy of its computer, which a computer without one takes");
         third.inventory();
         const bool subscribed = wait_until([&] {
             return third.host->status()["student"]["subscribed"].as_bool(false) &&
@@ -2518,15 +2569,35 @@ int main(int argc, char** argv)
         // purges.
         third.host.reset();
         write_file_atomic(checkpoint, "sealed:altered");
+        // A program holds a file of its area meanwhile (0.2.0): the end is taken again thirty times, a minute
+        // apart, and the area then waits for the purge of the leftovers, the computer free of its subscription.
+        const std::string held = hold_file(third, session2);
         third.start(relay);
-        const bool purged = wait_until([&] { return !third.host->status().contains("student"); }, 60, all);
-        check(purged && third.host->status()["last_student"]["end_reason"].as_string() == "restore_failed" &&
-              third.j->files(session2).empty() && !file_exists(join_path(third.folder, "state/student.checkpoint")),
-            "a checkpoint out of its form ends its subscription at the next start, which purges it");
+        bool purged = false;
+        for (int k = 0; k < 40 && !purged; ++k)
+        {
+            third.offset += 61;
+            third.host->tick();
+            purged = !third.host->status().contains("student");
+        }
+        check(!held.empty() && purged &&
+              third.host->status()["last_student"]["end_reason"].as_string() == "restore_failed" &&
+              third.j->files(session2).size() == 1 && !file_exists(join_path(third.folder, "state/student.checkpoint")),
+            "a checkpoint out of its form ends its subscription at the next start, a file a program holds left for "
+            "later");
+        std::string held_back;
+        try { third.host->join_session(join2); }
+        catch (const std::exception& e) { held_back = e.what(); }
+        check(held_back.find("still holds files") != std::string::npos && !third.host->status().contains("student"),
+            "a subscription to the same session waits until no program holds the files its former one left");
+        hold_file(third, session2, true, held);
         // The third student subscribes again, then uninstalls: its unsubscription reaches the relay. Its new
-        // subscription takes back the corpus its former one read (D15).
+        // subscription takes back the corpus its former one read (D15), the files left by the former one purged.
         const long long sets_before = third.host->status()["datasets"]["kept"].as_int(0);
+        const long long purges_before = std::count(third.purged.begin(), third.purged.end(), session2);
         third.host->join_session(join2);
+        check(std::count(third.purged.begin(), third.purged.end(), session2) == purges_before + 1,
+            "the subscription to the same session purges first the files the former one left");
         const json rejoined = third.host->status();
         check(sets_before >= 1 && rejoined["datasets"]["kept"].as_int(0) == sets_before &&
               rejoined["student"]["corpus_documents"].as_int(-1) > 0,

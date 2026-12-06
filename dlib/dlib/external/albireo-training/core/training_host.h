@@ -45,19 +45,25 @@
     is written in the record of the host first ("ended"), so that the next start finishes a purge cut
     short and takes no new subscription; then the inventory under way is cancelled, the runner stops,
     the checkpoint goes, then what the session produced in the workspace and the corpus of Pseudalis
-    (purge()), and the record of the subscription last. A request to leave is written in the record
-    too ("leaving"): the runner of the next start sends the unsubscription when the subscription
-    left, and a subscription that never left this computer ends at once. A checkpoint out of its form
-    ends its subscription here; one that the disk or DPAPI does not give is read again a while later
-    (restart_seconds), three times at most. The master keeps its final state until its administrator
-    exports it or purges it. Each installation registers its token on the relay at its first request,
-    and again when the relay forgot it (401 unknown), which the relay does only for an installation
-    that holds no session. The master keeps its checkpoint in an area of the workspace of its own
-    (master_area()), so that this computer may also be a student of its own session.
+    (purge()), and the record of the subscription last; files that a program holds keep the end to take
+    again, thirty times a minute apart, then wait among the leftovers (leftover_areas) that tick()
+    purges every hour, and that a subscription to the same session purges first. A request to leave is
+    written in the record too ("leaving"): the runner of the next start sends the unsubscription when
+    the subscription left, and a subscription that never left this computer ends at once. A checkpoint
+    out of its form ends its subscription here; one that the disk or DPAPI does not give is read again a
+    while later (restart_seconds), three times at most. The master keeps its final state until its
+    administrator exports it or purges it; a purge that stops before its end ("purging") is taken again
+    by tick() every ten minutes, never restored, six times at most before its area joins the leftovers.
+    Each installation registers its token on the relay at its first request, and again when the relay
+    forgot it (401 unknown), which the relay does only for an installation that holds no session. The
+    master keeps its checkpoint in an area of the workspace of its own (master_area()), so that this
+    computer may also be a student of its own session.
 
     The secrets kept on disk (tokens, the identity of the master, records of the engines) go sealed by
-    seal(), DPAPI for LocalSystem on Windows, in the folder of the state. No network request is made
-    under the lock of the host: the window and the status never wait for the relay.
+    seal(), DPAPI for LocalSystem on Windows, in the folder of the state. No request to the relay is
+    made under the lock of the host: the window and the status never wait for the relay. The purge of
+    the area of a master runs under it, with the corpora of Pseudalis that it removes through the local
+    service of Pseudalis, and so does the uninstallation; the other purges run outside it.
 */
 
 namespace albireo
@@ -216,6 +222,8 @@ namespace training
         // between the shares, and the dialogues written beforehand (identity and policy of the models), which every
         // share carries; common_documents may stay empty.
         std::function<std::vector<std::string>()> generated_documents, common_documents;
+        // The bytes of the sealed batches of the generation, which tell its size before it is read (0.2.0).
+        std::function<long long()> generated_bytes;
         // The workspace and its journal, which keep the parts of the checkpoints.
         workspace* ws = nullptr;
         journal* j = nullptr;
@@ -474,6 +482,12 @@ namespace training
         // that changes has the datasets kept between sessions purged (D15), the one of a subscription at its end.
         void set_policy(const local_policy& policy);
         /*
+            As set_policy(), unless a subscription holds the policy of the computer, which this one would not
+            reach: false then, nothing changed (0.2.0). The check and the change hold one lock, which the end of
+            a join holds too.
+        */
+        bool set_policy_unless_subscribed(const local_policy& policy);
+        /*
             The datasets a student keeps between the sessions of one schema of its master (D15): the documents of
             this computer, read under one policy, stay once a subscription ends, for the next subscription of that
             schema under that policy, until its master asks for a reset (the data_epoch of the schema of its
@@ -482,8 +496,6 @@ namespace training
             subscription uses, at the next ticks; returns their number.
         */
         size_t purge_datasets();
-        // Whether a subscription runs or ends here, whose policy is frozen.
-        bool has_subscription();
 
         /*!
             ensures
@@ -548,6 +560,11 @@ namespace training
             std::unique_ptr<master_runner> runner;
             bool publishing = false, closing = false;
             long long publish_retry_at = 0, close_retry_at = 0;
+            // A restore that failed at the start of the roles, taken again from then on (0.2.0); 0 for none.
+            long long restore_retry_at = 0;
+            // A purge stopped before its end, taken again from then on, and the purges that left files (0.2.0).
+            long long purge_retry_at = 0;
+            int purge_tries = 0;
             bool ended = false;                 // as the last tick read it
             bool dissolving = false;            // a superseded version asked to end
             long long departures_seen = 0;      // the last departure of the engine whose assignment was released
@@ -585,6 +602,24 @@ namespace training
         std::set<std::string> tick_errors_;                // failures of the last tick, told once while they repeat
         // Gives the schema of a version that never ran back to the version it was to replace; the caller holds m_.
         void release_former(const std::string& version);
+        // Refuses a store of the generation beyond what a session carries, before it is read (0.2.0).
+        void check_generated_bytes();
+        /*
+            The areas whose purge left files a program held (0.2.0): purged again every hour by tick() until the
+            workspace holds none of their files, kept in the record (leftover_areas); a subscription to the session
+            of such an area purges it first, and is refused while files of it stay. The purges run outside m_, the
+            areas under way in leftovers_busy_, a join of their session refused meanwhile. The callers of
+            leave_for_later() and forget_leftover() hold m_; purge_area_now() runs without it and tells whether the
+            area holds no file any more.
+        */
+        void leave_for_later(const std::string& area);
+        bool forget_leftover(const std::string& area);
+        bool purge_area_now(const std::string& area);
+        void take_back_leftover(const std::string& area);
+        void purge_leftovers();
+        long long leftovers_retry_at_ = 0;
+        std::set<std::string> leftovers_busy_;
+        int finish_purge_tries_ = 0;
         // Removes the mark of a pause a version asked of session, from the record on disk first; the caller holds m_.
         void clear_version_mark(const std::string& session);
         // Starts the runner of a session the relay holds; the caller holds m_.

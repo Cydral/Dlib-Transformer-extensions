@@ -1485,6 +1485,13 @@ namespace training
         outbox_.deposit("all", seal_for_session(blob, session_, epoch_, content_key_));
     }
 
+    void master_engine::remember_removed(const std::string& key_id)
+    {
+        removed_.insert(key_id);
+        while (removed_.size() > 4096)
+            removed_.erase(removed_.begin());
+    }
+
     void master_engine::send_to(const std::string& id, const std::string& agree_der, const std::string& type,
         const json& body)
     {
@@ -1554,7 +1561,7 @@ namespace training
                 exclusion_body(key_id, moved_to_.count(key_id) ? "moved" : "excluded"));
             moved_to_.erase(key_id);
             outbox_.leave(key_id);
-            removed_.insert(key_id);
+            remember_removed(key_id);
             pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
             pending_seq_.erase(key_id);
             flush_quietly();
@@ -1660,7 +1667,7 @@ namespace training
             send_to(key_id, j->second.agree_der, "exclusion", exclusion_body(key_id, reason));
             moved_to_.erase(key_id);
             outbox_.leave(key_id);
-            removed_.insert(key_id);
+            remember_removed(key_id);
             joining_.erase(j);
             flush_quietly();
             return true;
@@ -1732,7 +1739,7 @@ namespace training
         moved_to_.erase(id);
         lowest_loss_.erase(id);
         faults_.erase(id);
-        removed_.insert(id);
+        remember_removed(id);
         // A stage of secure aggregation waits no more for it.
         const auto ranked = secure_rank_.find(id);
         if (ranked != secure_rank_.end())
@@ -2117,7 +2124,7 @@ namespace training
             body["reason"] = reason;
             send_to(id, r.agree_der, "exclusion", body);
             outbox_.leave(id);
-            removed_.insert(id);
+            remember_removed(id);
         };
         if (phase_ == phase::done)
         {
@@ -2178,7 +2185,7 @@ namespace training
             body["reason"] = "student_left";
             send_to(former, agree_der, "exclusion", body);
             outbox_.leave(former);
-            removed_.insert(former);
+            remember_removed(former);
         };
         for (size_t i = 0; i < pending_.size(); ++i)
             if (pending_[i].key_id == former_pending)
@@ -2543,7 +2550,7 @@ namespace training
             body["reason"] = reason;
             send_to(id, agree_der, "exclusion", body);
             outbox_.leave(id);
-            removed_.insert(id);
+            remember_removed(id);
         };
         for (const subscription_request& q : pending_)
             tell(q.key_id, q.agree_der);

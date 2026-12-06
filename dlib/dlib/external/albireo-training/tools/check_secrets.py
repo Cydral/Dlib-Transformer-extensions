@@ -28,19 +28,26 @@ interface). The check refuses:
       lftp (-u user:password), of mysql, mysqldump and mariadb (-p<password>, --password=...), of
       sshpass (-p), and in ConvertTo-SecureString -AsPlainText;
     - a password, a secret, a token or a key given a literal value: in a configuration (PHP, JSON,
-      YAML, INI, CNF, XML, shell, PowerShell, batch, TOML, properties) every such literal and every
-      literal given to a variable named for a password, a constant of PHP (define), the password of a
-      PDO, of a connection string and of an element (<Pass>, <Password>); in any other file a quoted
-      name of a password given a quoted value by => (the settings of the relay copied under another
-      name);
-      in a script or a program a literal long and varied enough to be a key; unless the value is a
+      YAML, INI, CNF, XML, shell, PowerShell, batch, TOML, properties, SQL, .htaccess, CMake, *.in)
+      every such literal and every literal given to a variable named for a password, a constant of
+      PHP (define), the password of a PDO, of a connection string, of an element (<Pass>,
+      <Password>), of SetEnv and of set() of CMake; the password of a user of SQL (IDENTIFIED BY) in
+      a configuration, a script or the documentation; in any other file a quoted name of a password
+      given a quoted value by => (the settings of the relay copied under another name);
+      in a script or a program every literal given to a variable named for a password, and a literal
+      long and varied enough to be a key; unless the value is a
       placeholder ("change me",
       "<...>", empty, a boolean), a variable ($name, ${name}, %name%), a small number, a value of the
       tests made of one short pattern repeated three times or more, or the name says it is public.
 Credentials in an address that names a host reserved for examples (example.org, .test, .invalid,
-localhost, the blocks of documentation), and in the sources of the tests a host of one label or of a
-private domain, are samples of the tests. A line that holds "check_secrets: test value" waives
-itself and the next one, which the commit then shows to its reviewer.
+localhost, the blocks of documentation), and in the sources of the tests (a folder tests or test,
+a file test_*) a host of one label or of a private domain, are samples of the tests. The
+documentation (*.md) is read with the patterns of the configurations that its blocks of code
+quote, every literal given to a name of a password counting there, in a folder of the tests as
+well; a bundle a tool wrote (*.min.js, *.bundle.js, *-bundle.js) names fields of forms, and its
+literals given to a name of a password count only when they look like keys. A line that holds
+"check_secrets: test value" waives itself and the next one, which the commit then shows to its
+reviewer.
 Text in UTF-8 and in UTF-16, with or without its byte order mark, is read; other files with a zero
 byte in their first 8 KiB are binary (models, images, archives) and skipped, a private key in DER
 aside. Each finding names its file and line,
@@ -104,13 +111,14 @@ QUOTED = re.compile(r"""['"](?P<name>[A-Za-z_]*%s[A-Za-z_]*)['"]\s*(=>|:)\s*['"]
 QUOTED_ARROW = re.compile(r"""['"](?P<name>[A-Za-z_]*%s[A-Za-z_]*)['"]\s*=>\s*['"](?P<value>[^'"\n]*)['"]"""
                           % SECRET_NAME, re.IGNORECASE)
 # A name given a value at the start of a line: shell, INI and the settings of a service.
-SETTING = re.compile(r"""^\s*(export\s+)?(?P<name>[A-Za-z_]*%s[A-Za-z_]*)\s*[=:]\s*['"]?(?P<value>[^'"\s#;]+)['"]?\s*$"""
-                     % SECRET_NAME, re.IGNORECASE)
+SETTING = re.compile(r"""^\s*(export\s+)?(?P<name>[A-Za-z_]*%s[A-Za-z_]*)\s*[=:]\s*"""
+                     r"""['"]?(?P<value>[^'"\s#;]+)['"]?\s*$""" % SECRET_NAME, re.IGNORECASE)
 # A variable of a program assigned a quoted literal: C, C++, Python, PowerShell.
 LITERAL = re.compile(r"""(?<![A-Za-z0-9_"'])(?P<name>[A-Za-z_$]*%s[A-Za-z_]*)\s*=\s*['"](?P<value>[^'"\n]*)['"]"""
                      % SECRET_NAME, re.IGNORECASE)
 CONFIGURATIONS = (".php", ".json", ".yml", ".yaml", ".ini", ".cfg", ".conf", ".cnf", ".sh", ".env", ".toml",
-                  ".xml", ".config", ".properties", ".ps1", ".psm1", ".bat", ".cmd")
+                  ".xml", ".config", ".properties", ".ps1", ".psm1", ".bat", ".cmd", ".sql", ".htaccess",
+                  ".cmake", ".in", "cmakelists.txt")
 # A password in a connection string (Password=...;) or an element (<Pass>...</Pass>) of a configuration.
 CONNECTION = re.compile(r"(?<![A-Za-z0-9_])(?P<name>password|pwd)\s*=\s*(?P<value>[^;\"'\s<>]+)", re.IGNORECASE)
 ELEMENT = re.compile(r"<(?P<name>pass|password|passwd|secret|token)\b[^>]*>(?P<value>[^<]+)</", re.IGNORECASE)
@@ -118,6 +126,14 @@ ELEMENT = re.compile(r"<(?P<name>pass|password|passwd|secret|token)\b[^>]*>(?P<v
 DEFINE = re.compile(r"""define\(\s*['"](?P<name>[A-Za-z_]*%s[A-Za-z_]*)['"]\s*,\s*['"](?P<value>[^'"\n]*)['"]"""
                     % SECRET_NAME, re.IGNORECASE)
 PDO = re.compile(r"""new\s+PDO\s*\([^,()]+,\s*['"][^'"]*['"]\s*,\s*['"](?P<value>[^'"\n]+)['"]""")
+# The password of a user of a database in SQL, in any file.
+IDENTIFIED = re.compile(r"""IDENTIFIED\s+(?:WITH\s+\S+\s+)?BY\s+(?:PASSWORD\s+)?['"](?P<value>[^'"\n]*)['"]""",
+                        re.IGNORECASE)
+# An environment variable of Apache, and a variable of CMake, named for a secret.
+SETENV = re.compile(r"""^\s*SetEnv(?:If\S*\s+\S+\s+\S+)?\s+(?P<name>[A-Za-z_]*%s[A-Za-z_]*)\s+"""
+                    r"""(?P<quote>['"])?(?P<value>(?(quote)[^'"\n]*|\S+))""" % SECRET_NAME, re.IGNORECASE)
+CMAKE_SET = re.compile(r"""\bset\s*\(\s*(?P<name>[A-Za-z_]*%s[A-Za-z_]*)\s+"""
+                       r"""(?P<quote>['"])?(?P<value>(?(quote)[^'"\n]*|[^\s)]+))""" % SECRET_NAME, re.IGNORECASE)
 SCRIPTS = (".py", ".js")
 PLACEHOLDERS = {"", "change me", "changeme", "xxx", "none", "null", "secret", "password", "token", "true", "false",
                 "yes", "no", "on", "off"}
@@ -209,11 +225,16 @@ def check_content(path, data, findings):
         return
     if KEY_FILES.search(name) and not re.search(r"-----BEGIN (PUBLIC KEY|CERTIFICATE)-----", text):
         findings.append("%s: a file of keys that holds no public key" % path)
-    # The sources of the tests and the documentation write samples.
-    test_source = bool(re.search(r"(^|/)tests?/", name)) or name.endswith(("_abstract.h", ".md"))
+    # The sources of the tests, in a folder of tests or named test_*, write samples.
+    test_source = bool(re.search(r"(^|/)(tests?/|test_[^/]*$)", name)) or name.endswith("_abstract.h")
     configuration = name.lower().endswith(CONFIGURATIONS)
     script = name.lower().endswith(SCRIPTS)
-    patterns = [LITERAL] + ([QUOTED, SETTING, CONNECTION, ELEMENT, DEFINE] if configuration else
+    # The documentation quotes configurations and scripts in its blocks of code: it is read with their patterns.
+    documentation = name.lower().endswith(".md")
+    # A bundle a tool wrote (minified scripts of a library) names fields of forms, not secrets.
+    bundle = name.lower().endswith((".min.js", "-bundle.js", ".bundle.js"))
+    patterns = [LITERAL] + ([QUOTED, SETTING, CONNECTION, ELEMENT, DEFINE, SETENV, CMAKE_SET]
+                            if configuration or documentation else
                             [QUOTED] if script else [QUOTED_ARROW] if not test_source else [])
     lines = text.splitlines()
     # A line that says "check_secrets: test value" waives itself and the next line, a choice the commit shows.
@@ -255,15 +276,22 @@ def check_content(path, data, findings):
                 if placeholder(value) or "public" in lowered or "per_second" in lowered or "<<" in value:
                     continue
                 # In a configuration every literal of a password counts, and every literal given to a variable
-                # named for a password; in a program, a literal long and varied enough to be a key or a token.
+                # named for a password, as in a script or a program outside the tests; elsewhere a literal long
+                # and varied enough to be a key or a token.
                 full = (configuration and (pattern is not LITERAL or PASSWORD_NAME.search(m.group("name")))) or \
-                    (pattern is QUOTED_ARROW and PASSWORD_NAME.search(m.group("name")))
+                    ((pattern is QUOTED_ARROW or documentation) and PASSWORD_NAME.search(m.group("name"))) or \
+                    (pattern in (LITERAL, QUOTED) and not test_source and not bundle and
+                     PASSWORD_NAME.search(m.group("name")))
                 if full or (len(value) >= 16 and entropy(value) >= 3.0):
                     findings.append("%s:%d: a literal value given to %s" % (path, number, m.group("name")))
         if name.lower().endswith(".php"):
             for m in PDO.finditer(line):
                 if not placeholder(m.group("value")):
                     findings.append("%s:%d: the password of a PDO" % (path, number))
+        if not test_source and (configuration or script or name.lower().endswith(".md")):
+            for m in IDENTIFIED.finditer(line):
+                if not placeholder(m.group("value")):
+                    findings.append("%s:%d: the password of a user of a database" % (path, number))
 
 
 def staged_files():

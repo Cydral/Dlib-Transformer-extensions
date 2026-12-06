@@ -188,10 +188,10 @@ namespace training
     };
 
     /*
-        Where an example of a store comes from (D18): its task, a task of distillation_tasks(), "identity" or "topic"
-        for a question of the component, or "canonical" for a dialogue written beforehand, and the language it is
-        written in. The tag of its teacher names its batch, and the key of its document, when it stands on one, goes
-        with it (dialogue_store::add()).
+        Where an example of a store comes from (D18): its task, a task of distillation_tasks(), or "identity" or
+        "topic" for a question of the component, and the language it is written in; the dialogues written beforehand
+        have files of their own and no mark. The tag of its teacher names its batch, and the key of its document,
+        when it stands on one, goes with it (dialogue_store::add()).
     */
     struct example_mark
     {
@@ -372,11 +372,18 @@ namespace training
         */
         void for_each_marked(const std::set<std::string>& current,
             const std::function<bool(std::string& dialogue, const example_mark& mark)>& each);
+        /*
+            As for_each_marked(), the batches drawn at random until their sealed bytes reach bytes (0.2.0): a feed
+            that takes a share of the store opens about that share of its batches alone.
+        */
+        void for_each_drawn(const std::set<std::string>& current, long long bytes, std::mt19937_64& random,
+            const std::function<bool(std::string& dialogue, const example_mark& mark)>& each);
         // Removes every file of the store.
         void clear();
 
     private:
-        std::vector<file_entry> entries();
+        // The complete files of the folder of the store, or all of them, those a write left incomplete included.
+        std::vector<file_entry> entries(bool incomplete = false);
         std::vector<std::string> read(bool generated, bool canonical);
         std::vector<std::string> read_file(const file_entry& e);
         // Opens a batch: its dialogues, with sources the key of the document of each, empty for none, and with marks

@@ -36,7 +36,8 @@ namespace training
                 shares: the session of a student, an area derived from the session for its master
                 (master_area()), so that both roles of a session on one computer keep and purge what
                 is theirs alone. load() removes the parts of the area that the record does not name,
-                which a checkpoint cut short left behind; erase() removes the record and every part.
+                which a checkpoint cut short left behind; erase() removes the record, then every part
+                that can go now.
         !*/
     public:
         using sealer = std::function<std::string(const std::string&)>;
@@ -52,7 +53,11 @@ namespace training
         void commit(const std::string& record, const std::vector<std::string>& parts) override;
         bool load(std::string& record) override;
 
-        // Removes the record and every part of the session: the engine has nothing left to restore.
+        /*
+            Removes the record and every part of the session: the engine has nothing left to restore. The record
+            goes first, with the key of the parts; a part that another program holds stays in the area, which the
+            purge of the area takes again (0.2.0). Throws only when the record cannot be removed.
+        */
         void erase();
         // Whether a record waits to be restored.
         bool exists() const;
@@ -60,6 +65,8 @@ namespace training
     private:
         std::string part_path(const std::string& name) const;
         std::vector<std::string> stored_parts();
+        // Removes the parts that named does not hold, those that cannot go now left to a later call.
+        void remove_unnamed(const std::set<std::string>& named);
         // Reads the record: its parts and the key of its parts; false when there is none.
         bool read_record(std::string& record, std::vector<std::string>& parts, std::string& key);
         // The key of the parts: the one of the record on the disk, or a new one when there is none.

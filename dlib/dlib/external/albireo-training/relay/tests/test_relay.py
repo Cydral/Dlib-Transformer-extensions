@@ -167,6 +167,11 @@ def joining(key):
     return {"key_id": key, "join_key": JOIN}
 
 
+def hear(owner, session, key):
+    # The owner writes to the box of a key, whose installation then stores objects in the session (schema 8).
+    return call(owner, "POST", "sessions/%s/boxes/s.%s" % (session, key), b"accepted", True)[0]
+
+
 check(call(master, "POST", "sessions", {"lookup": lookup, "description": base64.b64encode(b"x").decode()})[0] == 400,
       "a session needs the hash of the key that writes to it")
 status, j = call(master, "POST", "sessions", body(description=base64.b64encode(b"signed description").decode()))
@@ -215,6 +220,8 @@ check(call(master, "POST", "sessions/%s/boxes/all" % s, b"broadcast", True)[0] =
 check(call(student, "POST", "sessions/%s/boxes/all" % s, b"x", True)[0] == 403, "a member does not")
 check(call(student, "POST", "sessions/%s/boxes/master" % s, b"update", True)[0] == 200, "a member deposits in master")
 check(call(outsider, "POST", "sessions/%s/boxes/master" % s, b"x", True)[0] == 403, "an outsider does not")
+check(call(student, "PUT", "sessions/%s/objects/%s/chunks/0" % (s, secrets.token_hex(16)), b"early", True)[1]
+      .get("error") == "unheard", "a member stores no object before its master wrote to it")
 check(call(master, "POST", "sessions/%s/boxes/s.%s" % (s, key), b"acceptance", True)[0] == 200,
       "the owner deposits in the box of a member")
 status, j = call(student, "GET", "sessions/%s/boxes/all?after=0" % s)
@@ -249,6 +256,44 @@ check(call(master, "GET", "sessions/%s/objects/%s/chunks/0" % (s, obj))[0] == 40
 
 check(call(student, "PUT", "sessions/%s/objects/%s/chunks/512" % (s, secrets.token_hex(16)), b"x", True)[0] == 400,
       "a chunk beyond the number an object may hold is refused")
+
+# An installation whose answered key the owner removes takes what it stored with it, a key its owner never answered
+# beside it keeping nothing, and stores nothing more (schema 8).
+racer, race_owner = installation(), installation()
+racer_heard, racer_quiet = secrets.token_hex(16), secrets.token_hex(16)
+rs = call(race_owner, "POST", "sessions", body())[1]["session"]
+call(racer, "POST", "sessions/%s/members" % rs, joining(racer_heard))
+call(racer, "POST", "sessions/%s/members" % rs, joining(racer_quiet))
+hear(race_owner, rs, racer_heard)
+stored = secrets.token_hex(16)
+first_put = call(racer, "PUT", "sessions/%s/objects/%s/chunks/0" % (rs, stored), b"q" * 1000, True)[0]
+call(race_owner, "DELETE", "sessions/%s/members/%s" % (rs, racer_heard))
+later_put = call(racer, "PUT", "sessions/%s/objects/%s/chunks/0" % (rs, secrets.token_hex(16)), b"q" * 1000, True)[1]
+check(first_put == 200 and call(race_owner, "GET", "sessions/%s/objects/%s/chunks/0" % (rs, stored))[0] == 404 and
+      later_put.get("error") == "unheard",
+      "a key its owner answered then removed takes what its installation stored, a key never answered keeping "
+      "nothing, and stores nothing more")
+# A member that leaves an answered key itself before its exclusion: nobody takes the key up, and the removal of
+# the owner takes the objects its installation stored, its messages kept for the master (schema 8).
+quitter, taker = installation(), installation()
+quitter_key = secrets.token_hex(16)
+call(quitter, "POST", "sessions/%s/members" % rs, joining(quitter_key))
+hear(race_owner, rs, quitter_key)
+kept_object = secrets.token_hex(16)
+stored_put = call(quitter, "PUT", "sessions/%s/objects/%s/chunks/0" % (rs, kept_object), b"r" * 1000, True)[0]
+call(quitter, "POST", "sessions/%s/boxes/master" % rs, b"last words", True)
+left = call(quitter, "DELETE", "sessions/%s/members/%s" % (rs, quitter_key))
+taken_up = call(taker, "POST", "sessions/%s/members" % rs, joining(quitter_key))
+before = call(race_owner, "GET", "sessions/%s/objects/%s/chunks/0" % (rs, kept_object))[0]
+call(race_owner, "DELETE", "sessions/%s/members/%s" % (rs, quitter_key))
+after = call(race_owner, "GET", "sessions/%s/objects/%s/chunks/0" % (rs, kept_object))[0]
+status, j = call(race_owner, "GET", "sessions/%s/boxes/master?after=0" % rs)
+words = [base64.b64decode(m[1]) for m in j.get("messages", [])] if status == 200 else []
+check(stored_put == 200 and left[0] == 200 and left[1].get("removed") == 1 and taken_up[0] == 403 and
+      taken_up[1].get("error") == "banned" and before == 200 and after == 404 and b"last words" in words,
+      "a key its member left after its owner answered it joins no more, and its removal by the owner takes what "
+      "its installation stored, its messages kept")
+call(race_owner, "DELETE", "sessions/%s" % rs)
 
 # Positions count within each session.
 other = installation()
@@ -304,7 +349,9 @@ check(call(outsider, "GET", "sessions/%s/boxes/s.%s?after=0" % (p, removed_key))
 
 # A member stores at most its share of a session, given back when its objects go.
 member = installation()
-call(member, "POST", "sessions/%s/members" % p, joining(secrets.token_hex(16)))
+member_key = secrets.token_hex(16)
+call(member, "POST", "sessions/%s/members" % p, joining(member_key))
+hear(other, p, member_key)
 big = secrets.token_hex(16)
 chunk = b"z" * (8 << 20)
 codes = [call(member, "PUT", "sessions/%s/objects/%s/chunks/%d" % (p, big, n), chunk, True)[0] for n in range(9)]
@@ -327,6 +374,7 @@ filler_keys = [secrets.token_hex(16) for _ in fillers]
 refused = []
 for f, o, k in zip(fillers, objects, filler_keys):
     call(f, "POST", "sessions/%s/members" % q, joining(k))
+    hear(owner, q, k)
     for n in range(7):
         status = call(f, "PUT", "sessions/%s/objects/%s/chunks/%d" % (q, o, n), chunk, True)
         if status[0] != 200:
@@ -363,11 +411,13 @@ for round_ in range(5):
 
     def first_writes(i):
         barrier.wait()
-        codes = (call(newcomers[i], "POST", "sessions/%s/members" % spread[i], joining(secrets.token_hex(16)))[0],
+        newcomer_key = secrets.token_hex(16)
+        codes = (call(newcomers[i], "POST", "sessions/%s/members" % spread[i], joining(newcomer_key))[0],
                  call(newcomers[i], "POST", "sessions/%s/boxes/master" % spread[i], b"m" * 100, True)[0],
+                 hear(owners[i], spread[i], newcomer_key),
                  call(newcomers[i], "PUT", "sessions/%s/objects/%s/chunks/0" % (spread[i], secrets.token_hex(16)),
                       b"c" * 5000, True)[0])
-        if codes != (200, 200, 200):
+        if codes != (200, 200, 200, 200):
             failed.append(codes)
 
     threads = [threading.Thread(target=first_writes, args=(i,)) for i in range(len(owners))]
@@ -384,6 +434,10 @@ space_owner, space_member, space_outsider = installation(), installation(), inst
 sp = call(space_owner, "POST", "sessions", body())[1]["session"]
 space_key = secrets.token_hex(16)
 call(space_member, "POST", "sessions/%s/members" % sp, joining(space_key))
+hear(space_owner, sp, space_key)
+# The member reads the answer of its owner, which leaves its box.
+accepted = call(space_member, "GET", "sessions/%s/boxes/s.%s?after=0" % (sp, space_key))[1]["messages"]
+call(space_member, "DELETE", "sessions/%s/boxes/s.%s?through=%d" % (sp, space_key, accepted[-1][0]))
 status, room = call(space_member, "GET", "sessions/%s/space" % sp)
 check(status == 200 and room["objects"] == 64 << 20 and room["messages"] <= 64 << 20 and
       room["member_limit"] == 64 << 20 and room["members"] == 150 << 20, "a member learns the room of its share")
@@ -787,7 +841,7 @@ if WORK:
         operator = secrets.token_hex(32)
         override({"operator_token_hash": hashlib.sha256(operator.encode()).hexdigest()})
         status, j = call(None, "GET", "status", extra={"X-Training-Operator": operator})
-        check(status == 200 and j.get("schema") == "7" and j.get("installations", 0) > 0 and "bytes" in j and
+        check(status == 200 and j.get("schema") == "8" and j.get("installations", 0) > 0 and "bytes" in j and
               "free_disk" in j, "the operator reads the counts of the relay with its token")
         check(call(None, "GET", "status", extra={"X-Training-Operator": secrets.token_hex(32)})[0] == 401,
               "another token reads nothing")
@@ -894,19 +948,24 @@ if WORK:
                   derived(left) and sql("SELECT keys_used FROM tr_usage WHERE session = '%s' AND installation = '%s'"
                                         % (sp, derived(left))) == "1",
                   "a member that left makes room at the bound, its keys still counted when it returns")
-            # A base of schema 5, without the indexes of the forgetting nor the counts of schema 7, comes to schema 7
-            # at the next request.
+            # A base of schema 5, without the indexes of the forgetting, the counts of schema 7 nor the members
+            # heard of schema 8, comes to schema 8 at the next request, its members heard.
             sql("ALTER TABLE tr_installations DROP INDEX tr_installations_seen; "
                 "ALTER TABLE tr_members DROP INDEX tr_members_by_installation; "
+                "ALTER TABLE tr_members DROP COLUMN heard; "
                 "DROP TABLE tr_transfer; DROP TABLE tr_joins; "
                 "UPDATE tr_meta SET value = '5' WHERE name = 'schema'")
             call(outsider, "GET", "sessions")
-            check(sql("SELECT value FROM tr_meta WHERE name = 'schema'") == "7" and
+            check(sql("SELECT value FROM tr_meta WHERE name = 'schema'") == "8" and
                   sql("SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = "
                       "'training' AND INDEX_NAME IN ('tr_installations_seen', 'tr_members_by_installation')") == "2" and
                   sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'training' AND "
-                      "TABLE_NAME IN ('tr_transfer', 'tr_joins')") == "2",
-                  "a base of schema 5 gets the indexes of schema 6 and the counts of schema 7 at the next request")
+                      "TABLE_NAME IN ('tr_transfer', 'tr_joins')") == "2" and
+                  sql("SELECT COUNT(*) FROM tr_members WHERE heard = 0") == "0" and
+                  sql("SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'training' AND "
+                      "TABLE_NAME = 'tr_members' AND COLUMN_NAME = 'heard'") in ("0", "'0'"),
+                  "a base of schema 5 gets the indexes of schema 6, the counts of schema 7 and the members heard of "
+                  "schema 8 at the next request")
     finally:
         override({})
 call(space_owner, "DELETE", "sessions/%s" % sp)

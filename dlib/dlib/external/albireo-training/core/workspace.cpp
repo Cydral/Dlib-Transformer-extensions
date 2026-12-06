@@ -158,6 +158,8 @@ namespace training
         }
 
         enum class removal { removed, missing, refused };
+        // What the final name of an entry never completed holds (written_here()).
+        enum class planned_file { absent, ours, other, unreadable };
 
         removal remove_by_handle(const std::wstring& path, const std::wstring& root_final, bool folder)
         {
@@ -278,14 +280,27 @@ namespace training
             throw workspace_error("the budget of the workspace cannot hold " + path);
         const std::vector<std::string> parts = split(path);
         const std::string temp = path + ".part-" + to_hex(random_bytes(4));
-        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()));
+        // An entry of the same path that a crash left incomplete goes first, with the file it wrote.
+        file_entry stale;
+        if (j_.find_file(path, stale) && !stale.complete)
+            remove_file(path);
+        /*
+            The entry holds the size and the SHA-256 of the file before anything is written, so that a crash between
+            the rename and the completion leaves a final name that remove_file() and purge() know as written here.
+        */
+        const std::string digest = sha256_hex(data);
+        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()), digest);
         const std::wstring root_final = root_final_of(root_handle_);
         std::vector<std::unique_ptr<handle>> held;
         std::wstring dir;
         if (!walk(widen(root_), root_final, parts, true, held, dir))
+        {
+            j_.forget_file(id);
             throw workspace_error("the folders of " + path + " cannot be made within the workspace");
+        }
         const std::wstring tw = dir + L"\\" + widen(split(temp).back());
         const std::wstring fw = dir + L"\\" + widen(parts.back());
+        bool written = false;
         {
             handle f(CreateFileW(tw.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
             size_t done = 0;
@@ -297,18 +312,21 @@ namespace training
                     break;
                 done += w;
             }
-            if (!f.ok() || done != data.size() || !FlushFileBuffers(f.h))
-                throw workspace_error("the file " + path + " cannot be written");
+            written = f.ok() && done == data.size() && FlushFileBuffers(f.h);
         }
-        // Without MOVEFILE_REPLACE_EXISTING the final name is never replaced; on a failure the entry
-        // goes, so that no purge removes a file this workspace did not write.
-        if (!MoveFileExW(tw.c_str(), fw.c_str(), MOVEFILE_WRITE_THROUGH))
+        /*
+            Without MOVEFILE_REPLACE_EXISTING the final name is never replaced. A write or a rename that fails takes
+            its temporary file and its entry away: the name is free again, and no purge removes a file this
+            workspace did not write.
+        */
+        if (!written || !MoveFileExW(tw.c_str(), fw.c_str(), MOVEFILE_WRITE_THROUGH))
         {
             DeleteFileW(tw.c_str());
             j_.forget_file(id);
-            throw workspace_error("the file " + path + " cannot take its name");
+            throw workspace_error(written ? "the file " + path + " cannot take its name" :
+                "the file " + path + " cannot be written");
         }
-        j_.complete_file(id, static_cast<long long>(data.size()), sha256_hex(data));
+        j_.complete_file(id, static_cast<long long>(data.size()), digest);
     }
 
     std::string workspace::read_file(const std::string& path, long long max_bytes)
@@ -357,6 +375,55 @@ namespace training
             }
             return remove_by_handle(dir + L"\\" + widen(parts.back()), root_final, false);
         }
+
+        /*
+            What the final name of an entry never completed holds: nothing, the file this workspace wrote there (the
+            size and the SHA-256 the entry planned, which a crash between the rename and the completion leaves),
+            another file, or a file that cannot be read now, whose entry then stays for a later removal.
+        */
+        planned_file written_here(const std::string& root, const std::wstring& root_final, const file_entry& e)
+        {
+            if (e.complete || e.sha256.empty())
+                return planned_file::other;
+            const std::vector<std::string> parts = split(e.path);
+            std::vector<std::unique_ptr<handle>> held;
+            std::wstring dir;
+            if (!walk(widen(root), root_final, parts, false, held, dir))
+            {
+                const DWORD error = GetLastError();
+                return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? planned_file::absent :
+                    planned_file::unreadable;
+            }
+            handle f(CreateFileW((dir + L"\\" + widen(parts.back())).c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (!f.ok())
+            {
+                const DWORD error = GetLastError();
+                return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? planned_file::absent :
+                    planned_file::unreadable;
+            }
+            bool directory = false;
+            LARGE_INTEGER size;
+            if (is_reparse(f.h, directory) || directory)
+                return planned_file::other;
+            if (!GetFileSizeEx(f.h, &size))
+                return planned_file::unreadable;
+            if (size.QuadPart != e.planned)
+                return planned_file::other;
+            sha256_stream h;
+            std::vector<char> buf(1 << 20);
+            for (;;)
+            {
+                DWORD r = 0;
+                if (!ReadFile(f.h, buf.data(), static_cast<DWORD>(buf.size()), &r, nullptr))
+                    return planned_file::unreadable;
+                if (r == 0)
+                    break;
+                h.update(buf.data(), r);
+            }
+            return h.hex() == e.sha256 ? planned_file::ours : planned_file::other;
+        }
     }
 
     void workspace::remove_file(const std::string& path)
@@ -368,9 +435,11 @@ namespace training
             throw workspace_error("the entry of " + path + " leads outside the workspace");
         const std::wstring root_final = root_final_of(root_handle_);
         const removal a = remove_relative(root_, root_final, e.temp);
-        const removal b = e.complete ? remove_relative(root_, root_final, e.path) : removal::missing;
+        const planned_file held = e.complete ? planned_file::ours : written_here(root_, root_final, e);
+        const removal b = held == planned_file::ours ? remove_relative(root_, root_final, e.path) :
+            held == planned_file::unreadable ? removal::refused : removal::missing;
         if (a == removal::refused || b == removal::refused)
-            throw workspace_error("the file " + path + " leads outside the workspace");
+            throw workspace_error("the file " + path + " cannot be removed from the workspace now");
         j_.forget_file(e.id);
     }
 
@@ -381,15 +450,17 @@ namespace training
         for (const file_entry& e : j_.files(session))
         {
             // An entry the registry holds against its rules is refused, and an entry never completed
-            // loses its temporary name only: the final name may be a file this workspace did not
-            // write, which foreign_files() then reports.
+            // loses its temporary name, and its final name only when it holds what the entry planned:
+            // another file there is no file of this workspace, which foreign_files() then reports.
             if (!valid_relative_path(e.path) || !valid_relative_path(e.temp))
             {
                 r.refused.push_back(e.path);
                 continue;
             }
             const removal a = remove_relative(root_, root_final, e.temp);
-            const removal b = e.complete ? remove_relative(root_, root_final, e.path) : removal::missing;
+            const planned_file held = e.complete ? planned_file::ours : written_here(root_, root_final, e);
+            const removal b = held == planned_file::ours ? remove_relative(root_, root_final, e.path) :
+                held == planned_file::unreadable ? removal::refused : removal::missing;
             if (a == removal::refused || b == removal::refused)
             {
                 r.refused.push_back(e.path);
@@ -492,6 +563,8 @@ namespace training
         }
 
         enum class removal { removed, missing, refused };
+        // What the final name of an entry never completed holds (written_here()).
+        enum class planned_file { absent, ours, other, unreadable };
 
         removal remove_relative(int root, const std::string& path)
         {
@@ -506,6 +579,45 @@ namespace training
             if (!S_ISREG(st.st_mode))
                 return removal::refused;
             return ::unlinkat(dir.fd, parts.back().c_str(), 0) == 0 ? removal::removed : removal::refused;
+        }
+
+        /*
+            What the final name of an entry never completed holds: nothing, the file this workspace wrote there (the
+            size and the SHA-256 the entry planned, which a crash between the link and the completion leaves),
+            another file, or a file that cannot be read now, whose entry then stays for a later removal.
+        */
+        planned_file written_here(int root, const file_entry& e)
+        {
+            if (e.complete || e.sha256.empty())
+                return planned_file::other;
+            const std::vector<std::string> parts = split(e.path);
+            errno = 0;
+            fd_holder dir(walk(root, parts, false));
+            if (dir.fd < 0)
+                return errno == ENOENT ? planned_file::absent : planned_file::unreadable;
+            fd_holder f(::openat(dir.fd, parts.back().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+            if (f.fd < 0)
+                return errno == ENOENT ? planned_file::absent : errno == ELOOP ? planned_file::other :
+                    planned_file::unreadable;
+            struct stat st;
+            if (::fstat(f.fd, &st) != 0)
+                return planned_file::unreadable;
+            if (!S_ISREG(st.st_mode) || st.st_size != e.planned)
+                return planned_file::other;
+            sha256_stream h;
+            std::vector<char> buf(1 << 20);
+            for (;;)
+            {
+                const ssize_t n = ::read(f.fd, buf.data(), buf.size());
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n < 0)
+                    return planned_file::unreadable;
+                if (n == 0)
+                    break;
+                h.update(buf.data(), static_cast<size_t>(n));
+            }
+            return h.hex() == e.sha256 ? planned_file::ours : planned_file::other;
         }
 
         std::vector<std::string> names_in(int root, const std::string& rel)
@@ -594,26 +706,43 @@ namespace training
         const std::vector<std::string> parts = split(path);
         const std::string temp = path + ".part-" + to_hex(random_bytes(4));
         const std::string temp_name = split(temp).back();
-        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()));
+        // An entry of the same path that a crash left incomplete goes first, with the file it wrote.
+        file_entry stale;
+        if (j_.find_file(path, stale) && !stale.complete)
+            remove_file(path);
+        /*
+            The entry holds the size and the SHA-256 of the file before anything is written, so that a crash between
+            the link and the completion leaves a final name that remove_file() and purge() know as written here.
+        */
+        const std::string digest = sha256_hex(data);
+        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()), digest);
         fd_holder dir(walk(static_cast<int>(root_handle_), parts, true));
         if (dir.fd < 0)
+        {
+            j_.forget_file(id);
             throw workspace_error("the folders of " + path + " cannot be made within the workspace");
+        }
+        bool written = false;
         {
             fd_holder f(::openat(dir.fd, temp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                 0600));
-            if (f.fd < 0 || !write_all(f.fd, data) || ::fsync(f.fd) != 0)
-                throw workspace_error("the file " + path + " cannot be written");
+            written = f.fd >= 0 && write_all(f.fd, data) && ::fsync(f.fd) == 0;
         }
-        // A link and then the removal of the temporary name: the final name is never replaced.
-        if (::linkat(dir.fd, temp_name.c_str(), dir.fd, parts.back().c_str(), 0) != 0)
+        /*
+            A link and then the removal of the temporary name: the final name is never replaced. A write or a link that
+            fails takes its temporary file and its entry away: the name is free again, and no purge removes a file
+            this workspace did not write.
+        */
+        if (!written || ::linkat(dir.fd, temp_name.c_str(), dir.fd, parts.back().c_str(), 0) != 0)
         {
             ::unlinkat(dir.fd, temp_name.c_str(), 0);
             j_.forget_file(id);
-            throw workspace_error("the file " + path + " cannot take its name");
+            throw workspace_error(written ? "the file " + path + " cannot take its name" :
+                "the file " + path + " cannot be written");
         }
         ::unlinkat(dir.fd, temp_name.c_str(), 0);
         ::fsync(dir.fd);
-        j_.complete_file(id, static_cast<long long>(data.size()), sha256_hex(data));
+        j_.complete_file(id, static_cast<long long>(data.size()), digest);
     }
 
     std::string workspace::read_file(const std::string& path, long long max_bytes)
@@ -651,9 +780,11 @@ namespace training
         if (!valid_relative_path(e.path) || !valid_relative_path(e.temp))
             throw workspace_error("the entry of " + path + " leads outside the workspace");
         const removal a = remove_relative(static_cast<int>(root_handle_), e.temp);
-        const removal b = e.complete ? remove_relative(static_cast<int>(root_handle_), e.path) : removal::missing;
+        const planned_file held = e.complete ? planned_file::ours : written_here(static_cast<int>(root_handle_), e);
+        const removal b = held == planned_file::ours ? remove_relative(static_cast<int>(root_handle_), e.path) :
+            held == planned_file::unreadable ? removal::refused : removal::missing;
         if (a == removal::refused || b == removal::refused)
-            throw workspace_error("the file " + path + " leads outside the workspace");
+            throw workspace_error("the file " + path + " cannot be removed from the workspace now");
         j_.forget_file(e.id);
     }
 
@@ -668,8 +799,11 @@ namespace training
                 r.refused.push_back(e.path);
                 continue;
             }
+            // An entry never completed loses its final name only when it holds what the entry planned.
             const removal a = remove_relative(root, e.temp);
-            const removal b = e.complete ? remove_relative(root, e.path) : removal::missing;
+            const planned_file held = e.complete ? planned_file::ours : written_here(root, e);
+            const removal b = held == planned_file::ours ? remove_relative(root, e.path) :
+                held == planned_file::unreadable ? removal::refused : removal::missing;
             if (a == removal::refused || b == removal::refused)
             {
                 r.refused.push_back(e.path);

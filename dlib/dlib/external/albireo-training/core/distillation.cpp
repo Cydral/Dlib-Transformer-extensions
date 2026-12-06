@@ -2300,8 +2300,19 @@ namespace training
         const std::string tool_instructions = cygnus_instructions() + "\n\nYou can call these tools:\n" + tools +
             "Reply with the call of one tool only, as a JSON object {\"name\": ..., \"arguments\": {...}} whose "
             "arguments are strings.";
+        /*
+            A teacher whose answers are refused one after the other is left after 256 requests to it in a row that
+            kept nothing (0.2.0), rather than after eight times the count asked: the generation tries it again later.
+            Attempts that ask it nothing (a passage without a task, a question too long) count for nothing there.
+        */
+        long long asked_at_kept = counts.questions;
         while (made < count && attempts < 8 * count && !stop())
         {
+            if (counts.questions - asked_at_kept >= 256)
+            {
+                counts.error = "256 requests to the teacher in a row kept nothing";
+                return;
+            }
             ++attempts;
             const std::string language = languages[turn_++ % languages.size()];
             const size_t li = language_index(language);
@@ -2721,6 +2732,7 @@ namespace training
             last_mark_.language = answer_language;
             emit(document);
             ++made;
+            asked_at_kept = counts.questions;
             ++counts.kept;
             ++counts.tasks[task];
             // The pair of the answer chosen and of the one set aside, kept apart from what a session learns (D18).
@@ -2982,13 +2994,13 @@ namespace training
     {
     }
 
-    std::vector<file_entry> dialogue_store::entries()
+    std::vector<file_entry> dialogue_store::entries(bool incomplete)
     {
         // The files of the folder of the store alone: the area of a session holds others.
         const std::string prefix = folder_ + "/";
         std::vector<file_entry> out;
         for (const file_entry& e : j_.files(area_))
-            if (e.complete && e.path.compare(0, prefix.size(), prefix) == 0 &&
+            if ((e.complete || incomplete) && e.path.compare(0, prefix.size(), prefix) == 0 &&
                     e.path.find('/', prefix.size()) == std::string::npos)
                 out.push_back(e);
         std::sort(out.begin(), out.end(), [](const file_entry& a, const file_entry& b) { return a.path < b.path; });
@@ -3010,8 +3022,9 @@ namespace training
             if ((!m.task.empty() && !mark_token(m.task)) || (!m.language.empty() && !mark_token(m.language)))
                 throw std::invalid_argument("dialogue_store::add: a mark holds 16 small letters, digits or "
                     "underscores at most");
+        // The sequence follows every batch entered, one that a failed write or a crash left incomplete included.
         long long sequence = 0;
-        for (const file_entry& e : entries())
+        for (const file_entry& e : entries(true))
         {
             const std::string name = file_name(e.path);
             if (generated_file(name))
@@ -3241,6 +3254,35 @@ namespace training
     {
         for (const file_entry& e : current_files(false))
         {
+            std::vector<std::string> batch, sources;
+            std::vector<example_mark> marks;
+            struct wiped
+            {
+                std::vector<std::string>& texts;
+                ~wiped()
+                {
+                    for (std::string& t : texts)
+                        wipe_text(t);
+                }
+            } wipe{batch};
+            open_batch(e, batch, &sources, &marks);
+            for (size_t i = 0; i < batch.size(); ++i)
+                if ((sources[i].empty() || current.count(sources[i])) && !each(batch[i], marks[i]))
+                    return;
+        }
+    }
+
+    void dialogue_store::for_each_drawn(const std::set<std::string>& current, long long bytes,
+        std::mt19937_64& random, const std::function<bool(std::string& dialogue, const example_mark& mark)>& each)
+    {
+        std::vector<file_entry> files = current_files(false);
+        std::shuffle(files.begin(), files.end(), random);
+        long long drawn = 0;
+        for (const file_entry& e : files)
+        {
+            if (drawn >= bytes)
+                return;
+            drawn += e.size;
             std::vector<std::string> batch, sources;
             std::vector<example_mark> marks;
             struct wiped

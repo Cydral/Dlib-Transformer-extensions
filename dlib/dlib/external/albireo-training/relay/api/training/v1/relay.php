@@ -100,7 +100,6 @@ final class training_relay
             'sessions_per_installation' => 8,
             'members_per_session' => 10000,
             'max_chunks' => 512,
-            'directory_owner_age' => 86400,
             'directory_bytes' => 1 << 20,      // descriptions given in one answer of the directory
             'max_batch' => 4 << 20,            // body of a deposit of several messages
             'min_free_disk' => 2 << 30,        // free space the storage folder keeps
@@ -200,7 +199,7 @@ final class training_relay
         }
         if ($this->cfg['migrate'] || PHP_SAPI === 'cli') {
             $this->migrate();
-        } elseif ($this->schema_version() !== '7') {
+        } elseif ($this->schema_version() !== '8') {
             // An account of the database without the right to change its tables: the operator migrates.
             throw new relay_error(503, 'schema', 'the tables of the relay wait for their update', 600);
         }
@@ -246,15 +245,16 @@ final class training_relay
     }
 
     /*
-        Brings the tables to version 7 (version 4, the grant of each session and the indexes that find the
+        Brings the tables to version 8 (version 4, the grant of each session and the indexes that find the
         installations to forget, version 5 lacking the latter, version 6 the bytes an installation transfers in
-        a day and the members a session takes in an hour, by address of client). One request at a time migrates,
+        a day and the members a session takes in an hour, by address of client, version 7 the members whose box
+        the owner wrote to). One request at a time migrates,
         under a lock of the database, and every step checks what it finds, so that a migration cut short resumes
         where it stopped.
     */
     private function migrate(): void
     {
-        if ($this->schema_version() === '7') {
+        if ($this->schema_version() === '8') {
             return;
         }
         $lock = $this->db->query("SELECT GET_LOCK('albireo_training_migration', 60)");
@@ -263,7 +263,7 @@ final class training_relay
         }
         try {
             $version = $this->schema_version();
-            if ($version === '7') {
+            if ($version === '8') {
                 return;
             }
             // Tables without their version: the columns tell it.
@@ -334,6 +334,15 @@ final class training_relay
             if ($this->table_exists('tr_members') && !$this->index_exists('tr_members', 'tr_members_by_installation')) {
                 $this->db->exec('ALTER TABLE tr_members ADD INDEX tr_members_by_installation (installation)');
             }
+            // Version 8: the members whose box the owner wrote to, which alone store objects in the session.
+            if ($this->table_exists('tr_members') && !$this->column_exists('tr_members', 'heard')) {
+                // The members of the tables before version 8 were heard, as far as the relay knows.
+                $this->db->exec('ALTER TABLE tr_members ADD COLUMN heard TINYINT NOT NULL DEFAULT 1');
+            }
+            // Also after a migration cut between the two statements.
+            if ($this->table_exists('tr_members')) {
+                $this->db->exec('ALTER TABLE tr_members ALTER COLUMN heard SET DEFAULT 0');
+            }
             // The comments go first, those that end a line included, then the statements separated by semicolons.
             $lines = array_filter(explode("\n", (string)file_get_contents(__DIR__ . '/schema.sql')), function ($l) {
                 return strpos(ltrim($l), '--') !== 0;
@@ -376,7 +385,7 @@ final class training_relay
                 . "SELECT 'bytes', COALESCE(SUM(bytes), 0) FROM tr_sessions");
             $this->db->exec("REPLACE INTO tr_totals (name, value) "
                 . "SELECT 'db', COALESCE(SUM(db_bytes), 0) FROM tr_usage");
-            $this->db->exec("REPLACE INTO tr_meta (name, value) VALUES ('schema', '7')");
+            $this->db->exec("REPLACE INTO tr_meta (name, value) VALUES ('schema', '8')");
         } finally {
             $this->db->query("SELECT RELEASE_LOCK('albireo_training_migration')");
         }
@@ -1446,9 +1455,11 @@ final class training_relay
         return $this->transaction(function () use ($me, $id, $key) {
             $s = $this->session($id, true);
             $owner = $s['owner'] === $me;
-            $q = $this->db->prepare('SELECT installation FROM tr_members WHERE session = ? AND key_id = ? FOR UPDATE');
+            $q = $this->db->prepare('SELECT installation, heard FROM tr_members WHERE session = ? AND key_id = ? '
+                . 'FOR UPDATE');
             $q->execute([$id, $key]);
-            $holder = $q->fetchColumn();
+            $row = $q->fetch();
+            $holder = $row !== false ? $row['installation'] : false;
             $removed = 0;
             if ($holder !== false && ($holder === $me || $owner)) {
                 $this->db->prepare('DELETE FROM tr_members WHERE session = ? AND key_id = ?')->execute([$id, $key]);
@@ -1456,34 +1467,54 @@ final class training_relay
             }
             if ($owner) {
                 // A key the owner removes joins no more, and an installation it removes from the session,
-                // left without a key there, takes what it stored there with it: its bytes leave the share
-                // of the members. A member that leaves by itself keeps its messages until their retention,
-                // so that its last ones reach the master.
+                // left without a key its owner wrote to there (version 8), takes what it stored there with it:
+                // its bytes leave the share of the members, keys it holds beside that its owner never answered
+                // keeping nothing for it. A member that leaves by itself keeps its messages until their
+                // retention, so that its last ones reach the master: the removal of a key its member left after
+                // the owner answered it, whose installation the bans name, takes its objects alone.
                 // The installation that held the key still reads its own box, where its exclusion waits.
+                $left = false;
+                if ($holder === false) {
+                    $t = $this->db->prepare('SELECT installation FROM tr_bans WHERE session = ? AND key_id = ?');
+                    $t->execute([$id, $key]);
+                    $former = $t->fetchColumn();
+                    if (is_string($former) && $former !== '') {
+                        $holder = $former;
+                        $left = true;
+                    }
+                }
                 $this->db->prepare('INSERT IGNORE INTO tr_bans (session, key_id, installation, created) '
                     . 'VALUES (?, ?, ?, ?)')->execute([$id, $key, $holder !== false ? $holder : '', time()]);
-                if ($holder !== false && $holder !== $me && count($this->member_keys($id, $holder)) === 0) {
-                    $this->erase_stored($s, $holder);
+                if ($holder !== false && $holder !== $me && $this->heard_keys($id, $holder) === 0) {
+                    $this->erase_stored($s, $holder, !$left);
                 }
+            } elseif ($removed === 1 && (int)$row['heard'] === 1) {
+                // A member that leaves a key its owner answered (version 8): the key joins no more, nobody else
+                // taking it up, and its installation stays named for the removal of the owner, which takes the
+                // objects it stored, a departure before the exclusion of the owner keeping none of them.
+                $this->db->prepare('INSERT IGNORE INTO tr_bans (session, key_id, installation, created) '
+                    . 'VALUES (?, ?, ?, ?)')->execute([$id, $key, $me, time()]);
             }
             return ['removed' => $removed];
         });
     }
 
-    // Erases the messages and the objects that the installation who stored in the session s, whose row the
-    // caller holds locked.
-    private function erase_stored(array $s, string $who): void
+    // Erases the messages, unless messages is false, and the objects that the installation who stored in the
+    // session s, whose row the caller holds locked.
+    private function erase_stored(array $s, string $who, bool $messages = true): void
     {
         $bytes = 0;
-        $m = $this->db->prepare('SELECT bytes FROM tr_messages WHERE session = ? AND sender = ? FOR UPDATE');
-        $m->execute([$s['id'], $who]);
-        foreach ($m->fetchAll(PDO::FETCH_COLUMN) as $b) {
-            $bytes += (int)$b;
-        }
-        $this->db->prepare('DELETE FROM tr_messages WHERE session = ? AND sender = ?')->execute([$s['id'], $who]);
-        if ($bytes > 0) {
-            $this->add_bytes($s, -$bytes, $who, true);
-            $bytes = 0;
+        if ($messages) {
+            $m = $this->db->prepare('SELECT bytes FROM tr_messages WHERE session = ? AND sender = ? FOR UPDATE');
+            $m->execute([$s['id'], $who]);
+            foreach ($m->fetchAll(PDO::FETCH_COLUMN) as $b) {
+                $bytes += (int)$b;
+            }
+            $this->db->prepare('DELETE FROM tr_messages WHERE session = ? AND sender = ?')->execute([$s['id'], $who]);
+            if ($bytes > 0) {
+                $this->add_bytes($s, -$bytes, $who, true);
+                $bytes = 0;
+            }
         }
         $o = $this->db->prepare('SELECT id, bytes FROM tr_objects WHERE session = ? AND uploader = ? FOR UPDATE');
         $o->execute([$s['id'], $who]);
@@ -1555,6 +1586,10 @@ final class training_relay
             if ($box === 'master') {
                 $this->db->prepare('UPDATE tr_members SET wrote = 1 '
                     . 'WHERE session = ? AND installation = ? AND wrote = 0')->execute([$id, $me]);
+            } elseif (strncmp($box, 's.', 2) === 0) {
+                // The owner wrote to the box of a key: its installation may store objects in the session.
+                $this->db->prepare('UPDATE tr_members SET heard = 1 WHERE session = ? AND key_id = ? AND heard = 0')
+                    ->execute([$id, substr($box, 2)]);
             }
             return ['position' => $position];
         });
@@ -1819,9 +1854,14 @@ final class training_relay
             $now = time();
             $insert = $this->db->prepare('INSERT INTO tr_messages '
                 . '(session, position, box, sender, body, bytes, created) VALUES (?, ?, ?, ?, ?, ?, ?)');
+            $heard = $this->db->prepare('UPDATE tr_members SET heard = 1 WHERE session = ? AND key_id = ? '
+                . 'AND heard = 0');
             foreach ($items as $item) {
                 ++$position;
                 $insert->execute([$id, $position, $item[0], $me, $item[1], strlen($item[1]), $now]);
+                if (strncmp($item[0], 's.', 2) === 0) {
+                    $heard->execute([$id, substr($item[0], 2)]);
+                }
             }
             $this->db->prepare('UPDATE tr_sessions SET next_position = ? WHERE id = ?')->execute([$position, $id]);
             return ['first' => $first, 'last' => $position];
@@ -1880,12 +1920,26 @@ final class training_relay
         return $s['owner'] === $me || count($this->member_keys($s['id'], $me)) > 0;
     }
 
+    // The keys of the installation in the session whose box its owner wrote to (version 8).
+    private function heard_keys(string $session, string $installation): int
+    {
+        $q = $this->db->prepare('SELECT COUNT(*) FROM tr_members WHERE session = ? AND installation = ? AND heard = 1');
+        $q->execute([$session, $installation]);
+        return (int)$q->fetchColumn();
+    }
+
     private function put_chunk(string $me, string $id, string $object, string $index): array
     {
         $s = $this->open_session($id);
         $n = $this->object_ids($object, $index);
         if (!$this->participant($s, $me)) {
             throw new relay_error(403, 'session', 'this installation takes no part in the session');
+        }
+        // A member stores objects once the owner wrote to the box of one of its keys (version 8): keys that
+        // anyone holding the published fingerprint may write cannot fill the session before their master
+        // answered them. Checked here before the body is read, and again in the transaction of the chunk.
+        if ($s['owner'] !== $me && $this->heard_keys($id, $me) === 0) {
+            throw new relay_error(403, 'unheard', 'a member stores objects once its master wrote to it');
         }
         $data = $this->body((int)$this->cfg['max_chunk']);
         // Counted before it is stored, so that the bound of the day refuses it at once; a chunk refused afterwards
@@ -1929,6 +1983,10 @@ final class training_relay
     {
         return $this->transaction(function () use ($me, $id, $object, $n, $length, $temp) {
             $s = $this->open_session($id, true);
+            // The session locked, as the removal of a key locks it: a key removed meanwhile stores nothing more.
+            if ($s['owner'] !== $me && $this->heard_keys($id, $me) === 0) {
+                throw new relay_error(403, 'unheard', 'a member stores objects once its master wrote to it');
+            }
             $q = $this->db->prepare('SELECT uploader, bytes FROM tr_objects WHERE session = ? AND id = ? FOR UPDATE');
             $q->execute([$id, $object]);
             $o = $q->fetch();

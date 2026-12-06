@@ -316,12 +316,28 @@ def check_key(signer, key):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def inside_repository(path):
+    """Whether path lies in a repository of git: a folder .git (or the file .git of a worktree) in its folder or
+    above it, links resolved, as relay/tools/make_settings.py reads it."""
+    folder = os.path.dirname(os.path.realpath(path))
+    while True:
+        if os.path.lexists(os.path.join(folder, ".git")):
+            return True
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return False
+        folder = parent
+
+
 def create_key(signer, key):
-    """Makes the key pair of the feed: the private key at key, which must not exist, and the public
-    key of the sources, which it replaces."""
+    """Makes the key pair of the feed: the private key at key, which must not exist and stays outside every
+    repository of git, and the public key of the sources, which it replaces."""
     if os.path.lexists(key):
         raise RuntimeError("%s exists: --check-key checks it, and a new pair would make every installed copy "
                            "ignore the feeds it signs" % key)
+    if inside_repository(key):
+        raise RuntimeError("%s lies in a repository of git: the private key of the feed stays outside every "
+                           "repository" % key)
     folder = os.path.dirname(os.path.abspath(key))
     os.makedirs(folder, mode=0o700, exist_ok=True)
     temp = tempfile.mkdtemp(prefix="albireo-training-key-")

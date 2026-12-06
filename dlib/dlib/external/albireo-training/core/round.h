@@ -1140,7 +1140,14 @@ namespace training
         std::map<std::string, member> members_;   // by the key_id() of their signing key
         std::map<std::string, member> joining_;   // accepted, joining at the next boundary or extension
         std::set<std::string> resyncing_;         // members receiving the state at the next one
-        std::set<std::string> removed_;           // keys excluded, declined or gone, never taken again
+        /*
+            Keys excluded, declined or gone, never taken again: 4096 at most (0.2.0), those of the smallest
+            identifiers going first, the relay keeping every key the owner removed out of the session itself, so
+            that requests anyone may write grow neither the state of the master nor its checkpoints without bound
+            (remember_removed()).
+        */
+        std::set<std::string> removed_;
+        void remember_removed(const std::string& key_id);
         std::map<std::string, std::string> leaving_;   // members asked to leave with their update, and why
         std::map<std::string, std::string> moved_to_;  // keys moved to another session of the pool, by session
         std::deque<departure> departures_;        // the last members that left of their own will

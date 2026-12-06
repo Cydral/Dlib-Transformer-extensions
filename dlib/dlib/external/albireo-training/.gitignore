@@ -2,6 +2,8 @@
 # operator, of a feed or of an installation, tokens, the settings of the relay, which live on the hosting
 # alone, and databases.
 *.pem
+# The public key of the update feed, which the programs embed, is committed; its private key never is.
+!resources/feed-public-key.pem
 *.key
 *.p12
 *.pfx

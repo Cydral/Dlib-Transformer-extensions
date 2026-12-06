@@ -89,6 +89,19 @@ def main():
             "pdo.php": "<?php $db = new PDO($dsn, 'training', '" + word(9) + "');\n",
             "rsa.txt": "MIIEvA" + "IBADANBgkqhkiG9w0BAQEFAASC" + b64(120) + "\n",
             "openssh.txt": "b3BlbnNzaC1" + "rZXktdjE" + b64(120) + "\n",
+            # The documentation is read as any other file, and SQL, Apache, CMake and short literals of a program.
+            "settings.md": "```php\nreturn ['user' => 'training', 'password' => '" + word(6) + "'];\n```\n",
+            "transfer.md": "lftp " + "sftp" + "://operator:" + word(9) + "@backup/www\n",
+            "users.sql": "CREATE USER 'relay'@'localhost' IDENTIFIED " + "BY '" + word(9) + "';\n",
+            ".htaccess": "SetEnv DB_" + "PASSWORD " + word(9) + "\n",
+            "relay.cmake": "set(RELAY_" + "PASSWORD \"" + word(9) + "\")\n",
+            "connect.py": "db_" + "password = \"" + word(6) + "\"\n",
+            "connect.cpp": "const std::string relay_" + "password = \"" + word(6) + "\";\n",
+            "config.md": "```json\n{\"pass" + "word\": \"" + word(6) + "\"}\n```\n",
+            "deploy.md": "```bash\nexport DB_" + "PASSWORD=" + word(6) + "\n```\n",
+            "server.md": "```\nServer=db;Pass" + "word=" + word(6) + ";\n```\n",
+            "apache.md": "```apache\nSetEnv RELAY_" + "PASSWORD " + word(6) + "\n```\n",
+            "settings.py": "SETTINGS = {\"pass" + "word\": \"" + word(6) + "\"}\n",
         }
         utf16 = os.path.join(work, "utf16.txt")
         with open(utf16, "wb") as f:
@@ -117,6 +130,11 @@ def main():
             ".env.example": "DB_PASSWORD=change me\n",
             "options.ini": "bypass = true\nretries = 3\n",
             "deploy_prompt.sh": "mysqldump " + "-u training -p training > dump.sql\n",
+            "CMakeLists.txt": "set(TOKEN_COUNT 4)\nset(PASSWORD_HINT \"change me\")\n",
+            "schema.sql": "CREATE TABLE tokens (token CHAR(64) NOT NULL, secret_hash CHAR(64));\n",
+            "guide.md": "Run `" + "mysql -u training -p` and type the password it asks for.\n",
+            "sample.md": "```json\n{\"password\": \"change me\", \"port\": 3306}\n```\n",
+            "form.min.js": "var f={\"password\":\"text\",\"email\":\"email\"};\n",
         }
         with open(os.path.join(work, "certificate.der"), "wb") as f:
             f.write(b"\x30\x82\x03\x00\x30\x82\x02\xe8" + secrets.token_bytes(700))

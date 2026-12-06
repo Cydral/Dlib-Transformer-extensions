@@ -189,6 +189,8 @@ namespace window_model
     std::vector<pool_entry> pool_of(const json& roles)
     {
         std::vector<pool_entry> list;
+        // The identities listed so far: a computer shows once, in its first state (0.2.0, a set for a large pool).
+        std::set<std::string> listed;
         const auto add = [&](const json& who, const std::string& key, const std::string& state, const json& schema) {
             pool_entry e;
             e.key = key;
@@ -198,9 +200,8 @@ namespace window_model
             e.session = schema["session"].as_string();
             e.schema = schema["schema"].as_string();
             e.version = schema["version"].as_int(1);
-            for (const pool_entry& known : list)
-                if (!e.identity.empty() && known.identity == e.identity)
-                    return;
+            if (!e.identity.empty() && !listed.insert(e.identity).second)
+                return;
             if (who.contains("teacher"))
             {
                 e.teaches = true;
@@ -238,13 +239,12 @@ namespace window_model
             if (k["excluded"].as_bool(false))
                 add(k, std::string(), "excluded", json());
         // A name several computers give, which their fingerprints tell apart.
-        for (size_t i = 0; i < list.size(); ++i)
-            for (size_t j = 0; j < list.size(); ++j)
-                if (i != j && !list[i].name.empty() && list[i].name == list[j].name)
-                {
-                    list[i].same_name = true;
-                    break;
-                }
+        std::map<std::string, int> names;
+        for (const pool_entry& e : list)
+            if (!e.name.empty())
+                ++names[e.name];
+        for (pool_entry& e : list)
+            e.same_name = !e.name.empty() && names[e.name] > 1;
         return list;
     }
 

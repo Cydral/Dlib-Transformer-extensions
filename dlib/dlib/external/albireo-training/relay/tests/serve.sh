@@ -86,7 +86,7 @@ return array_merge(['dsn' => 'mysql:unix_socket=$work/mysql.sock;dbname=training
         'rate_per_minute' => 100000, 'owner_rate_per_minute' => 100000, 'registrations_per_minute' => 1000,
         'registrations_per_address' => 1000, 'max_member_bytes' => 64 << 20, 'max_session' => 150 << 20,
         'max_member_db_bytes' => 64 << 20,
-        'directory_owner_age' => 0, 'min_free_disk' => 0,
+        'min_free_disk' => 0,
         'gate_requests_per_minute' => 0, 'gate_failures_per_minute' => 0, 'gate_registrations_per_hour' => 0,
         'require_grant' => false, 'relay_name' => '127.0.0.1', 'loopback_without_https' => true,
         'authority_keys' => [(string)file_get_contents('$work/authority.pub')]],

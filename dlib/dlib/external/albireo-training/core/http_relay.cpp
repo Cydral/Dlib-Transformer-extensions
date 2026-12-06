@@ -8,9 +8,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
+#include <thread>
 #include "../../albireo/host/crypto.h"
 #include "../../albireo/host/http_fetch.h"
 #include "../common/version.h"
+#include "protection.h"
 
 namespace albireo
 {
@@ -39,6 +42,50 @@ namespace training
         }
     }
 
+    namespace
+    {
+        // The rates of the transfers of this process with the relay (http_relay::set_transfer_rates()).
+        struct transfer_pace
+        {
+            std::mutex m;
+            rate_limiter up{0}, down{0};
+        };
+
+        transfer_pace& pace()
+        {
+            static transfer_pace p;
+            return p;
+        }
+
+        // Waits what the bucket of a direction asks for a transfer of 64 KiB or more, a minute at most, by slices
+        // that http_cancel_all() ends.
+        void pace_bytes(rate_limiter transfer_pace::*bucket, uint64_t bytes)
+        {
+            transfer_pace& p = pace();
+            if (bytes < (64u << 10) || http_cancelled())
+                return;
+            double delay = 0;
+            {
+                std::lock_guard<std::mutex> lock(p.m);
+                const double now = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                delay = (p.*bucket).delay_for(bytes, now);
+            }
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+                static_cast<long long>(std::min(delay, 60.0) * 1000));
+            while (!http_cancelled() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+
+    void http_relay::set_transfer_rates(double upload_bytes_per_second, double download_bytes_per_second)
+    {
+        transfer_pace& p = pace();
+        std::lock_guard<std::mutex> lock(p.m);
+        p.up.set_rate(upload_bytes_per_second);
+        p.down.set_rate(download_bytes_per_second);
+    }
+
     http_relay::http_relay(const std::string& base, const std::string& token, int timeout_seconds)
         : token_(token), timeout_(timeout_seconds)
     {
@@ -55,10 +102,14 @@ namespace training
         const char* content_type, size_t max_answer, int* status_out)
     {
         // After a refusal for the rate, nothing is asked before the time the relay gave.
-        const auto now = std::chrono::steady_clock::now();
-        if (now < blocked_until_)
-            throw relay_failure(429, "rate", "the relay asked to wait before the next request",
-                std::max<long long>(1, std::chrono::duration_cast<std::chrono::seconds>(blocked_until_ - now).count()));
+        {
+            const auto now = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lock(blocked_m_);
+            if (now < blocked_until_)
+                throw relay_failure(429, "rate", "the relay asked to wait before the next request",
+                    std::max<long long>(1, std::chrono::duration_cast<std::chrono::seconds>(blocked_until_ -
+                    now).count()));
+        }
         std::string error;
         std::shared_ptr<httplib::Client> c = http_client(origin_, timeout_, error);
         if (!c)
@@ -77,6 +128,8 @@ namespace training
         {
             req.headers.emplace("Content-Type", content_type);
             req.body = body;
+            // The rate of the uploads the settings of the activity give.
+            pace_bytes(&transfer_pace::up, body.size());
         }
         // The answer is read within its bound as it arrives, never buffered beyond it.
         std::string answer;
@@ -105,6 +158,8 @@ namespace training
             throw relay_failure(r ? r->status : 0, "answer", "the answer of the relay exceeds its bound");
         if (!r)
             throw relay_failure(0, "network", "the relay does not answer: " + httplib::to_string(r.error()));
+        // The rate of the downloads the settings of the activity give, kept before the next request.
+        pace_bytes(&transfer_pace::down, answer.size());
         if (status_out) *status_out = r->status;
         // The pause the relay gives with a refusal, in seconds within an hour.
         long long wait = 0;
@@ -115,6 +170,7 @@ namespace training
         if (r->status == 429 || r->status == 503)
         {
             if (wait == 0) wait = 60;
+            std::lock_guard<std::mutex> lock(blocked_m_);
             blocked_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(wait);
         }
         if (r->status != 200 && !(status_out && r->status == 404))

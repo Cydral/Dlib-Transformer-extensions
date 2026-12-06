@@ -495,9 +495,10 @@ namespace training
         /*
             The texts the teachers wrote on the documents the corpus holds (D18), drawn at random so that each feed
             takes another part of them when they pass the share of the policy: the texts take share / (1 - share) of
-            the bytes of the documents at most, the bytes of the sealed batches telling the size of the store without
-            opening it, a little above that of the texts. The texts a generation wrote alone, never the dialogues
-            written beforehand. A batch that cannot be read ends this feed, as for the dialogues of a session.
+            the bytes of the documents at most, the batches drawn by their sealed bytes, a little above those of
+            their texts, so that a feed opens about the share it takes (0.2.0). The texts a generation wrote alone,
+            never the dialogues written beforehand. A batch that cannot be read ends this feed, as for the dialogues
+            of a session.
         */
         std::set<std::string> current;
         {
@@ -507,16 +508,14 @@ namespace training
         }
         const double share = builder_->policy().generated_share;
         const long long allowed = static_cast<long long>(share / (1 - share) * static_cast<double>(given));
-        const long long held = dialogues_->bytes();
-        std::bernoulli_distribution take(held > allowed && held > 0 ? static_cast<double>(allowed) / held : 1.0);
         std::mt19937_64 random(std::random_device{}());
         long long texts_given = 0;
         try
         {
-            dialogues_->for_each_marked(current, [&](std::string& text, const example_mark&) {
+            dialogues_->for_each_drawn(current, allowed, random, [&](std::string& text, const example_mark&) {
                 if (cancelled_)
                     throw worker_failure("the subscription ended");
-                if (texts_given + static_cast<long long>(text.size()) <= allowed && take(random))
+                if (texts_given + static_cast<long long>(text.size()) <= allowed)
                 {
                     texts_given += static_cast<long long>(text.size());
                     send_text(client, text);
