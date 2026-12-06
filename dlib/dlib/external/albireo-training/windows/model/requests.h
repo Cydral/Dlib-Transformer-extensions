@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "../../../albireo/common/json.h"
+#include "texts.h"
 
 /*
     What the actions of the pages of the window send to the service: the rows of the window, as typed or chosen,
@@ -149,6 +150,25 @@ namespace window_model
             - While the service does not answer, every action of the pages returns "no_service" alone.
     !*/
     action_requests requests_of(const std::string& action, const form& f, const json& status);
+
+    /*!
+        ensures
+            - Returns the lines a request to the service shows the administrator who confirms it (D15), one by
+              value, none cut: each member but its type, a member of an object named after it
+              ("policy.pseudonymize"), an element of a list of objects as "name[i]", each element of a list of
+              values on a line of its own; a text as it is, any other value in its JSON form. A character that
+              would change how a line reads or hide a difference (a control, a format such as a mark of direction,
+              a separator of lines, a space other than the space, a filler, a selector, a character of a tag) and
+              "<" are named by their code point ("<U+202E>"), and bytes that encode no character as "<?>".
+            - With before, the values the service holds now under members of the request (before["policy"] for
+              the policy that a request "policy" replaces): only what changes under those members, compared in
+              their JSON form, a value as "name: before -> after", a member or an element of a list added as
+              "name: + value" and removed as "name: - value", the order of a list left aside; all of it when nothing
+              changes.
+    !*/
+    std::vector<std::string> request_lines(const json& request, language l, const json& before = json());
+    // request_lines() joined, a line ending each.
+    std::string request_summary(const json& request, language l, const json& before = json());
 }
 }
 }

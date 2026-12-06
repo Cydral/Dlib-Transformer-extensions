@@ -352,6 +352,14 @@ namespace training
         return sha256_hex(to_json().dump());
     }
 
+    std::string effective_policy::corpus_fingerprint() const
+    {
+        json o = to_json();
+        for (const char* name : {"master_data", "accept_master_data", "master_data_mb", "privacy"})
+            o.erase(name);
+        return sha256_hex("albireo-training corpus\n" + o.dump());
+    }
+
     effective_policy intersect(const local_policy& local, const master_rules& rules)
     {
         effective_policy e;

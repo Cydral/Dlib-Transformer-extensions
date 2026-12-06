@@ -44,6 +44,7 @@
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
 #include "../common/payload.h"
+#include "../core/datasets.h"
 #include "../core/feed.h"
 #include "../core/grant.h"
 #include "../core/identity.h"
@@ -926,6 +927,142 @@ namespace
             "the last migrations stay, and a journal of a later version is refused");
     }
 
+    // The datasets a student keeps between the sessions of one schema (D15).
+    void test_datasets()
+    {
+        json record = json::object();
+        const json rules = json::object();
+        const std::string master(64, 'a'), other_master(64, 'b'), lineage(32, '1'), corpus(64, 'c');
+        const long long day = 86400, t0 = 1000000;
+        std::string first, second, again;
+        {
+            dataset_registry sets(record["datasets"]);
+            first = sets.assign("s1", master, lineage, 0, rules, corpus, "p1", t0);
+            sets.inventoried(first, t0 + 10, 3);
+        }
+        const bool held = record["datasets"][first]["held"].as_string() == "s1";
+        {
+            dataset_registry sets(record["datasets"]);
+            sets.release(first, t0 + 20, true);
+            second = sets.assign("s2", master, lineage, 0, rules, corpus, "p1", t0 + 30);
+        }
+        check(first.size() == 32 && held && second == first && record["datasets"][first]["documents"].as_int() == 3 &&
+              record["datasets"][first]["held"].as_string() == "s2",
+            "a dataset stays for the next session of its schema, with what its inventory found");
+        {
+            dataset_registry sets(record["datasets"]);
+            const std::string another = sets.assign("s3", master, lineage, 0, rules, std::string(64, 'd'), "p1",
+                t0 + 40);
+            check(another != first && record["datasets"].size() == 2 &&
+                  !record["datasets"][first].contains("held") && record["datasets"][first]["purge"].as_bool(false),
+                "another policy for the documents of a schema takes another dataset, the former one of the schema "
+                "going and a dataset left held being released");
+        }
+        {
+            // A reset of the master: the datasets of its schema go, those of another master stay.
+            dataset_registry sets(record["datasets"]);
+            const std::string foreign = sets.assign("s4", other_master, lineage, 0, rules, corpus, "p1", t0 + 50);
+            sets.release(foreign, t0 + 51, true);
+            again = sets.assign("s5", master, lineage, 1, rules, corpus, "p1", t0 + 60);
+            bool changed = false;
+            const std::string next = sets.due(t0 + 61, &changed);
+            check(again != first && record["datasets"][first]["purge"].as_bool(false) &&
+                  !record["datasets"][foreign]["purge"].as_bool(false) && !next.empty() &&
+                  record["datasets"][next]["purge"].as_bool(false) && next != again,
+                "a reset of the master sets the datasets of its schema to purge, and none of another master");
+            while (true)
+            {
+                const std::string area = sets.due(t0 + 62, nullptr);
+                if (area.empty())
+                    break;
+                sets.forget(area);
+            }
+            check(!record["datasets"].contains(first) && record["datasets"].contains(foreign) &&
+                  record["datasets"].contains(again),
+                "a dataset leaves the registry once its purge ended");
+            // A held dataset is never purged: neither its days nor a request of the administrator reach it.
+            bool set = false;
+            const std::string late = sets.due(t0 + 60 + 40 * day, &set);
+            check(set && late == foreign && !record["datasets"][again]["purge"].as_bool(false) &&
+                  sets.purge_all() == 2 && !record["datasets"][again]["purge"].as_bool(false),
+                "a dataset unused for its days goes, the one a subscription holds stays until its end");
+            sets.forget(foreign);
+            sets.release(again, t0 + 70, true);
+            check(record["datasets"][again]["purge"].as_bool(false) && sets.due(t0 + 71, nullptr) == again,
+                "a purge asked during a subscription reaches its dataset at its end");
+            sets.forget(again);
+        }
+        {
+            // A policy changed during the subscription, a hold no subscription takes, another processing.
+            dataset_registry sets(record["datasets"]);
+            const std::string left = sets.assign("s20", master, std::string(31, '3') + "0", 0, rules, corpus, "p1",
+                t0 + 200);
+            sets.release(left, t0 + 201, false);
+            const bool policy_gone = record["datasets"][left]["purge"].as_bool(false);
+            sets.forget(left);
+            const std::string stale = sets.assign("s21", master, std::string(31, '3') + "1", 0, rules, corpus, "p1",
+                t0 + 210);
+            sets.hold_only(std::string());
+            const bool released = !record["datasets"][stale].contains("held");
+            const size_t other = sets.processing("p2");
+            check(policy_gone && released && other >= 1 && record["datasets"][stale]["purge"].as_bool(false),
+                "a policy changed during a subscription, a hold no subscription takes and another processing each "
+                "let the purge reach a dataset");
+            const std::string fresh = sets.assign("s22", master, std::string(31, '3') + "2", 0, rules, corpus, "p2",
+                t0 + 220);
+            size_t older = 0;
+            for (const auto& entry : record["datasets"].items())
+                older += entry.first != fresh && !entry.second["purge"].as_bool(false) ? 1 : 0;
+            check(older == 0, "a dataset given under another processing sets to purge every dataset read before it");
+        }
+        {
+            // A purge that failed waits for its own time, the other purges going on.
+            json other = json::object();
+            dataset_registry sets(other);
+            for (int k = 0; k < 2; ++k)
+            {
+                const std::string area = sets.assign("s3" + std::to_string(k), master, std::string(31, '4') +
+                    std::to_string(k), 0, rules, corpus, "p1", t0);
+                sets.release(area, t0, true);
+            }
+            const bool both = sets.purge_all() == 2;
+            const std::string failed = sets.due(t0 + 1, nullptr);
+            sets.retry(failed, t0 + 600);
+            const std::string next = sets.due(t0 + 2, nullptr);
+            sets.forget(next);
+            const bool waits = sets.due(t0 + 3, nullptr).empty();
+            sets.retry_all();
+            check(both && !failed.empty() && !next.empty() && next != failed && waits &&
+                  sets.due(t0 + 4, nullptr) == failed,
+                "a purge that failed waits for its own time, the other purges going on, and an administrator takes "
+                "it again at once");
+        }
+        {
+            // Beyond max_datasets, the least used go.
+            dataset_registry sets(record["datasets"]);
+            std::vector<std::string> areas;
+            for (int k = 0; k < static_cast<int>(max_datasets) + 2; ++k)
+            {
+                const std::string area = sets.assign("s" + std::to_string(10 + k), master,
+                    std::string(31, '2') + std::to_string(k), 0, rules, corpus, "p1", t0 + 100 + k);
+                sets.release(area, t0 + 100 + k, true);
+                areas.push_back(area);
+            }
+            size_t kept = 0;
+            for (const auto& entry : record["datasets"].items())
+                kept += entry.second["purge"].as_bool(false) ? 0 : 1;
+            check(kept == max_datasets && record["datasets"][areas[0]]["purge"].as_bool(false) &&
+                  record["datasets"][areas[1]]["purge"].as_bool(false) &&
+                  !record["datasets"][areas.back()]["purge"].as_bool(false),
+                "beyond the datasets a computer keeps, the least used go");
+            // A local policy that would read the documents otherwise purges what it read before.
+            const size_t set = sets.purge_unless([&](const json& d) { return d["lineage"].as_string() !=
+                std::string(31, '2') + std::to_string(max_datasets + 1); });
+            check(set == 1 && record["datasets"][areas.back()]["purge"].as_bool(false),
+                "a dataset whose policy would read its documents otherwise goes");
+        }
+    }
+
     void test_workspace(const std::string& work)
     {
         const std::string root = join_path(work, "ws");
@@ -1411,6 +1548,7 @@ int main(int argc, char** argv)
         test_wire();
         test_journal(work);
         test_journal_migration(work);
+        test_datasets();
         test_workspace(work);
         test_feed(work);
         test_identity();

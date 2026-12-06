@@ -15,6 +15,7 @@
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/certificates.h"
 #include "../../albireo/host/crypto.h"
+#include "datasets.h"
 #include "dialogue.h"
 #include "keys.h"
 #include "model.h"
@@ -843,10 +844,42 @@ namespace training
 
     // ---------------------------------------------------------------------------------------
 
+    std::string training_host::processing() const
+    {
+        return corpus_processing(services_.pseudalis_version ? services_.pseudalis_version() : std::string());
+    }
+
     void training_host::start()
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         stopped_ = false;
+        /*
+            The datasets kept between sessions (D15) that a change made while the roles were off reaches: another
+            processing, a local policy that would read their documents otherwise, a hold no subscription takes.
+        */
+        {
+            const json& kept = record_;
+            if (kept["datasets"].is_object())
+            {
+                const std::string before = kept["datasets"].dump();
+                dataset_registry sets(record_["datasets"]);
+                sets.hold_only(kept.contains("student") ? kept["student"]["session"].as_string() : std::string());
+                sets.processing(processing());
+                sets.purge_unless([&](const json& d) {
+                    try
+                    {
+                        return intersect(services_.policy, master_rules::from_json(d["rules"])).corpus_fingerprint() ==
+                            d["corpus"].as_string();
+                    }
+                    catch (const std::exception&)
+                    {
+                        return false;
+                    }
+                });
+                if (kept["datasets"].dump() != before)
+                    save_record();
+            }
+        }
         for (const auto& entry : masters().items())
         {
             const std::string& session = entry.first;
@@ -1125,6 +1158,9 @@ namespace training
             schema["default"] = m["default"].as_bool(false);
             schema["version"] = m["version"].as_int(1);
             schema["lineage"] = m["lineage"].str(session);
+            // The reset of the datasets its students keep (D15), written only once one was asked.
+            if (m["data_epoch"].as_int(0) > 0)
+                schema["data_epoch"] = m["data_epoch"].as_int(0);
             d.schema = schema;
             if (m.contains("distillation"))
                 d.distillation = m["distillation"];
@@ -1288,7 +1324,7 @@ namespace training
         return open_session(req, schema, nullptr, nullptr);
     }
 
-    json training_host::new_version(const std::string& named, const master_request& req)
+    json training_host::new_version(const std::string& named, const master_request& req, bool reset_data)
     {
         std::vector<float> state;
         std::string tokenizer, session, base_digest;
@@ -1325,6 +1361,14 @@ namespace training
             schema["default"] = m["default"].as_bool(false);
             schema["version"] = m["version"].as_int(1) + 1;
             schema["lineage"] = m["lineage"].str(session);
+            /*
+                The reset of the datasets the students keep for the schema (D15): a version that asks for it has
+                them read their documents anew. Written only once one was asked, so that the students of an earlier
+                release still take a description that asks none.
+            */
+            const long long epoch = m["data_epoch"].as_int(0) + (reset_data ? 1 : 0);
+            if (epoch > 0)
+                schema["data_epoch"] = epoch;
             base_digest = m["base_model"]["digest"].as_string();
             /*
                 The version starts from the state the schema accepted last: the round under way of the former
@@ -2078,6 +2122,8 @@ namespace training
             m["default"] = schema["default"].as_bool(false);
             m["version"] = schema["version"].as_int(1);
             m["lineage"] = schema["lineage"].as_string();
+            if (schema_given["data_epoch"].as_int(0) > 0)
+                m["data_epoch"] = schema_given["data_epoch"].as_int(0);
             m["checkpoint"] = "master-" + session + ".checkpoint";
             m["orders"] = "master-" + session + ".orders";
             m["session"] = session;
@@ -2754,10 +2800,14 @@ namespace training
         const local_policy local = s.contains("policy") ? local_policy::from_json(s["policy"]) : services_.policy;
         std::shared_ptr<student_corpus> corpus;
         {
+            // The corpus lives in the dataset of the subscription (D15), or in its session for a subscription of an
+            // earlier release, which its end purges.
             std::string key = secret();
-            corpus = std::make_shared<student_corpus>(*services_.j, *services_.ws, session, key, local,
-                master_rules::from_json(s["description"]["rules"]));
+            corpus = std::make_shared<student_corpus>(*services_.j, *services_.ws, s["area"].str(session), key,
+                local, master_rules::from_json(s["description"]["rules"]));
             wipe_secret(key);
+            if (s["taken_back"].as_bool(false))
+                corpus->taken_back();
         }
         installation& r = role("student");
         const infrastructure_keys keys =
@@ -3325,6 +3375,8 @@ namespace training
                 (req.moved && kept["next_session"].as_string() != req.session)))
             throw std::runtime_error("this computer no longer takes part on its own in the sessions of this master");
         s["policy"] = local.to_json();
+        // The documents of this computer stay between the sessions of one schema of its master (D15).
+        assign_dataset(s, local);
         record_["student"] = s;
         // A join of the administrator leaves no move of the master waiting for after it.
         if (!req.moved)
@@ -3342,6 +3394,10 @@ namespace training
         }
         catch (...)
         {
+            // The dataset the join took is no longer held: its purges reach it again.
+            if (record_["student"].contains("area"))
+                dataset_registry(record_["datasets"]).release(record_["student"]["area"].as_string(),
+                    services_.clock(), true);
             record_.erase("student");
             save_record();
             throw;
@@ -3389,6 +3445,138 @@ namespace training
         services_.policy = policy;
         if (student_meter_)
             student_meter_->set_quota(policy.daily_transfer_mb << 20);
+        // A dataset kept between sessions outlives no local policy it was read under (D15): one that the policy
+        // would read otherwise goes, the one of a subscription at the end of that subscription.
+        dataset_registry sets(record_["datasets"]);
+        const size_t set = sets.purge_unless([&](const json& d) {
+            try
+            {
+                return intersect(policy, master_rules::from_json(d["rules"])).corpus_fingerprint() ==
+                    d["corpus"].as_string();
+            }
+            catch (const std::exception&)
+            {
+                return false;
+            }
+        });
+        if (set > 0)
+        {
+            save_record();
+            event("student: the local policy changed; the datasets kept between sessions under the former one are "
+                "purged");
+        }
+    }
+
+    void training_host::assign_dataset(json& subscription, const local_policy& local)
+    {
+        // The caller holds m_, and no subscription runs.
+        const json& s = subscription;
+        const json rules = s["description"]["rules"];
+        const effective_policy p = intersect(local, master_rules::from_json(rules));
+        // A session that reads no document of this computer keeps nothing between sessions, nor does a session of a
+        // master of an earlier release, which names no schema: no later session would take it back.
+        if (!p.local_documents || !s["description"].contains("schema"))
+            return;
+        dataset_registry sets(record_["datasets"]);
+        const std::string area = sets.assign(s["session"].as_string(), s["pinned"].as_string(),
+            s["lineage"].as_string(), s["description"]["schema"]["data_epoch"].as_int(0), rules,
+            p.corpus_fingerprint(), processing(), services_.clock());
+        subscription["area"] = area;
+        /*
+            What the last inventory of a dataset taken back found, which the window shows; the worker waits for the
+            first inventory of the subscription, which takes out what left the folders since, or what another account
+            gave (student_corpus::taken_back()).
+        */
+        const json& d = sets.find(area);
+        if (d["inventoried_at"].as_int(0) > 0)
+        {
+            subscription["taken_back"] = true;
+            subscription["corpus_documents"] = d["documents"].as_int(0);
+        }
+    }
+
+    void training_host::release_dataset(const json& s)
+    {
+        // The caller holds m_. The local policy changed during the subscription: its dataset goes.
+        const std::string area = s["area"].as_string();
+        if (area.empty())
+            return;
+        dataset_registry sets(record_["datasets"]);
+        const json& d = sets.find(area);
+        bool same = false;
+        try
+        {
+            same = intersect(services_.policy, master_rules::from_json(d["rules"])).corpus_fingerprint() ==
+                d["corpus"].as_string();
+        }
+        catch (const std::exception&)
+        {
+        }
+        sets.release(area, services_.clock(), same);
+    }
+
+    size_t training_host::purge_datasets()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        dataset_registry sets(record_["datasets"]);
+        const size_t waiting = sets.purge_all();
+        sets.retry_all();
+        save_record();
+        if (waiting > 0)
+            event("student: the datasets kept between sessions are purged at the administrator's request (" +
+                std::to_string(waiting) + ")");
+        return waiting;
+    }
+
+    void training_host::purge_datasets_due()
+    {
+        std::string area;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            const json& kept = record_;
+            const long long now = services_.clock();
+            if (stopped_ || !kept["datasets"].is_object())
+                return;
+            dataset_registry sets(record_["datasets"]);
+            // Only the subscription in force holds a dataset.
+            sets.hold_only(kept.contains("student") ? kept["student"]["session"].as_string() : std::string());
+            bool changed = false;
+            area = sets.due(now, &changed);
+            if (changed)
+                save_record();
+            if (area.empty() || !services_.purge)
+                return;
+        }
+        // One dataset a tick, outside the lock, as the purge of a subscription; a dataset set to purge is never
+        // given to a subscription meanwhile.
+        try
+        {
+            services_.purge(area);
+        }
+        catch (const std::exception& e)
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            dataset_registry(record_["datasets"]).retry(area, services_.clock() + 60);
+            save_record();
+            event(std::string("student: the purge of a dataset kept between sessions stopped (") + e.what() +
+                "); it is taken again");
+            return;
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (stopped_)
+            return;
+        // A file the workspace could not remove (held by another program) keeps the dataset waiting.
+        if (services_.j && !services_.j->files(area).empty())
+        {
+            dataset_registry(record_["datasets"]).retry(area, services_.clock() + 600);
+            save_record();
+            event("student: files of a dataset kept between sessions could not be removed; its purge is taken again");
+            return;
+        }
+        dataset_registry(record_["datasets"]).forget(area);
+        save_record();
+        event("student: a dataset kept between sessions was purged");
     }
 
     metered_relay& training_host::student_meter()
@@ -3733,6 +3921,7 @@ namespace training
         if (stopped_)
             return false;
         record_["last_student"] = last;
+        release_dataset(record_["student"]);
         record_.erase("student");
         note_end(session, reason, left);
         const long long now = services_.clock();
@@ -3826,6 +4015,19 @@ namespace training
         corpus_at_ = services_.clock();
         record_["student"]["corpus_at"] = corpus_at_;
         record_["student"]["corpus_documents"] = static_cast<long long>(n.used);
+        // The dataset keeps what its inventory found for the next subscription that takes it (D15). Documents set
+        // aside for want of room in the workspace have the datasets no subscription holds purged.
+        const json& kept = record_;
+        const std::string area = kept["student"]["area"].as_string();
+        if (!area.empty())
+        {
+            dataset_registry sets(record_["datasets"]);
+            sets.inventoried(area, corpus_at_, static_cast<long long>(n.used));
+            const auto budget = n.reasons.find("budget");
+            if (budget != n.reasons.end() && budget->second > 0 &&
+                    sets.purge_unless([](const json&) { return false; }) > 0)
+                event("student: the workspace lacks room; the datasets kept between sessions are purged");
+        }
         save_record();
         event("student: inventory taken, " + std::to_string(n.used) + " documents in the corpus (" +
             std::to_string(n.added) + " added, " + std::to_string(n.removed) + " removed, " +
@@ -3836,7 +4038,7 @@ namespace training
         return true;
     }
 
-    bool training_host::corpus_policy(effective_policy& policy, std::string& session)
+    bool training_host::corpus_policy(effective_policy& policy, std::string& area)
     {
         std::shared_ptr<student_corpus> corpus;
         {
@@ -3844,7 +4046,8 @@ namespace training
             if (!corpus_ || !record_.contains("student") || record_["student"].contains("ended"))
                 return false;
             corpus = corpus_;
-            session = record_["student"]["session"].as_string();
+            const json& s = record_["student"];
+            area = s["area"].str(s["session"].as_string());
         }
         // The policy of a corpus is fixed: reading it waits for no inventory. A session that reads no document of
         // this computer takes no inventory.
@@ -3979,6 +4182,7 @@ namespace training
     void training_host::tick()
     {
         finish_student();
+        purge_datasets_due();
         follow_generation();
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
@@ -4464,6 +4668,30 @@ namespace training
         }
         if (record_.contains("last_student"))
             out["last_student"] = record_["last_student"];
+        // The datasets kept between sessions (D15): how many, the bytes of their files, and those waiting for their
+        // purge.
+        const json& kept = record_;
+        if (kept["datasets"].is_object() && kept["datasets"].size() > 0)
+        {
+            long long count = 0, waiting = 0, bytes = 0;
+            for (const auto& entry : kept["datasets"].items())
+            {
+                if (entry.second["purge"].as_bool(false))
+                {
+                    ++waiting;
+                    continue;
+                }
+                ++count;
+                if (services_.j)
+                    for (const file_entry& f : services_.j->files(entry.first))
+                        bytes += f.complete ? f.size : f.planned;
+            }
+            json d = json::object();
+            d["kept"] = count;
+            d["waiting"] = waiting;
+            d["bytes"] = bytes;
+            out["datasets"] = d;
+        }
         json events = json::array();
         for (const std::string& e : events_)
             events.push_back(e);
@@ -4618,6 +4846,11 @@ namespace training
                 services_.purge(student_session);
         }
         student_store_.reset();
+        // The datasets kept between sessions go too, the one of the subscription included (D15).
+        const json& kept = record_;
+        if (kept["datasets"].is_object() && services_.purge)
+            for (const auto& entry : kept["datasets"].items())
+                services_.purge(entry.first);
         record_ = json::object();
         for (const char* name : {"host.record", "master.orders", "corpus.secret", "installation-master.token",
                                  "installation-student.token", "master.checkpoint", "student.checkpoint"})

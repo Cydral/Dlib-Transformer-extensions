@@ -623,6 +623,13 @@ namespace window_model
         {
             facts_card c;
             const json& st = roles_of(s)["student"];
+            // The corpora this computer keeps for the next sessions of their schemas (D15).
+            const json& kept = roles_of(s)["datasets"];
+            if (kept.is_object() && (kept["kept"].as_int(0) > 0 || kept["waiting"].as_int(0) > 0))
+                c.add(text("fact_datasets", l), say(kept["waiting"].as_int(0) > 0 ? "datasets_words_waiting" :
+                    "datasets_words", l, {{"{n}", count(kept["kept"].as_int(0))},
+                    {"{s}", mib(static_cast<double>(kept["bytes"].as_int(0)), l)},
+                    {"{w}", count(kept["waiting"].as_int(0))}}));
             if (st.is_object())
             {
                 c.add(text("fact_documents", l), documents_words(st, l));
@@ -1315,6 +1322,7 @@ namespace window_model
             a["join"] = answers && roles.is_object() && !st.is_object();
             a["leave"] = st.is_object() && !st["leaving"].as_bool(false);
             a["inventory"] = st.is_object();
+            a["purge_datasets"] = roles["datasets"]["kept"].as_int(0) > 0;
             const icon_view v = view_of_icon(s, json(), 0, false);
             a["apply_update"] = !v.ready.empty() && v.state != "update_installing";
             a["download_update"] = v.check == "metered" && !v.download.empty();

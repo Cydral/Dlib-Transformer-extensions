@@ -920,6 +920,29 @@ namespace
         check(twice && desc.body["rules"]["master_data"].as_bool(false) && desc.body["data"]["shares"].as_int() == 2 &&
               desc.body["data"]["largest_mb"].as_int() == 1,
             "the description tells that the session brings its data, and the size of its largest share");
+        {
+            // The number of the resets of the datasets its students keep, once its master asked one (D15).
+            json body = desc.body;
+            json schema = json::object();
+            schema["name"] = "default";
+            schema["default"] = true;
+            schema["version"] = 2;
+            schema["lineage"] = session;
+            schema["data_epoch"] = 2;
+            body["schema"] = schema;
+            bool taken = true, zero = false, foreign = false;
+            try { check_body("description", body); }
+            catch (const schema_error&) { taken = false; }
+            body["schema"]["data_epoch"] = 0;
+            try { check_body("description", body); }
+            catch (const schema_error&) { zero = true; }
+            body["schema"]["data_epoch"] = 1;
+            body["schema"]["data_reset"] = true;
+            try { check_body("description", body); }
+            catch (const schema_error&) { foreign = true; }
+            check(taken && zero && foreign, "a description carries the number of the resets its master asked for the "
+                "datasets of its students, from 1 on, and nothing else in its schema");
+        }
 
         student_privacy privacy;
         privacy.local_data = false;

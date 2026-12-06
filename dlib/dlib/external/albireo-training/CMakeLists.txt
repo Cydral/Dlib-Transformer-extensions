@@ -117,7 +117,8 @@ endif()
 
 # The core: policy, journal, workspace, messages, objects and keys; then the rounds on dlib.
 add_library(training_core STATIC core/schema.cpp core/policy.cpp core/keys.cpp core/wire.cpp core/journal.cpp
-   core/workspace.cpp core/protection.cpp core/inventory.cpp core/grant.cpp core/identity.cpp core/secagg.cpp)
+   core/workspace.cpp core/protection.cpp core/inventory.cpp core/grant.cpp core/identity.cpp core/secagg.cpp
+   core/datasets.cpp)
 target_include_directories(training_core PUBLIC ${TRAINING_INCLUDE_DIR})
 target_link_libraries(training_core PUBLIC training_albireo_shared training_sqlite)
 target_compile_options(training_core PRIVATE ${TRAINING_WARNINGS})

@@ -349,6 +349,11 @@
                    "Daten sammeln",
                    "Raccogli i dati",
                    "Recopilar los datos"}},
+    {"purge_datasets", {"Purge the kept corpora",
+                        "Purger les corpus conserv\xC3\xA9s",
+                        "Aufbewahrte Korpora l\xC3\xB6schen",
+                        "Elimina i corpus conservati",
+                        "Purgar los corpus conservados"}},
     {"inventory_asked", {"Data collection starts as soon as the rules of the activity allow it.",
                          "La collecte des donn\xC3\xA9" "es d\xC3\xA9marre d\xC3\xA8s que les r\xC3\xA8gles de "
                          "l'activit\xC3\xA9 le permettent.",
@@ -438,6 +443,46 @@
                        "volete conservarlo.",
                        "Los archivos de la sesi\xC3\xB3n se eliminan de este ordenador. Exporte primero su modelo "
                        "si desea conservarlo."}},
+    {"confirm_purge_datasets", {"The corpora this computer keeps for the next sessions of their schemas are "
+                                "deleted; the corpus of the session it takes part in goes at the end of that "
+                                "session.",
+                                "Les corpus que ce poste conserve pour les sessions suivantes de leurs "
+                                "sch\xC3\xA9mas sont supprim\xC3\xA9s ; celui de la session \xC3\xA0 laquelle il "
+                                "participe part \xC3\xA0 la fin de cette session.",
+                                "Die Korpora, die dieser Rechner f\xC3\xBCr die n\xC3\xA4" "chsten Sitzungen ihrer "
+                                "Schemata aufbewahrt, werden gel\xC3\xB6scht; der Korpus der Sitzung, an der er "
+                                "teilnimmt, wird am Ende dieser Sitzung gel\xC3\xB6scht.",
+                                "I corpus che questo computer conserva per le sessioni successive dei loro schemi "
+                                "vengono eliminati; quello della sessione a cui partecipa viene eliminato alla fine "
+                                "di questa sessione.",
+                                "Se eliminan los corpus que este equipo conserva para las siguientes sesiones de "
+                                "sus esquemas; el de la sesi\xC3\xB3n en la que participa se elimina al final de "
+                                "esa sesi\xC3\xB3n."}},
+    {"admin_confirm", {"Confirm this action of an administrator: {a}",
+                       "Confirmer cette action d'administrateur : {a}",
+                       "Diese Aktion eines Administrators best\xC3\xA4tigen: {a}",
+                       "Confermare questa azione di amministratore: {a}",
+                       "Confirmar esta acci\xC3\xB3n de administrador: {a}"}},
+    {"admin_confirm_detail", {"What the window sends to the service:",
+                              "Ce que la fen\xC3\xAAtre transmet au service :",
+                              "Was das Fenster an den Dienst sendet:",
+                              "Ci\xC3\xB2 che la finestra invia al servizio:",
+                              "Lo que la ventana env\xC3\xAD" "a al servicio:"}},
+    {"admin_declined", {"Action cancelled: it was not confirmed.",
+                        "Action annul\xC3\xA9" "e : elle n'a pas \xC3\xA9t\xC3\xA9 confirm\xC3\xA9" "e.",
+                        "Aktion abgebrochen: Sie wurde nicht best\xC3\xA4tigt.",
+                        "Azione annullata: non \xC3\xA8 stata confermata.",
+                        "Acci\xC3\xB3n cancelada: no se confirm\xC3\xB3."}},
+    {"admin_confirm_yes", {"Confirm",
+                           "Confirmer",
+                           "Best\xC3\xA4tigen",
+                           "Conferma",
+                           "Confirmar"}},
+    {"admin_confirm_no", {"Cancel",
+                          "Annuler",
+                          "Abbrechen",
+                          "Annulla",
+                          "Cancelar"}},
     {"confirm_destroy_schema", {"The schema and its sessions end, and its computers return to the default schema.",
                                 "Le sch\xC3\xA9ma et ses sessions prennent fin, et ses postes reviennent au "
                                 "sch\xC3\xA9ma par d\xC3\xA9" "faut.",
@@ -462,16 +507,31 @@
                                   "I dialoghi scritti per la distillazione di questo computer vengono cancellati.",
                                   "Se borran los di\xC3\xA1logos escritos para la destilaci\xC3\xB3n de este "
                                   "ordenador."}},
-    {"confirm_leave", {"This computer leaves its session: the results of its computations are sent first, then its "
-                       "data are deleted.",
-                       "Ce poste quitte sa session : le r\xC3\xA9sultat de ses calculs est d'abord transmis, puis ses "
-                       "donn\xC3\xA9" "es sont supprim\xC3\xA9" "es.",
+    {"confirm_leave", {"This computer leaves its session: the results of its computations are sent first, then the "
+                       "files of the session are deleted. The corpus of its documents stays for the next sessions "
+                       "of the schema, 30 days at most without use, until a reset of its master, a change of its "
+                       "policy or its purge from the Documents page.",
+                       "Ce poste quitte sa session : le r\xC3\xA9sultat de ses calculs est d'abord transmis, puis "
+                       "les fichiers de la session sont supprim\xC3\xA9s. Le corpus de ses documents reste pour les "
+                       "sessions suivantes du sch\xC3\xA9ma, 30 jours au plus sans usage, jusqu'\xC3\xA0 une "
+                       "r\xC3\xA9initialisation de son ma\xC3\xAEtre, un changement de sa politique ou sa purge "
+                       "depuis la page Documents.",
                        "Dieser Rechner verl\xC3\xA4sst seine Sitzung: Zuerst wird das Ergebnis seiner Berechnungen "
-                       "\xC3\xBC" "bertragen, dann werden seine Daten gel\xC3\xB6scht.",
+                       "\xC3\xBC" "bertragen, dann werden die Dateien der Sitzung gel\xC3\xB6scht. Der Korpus seiner "
+                       "Dokumente bleibt f\xC3\xBCr die n\xC3\xA4" "chsten Sitzungen des Schemas erhalten, "
+                       "h\xC3\xB6" "chstens 30 Tage ohne Nutzung, bis zu einem Zur\xC3\xBC" "cksetzen durch seinen "
+                       "Master, einer \xC3\x84nderung seiner Richtlinie oder seiner L\xC3\xB6schung auf der Seite "
+                       "Dokumente.",
                        "Questo computer lascia la sua sessione: prima viene inviato il risultato dei suoi calcoli, "
-                       "poi i suoi dati vengono cancellati.",
+                       "poi i file della sessione vengono eliminati. Il corpus dei suoi documenti resta per le "
+                       "sessioni successive dello schema, al massimo 30 giorni senza uso, fino a un azzeramento del "
+                       "suo maestro, a una modifica della sua politica o alla sua eliminazione dalla pagina "
+                       "Documenti.",
                        "Este equipo sale de su sesi\xC3\xB3n: primero se env\xC3\xAD" "a el resultado de sus "
-                       "c\xC3\xA1lculos y luego se borran sus datos."}},
+                       "c\xC3\xA1lculos y luego se borran los archivos de la sesi\xC3\xB3n. El corpus de sus "
+                       "documentos se conserva para las siguientes sesiones del esquema, 30 d\xC3\xAD" "as como "
+                       "m\xC3\xA1ximo sin uso, hasta un restablecimiento de su maestro, un cambio de su "
+                       "pol\xC3\xADtica o su purga desde la p\xC3\xA1gina Documentos."}},
     {"confirm_remove_grant", {"Without the grant of the operator, this master can no longer create sessions on the "
                               "relay.",
                               "Sans l'autorisation de l'op\xC3\xA9rateur, ce ma\xC3\xAEtre ne peut plus "
@@ -609,6 +669,27 @@
                             "Die Iterationen trainieren abwechselnd einen der beiden Faktoren jedes Adapters.",
                             "Le iterazioni addestrano a turno uno dei due fattori di ogni adattatore.",
                             "Las iteraciones entrenan por turnos uno de los dos factores de cada adaptador."}},
+    {"reset_data", {"Reset the corpora of the students",
+                    "R\xC3\xA9initialiser les corpus des \xC3\xA9l\xC3\xA8ves",
+                    "Korpora der Sch\xC3\xBCler zur\xC3\xBC" "cksetzen",
+                    "Reimposta i corpus degli allievi",
+                    "Restablecer los corpus de los alumnos"}},
+    {"reset_data_hint", {"The new version asks its students to delete the corpora they keep for this schema and to "
+                         "read their documents again; the students of an earlier release of the component join the "
+                         "schema no more.",
+                         "La nouvelle version demande \xC3\xA0 ses \xC3\xA9l\xC3\xA8ves de supprimer les corpus "
+                         "qu'ils conservent pour ce sch\xC3\xA9ma et de relire leurs documents ; les "
+                         "\xC3\xA9l\xC3\xA8ves d'une version ant\xC3\xA9rieure du composant ne rejoignent plus ce "
+                         "sch\xC3\xA9ma.",
+                         "Die neue Version bittet ihre Sch\xC3\xBCler, die f\xC3\xBCr dieses Schema aufbewahrten "
+                         "Korpora zu l\xC3\xB6schen und ihre Dokumente neu zu lesen; Sch\xC3\xBCler mit einer "
+                         "fr\xC3\xBCheren Version der Komponente treten dem Schema nicht mehr bei.",
+                         "La nuova versione chiede ai suoi allievi di eliminare i corpus che conservano per questo "
+                         "schema e di rileggere i loro documenti; gli allievi con una versione precedente del "
+                         "componente non partecipano pi\xC3\xB9 a questo schema.",
+                         "La nueva versi\xC3\xB3n pide a sus alumnos que eliminen los corpus que conservan para "
+                         "este esquema y vuelvan a leer sus documentos; los alumnos con una versi\xC3\xB3n anterior "
+                         "del componente ya no se unen a este esquema."}},
     {"rounds", {"Iterations", "It\xC3\xA9rations", "Iterationen", "Iterazioni", "Iteraciones"}},
     {"rounds_hint", {"The session ends once these iterations are completed.",
                      "La session se termine une fois ces it\xC3\xA9rations effectu\xC3\xA9" "es.",
@@ -1614,6 +1695,11 @@
                         "Dokumente des Korpus",
                         "Documenti del corpus",
                         "Documentos del corpus"}},
+    {"fact_datasets", {"Kept corpora",
+                       "Corpus conserv\xC3\xA9s",
+                       "Aufbewahrte Korpora",
+                       "Corpus conservati",
+                       "Corpus conservados"}},
     {"fact_inventory", {"Data collection",
                         "Collecte des donn\xC3\xA9" "es",
                         "Datensammlung",
@@ -2256,6 +2342,16 @@
                                "Noch nicht gez\xC3\xA4hlt",
                                "Non ancora contati",
                                "A\xC3\xBAn no contados"}},
+    {"datasets_words", {"{n} ({s})",
+                        "{n} ({s})",
+                        "{n} ({s})",
+                        "{n} ({s})",
+                        "{n} ({s})"}},
+    {"datasets_words_waiting", {"{n} ({s}), {w} being purged",
+                                "{n} ({s}), {w} en cours de purge",
+                                "{n} ({s}), in L\xC3\xB6schung: {w}",
+                                "{n} ({s}), {w} in eliminazione",
+                                "{n} ({s}), {w} en purga"}},
     {"open", {"Open Albireo-Training",
               "Ouvrir Albireo-Training",
               "Albireo-Training \xC3\xB6" "ffnen",

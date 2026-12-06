@@ -192,6 +192,9 @@ namespace training
             sources->clear();
         if (!builder_->policy().generated_documents)
             return true;
+        // A corpus taken back from an earlier session gives no text before its first inventory (taken_back()).
+        if (taken_back_ && !inventoried_)
+            return false;
         /*
             An inventory holds the lock of the corpus for its whole run: the texts are then not known yet and are
             asked again later, so that neither the generation nor a stop of the subscription waits for it here.
@@ -358,6 +361,8 @@ namespace training
         {
             if (cancelled_)
                 throw worker_failure("the subscription ended");
+            if (taken_back_ && !inventoried_ && builder_->policy().local_documents)
+                throw worker_failure("the corpus taken back from an earlier session waits for its first inventory");
             /*
                 The store compared with the documents the corpus holds, once it opened (D30), and the dialogues on
                 the documents it holds alone given, whatever file the workspace could not remove yet.
@@ -413,6 +418,8 @@ namespace training
         }
         if (files.empty())
             throw worker_failure("the corpus of the session holds no document yet");
+        if (taken_back_ && !inventoried_)
+            throw worker_failure("the corpus taken back from an earlier session waits for its first inventory");
         send_tokenizer(client, kind, serialized, examples);
         for (const std::string& path : files)
         {

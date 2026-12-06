@@ -17,6 +17,7 @@
     their bounds. The sentences (sentences.h): a schema and the end of a session.
 */
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -422,6 +423,48 @@ namespace
         check(told == asking && requests_of("no such action", f, json()).refusal.empty() &&
             requests_of("no such action", f, json()).requests.size() == 0,
             "while the service does not answer, every action that asks it says so and sends nothing");
+        {
+            // What the window of an administrator asks to confirm (D15): every value of a request but its type, none
+            // cut, a list value by value, the characters that would change how a line reads named; a policy by what
+            // changes against the one the service holds.
+            json q = json::object();
+            q["type"] = "policy";
+            json policy = json::object();
+            policy["included_folders"] = json::array();
+            policy["included_folders"].push_back("C:\\Users\\Ana\\Documents");
+            policy["included_folders"].push_back("D:\\Notes");
+            policy["pseudonymize"] = false;
+            policy["keep"] = true;
+            q["policy"] = policy;
+            q["odd"] = std::string("\xC0\xAF<\xC2\xA0");
+            q["note"] = std::string(700, 'a') + "\xE2\x80\xAE" + "end";
+            const std::string said = request_summary(q, language::french);
+            json held = json::object(), before = json::object();
+            held["included_folders"] = json::array();
+            held["included_folders"].push_back("C:\\Users\\Ana\\Documents");
+            held["pseudonymize"] = true;
+            held["max_file_mb"] = 64;
+            held["keep"] = "true";
+            before["policy"] = held;
+            const std::vector<std::string> changed = request_lines(q, language::english, before);
+            const auto has = [&changed](const std::string& line) {
+                return std::find(changed.begin(), changed.end(), line) != changed.end();
+            };
+            check(said.find("policy.included_folders : C:\\Users\\Ana\\Documents\n") != std::string::npos &&
+                  said.find("policy.included_folders : D:\\Notes\n") != std::string::npos &&
+                  said.find("policy.pseudonymize : false\n") != std::string::npos &&
+                  said.find(std::string(700, 'a') + "<U+202E>end") != std::string::npos &&
+                  said.find("type") == std::string::npos && said.find("odd : <?><?><U+003C><U+00A0>\n") !=
+                  std::string::npos,
+                "the confirmation of an administrator names every value of a request, none cut, a mark of direction, "
+                "a space other than the space and a sign of its names by their code points, bytes of no character "
+                "as such");
+            check(has("policy.included_folders: + D:\\Notes") && has("policy.pseudonymize: true -> false") &&
+                  has("policy.keep: true -> true") &&
+                  has("policy.max_file_mb: - 64") && !has("policy.included_folders: + C:\\Users\\Ana\\Documents"),
+                "a policy is confirmed by what changes against the one the service holds, a type that changes "
+                "included");
+        }
         // Every reason and note the requests give has its text, which the window shows.
         std::string unnamed;
         for (const char* k : {"no_service", "yes_no", "daily_quota_form", "schema_pick", "schema_pick_new",

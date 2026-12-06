@@ -1234,10 +1234,13 @@ int main(int argc, char** argv)
                 "the first session opens the default schema of the pool, and a named one another schema beside it");
             // Each subscription builds its corpus once its session is known: a move starts a new one, and so does a
             // computer that asks the same session again, its former corpus purged.
+            // An inventory as the service takes one: for a session it has not read for, or a subscription that took
+            // none yet, a corpus taken back from an earlier session waiting for it (D15).
             const auto follow = [&](computer& c) {
                 const json st = c.host->status();
                 const std::string now_in = st["student"]["session"].as_string();
-                if (!now_in.empty() && (now_in != c.inventoried || st["student"]["corpus_documents"].as_int(0) <= 0))
+                if (!now_in.empty() && (now_in != c.inventoried || st["student"]["corpus_documents"].as_int(0) <= 0 ||
+                        c.host->corpus_age() < 0))
                 {
                     c.inventory();
                     c.inventoried = now_in;
@@ -1611,7 +1614,7 @@ int main(int argc, char** argv)
         const bool third_ended = wait_until([&] { return !third.host->status().contains("student"); }, 60, all);
         const json third_last = third.host->status()["last_student"];
         check(third_ended && third_last["end_reason"].as_string() == "student_left" &&
-              third.purged == std::vector<std::string>{session} && third.j->files(session).empty() &&
+              std::count(third.purged.begin(), third.purged.end(), session) == 1 && third.j->files(session).empty() &&
               !file_exists(join_path(third.folder, "state/student.checkpoint")),
             "a subscription left before it left the computer ends at once after a restart, and purges");
 
@@ -1654,10 +1657,45 @@ int main(int argc, char** argv)
         check(!first_digest.empty() && first_digest == final_status["digest"].as_string() &&
               second_digest == final_status["digest"].as_string(),
             "both students end on the state of the master");
-        check(first.purged == std::vector<std::string>{session} && second.purged == std::vector<std::string>{session} &&
+        // The purges of the datasets a host keeps between sessions come at their own times (D15): the session is
+        // purged once.
+        check(std::count(first.purged.begin(), first.purged.end(), session) == 1 &&
+              std::count(second.purged.begin(), second.purged.end(), session) == 1 &&
               first.j->files(session).empty() && second.j->files(session).empty() &&
               !file_exists(join_path(first.folder, "state/student.checkpoint")),
             "each subscription purges its checkpoint and its files of the workspace");
+        /*
+            The corpus of their documents stays for the next session of the schema (D15): the administrator of the
+            first student purges it, the local policy of the second changes and purges it.
+        */
+        {
+            const auto kept_area = [](computer& c) {
+                for (const file_entry& f : c.j->files())
+                    if (f.path.compare(0, 7, "corpus/") == 0)
+                        return f.session;
+                return std::string();
+            };
+            const std::string area1 = kept_area(first), area2 = kept_area(second);
+            const json sets1 = first.host->status()["datasets"];
+            check(!area1.empty() && !area2.empty() && area1 != session && sets1["kept"].as_int(0) >= 1 &&
+                  sets1["bytes"].as_int(0) > 0 && !first.j->documents(area1).empty() &&
+                  std::find(first.purged.begin(), first.purged.end(), area1) == first.purged.end(),
+                "the corpus of a subscription that ended stays for the next session of its schema");
+            const size_t waiting = first.host->purge_datasets();
+            local_policy narrower = second.services(relay).policy;
+            narrower.max_file_mb = 63;
+            second.host->set_policy(narrower);
+            const bool emptied = wait_until([&] {
+                return !first.host->status().contains("datasets") && !second.host->status().contains("datasets");
+            }, 60, all);
+            check(waiting >= 1 && emptied && first.j->files(area1).empty() && first.j->documents(area1).empty() &&
+                  std::find(first.purged.begin(), first.purged.end(), area1) != first.purged.end(),
+                "the administrator purges the corpora kept between sessions");
+            check(emptied && second.j->files(area2).empty() &&
+                  std::find(second.purged.begin(), second.purged.end(), area2) != second.purged.end(),
+                "a local policy that reads the documents otherwise purges the corpora read under the former one");
+            second.host->set_policy(second.services(relay).policy);
+        }
         const json members = master.host->status()["master"];
         check(members["members"].as_int(-1) == 2 && members["pending"].size() == 0,
             "the master never heard of the subscription that did not leave its computer (" +
@@ -2335,8 +2373,14 @@ int main(int argc, char** argv)
         check(purged && third.host->status()["last_student"]["end_reason"].as_string() == "restore_failed" &&
               third.j->files(session2).empty() && !file_exists(join_path(third.folder, "state/student.checkpoint")),
             "a checkpoint out of its form ends its subscription at the next start, which purges it");
-        // The third student subscribes again, then uninstalls: its unsubscription reaches the relay.
+        // The third student subscribes again, then uninstalls: its unsubscription reaches the relay. Its new
+        // subscription takes back the corpus its former one read (D15).
+        const long long sets_before = third.host->status()["datasets"]["kept"].as_int(0);
         third.host->join_session(join2);
+        const json rejoined = third.host->status();
+        check(sets_before >= 1 && rejoined["datasets"]["kept"].as_int(0) == sets_before &&
+              rejoined["student"]["corpus_documents"].as_int(-1) > 0,
+            "a subscription to the same schema takes back the corpus its former subscription read");
         third.inventory();
         const bool again_subscribed = wait_until([&] {
             return third.host->status()["student"]["subscribed"].as_bool(false) &&
@@ -2344,7 +2388,7 @@ int main(int argc, char** argv)
         }, 300, all);
         const json left = third.host->uninstall(60);
         check(again_subscribed && left["student_told"].as_bool(false) && third.j->files(session2).empty() &&
-              !file_exists(join_path(third.folder, "state/host.record")) &&
+              third.j->files().empty() && !file_exists(join_path(third.folder, "state/host.record")) &&
               !file_exists(join_path(third.folder, "state/installation-student.token")),
             "the uninstallation of a student tells the relay and purges its subscription");
         // The master uninstalls: its dissolution reaches the relay, the session closes, and everything goes.

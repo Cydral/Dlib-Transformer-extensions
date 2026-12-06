@@ -562,7 +562,8 @@ namespace window_host
 
         // The members of the policy the window shows, over the policy the service holds now; empty when the policy
         // changed since the page read it.
-        bool merged_policy(const json& fields, const std::string& read, json& policy, std::string& refusal)
+        bool merged_policy(const json& fields, const std::string& read, json& policy, std::string& refusal,
+            json* base = nullptr)
         {
             json status = json::object(), current;
             status["type"] = "status";
@@ -577,6 +578,8 @@ namespace window_host
                 return false;
             }
             policy = current["policy"];
+            if (base)
+                *base = current["policy"];
             for (const auto& kv : fields.items())
                 policy[kv.first] = kv.second;
             if (policy["import_folder"].as_string().empty())
@@ -600,6 +603,108 @@ namespace window_host
             if (GetWindowThreadProcessId(tray, &process))
                 AllowSetForegroundWindow(process);
             return PostMessageW(tray, message, what, 0) != FALSE;
+        }
+
+        // The dialog of confirm_dialog(): its text in a field that scrolls, Cancel by default.
+        INT_PTR CALLBACK confirm_proc(HWND dialog, UINT message, WPARAM w, LPARAM l)
+        {
+            if (message == WM_INITDIALOG)
+            {
+                SetDlgItemTextW(dialog, 100, reinterpret_cast<const wchar_t*>(l));
+                SetFocus(GetDlgItem(dialog, IDCANCEL));
+                return FALSE;
+            }
+            if (message == WM_COMMAND && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL))
+            {
+                EndDialog(dialog, LOWORD(w));
+                return TRUE;
+            }
+            return FALSE;
+        }
+
+        /*
+            A dialog of this program, modal over owner, built in memory: text read whole in a read-only field that
+            scrolls, and two buttons, yes and no, no being the default one that Enter and Escape answer. True for yes.
+        */
+        bool confirm_dialog(HWND owner, const std::wstring& title, const std::wstring& text, const std::wstring& yes,
+            const std::wstring& no)
+        {
+            std::vector<WORD> t;
+            const auto word = [&t](unsigned v) { t.push_back(static_cast<WORD>(v)); };
+            const auto dword = [&t](DWORD v) {
+                t.push_back(LOWORD(v));
+                t.push_back(HIWORD(v));
+            };
+            const auto str = [&t](const std::wstring& v) {
+                for (const wchar_t c : v)
+                    t.push_back(static_cast<WORD>(c));
+                t.push_back(0);
+            };
+            // Each item of the template starts on a boundary of four bytes.
+            const auto align = [&t] {
+                if (t.size() % 2)
+                    t.push_back(0);
+            };
+            dword(DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
+            dword(0);
+            word(3);
+            for (const unsigned v : {0u, 0u, 340u, 230u})
+                word(v);
+            word(0);
+            word(0);
+            str(title);
+            word(9);
+            str(L"Segoe UI");
+            const auto item = [&](DWORD style, unsigned x, unsigned y, unsigned cx, unsigned cy, unsigned id,
+                                  unsigned kind, const std::wstring& label) {
+                align();
+                dword(WS_CHILD | WS_VISIBLE | WS_TABSTOP | style);
+                dword(0);
+                for (const unsigned v : {x, y, cx, cy, id})
+                    word(v);
+                word(0xFFFF);
+                word(kind);
+                str(label);
+                word(0);
+            };
+            item(WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 7, 7, 326, 194, 100, 0x0081,
+                std::wstring());
+            item(BS_PUSHBUTTON, 199, 208, 64, 15, IDOK, 0x0080, yes);
+            item(BS_DEFPUSHBUTTON, 269, 208, 64, 15, IDCANCEL, 0x0080, no);
+            return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<LPCDLGTEMPLATEW>(t.data()),
+                owner, confirm_proc, reinterpret_cast<LPARAM>(text.c_str())) == IDOK;
+        }
+
+        /*
+            WebView2 runs its browser without elevation, under the account, whatever the rights of the program that
+            hosts it: the page of the window of an administrator runs as the programs of the account do, which may
+            drive it. What changes something reaches the service only once the administrator confirmed it in a
+            dialog of this window, which no program without elevation can answer nor send keys to (D15): the dialog
+            names the action and every value of the requests this window built, none cut, a policy or resources by
+            what changes against the values the service holds now (wm::request_lines()), Cancel by default.
+            befores: for each request, what the service holds now under its members, or a null value.
+        */
+        bool confirmed_by_administrator(const std::string& action, const json& requests, const json& befores)
+        {
+            static const std::set<std::string> reading = {"status", "update_check", "master_key"};
+            std::string details;
+            size_t k = 0;
+            for (const json& q : requests.elements())
+            {
+                const std::string type = q["type"].as_string();
+                const json& before = befores[k++];
+                if (reading.count(type))
+                    continue;
+                details += "\r\n[" + type + "]\r\n";
+                for (const std::string& line : wm::request_lines(q, state->language, before))
+                    details += line + "\r\n";
+            }
+            if (details.empty())
+                return true;
+            const std::wstring text = widen(wm::say("admin_confirm", state->language, {{"{a}", t(action)}}) +
+                "\r\n\r\n" + t("admin_confirm_detail") + "\r\n" + details);
+            return confirm_dialog(state->hwnd, L"Albireo-Training", text, widen(t("admin_confirm_yes")),
+                widen(t("admin_confirm_no")));
         }
 
         // An action of the page, on the thread of the actions: its requests to the service, then what came of them.
@@ -697,16 +802,18 @@ namespace window_host
                 post_to_page(answer.dump());
                 return;
             }
-            std::string said, detail;
-            bool ok = true;
+            // The requests as they go to the service: a policy over the one the service holds now. befores: what the
+            // service holds now under the members of each, which the confirmation of an administrator compares.
+            json requests = json::array(), befores = json::array();
             for (json q : a.requests.elements())
             {
                 const std::string type = q["type"].as_string();
+                json before;
                 if (type == "policy")
                 {
-                    json policy;
+                    json policy, base;
                     std::string refusal;
-                    if (!merged_policy(q["fields"], q["read"].as_string(), policy, refusal))
+                    if (!merged_policy(q["fields"], q["read"].as_string(), policy, refusal, &base))
                     {
                         post_to_page(result(id, false, t(refusal)).dump());
                         return;
@@ -715,9 +822,29 @@ namespace window_host
                     p["type"] = "policy";
                     p["policy"] = policy;
                     q = p;
+                    before = json::object();
+                    before["policy"] = base;
+                }
+                else if (type == "resources" && status["resources"].is_object())
+                {
+                    before = json::object();
+                    before["settings"] = status["resources"];
                 }
                 if (m["force"].as_bool(false) && (type == "master_purge" || type == "student_leave"))
                     q["force"] = true;
+                requests.push_back(q);
+                befores.push_back(before);
+            }
+            if (state->administrator && !confirmed_by_administrator(action, requests, befores))
+            {
+                post_to_page(result(id, false, t("admin_declined")).dump());
+                return;
+            }
+            std::string said, detail;
+            bool ok = true;
+            for (const json& q : requests.elements())
+            {
+                const std::string type = q["type"].as_string();
                 json reply;
                 if (!win::ask_service(q, reply))
                 {
@@ -1125,6 +1252,103 @@ namespace window_host
             return out;
         }
 
+        // The groups of a token (TOKEN_GROUPS), empty when they cannot be read.
+        std::vector<char> token_groups_of(HANDLE token)
+        {
+            DWORD size = 0;
+            GetTokenInformation(token, TokenGroups, nullptr, 0, &size);
+            std::vector<char> out(size);
+            if (!size || !GetTokenInformation(token, TokenGroups, out.data(), size, &size))
+                out.clear();
+            return out;
+        }
+
+        /*
+            listing_of() with the rights of the account without its elevation: the page that asks for it runs
+            without elevation (WebView2 runs its browser so, D15), and lists nothing the account could not list
+            itself. The thread takes a copy of the token of this program whose groups that the token of the account
+            without elevation does not hold enabled, the administrators always among them, are to deny alone,
+            without its privileges and at the medium level of integrity, for the reading alone; a listing that
+            cannot take it is refused.
+        */
+        json listing_as_account(const std::string& path, bool files)
+        {
+            HANDLE own = nullptr, restricted = nullptr, thread_token = nullptr;
+            bool taken = false;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &own))
+            {
+                // The groups to deny alone: the administrators, and every group the token of the account without
+                // its elevation (the linked token, read for its groups alone) does not hold enabled.
+                const std::vector<char> mine = token_groups_of(own);
+                std::vector<char> theirs;
+                TOKEN_LINKED_TOKEN linked = {};
+                DWORD size = 0;
+                if (GetTokenInformation(own, TokenLinkedToken, &linked, sizeof(linked), &size) && linked.LinkedToken)
+                {
+                    theirs = token_groups_of(linked.LinkedToken);
+                    CloseHandle(linked.LinkedToken);
+                }
+                BYTE admins[SECURITY_MAX_SID_SIZE];
+                DWORD admins_size = sizeof(admins);
+                std::vector<SID_AND_ATTRIBUTES> denied;
+                if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &admins_size))
+                {
+                    SID_AND_ATTRIBUTES a = {};
+                    a.Sid = admins;
+                    denied.push_back(a);
+                }
+                if (!mine.empty() && !theirs.empty())
+                {
+                    const TOKEN_GROUPS* g = reinterpret_cast<const TOKEN_GROUPS*>(mine.data());
+                    const TOKEN_GROUPS* h = reinterpret_cast<const TOKEN_GROUPS*>(theirs.data());
+                    for (DWORD i = 0; i < g->GroupCount; ++i)
+                    {
+                        const DWORD on = g->Groups[i].Attributes;
+                        if (!(on & SE_GROUP_ENABLED) || (on & (SE_GROUP_LOGON_ID | SE_GROUP_INTEGRITY)))
+                            continue;
+                        bool kept = false;
+                        for (DWORD k = 0; !kept && k < h->GroupCount; ++k)
+                            kept = EqualSid(g->Groups[i].Sid, h->Groups[k].Sid) &&
+                                (h->Groups[k].Attributes & SE_GROUP_ENABLED);
+                        if (!kept)
+                            denied.push_back(g->Groups[i]);
+                    }
+                }
+                if (!denied.empty())
+                    taken = CreateRestrictedToken(own, DISABLE_MAX_PRIVILEGE, static_cast<DWORD>(denied.size()),
+                        denied.data(), 0, nullptr, 0, nullptr, &restricted) != FALSE;
+                BYTE medium[SECURITY_MAX_SID_SIZE];
+                DWORD medium_size = sizeof(medium);
+                if (taken)
+                {
+                    TOKEN_MANDATORY_LABEL label = {};
+                    label.Label.Attributes = SE_GROUP_INTEGRITY;
+                    label.Label.Sid = medium;
+                    taken = CreateWellKnownSid(WinMediumLabelSid, nullptr, medium, &medium_size) &&
+                        SetTokenInformation(restricted, TokenIntegrityLevel, &label,
+                            sizeof(label) + GetLengthSid(medium)) &&
+                        DuplicateTokenEx(restricted, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation,
+                            TokenImpersonation, &thread_token) &&
+                        SetThreadToken(nullptr, thread_token);
+                }
+            }
+            // The thread takes back its own token however the listing ends.
+            struct reverted
+            {
+                bool on;
+                HANDLE handles[3];
+                ~reverted()
+                {
+                    if (on)
+                        RevertToSelf();
+                    for (HANDLE h : handles)
+                        if (h)
+                            CloseHandle(h);
+                }
+            } back{taken, {own, restricted, thread_token}};
+            return taken ? listing_of(path, files) : refused_listing();
+        }
+
         // The window of an administrator takes the place of this one, for the page shown.
         void elevate_window()
         {
@@ -1206,7 +1430,8 @@ namespace window_host
                                 next = state->browse_next;
                                 state->browse_queued = false;
                             }
-                            json listing = next.too_long ? refused_listing() : listing_of(next.path, next.files);
+                            json listing = next.too_long ? refused_listing() : listing_as_account(next.path,
+                                next.files);
                             listing["id"] = next.id;
                             post_to_page(listing.dump());
                             --state->actions_open;
@@ -1854,33 +2079,40 @@ namespace window_host
         }
 
         /*
-            The profile of WebView2: in the folder of the account for the window of the user; for the window of an
-            administrator, in the data folder of the component, which its installation made and the administrators
-            alone change (admin_only_folder()), under the SID of the account, in folders that the system and the
-            administrators alone reach (private_folder()). Empty when it cannot be made, a link stands on its way or
-            the data folder is not one that the administrators alone change.
+            The profile of WebView2, in the folder of the account: WebView2 runs its browser without elevation, under
+            the account, whatever the rights of the window (D15), and the browser reads and writes its profile. The
+            window of an administrator takes a profile of its own beside the one of the window of the user, which two
+            windows open together would otherwise share with other options. Empty when it cannot be made or a link
+            stands on its way.
         */
         std::wstring profile_folder()
         {
-            std::wstring folder;
-            if (!state->administrator)
-            {
-                folder = known_folder(FOLDERID_LocalAppData);
-                if (folder.empty())
-                    return std::wstring();
-                folder += L"\\Albireo-Training";
-                CreateDirectoryW(folder.c_str(), nullptr);
-                folder += L"\\WebView2";
-                CreateDirectoryW(folder.c_str(), nullptr);
-                return plain_folder(folder) ? folder : std::wstring();
-            }
+            std::wstring folder = known_folder(FOLDERID_LocalAppData);
+            if (folder.empty())
+                return std::wstring();
+            folder += L"\\Albireo-Training";
+            CreateDirectoryW(folder.c_str(), nullptr);
+            folder += state->administrator ? L"\\WebView2-administrator" : L"\\WebView2";
+            CreateDirectoryW(folder.c_str(), nullptr);
+            return plain_folder(folder) ? folder : std::wstring();
+        }
+
+        /*
+            The temporary files of the window of an administrator itself, which its browser does not share: in the data
+            folder of the component, which its installation made and the administrators alone change
+            (admin_only_folder()), under the SID of the account, in folders that the system and the administrators
+            alone reach (private_folder()). Empty when it cannot be made, a link stands on its way or the data folder
+            is not one that the administrators alone change.
+        */
+        std::wstring administrator_temp_folder()
+        {
             const std::wstring data = known_folder(FOLDERID_ProgramData), sid = user_sid();
             if (data.empty() || sid.empty())
                 return std::wstring();
-            folder = data + L"\\Albireo-Training";
+            std::wstring folder = data + L"\\Albireo-Training";
             if (!admin_only_folder(folder))
                 return std::wstring();
-            for (const std::wstring& part : {std::wstring(L"webview2"), sid})
+            for (const std::wstring& part : {std::wstring(L"webview2"), sid + L"-temp"})
             {
                 folder += L"\\" + part;
                 if (!private_folder(folder))
@@ -1892,10 +2124,11 @@ namespace window_host
         /*
             WebView2 through its loader, beside the program, loaded by its full path; its profile in its folder
             (profile_folder()). The window of an administrator clears the variables of WebView2 and takes the runtime
-            of the computer by its folder; what it and its browser make belongs to the administrators
-            (win::own_as_administrators()), their temporary files go to a private folder beside the profile instead of
-            the one of the user, and the browser updates no component and reaches the network for nothing of its own
-            (environment_options).
+            of the computer by its folder, whose libraries it loads; what it makes belongs to the administrators
+            (win::own_as_administrators()) and its own temporary files go to a private folder of the data folder
+            (administrator_temp_folder()). Its browser runs without elevation, as WebView2 runs every browser, updates
+            no component and reaches the network for nothing of its own (environment_options); what its page asks
+            that changes something waits for the confirmation of the administrator (confirmed_by_administrator()).
         */
         void start_view()
         {
@@ -1931,8 +2164,8 @@ namespace window_host
             }
             if (state->administrator)
             {
-                const std::wstring temp = data + L"-temp";
-                if (!private_folder(temp))
+                const std::wstring temp = administrator_temp_folder();
+                if (temp.empty())
                 {
                     fail("profile_refused");
                     return;

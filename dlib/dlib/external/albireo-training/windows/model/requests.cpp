@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <set>
@@ -441,7 +442,12 @@ namespace window_model
             }
             q["type"] = action == "create" ? "master_create" : "master_version";
             if (action == "new_version")
+            {
                 q["session"] = f.schema;
+                // The students of the schema read their documents anew (D15).
+                if (typed_choice(f.field("reset_data")) == "yes")
+                    q["reset_data"] = true;
+            }
             q["master"] = m;
             return one(q);
         }
@@ -665,6 +671,7 @@ namespace window_model
         static const std::map<std::string, std::string> plain = {{"stop_generation", "distillation_stop"},
             {"clear_generation", "distillation_clear"}, {"show_key", "master_key"}, {"leave", "student_leave"},
             {"inventory", "inventory"}, {"lead", "master_become"}, {"selftest", "selftest"},
+            {"purge_datasets", "student_datasets_purge"},
             {"check_updates", "update_check"}};
         const auto at = plain.find(action);
         if (at == plain.end())
@@ -675,6 +682,192 @@ namespace window_model
         if (action == "inventory")
             r.note = "inventory_asked";
         return r;
+    }
+
+    namespace
+    {
+        // A value as the administrator reads it: the characters that would change how the line reads, named.
+        std::string shown(const std::string& text)
+        {
+            std::string out;
+            for (size_t k = 0; k < text.size();)
+            {
+                const unsigned char c = static_cast<unsigned char>(text[k]);
+                size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+                unsigned long cp = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
+                bool valid = n > 0 && k + n <= text.size();
+                for (size_t m = 1; valid && m < n; ++m)
+                {
+                    const unsigned char d = static_cast<unsigned char>(text[k + m]);
+                    valid = (d & 0xC0) == 0x80;
+                    cp = (cp << 6) | (d & 0x3F);
+                }
+                // An encoding longer than needed, a surrogate or a value beyond Unicode is no character.
+                valid = valid && !(n == 2 && cp < 0x80) && !(n == 3 && cp < 0x800) && !(n == 4 && cp < 0x10000) &&
+                    !(cp >= 0xD800 && cp <= 0xDFFF) && cp <= 0x10FFFF;
+                if (!valid)
+                {
+                    out += "<?>";
+                    ++k;
+                    continue;
+                }
+                /*
+                    Named: the controls, the formats (marks of direction, joiners, tags), the separators of lines, the
+                    spaces other than the space, the fillers and selectors that show nothing, and "<", so that a name
+                    reads as no character typed.
+                */
+                const bool hidden = cp < 0x20 || cp == 0x3C || (cp >= 0x7F && cp <= 0xA0) || cp == 0xAD ||
+                    cp == 0x34F || cp == 0x61C || cp == 0x115F || cp == 0x1160 || cp == 0x1680 || cp == 0x180E ||
+                    (cp >= 0x2000 && cp <= 0x200F) || (cp >= 0x2028 && cp <= 0x202F) ||
+                    (cp >= 0x205F && cp <= 0x206F) || cp == 0x3000 || cp == 0x3164 || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+                    cp == 0xFEFF || cp == 0xFFA0 || (cp >= 0xFFF9 && cp <= 0xFFFB) ||
+                    (cp >= 0xE0000 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF);
+                if (hidden)
+                {
+                    char name[16];
+                    std::snprintf(name, sizeof(name), "<U+%04lX>", cp);
+                    out += name;
+                }
+                else
+                    out.append(text, k, n);
+                k += n;
+            }
+            return out;
+        }
+
+        std::string shown(const json& value)
+        {
+            return shown(value.is_string() ? value.as_string() : value.dump());
+        }
+
+        // The values of a request by name, in its order: a scalar, or the elements of a list of values, as shown
+        // and in their JSON form, by which they are compared.
+        struct flat_value
+        {
+            std::string name;
+            bool list = false;
+            std::vector<std::string> values, raw;
+        };
+
+        void flatten(const json& value, const std::string& name, std::vector<flat_value>& out)
+        {
+            if (value.is_object() && value.size() > 0)
+            {
+                for (const auto& member : value.items())
+                    flatten(member.second, name.empty() ? shown(member.first) : name + "." + shown(member.first),
+                        out);
+                return;
+            }
+            if (value.is_array())
+            {
+                bool values = true;
+                for (const json& e : value.elements())
+                    values = values && !e.is_object() && !e.is_array();
+                if (!values)
+                {
+                    size_t k = 0;
+                    for (const json& e : value.elements())
+                        flatten(e, name + "[" + std::to_string(k++) + "]", out);
+                    return;
+                }
+                flat_value f;
+                f.name = name;
+                f.list = true;
+                for (const json& e : value.elements())
+                {
+                    f.values.push_back(shown(e));
+                    f.raw.push_back(e.dump());
+                }
+                out.push_back(f);
+                return;
+            }
+            flat_value f;
+            f.name = name;
+            f.values.push_back(value.is_object() ? std::string("{}") : shown(value));
+            f.raw.push_back(value.dump());
+            out.push_back(f);
+        }
+
+        void all_lines(const std::vector<flat_value>& values, language l, std::vector<std::string>& lines)
+        {
+            for (const flat_value& f : values)
+            {
+                if (f.list && f.values.empty())
+                    lines.push_back(f.name + colon(l) + "[]");
+                for (const std::string& v : f.values)
+                    lines.push_back(f.name + colon(l) + v);
+            }
+        }
+
+        // What changes from before to after, the order of a list left aside.
+        void changed_lines(const std::vector<flat_value>& before, const std::vector<flat_value>& after, language l,
+            std::vector<std::string>& lines)
+        {
+            const auto find = [](const std::vector<flat_value>& in, const std::string& name) -> const flat_value* {
+                for (const flat_value& f : in)
+                    if (f.name == name)
+                        return &f;
+                return nullptr;
+            };
+            for (const flat_value& a : after)
+            {
+                const flat_value* b = find(before, a.name);
+                if (b && !a.list && !b->list)
+                {
+                    if (a.raw[0] != b->raw[0])
+                        lines.push_back(a.name + colon(l) + b->values[0] + " -> " + a.values[0]);
+                    continue;
+                }
+                std::multiset<std::string> was, now(a.raw.begin(), a.raw.end());
+                if (b)
+                    was.insert(b->raw.begin(), b->raw.end());
+                for (size_t k = 0; k < a.values.size(); ++k)
+                    if (!was.count(a.raw[k]))
+                        lines.push_back(a.name + colon(l) + "+ " + a.values[k]);
+                if (b)
+                    for (size_t k = 0; k < b->values.size(); ++k)
+                        if (!now.count(b->raw[k]))
+                            lines.push_back(a.name + colon(l) + "- " + b->values[k]);
+            }
+            for (const flat_value& b : before)
+                if (!find(after, b.name))
+                    for (const std::string& v : b.values)
+                        lines.push_back(b.name + colon(l) + "- " + v);
+        }
+    }
+
+    std::vector<std::string> request_lines(const json& request, language l, const json& before)
+    {
+        std::vector<std::string> lines;
+        for (const auto& member : request.items())
+        {
+            if (member.first == "type")
+                continue;
+            std::vector<flat_value> now;
+            flatten(member.second, shown(member.first), now);
+            if (before.is_object() && before.contains(member.first))
+            {
+                std::vector<flat_value> was;
+                flatten(before[member.first], shown(member.first), was);
+                std::vector<std::string> changed;
+                changed_lines(was, now, l, changed);
+                if (!changed.empty())
+                {
+                    lines.insert(lines.end(), changed.begin(), changed.end());
+                    continue;
+                }
+            }
+            all_lines(now, l, lines);
+        }
+        return lines;
+    }
+
+    std::string request_summary(const json& request, language l, const json& before)
+    {
+        std::string out;
+        for (const std::string& line : request_lines(request, l, before))
+            out += line + "\n";
+        return out;
     }
 }
 }

@@ -16,6 +16,7 @@
 #include "adapters.h"
 #include "checkpoint_store.h"
 #include "compute.h"
+#include "datasets.h"
 #include "http_relay.h"
 #include "journal.h"
 #include "identity.h"
@@ -226,6 +227,9 @@ namespace training
         long long restart_seconds = 300;
         // The name of this computer, which its master sees until its administrator names it otherwise.
         std::function<std::string()> computer_name;
+        // The version of Pseudalis this computer runs, empty when it has none: a dataset kept between sessions holds
+        // its fictive values, and goes when it changes (D15, corpus_processing()).
+        std::function<std::string()> pseudalis_version;
         // Between two looks of a computer that takes part on its own for the open session of its master.
         long long availability_seconds = 300;
         // The generative models of the Albireo of this computer, with which a student writes the dialogues of a
@@ -383,14 +387,15 @@ namespace training
                   again without its administrator, its local policy deciding again and its privacy budget going
                   on from what it spent on the schema; a computer whose policy refuses the version stays in the
                   pool, which the window shows. The architecture, or the model of a session of adapters, stays
-                  that of the schema, the same bytes. Returns the new session.
+                  that of the schema, the same bytes. With reset_data, the version asks its students to purge the
+                  datasets they keep for the schema (data_epoch of its description, D15). Returns the new session.
                 - assign() sends the computer of that identity to the schema of session: a member or a request
                   of another schema is moved there at once, its computer joining without its administrator.
                 - destroy_schema() ends a schema other than the default one: its members stop and purge, and
                   their computers join the default schema a day later.
                 - An empty session names the current session of the default schema.
         !*/
-        json new_version(const std::string& session, const master_request& r);
+        json new_version(const std::string& session, const master_request& r, bool reset_data = false);
         void assign(const std::string& identity, const std::string& session);
         void destroy_schema(const std::string& session);
 
@@ -465,8 +470,18 @@ namespace training
         // for the relay, throws waiting_for_relay. With force, the subscription purges at once, the master told
         // nothing (a relay gone for good).
         void leave(bool force = false);
-        // The local policy the next subscription applies: a subscription keeps the one it joined with.
+        // The local policy the next subscription applies: a subscription keeps the one it joined with. A policy
+        // that changes has the datasets kept between sessions purged (D15), the one of a subscription at its end.
         void set_policy(const local_policy& policy);
+        /*
+            The datasets a student keeps between the sessions of one schema of its master (D15): the documents of
+            this computer, read under one policy, stay once a subscription ends, for the next subscription of that
+            schema under that policy, until its master asks for a reset (the data_epoch of the schema of its
+            description), its local policy changes, it goes unused for dataset_retention_days, more than
+            max_datasets are kept, or its administrator purges them (this call). Purges every dataset no
+            subscription uses, at the next ticks; returns their number.
+        */
+        size_t purge_datasets();
         // Whether a subscription runs or ends here, whose policy is frozen.
         bool has_subscription();
 
@@ -481,9 +496,10 @@ namespace training
             const corpus_builder::pseudonymizer& pseudo, const std::string& writer = std::string(),
             const corpus_builder::readiness& ready = corpus_builder::readiness(),
             corpus_builder::counts* counts = nullptr);
-        // The policy the inventory of the subscription applies; false when there is no subscription, or one that
+        // The policy the inventory of the subscription applies, and the area of its corpus (its dataset, or the
+        // session for a subscription of an earlier release); false when there is no subscription, or one that
         // reads no document of this computer (a session on the data of its master).
-        bool corpus_policy(effective_policy& policy, std::string& session);
+        bool corpus_policy(effective_policy& policy, std::string& area);
         // Seconds since the last inventory of the subscription, -1 when it has none or none was taken, 0 for a
         // subscription that reads no document of this computer.
         long long corpus_age();
@@ -642,6 +658,18 @@ namespace training
         std::string last_look_;                    // what the last look found, for the window
         bool finishing_ = false;   // under way outside the lock
         long long finish_retry_at_ = 0, restart_student_at_ = 0;
+        /*
+            The datasets kept between sessions (D15), in the record ("datasets", core/datasets.h).
+            assign_dataset() gives a subscription about to be written its dataset, under m_, for a session that
+            reads documents of this computer; release_dataset() keeps it once the subscription ended, or sets it to
+            purge when the local policy changed meanwhile. purge_datasets_due() purges one dataset waiting for it
+            at each tick, outside m_, and sets to purge those unused for dataset_retention_days.
+        */
+        void assign_dataset(json& subscription, const local_policy& local);
+        // What a dataset is read with now (corpus_processing()).
+        std::string processing() const;
+        void release_dataset(const json& subscription);
+        void purge_datasets_due();
         std::string secret();
         std::vector<std::string> events_;   // the last actions, for the window
         void event(const std::string& what);

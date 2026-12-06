@@ -353,15 +353,19 @@ namespace training
                 base64_member(i, "signature", 128);
                 i.done();
             }
-            // The schema of the pool the session runs: its name, whether it is the default one, the version of
-            // its rules and the session of its first version.
+            /*
+                The schema of the pool the session runs: its name, whether it is the default one, the version of
+                its rules, the session of its first version and, once its master asked for one, the number of the
+                resets of the datasets its students keep (D15), which a description of an earlier release lacks.
+            */
             if (b.has("schema"))
             {
-                strict_object s = b.object("schema", 4);
+                strict_object s = b.object("schema", 5);
                 s.text("name", 120);
                 s.boolean("default");
                 s.integer("version", 1, 1000000);
                 s.hex("lineage", 16);
+                s.integer("data_epoch", 1, 1000000, 0);
                 s.done();
             }
             if (b.has("generation"))

@@ -27,7 +27,8 @@
                                           "master_version", "master_assign", "master_destroy",
                                           "master_teacher", "master_key", "master_become", "master_pin",
                                           "student_join", "student_leave", "student_computer",
-                                          "inventory"), generates the dialogues of a distillation
+                                          "student_datasets_purge", "inventory"), generates the
+                                          dialogues of a distillation
                                           ("distillation_start", "distillation_stop",
                                           "distillation_clear") or purges before an uninstallation
                                           ("uninstall"); the status shows the folders of the
@@ -2405,6 +2406,62 @@ namespace
         return true;
     }
 
+    /*
+        The folder of the state, its journal and the record of the roles among it, for SYSTEM and the administrators
+        alone (D15): no other account reads its files, nor keeps one of them open, which would stall the journal. A
+        folder made before this rule takes it once, what it holds taking it by inheritance; the files a migration
+        made for SYSTEM and the administrators alone keep their own permissions.
+    */
+    static bool make_state_private(const std::string& state, std::string& error)
+    {
+        PACL current = nullptr;
+        PSECURITY_DESCRIPTOR held = nullptr;
+        SECURITY_DESCRIPTOR_CONTROL control = 0;
+        DWORD revision = 0;
+        bool already = GetNamedSecurityInfoW(widen(state).c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+            nullptr, &current, nullptr, &held) == ERROR_SUCCESS && current &&
+            GetSecurityDescriptorControl(held, &control, &revision) && (control & SE_DACL_PROTECTED);
+        for (WORD i = 0; already && i < current->AceCount; ++i)
+        {
+            void* ace = nullptr;
+            if (!GetAce(current, i, &ace))
+            {
+                already = false;
+                break;
+            }
+            const ACE_HEADER* h = static_cast<const ACE_HEADER*>(ace);
+            const bool plain = h->AceType == ACCESS_ALLOWED_ACE_TYPE;
+            const PSID sid = plain ? reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart) : nullptr;
+            already = h->AceType == ACCESS_DENIED_ACE_TYPE || (sid && (IsWellKnownSid(sid, WinLocalSystemSid) ||
+                IsWellKnownSid(sid, WinBuiltinAdministratorsSid)));
+        }
+        if (held)
+            LocalFree(held);
+        if (already)
+            return true;
+        PSECURITY_DESCRIPTOR wanted = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+                SDDL_REVISION_1, &wanted, nullptr))
+        {
+            error = "the permissions of the folder of the state cannot be made";
+            return false;
+        }
+        BOOL present = FALSE, defaulted = FALSE;
+        PACL dacl = nullptr;
+        std::wstring name = widen(state);
+        const DWORD set = GetSecurityDescriptorDacl(wanted, &present, &dacl, &defaulted) && present ?
+            SetNamedSecurityInfoW(&name[0], SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
+                PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr) : ERROR_INVALID_SECURITY_DESCR;
+        LocalFree(wanted);
+        if (set != ERROR_SUCCESS)
+        {
+            error = "the folder of the state keeps the permissions of the data folder (error " + std::to_string(set) +
+                ")";
+            return false;
+        }
+        return true;
+    }
+
     void training_service::open_workspace(const std::string& folder)
     {
         // The journal of the sessions in the folder of the state; the workspace marked with the identifier
@@ -2412,6 +2469,11 @@ namespace
         const std::string state = join_path(folder_, "state");
         if (!dir_exists(state) && !make_dirs(state))
             throw std::runtime_error("the folder of the state cannot be created");
+        {
+            std::string why;
+            if (!make_state_private(state, why))
+                log_warning("state: " + why);
+        }
         const std::string id_path = join_path(state, "workspace.id");
         std::string id;
         if (!file_exists(id_path) || !read_file(id_path, id, 64) || id.size() != 32)
@@ -2471,6 +2533,14 @@ namespace
         host_services hs;
         hs.seal = dpapi_seal;
         hs.open = dpapi_open;
+        // The version of Pseudalis its entry among the installed programs gives (D15, corpus_processing()).
+        hs.pseudalis_version = [] {
+            wchar_t v[64] = {};
+            DWORD bytes = sizeof(v);
+            return RegGetValueW(HKEY_LOCAL_MACHINE,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Pseudalis", L"DisplayVersion",
+                RRF_RT_REG_SZ, nullptr, v, &bytes) == ERROR_SUCCESS ? narrow(v) : std::string();
+        };
         hs.connect = [this](const std::string& token) {
             std::string url;
             {
@@ -3011,9 +3081,10 @@ namespace
     {
         // The collector of the console session reads the documents of its account: confined, without network,
         // without any right to write.
-        std::string error, session;
+        // The area of the corpus: the dataset of the subscription (D15), whose corpus of Pseudalis it names too.
+        std::string error, area;
         effective_policy policy;
-        if (!host->corpus_policy(policy, session))
+        if (!host->corpus_policy(policy, area))
         {
             corpus_running_ = false;
             return;
@@ -3058,7 +3129,7 @@ namespace
                 scope.excluded.push_back(join_path(profile, sub));
             scope.excluded.push_back(folder_);
             scope.excluded.push_back(ws_->root());
-            fictive_pseudonymizer pseudo(*pseudalis_, *journal_, session,
+            fictive_pseudonymizer pseudo(*pseudalis_, *journal_, area,
                 fictive_settings_for(policy, computer_language()));
             const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
             corpus_builder::counts counts;
@@ -3189,6 +3260,8 @@ namespace
             }
         };
         purge();
+        // The purge forbids a corpus of Pseudalis to the area (forget_corpus()): this reading makes a new one.
+        allow_corpus(*journal_, area);
         std::string error, profile;
         win::job j;
         win::confined_process p;
@@ -3956,12 +4029,14 @@ namespace
             // A new schema of the pool, or the next version of the schema of the session named (D23, D24).
             const std::string session = type == "master_version" ? o.hex("session", 16) : std::string();
             master_request r = master_request::from_json(o.raw("master"));
+            // A version may ask its students to purge the datasets they keep for the schema (D15).
+            const bool reset_data = type == "master_version" && o.boolean("reset_data", false);
             {
                 std::lock_guard<std::mutex> lock(m_);
                 r.grant = settings_.relay.grant;
             }
             o.done();
-            reply = type == "master_create" ? h->create_session(r) : h->new_version(session, r);
+            reply = type == "master_create" ? h->create_session(r) : h->new_version(session, r, reset_data);
         }
         else if (type == "master_assign")
         {
@@ -4102,6 +4177,12 @@ namespace
             o.done();
             reply = h->join_session(r);
             ++corpus_asks_;
+        }
+        else if (type == "student_datasets_purge")
+        {
+            // The datasets this computer keeps between sessions, which no subscription holds (D15).
+            o.done();
+            reply["waiting"] = static_cast<long long>(h->purge_datasets());
         }
         else if (type == "student_leave")
         {
@@ -4835,7 +4916,7 @@ namespace
                 "master_exclude", "master_readmit", "master_pause", "master_resume", "master_dissolve",
                 "master_export", "master_purge", "master_version", "master_assign", "master_destroy", "master_key",
                 "master_teacher", "master_become", "master_pin", "student_join", "student_leave", "student_computer",
-                "inventory"};
+                "student_datasets_purge", "inventory"};
             if (!known.count(type))
                 throw schema_error("unknown request " + type);
             reply = role_request(type, request, pipe);

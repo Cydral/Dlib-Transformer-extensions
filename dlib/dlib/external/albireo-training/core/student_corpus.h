@@ -103,6 +103,12 @@ namespace training
         // An inventory ended before this object, which the record of the host tells.
         void mark_inventoried();
         /*
+            The corpus is a dataset an earlier subscription read (D15): feed() gives the worker none of its documents
+            before an inventory of this object, or one an earlier start of this subscription took (mark_inventoried()),
+            ended, so that a document that left the folders since, or one another account gave, trains nothing.
+        */
+        void taken_back() { taken_back_ = true; }
+        /*
             Writes a batch of the dialogues of a teacher, each written on the document of its key in sources (D30),
             a source passages() gave with the texts, empty for a dialogue on none: false, nothing written, when one
             of them left the corpus or was read again since. An inventory that sees a document leave or change takes
@@ -138,6 +144,7 @@ namespace training
         std::atomic<bool> cancelled_{false};
         std::atomic<unsigned long> revision_{0};
         std::atomic<bool> inventoried_{false};   // an inventory ended, set under m_
+        std::atomic<bool> taken_back_{false};
         // The keys of the documents of the corpus the dialogues may stand on, and batches dropped since the last
         // take_rewrite(); under store_m_, which an inventory takes after m_.
         std::set<std::string> source_keys();

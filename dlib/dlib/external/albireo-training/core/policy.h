@@ -194,6 +194,12 @@ namespace training
         static effective_policy from_json(const json& value);
         // SHA-256 of the canonical form of to_json(), in lower case hexadecimal.
         std::string fingerprint() const;
+        /*
+            SHA-256 of what decides which documents of the computer enter a corpus and how they are written there:
+            to_json() without the rules of privacy and of the data of the master, which change neither. The datasets
+            a student keeps between sessions are kept by it (training_host, D15).
+        */
+        std::string corpus_fingerprint() const;
     };
 
     /*!
