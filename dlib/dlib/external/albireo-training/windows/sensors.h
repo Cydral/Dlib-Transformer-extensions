@@ -42,6 +42,15 @@ namespace training
 {
 namespace win
 {
+    /*!
+        ensures
+            - Returns the profile of this computer (core/protection.h): its logical processors, its physical memory,
+              whether it has a battery (GetSystemPowerStatus()), the memory of its own of its largest graphics card
+              through DXGI, loaded from System32, and the size of the volume of folder; what Windows does not give
+              stays unknown.
+    !*/
+    host_profile read_host_profile(const std::wstring& folder);
+
     class host_sensors
     {
     public:

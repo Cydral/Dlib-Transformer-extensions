@@ -16,7 +16,8 @@
 #   build-training/bin/test_compute build-training/bin/albireo-training-worker <scratch folder>
 #
 # The core (core/) depends on no library of the system and is tested alone under Linux; the
-# service and the programs of the computers use it as it is.
+# service and the programs of the computers use it as it is. The worker computes through an
+# engine it loads at its start, a library built for the processors of its variant (core/engine_api.h).
 
 cmake_minimum_required(VERSION 3.18)
 project(albireo_training VERSION 0.2.0 LANGUAGES C CXX)
@@ -59,9 +60,12 @@ get_filename_component(TRAINING_DLIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABS
 get_filename_component(TRAINING_INCLUDE_DIR "${TRAINING_DLIB_DIR}/.." ABSOLUTE)
 set(TRAINING_ALBIREO_DIR ${TRAINING_DLIB_DIR}/external/albireo)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# The engines of the worker outside Windows, beside it as their libraries are under Windows.
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 foreach (cfg ${CMAKE_CONFIGURATION_TYPES})
    string(TOUPPER ${cfg} CFG)
    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${CFG} ${CMAKE_BINARY_DIR}/bin)
+   set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${CFG} ${CMAKE_BINARY_DIR}/bin)
 endforeach()
 
 # dlib on the processor: the core computes the rounds with the code of dlib/dnn.
@@ -151,10 +155,19 @@ add_library(training_window_model STATIC windows/model/icon_view.cpp windows/mod
 target_include_directories(training_window_model PUBLIC ${TRAINING_INCLUDE_DIR})
 target_compile_options(training_window_model PRIVATE ${TRAINING_WARNINGS})
 
+# The build of the worker and of its engines, new at each configuration of the build tree: the worker loads only an
+# engine of its own build, never one that another installation or another build left beside it
+# (core/engine_loader.cpp).
+string(TIMESTAMP ALBIREO_TRAINING_BUILD_TIME "%Y%m%d%H%M%S" UTC)
+string(RANDOM LENGTH 8 ALPHABET "0123456789abcdef" ALBIREO_TRAINING_BUILD_RANDOM)
+set(ALBIREO_TRAINING_BUILD_STAMP "${ALBIREO_TRAINING_BUILD_TIME}-${ALBIREO_TRAINING_BUILD_RANDOM}")
+configure_file(cmake/build_stamp.h.in ${CMAKE_BINARY_DIR}/generated/training_build_stamp.h @ONLY)
+
 # The programs: the collector and the worker on every system, the service, the icon with its window and the installer
-# on Windows, whose payload is a ZIP of the four programs, the loader of WebView2 and the page of the window, held as
-# a resource.
-add_library(training_programs STATIC core/channel.cpp core/collector.cpp core/probe.cpp core/feed.cpp)
+# on Windows, whose payload is a ZIP of the four programs, the engines of the worker, the loader of WebView2 and the
+# page of the window, held as a resource.
+add_library(training_programs STATIC core/channel.cpp core/collector.cpp core/probe.cpp core/feed.cpp
+   core/engine_loader.cpp)
 target_link_libraries(training_programs PUBLIC training_collect)
 
 # The public key of the update feed, which tools/publish_training.py --create-key writes once, beside the
@@ -232,8 +245,72 @@ add_executable(albireo-training-collector host/collector.cpp)
 target_link_libraries(albireo-training-collector PRIVATE training_programs)
 target_compile_options(albireo-training-collector PRIVATE ${TRAINING_WARNINGS})
 add_executable(albireo-training-worker host/worker.cpp)
-target_link_libraries(albireo-training-worker PRIVATE training_programs training_round)
+target_link_libraries(albireo-training-worker PRIVATE training_programs)
 target_compile_options(albireo-training-worker PRIVATE ${TRAINING_WARNINGS})
+
+# The engines of the worker (core/engine_api.h): the computation of the sessions, with dlib compiled from its sources
+# (dlib/all/source.cpp) for the processors of each variant, "cpu" for every x64 processor with SSE2 and "cpu-avx2" for
+# those with AVX2, FMA and F16C and the instructions that go with them (processor_runs() of core/engine_loader.h),
+# whose matrix products are those of dlib/cuda/avx2_dlib.h (DLIB_AVX2_GEMM). The worker loads one of them at its
+# start. One engine compiles after the other, after the computation of the service: a model of Cygnus-M takes
+# gigabytes of memory to compile.
+set(TRAINING_ENGINE_SOURCES core/engine_api.cpp core/compute.cpp core/model.cpp core/model_cygnus_s.cpp
+   core/model_cygnus_test.cpp core/adapters.cpp core/round.cpp core/round_checkpoint.cpp
+   ${TRAINING_DLIB_DIR}/all/source.cpp)
+if (ALBIREO_TRAINING_CYGNUS_M)
+   list(APPEND TRAINING_ENGINE_SOURCES core/model_cygnus_m.cpp)
+endif()
+# The sources of dlib keep the warnings of their own build.
+if (MSVC)
+   set_source_files_properties(${TRAINING_DLIB_DIR}/all/source.cpp PROPERTIES COMPILE_OPTIONS "/W0")
+else()
+   set_source_files_properties(${TRAINING_DLIB_DIR}/all/source.cpp PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+if (MSVC)
+   set(TRAINING_ISA_cpu-avx2 /arch:AVX2)
+elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+   set(TRAINING_ISA_cpu-avx2 -mavx2 -mfma -mf16c)
+endif()
+set(TRAINING_ENGINES)
+set(previous_engine training_round)
+foreach (variant cpu cpu-avx2)
+   set(engine albireo-training-engine-${variant})
+   add_library(${engine} SHARED ${TRAINING_ENGINE_SOURCES})
+   target_include_directories(${engine} PRIVATE ${TRAINING_INCLUDE_DIR} ${CMAKE_BINARY_DIR}/generated)
+   target_compile_definitions(${engine} PRIVATE ALBIREO_TRAINING_ENGINE_BUILD
+      "ALBIREO_TRAINING_ENGINE_VARIANT=\"${variant}\"" DLIB_NO_GUI_SUPPORT DLIB_AVX2_GEMM)
+   if (NOT ALBIREO_TRAINING_CYGNUS_M)
+      target_compile_definitions(${engine} PRIVATE ALBIREO_TRAINING_WITHOUT_CYGNUS_M)
+   endif()
+   target_compile_options(${engine} PRIVATE ${TRAINING_ISA_${variant}} ${TRAINING_WARNINGS})
+   target_link_libraries(${engine} PRIVATE training_core)
+   set_target_properties(${engine} PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+   if (WIN32)
+      set_target_properties(${engine} PROPERTIES PREFIX "")
+      set(TRAINING_ENGINE ${engine})
+      set(TRAINING_ENGINE_VARIANT ${variant})
+      set(TRAINING_DESCRIPTION "Albireo-Training engine (${variant})")
+      set(TRAINING_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+      configure_file(windows/engine.rc.in ${CMAKE_BINARY_DIR}/payload/${engine}.rc @ONLY)
+      target_sources(${engine} PRIVATE ${CMAKE_BINARY_DIR}/payload/${engine}.rc)
+      target_link_libraries(${engine} PRIVATE ws2_32 winmm)
+      if (MSVC)
+         # The libraries it imports come from System32 alone when it is loaded without folders of its own; the worker
+         # names its folder and System32 (core/engine_loader.cpp).
+         target_link_options(${engine} PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0x800)
+      endif()
+   else()
+      find_package(Threads REQUIRED)
+      target_link_libraries(${engine} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+      # Every function an engine calls is in it or in the libraries of the system: the worker loads it at once. The
+      # functions of the static libraries it takes stay its own, as under Windows: it exports those of engine_api.h.
+      target_link_options(${engine} PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+   endif()
+   add_dependencies(${engine} ${previous_engine})
+   set(previous_engine ${engine})
+   list(APPEND TRAINING_ENGINES ${engine})
+endforeach()
+add_dependencies(albireo-training-worker ${TRAINING_ENGINES})
 if (WIN32)
    target_link_libraries(training_programs PUBLIC ws2_32)
    add_library(training_windows STATIC windows/confine.cpp windows/sensors.cpp)
@@ -305,7 +382,7 @@ if (WIN32)
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/windows/payload.cmake
       VERBATIM)
    add_dependencies(training-payload albireo-training-service albireo-training-collector albireo-training-worker
-      albireo-training training-web)
+      ${TRAINING_ENGINES} albireo-training training-web)
    configure_file(windows/setup.rc.in ${CMAKE_BINARY_DIR}/payload/setup.rc @ONLY)
    set_source_files_properties(${CMAKE_BINARY_DIR}/payload/setup.rc PROPERTIES OBJECT_DEPENDS ${TRAINING_PAYLOAD})
    # The wizard of the installer draws itself with the same layer of interface as the window.

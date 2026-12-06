@@ -15,13 +15,18 @@
                                          the window of the component (windows/window_host.h), a
                                          process of its own, elevated with --admin through the
                                          prompt of Windows, which takes every action of its page
+        albireo-training --accelerator auto|cpu|cpu-avx2
+                                         elevated through the prompt of Windows from the menu
+                                         Accelerator of the icon: asks the service for that engine
+                                         of the worker, and ends
     The agent reports to the service, every 500 ms, the age of the last input of the session
     (GetLastInputInfo) and whether a program runs in full screen or a presentation is shown
     (SHQueryUserNotificationState). Closing the icon ends the agent: the service then counts the
     session as active and, waiting for the idle time, computes nothing while it stays open.
     The menu of the icon opens the window, on the page of an update or of the component when it is
-    one of theirs, checks the updates, commands the service and quits; what it cannot do itself goes
-    to the window, which shows it in its pages rather than in boxes of messages.
+    one of theirs, checks the updates, chooses the engine of the worker (Accelerator), commands the
+    service and quits; what it cannot do itself goes to the window, which shows it in its pages rather
+    than in boxes of messages.
 */
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -60,6 +65,9 @@ namespace
     const UINT replace_message = WM_APP + 3;
     // The end of a command of the service from the menu of the icon (control_service()).
     const UINT service_message = WM_APP + 4;
+    // The end of a choice of the accelerator from the menu of the icon (choose_accelerator()); WM_APP + 5 and 6 are
+    // those of the window of an administrator (window_host.h).
+    const UINT accelerator_message = WM_APP + 7;
     const wchar_t* const tray_class = window_host::tray_class;
 
     // The window of the icon at work in the session: at the top level, or among the windows of messages alone,
@@ -72,7 +80,7 @@ namespace
     // The reading of the service by the icon, and the blinking of the icon while the component computes.
     const UINT_PTR state_timer = 3, blink_timer = 4;
     enum { id_open = 100, id_quit, id_update, id_check, id_check_failure, id_download, id_service_start,
-           id_service_stop, id_service_restart, id_about };
+           id_service_stop, id_service_restart, id_about, id_accel_auto, id_accel_cpu, id_accel_avx2 };
 
     // ------------------------------------------------------------------------------------------
     // Texts: en, fr, de, it, es.
@@ -170,6 +178,10 @@ namespace
         std::string ready;            // the version of an update ready to install
         std::string check, check_error;   // what the last check of the updates says (window_model::icon_view)
         std::string download;         // the version whose download waits for a connection that is not metered
+        // The menu Accelerator (window_model::icon_view): the choice of the settings, the engine, whether it runs,
+        // and why the engine for AVX2 cannot run.
+        std::string accelerator, engine, avx2_problem;
+        bool engine_running = false;
         ULONGLONG fast_until = 0;     // after a check asked from the menu, the service read every second until then
     } icon;
 
@@ -400,6 +412,10 @@ namespace
         icon.check = view.check;
         icon.check_error = view.check_error;
         icon.download = view.download;
+        icon.accelerator = view.accelerator;
+        icon.engine = view.engine;
+        icon.engine_running = view.engine_running;
+        icon.avx2_problem = view.avx2_problem;
         if (!answered)
         {
             set_icon(frame_of(view.first), frame_of(view.second), view.blink);
@@ -529,6 +545,57 @@ namespace
 
     // One command of the service at a time, from the menu of the icon.
     std::atomic<bool> service_command_running{false};
+    // One choice of the accelerator at a time.
+    std::atomic<bool> accelerator_running{false};
+
+    /*
+        Hands a choice of the menu Accelerator to the program of the component, elevated through the prompt of
+        Windows (window_host::change_accelerator()), on a thread of its own: the icon is told whether the service did
+        not take it (1), a declined prompt saying nothing.
+    */
+    void choose_accelerator(const std::string& value, HWND h)
+    {
+        if (accelerator_running.exchange(true))
+            return;
+        std::thread([value, h]() {
+            const int code = window_host::change_accelerator(value, h);
+            accelerator_running = false;
+            PostMessageW(h, accelerator_message, code == 1 || code == 2 ? 1 : 0, 0);
+        }).detach();
+    }
+
+    /*
+        The menu Accelerator: the automatic engine, the engine for every processor and the one for AVX2, grayed where
+        the processor or the installation cannot run it, the choice of the settings checked; under them, grayed, the
+        engine in use or the one of the next start, and why the engine for AVX2 cannot run. The whole menu is grayed
+        while the service gives no choice.
+    */
+    HMENU accelerator_menu()
+    {
+        HMENU m = CreatePopupMenu();
+        const std::string chosen = icon.accelerator;
+        const UINT known = chosen.empty() ? MF_GRAYED : 0;
+        const bool avx2_runs = icon.avx2_problem != "processor" && icon.avx2_problem != "missing";
+        AppendMenuW(m, MF_STRING | known | (chosen == "auto" ? MF_CHECKED : 0), id_accel_auto,
+            tr("accel_auto").c_str());
+        AppendMenuW(m, MF_STRING | known | (chosen == "cpu" ? MF_CHECKED : 0), id_accel_cpu, tr("accel_cpu").c_str());
+        AppendMenuW(m, MF_STRING | (chosen.empty() || !avx2_runs ? MF_GRAYED : 0) |
+            (chosen == "cpu-avx2" ? MF_CHECKED : 0), id_accel_avx2, tr("accel_cpu_avx2").c_str());
+        if (chosen.empty())
+            return m;
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        std::wstring engine = tr("accel_no_engine");
+        if (!icon.engine.empty())
+            engine = say(icon.engine_running ? "accel_running" : "accel_next",
+                {{"{e}", narrow(tr(icon.engine == "cpu" ? "accel_cpu" : "accel_cpu_avx2"))}});
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, engine.c_str());
+        // An engine set aside for a while is tried again within ten minutes, another failure waits for a change.
+        const std::string& p = icon.avx2_problem;
+        if (!p.empty())
+            AppendMenuW(m, MF_STRING | MF_GRAYED, 0, tr(p == "processor" ? "accel_avx2_processor" : p == "missing" ?
+                "accel_avx2_missing" : p == "retry" ? "accel_avx2_retry" : "accel_avx2_failed").c_str());
+        return m;
+    }
 
     /*
         Starts, stops or restarts the service through its manager, which the installer lets the interactive users
@@ -611,6 +678,16 @@ namespace
                 open_window(window_model::page_name(static_cast<window_model::page>(wp)));
             return 0;
         }
+        if (msg == accelerator_message)
+        {
+            if (wp == 1)
+                notify(tr("accel_menu"), tr("accel_failed"));
+            // The engine the service now gives shows at once: the icon reads it every second for half a minute.
+            icon.fast_until = GetTickCount64() + 30000;
+            SetTimer(h, state_timer, 1000, nullptr);
+            read_state();
+            return 0;
+        }
         if (msg == service_message)
         {
             if (wp == 1)
@@ -680,6 +757,10 @@ namespace
                     AppendMenuW(menu, MF_STRING, id_download,
                         (L"      " + say("download_metered", {{"{v}", metered}})).c_str());
             }
+            // The engine of the worker.
+            const UINT accel_state = icon.accelerator.empty() ? MF_GRAYED : 0;
+            AppendMenuW(menu, MF_POPUP | accel_state, reinterpret_cast<UINT_PTR>(accelerator_menu()),
+                tr("accel_menu").c_str());
             /*
                 The service: restarted and stopped while it runs, started while it is stopped; the commands wait
                 while it starts or stops, while the menu sent one that did not end, and while an installation runs,
@@ -718,6 +799,12 @@ namespace
             else if (cmd == id_service_stop) control_service("stop", h);
             else if (cmd == id_service_restart) control_service("restart", h);
             else if (cmd == id_about) open_window("about");
+            else if (cmd == id_accel_auto || cmd == id_accel_cpu || cmd == id_accel_avx2)
+            {
+                const std::string value = cmd == id_accel_auto ? "auto" : cmd == id_accel_cpu ? "cpu" : "cpu-avx2";
+                if (value != icon.accelerator)
+                    choose_accelerator(value, h);
+            }
             else if (cmd == id_check)
             {
                 // Any user asks: the service reads the feed once a minute at most, and the icon says the outcome.
@@ -768,6 +855,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     const std::wstring args = command_line ? command_line : L"";
     if (args.compare(0, 8, L"--window") == 0)
         return window_host::run(instance, args.substr(8));
+    if (args.compare(0, 14, L"--accelerator ") == 0)
+        return window_host::set_accelerator(args.substr(14));
     // The shell, which the menu and the starts of the window call, asks for a single-threaded apartment.
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
     const bool open = args.find(L"--open") != std::wstring::npos;

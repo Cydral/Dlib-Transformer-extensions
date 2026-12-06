@@ -44,35 +44,47 @@ namespace training
             bool transient_;
         };
 
-        std::string joined(const std::vector<std::string>& data)
+        std::string joined(const std::vector<frame_view>& data)
         {
             size_t n = 0;
-            for (const std::string& d : data)
-                n += d.size();
+            for (const frame_view& d : data)
+                n += d.size;
             std::string out;
             out.reserve(n);
-            for (const std::string& d : data)
-                out += d;
+            for (const frame_view& d : data)
+                out.append(d.data, d.size);
             return out;
         }
 
         // The floats of data frames, which must hold exactly count of them.
-        bool read_floats(const std::vector<std::string>& data, long long count, std::vector<float>& out)
+        bool read_floats(const std::vector<frame_view>& data, long long count, std::vector<float>& out)
         {
             size_t n = 0;
-            for (const std::string& d : data)
-                n += d.size();
+            for (const frame_view& d : data)
+                n += d.size;
             if (n != static_cast<size_t>(count) * sizeof(float))
                 return false;
             out.resize(static_cast<size_t>(count));
             char* at = reinterpret_cast<char*>(out.data());
-            for (const std::string& d : data)
+            for (const frame_view& d : data)
             {
-                if (!d.empty())
-                    std::memcpy(at, d.data(), d.size());
-                at += d.size();
+                if (d.size != 0)
+                    std::memcpy(at, d.data, d.size);
+                at += d.size;
             }
             return true;
+        }
+
+        // The data frames of an answer of the service end, read where the worker hands them over.
+        std::vector<frame_view> views_of(const std::vector<std::string>& data)
+        {
+            std::vector<frame_view> out(data.size());
+            for (size_t k = 0; k < data.size(); ++k)
+            {
+                out[k].data = data[k].data();
+                out[k].size = data[k].size();
+            }
+            return out;
         }
 
         // The words of an exception, in printable ASCII, for an answer "failed".
@@ -332,7 +344,7 @@ namespace training
     {
         const long long count = answer["count"].as_int(-1);
         std::vector<float> v;
-        if (count != static_cast<long long>(layout_.size()) || !read_floats(data, count, v))
+        if (count != static_cast<long long>(layout_.size()) || !read_floats(views_of(data), count, v))
             throw failure("the worker answered parameters of another size", false);
         data.clear();
         return v;
@@ -532,7 +544,7 @@ namespace training
         return std::vector<std::string>(1, a.dump());
     }
 
-    std::vector<std::string> compute_session::handle(const json& request, const std::vector<std::string>& data,
+    std::vector<std::string> compute_session::handle(const json& request, const std::vector<frame_view>& data,
         const std::function<bool()>& may_compute)
     {
         announced_frames(request);

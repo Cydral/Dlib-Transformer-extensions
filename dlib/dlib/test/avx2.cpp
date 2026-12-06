@@ -207,6 +207,202 @@ namespace
         }
     }
 
+    /*
+        The planes of a product as avx2::gemm() reads them, computed in double precision: for each
+        value, alpha times the sum of the products plus beta times the value before, and the sum of
+        the magnitudes of the terms, which bounds the rounding of a sum in single precision.
+    */
+    void reference_gemm (
+        float beta, std::vector<double>& expected, std::vector<double>& magnitude, const std::vector<float>& before,
+        long dest_rows, long dest_cols, size_t dest_step, float alpha,
+        const std::vector<float>& lhs, long lhs_rows, long lhs_cols, size_t lhs_step, bool trans_lhs,
+        const std::vector<float>& rhs, long rhs_cols, size_t rhs_step, bool trans_rhs, long k, long planes
+    )
+    {
+        expected.assign(before.begin(), before.end());
+        magnitude.assign(before.size(), 0.0);
+        for (long t = 0; t < planes; ++t)
+        {
+            const float* l = lhs.data() + t * lhs_step;
+            const float* r = rhs.data() + t * rhs_step;
+            for (long i = 0; i < dest_rows; ++i)
+                for (long j = 0; j < dest_cols; ++j)
+                {
+                    double sum = 0, size = 0;
+                    for (long p = 0; p < k; ++p)
+                    {
+                        const double a = trans_lhs ? l[p * lhs_cols + i] : l[i * lhs_cols + p];
+                        const double b = trans_rhs ? r[j * rhs_cols + p] : r[p * rhs_cols + j];
+                        sum += a * b;
+                        size += std::abs(a * b);
+                    }
+                    const size_t at = t * dest_step + i * dest_cols + j;
+                    const double previous = beta == 0 ? 0.0 : beta * expected[at];
+                    expected[at] = alpha * sum + previous;
+                    magnitude[at] = std::abs(alpha) * size + std::abs(previous) + magnitude[at] * std::abs(beta);
+                }
+        }
+        (void)lhs_rows;
+    }
+
+    void test_gemm (
+    )
+    {
+        dlib::rand rnd;
+        const auto random_values = [&rnd](size_t n)
+        {
+            std::vector<float> v(n);
+            for (auto& x : v) x = static_cast<float>(rnd.get_random_gaussian());
+            return v;
+        };
+        /*
+            Sizes on both sides of the blocks of the kernels (6 rows, 16 columns, 72 rows, 256 values
+            of the sum, 1024 columns), both transposes, the values of alpha and beta that the layers
+            use, an empty sum, several planes with an operand or dest shared, and products large
+            enough for the threads: planes split into ranges, of their own in dest when the pool has
+            twice as many threads as planes or more, or sharing dest on two threads and more.
+        */
+        struct shape { long m, n, k, planes; bool shared_lhs, shared_rhs, shared_dest; float alpha, beta; };
+        const shape shapes[] = {
+            { 1, 1, 1, 1, false, false, false, 1, 0 }, { 5, 7, 3, 1, false, false, false, 1, 0 },
+            { 6, 16, 8, 1, false, false, false, 1, 1 }, { 7, 17, 9, 1, false, false, false, 0.5f, 0 },
+            { 13, 33, 257, 1, false, false, false, -2, 0.25f }, { 73, 50, 300, 1, false, false, false, 1, 1 },
+            { 2, 1100, 300, 1, false, false, false, 1, 0.5f }, { 20, 1100, 600, 1, false, false, false, 1, 0 },
+            { 300, 200, 300, 1, false, false, false, 0.125f, 1 }, { 9, 11, 0, 1, false, false, false, 1, 0.5f },
+            { 9, 11, 0, 1, false, false, false, 1, 0 }, { 12, 20, 40, 5, false, false, false, 1, 0 },
+            { 12, 20, 40, 4, true, false, false, 1, 1 }, { 12, 20, 40, 4, false, true, false, 1, 0 },
+            { 12, 20, 40, 3, false, false, true, 1, 1 }, { 64, 64, 64, 24, false, false, false, 0.125f, 0 },
+            { 100, 100, 100, 3, false, false, false, 1, 0 }, { 200, 120, 100, 2, false, false, false, 1, 0.5f },
+            { 200, 120, 100, 3, false, false, false, 1, 0.5f }, { 200, 120, 100, 3, false, false, true, 1, 1 },
+            { 120, 200, 100, 3, false, true, true, 1, 0 }
+        };
+        for (const shape& s : shapes)
+        {
+            for (int t = 0; t < 4; ++t)
+            {
+                const bool trans_lhs = (t & 1) != 0, trans_rhs = (t & 2) != 0;
+                const long lhs_rows = trans_lhs ? s.k : s.m, lhs_cols = trans_lhs ? s.m : s.k;
+                const long rhs_rows = trans_rhs ? s.n : s.k, rhs_cols = trans_rhs ? s.k : s.n;
+                const size_t lhs_step = s.shared_lhs ? 0 : static_cast<size_t>(lhs_rows * lhs_cols);
+                const size_t rhs_step = s.shared_rhs ? 0 : static_cast<size_t>(rhs_rows * rhs_cols);
+                const size_t dest_step = s.shared_dest ? 0 : static_cast<size_t>(s.m * s.n);
+                const std::vector<float> lhs = random_values(
+                    std::max<size_t>(1, lhs_rows * lhs_cols * (s.shared_lhs ? 1 : s.planes)));
+                const std::vector<float> rhs = random_values(
+                    std::max<size_t>(1, rhs_rows * rhs_cols * (s.shared_rhs ? 1 : s.planes)));
+                std::vector<float> dest = random_values(s.m * s.n * (s.shared_dest ? 1 : s.planes));
+                // With beta == 0 the values of dest take no part, numbers or not.
+                if (s.beta == 0) dest[dest.size() / 2] = std::numeric_limits<float>::quiet_NaN();
+                std::vector<double> expected, magnitude;
+                reference_gemm(s.beta, expected, magnitude, dest, s.m, s.n, dest_step, s.alpha, lhs, lhs_rows,
+                    lhs_cols, lhs_step, trans_lhs, rhs, rhs_cols, rhs_step, trans_rhs, s.k, s.planes);
+                DLIB_TEST(avx2::gemm(s.beta, dest.data(), s.m, s.n, dest_step, s.alpha, lhs.data(), lhs_rows, lhs_cols,
+                    lhs_step, trans_lhs, rhs.data(), rhs_rows, rhs_cols, rhs_step, trans_rhs, s.planes));
+                double worst_error = 0;
+                for (size_t i = 0; i < dest.size(); ++i)
+                {
+                    const double error = std::abs(dest[i] - expected[i]);
+                    if (!(error <= 2e-6 * (magnitude[i] + 1e-30) * (1 + s.k / 64.0)))
+                        worst_error = std::max(worst_error, std::isnan(error) ? 1e30 : error);
+                }
+                DLIB_TEST_MSG(worst_error == 0, "gemm " << s.m << "x" << s.n << "x" << s.k << ", " << s.planes
+                    << " planes, transposes " << trans_lhs << trans_rhs << ": " << worst_error);
+            }
+        }
+        // Dimensions that make no product, and a dest that overlaps an operand, are declined.
+        std::vector<float> a = random_values(12), b = random_values(12), d(9, 1.0f);
+        DLIB_TEST(!avx2::gemm(0, d.data(), 3, 3, 0, 1, a.data(), 3, 4, 0, false, b.data(), 3, 4, 0, false, 1));
+        DLIB_TEST(!avx2::gemm(0, a.data(), 3, 3, 0, 1, a.data() + 3, 3, 3, 0, false, b.data(), 3, 3, 0, false, 1));
+        DLIB_TEST(d == std::vector<float>(9, 1.0f));
+        // The tensor tools take the product of avx2_dlib.h only in a build that defines DLIB_AVX2_GEMM.
+        resizable_tensor x(5, 7), y(7, 3), z(5, 3), w(5, 3);
+        float* xp = x.host_write_only();
+        for (size_t i = 0; i < x.size(); ++i) xp[i] = static_cast<float>(rnd.get_random_gaussian());
+        float* yp = y.host_write_only();
+        for (size_t i = 0; i < y.size(); ++i) yp[i] = static_cast<float>(rnd.get_random_gaussian());
+        tt::gemm(0, z, 1, x, false, y, false);
+        DLIB_TEST(avx2::gemm(0, w.host(), 5, 3, 0, 1, x.host(), 5, 7, 0, false, y.host(), 7, 3, 0, false, 1));
+#if defined(DLIB_AVX2_GEMM) && !defined(DLIB_USE_CUDA) && !defined(DLIB_USE_NPU)
+        DLIB_TEST(worst(z, w) == 0);
+#else
+        DLIB_TEST(worst(z, w) <= 1e-5f);
+#endif
+    }
+
+    /*
+        The products of tt::gemm() over tensors, for both modes, against products in double precision: planes of
+        their own, a matrix that every plane shares, both transposes and beta.  A build that defines
+        DLIB_AVX2_GEMM takes them from avx2::gemm(), whose geometry this checks; another one from the product of
+        dlib.
+    */
+    void test_gemm_of_tensors (
+    )
+    {
+        dlib::rand rnd;
+        const auto fill_values = [&rnd](tensor& t)
+        {
+            float* p = t.host_write_only();
+            for (size_t i = 0; i < t.size(); ++i) p[i] = static_cast<float>(rnd.get_random_gaussian());
+        };
+        for (int c = 0; c < 8; ++c)
+        {
+            const bool trans_lhs = (c & 1) != 0, trans_rhs = (c & 2) != 0, shared = (c & 4) != 0;
+            const float beta = c % 3 == 0 ? 0.0f : 0.5f;
+            /*
+                Planes of 4 x 5 times 5 x 6, over 2 samples and 3 channels; a left operand shared by every plane is
+                a matrix whose rows are its samples and whose columns are its channels, as the planes take it.
+            */
+            resizable_tensor lhs, rhs(2, 3, trans_rhs ? 6 : 5, trans_rhs ? 5 : 6), dest(2, 3, 4, 6);
+            if (shared) lhs.set_size(trans_lhs ? 5 : 4, trans_lhs ? 4 : 5);
+            else lhs.set_size(2, 3, trans_lhs ? 5 : 4, trans_lhs ? 4 : 5);
+            fill_values(lhs);
+            fill_values(rhs);
+            fill_values(dest);
+            std::vector<double> expected(dest.size()), magnitude(dest.size());
+            for (long t = 0; t < 6; ++t)
+                for (long i = 0; i < 4; ++i)
+                    for (long j = 0; j < 6; ++j)
+                    {
+                        double sum = 0, size = 0;
+                        for (long p = 0; p < 5; ++p)
+                        {
+                            const float* l = lhs.host() + (shared ? 0 : t * 20);
+                            const float* r = rhs.host() + t * 30;
+                            const double a = trans_lhs ? l[p * 4 + i] : l[i * 5 + p];
+                            const double b = trans_rhs ? r[j * 5 + p] : r[p * 6 + j];
+                            sum += a * b;
+                            size += std::abs(a * b);
+                        }
+                        const size_t at = t * 24 + i * 6 + j;
+                        expected[at] = 0.75 * sum + beta * dest.host()[at];
+                        magnitude[at] = 0.75 * size + std::abs(beta * dest.host()[at]);
+                    }
+            tt::gemm(beta, dest, 0.75f, lhs, trans_lhs, rhs, trans_rhs, operation_mode::PLANE_WISE);
+            double worst_error = 0;
+            for (size_t i = 0; i < dest.size(); ++i)
+                worst_error = std::max(worst_error, std::abs(dest.host()[i] - expected[i]) / (magnitude[i] + 1e-6));
+            DLIB_TEST_MSG(worst_error < 1e-5, "tt::gemm over planes, case " << c << ": " << worst_error);
+        }
+        // The matrices mat() makes of tensors of several dimensions.
+        resizable_tensor x(7, 2, 1, 5), y(10, 3), z(7, 3);
+        fill_values(x);
+        fill_values(y);
+        tt::gemm(0, z, 1, x, false, y, false);
+        double worst_error = 0;
+        for (long i = 0; i < 7; ++i)
+            for (long j = 0; j < 3; ++j)
+            {
+                double sum = 0, size = 0;
+                for (long p = 0; p < 10; ++p)
+                {
+                    sum += static_cast<double>(x.host()[i * 10 + p]) * y.host()[p * 3 + j];
+                    size += std::abs(static_cast<double>(x.host()[i * 10 + p]) * y.host()[p * 3 + j]);
+                }
+                worst_error = std::max(worst_error, std::abs(z.host()[i * 3 + j] - sum) / (size + 1e-6));
+            }
+        DLIB_TEST_MSG(worst_error < 1e-5, "tt::gemm over the channels: " << worst_error);
+    }
+
     class avx2_tester : public tester
     {
     public:
@@ -221,8 +417,8 @@ namespace
         {
             if (!avx2::is_available())
             {
-                dlog << LINFO << "no AVX2, FMA and F16C on this processor or in this build ("
-                    << describe(get_cpu_features()) << "): the functions decline";
+                dlog << LINFO << "no AVX2, FMA, F16C, POPCNT, BMI1, BMI2, LZCNT and MOVBE on this processor or in "
+                    "this build (" << describe(get_cpu_features()) << "): the functions decline";
                 resizable_tensor a(1, 8), b(1, 8);
                 a = 1;
                 b = 0;
@@ -236,6 +432,10 @@ namespace
             test_softmax();
             print_spinner();
             test_gguf_matvec();
+            print_spinner();
+            test_gemm();
+            print_spinner();
+            test_gemm_of_tensors();
         }
     } a;
 

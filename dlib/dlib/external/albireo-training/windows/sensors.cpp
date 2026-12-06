@@ -2,6 +2,7 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "sensors.h"
 
+#include <dxgi.h>
 #include <netlistmgr.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -15,6 +16,48 @@ namespace training
 {
 namespace win
 {
+    host_profile read_host_profile(const std::wstring& folder)
+    {
+        host_profile h;
+        const DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        if (processors > 0)
+            h.logical_processors = static_cast<int>(processors);
+        MEMORYSTATUSEX memory = {};
+        memory.dwLength = sizeof(memory);
+        if (GlobalMemoryStatusEx(&memory))
+            h.memory_gib = static_cast<double>(memory.ullTotalPhys) / 1073741824.0;
+        // 128: no battery; 255: the state is unknown.
+        SYSTEM_POWER_STATUS power = {};
+        h.battery = GetSystemPowerStatus(&power) && power.BatteryFlag != 128 && power.BatteryFlag != 255;
+        ULARGE_INTEGER free_bytes = {}, total = {}, free_total = {};
+        if (!folder.empty() && GetDiskFreeSpaceExW(folder.c_str(), &free_bytes, &total, &free_total))
+            h.volume_gib = static_cast<double>(total.QuadPart) / 1073741824.0;
+        // The cards that DXGI gives, the adapter of the software renderer of Windows aside.
+        typedef HRESULT (WINAPI* create_factory)(REFIID, void**);
+        const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const create_factory create = dxgi ? reinterpret_cast<create_factory>(
+            reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1"))) : nullptr;
+        IDXGIFactory1* factory = nullptr;
+        if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory)
+        {
+            double largest = 0;
+            IDXGIAdapter1* adapter = nullptr;
+            for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+            {
+                if (!adapter)
+                    break;
+                DXGI_ADAPTER_DESC1 d = {};
+                if (SUCCEEDED(adapter->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                    largest = std::max(largest, static_cast<double>(d.DedicatedVideoMemory) / 1073741824.0);
+                adapter->Release();
+                adapter = nullptr;
+            }
+            factory->Release();
+            h.card_memory_gib = largest;
+        }
+        return h;
+    }
+
     namespace
     {
         typedef int(__cdecl* nvml_void_fn)();

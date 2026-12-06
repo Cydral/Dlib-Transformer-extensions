@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <memory>
 #include <mutex>
@@ -26,13 +28,21 @@ namespace test_support
     using namespace albireo;
     using namespace albireo::training;
 
+    // The engine the workers of a test start with (--engine), empty for the one the worker chooses.
+    inline std::string& worker_engine()
+    {
+        static std::string engine;
+        return engine;
+    }
+
     // The worker as the service holds it: a child process, a channel on its pipes, a thread that
     // reads its answers and reports, and the client of its requests.
     class worker_process
     {
     public:
         // The answers go to external when it is given, which then outlives the process.
-        explicit worker_process(const std::string& program, worker_client* external = nullptr)
+        explicit worker_process(const std::string& program, worker_client* external = nullptr,
+            const std::string& engine = worker_engine())
         {
             int in[2], out[2];
             if (pipe(in) != 0 || pipe(out) != 0)
@@ -46,7 +56,10 @@ namespace test_support
                 close(in[1]);
                 close(out[0]);
                 close(out[1]);
-                execl(program.c_str(), program.c_str(), static_cast<char*>(nullptr));
+                if (engine.empty())
+                    execl(program.c_str(), program.c_str(), static_cast<char*>(nullptr));
+                else
+                    execl(program.c_str(), program.c_str(), "--engine", engine.c_str(), static_cast<char*>(nullptr));
                 _exit(127);
             }
             close(in[0]);
@@ -93,6 +106,15 @@ namespace test_support
         }
 
         unsigned long long sent() const { return sent_; }
+
+        // The engine the worker reported at its start, or "error:" and its reason, empty when it ended without a
+        // report; waits for that report, 60 s at most.
+        std::string engine()
+        {
+            std::unique_lock<std::mutex> lock(engine_m_);
+            engine_cv_.wait_for(lock, std::chrono::seconds(60), [this] { return engine_known_; });
+            return engine_;
+        }
 
         // Whether an answer that no request waited for gave this error.
         bool stray(const std::string& error)
@@ -163,6 +185,13 @@ namespace test_support
                 if (!ok)
                     break;
                 const std::string type = m["type"].as_string();
+                if (type == "engine")
+                {
+                    std::lock_guard<std::mutex> lock(engine_m_);
+                    engine_ = m.contains("error") ? "error:" + m["error"].as_string() : m["variant"].as_string();
+                    engine_known_ = true;
+                    engine_cv_.notify_all();
+                }
                 if ((type == "done" || type == "failed") && !client_->deliver(m, std::move(data)))
                 {
                     // An answer no request waits for: the test reads what it says.
@@ -171,6 +200,9 @@ namespace test_support
                 }
             }
             client_->abandon("the worker ended");
+            std::lock_guard<std::mutex> lock(engine_m_);
+            engine_known_ = true;
+            engine_cv_.notify_all();
         }
 
         pid_t pid_ = -1;
@@ -182,6 +214,10 @@ namespace test_support
         std::atomic<unsigned long long> sent_{0};
         std::mutex stray_m_;
         std::vector<std::string> stray_;
+        std::mutex engine_m_;
+        std::condition_variable engine_cv_;
+        std::string engine_;
+        bool engine_known_ = false;
         std::thread reader_;
     };
 }

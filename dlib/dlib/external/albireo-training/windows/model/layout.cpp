@@ -292,6 +292,8 @@ namespace window_model
             {page::privacy, "save_policy", "", st::primary},
             {page::sharing, "save_policy", "", st::primary},
             {page::activity, "save_resources", "", st::primary},
+            // The values the service drew from this computer (D16).
+            {page::activity, "resources_defaults", "", st::standard, r::administrator, "confirm_resources_defaults"},
             {page::connection, "save", "card_relay", st::primary},
             {page::connection, "copy_installation", "card_relay", st::standard, r::window},
             {page::connection, "remove_grant", "card_relay", st::danger, r::administrator, "confirm_remove_grant"},

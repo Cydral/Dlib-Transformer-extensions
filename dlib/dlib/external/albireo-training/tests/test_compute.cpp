@@ -35,13 +35,16 @@
 #include <sstream>
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../../albireo/common/platform.h"
 #include "../core/channel.h"
 #include "../core/dialogue.h"
 #include "../core/compute.h"
+#include "../core/engine_loader.h"
 #include "small_container.h"
 #include "../core/model.h"
 #include "../core/keys.h"
@@ -233,8 +236,14 @@ namespace
         check(back == state, "a state set through the pipe comes back to the last bit");
         const double before = remote.evaluation_loss();
         const double here = local->evaluation_loss();
+        /*
+            The engine for every processor computes with the functions of dlib for every processor, where this program
+            takes those of its library for AVX2 on a processor that has them (avx2::is_available()): the two losses
+            differ by the rounding of those functions.
+        */
         std::printf("     held-out loss %.6f in the worker, %.6f here\n", before, here);
-        check(std::abs(before - here) < 1e-6, "the worker gives the held-out loss of that state");
+        check(std::abs(before - here) < 1e-5 * std::max(1.0, std::abs(here)),
+            "the worker gives the held-out loss of that state");
 
         const unsigned long long sent = w.sent();
         remote.set_parameters(back);
@@ -818,7 +827,121 @@ namespace
         check(built && learned, "dialogues fed for a container become examples of its chat template, whose steps "
             "bring the loss of the answers down (" + std::to_string(before) + " to " + std::to_string(after) + ")");
     }
+
+    /*
+        The engines of the worker (core/engine_api.h): the one asked, or without an argument the most capable one the
+        processor runs, and what the worker refuses to load, each refusal reported before it ends with the code 3: a
+        processor without the instructions of the engine (DLIB_DISABLE_CPU_FEATURES plays one), a variant it does not
+        know, a missing library, the library of another variant under the name of an engine and an engine of another
+        build, its stamp changed in a copy of its bytes.
+    */
+    void engines(const std::string& program, const std::string& scratch)
+    {
+        const bool avx2 = processor_runs("cpu-avx2");
+        {
+            worker_process w(program, nullptr, std::string());
+            const std::string e = w.engine();
+            check(e == (avx2 ? "cpu-avx2" : "cpu"), "without an argument the worker loads the most capable engine the "
+                "processor runs (" + e + ")");
+        }
+        {
+            worker_process w(program, nullptr, "cpu");
+            check(w.engine() == "cpu", "the worker loads the engine it is asked for");
+        }
+        setenv("DLIB_DISABLE_CPU_FEATURES", "avx2", 1);
+        {
+            worker_process w(program, nullptr, "cpu-avx2");
+            const std::string e = w.engine();
+            check(e == "error:processor" && w.wait() == 3, "a processor without AVX2 refuses the engine for AVX2 "
+                "before any of its code runs, and the worker ends with the code 3 (" + e + ")");
+        }
+        {
+            worker_process w(program, nullptr, std::string());
+            check(w.engine() == "cpu", "on a processor without AVX2 the worker chooses the engine for every processor");
+        }
+        unsetenv("DLIB_DISABLE_CPU_FEATURES");
+        {
+            worker_process w(program, nullptr, "gpu");
+            check(w.engine() == "error:variant" && w.wait() == 3, "an engine of no variant is refused");
+        }
+        const std::string folder = join_path(scratch, "engines");
+        remove_tree(folder);
+        make_dirs(folder);
+        const std::string copy = join_path(folder, "albireo-training-worker");
+        const bool copied = copy_file(program, copy) && ::chmod(copy.c_str(), 0755) == 0;
+        check(copied, "the worker is copied alone into a folder of the test");
+        {
+            worker_process w(copy, nullptr, "cpu");
+            check(w.engine() == "error:missing" && w.wait() == 3, "a worker without its engines refuses to start");
+        }
+        std::string bytes;
+        check(read_file(join_path(parent_path(program), engine_file_name("cpu")), bytes, 1ull << 30),
+            "the engine for every processor is read");
+        if (avx2)
+        {
+            write_file_atomic(join_path(folder, engine_file_name("cpu-avx2")), bytes);
+            worker_process w(copy, nullptr, "cpu-avx2");
+            check(w.engine() == "error:interface", "the library of another variant under the name of an engine is "
+                "refused");
+        }
+        const std::string build = engine_build();
+        const size_t at = bytes.find(build);
+        check(at != std::string::npos, "the engine holds the build of the worker (" + build + ")");
+        if (at != std::string::npos)
+        {
+            char& last = bytes[at + build.size() - 1];
+            last = last == '0' ? '1' : '0';
+            write_file_atomic(join_path(folder, engine_file_name("cpu")), bytes);
+            worker_process w(copy, nullptr, "cpu");
+            check(w.engine() == "error:build" && w.wait() == 3, "an engine of another build is refused");
+        }
+        remove_tree(folder);
+    }
+
+    /*
+        The engine for AVX2 computes what the engine for every processor computes, its products in another order: the
+        held-out loss of one state within the rounding of single precision, and a training that brings it down alike,
+        within 5 %, two trainings of one engine already differing from one run to the next by the order of their sums.
+    */
+    void engines_agree(const std::string& program)
+    {
+        if (!processor_runs("cpu-avx2"))
+        {
+            std::printf("     the processor lacks the instructions of the engine for AVX2, which is not compared\n");
+            return;
+        }
+        const std::string text = repeated(
+            "Shall I compare thee to a summer's day? Thou art more lovely and more temperate. ", 30);
+        training_options o;
+        o.learning_rate = 3e-3;
+        auto local = make_trainable("cygnus-test", std::vector<std::vector<int>>(1, bytes_of(text)), o);
+        std::vector<float> state;
+        local->get_parameters(state);
+        const char* const variants[2] = {"cpu", "cpu-avx2"};
+        double held[2] = {0, 0}, trained[2] = {0, 0};
+        for (int k = 0; k < 2; ++k)
+        {
+            worker_process w(program, nullptr, variants[k]);
+            check(w.engine() == variants[k], std::string("the worker computes with the engine ") + variants[k]);
+            worker_client& c = w.client();
+            w.command("run");
+            send_tokenizer(c, "bytes", std::string());
+            send_text(c, text);
+            remote_trainable remote(c, "cygnus-test", o);
+            remote.set_parameters(state);
+            held[k] = remote.evaluation_loss();
+            remote.train_steps(20, 20, nullptr);
+            trained[k] = remote.evaluation_loss();
+        }
+        std::printf("     held-out loss %.7f with cpu, %.7f with cpu-avx2; after 20 steps %.5f and %.5f\n", held[0],
+            held[1], trained[0], trained[1]);
+        check(std::abs(held[0] - held[1]) <= 1e-4 * std::max(1.0, std::abs(held[0])),
+            "both engines give the held-out loss of a state within the rounding of their products");
+        check(trained[0] < 0.7 * held[0] && trained[1] < 0.7 * held[1] &&
+            std::abs(trained[0] - trained[1]) <= 0.05 * std::abs(trained[0]), "both engines train alike");
+    }
 }
+
 
 int main(int argc, char** argv)
 {
@@ -828,6 +951,11 @@ int main(int argc, char** argv)
     const std::string scratch = argc > 2 ? argv[2] : ".";
     try
     {
+        // The checks that compare the worker with the computation of this program take the engine for every
+        // processor, as its library is built; engines_agree() compares the engine for AVX2 with it.
+        test_support::worker_engine() = "cpu";
+        engines(program, scratch);
+        engines_agree(program);
         one_worker(program);
         tokenizer_of_a_session(program);
         session(program);

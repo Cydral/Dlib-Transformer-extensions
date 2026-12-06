@@ -59,6 +59,22 @@ namespace window_host
               installed component, which the folder of its service gives: such a process loads nothing more.
     !*/
     bool elevated_outside();
+    /*!
+        ensures
+            - Starts the program of the folder of the service with --accelerator value through the prompt of
+              elevation of Windows, which owner owns, and waits for its end, three minutes at most: the engine of the
+              worker is a setting of the computer, which an elevated administrator changes (D16). Returns the code it
+              ended with, 0 once the service took the choice, or -1 when the prompt was declined, the component is not
+              installed or the program did not end.
+    !*/
+    int change_accelerator(const std::string& value, HWND owner);
+    /*!
+        ensures
+            - The elevated program asks the service for the accelerator value ("auto", "cpu" or "cpu-avx2") and
+              returns 0 once the service took it, 1 when the service refused it or did not answer, 2 when this process
+              is not elevated or value is no choice of the menu.
+    !*/
+    int set_accelerator(const std::wstring& value);
 }
 }
 }

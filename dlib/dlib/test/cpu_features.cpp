@@ -71,6 +71,9 @@ namespace
             impl_cpu_features::disable(g, "avx;unknown");
             DLIB_TEST(!g.avx && !g.fma && !g.f16c && !g.avx2 && !g.avx512f);
             DLIB_TEST(g.sse2 == f.sse2 && g.bmi2 == f.bmi2);
+            g = f;
+            impl_cpu_features::disable(g, "lzcnt movbe");
+            DLIB_TEST(!g.lzcnt && !g.movbe && g.avx2 == f.avx2 && g.popcnt == f.popcnt);
 
             const std::string text = describe(f);
             DLIB_TEST(text.find(": ") != std::string::npos);

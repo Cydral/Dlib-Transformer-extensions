@@ -24,9 +24,11 @@ namespace dlib
         /*!
             ensures
                 - returns true when the functions of this file compute: the processor has AVX2,
-                  FMA and F16C, the system saves their registers, the build compiled the
-                  kernels (avx2_kernels.h), and DLIB_DISABLE_CPU_FEATURES names none of these
-                  instructions (simd/cpu_features.h).  The answer never changes during a run.
+                  FMA and F16C, with POPCNT, BMI1, BMI2, LZCNT and MOVBE that Visual Studio or
+                  clang-cl may emit beside them with /arch:AVX2, the system saves their registers,
+                  the build compiled the kernels (avx2_kernels.h), and DLIB_DISABLE_CPU_FEATURES
+                  names none of these instructions (simd/cpu_features.h).  The answer never
+                  changes during a run.
         !*/
 
     // -----------------------------------------------------------------------------------
@@ -118,6 +120,52 @@ namespace dlib
                   among the threads of dlib (parallel_for).  The sums run in another order
                   than those of cpu::gguf_matvec(), whose results they follow within the
                   rounding of single precision.
+        !*/
+
+    // -----------------------------------------------------------------------------------
+
+        bool gemm (
+            float beta,
+            float* dest,
+            long dest_rows,
+            long dest_cols,
+            size_t dest_step,
+            float alpha,
+            const float* lhs,
+            long lhs_rows,
+            long lhs_cols,
+            size_t lhs_step,
+            bool trans_lhs,
+            const float* rhs,
+            long rhs_rows,
+            long rhs_cols,
+            size_t rhs_step,
+            bool trans_rhs,
+            long planes
+        );
+        /*!
+            requires
+                - planes >= 1
+                - lhs holds planes matrices of lhs_rows rows and lhs_cols columns, each stored
+                  by rows, the plane t starting at lhs + t*lhs_step: a step of 0 gives every
+                  plane the same matrix.  The same holds for rhs and dest.
+            ensures
+                - returns false and leaves dest alone when is_available() is false, when the
+                  dimensions make no product (with L == trans_lhs ? trans(plane of lhs) : plane
+                  of lhs and R the same for rhs: L.nc() == R.nr() and a plane of dest of
+                  L.nr() rows and R.nc() columns), or when the values of dest overlap those of
+                  lhs or rhs, or one another (a step of dest other than 0 below a plane).
+                - Otherwise performs, for t = 0 to planes-1,
+                      plane t of dest = alpha*L(t)*R(t) + beta*(plane t of dest)
+                  with kernels::gemm(), as tt::gemm() does, and returns true.  The planes, or
+                  the rows or the columns of a large product, are shared among the threads of
+                  dlib (parallel_for); a dest that every plane shares takes them one after the
+                  other, in this order.  The sums run in another order than those of the
+                  matrix product of dlib, whose results they follow within the rounding of
+                  single precision.
+                - tt::gemm() calls this function when the build defines DLIB_AVX2_GEMM: the
+                  products of a program then depend on the processor, which a program that
+                  compares its results with those of another computer may not want.
         !*/
 
     // -----------------------------------------------------------------------------------

@@ -646,6 +646,23 @@ namespace window_model
             q["settings"] = settings;
             return one(q);
         }
+        if (action == "resources_defaults")
+        {
+            /*
+                The rules the service draws from this computer (host_defaults()) over the settings it holds now: the
+                other rules, the schedule among them, keep their values.
+            */
+            const json& defaults = status["resource_defaults"];
+            if (!status["resources"].is_object() || !defaults.is_object())
+                return refused("no_service");
+            json settings = status["resources"];
+            for (const char* name : {"cpu_cap_percent", "memory_floor", "cpu_max_celsius", "gpu_cap_percent"})
+                if (defaults.contains(name))
+                    settings[name] = defaults[name];
+            q["type"] = "resources";
+            q["settings"] = settings;
+            return one(q);
+        }
         if (action == "apply_update" || action == "download_update")
         {
             // The version the state of the updates names: the one staged, or the one the feed announces over a

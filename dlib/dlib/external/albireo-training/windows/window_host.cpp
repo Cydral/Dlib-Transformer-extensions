@@ -2530,6 +2530,49 @@ namespace window_host
         return installed.empty() || !same_path(installed, widen(executable_path()));
     }
 
+    int change_accelerator(const std::string& value, HWND owner)
+    {
+        const std::wstring exe = installed_program();
+        if (exe.empty())
+            return -1;
+        const std::wstring params = L"--accelerator " + widen(value);
+        // The prompt of the elevation is work of the shell, which asks for COM in a single-threaded apartment.
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        SHELLEXECUTEINFOW info = {};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        // The prompt of the elevation belongs to the window of the icon, which the menu just brought to the front.
+        info.hwnd = owner;
+        info.lpVerb = L"runas";
+        info.lpFile = exe.c_str();
+        info.lpParameters = params.c_str();
+        info.nShow = SW_HIDE;
+        int code = -1;
+        if (ShellExecuteExW(&info) && info.hProcess)
+        {
+            DWORD ended = 1;
+            if (WaitForSingleObject(info.hProcess, 3 * 60 * 1000) == WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(info.hProcess, &ended))
+                code = static_cast<int>(ended);
+            CloseHandle(info.hProcess);
+        }
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        return code;
+    }
+
+    int set_accelerator(const std::wstring& value)
+    {
+        if (!elevated() || (value != L"auto" && value != L"cpu" && value != L"cpu-avx2"))
+            return 2;
+        json q = json::object(), answer;
+        q["type"] = "accelerator";
+        q["value"] = narrow(value);
+        if (!win::ask_service(q, answer))
+            return 1;
+        return answer["ok"].as_bool(false) ? 0 : 1;
+    }
+
     int run(HINSTANCE instance, const std::wstring& arguments)
     {
         std::string page = "overview";

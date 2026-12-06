@@ -40,6 +40,37 @@ namespace training
         }
     }
 
+    json host_profile::to_json() const
+    {
+        json j = json::object();
+        j["logical_processors"] = static_cast<long long>(logical_processors);
+        j["memory_gib"] = memory_gib;
+        j["battery"] = battery;
+        j["card_memory_gib"] = card_memory_gib;
+        j["volume_gib"] = volume_gib;
+        return j;
+    }
+
+    resource_settings host_defaults(const host_profile& h)
+    {
+        resource_settings s;
+        if (h.logical_processors >= 1)
+        {
+            const int kept = 100 * (h.logical_processors - 2) / h.logical_processors;
+            s.cpu_cap_percent = std::max(25, std::min(60, kept));
+        }
+        if (h.battery)
+        {
+            s.cpu_cap_percent = std::max(25, s.cpu_cap_percent - 10);
+            s.cpu_max_celsius = 85;
+        }
+        if (h.memory_gib > 0)
+            s.memory_floor = h.memory_gib < 12 ? 0.30 : h.memory_gib < 24 ? 0.20 : 0.15;
+        if (h.card_memory_gib >= 0)
+            s.gpu_cap_percent = h.card_memory_gib >= 1 ? 70 : 50;
+        return s;
+    }
+
     resource_settings resource_settings::from_json(const json& value)
     {
         resource_settings s;

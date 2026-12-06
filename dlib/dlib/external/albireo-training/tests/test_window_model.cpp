@@ -1220,6 +1220,98 @@ namespace
             "a rule shows as a whole number of its row in French too, and a row left as shown keeps it exactly");
     }
 
+    /*
+        The engine of the worker (D16): the menu Accelerator of the icon reads the choice of the settings, the engine in
+        use or the one of the next start, and why the engine for AVX2 cannot run, each value within its choices; the
+        workspace card names the engine and the hardware the defaults came from; the action that restores those
+        defaults sends the four rules drawn from the computer over the settings of the service.
+    */
+    void engines_and_defaults()
+    {
+        const long long now = 1800000000;
+        const language en = language::english, fr = language::french;
+        json s = service(true, true);
+        icon_view v = view_of_icon(s, json(), now, false);
+        check(v.accelerator.empty() && v.engine.empty() && v.avx2_problem.empty(),
+            "a service that gives no engines leaves the menu Accelerator without a choice");
+        s["accelerator"] = json::parse_or_null(R"({"setting": "auto", "engine": "cpu-avx2", "next": "cpu-avx2",
+            "engines": [{"variant": "cpu-avx2", "usable": true}, {"variant": "cpu", "usable": true}]})");
+        v = view_of_icon(s, json(), now, false);
+        check(v.accelerator == "auto" && v.engine == "cpu-avx2" && v.engine_running && v.avx2_problem.empty(),
+            "the automatic choice and the engine in use");
+        s["accelerator"]["engine"] = json();
+        s["accelerator"]["next"] = "cpu";
+        s["accelerator"]["setting"] = "cpu-avx2";
+        s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
+            "reason": "processor"}, {"variant": "cpu", "usable": true}])");
+        v = view_of_icon(s, json(), now, false);
+        check(v.accelerator == "cpu-avx2" && v.engine == "cpu" && !v.engine_running && v.avx2_problem == "processor",
+            "an engine for AVX2 asked on a processor without AVX2: the engine of the next start and the reason");
+        s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
+            "reason": "processor", "retry_seconds": 412}])");
+        check(view_of_icon(s, json(), now, false).avx2_problem == "retry",
+            "an engine set aside for a while is tried again, whatever the reason");
+        s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
+            "reason": "load", "retry_seconds": 0}])");
+        check(view_of_icon(s, json(), now, false).avx2_problem == "retry", "an engine tried again at once");
+        s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
+            "reason": "arguments"}])");
+        check(view_of_icon(s, json(), now, false).avx2_problem == "failed",
+            "any other reason is a set-aside until a restart or a change");
+        s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
+            "reason": "missing"}])");
+        check(view_of_icon(s, json(), now, false).avx2_problem == "missing", "an engine missing from the installation");
+        s["accelerator"]["setting"] = "gpu";
+        s["accelerator"]["next"] = "cuda";
+        v = view_of_icon(s, json(), now, false);
+        check(v.accelerator.empty() && v.engine.empty(), "a choice or an engine out of their lists is ignored");
+
+        s["accelerator"] = json::parse_or_null(R"({"setting": "cpu", "engine": "cpu", "engines": []})");
+        s["computer"] = json::parse_or_null(R"({"logical_processors": 8, "memory_gib": 15.6, "battery": true,
+            "card_memory_gib": 7.8, "volume_gib": 930})");
+        json st = state_json(s, view_choices(), fr);
+        bool engine_said = false, hardware_said = false;
+        for (const json& f : st["cards"]["card_workspace"]["facts"].elements())
+        {
+            engine_said = engine_said || (f["label"].as_string() == text("fact_engine", fr) && f["value"].as_string() ==
+                say("engine_chosen", fr, {{"{e}", text("accel_cpu", fr)}}));
+            hardware_said = hardware_said || (f["label"].as_string() == text("fact_hardware", fr) &&
+                f["value"].as_string() == say("computer_words", fr, {{"{p}", "8"}, {"{m}", "15,6 Gio"}}) +
+                say("computer_card", fr, {{"{g}", "7,8 Gio"}}) + text("computer_battery", fr));
+        }
+        check(engine_said && hardware_said, "the workspace card names the engine chosen and the hardware of the "
+            "computer");
+        st = state_json(s, view_choices(), en);
+        bool summary_hardware = false;
+        for (const json& f : st["cards"]["card_workspace_summary"]["facts"].elements())
+            summary_hardware = summary_hardware || f["label"].as_string() == text("fact_hardware", en);
+        check(!summary_hardware, "the summary of the workspace leaves the hardware out");
+
+        // The engine for every processor in place of the engine for AVX2 chosen, which cannot run here.
+        s["accelerator"] = json::parse_or_null(R"({"setting": "cpu-avx2", "engine": "cpu", "engines": []})");
+        st = state_json(s, view_choices(), en);
+        bool fallback_said = false;
+        for (const json& f : st["cards"]["card_workspace"]["facts"].elements())
+            fallback_said = fallback_said || f["value"].as_string() == say("engine_fallback", en,
+                {{"{e}", text("accel_cpu", en)}});
+        check(fallback_said, "an engine that replaces the one chosen is not named as chosen");
+
+        form f;
+        action_requests a = requests_of("resources_defaults", f, s);
+        check(a.requests.size() == 0 && a.refusal == "no_service", "no defaults from the service, nothing to restore");
+        s["resource_defaults"] = json::parse_or_null(R"({"cpu_cap_percent": 50, "memory_floor": 0.3,
+            "cpu_max_celsius": 85, "gpu_cap_percent": 50, "idle_minutes": 5, "schedule": []})");
+        s["resources"] = json::parse_or_null(R"({"cpu_cap_percent": 80, "memory_floor": 0.1, "cpu_max_celsius": 95,
+            "gpu_cap_percent": 90, "idle_minutes": 12, "schedule": [{"weekdays": 31, "begin": 480, "end": 1080}]})");
+        a = requests_of("resources_defaults", f, s);
+        const json& sent = a.requests.size() == 1 ? a.requests.elements()[0] : json();
+        const json& r = sent["settings"];
+        check(sent["type"].as_string() == "resources" && r["cpu_cap_percent"].as_int(0) == 50 &&
+            r["memory_floor"].as_double(0) == 0.3 && r["cpu_max_celsius"].as_double(0) == 85 &&
+            r["gpu_cap_percent"].as_int(0) == 50 && r["idle_minutes"].as_double(0) == 12 && r["schedule"].size() == 1,
+            "the rules drawn from this computer go back to the service over the others, the schedule kept");
+    }
+
     // The computers waiting in several schemas, and those that the master accepted alone.
     void waiting_in_the_pool()
     {
@@ -1285,6 +1377,7 @@ int main()
         layout_of_the_view();
         state_of_the_view();
         rules_of_the_activity();
+        engines_and_defaults();
         waiting_in_the_pool();
         sentences_of_the_window();
     }

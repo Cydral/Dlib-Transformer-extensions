@@ -489,6 +489,49 @@ namespace
         check(db.budget == 100ull << 30 && db.reserve == 150ull << 30, "budget of 10 % and reserve of 15 %");
         const disk_budget small = automatic_disk_budget(100ull << 30, 40ull << 30, 5ull << 30);
         check(small.budget == 5ull << 30 && small.reserve == 20ull << 30, "budget capped, reserve of 20 GiB at least");
+        // The settings of the activity drawn from a computer (D16).
+        host_profile desktop;
+        desktop.logical_processors = 16;
+        desktop.memory_gib = 31.8;
+        desktop.card_memory_gib = 7.9;
+        const resource_settings big = host_defaults(desktop);
+        check(big.cpu_cap_percent == 60 && std::fabs(big.memory_floor - 0.15) < 1e-12 && big.gpu_cap_percent == 70 &&
+            big.cpu_max_celsius == 90 && big.work_minutes == resource_settings().work_minutes,
+            "a computer of 16 processors, 32 GiB and a card of its own keeps the defaults of the specification, its "
+            "memory floor at 15 %");
+        host_profile laptop;
+        laptop.logical_processors = 4;
+        laptop.memory_gib = 7.7;
+        laptop.battery = true;
+        laptop.card_memory_gib = 0.1;
+        const resource_settings small_one = host_defaults(laptop);
+        check(small_one.cpu_cap_percent == 40 && std::fabs(small_one.memory_floor - 0.30) < 1e-12 &&
+            small_one.gpu_cap_percent == 50 && small_one.cpu_max_celsius == 85,
+            "a laptop of 4 processors and 8 GiB, its card sharing its memory: a cap of 40 %, a floor of 30 %, the "
+            "card at 50 % and the processor at 85 degrees at most");
+        host_profile two;
+        two.logical_processors = 2;
+        two.memory_gib = 16;
+        const resource_settings tiny = host_defaults(two);
+        check(tiny.cpu_cap_percent == 25 && std::fabs(tiny.memory_floor - 0.20) < 1e-12 &&
+            tiny.gpu_cap_percent == resource_settings().gpu_cap_percent,
+            "two processors keep a cap of 25 %, and a card unknown its default");
+        two.battery = true;
+        check(host_defaults(two).cpu_cap_percent == 25, "a laptop of two processors keeps 25 % at least");
+        check(host_defaults(host_profile()).to_json().dump() == resource_settings().to_json().dump(),
+            "a computer of which nothing is known keeps the defaults of the specification");
+        bool taken = true;
+        for (int n = 1; n <= 64; ++n)
+        {
+            host_profile any;
+            any.logical_processors = n;
+            any.battery = n % 2 == 0;
+            any.memory_gib = n;
+            any.card_memory_gib = n % 3;
+            const json j = host_defaults(any).to_json();
+            taken = taken && resource_settings::from_json(j).to_json().dump() == j.dump();
+        }
+        check(taken, "the defaults of 1 to 64 processors are settings the service takes");
         const resource_settings back = resource_settings::from_json(night.to_json());
         check(back.to_json().dump() == night.to_json().dump(), "the settings go through JSON");
         json extra = night.to_json();

@@ -52,6 +52,8 @@ namespace dlib
         bool fma = false;       // FMA3, the fused multiply-add of 256-bit vectors
         bool bmi1 = false;
         bool bmi2 = false;
+        bool lzcnt = false;     // LZCNT (ABM), which Visual Studio may emit with /arch:AVX2, as BMI1 and BMI2
+        bool movbe = false;     // MOVBE, which clang-cl may emit with /arch:AVX2
         bool avx2 = false;
         bool avx512f = false;
         bool avx512dq = false;
@@ -93,7 +95,7 @@ namespace dlib
         ensures
             - returns a line naming the processor and the extensions found, such as
               "Intel(R) Core(TM) i7-1165G7 @ 2.80GHz (GenuineIntel): SSE2 SSE3 SSSE3
-              SSE4.1 SSE4.2 POPCNT AVX F16C FMA BMI1 BMI2 AVX2 AVX-512F ... AVX-512 VNNI".
+              SSE4.1 SSE4.2 POPCNT AVX F16C FMA BMI1 BMI2 LZCNT MOVBE AVX2 AVX-512F ... AVX-512 VNNI".
     !*/
 
 // ----------------------------------------------------------------------------------------

@@ -43,6 +43,8 @@ namespace dlib
         bool fma = false;
         bool bmi1 = false;
         bool bmi2 = false;
+        bool lzcnt = false;
+        bool movbe = false;
         bool avx2 = false;
         bool avx512f = false;
         bool avx512dq = false;
@@ -131,6 +133,8 @@ namespace dlib
                 else if (name == "fma") f.fma = false;
                 else if (name == "bmi1") f.bmi1 = false;
                 else if (name == "bmi2") f.bmi2 = false;
+                else if (name == "lzcnt") f.lzcnt = false;
+                else if (name == "movbe") f.movbe = false;
                 else if (name == "avx") {
                     f.avx = f.f16c = f.fma = f.avx2 = f.avx_vnni = false;
                     clear_avx512(f);
@@ -168,7 +172,12 @@ namespace dlib
             f.vendor = vendor;
 
             cpuid(0x80000000u, 0, r);
-            if (r[0] >= 0x80000004u) {
+            const unsigned max_extended = r[0];
+            if (max_extended >= 0x80000001u) {
+                cpuid(0x80000001u, 0, r);
+                f.lzcnt = bit(r[2], 5);
+            }
+            if (max_extended >= 0x80000004u) {
                 char brand[49];
                 for (unsigned i = 0; i < 3; ++i) {
                     cpuid(0x80000002u + i, 0, r);
@@ -190,6 +199,7 @@ namespace dlib
             f.sse41 = bit(ecx1, 19);
             f.sse42 = bit(ecx1, 20);
             f.popcnt = bit(ecx1, 23);
+            f.movbe = bit(ecx1, 22);
             // The vector extensions count only when the system saves their registers.
             const uint64_t saved = bit(ecx1, 27) ? xcr0() : 0;
             const bool ymm = (saved & 0x6) == 0x6;
@@ -246,8 +256,8 @@ namespace dlib
         const struct { bool on; const char* name; } list[] = {
             { f.sse2, "SSE2" }, { f.sse3, "SSE3" }, { f.ssse3, "SSSE3" }, { f.sse41, "SSE4.1" },
             { f.sse42, "SSE4.2" }, { f.popcnt, "POPCNT" }, { f.avx, "AVX" }, { f.f16c, "F16C" },
-            { f.fma, "FMA" }, { f.bmi1, "BMI1" }, { f.bmi2, "BMI2" }, { f.avx2, "AVX2" },
-            { f.avx512f, "AVX-512F" }, { f.avx512dq, "AVX-512DQ" }, { f.avx512cd, "AVX-512CD" },
+            { f.fma, "FMA" }, { f.bmi1, "BMI1" }, { f.bmi2, "BMI2" }, { f.lzcnt, "LZCNT" }, { f.movbe, "MOVBE" },
+            { f.avx2, "AVX2" }, { f.avx512f, "AVX-512F" }, { f.avx512dq, "AVX-512DQ" }, { f.avx512cd, "AVX-512CD" },
             { f.avx512bw, "AVX-512BW" }, { f.avx512vl, "AVX-512VL" }, { f.avx512_vnni, "AVX-512 VNNI" },
             { f.avx512_bf16, "AVX-512 BF16" }, { f.avx512_fp16, "AVX-512 FP16" }, { f.avx_vnni, "AVX-VNNI" },
             { f.neon, "NEON" }

@@ -260,6 +260,10 @@ namespace dlib { namespace tt
                 Note that the PLANE_WISE mode is particularly useful for operations like attention
                 mechanisms in neural networks, where you want to perform matrix multiplications
                 on 2D planes of 4D tensors while preserving the sample and channel dimensions.
+            - On the processor, a build that defines DLIB_AVX2_GEMM computes both modes with
+              avx2::gemm() (avx2_dlib.h) when the processor runs it (avx2::is_available()):
+              the sums then run in another order, and the results differ by the rounding of
+              single precision from those of a processor that does not.
     !*/
 
 // ----------------------------------------------------------------------------------------

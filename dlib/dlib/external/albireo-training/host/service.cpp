@@ -18,7 +18,8 @@
                                           ("update_check", once a minute at most whoever asks);
                                           an elevated
                                           administrator changes the settings ("enable",
-                                          "resources", "relay", "policy"), runs the checks
+                                          "resources", "relay", "policy", "accelerator", the
+                                          engine of the worker), runs the checks
                                           ("selftest"), installs the update staged
                                           ("update_apply"), leads the roles ("master_create",
                                           "master_accept", "master_decline", "master_exclude",
@@ -39,7 +40,9 @@
     The roles live in training_host (core/training_host.h): the session of the master and the
     subscription of the student, kept across restarts by their checkpoints, their secrets sealed by
     DPAPI for LocalSystem in the folder state. The worker computes the model of the student, and
-    starts only while a subscription runs; the collector of the console session takes the inventory
+    starts only while a subscription runs, with the engine of the accelerator of the settings or, for
+    the automatic one, the most capable engine that the processor runs (choose_engine()); the
+    collector of the console session takes the inventory
     of the documents of its account for the corpus of the subscription, every hour at most while the
     computer computes, or at once when the window asks for it or a student joins, while the computer
     computes or the presence of the user alone holds the computation back, pseudonymized by Pseudalis
@@ -105,6 +108,7 @@ int main()
 #include <string>
 #include <thread>
 #include <vector>
+#include <dlib/simd/cpu_features.h>
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/log.h"
 #include "../../albireo/common/platform.h"
@@ -116,6 +120,7 @@ int main()
 #include "../core/collector.h"
 #include "../core/compute.h"
 #include "../core/distillation.h"
+#include "../core/engine_loader.h"
 #include "../core/grant.h"
 #include "../core/journal.h"
 #include "../core/model.h"
@@ -169,6 +174,12 @@ namespace
         double at = -1;
     };
 
+    // The choices of the menu Accelerator of the icon: the engine of the worker, "auto" for the most capable one.
+    bool accelerator_choice(const std::string& value)
+    {
+        return value == "auto" || value == "cpu" || value == "cpu-avx2";
+    }
+
     struct settings_file
     {
         bool enabled = false;
@@ -176,10 +187,13 @@ namespace
         std::string workspace;
         relay_settings relay;   // the address of the relay and the grant of its operator for a master
         local_policy policy;    // the documents the subscriptions may use
+        std::string accelerator = "auto";   // the engine of the worker (accelerator_choice())
 
-        static settings_file load(const std::string& path)
+        // The settings of the file at path, the activity of a file without one taking defaults (host_defaults()).
+        static settings_file load(const std::string& path, const resource_settings& defaults)
         {
             settings_file s;
+            s.resources = defaults;
             std::string text;
             // Settings that SYSTEM or the administrators did not write are not those of this computer.
             if (!file_exists(path)) return s;
@@ -197,11 +211,17 @@ namespace
                 s.workspace = j["workspace"].as_string();
                 if (j.contains("relay")) s.relay = relay_settings::from_json(j["relay"]);
                 if (j.contains("policy")) s.policy = local_policy::from_json(j["policy"]);
+                // An accelerator out of the choices leaves the automatic one, and the rest of the settings in place.
+                if (j.contains("accelerator") && accelerator_choice(j["accelerator"].as_string()))
+                    s.accelerator = j["accelerator"].as_string();
+                else if (j.contains("accelerator"))
+                    log_error("settings: an accelerator out of auto, cpu and cpu-avx2; the automatic one applies");
             }
             catch (const std::exception& e)
             {
                 log_error("settings: " + std::string(e.what()) + "; the defaults apply");
                 s = settings_file();
+                s.resources = defaults;
             }
             return s;
         }
@@ -214,6 +234,7 @@ namespace
             j["workspace"] = workspace;
             j["relay"] = relay.to_json();
             j["policy"] = policy.to_json();
+            j["accelerator"] = accelerator;
             return write_file_restricted(path, j.dump());
         }
     };
@@ -455,8 +476,12 @@ namespace
         training_service() : folder_(data_folder())
         {
             secure_ = claim_owned_folder(folder_, false, secure_error_) && secure_folder(folder_, secure_error_, true);
+            // The activity of a computer whose settings hold none takes its values from the computer (D16).
+            profile_ = win::read_host_profile(widen(folder_));
+            defaults_ = host_defaults(profile_);
+            settings_.resources = defaults_;
             if (secure_)
-                settings_ = settings_file::load(join_path(folder_, "settings.json"));
+                settings_ = settings_file::load(join_path(folder_, "settings.json"), defaults_);
             relay_status_ = relay_status(settings_.relay);
             // The requests of the student reach the worker of the moment through its pipe, whose writers
             // take turns.
@@ -539,6 +564,8 @@ namespace
         std::string folder_;
         bool secure_ = false;
         std::string secure_error_;
+        host_profile profile_;                  // what the defaults of the activity take from this computer
+        resource_settings defaults_;            // those defaults (host_defaults())
         std::atomic<double> session_event_at_{-100};
         std::atomic<int> connections_{0};
         std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
@@ -560,6 +587,31 @@ namespace
         double worker_intensity_ = -1;             // the intensity the worker received last
         int applied_cap_ = -1;
         bool cap_ok_ = false;
+        std::string start_problem_;                // the loop alone: why the last start of the worker failed
+        /*
+            The engines of the worker (core/engine_loader.h, D16): the one the accelerator of the settings asks, the
+            most capable one the processor runs for "auto", the one a worker was started with and the one it
+            reported. An engine the worker could not load, or with which it ended before its report, is set aside,
+            the next one taking its place: for ten minutes when the cause may pass (the library could not be mapped
+            or loaded, the memory lacked, the worker ended at its start, the file went), until the service starts
+            again or the accelerator changes otherwise (a processor without its instructions, another build or
+            interface). After its report the worker computed the data of the sessions, which may have taken it over:
+            an instruction the processor refused then sets the engine for AVX2 aside for ten minutes, and the engine
+            "cpu", whose SSE2 every x64 processor runs, never. With the engine "cpu" set aside as well, no worker
+            starts. choose_engine(), engines_status(), set_engine_aside() and engine_set_aside() run under m_.
+        */
+        std::string choose_engine();
+        json engines_status();
+        void set_engine_aside(const std::string& variant, const std::string& why, bool for_a_while);
+        bool engine_set_aside(const std::string& variant);
+        std::string engine_started_;               // m_
+        std::string engine_in_use_;                // m_, empty until the worker of the moment reported its engine
+        // m_: each engine set aside, why, and until when (seconds of now()), below 0 until a restart or a change
+        std::map<std::string, std::pair<std::string, double>> engine_refused_;
+        std::atomic<bool> engine_reported_{false};
+        std::atomic<bool> engine_change_{false};   // the accelerator changed since the loop read it
+        // The worker reported a refusal, or a second engine: the loop ends it at once.
+        std::atomic<bool> worker_out_of_protocol_{false};
         // What the prober of Albireo found, outside the loop of 500 ms.
         bool albireo_present_ = false;
         double albireo_idle_ = -1;
@@ -2202,6 +2254,38 @@ namespace
             const std::string type = m["type"].as_string();
             if (type == "done" || type == "failed")
                 client_->deliver(m, std::move(data));
+            else if (type == "engine")
+            {
+                /*
+                    The engine the worker loaded, or why it loaded none, once: an engine it names that is not the one
+                    it was started with, or a reason out of those it gives, counts as a refusal of the interface, and
+                    a refusal or a second report ends the reading, the loop ending the worker. The log takes the codes
+                    alone, never the words of a process the service does not trust.
+                */
+                static const std::set<std::string> reasons = {"variant", "processor", "missing", "build", "load",
+                    "interface", "arguments", "memory"};
+                // The causes that may pass: a library that could not be mapped or loaded, a memory that lacked, a
+                // file that went.
+                static const std::set<std::string> passing = {"load", "memory", "missing"};
+                if (engine_reported_.exchange(true))
+                {
+                    worker_out_of_protocol_ = true;
+                    break;
+                }
+                const std::string variant = m["variant"].as_string(), refused = m["error"].as_string();
+                std::lock_guard<std::mutex> lock(m_);
+                if (!variant.empty() && refused.empty() && variant == engine_started_)
+                {
+                    engine_in_use_ = variant;
+                    log_info("worker: computes with the engine " + variant);
+                    continue;
+                }
+                const std::string why = reasons.count(refused) ? refused : "interface";
+                set_engine_aside(engine_started_, why, passing.count(why) != 0);
+                log_error("worker: the engine " + engine_started_ + " did not load (" + why + ") and is set aside");
+                worker_out_of_protocol_ = true;
+                break;
+            }
         }
         client_->abandon("the worker ended");
     }
@@ -2227,10 +2311,24 @@ namespace
             error = "the desktop of the worker is missing";
             return false;
         }
+        std::string variant;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            variant = choose_engine();
+            engine_started_ = variant;
+            engine_in_use_.clear();
+        }
+        if (variant.empty())
+        {
+            error = "no engine of the worker runs on this computer";
+            return false;
+        }
         HANDLE token = win::worker_token(error);
         if (!token) return false;
-        const bool ok = win::start_confined(token, widen(program("albireo-training-worker.exe")), L"",
-            desktop_->name(), *job_, worker_, error);
+        engine_reported_ = false;
+        worker_out_of_protocol_ = false;
+        const bool ok = win::start_confined(token, widen(program("albireo-training-worker.exe")),
+            L"--engine " + widen(variant), desktop_->name(), *job_, worker_, error);
         CloseHandle(token);
         if (!ok) return false;
         {
@@ -2244,8 +2342,74 @@ namespace
         std::shared_ptr<channel> ch = worker_channel_;
         worker_reader_ = std::thread([this, ch] { read_worker(ch.get()); });
         worker_paused_ = true;
-        log_info("worker: started, process " + std::to_string(worker_.pid));
+        log_info("worker: started, process " + std::to_string(worker_.pid) + ", engine " + variant);
         return true;
+    }
+
+    void training_service::set_engine_aside(const std::string& variant, const std::string& why, bool for_a_while)
+    {
+        engine_refused_[variant] = std::make_pair(why, for_a_while ? now() + 600 : -1.0);
+    }
+
+    bool training_service::engine_set_aside(const std::string& variant)
+    {
+        const auto at = engine_refused_.find(variant);
+        if (at == engine_refused_.end())
+            return false;
+        if (at->second.second >= 0 && now() >= at->second.second)
+        {
+            engine_refused_.erase(at);
+            return false;
+        }
+        return true;
+    }
+
+    std::string training_service::choose_engine()
+    {
+        // "auto" and "cpu-avx2" both come down to "cpu" when the engine for AVX2 cannot run.
+        std::vector<std::string> order = engine_variants();
+        if (settings_.accelerator == "cpu")
+            order.assign(1, "cpu");
+        for (const std::string& variant : order)
+            if (processor_runs(variant) && file_exists(program(engine_file_name(variant).c_str())) &&
+                    !engine_set_aside(variant))
+                return variant;
+        return std::string();
+    }
+
+    json training_service::engines_status()
+    {
+        json a = json::object();
+        a["setting"] = settings_.accelerator;
+        a["engine"] = engine_in_use_.empty() ? json() : json(engine_in_use_);
+        const std::string next = choose_engine();
+        a["next"] = next.empty() ? json() : json(next);
+        json list = json::array();
+        for (const std::string& variant : engine_variants())
+        {
+            json e = json::object();
+            e["variant"] = variant;
+            std::string why;
+            if (!processor_runs(variant))
+                why = "processor";
+            else if (!file_exists(program(engine_file_name(variant).c_str())))
+                why = "missing";
+            else if (engine_set_aside(variant))
+            {
+                const std::pair<std::string, double>& aside = engine_refused_.at(variant);
+                why = aside.first;
+                // An engine set aside for a while gives the seconds before it is tried again.
+                if (aside.second >= 0)
+                    e["retry_seconds"] = static_cast<long long>(std::ceil(std::max(0.0, aside.second - now())));
+            }
+            e["usable"] = why.empty();
+            if (!why.empty())
+                e["reason"] = why;
+            list.push_back(e);
+        }
+        a["engines"] = list;
+        a["processor"] = dlib::get_cpu_features().brand;
+        return a;
     }
 
     void training_service::stop_worker(bool now_too)
@@ -2273,6 +2437,10 @@ namespace
             }
             worker_.close();
             worker_stop_at_ = -1;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                engine_in_use_.clear();
+            }
             log_info("worker: ended (code " + std::to_string(code) + ")");
         }
     }
@@ -2290,8 +2458,50 @@ namespace
         // that has not reported for a minute although it reports every second.
         if (worker_.process && !worker_.alive())
         {
-            log_error("worker: ended by itself (code " + std::to_string(worker_.exit_code()) + ")");
+            const DWORD exit_code = worker_.exit_code();
+            log_error("worker: ended by itself (code " + std::to_string(exit_code) + ")");
+            // The reader reads every frame the worker wrote before it ended, its report among them, and ends.
             stop_worker(true);
+            /*
+                A worker that ended before its report ran the programs of the installation alone, since it reads
+                the requests after its report: its engine is set aside, until a restart or a change when the
+                processor refused an instruction of the engine for AVX2 (STATUS_ILLEGAL_INSTRUCTION), for ten
+                minutes otherwise. After its report the worker read the data of the sessions, which may have taken
+                it over and can end it so on purpose: a refused instruction then sets the engine for AVX2 aside for
+                ten minutes, and the end of a worker of the engine "cpu", whose SSE2 every x64 processor runs, counts
+                as a crash, the next worker starting with the same engine.
+            */
+            const bool reported = engine_reported_;
+            std::lock_guard<std::mutex> lock(m_);
+            const bool refused = exit_code == static_cast<DWORD>(0xC000001D) && engine_started_ == "cpu-avx2";
+            if (!reported || refused)
+            {
+                const std::string why = refused ? "processor" : "start";
+                const bool for_a_while = reported || !refused;
+                set_engine_aside(engine_started_, why, for_a_while);
+                log_error("worker: the engine " + engine_started_ + " is set aside (" + why + (for_a_while ?
+                    ", for ten minutes)" : ")"));
+            }
+        }
+        else if (worker_.process && worker_out_of_protocol_.exchange(false))
+        {
+            log_error("worker: reported no engine, or a second one, and is ended");
+            stop_worker(true);
+        }
+        // A worker whose engine is no longer the one the accelerator asks leaves its place.
+        if (engine_change_.exchange(false) && worker_.process && worker_stop_at_ < 0)
+        {
+            std::string next;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                next = choose_engine();
+            }
+            if (next != engine_started_)
+            {
+                log_info("worker: the accelerator asks the engine " + (next.empty() ? std::string("none") : next) +
+                    ", the worker of the engine " + engine_started_ + " ends");
+                stop_worker(false);
+            }
         }
         else if (worker_.process && worker_stop_at_ < 0 && now() - worker_heard_at_.load() > 60)
         {
@@ -2309,9 +2519,13 @@ namespace
             }
             if (!worker_.process && !start_worker(error))
             {
-                log_error("worker: " + error);
+                // The same reason is told once, at each start that fails, for a worker the loop tries every 500 ms.
+                if (error != start_problem_)
+                    log_error("worker: " + error);
+                start_problem_ = error;
                 return;
             }
+            start_problem_.clear();
             // The intensity goes with run, again when it moves by a twentieth.
             if (worker_channel_ && (worker_paused_ || std::abs(d.intensity - worker_intensity_) >= 0.05))
             {
@@ -4213,6 +4427,16 @@ namespace
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         log_file::instance().open(join_path(folder_, "service.log"));
         log_info(std::string("Albireo-Training ") + ALBIREO_TRAINING_VERSION + " starts");
+        {
+            // What the defaults of the activity took from this computer, and the engines its processor runs.
+            char line[256];
+            std::snprintf(line, sizeof(line), "computer: %d logical processors, %.1f GiB of memory, %s, card of "
+                "%.1f GiB of its own, volume of %.0f GiB; processor %s", profile_.logical_processors,
+                profile_.memory_gib, profile_.battery ? "battery" : "no battery", profile_.card_memory_gib,
+                profile_.volume_gib, processor_runs("cpu-avx2") ? "that runs the engine cpu-avx2" :
+                "without the instructions of the engine cpu-avx2");
+            log_info(line);
+        }
         // A merged model an export left when the service ended meanwhile.
         remove_file(export_staging_file());
         remove_file(export_staging_file() + ".part");
@@ -4528,6 +4752,9 @@ namespace
                 s["albireo_models"] = albireo_models_;
                 s["relay"] = relay_status_;
                 s["policy"] = settings_.policy.to_json();
+                s["accelerator"] = engines_status();
+                s["computer"] = profile_.to_json();
+                s["resource_defaults"] = defaults_.to_json();
                 status_ = s;
             }
             WaitForSingleObject(stop_event, 500);
@@ -4853,6 +5080,20 @@ namespace
             settings_changed_ = true;
             reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
         }
+        else if (type == "accelerator")
+        {
+            // The engine of the worker (D16): a worker computing with another engine leaves its place at once, and the
+            // engines left during this run of the service are tried again.
+            strict_object o(request, "request", 2);
+            o.choice("type", {"accelerator"});
+            const std::string value = o.choice("value", {"auto", "cpu", "cpu-avx2"});
+            o.done();
+            std::lock_guard<std::mutex> lock(m_);
+            settings_.accelerator = value;
+            engine_refused_.clear();
+            engine_change_ = true;
+            reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+        }
         else if (type == "resources")
         {
             strict_object o(request, "request", 4);
@@ -5025,16 +5266,26 @@ namespace
         report["workspace_prepared"] = prepare_workspace(workspace, parent_path(workspace) == folder_, error);
         if (!error.empty()) report["workspace_error"] = error;
 
-        // The worker: it writes in the workspace, nowhere else, and connects nowhere.
+        // The worker: it loads the engine the service would start it with, writes in the workspace, nowhere else, and
+        // connects nowhere.
         {
             win::job j;
             win::worker_desktop desktop;
             json w = json::object();
             error.clear();
-            HANDLE token = win::worker_token(error);
+            std::string variant;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                variant = choose_engine();
+            }
+            w["engine_asked"] = variant;
+            HANDLE token = variant.empty() ? nullptr : win::worker_token(error);
+            if (variant.empty())
+                error = "no engine of the worker runs on this computer";
             win::confined_process p;
             if (token && j.limit(1ull << 30, 1, error) &&
-                win::start_confined(token, widen(worker_path), L"", desktop.name(), j, p, error))
+                win::start_confined(token, widen(worker_path), L"--engine " + widen(variant), desktop.name(), j, p,
+                    error))
             {
                 channel ch = handle_channel(p.from_child, p.to_child, data_frame_bytes);
                 // A process that dies at its start is seen here, its code with it.
@@ -5057,6 +5308,8 @@ namespace
                 for (int k = 0; k < 20 && ch.receive(frame); ++k)
                 {
                     const json m = json::parse_or_null(frame);
+                    if (m["type"].as_string() == "engine")
+                        w["engine"] = m;
                     if (m["type"].as_string() == "probe")
                     {
                         w["probe"] = m;

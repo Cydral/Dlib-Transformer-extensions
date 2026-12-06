@@ -49,6 +49,18 @@ namespace window_model
         // With "metered", the version the feed announces, which the menu offers an administrator to download at
         // once over that connection.
         std::string download;
+        /*
+            The menu Accelerator (D16): the choice of the settings, "auto", "cpu" or "cpu-avx2", empty while the
+            service gives none, which leaves the menu grayed; the engine the worker computes with ("cpu" or
+            "cpu-avx2"), or else the one it would start with, engine_running telling which, empty when no engine runs
+            on the computer; and why the engine for AVX2 cannot run, empty when it can: "processor" (the processor
+            lacks its instructions), "missing" (not installed), "retry" (set aside for a while, tried again within
+            ten minutes) or "failed" (set aside for another reason until a restart or another choice).
+        */
+        std::string accelerator;
+        std::string engine;
+        bool engine_running = false;
+        std::string avx2_problem;
     };
 
     /*!
@@ -67,6 +79,8 @@ namespace window_model
               session, the frame at rest and the busy frame in turn ("computing", "tip_master"); otherwise the
               frame at rest ("tip_waiting"). An update ready to install marks the frame at rest, and the frame off
               of the component off.
+            - The accelerator comes from status["accelerator"] (engines_status() of the service), each value out of
+              its choices ignored, as if absent.
             - A version, a step or a time out of their form is ignored, as if absent.
     !*/
     icon_view view_of_icon(const json& status, const json& progress, long long now, bool installer_runs);

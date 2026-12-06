@@ -1,8 +1,9 @@
 # Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
-# The payload of the installer: a ZIP of the four programs of the component, of the loader of WebView2 that the window
-# of the component loads beside them, and of the page of that window (web/). Every file the programs load at their
+# The payload of the installer: a ZIP of the four programs of the component, of the two engines that the worker loads
+# beside them, of the loader of WebView2 that the window of the component loads beside them, and of the page of that
+# window (web/). Every file the programs load at their
 # start travels with them, so that the installed folder runs on a computer that holds nothing else of the component,
 # the runtime of WebView2 that Windows carries aside. The licenses of the component and of the libraries its programs
 # hold go with them under licenses/, as their terms ask: Mbed TLS (Apache 2.0), cpp-httplib (MIT) and the SDK of
@@ -26,7 +27,7 @@ foreach (v BIN PAYLOAD SOURCE DLIB WEBVIEW2 WEBVIEW2_LOADER_SHA256)
 endforeach()
 
 set(members albireo-training-service.exe albireo-training-collector.exe albireo-training-worker.exe
-   albireo-training.exe WebView2Loader.dll)
+   albireo-training-engine-cpu.dll albireo-training-engine-cpu-avx2.dll albireo-training.exe WebView2Loader.dll)
 foreach (program ${members})
    if (NOT EXISTS "${BIN}/${program}")
       message(FATAL_ERROR "the payload needs ${BIN}/${program}")

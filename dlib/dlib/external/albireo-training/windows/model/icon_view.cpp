@@ -89,6 +89,34 @@ namespace window_model
             return view;
         }
 
+        // The menu Accelerator, each value within its choices.
+        const json& accelerator = status["accelerator"];
+        const std::string setting = accelerator["setting"].as_string();
+        if (setting == "auto" || setting == "cpu" || setting == "cpu-avx2")
+            view.accelerator = setting;
+        const auto engine_of = [](const json& v) {
+            const std::string e = v.as_string();
+            return e == "cpu" || e == "cpu-avx2" ? e : std::string();
+        };
+        view.engine = engine_of(accelerator["engine"]);
+        view.engine_running = !view.engine.empty();
+        if (view.engine.empty())
+            view.engine = engine_of(accelerator["next"]);
+        for (const json& e : accelerator["engines"].elements())
+        {
+            if (e["variant"].as_string() != "cpu-avx2" || e["usable"].as_bool(true))
+                continue;
+            // An engine set aside for a while is tried again, whatever the reason; any other set-aside waits for a
+            // restart or a change.
+            const std::string why = e["reason"].as_string();
+            if (e["retry_seconds"].is_number())
+                view.avx2_problem = "retry";
+            else if (why == "processor" || why == "missing")
+                view.avx2_problem = why;
+            else
+                view.avx2_problem = "failed";
+        }
+
         const json& update = status["update"];
         view.ready = version_of(update["staged"]);
         view.ready_automatic = !view.ready.empty() && update["automatic"].as_bool(false);

@@ -176,14 +176,22 @@ namespace training
         bool known_ = false;
     };
 
+    // A data frame of a request as the worker holds it while an engine computes the request: size bytes at data.
+    struct frame_view
+    {
+        const char* data = nullptr;
+        size_t size = 0;
+    };
+
     class compute_session
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                The worker end of the requests of a session. handle() computes one request and
-                returns the frames of its answer; may_compute() is called before each load, step
-                and evaluation, waits while the service holds the worker paused, and returns
-                false when the request is to be abandoned.
+                The worker end of the requests of a session, which an engine of the worker holds
+                (engine_api.h). handle() computes one request and returns the frames of its
+                answer; may_compute() is called before each load, step and evaluation, waits
+                while the service holds the worker paused, and returns false when the request
+                is to be abandoned.
         !*/
     public:
         compute_session();
@@ -194,7 +202,7 @@ namespace training
         static size_t announced_frames(const json& request);
 
         // Throws schema_error for a request out of the protocol.
-        std::vector<std::string> handle(const json& request, const std::vector<std::string>& data,
+        std::vector<std::string> handle(const json& request, const std::vector<frame_view>& data,
             const std::function<bool()>& may_compute);
 
         /*!

@@ -1312,9 +1312,11 @@ namespace
         return total;
     }
 
-    // The programs that this installer builds, which carry its version; the loader of WebView2 carries its own.
+    // The programs that this installer builds, which carry its version, the engines of the worker included; the loader
+    // of WebView2 carries its own.
     const char* const component_programs[] = {"albireo-training-service.exe", "albireo-training-worker.exe",
-        "albireo-training-collector.exe", "albireo-training.exe"};
+        "albireo-training-engine-cpu.dll", "albireo-training-engine-cpu-avx2.dll", "albireo-training-collector.exe",
+        "albireo-training.exe"};
     // What the window needs beside the icon: the loader of WebView2 and its page.
     const char* const window_members[] = {"webview2loader.dll", "web/index.html", "web/js/app.js",
         "web/js/icons.js", "web/js/backdrop.js", "web/css/app.css", "web/img/mark.svg"};
@@ -1322,9 +1324,9 @@ namespace
     /*
         What makes the payload unfit, weighed before anything stops or changes: a member whose name is not one of a
         payload (common/payload.h), two members that Windows would write to one file, a file the installer writes
-        itself, one of the four programs, the loader of WebView2 or a file of the page of the window missing, or a
-        program of the component that carries another version than this installer. Empty when the payload can be
-        copied.
+        itself, one of the four programs or of the two engines of the worker, the loader of WebView2 or a file of the
+        page of the window missing, or a program of the component that carries another version than this installer.
+        Empty when the payload can be copied.
     */
     std::string payload_problem(const std::string& zip)
     {

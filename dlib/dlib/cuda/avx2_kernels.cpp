@@ -446,6 +446,239 @@ namespace dlib
                     }
                 }
             }
+
+            namespace
+            {
+                /*
+                    The blocks of the product: a block of gemm_mc rows and gemm_kc columns of A stays in
+                    the second level of cache, a panel of gemm_kc rows and gemm_nr columns of B in the
+                    first, while the kernel computes a block of gemm_mr rows and gemm_nr columns of C in
+                    twelve registers.
+                */
+                const long gemm_mr = 6;
+                const long gemm_nr = 16;
+                const long gemm_kc = 256;
+                const long gemm_mc = 72;
+                const long gemm_nc = 1024;
+
+                inline long smaller (long x, long y) { return x < y ? x : y; }
+
+                // The offset of the element (i, j) of a matrix with these steps.
+                inline long long at (long i, long i_step, long j, long j_step)
+                {
+                    return static_cast<long long>(i) * i_step + static_cast<long long>(j) * j_step;
+                }
+
+                /*
+                    The rows ic to ic+mc and the columns pc to pc+kc of A, by panels of gemm_mr rows:
+                    in a panel, the gemm_mr values of a column follow one another, and the rows past
+                    the block read as zeros.
+                */
+                void pack_a (float* to, const float* a, long a_row, long a_col, long ic, long mc, long pc, long kc)
+                {
+                    for (long i0 = 0; i0 < mc; i0 += gemm_mr)
+                    {
+                        const long mr = smaller(gemm_mr, mc - i0);
+                        const float* base = a + at(ic + i0, a_row, pc, a_col);
+                        if (mr == gemm_mr && a_row == 1)
+                        {
+                            // The rows of the panel side by side in memory: the transpose of a matrix stored by rows.
+                            for (long p = 0; p < kc; ++p, to += gemm_mr)
+                            {
+                                const float* s = base + static_cast<long long>(p) * a_col;
+                                for (long r = 0; r < gemm_mr; ++r) to[r] = s[r];
+                            }
+                        }
+                        else
+                        {
+                            for (long p = 0; p < kc; ++p, to += gemm_mr)
+                            {
+                                const float* s = base + static_cast<long long>(p) * a_col;
+                                for (long r = 0; r < gemm_mr; ++r)
+                                    to[r] = r < mr ? s[static_cast<long long>(r) * a_row] : 0.0f;
+                            }
+                        }
+                    }
+                }
+
+                /*
+                    The rows pc to pc+kc and the columns jc to jc+nc of B, by panels of gemm_nr columns:
+                    in a panel, the gemm_nr values of a row follow one another, and the columns past
+                    the block read as zeros.
+                */
+                void pack_b (float* to, const float* b, long b_row, long b_col, long pc, long kc, long jc, long nc)
+                {
+                    for (long j0 = 0; j0 < nc; j0 += gemm_nr)
+                    {
+                        const long nr = smaller(gemm_nr, nc - j0);
+                        const float* base = b + at(pc, b_row, jc + j0, b_col);
+                        if (nr == gemm_nr && b_col == 1)
+                        {
+                            for (long p = 0; p < kc; ++p, to += gemm_nr)
+                            {
+                                const float* s = base + static_cast<long long>(p) * b_row;
+                                _mm256_store_ps(to, _mm256_loadu_ps(s));
+                                _mm256_store_ps(to + 8, _mm256_loadu_ps(s + 8));
+                            }
+                        }
+                        else
+                        {
+                            for (long p = 0; p < kc; ++p, to += gemm_nr)
+                            {
+                                const float* s = base + static_cast<long long>(p) * b_row;
+                                for (long j = 0; j < gemm_nr; ++j)
+                                    to[j] = j < nr ? s[static_cast<long long>(j) * b_col] : 0.0f;
+                            }
+                        }
+                    }
+                }
+
+                // A row of 16 values of C: alpha*x + beta*C, C left unread when beta == 0.
+                inline void update_row (float* c, __m256 x0, __m256 x1, __m256 alpha, float beta)
+                {
+                    if (beta == 0)
+                    {
+                        _mm256_storeu_ps(c, _mm256_mul_ps(alpha, x0));
+                        _mm256_storeu_ps(c + 8, _mm256_mul_ps(alpha, x1));
+                    }
+                    else if (beta == 1)
+                    {
+                        _mm256_storeu_ps(c, _mm256_fmadd_ps(alpha, x0, _mm256_loadu_ps(c)));
+                        _mm256_storeu_ps(c + 8, _mm256_fmadd_ps(alpha, x1, _mm256_loadu_ps(c + 8)));
+                    }
+                    else
+                    {
+                        const __m256 b = _mm256_set1_ps(beta);
+                        _mm256_storeu_ps(c, _mm256_fmadd_ps(alpha, x0, _mm256_mul_ps(b, _mm256_loadu_ps(c))));
+                        _mm256_storeu_ps(c + 8, _mm256_fmadd_ps(alpha, x1, _mm256_mul_ps(b, _mm256_loadu_ps(c + 8))));
+                    }
+                }
+
+                /*
+                    The block of mr rows and nr columns of C at c, from a panel of A and a panel of B
+                    over kc values of p.  A block at the edge of C goes through a block of its own, read
+                    from C where beta needs it, so that its values take the same arithmetic as those of
+                    a whole block.
+                */
+                void kernel (long kc, const float* ap, const float* bp, float alpha, float beta, float* c,
+                    long ldc, long mr, long nr)
+                {
+                    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+                    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+                    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+                    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+                    __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
+                    __m256 c50 = _mm256_setzero_ps(), c51 = _mm256_setzero_ps();
+                    for (long p = 0; p < kc; ++p, ap += gemm_mr, bp += gemm_nr)
+                    {
+                        const __m256 b0 = _mm256_load_ps(bp);
+                        const __m256 b1 = _mm256_load_ps(bp + 8);
+                        __m256 x = _mm256_broadcast_ss(ap);
+                        c00 = _mm256_fmadd_ps(x, b0, c00);
+                        c01 = _mm256_fmadd_ps(x, b1, c01);
+                        x = _mm256_broadcast_ss(ap + 1);
+                        c10 = _mm256_fmadd_ps(x, b0, c10);
+                        c11 = _mm256_fmadd_ps(x, b1, c11);
+                        x = _mm256_broadcast_ss(ap + 2);
+                        c20 = _mm256_fmadd_ps(x, b0, c20);
+                        c21 = _mm256_fmadd_ps(x, b1, c21);
+                        x = _mm256_broadcast_ss(ap + 3);
+                        c30 = _mm256_fmadd_ps(x, b0, c30);
+                        c31 = _mm256_fmadd_ps(x, b1, c31);
+                        x = _mm256_broadcast_ss(ap + 4);
+                        c40 = _mm256_fmadd_ps(x, b0, c40);
+                        c41 = _mm256_fmadd_ps(x, b1, c41);
+                        x = _mm256_broadcast_ss(ap + 5);
+                        c50 = _mm256_fmadd_ps(x, b0, c50);
+                        c51 = _mm256_fmadd_ps(x, b1, c51);
+                    }
+                    const __m256 va = _mm256_set1_ps(alpha);
+                    alignas(32) float edge[gemm_mr * gemm_nr];
+                    const bool whole = mr == gemm_mr && nr == gemm_nr;
+                    float* d = c;
+                    long step = ldc;
+                    if (!whole)
+                    {
+                        d = edge;
+                        step = gemm_nr;
+                        for (long i = 0; i < gemm_mr * gemm_nr; ++i) edge[i] = 0.0f;
+                        if (beta != 0)
+                            for (long r = 0; r < mr; ++r)
+                                for (long j = 0; j < nr; ++j)
+                                    edge[r * gemm_nr + j] = c[at(r, ldc, j, 1)];
+                    }
+                    update_row(d, c00, c01, va, beta);
+                    update_row(d + at(1, step, 0, 0), c10, c11, va, beta);
+                    update_row(d + at(2, step, 0, 0), c20, c21, va, beta);
+                    update_row(d + at(3, step, 0, 0), c30, c31, va, beta);
+                    update_row(d + at(4, step, 0, 0), c40, c41, va, beta);
+                    update_row(d + at(5, step, 0, 0), c50, c51, va, beta);
+                    if (!whole)
+                        for (long r = 0; r < mr; ++r)
+                            for (long j = 0; j < nr; ++j)
+                                c[at(r, ldc, j, 1)] = edge[r * gemm_nr + j];
+                }
+            }
+
+            long gemm_work_floats (
+            )
+            {
+                return gemm_mc * gemm_kc + gemm_kc * gemm_nc;
+            }
+
+            void gemm (
+                long m,
+                long n,
+                long k,
+                float alpha,
+                const float* a,
+                long a_row,
+                long a_col,
+                const float* b,
+                long b_row,
+                long b_col,
+                float beta,
+                float* c,
+                long ldc,
+                float* work
+            )
+            {
+                if (m <= 0 || n <= 0) return;
+                if (k <= 0)
+                {
+                    // An empty sum: beta*C, zeros without reading C when beta == 0.
+                    for (long i = 0; i < m; ++i)
+                        for (long j = 0; j < n; ++j)
+                        {
+                            float& d = c[at(i, ldc, j, 1)];
+                            d = beta == 0 ? 0.0f : beta * d;
+                        }
+                    return;
+                }
+                float* ap = work;
+                float* bp = work + gemm_mc * gemm_kc;
+                for (long jc = 0; jc < n; jc += gemm_nc)
+                {
+                    const long nc = smaller(gemm_nc, n - jc);
+                    for (long pc = 0; pc < k; pc += gemm_kc)
+                    {
+                        const long kc = smaller(gemm_kc, k - pc);
+                        // The later blocks of p add to what the first one wrote.
+                        const float beta_now = pc == 0 ? beta : 1.0f;
+                        pack_b(bp, b, b_row, b_col, pc, kc, jc, nc);
+                        for (long ic = 0; ic < m; ic += gemm_mc)
+                        {
+                            const long mc = smaller(gemm_mc, m - ic);
+                            pack_a(ap, a, a_row, a_col, ic, mc, pc, kc);
+                            for (long jr = 0; jr < nc; jr += gemm_nr)
+                                for (long ir = 0; ir < mc; ir += gemm_mr)
+                                    kernel(kc, ap + at(ir, kc, 0, 0), bp + at(jr, kc, 0, 0), alpha, beta_now,
+                                        c + at(ic + ir, ldc, jc + jr, 1), ldc, smaller(gemm_mr, mc - ir),
+                                        smaller(gemm_nr, nc - jr));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -472,6 +705,9 @@ namespace dlib
             void elu (float*, const float*, size_t, float) {}
             void softmax_rows (float*, const float*, size_t, size_t, bool) {}
             void gguf_matvec_rows (float*, const float*, const uint8_t*, int, long, long, size_t, long, long, long) {}
+            long gemm_work_floats () { return 0; }
+            void gemm (long, long, long, float, const float*, long, long, const float*, long, long, float, float*, long,
+                float*) {}
         }
     }
 }

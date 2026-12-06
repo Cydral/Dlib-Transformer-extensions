@@ -3,8 +3,17 @@
 /*
     albireo-training-worker: the process that computes, started by the service under the token of
     LocalService with a low integrity, alone in a job whose hard cap of the processor the service
-    moves with the protection rules, without network. It reads its commands on its standard input
-    and writes its answers and reports on its standard output, one frame of a channel each:
+    moves with the protection rules, without network.
+        albireo-training-worker [--engine cpu|cpu-avx2]
+    At its start it loads the engine that computes the requests of a session (core/engine_api.h),
+    the one of its argument or, without it, the most capable one that the processor runs and that
+    loads (core/engine_loader.h), and reports it as its first frame:
+        {"type":"engine","variant":v,"build":b}
+                            or {"type":"engine","error":code,"message":m} before it ends with the
+                            code 3, code being one of those of engine_library::load(), "arguments"
+                            or "memory";
+    then it reads its commands on its standard input and writes its answers and reports on its
+    standard output, one frame of a channel each:
         {"type":"run","intensity":x}
                             lets it compute, at the intensity x in [0.05, 1] (1 without it): after each
                             step, from one request to the next, it pauses as long as the step took times
@@ -22,9 +31,10 @@
                             checks with it, on the computer, that the confinement holds;
         {"type":"cancel","id":n}
                             abandons the request n of the session before its next step;
-    and the requests of the training of a session (core/compute.h), computed one at a time by a
-    thread of their own while this one keeps reading the commands. Every second it reports its
-    progress: the steps trained, whether it may compute and whether a request is in progress.
+    and the requests of the training of a session (core/compute.h), computed one at a time by the
+    engine on a thread of their own while this one keeps reading the commands. Every second it
+    reports its progress: the steps trained, whether it may compute and whether a request is in
+    progress.
 */
 #include <algorithm>
 #include <atomic>
@@ -32,6 +42,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,7 +50,7 @@
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
 #include "../core/channel.h"
-#include "../core/compute.h"
+#include "../core/engine_loader.h"
 #include "../core/probe.h"
 #include "../core/schema.h"
 
@@ -67,13 +78,17 @@ namespace
     std::condition_variable gate_cv;
     long long cancelled_id = 0;
 
-    // The request handed to the thread of the session, one at a time.
+    // The request handed to the thread of the session, one at a time: its frame and its data frames.
     std::mutex job_m;
     std::condition_variable job_cv;
     bool job_ready = false, job_busy = false;
     long long job_id = 0;
-    json job_request;
+    std::string job_request;
     std::vector<std::string> job_data;
+
+    // The engine the worker loaded, and its session.
+    engine_library engine;
+    albireo_training_engine* session = nullptr;
 
     void wake()
     {
@@ -96,6 +111,50 @@ namespace
         return true;
     }
 
+    /*
+        Where an engine writes the frames of an answer: on the pipe, under the lock of the writers, which the first
+        frame takes and the end of the call to the engine releases, so that a report never comes between two
+        frames of an answer. Before its first frame, first() runs once.
+    */
+    struct answer_sink
+    {
+        channel* ch = nullptr;
+        std::function<void()> first;
+        std::unique_lock<std::mutex> lock{send_m, std::defer_lock};
+    };
+
+    int ALBIREO_TRAINING_ENGINE_CALL take_frame(void* context, const char* bytes, size_t size)
+    {
+        answer_sink& s = *static_cast<answer_sink*>(context);
+        try
+        {
+            if (!s.lock.owns_lock())
+            {
+                if (s.first)
+                    s.first();
+                s.lock.lock();
+            }
+            return s.ch->send(std::string(bytes, size)) ? 1 : 0;
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+
+    // What the engine asks before each load, step and evaluation: the gate of the worker.
+    int ALBIREO_TRAINING_ENGINE_CALL ask_gate(void* context)
+    {
+        try
+        {
+            return (*static_cast<const std::function<bool()>*>(context))() ? 1 : 0;
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+
     void measure_load()
     {
         std::vector<float> a(4096, 1.0001f), b(4096, 0.9999f);
@@ -115,7 +174,7 @@ namespace
         }
     }
 
-    void run_session(channel& ch, compute_session& session, std::atomic<int>& code)
+    void run_session(channel& ch, std::atomic<int>& code)
     {
         // The pace of the computation, kept from one request to the next: each stretch of computation, from
         // one call of may_compute to the next or to the end of its request, owes a rest in proportion to it
@@ -135,7 +194,7 @@ namespace
         };
         while (true)
         {
-            json request;
+            std::string request;
             std::vector<std::string> data;
             long long id = 0;
             {
@@ -178,35 +237,64 @@ namespace
                 started = std::chrono::steady_clock::now();
                 return !ending && cancelled_id != id;
             };
-            std::vector<std::string> answer;
-            try
+            /*
+                The engine computes the request on the data frames held here, then writes its answer: the worker is
+                free again before its first frame, as the client sends the next request once it read the answer.
+            */
+            std::vector<const char*> frames(data.size());
+            std::vector<size_t> sizes(data.size());
+            for (size_t k = 0; k < data.size(); ++k)
             {
-                answer = session.handle(request, data, may_compute);
+                frames[k] = data[k].data();
+                sizes[k] = data[k].size();
             }
-            catch (const std::exception&)
-            {
-                code = 2;
-                ending = true;
-                wake();
-                return;
-            }
-            end_stretch();
-            data.clear();
-            {
+            std::function<bool()> gate = may_compute;
+            answer_sink sink;
+            sink.ch = &ch;
+            bool freed = false;
+            sink.first = [&end_stretch, &freed] {
+                end_stretch();
                 std::lock_guard<std::mutex> lock(job_m);
                 job_busy = false;
-            }
-            if (!send_frames(ch, answer))
+                freed = true;
+            };
+            const int outcome = engine.handle_request(session, request.data(), request.size(), frames.data(),
+                sizes.data(), frames.size(), ask_gate, &gate, take_frame, &sink);
+            if (sink.lock.owns_lock())
+                sink.lock.unlock();
+            if (outcome != ALBIREO_TRAINING_ENGINE_DONE)
             {
+                // A request out of the protocol or a failure of the engine ends the worker with the code 2.
+                if (outcome == ALBIREO_TRAINING_ENGINE_INVALID)
+                    code = 2;
                 ending = true;
                 wake();
                 return;
             }
+            if (!freed)
+                sink.first();
+            data.clear();
         }
+    }
+
+    // The engine of the argument, or the most capable one that the processor runs and that loads.
+    bool load_engine(const std::string& wanted, std::string& code, std::string& error)
+    {
+        const std::string folder = executable_dir();
+        if (!wanted.empty())
+            return engine.load(folder, wanted, code, error);
+        for (const std::string& variant : engine_variants())
+        {
+            if (!processor_runs(variant))
+                continue;
+            if (engine.load(folder, variant, code, error))
+                return true;
+        }
+        return false;
     }
 }
 
-int main()
+int main(int argc, char** argv)
 {
 #if defined(_WIN32)
     // The libraries it loads by their name come from System32 alone (CMakeLists.txt).
@@ -216,22 +304,61 @@ int main()
 #else
     channel ch = fd_channel(0, 1, data_frame_bytes);
 #endif
+    // The engine first, which the first frame reports.
+    {
+        std::string wanted, code, error;
+        bool loaded = false;
+        if (argc == 3 && std::string(argv[1]) == "--engine")
+            wanted = argv[2];
+        if (argc != 1 && wanted.empty())
+        {
+            code = "arguments";
+            error = "albireo-training-worker [--engine <variant>]";
+        }
+        else if (load_engine(wanted, code, error))
+        {
+            session = engine.create();
+            loaded = session != nullptr;
+            if (!loaded)
+            {
+                code = "memory";
+                error = "the engine " + engine.variant() + " could not start its session";
+            }
+        }
+        json m = json::object();
+        m["type"] = "engine";
+        if (loaded)
+        {
+            m["variant"] = engine.variant();
+            m["build"] = std::string(engine.build());
+        }
+        else
+        {
+            m["error"] = code;
+            m["message"] = error;
+        }
+        const bool told = send_frames(ch, std::vector<std::string>(1, m.dump()));
+        if (!loaded)
+            return 3;
+        if (!told)
+            return 0;
+    }
     std::atomic<int> code(0);
-    compute_session session;
     std::vector<std::thread> threads;
     const unsigned n = std::max(1u, std::thread::hardware_concurrency());
     for (unsigned k = 0; k < n; ++k)
         threads.emplace_back(measure_load);
-    std::thread worker([&ch, &session, &code] { run_session(ch, session, code); });
-    std::thread reporter([&ch, &session] {
+    std::thread worker([&ch, &code] { run_session(ch, code); });
+    std::thread reporter([&ch] {
         unsigned long long last = 0;
         while (!ending)
         {
             std::this_thread::sleep_for(std::chrono::seconds(1));
-            const unsigned long long now = loads + session.steps();
+            const unsigned long long steps = engine.steps(session);
+            const unsigned long long now = loads + steps;
             json m = json::object();
             m["type"] = "progress";
-            m["steps"] = session.steps();
+            m["steps"] = steps;
             m["rate"] = now - last;
             m["computing"] = computing.load();
             {
@@ -304,19 +431,16 @@ int main()
         else
         {
             // A request of the session and its data frames, read before any other command.
-            std::vector<std::string> data;
+            const long long frames = engine.announced(frame.data(), frame.size());
+            if (frames < 0)
+            {
+                code = 2;
+                break;
+            }
+            std::vector<std::string> data(static_cast<size_t>(frames));
             bool ok = true;
-            try
-            {
-                const size_t frames = compute_session::announced_frames(request);
-                data.resize(frames);
-                for (size_t k = 0; k < frames && ok; ++k)
-                    ok = ch.receive(data[k]);
-            }
-            catch (const std::exception&)
-            {
-                ok = false;
-            }
+            for (size_t k = 0; k < data.size() && ok; ++k)
+                ok = ch.receive(data[k]);
             if (!ok)
             {
                 code = 2;
@@ -328,23 +452,24 @@ int main()
                 // The client abandoned the request in progress, which runs until its next pause: this
                 // one is refused, to be sent again.
                 lock.unlock();
-                std::vector<std::string> answer;
-                try
-                {
-                    answer = compute_session::busy(request);
-                }
-                catch (const std::exception&)
+                answer_sink sink;
+                sink.ch = &ch;
+                const int outcome = engine.busy(frame.data(), frame.size(), take_frame, &sink);
+                if (sink.lock.owns_lock())
+                    sink.lock.unlock();
+                if (outcome == ALBIREO_TRAINING_ENGINE_INVALID)
                 {
                     code = 2;
                     break;
                 }
-                if (!send_frames(ch, answer))
+                if (outcome != ALBIREO_TRAINING_ENGINE_DONE)
                     break;
                 continue;
             }
-            job_request = std::move(request);
+            job_id = static_cast<const json&>(request)["id"].as_int();
+            job_request = std::move(frame);
+            frame.clear();
             job_data = std::move(data);
-            job_id = static_cast<const json&>(job_request)["id"].as_int();
             job_ready = true;
             job_busy = true;
             job_cv.notify_all();
@@ -356,5 +481,7 @@ int main()
         t.join();
     worker.join();
     reporter.join();
+    // The session goes with its memory; the library of the engine stays until the process ends (engine_loader.h).
+    engine.destroy(session);
     return code;
 }

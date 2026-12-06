@@ -91,6 +91,51 @@ namespace dlib
                       over disjoint ranges of rows write disjoint values and can run on
                       different threads.
             !*/
+
+            long gemm_work_floats (
+            );
+            /*!
+                ensures
+                    - returns how many floats the work buffer of gemm() holds: the panels of
+                      both matrices that one call packs.  0 when compiled() is false.
+            !*/
+
+            void gemm (
+                long m,
+                long n,
+                long k,
+                float alpha,
+                const float* a,
+                long a_row,
+                long a_col,
+                const float* b,
+                long b_row,
+                long b_col,
+                float beta,
+                float* c,
+                long ldc,
+                float* work
+            );
+            /*!
+                requires
+                    - m >= 0, n >= 0, k >= 0, ldc >= n
+                    - For 0 <= i < m, 0 <= p < k and 0 <= j < n, the left matrix holds
+                      A(i,p) == a[i*a_row + p*a_col] and the right matrix
+                      B(p,j) == b[p*b_row + j*b_col]: a step of 1 along the columns reads a
+                      matrix stored by rows, a step of 1 along the rows its transpose.
+                    - c points to m rows of ldc floats and overlaps neither a nor b.
+                    - work points to gemm_work_floats() floats aligned on 32 bytes.
+                ensures
+                    - For 0 <= i < m and 0 <= j < n, c[i*ldc + j] receives
+                      alpha*sum(A(i,p)*B(p,j)) + beta*c[i*ldc + j], the other values of c left
+                      alone.  The products are added with fused multiply-adds, by blocks of 256
+                      values of p, the first of which applies beta: the sums run in another
+                      order than those of cpu_dlib.h, whose results they follow within the
+                      rounding of single precision.  With beta == 0, c is written without being
+                      read, so that the values it held, numbers or not, take no part.
+                    - Calls over disjoint rows or columns of c, each with a work buffer of its
+                      own, can run on different threads.
+            !*/
         }
     }
 }

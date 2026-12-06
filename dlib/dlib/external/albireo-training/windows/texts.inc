@@ -372,6 +372,35 @@
                         "Regeln speichern",
                         "Salva le regole",
                         "Guardar las reglas"}},
+    {"resources_defaults", {"Restore the values of this computer",
+                            "R\xC3\xA9tablir les valeurs de ce poste",
+                            "Werte dieses Computers wiederherstellen",
+                            "Ripristina i valori di questo computer",
+                            "Restablecer los valores de este equipo"}},
+    {"confirm_resources_defaults", {"The cap of the processor, the floor of the memory, the highest temperature of "
+                                    "the processor and the cap of the card go back to the values drawn from this "
+                                    "computer: its logical processors, its memory, its battery and its graphics "
+                                    "card. The other rules and the schedule keep their values.",
+                                    "Le plafond du processeur, le plancher de la m\xC3\xA9moire, la "
+                                    "temp\xC3\xA9rature maximale du processeur et le plafond de la carte reprennent "
+                                    "les valeurs tir\xC3\xA9" "es de ce poste : ses processeurs logiques, sa "
+                                    "m\xC3\xA9moire, sa batterie et sa carte graphique. Les autres r\xC3\xA8gles et "
+                                    "les plages horaires gardent leurs valeurs.",
+                                    "Die Obergrenze des Prozessors, die Untergrenze des Arbeitsspeichers, die "
+                                    "H\xC3\xB6" "chsttemperatur des Prozessors und die Obergrenze der Grafikkarte "
+                                    "erhalten wieder die aus diesem Computer abgeleiteten Werte: seine logischen "
+                                    "Prozessoren, sein Arbeitsspeicher, sein Akku und seine Grafikkarte. Die "
+                                    "anderen Regeln und die Zeitfenster behalten ihre Werte.",
+                                    "Il limite del processore, la soglia della memoria, la temperatura massima del "
+                                    "processore e il limite della scheda riprendono i valori ricavati da questo "
+                                    "computer: i suoi processori logici, la sua memoria, la sua batteria e la sua "
+                                    "scheda grafica. Le altre regole e le fasce orarie mantengono i loro valori.",
+                                    "El l\xC3\xADmite del procesador, el m\xC3\xADnimo de la memoria, la "
+                                    "temperatura m\xC3\xA1xima del procesador y el l\xC3\xADmite de la tarjeta "
+                                    "recuperan los valores obtenidos de este equipo: sus procesadores "
+                                    "l\xC3\xB3gicos, su memoria, su bater\xC3\xAD" "a y su tarjeta "
+                                    "gr\xC3\xA1" "fica. Las dem\xC3\xA1s reglas y las franjas horarias conservan "
+                                    "sus valores."}},
     {"save", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
     {"copy_installation", {"Copy the identifier",
                            "Copier l'identifiant",
@@ -1725,6 +1754,46 @@
     {"fact_end", {"End", "Fin", "Ende", "Fine", "Fin"}},
     {"fact_folder", {"Folder", "Dossier", "Ordner", "Cartella", "Carpeta"}},
     {"fact_budget", {"Budget", "Budget", "Budget", "Budget", "Presupuesto"}},
+    {"fact_engine", {"Engine of the computation",
+                     "Moteur de calcul",
+                     "Rechen-Engine",
+                     "Motore di calcolo",
+                     "Motor de c\xC3\xA1lculo"}},
+    {"engine_auto", {"{e}, chosen automatically",
+                     "{e}, choix automatique",
+                     "{e}, automatisch gew\xC3\xA4hlt",
+                     "{e}, scelta automatica",
+                     "{e}, elecci\xC3\xB3n autom\xC3\xA1tica"}},
+    {"engine_chosen", {"{e}, chosen in the Accelerator menu of the icon",
+                       "{e}, choisi dans le menu Acc\xC3\xA9l\xC3\xA9rateur de l'ic\xC3\xB4ne",
+                       "{e}, im Men\xC3\xBC Beschleuniger des Symbols gew\xC3\xA4hlt",
+                       "{e}, scelto nel menu Acceleratore dell'icona",
+                       "{e}, elegido en el men\xC3\xBA Acelerador del icono"}},
+    {"engine_fallback", {"{e}, in place of the engine chosen, which cannot run here",
+                         "{e}, \xC3\xA0 la place du moteur choisi, qui ne peut pas fonctionner ici",
+                         "{e}, anstelle der gew\xC3\xA4hlten Engine, die hier nicht laufen kann",
+                         "{e}, al posto del motore scelto, che qui non pu\xC3\xB2 funzionare",
+                         "{e}, en lugar del motor elegido, que no puede funcionar aqu\xC3\xAD"}},
+    {"fact_hardware", {"Hardware",
+                       "Mat\xC3\xA9riel",
+                       "Hardware",
+                       "Hardware",
+                       "Hardware"}},
+    {"computer_words", {"{p} logical processors, {m} of memory",
+                        "{p} processeurs logiques, {m} de m\xC3\xA9moire",
+                        "{p} logische Prozessoren, {m} Arbeitsspeicher",
+                        "{p} processori logici, {m} di memoria",
+                        "{p} procesadores l\xC3\xB3gicos, {m} de memoria"}},
+    {"computer_card", {", graphics card of {g}",
+                       ", carte graphique de {g}",
+                       ", Grafikkarte mit {g}",
+                       ", scheda grafica da {g}",
+                       ", tarjeta gr\xC3\xA1" "fica de {g}"}},
+    {"computer_battery", {", battery",
+                          ", batterie",
+                          ", Akku",
+                          ", batteria",
+                          ", bater\xC3\xAD" "a"}},
     {"fact_reserve", {"Reserved free space",
                       "Espace libre r\xC3\xA9serv\xC3\xA9",
                       "Reservierter freier Speicherplatz",
@@ -2895,6 +2964,76 @@
                           "Windows.",
                           "El servicio est\xC3\xA1 deshabilitado: un administrador puede habilitarlo en los "
                           "servicios de Windows."}},
+    {"accel_menu", {"Accelerator",
+                    "Acc\xC3\xA9l\xC3\xA9rateur",
+                    "Beschleuniger",
+                    "Acceleratore",
+                    "Acelerador"}},
+    {"accel_auto", {"Automatic",
+                    "Automatique",
+                    "Automatisch",
+                    "Automatico",
+                    "Autom\xC3\xA1tico"}},
+    {"accel_cpu", {"CPU SSE2",
+                   "CPU SSE2",
+                   "CPU SSE2",
+                   "CPU SSE2",
+                   "CPU SSE2"}},
+    {"accel_cpu_avx2", {"CPU AVX2",
+                        "CPU AVX2",
+                        "CPU AVX2",
+                        "CPU AVX2",
+                        "CPU AVX2"}},
+    {"accel_running", {"In use: {e}",
+                       "En service : {e}",
+                       "In Betrieb: {e}",
+                       "In uso: {e}",
+                       "En uso: {e}"}},
+    {"accel_next", {"At the next start of the computation: {e}",
+                    "Au prochain d\xC3\xA9marrage du calcul : {e}",
+                    "Beim n\xC3\xA4" "chsten Start der Berechnung: {e}",
+                    "Al prossimo avvio del calcolo: {e}",
+                    "En el pr\xC3\xB3ximo inicio del c\xC3\xA1lculo: {e}"}},
+    {"accel_no_engine", {"No engine runs on this computer",
+                         "Aucun moteur ne fonctionne sur ce poste",
+                         "Auf diesem Computer l\xC3\xA4uft keine Engine",
+                         "Nessun motore funziona su questo computer",
+                         "Ning\xC3\xBAn motor funciona en este equipo"}},
+    {"accel_avx2_processor", {"CPU AVX2: the processor lacks AVX2, FMA or another instruction set of this engine",
+                              "CPU AVX2 : il manque au processeur AVX2, FMA ou un autre jeu d'instructions de ce "
+                              "moteur",
+                              "CPU AVX2: Dem Prozessor fehlt AVX2, FMA oder ein anderer Befehlssatz dieser Engine",
+                              "CPU AVX2: al processore manca AVX2, FMA o un altro set di istruzioni di questo motore",
+                              "CPU AVX2: al procesador le falta AVX2, FMA u otro conjunto de instrucciones de este "
+                              "motor"}},
+    {"accel_avx2_missing", {"CPU AVX2: engine missing from the installation",
+                            "CPU AVX2 : moteur absent de l'installation",
+                            "CPU AVX2: Engine fehlt in der Installation",
+                            "CPU AVX2: motore assente dall'installazione",
+                            "CPU AVX2: falta el motor en la instalaci\xC3\xB3n"}},
+    {"accel_avx2_retry", {"CPU AVX2: set aside after a failure, tried again within ten minutes",
+                          "CPU AVX2 : \xC3\xA9" "cart\xC3\xA9 apr\xC3\xA8s un \xC3\xA9" "chec, nouvel essai dans dix "
+                          "minutes au plus",
+                          "CPU AVX2: nach einem Fehler zur\xC3\xBC" "ckgestellt, neuer Versuch binnen zehn Minuten",
+                          "CPU AVX2: escluso dopo un errore, nuovo tentativo entro dieci minuti",
+                          "CPU AVX2: apartado tras un fallo, nuevo intento en diez minutos como m\xC3\xA1ximo"}},
+    {"accel_avx2_failed", {"CPU AVX2: set aside after a failure at its start, until the service restarts or another "
+                           "engine is chosen",
+                           "CPU AVX2 : \xC3\xA9" "cart\xC3\xA9 apr\xC3\xA8s un \xC3\xA9" "chec, jusqu'au "
+                           "red\xC3\xA9marrage du service ou \xC3\xA0 un autre choix",
+                           "CPU AVX2: nach einem Fehler beim Start zur\xC3\xBC" "ckgestellt, bis zum Neustart des "
+                           "Dienstes oder einer anderen Wahl",
+                           "CPU AVX2: escluso dopo un errore all'avvio, fino al riavvio del servizio o a un'altra "
+                           "scelta",
+                           "CPU AVX2: apartado tras un fallo al iniciarse, hasta que el servicio se reinicie o se "
+                           "elija otro motor"}},
+    {"accel_failed", {"The choice of the accelerator was not saved: the service did not take it.",
+                      "Le choix de l'acc\xC3\xA9l\xC3\xA9rateur n'a pas \xC3\xA9t\xC3\xA9 enregistr\xC3\xA9 : le "
+                      "service ne l'a pas pris en compte.",
+                      "Die Wahl des Beschleunigers wurde nicht gespeichert: Der Dienst hat sie nicht "
+                      "\xC3\xBC" "bernommen.",
+                      "La scelta dell'acceleratore non \xC3\xA8 stata salvata: il servizio non l'ha accettata.",
+                      "La elecci\xC3\xB3n del acelerador no se guard\xC3\xB3: el servicio no la acept\xC3\xB3."}},
     {"about", {"About Albireo-Training",
                "\xC3\x80 propos d'Albireo-Training",
                "\xC3\x9C" "ber Albireo-Training",

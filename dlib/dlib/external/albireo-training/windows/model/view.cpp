@@ -397,6 +397,31 @@ namespace window_model
             c.add(text("fact_budget", l), gib(s["budget"].as_double(-1), l));
             c.add(text("fact_reserve", l), gib(s["reserve"].as_double(-1), l));
             c.add(text("fact_disk_free", l), gib(s["readings"]["disk_free"].as_double(-1), l));
+            // The engine of the worker (D16): the one it computes with, or the one it would start with.
+            const icon_view v = view_of_icon(s, json(), 0, false);
+            if (!v.accelerator.empty())
+            {
+                // The engine chosen in the menu, the automatic one, or the engine for every processor in place of
+                // the engine for AVX2 chosen that cannot run.
+                std::string engine = text("accel_no_engine", l);
+                if (!v.engine.empty())
+                    engine = say(v.accelerator == "auto" ? "engine_auto" : v.accelerator == v.engine ? "engine_chosen" :
+                        "engine_fallback", l, {{"{e}", text(v.engine == "cpu" ? "accel_cpu" : "accel_cpu_avx2", l)}});
+                c.add(text("fact_engine", l), engine, v.engine.empty() ? "caution" : "");
+            }
+            // What the defaults of the activity took from the computer.
+            const json& h = s["computer"];
+            if (whole && h["logical_processors"].as_int(-1) > 0 && h["memory_gib"].as_double(-1) > 0)
+            {
+                std::string words = say("computer_words", l, {{"{p}", count(h["logical_processors"].as_int(0))},
+                    {"{m}", decimal(h["memory_gib"].as_double(0), 1, l) + " " + text("unit_gib", l)}});
+                if (h["card_memory_gib"].as_double(-1) >= 1)
+                    words += say("computer_card", l,
+                        {{"{g}", decimal(h["card_memory_gib"].as_double(0), 1, l) + " " + text("unit_gib", l)}});
+                if (h["battery"].as_bool(false))
+                    words += text("computer_battery", l);
+                c.add(text("fact_hardware", l), words);
+            }
             if (whole)
             {
                 c.note = text("workspace_note", l);

@@ -143,7 +143,10 @@ namespace window_model
               "pause", "resume", "destroy_schema", "save_computer", "generate", "stop_generation",
               "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "inventory", "save"
               (the relay, whose grant is sent only when one is typed), "remove_grant", "lead", "follow", "enable",
-              "disable", "selftest", "save_resources", "check_updates", "apply_update" and "download_update";
+              "disable", "selftest", "save_resources", "resources_defaults" (the rules the service draws from the
+              computer, D16, over the settings it holds: the cap of the processor, the floor of the memory, the
+              highest temperature of the processor and the cap of the card), "check_updates", "apply_update" and
+              "download_update";
               status is the last answer of the service, null while the service does not answer.
             - An action that does not apply to what the page holds returns no request and the key of the reason;
               an unknown action returns neither.

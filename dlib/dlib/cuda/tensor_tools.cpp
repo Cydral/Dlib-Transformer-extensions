@@ -6,6 +6,7 @@
 #include "tensor_tools.h"
 #include "../string.h"
 #include <atomic>
+#include <limits>
 #include <ostream>
 
 /*
@@ -20,10 +21,10 @@
 #endif
 
 /*
-    DLIB_AVX2_TRY(call) runs the function of avx2_dlib.h when the processor has AVX2, FMA and
-    F16C and the function covers its arguments, and returns; otherwise the function of
-    cpu_dlib.h that follows computes.  The processor is asked at run time (avx2::is_available()),
-    so that one build serves every x86 processor.
+    DLIB_AVX2_TRY(call) runs the function of avx2_dlib.h when the processor runs it and the
+    function covers its arguments, and returns; otherwise the function of cpu_dlib.h that
+    follows computes.  The processor is asked at run time (avx2::is_available()), so that one
+    build serves every x86 processor.
 */
 #define DLIB_AVX2_TRY(call) if (::dlib::avx2::call) return
 
@@ -310,8 +311,44 @@ namespace dlib { namespace tt
         cuda::gemm(beta, dest, alpha, lhs, trans_lhs, rhs, trans_rhs, mode);
 #else
         DLIB_NPU_TRY(gemm(beta, dest, alpha, lhs, trans_lhs, rhs, trans_rhs, mode));
+#ifdef DLIB_AVX2_GEMM
+        /*
+            The values of a tensor that planes of rows*cols values, one every step values (0 for one
+            plane that all share), take: a geometry the tensor cannot hold is left to the product of
+            dlib, which checks it.
+        */
+        const auto holds = [](const tensor& t, long planes, long rows, long cols, size_t step)
+        {
+            return t.size() != 0 && planes >= 1 && rows >= 0 && cols >= 0 &&
+                static_cast<size_t>(planes - 1) * step + static_cast<size_t>(rows) * static_cast<size_t>(cols)
+                    <= t.size();
+        };
+#endif
         if (mode == operation_mode::CHANNEL_WISE)
         {
+#ifdef DLIB_AVX2_GEMM
+            // The product of avx2_dlib.h, on a processor that runs it, over the matrices mat() makes.
+            if (lhs.size() != 0 && rhs.size() != 0 && dest.size() != 0)
+            {
+                // The rows and the columns of mat(t), -1 beyond what a long holds.
+                const auto count = [](unsigned long long n)
+                {
+                    return n <= static_cast<unsigned long long>(std::numeric_limits<long>::max()) ?
+                        static_cast<long>(n) : -1L;
+                };
+                const auto rows = [&](const tensor& t)
+                {
+                    return count(static_cast<unsigned long long>(t.num_samples()));
+                };
+                const auto columns = [&](const tensor& t) { return count(t.size() / t.num_samples()); };
+                const long lr = rows(lhs), lc = columns(lhs);
+                const long rr = rows(rhs), rc = columns(rhs);
+                const long dr = rows(dest), dc = columns(dest);
+                if (holds(lhs, 1, lr, lc, 0) && holds(rhs, 1, rr, rc, 0) && holds(dest, 1, dr, dc, 0))
+                    DLIB_AVX2_TRY(gemm(beta, dest.host(), dr, dc, 0, alpha, lhs.host(), lr, lc, 0, trans_lhs,
+                        rhs.host(), rr, rc, 0, trans_rhs, 1));
+            }
+#endif
             if (beta != 0)
             {
                 if (trans_lhs && trans_rhs)
@@ -371,9 +408,28 @@ namespace dlib { namespace tt
             long dest_rows = (dest_is_matrix && dest.num_samples() > 1) ? dest.num_samples() : dest.nr();
             long dest_cols = (dest_is_matrix && dest.k() > 1) ? dest.k() : dest.nc();
 
-            const size_t lhs_plane_size = lhs_rows * lhs_cols;
-            const size_t rhs_plane_size = rhs_rows * rhs_cols;
-            const size_t dest_plane_size = dest_rows * dest_cols;
+            const size_t lhs_plane_size = static_cast<size_t>(lhs_rows) * static_cast<size_t>(lhs_cols);
+            const size_t rhs_plane_size = static_cast<size_t>(rhs_rows) * static_cast<size_t>(rhs_cols);
+            const size_t dest_plane_size = static_cast<size_t>(dest_rows) * static_cast<size_t>(dest_cols);
+
+#ifdef DLIB_AVX2_GEMM
+            // The product of avx2_dlib.h, on a processor that runs it, over the same planes.
+            if (lhs.size() != 0 && rhs.size() != 0 && dest.size() != 0)
+            {
+                // The planes, which dest.size() bounds, -1 beyond what a long holds.
+                const unsigned long long all = static_cast<unsigned long long>(num_samples) *
+                    static_cast<unsigned long long>(num_channels);
+                const long planes = all <= static_cast<unsigned long long>(std::numeric_limits<long>::max()) ?
+                    static_cast<long>(all) : -1L;
+                const size_t lhs_step = lhs_is_matrix ? 0 : lhs_plane_size;
+                const size_t rhs_step = rhs_is_matrix ? 0 : rhs_plane_size;
+                const size_t dest_step = dest_is_matrix ? 0 : dest_plane_size;
+                if (holds(lhs, planes, lhs_rows, lhs_cols, lhs_step) && holds(rhs, planes, rhs_rows, rhs_cols, rhs_step)
+                    && holds(dest, planes, dest_rows, dest_cols, dest_step))
+                    DLIB_AVX2_TRY(gemm(beta, dest.host(), dest_rows, dest_cols, dest_step, alpha, lhs.host(), lhs_rows,
+                        lhs_cols, lhs_step, trans_lhs, rhs.host(), rhs_rows, rhs_cols, rhs_step, trans_rhs, planes));
+            }
+#endif
 
             for (long b = 0; b < num_samples; ++b)
             {

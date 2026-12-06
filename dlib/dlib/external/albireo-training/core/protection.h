@@ -117,6 +117,40 @@ namespace training
         json to_json() const;
     };
 
+    struct host_profile
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                What the settings of the activity of a computer take from it by default (D16): its logical
+                processors, its physical memory, whether it runs on a battery (a laptop), the memory of its own of
+                its largest graphics card, 0 without a card, and the size of the volume of its data. A value below 0
+                is unknown.
+        !*/
+        int logical_processors = -1;
+        double memory_gib = -1;
+        bool battery = false;
+        double card_memory_gib = -1;
+        double volume_gib = -1;
+
+        json to_json() const;
+    };
+
+    /*!
+        ensures
+            - Returns the settings of the activity of a computer of this profile, those of resource_settings() but:
+                - cpu_cap_percent: the share of its logical processors past the two the user keeps, between 25 and
+                  60 percent (2 processors 25, 4 processors 50, 5 and more 60), 10 points less, 25 at least, on a
+                  computer with a battery, whose cooling is smaller;
+                - memory_floor: 30 % of its memory under 12 GiB, 20 % under 24 GiB, 15 % from there;
+                - cpu_max_celsius: 85 on a computer with a battery, 90 otherwise;
+                - gpu_cap_percent: 70 with a card of 1 GiB or more of its own memory, 50 otherwise, such a card
+                  sharing the memory and the heat of the processor;
+              an unknown value leaving its setting at the value of resource_settings().
+            - The workspace takes its budget of the size and of the free space of its volume
+              (automatic_disk_budget()), whatever these settings.
+    !*/
+    resource_settings host_defaults(const host_profile& h);
+
     struct disk_budget
     {
         uint64_t budget = 0;    // bytes the workspace may hold
