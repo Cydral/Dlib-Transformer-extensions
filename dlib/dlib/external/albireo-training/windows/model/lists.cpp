@@ -114,19 +114,15 @@ namespace window_model
         return list;
     }
 
-    std::map<std::string, std::string> policy_values(const json& p, bool& folders_known)
+    std::map<std::string, std::string> policy_values(const json& p)
     {
         std::map<std::string, std::string> v;
-        folders_known = false;
         if (!p.is_object() || !p.contains("pseudonymize"))
             return v;
-        folders_known = p["included_folders"].is_array() && p["excluded_folders"].is_array();
-        if (folders_known)
-        {
-            v["included_folders"] = joined(p["included_folders"]);
-            v["excluded_folders"] = joined(p["excluded_folders"]);
-            v["import_folder"] = p["import_folder"].as_string();
-        }
+        std::string families;
+        for (const json& f : p["families"].elements())
+            families += (families.empty() ? "" : ";") + f.as_string();
+        v["families"] = families;
         v["max_file_mb"] = std::to_string(p["max_file_mb"].as_int(64));
         v["pseudonymize"] = yes_no(p["pseudonymize"].as_bool(false));
         v["import_pseudonymize"] = yes_no(p["import_pseudonymize"].as_bool(false));
@@ -135,6 +131,18 @@ namespace window_model
         v["refused_licenses"] = joined(p["refused_licenses"]);
         v["teacher_documents"] = yes_no(p["teacher_documents"].as_bool(true));
         v["daily_transfer_mb"] = std::to_string(p["daily_transfer_mb"].as_int(0));
+        return v;
+    }
+
+    std::map<std::string, std::string> folder_values(const json& account)
+    {
+        std::map<std::string, std::string> v;
+        const json& f = account["folders"];
+        if (!f.is_object())
+            return v;
+        v["included_folders"] = joined(f["included_folders"]);
+        v["excluded_folders"] = joined(f["excluded_folders"]);
+        v["import_folder"] = f["import_folder"].as_string();
         return v;
     }
 }

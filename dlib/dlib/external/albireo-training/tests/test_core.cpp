@@ -192,30 +192,108 @@ namespace
         local.local_documents = true;
         check(intersect(local, r).local_documents, "and gives them again as soon as it says so");
         {
-            // The import folder of the user: never walked with the computer, and its own
-            // pseudonymization prevails over the rules of the master.
+            /*
+                The folders of an account (D20): the policy of the computer names none, an inventory takes those of
+                its account, and the import folder keeps the pseudonymization the computer gives it over the rules
+                of the master.
+            */
+#if defined(_WIN32)
+            const std::string data = "D:\\Data for training", kept = "D:\\Kept";
+#else
+            const std::string data = "/data/for training", kept = "/kept";
+#endif
             local_policy mine;
             mine.pseudonymize = false;
-            mine.import_folder = "D:\\Data for training";
             mine.import_pseudonymize = false;
             master_rules strict;
             strict.pseudonymize = true;
-            const effective_policy p = intersect(mine, strict);
-            const bool excluded = std::find(p.excluded_folders.begin(), p.excluded_folders.end(),
-                mine.import_folder) != p.excluded_folders.end();
+            document_folders folders;
+            folders.import_folder = data;
+            folders.excluded_folders = {kept};
+            const effective_policy frozen = intersect(mine, strict);
+            const effective_policy p = with_folders(frozen, folders);
             mine.local_documents = false;
-            const effective_policy shut = intersect(mine, strict);
-            local_policy again;
+            const effective_policy shut = with_folders(intersect(mine, strict), folders);
+            document_folders back;
             bool read_back = false;
             try
             {
-                again = local_policy::from_json(mine.to_json());
-                read_back = again.import_folder == mine.import_folder && !again.import_pseudonymize;
+                back = document_folders::from_json(folders.to_json());
+                read_back = back.import_folder == data && back.excluded_folders == folders.excluded_folders &&
+                    back.included_folders.empty();
             }
             catch (const std::exception&) {}
-            check(p.pseudonymize && p.import_folder == mine.import_folder && !p.import_pseudonymize && excluded &&
-                  shut.import_folder.empty() && read_back,
-                "the import folder keeps its own pseudonymization, apart from the walk of the computer");
+            check(frozen.import_folder.empty() && frozen.excluded_folders.empty() && !frozen.import_families.empty() &&
+                  p.pseudonymize && p.import_folder == data && !p.import_pseudonymize &&
+                  p.excluded_folders == folders.excluded_folders && shut.import_folder.empty() && read_back &&
+                  p.corpus_fingerprint() == frozen.corpus_fingerprint(),
+                "the import folder of an account keeps its own pseudonymization, and the folders leave the corpus "
+                "of its dataset as it is");
+            // A policy of an earlier delivery gives its folders to its reader and keeps none of them.
+            json old = local_policy().to_json();
+            json listed = json::array();
+            listed.push_back(data);
+            old["included_folders"] = listed;
+            old["excluded_folders"] = json::array();
+            old["import_folder"] = kept;
+            document_folders former;
+            local_policy read;
+            bool migrated = false;
+            try
+            {
+                read = local_policy::from_json(old, "policy", &former);
+                const json again = read.to_json();
+                migrated = former.included_folders == std::vector<std::string>{data} && former.import_folder == kept &&
+                    !again.contains("included_folders") && !again.contains("import_folder");
+            }
+            catch (const std::exception&) {}
+            check(migrated, "the folders of a policy of an earlier delivery go to the accounts");
+            // A folder out of its form, a member out of the schema and a list beyond its bound are refused.
+            const auto refused = [](const json& j) {
+                try { document_folders::from_json(j); }
+                catch (const schema_error&) { return true; }
+                return false;
+            };
+            json relative = json::object();
+            relative["included_folders"] = json::array();
+            relative["included_folders"].push_back("Documents");
+            json share = json::object();
+#if defined(_WIN32)
+            share["import_folder"] = "\\\\server\\documents";
+#else
+            share["import_folder"] = "documents/../x";
+#endif
+            json unknown = json::object();
+            unknown["roots"] = json::array();
+            json many = json::object();
+            many["excluded_folders"] = json::array();
+            for (int k = 0; k < 65; ++k)
+                many["excluded_folders"].push_back(kept + std::to_string(k));
+            check(refused(relative) && refused(share) && refused(unknown) && refused(many),
+                "a folder of an account is the full path of a folder of a drive, 64 to a list");
+            // A name that the walk would not compare as written: "." or "..", an empty one, a dot or a space at its
+            // end on Windows, which drops them.
+#if defined(_WIN32)
+            const std::vector<std::string> unplain = {kept + "\\..\\Data", kept + "\\.", kept + "\\", kept + ".",
+                kept + " ", kept + "\\Data. \\x"};
+            const std::string root = "D:\\";
+#else
+            const std::vector<std::string> unplain = {kept + "/../data", kept + "/.", kept + "/", kept + "//data",
+                kept + "/./data"};
+            const std::string root = "/";
+#endif
+            bool all_refused = true;
+            for (const std::string& folder : unplain)
+            {
+                json j = json::object();
+                j["import_folder"] = folder;
+                all_refused = all_refused && refused(j);
+            }
+            json at_root = json::object();
+            at_root["included_folders"] = json::array();
+            at_root["included_folders"].push_back(root);
+            check(all_refused && !refused(at_root), "a folder of an account names no \".\" nor \"..\", the root of a "
+                "drive being one");
         }
         {
             /*

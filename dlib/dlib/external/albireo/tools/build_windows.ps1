@@ -818,8 +818,10 @@ if ($useRedist) {
     $cudnnStamp = "cudnn-$redistCudnn-cuda$($redistCuda.Split('.')[0])\albireo-redist.stamp"
     $laidOut = (Test-Path -LiteralPath (Join-Path $cudaCacheFolder "cuda-$redistCuda\albireo-redist.stamp")) -and
         (Test-Path -LiteralPath (Join-Path $cudaCacheFolder $cudnnStamp))
-    $command = ("`"$(if ($cmake) { $cmake } else { 'cmake' })`" `"-DCACHE=$cudaCacheFolder`" " +
-        "-DCUDA_VERSION=$redistCuda -DCUDNN_VERSION=$redistCudnn -P `"$(Join-Path $source 'cmake\cuda_redist.cmake')`"")
+    # A command for PowerShell, which cuts an argument that begins with a dash at its first period unless quoted.
+    $command = ("& `"$(if ($cmake) { $cmake } else { 'cmake' })`" `"-DCACHE=$cudaCacheFolder`" " +
+        "`"-DCUDA_VERSION=$redistCuda`" `"-DCUDNN_VERSION=$redistCudnn`" " +
+        "-P `"$(Join-Path $source 'cmake\cuda_redist.cmake')`"")
     if (($NoInstall -and -not $laidOut) -or -not $cmake) {
         Add-Prerequisite "CUDA and cuDNN" "missing" ("the archives of NVIDIA, for " + ($cudaMissing -join ", ") +
             ": $command")
@@ -862,8 +864,8 @@ if ($useRedistCudnn) {
     $item = "cuDNN for GTX 900 and 10"
     $cudnnStamp = "cudnn-$redistCudnn-cuda$major\albireo-redist.stamp"
     $laidOut = Test-Path -LiteralPath (Join-Path $cudaCacheFolder $cudnnStamp)
-    $command = ("`"$(if ($cmake) { $cmake } else { 'cmake' })`" `"-DCACHE=$cudaCacheFolder`" " +
-        "-DCUDA_VERSION=$redistCuda -DCUDNN_VERSION=$redistCudnn -DCUDNN_ONLY=ON " +
+    $command = ("& `"$(if ($cmake) { $cmake } else { 'cmake' })`" `"-DCACHE=$cudaCacheFolder`" " +
+        "`"-DCUDA_VERSION=$redistCuda`" `"-DCUDNN_VERSION=$redistCudnn`" `"-DCUDNN_ONLY=ON`" " +
         "-P `"$(Join-Path $source 'cmake\cuda_redist.cmake')`"")
     if (($NoInstall -and -not $laidOut) -or -not $cmake) {
         Add-Prerequisite $item "skipped" "cuDNN $installedCudnn kept; the archive of cuDNN ${redistCudnn}: $command"

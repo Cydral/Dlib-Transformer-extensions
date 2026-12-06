@@ -4124,7 +4124,7 @@ namespace training
 
     bool training_host::update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
         const corpus_builder::pseudonymizer& pseudo, const std::string& writer, const corpus_builder::readiness& ready,
-        corpus_builder::counts* counts)
+        corpus_builder::counts* counts, const document_folders* folders)
     {
         std::shared_ptr<student_corpus> corpus;
         std::string session;
@@ -4139,7 +4139,7 @@ namespace training
         corpus_builder::counts n;
         try
         {
-            n = corpus->update(walk, services_.clock(), read, pseudo, writer, ready);
+            n = corpus->update(walk, services_.clock(), read, pseudo, writer, ready, folders);
         }
         catch (const std::exception&)
         {

@@ -78,6 +78,64 @@ namespace training
             return out;
         }
 
+        /*
+            The names of a path after its root, separated by separator: none empty, "." or "..", and on Windows none
+            that ends with a dot or a space, which Windows drops, so that the path an account saves is the one the walk
+            opens and compares. Empty names: the root itself.
+        */
+        bool plain_names(const std::string& names, char separator, bool windows)
+        {
+            if (names.empty())
+                return true;
+            for (size_t start = 0;;)
+            {
+                const size_t end = names.find(separator, start);
+                const std::string name = names.substr(start, end == std::string::npos ? std::string::npos :
+                    end - start);
+                if (name.empty() || name == "." || name == "..")
+                    return false;
+                if (windows && (name.back() == '.' || name.back() == ' '))
+                    return false;
+                if (end == std::string::npos)
+                    return true;
+                start = end + 1;
+            }
+        }
+
+        /*
+            A folder an account names for its documents (document_folders): a full path of a drive on Windows, a letter,
+            ":" and "\" then names without the characters Windows refuses in a name, without ":", which would name a
+            stream, and without "\\", which would name a share or a device; a path from "/" elsewhere, where the tests
+            run. Its names are plain (plain_names()).
+        */
+        bool account_folder_form(const std::string& f)
+        {
+            if (f.empty() || f.size() > 1024 || !clean_text(f, false))
+                return false;
+#if defined(_WIN32)
+            const bool drive = f.size() >= 3 && ((f[0] >= 'A' && f[0] <= 'Z') || (f[0] >= 'a' && f[0] <= 'z')) &&
+                f[1] == ':' && f[2] == '\\';
+            return drive && f.find_first_of("*?\"<>|/:", 2) == std::string::npos &&
+                f.find("\\\\") == std::string::npos && plain_names(f.substr(3), '\\', true);
+#else
+            return f[0] == '/' && plain_names(f.substr(1), '/', false);
+#endif
+        }
+
+        std::vector<std::string> account_folder_list(const json& a, const std::string& path)
+        {
+            std::vector<std::string> out;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                const json& e = a[i];
+                if (!e.is_string() || !account_folder_form(e.as_string()))
+                    throw schema_error(path + "[" + std::to_string(i) + "]: the full path of a folder of a drive "
+                        "expected");
+                out.push_back(e.as_string());
+            }
+            return out;
+        }
+
         std::vector<std::string> extension_list(const json& a, const std::string& path)
         {
             std::vector<std::string> out;
@@ -202,16 +260,46 @@ namespace training
         return o;
     }
 
-    local_policy local_policy::from_json(const json& value, const std::string& path)
+    document_folders document_folders::from_json(const json& value, const std::string& path)
+    {
+        strict_object o(value, path, 3);
+        document_folders f;
+        if (o.has("included_folders"))
+            f.included_folders = account_folder_list(o.array("included_folders", 64), path + ".included_folders");
+        if (o.has("excluded_folders"))
+            f.excluded_folders = account_folder_list(o.array("excluded_folders", 64), path + ".excluded_folders");
+        const std::string import = o.text("import_folder", 1024, std::string());
+        if (!import.empty())
+        {
+            json one = json::array();
+            one.push_back(import);
+            f.import_folder = account_folder_list(one, path + ".import_folder")[0];
+        }
+        o.done();
+        return f;
+    }
+
+    json document_folders::to_json() const
+    {
+        json o = json::object();
+        o["included_folders"] = string_array(included_folders);
+        o["excluded_folders"] = string_array(excluded_folders);
+        o["import_folder"] = import_folder;
+        return o;
+    }
+
+    local_policy local_policy::from_json(const json& value, const std::string& path, document_folders* former)
     {
         strict_object o(value, path, 32);
         local_policy p;
         if (o.has("families"))
             p.families = o.choices("families", document_families());
+        // The folders of a policy of an earlier delivery, which now belong to the accounts (D20).
+        document_folders old;
         if (o.has("included_folders"))
-            p.included_folders = folder_list(o.array("included_folders", 256), path + ".included_folders");
+            old.included_folders = folder_list(o.array("included_folders", 256), path + ".included_folders");
         if (o.has("excluded_folders"))
-            p.excluded_folders = folder_list(o.array("excluded_folders", 256), path + ".excluded_folders");
+            old.excluded_folders = folder_list(o.array("excluded_folders", 256), path + ".excluded_folders");
         if (o.has("excluded_extensions"))
             p.excluded_extensions = extension_list(o.array("excluded_extensions", 256), path + ".excluded_extensions");
         p.max_file_mb = o.integer("max_file_mb", 1, 4096, 64);
@@ -220,7 +308,7 @@ namespace training
         {
             json one = json::array();
             one.push_back(o.text("import_folder", 1024));
-            p.import_folder = folder_list(one, path + ".import_folder")[0];
+            old.import_folder = folder_list(one, path + ".import_folder")[0];
         }
         p.import_pseudonymize = o.boolean("import_pseudonymize", false);
         p.keep_cities = o.boolean("keep_cities", true);
@@ -240,6 +328,8 @@ namespace training
         if (p.daily_transfer_mb != 0 && p.daily_transfer_mb < 64)
             throw schema_error(path + ".daily_transfer_mb: 0 for no bound, or 64 MB at least");
         o.done();
+        if (former)
+            *former = old;
         return p;
     }
 
@@ -256,13 +346,9 @@ namespace training
     {
         json o = json::object();
         o["families"] = string_array(families);
-        o["included_folders"] = string_array(included_folders);
-        o["excluded_folders"] = string_array(excluded_folders);
         o["excluded_extensions"] = string_array(excluded_extensions);
         o["max_file_mb"] = max_file_mb;
         o["pseudonymize"] = pseudonymize;
-        if (!import_folder.empty())
-            o["import_folder"] = import_folder;
         o["import_pseudonymize"] = import_pseudonymize;
         o["keep_cities"] = keep_cities;
         o["date_shift_days"] = date_shift_days;
@@ -369,7 +455,9 @@ namespace training
             (D18); whether it has texts stays in, since a dataset holds the texts of a foundation or dialogues, never
             both.
         */
-        for (const char* name : {"master_data", "accept_master_data", "master_data_mb", "privacy", "generated_share"})
+        // Nor do the folders of the accounts, which the next inventory follows (D20).
+        for (const char* name : {"master_data", "accept_master_data", "master_data_mb", "privacy", "generated_share",
+                "included_folders", "excluded_folders", "import_folder"})
             o.erase(name);
         if (generated_share > 0)
             o["generated_texts"] = true;
@@ -390,8 +478,6 @@ namespace training
         if (e.local_documents)
         {
             e.families = rules.families.empty() ? local.families : common(local.families, rules.families);
-            e.included_folders = local.included_folders;
-            e.excluded_folders = local.excluded_folders;
             e.excluded_extensions = local.excluded_extensions;
             // A session whose families the computer refuses all reads no local document.
             e.local_documents = !e.families.empty();
@@ -405,15 +491,13 @@ namespace training
         e.min_letter_share = rules.min_letter_share;
         e.max_repetition = rules.max_repetition;
         // The documents of the computer: the stricter of the computer and the master. The import
-        // folder: the computer alone, the folder of the user taking its own pseudonymization (section 6).
+        // folder of an account: the computer alone, the folder taking its own pseudonymization (section 6).
         e.pseudonymize = local.pseudonymize || rules.pseudonymize;
-        if (e.local_documents && !local.import_folder.empty())
+        if (e.local_documents)
         {
-            e.import_folder = local.import_folder;
             e.import_pseudonymize = local.import_pseudonymize;
             e.import_families = rules.families.empty() ? document_families() :
                 common(document_families(), rules.families);
-            e.excluded_folders.push_back(local.import_folder);
         }
         e.keep_cities = local.keep_cities;
         e.date_shift_days = local.date_shift_days;
@@ -426,6 +510,23 @@ namespace training
             e.privacy.max_epsilon = std::max(local.max_epsilon, rules.privacy.max_epsilon);
         e.privacy.delta = std::min(local.delta, rules.privacy.delta);
         return e;
+    }
+
+    effective_policy with_folders(effective_policy policy, const document_folders& folders)
+    {
+        policy.included_folders.clear();
+        policy.excluded_folders.clear();
+        policy.import_folder.clear();
+        if (!policy.local_documents)
+            return policy;
+        policy.included_folders = folders.included_folders;
+        policy.excluded_folders = folders.excluded_folders;
+        policy.import_folder = folders.import_folder;
+        // A policy frozen before D20 names no families for an import folder: the families of the computer hold
+        // there.
+        if (!folders.import_folder.empty() && policy.import_families.empty())
+            policy.import_families = policy.families;
+        return policy;
     }
 
 }

@@ -188,6 +188,7 @@ namespace
         std::string albireo_model;              // the container the Albireo of this computer holds, if any
         std::atomic<long long> offset{0};       // seconds the clock of this computer runs ahead
         std::string inventoried;                // the session of the last inventory
+        document_folders folders;               // those of the account whose documents the inventory reads (D20)
         // The teachers of its Albireo that answered a distillation of its master, and how many questions each took;
         // the requests they took by kind (D18): judge, topic, continuation or other.
         std::mutex teacher_m;
@@ -229,8 +230,11 @@ namespace
             std::string session;
             if (!host->corpus_policy(policy, session))
                 return counts;
+            // The folders of the account, as the service gives them (D20).
+            policy = with_folders(policy, folders);
             inventory_scope scope;
             scope.roots = policy.included_folders;
+            scope.excluded = policy.excluded_folders;
             host->update_corpus(
                 [&](const corpus_builder::visitor& visit) { walk_inventory(scope, policy, now_unix(), visit); },
                 [](const file_facts& f) {
@@ -238,7 +242,7 @@ namespace
                     read_file(f.path, bytes);
                     return extract_text(bytes, family_of(f.path));
                 },
-                nullptr, std::string(), corpus_builder::readiness(), &counts);
+                nullptr, std::string(), corpus_builder::readiness(), &counts, &folders);
             return counts;
         }
 
@@ -271,8 +275,8 @@ namespace
             {
                 s.worker = &worker->client();
                 s.generation = &generation;
-                // The documents of the computer: its folder of documents alone, without Pseudalis.
-                s.policy.included_folders = {join_path(folder, "documents")};
+                // The documents of the computer: the folder of documents of its account alone, without Pseudalis.
+                folders.included_folders = {join_path(folder, "documents")};
                 s.policy.pseudonymize = false;
             }
             // The data of a master: the texts of the files of its folder, as the collector would read them.
@@ -581,8 +585,9 @@ namespace
         rules.generated = true;
         rules.generated_documents = true;
         local_policy policy;
-        policy.included_folders = {join_path(folder, "documents")};
         policy.pseudonymize = false;
+        document_folders mine;
+        mine.included_folders = {join_path(folder, "documents")};
         const std::string session = to_hex(random_bytes(16));
         const std::shared_ptr<student_corpus> corpus = std::make_shared<student_corpus>(j, ws, session,
             random_bytes(32), policy, rules);
@@ -633,8 +638,8 @@ namespace
             return looked >= 3;
         }, 60) && prepared == 0;
         inventory_scope scope;
-        scope.roots = policy.included_folders;
-        const effective_policy effective = corpus->policy();
+        scope.roots = mine.included_folders;
+        const effective_policy effective = with_folders(corpus->policy(), mine);
         const auto inventory = [&] {
             return corpus->update(
                 [&](const corpus_builder::visitor& visit) { walk_inventory(scope, effective, now_unix(), visit); },
@@ -1464,7 +1469,6 @@ int main(int argc, char** argv)
             const double one_spent = one_round.epsilon(1e-6);
             // The policy of the test computers (their folder of documents, without Pseudalis), under a budget.
             local_policy usual;
-            usual.included_folders = {join_path(third.folder, "documents")};
             usual.pseudonymize = false;
             local_policy bounded = usual;
             bounded.noise_floor = 1.0;
@@ -2124,9 +2128,8 @@ int main(int argc, char** argv)
             taught_join.session = taught_session;
             taught_join.offer.memory_mb = 4096;
             // The policies of the test computers, their folder of documents without Pseudalis.
-            const auto usual_of = [](const computer& c) {
+            const auto usual_of = [](const computer&) {
                 local_policy p;
-                p.included_folders = {join_path(c.folder, "documents")};
                 p.pseudonymize = false;
                 return p;
             };
@@ -2322,9 +2325,8 @@ int main(int argc, char** argv)
             examples_join.session = examples_session;
             examples_join.offer.memory_mb = 4096;
             // The policies of the test computers, their folder of documents without Pseudalis.
-            const auto policy_of = [](const computer& c) {
+            const auto policy_of = [](const computer&) {
                 local_policy p;
-                p.included_folders = {join_path(c.folder, "documents")};
                 p.pseudonymize = false;
                 return p;
             };

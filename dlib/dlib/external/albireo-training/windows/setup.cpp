@@ -2865,8 +2865,8 @@ namespace
             for (const char* name : {"settings.json", "service.log", "service.log.1"})
                 remove_file(join_path(data_dir(), name));
             /*
-                The profiles of WebView2 of the windows of the administrators, with what a window set aside, removed
-                through handles without following a link (remove_held()).
+                The profiles of WebView2 of the windows of the administrators of the deliveries before D20, with what a
+                window set aside, removed through handles without following a link (remove_held()).
             */
             std::vector<std::string> profiles = {join_path(data_dir(), "webview2")};
             for (const std::string& name : list_dir(data_dir()))

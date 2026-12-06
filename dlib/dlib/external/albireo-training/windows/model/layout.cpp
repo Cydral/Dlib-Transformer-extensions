@@ -50,8 +50,9 @@ namespace window_model
             {page::computer, card_kind::facts, "card_subscription", true, "link"},
             {page::computer, card_kind::form, "card_computer", false, "computer"},
             {page::computer, card_kind::facts, "card_last_session", false, "history"},
-            {page::documents, card_kind::form, "card_documents", false, "folder"},
-            {page::documents, card_kind::families, "card_corpus", false, "files"},
+            // The folders of the account of the window (D20), and what the computer reads in them.
+            {page::documents, card_kind::form, "card_folders", false, "folder"},
+            {page::documents, card_kind::form, "card_corpus", false, "files"},
             // The levels of protection are said in a sentence each, which the width of the page holds; the card of the
             // personal data takes it as well, above it.
             {page::privacy, card_kind::form, "card_fictive", true, "mask"},
@@ -133,11 +134,15 @@ namespace window_model
             // This computer as its master sees it, and whether it asks to join the sessions of its master on its own.
             {page::computer, "computer_name", "", row_kind::text, "card_computer"},
             {page::computer, "available", "yes", row_kind::toggle, "card_computer"},
-            {page::documents, "included_folders", "", row_kind::folder, "card_documents"},
-            {page::documents, "excluded_folders", "", row_kind::folder, "card_documents"},
-            {page::documents, "max_file_mb", "64", row_kind::number, "card_documents", "unit_mb"},
+            // The folders of the account, saved without the rights of an administrator (D20).
+            {page::documents, "included_folders", "", row_kind::folder, "card_folders"},
+            {page::documents, "excluded_folders", "", row_kind::folder, "card_folders"},
+            {page::documents, "import_folder", "", row_kind::folder, "card_folders", "", "", true},
+            // The families of documents the policy reads, as chips a click selects.
+            {page::documents, "families", "word;powerpoint;excel;pdf;text;markdown;html", row_kind::chips,
+                "card_corpus", "", "word;powerpoint;excel;pdf;text;markdown;html;data;code"},
+            {page::documents, "max_file_mb", "64", row_kind::number, "card_corpus", "unit_mb"},
             {page::privacy, "pseudonymize", "no", row_kind::toggle, "card_fictive"},
-            {page::privacy, "import_folder", "", row_kind::folder, "card_fictive", "", "", true},
             {page::privacy, "import_pseudonymize", "no", row_kind::toggle, "card_fictive"},
             // What this computer gives of its documents, and how blurred its updates on them are, in words.
             {page::privacy, "local_documents", "yes", row_kind::toggle, "card_protection"},
@@ -252,8 +257,9 @@ namespace window_model
             items("languages", 5, 1, 0);
             items("tasks", 10, 0, 0);
             items("refused_licenses", 16, 0, 64);
-            items("included_folders", 256, 0, 0);
-            items("excluded_folders", 256, 0, 0);
+            // The folders of an account, as the service takes them (core/policy.h, document_folders).
+            items("included_folders", 64, 0, 0);
+            items("excluded_folders", 64, 0, 0);
             // The teachers: eight at most, each with a weight of 1 to 100.
             items("teachers", 8, 0, 0);
             g.back().low = 1;
@@ -297,6 +303,9 @@ namespace window_model
             {page::computer, "inventory", "card_subscription"},
             {page::computer, "leave", "card_subscription", st::danger, r::administrator, "confirm_leave"},
             {page::computer, "save_computer", "card_computer", st::primary},
+            {page::documents, "save_folders", "card_folders", st::primary, r::anyone},
+            // The folders of the policy of an earlier delivery, which an administrator forgets for every account.
+            {page::documents, "forget_former", "card_folders", st::danger, r::administrator, "confirm_forget_former"},
             {page::documents, "inventory", "card_corpus"},
             {page::documents, "purge_datasets", "card_corpus", st::danger, r::administrator, "confirm_purge_datasets"},
             {page::documents, "save_policy", "", st::primary},
@@ -323,9 +332,9 @@ namespace window_model
     std::vector<std::string> rows_read(const std::string& action)
     {
         static const std::map<std::string, std::vector<std::string>> read = {
-            {"save_policy", {"included_folders", "excluded_folders", "import_folder", "max_file_mb", "pseudonymize",
-                "import_pseudonymize", "local_documents", "teacher_generation", "teacher_documents",
-                "refused_licenses", "daily_transfer_mb", "protection"}},
+            {"save_policy", {"families", "max_file_mb", "pseudonymize", "import_pseudonymize", "local_documents",
+                "teacher_generation", "teacher_documents", "refused_licenses", "daily_transfer_mb", "protection"}},
+            {"save_folders", {"included_folders", "excluded_folders", "import_folder"}},
             {"create", {"schema_name", "title", "architecture", "objective", "data_folder", "base_model",
                 "adapter_rank", "adapter_exact", "start_from", "rounds", "round_minutes", "min_students",
                 "secure_aggregation", "min_contribution", "students_write", "students_documents", "teacher_rule",

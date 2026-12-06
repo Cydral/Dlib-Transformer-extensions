@@ -10,14 +10,15 @@
 #include <string>
 
 /*
-    The window of the component: albireo-training.exe --window, a process of its own that the icon starts. It hosts
-    in WebView2 the page of the window (windows/web), served from the folder of the program under a host name of its
-    own, and gives it the layout and the state of the service written by the portable model (windows/model/view.h);
-    the actions of the page come back as messages, which the window turns into requests (windows/model/requests.h)
-    and sends to the service itself. Started by an administrator with --admin through the prompt of Windows, the
-    window runs elevated and takes every action at once; started otherwise, it shows the state and asks for that mode
-    when an action needs it, the window of the administrator taking its place. Nothing of the page reaches a command
-    line, and the page reaches nothing but the messages the window reads.
+    The window of the component: albireo-training.exe --window, a process of its own that the icon starts, always
+    without elevation (D20). It hosts in WebView2 the page of the window (windows/web), served from the folder of the
+    program under a host name of its own, and gives it the layout and the state of the service written by the
+    portable model (windows/model/view.h); the actions of the page come back as messages, which the window turns into
+    requests (windows/model/requests.h). Those any account runs, the folders of its documents among them, go to the
+    service at once; those of an administrator are staged at the service and confirmed by the program of the installed
+    component, elevated through the prompt of Windows (--confirm), which shows every value it sends in a dialog that
+    no program without elevation can answer. Nothing of the page reaches a command line, and the page reaches nothing
+    but the messages the window reads.
 */
 
 namespace albireo
@@ -28,30 +29,29 @@ namespace window_host
 {
     /*
         The window of the icon of the session (windows/tray.cpp), which runs with the rights of its user, and the
-        requests the window of an administrator posts to it, so that the elevated window starts no program and calls
-        no other one itself: open an address of the component (wParam: 1 the website, 2 the project), or the window of
-        the user on a page (wParam: its index among window_model::page). The icon opens nothing else, whoever posts.
+        request an elevated start of the window posts to it, so that the window opens with the rights of the user on a
+        page (wParam: its index among window_model::page). The icon opens nothing else, whoever posts.
     */
     const wchar_t* const tray_class = L"AlbireoTrainingTray";
-    const UINT tray_open_link = WM_APP + 5;
     const UINT tray_open_window = WM_APP + 6;
 
     /*!
         ensures
             - Runs the window until it closes and returns the code of the process. arguments are those after
-              --window: "--admin" for the window of an administrator, which only an elevated process opens, and
-              "--page <name>" for the page shown first (window_model::page_name()).
+              --window: "--page <name>" for the page shown first (window_model::page_name()).
             - A window already open in the session takes the page asked and comes to the front, and this process
-              ends; the window of an administrator closes the other one of the session.
+              ends.
+            - An elevated process opens no window: it asks the icon of the session to open the window of its user, or
+              says how to open it, and ends.
     !*/
     int run(HINSTANCE instance, const std::wstring& arguments);
 
     /*!
         ensures
-            - Starts the program of the window for the page named, through the prompt of elevation of Windows when
-              administrator is true; returns whether the program started (false when that prompt was declined).
+            - Starts the program of the window for the page named, without elevation; returns whether the program
+              started.
     !*/
-    bool start(const std::string& page, bool administrator);
+    bool start(const std::string& page);
 
     /*!
         ensures
@@ -59,6 +59,19 @@ namespace window_host
               installed component, which the folder of its service gives: such a process loads nothing more.
     !*/
     bool elevated_outside();
+
+    /*!
+        requires
+            - This process runs elevated from the folder of the installed component (elevated_outside() is false).
+        ensures
+            - Takes from the service the change staged under name (32 hexadecimal digits) by the window of an
+              account (D20), shows the administrator the action, the account and every value of its requests in a
+              dialog of its own, then sends them once confirmed and gives their replies back to the service, which the
+              window reads; a change declined is sent nowhere. Returns 0 once the requests were sent, 1 when the
+              change was declined or could not be taken, 2 for a process not elevated or a name out of form.
+    !*/
+    int confirm(const std::wstring& name);
+
     /*!
         ensures
             - Starts the program of the folder of the service with --accelerator value through the prompt of

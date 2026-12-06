@@ -162,11 +162,14 @@ namespace training
 
     corpus_builder::counts student_corpus::update(const corpus_builder::walker& walk, int64_t now,
         const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo, const std::string& writer,
-        const corpus_builder::readiness& ready)
+        const corpus_builder::readiness& ready, const document_folders* folders)
     {
         std::lock_guard<std::mutex> lock(m_);
         if (cancelled_)
             throw std::runtime_error("the subscription ended: no inventory");
+        // The folders of the account whose documents this inventory reads (D20).
+        if (folders)
+            builder_->set_folders(*folders);
         // A session that gives the computer no document to read takes no inventory.
         if (!builder_->policy().local_documents)
             return corpus_builder::counts();

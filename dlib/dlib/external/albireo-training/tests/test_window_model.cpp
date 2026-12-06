@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../common/version.h"
+#include "../core/staged.h"
 #include "../windows/model/icon_view.h"
 #include "../windows/model/layout.h"
 #include "../windows/model/lists.h"
@@ -37,6 +38,8 @@
 
 using namespace albireo;
 using namespace albireo::training::window_model;
+using albireo::training::staged_actions;
+using albireo::training::staged_values_fit;
 
 namespace
 {
@@ -299,20 +302,20 @@ namespace
         check(own.lines.size() == 5 && level == 4 && own.values[4] == "own" &&
             own.lines[4] == say("protection_own", language::french, {{"{n}", "7,00"}, {"{e}", "-"}}),
             "a policy of no level shows its own values after the four levels");
-        bool folders = true;
         const json policy = json::parse_or_null(R"({"pseudonymize": false, "refused_licenses": ["a", "b"],
-            "max_file_mb": 12, "daily_transfer_mb": 128})");
-        std::map<std::string, std::string> v = policy_values(policy, folders);
-        check(!folders && !v.count("included_folders") && v["pseudonymize"] == "no" && v["local_documents"] == "yes" &&
-            v["refused_licenses"] == "a; b" && v["max_file_mb"] == "12" && v["daily_transfer_mb"] == "128",
-            "the policy fills its rows, its folders left out unless the service gives them");
-        json with_folders = policy;
-        with_folders["included_folders"] = json::parse_or_null(R"(["C:\\Docs"])");
-        with_folders["excluded_folders"] = json::array();
-        v = policy_values(with_folders, folders);
-        check(folders && v["included_folders"] == "C:\\Docs" && v["excluded_folders"].empty() &&
-            policy_values(json(), folders).empty() && !folders, "the folders when the service gives them, nothing "
-            "without a policy");
+            "max_file_mb": 12, "daily_transfer_mb": 128, "families": ["word", "pdf"]})");
+        std::map<std::string, std::string> v = policy_values(policy);
+        check(!v.count("included_folders") && v["pseudonymize"] == "no" && v["local_documents"] == "yes" &&
+            v["refused_licenses"] == "a; b" && v["max_file_mb"] == "12" && v["daily_transfer_mb"] == "128" &&
+            v["families"] == "word;pdf" && policy_values(json()).empty(),
+            "the policy fills its rows, its families as the chips write them, nothing without a policy");
+        // The folders of the account of the window (D20).
+        const json account = json::parse_or_null(R"({"known": true, "own": true, "folders": {"included_folders":
+            ["C:\\Docs", "D:\\Notes"], "excluded_folders": [], "import_folder": "E:\\Import"}})");
+        v = folder_values(account);
+        check(v["included_folders"] == "C:\\Docs; D:\\Notes" && v["excluded_folders"].empty() &&
+            v["import_folder"] == "E:\\Import" && folder_values(json()).empty(),
+            "the folders of the account fill their rows, nothing without an account");
     }
 
     // A card of a page, by the page and the key of the card.
@@ -424,15 +427,17 @@ namespace
             requests_of("no such action", f, json()).requests.size() == 0,
             "while the service does not answer, every action that asks it says so and sends nothing");
         {
-            // What the window of an administrator asks to confirm (D15): every value of a request but its type, none
-            // cut, a list value by value, the characters that would change how a line reads named; a policy by what
-            // changes against the one the service holds.
+            /*
+                What the elevated program asks an administrator to confirm (D15, D20): every value of a request but
+                its type, none cut, a list value by value, the characters that would change how a line reads named;
+                a policy by what changes against the one the service holds.
+            */
             json q = json::object();
             q["type"] = "policy";
             json policy = json::object();
-            policy["included_folders"] = json::array();
-            policy["included_folders"].push_back("C:\\Users\\Ana\\Documents");
-            policy["included_folders"].push_back("D:\\Notes");
+            policy["families"] = json::array();
+            policy["families"].push_back("word");
+            policy["families"].push_back("pdf");
             policy["pseudonymize"] = false;
             policy["keep"] = true;
             q["policy"] = policy;
@@ -440,8 +445,8 @@ namespace
             q["note"] = std::string(700, 'a') + "\xE2\x80\xAE" + "end";
             const std::string said = request_summary(q, language::french);
             json held = json::object(), before = json::object();
-            held["included_folders"] = json::array();
-            held["included_folders"].push_back("C:\\Users\\Ana\\Documents");
+            held["families"] = json::array();
+            held["families"].push_back("word");
             held["pseudonymize"] = true;
             held["max_file_mb"] = 64;
             held["keep"] = "true";
@@ -450,8 +455,8 @@ namespace
             const auto has = [&changed](const std::string& line) {
                 return std::find(changed.begin(), changed.end(), line) != changed.end();
             };
-            check(said.find("policy.included_folders : C:\\Users\\Ana\\Documents\n") != std::string::npos &&
-                  said.find("policy.included_folders : D:\\Notes\n") != std::string::npos &&
+            check(said.find("policy.families : word\n") != std::string::npos &&
+                  said.find("policy.families : pdf\n") != std::string::npos &&
                   said.find("policy.pseudonymize : false\n") != std::string::npos &&
                   said.find(std::string(700, 'a') + "<U+202E>end") != std::string::npos &&
                   said.find("type") == std::string::npos && said.find("odd : <?><?><U+003C><U+00A0>\n") !=
@@ -459,9 +464,9 @@ namespace
                 "the confirmation of an administrator names every value of a request, none cut, a mark of direction, "
                 "a space other than the space and a sign of its names by their code points, bytes of no character "
                 "as such");
-            check(has("policy.included_folders: + D:\\Notes") && has("policy.pseudonymize: true -> false") &&
+            check(has("policy.families: + pdf") && has("policy.pseudonymize: true -> false") &&
                   has("policy.keep: true -> true") &&
-                  has("policy.max_file_mb: - 64") && !has("policy.included_folders: + C:\\Users\\Ana\\Documents"),
+                  has("policy.max_file_mb: - 64") && !has("policy.families: + word"),
                 "a policy is confirmed by what changes against the one the service holds, a type that changes "
                 "included");
         }
@@ -519,6 +524,18 @@ namespace
             "the tasks of the synthetic data are known, and a foundation takes those that write texts alone (D18)");
     }
 
+    // Whether the requests of an action are of the types the service stages for it, no more of them than it sends.
+    bool staged_fits(const std::string& action, const action_requests& r)
+    {
+        const auto known = staged_actions().find(action);
+        if (known == staged_actions().end() || r.requests.size() > known->second.most)
+            return false;
+        for (const json& q : r.requests.elements())
+            if (!known->second.types.count(q["type"].as_string()))
+                return false;
+        return true;
+    }
+
     form policy_form()
     {
         form f;
@@ -526,7 +543,7 @@ namespace
             {"teacher_generation", "yes"}, {"teacher_documents", "no"}, {"daily_transfer_mb", "0"},
             {"max_file_mb", "99999"}, {"refused_licenses", "cc-by-nc; research only"},
             {"included_folders", "C:\\Users\\a\\Documents; D:\\Corpus"}, {"excluded_folders", ""},
-            {"import_folder", " "}};
+            {"import_folder", " "}, {"families", "word;pdf;pdf"}};
         f.policy_read = "abc";
         return f;
     }
@@ -539,15 +556,27 @@ namespace
         check(r.refusal.empty() && r.requests.size() == 1 && first(r)["type"].as_string() == "policy" &&
             first(r)["read"].as_string() == "abc" && p["max_file_mb"].as_int() == 4096 &&
             p["pseudonymize"].as_bool() && !p["teacher_documents"].as_bool() &&
-            p["refused_licenses"].size() == 2 && !p.contains("included_folders") && !p.contains("noise_floor"),
-            "a policy saved keeps its folders out unless the page read them, and bounds the size of a file");
-        f.folders_known = true;
+            p["refused_licenses"].size() == 2 && !p.contains("included_folders") && !p.contains("import_folder") &&
+            !p.contains("noise_floor") && p["families"].size() == 2 && p["families"][size_t(1)].as_string() == "pdf",
+            "a policy saved holds the families of its chips once each, never a folder, and bounds the size of a file");
         f.protection_level = 2;
         r = requests_of("save_policy", f, json::object());
         const json& q = first(r)["fields"];
-        check(q["included_folders"].size() == 2 && q["excluded_folders"].size() == 0 &&
-            q["import_folder"].as_string().empty() && q["noise_floor"].as_double() == 13 &&
-            q["max_epsilon"].as_double() == 4, "the folders read, and a level of protection chosen anew, go with it");
+        check(q["noise_floor"].as_double() == 13 && q["max_epsilon"].as_double() == 4,
+            "a level of protection chosen anew goes with it");
+        f = policy_form();
+        f.fields["families"] = "word;archives";
+        r = requests_of("save_policy", f, json::object());
+        check(r.refusal == "bad_family" && r.row == "families" && r.requests.size() == 0,
+            "a family the component does not read saves nothing, under a refusal of its own");
+        // The folders of the account of the window (D20), apart from the policy and without its rights.
+        f = policy_form();
+        r = requests_of("save_folders", f, json::object());
+        const json& folders = first(r)["folders"];
+        check(r.refusal.empty() && first(r)["type"].as_string() == "account_folders" && r.note == "folders_saved" &&
+            folders["included_folders"].size() == 2 && folders["excluded_folders"].size() == 0 &&
+            folders["import_folder"].as_string().empty() && !first(r).contains("read"),
+            "the folders of the account go alone, the included ones one by one");
         f = policy_form();
         f.fields["pseudonymize"] = "maybe";
         check(requests_of("save_policy", f, json::object()).refusal == "yes_no", "a choice mistyped saves nothing");
@@ -819,6 +848,7 @@ namespace
         r = requests_of("accept", f, status);
         check(r.requests.size() == 64 && r.note == "assign_first" && first(r)["key"].as_string() == "k-wait",
             "the requests waiting in the schema shown are accepted 64 at a time");
+        check(staged_fits("accept", r), "the 64 acceptances of one action are one change the service stages");
         f.schema = "no such session";
         r = requests_of("accept", f, json::object());
         check(r.requests.size() == 0 && r.refusal == "no_pending", "no request waiting is said so");
@@ -1017,15 +1047,31 @@ namespace
             rows_of["teachers"]["guide"]["max_items"].as_int() == 8 &&
             rows_of["refused_licenses"]["kind"].as_string() == "tags" &&
             rows_of["refused_licenses"]["guide"]["max_bytes"].as_int() == 64 &&
+            rows_of["included_folders"]["guide"]["max_items"].as_int() == 64 &&
             !rows_of["pseudonymize"].contains("guide"),
             "a row gives what guides its filling: bounds, forms, values to tick and the most items of a list");
+        // The families of documents as chips, each named by a text of its own (test_window_bounds checks them against
+        // the families of the core).
+        const std::vector<std::string> keys = text_keys();
+        const json& families = rows_of["families"]["choices"];
+        bool families_named = families["values"].size() == 9 && families["lines"].size() == 9;
+        for (size_t k = 0; families_named && k < 9; ++k)
+            families_named = c(families["lines"])[k].as_string() == text("family_" +
+                c(families["values"])[k].as_string(), en) && std::count(keys.begin(), keys.end(), "family_" +
+                c(families["values"])[k].as_string()) == 1;
+        check(rows_of["families"]["kind"].as_string() == "chips" && families_named &&
+            rows_of["families"]["page"].as_string() == "documents",
+            "the families of documents are chips of the page of the data, each named by a text of its own");
         const json& purge = layout["actions"]["purge"];
         check(purge["style"].as_string() == "danger" && purge["reach"].as_string() == "administrator" &&
             purge["confirm"].as_string() == text("confirm_purge", en) &&
             layout["actions"]["check_updates"]["reach"].as_string() == "anyone" &&
+            layout["actions"]["save_folders"]["reach"].as_string() == "anyone" &&
+            layout["actions"]["save_policy"]["reach"].as_string() == "administrator" &&
             layout["actions"]["open_site"]["reach"].as_string() == "window" &&
             !layout["actions"]["create"].contains("confirm"),
-            "an action gives its style, who may run it and the question it asks first");
+            "an action gives its style, who may run it and the question it asks first, the folders of an account "
+            "saved by anyone");
         check(layout["texts"].size() == text_keys().size() && french["language"].as_string() == "fr" &&
             french["texts"]["role_student"].as_string() == "\xC3\x89l\xC3\xA8ve" &&
             french["pages"]["documents"]["bar"].size() == 1 &&
@@ -1069,7 +1115,7 @@ namespace
         const json s = sample_status();
         const json st = state_json(s, view_choices(), en);
         const json& hero = st["hero"];
-        check(st["service"].as_bool(false) && st["leads"].as_bool(false) && !st["administrator"].as_bool(true) &&
+        check(st["service"].as_bool(false) && st["leads"].as_bool(false) && !st.contains("administrator") &&
             hero["tone"].as_string() == "caution" && hero["title"].as_string() == text("paused", en) &&
             hero["detail"].as_string() == say("hero_resume_in", en, {{"{m}", "3"}}) && hero["reasons"].size() == 3 &&
             lists(hero["reasons"], text("pause_user_active", en)) && lists(hero["reasons"], "something_new") &&
@@ -1099,8 +1145,11 @@ namespace
         check(gauges.size() == 4 && c(gauges)[size_t(0)]["value"].as_string() == "85.5 \xC2\xB0" "C" &&
             c(gauges)[size_t(0)]["tone"].as_string() == "caution" &&
             c(gauges)[size_t(1)]["value"].as_string() == "42 %" && c(gauges)[size_t(2)]["value"].as_string() ==
-            "1 %" && c(gauges)[size_t(3)]["tone"].as_string() == "caution",
-            "the gauges give a warm processor, the memory left, the cap and the graphics card other programs take");
+            "1 %" && c(gauges)[size_t(3)]["tone"].as_string() == "caution" &&
+            c(gauges)[size_t(1)]["note"].as_string() == say("gauge_memory_note", en, {{"{m}", "20 %"},
+            {"{r}", "30 %"}}),
+            "the gauges give a warm processor, the memory left with the floor and the margin the protection applies, "
+            "the cap and the graphics card other programs take");
         const json& events = st["events"];
         check(events.size() == 3 && c(events)[size_t(0)]["text"].as_string() == "plain" &&
             !c(events)[size_t(0)].contains("time") && c(events)[size_t(0)]["role"].as_string() == "service" &&
@@ -1126,16 +1175,48 @@ namespace
             lists(g["refused"], say("refused_reason", en, {{"{r}", "unknown_reason"}, {"{n}", "1"}})),
             "a generation gives its step, its download, its teacher, its share and the dialogues refused with their "
             "reasons");
-        check(st["families"].size() == 3 && c(st["families"])[size_t(0)].as_string() == text("family_text", en) &&
-            c(st["families"])[size_t(2)].as_string() == "spreadsheets_of_tomorrow",
-            "the families of the policy in words, an unknown one as the service names it");
         const json& values = st["values"];
         check(values["wait_idle"].as_string() == "yes" && values["idle_minutes"].as_string() == "5" &&
             values["memory_floor"].as_string() == "20" && values["upload_bytes_per_second"].as_string() == "4000" &&
             values["relay_url"].as_string() == "https://relay.example/api/" &&
             values["max_file_mb"].as_string() == "64" && !values.contains("master_fingerprint") &&
-            !st["folders_known"].as_bool(true), "the rows take the rules of the activity in their units, the relay "
-            "and the policy, its folders left out unless the service gives them");
+            values["families"].as_string() == "text;pdf;spreadsheets_of_tomorrow" &&
+            !values.contains("included_folders") && !st.contains("folders_known") && !st.contains("families"),
+            "the rows take the rules of the activity in their units, the relay and the policy, its families for the "
+            "chips, and no folder without the account of the window");
+        // The folders of the account of the window (D20): its own, saved without the rights of an administrator.
+        json mine = sample_status();
+        mine["account"] = json::parse_or_null(R"({"known": true, "source": "own", "folders": {"included_folders":
+            ["C:\\Docs"], "excluded_folders": ["C:\\Docs\\Private"], "import_folder": ""}})");
+        const json owned = state_json(mine, view_choices(), en);
+        json unknown = sample_status();
+        unknown["account"] = json::parse_or_null(R"({"known": false, "source": "unknown", "folders": {}})");
+        const json unread = state_json(unknown, view_choices(), en);
+        check(owned["values"]["included_folders"].as_string() == "C:\\Docs" &&
+            owned["values"]["excluded_folders"].as_string() == "C:\\Docs\\Private" &&
+            owned["actions"]["save_folders"].as_bool(false) &&
+            owned["cards"]["card_folders"]["note"].as_string() == text("folders_own", en) &&
+            !unread["actions"]["save_folders"].as_bool(true) &&
+            unread["cards"]["card_folders"]["note"].as_string() == text("folders_unknown", en) &&
+            st["cards"]["card_folders"]["note"].as_string() == text("folders_unknown", en),
+            "the folders of the account fill their rows, which an account the service could not read cannot save");
+        // Folders of the former policy, which stay unseen, none, or folders out of their form, which read nothing.
+        const auto note_of = [&](const char* source) {
+            json status = sample_status();
+            status["account"] = json::object();
+            status["account"]["known"] = true;
+            status["account"]["source"] = source;
+            status["account"]["folders"] = json::object();
+            const json shown = state_json(status, view_choices(), en);
+            return shown["cards"]["card_folders"]["note"].as_string() + "|" +
+                shown["cards"]["card_folders"]["note_tone"].as_string() + "|" +
+                (shown["values"]["included_folders"].as_string().empty() ? "empty" : "filled");
+        };
+        check(note_of("former") == text("folders_former", en) + "|dim|empty" &&
+            note_of("profile") == text("folders_profile", en) + "|dim|empty" &&
+            note_of("invalid") == text("folders_invalid", en) + "|caution|empty",
+            "the card of the folders says where they come from: the former policy, the profile, or folders out of "
+            "their form, said as a caution");
         const json& a = st["actions"];
         check(!a["enable"].as_bool(true) && a["disable"].as_bool(false) && a["pause"].as_bool(false) &&
             !a["resume"].as_bool(true) && !a["purge"].as_bool(true) && a["leave"].as_bool(false) &&
@@ -1147,17 +1228,15 @@ namespace
             c(french["gauges"])[size_t(0)]["value"].as_string() == "85,5 \xC2\xB0" "C" &&
             fact_of(french["cards"]["card_workspace"], text("fact_budget", language::french)) == "10,0 " +
             text("unit_gib", language::french), "the state in French, its decimals after a comma");
-        // A computation under way, in the mode of an administrator.
+        // A computation under way.
         json computing = sample_status();
         computing["compute"] = true;
         computing["reduced"] = json::parse_or_null(R"(["cpu_warm"])");
         computing["cpu_cap"] = 45;
-        view_choices administrator;
-        administrator.administrator = true;
-        const json busy = state_json(computing, administrator, en);
+        const json busy = state_json(computing, view_choices(), en);
         check(busy["hero"]["tone"].as_string() == "good" &&
             busy["hero"]["detail"].as_string() == say("hero_computing_detail", en, {{"{c}", "45"}}) &&
-            lists(busy["hero"]["reasons"], text("reduced_cpu_warm", en)) && busy["administrator"].as_bool(false) &&
+            lists(busy["hero"]["reasons"], text("reduced_cpu_warm", en)) &&
             c(busy["gauges"])[size_t(2)]["tone"].as_string() == "accent",
             "a computation under way says its cap and what lowers it");
         // A component switched on whose worker cannot be confined, then a component switched off: the switch decides
@@ -1440,6 +1519,109 @@ namespace
     }
 }
 
+namespace
+{
+    // The actions an administrator confirms, as the service stages them (core/staged.h, D20).
+    void staged_requests()
+    {
+        std::set<std::string> labels;
+        bool staged = true;
+        for (const action_spec& a : actions())
+        {
+            labels.insert(a.label);
+            if (a.reach == action_reach::administrator)
+                staged = staged && staged_actions().count(a.label) == 1;
+        }
+        bool listed = staged_actions().count("save_folders") == 1;
+        for (const auto& kv : staged_actions())
+            listed = listed && labels.count(kv.first) == 1;
+        check(staged && listed, "every action of an administrator is one the service stages, the folders of an "
+            "account among them, and the service stages no action the window lacks");
+        // Every request the window builds for such an action, from the forms and the states of these tests.
+        json pool = json::object();
+        pool["compute"] = false;
+        pool["roles"] = pool_roles();
+        const std::vector<json> statuses = {json::object(), sample_status(), pool};
+        std::vector<form> forms = {form(), policy_form(), master_form()};
+        for (const pool_entry& e : pool_of(pool_roles()))
+        {
+            form f;
+            f.chosen = e;
+            forms.push_back(f);
+            f.schema = "s2";
+            f.teacher_rank = -1;
+            forms.push_back(f);
+        }
+        std::set<std::string> built;
+        bool fits = true;
+        for (const auto& kv : staged_actions())
+            for (const json& status : statuses)
+                for (const form& f : forms)
+                {
+                    const action_requests r = requests_of(kv.first, f, status);
+                    if (r.requests.size() == 0)
+                        continue;
+                    built.insert(kv.first);
+                    fits = fits && staged_fits(kv.first, r);
+                }
+        check(fits && built.size() >= 20, "each request the window builds for an action of an administrator is of a "
+            "type the service stages for that action (" + std::to_string(built.size()) + " actions built)");
+        // Values that fit their action where two actions send requests of one type, those the window builds among
+        // them.
+        const std::string at = "https://relay.example/api/training/v1/";
+        json relay = json::object();
+        relay["compute"] = false;
+        relay["relay"] = json::object();
+        relay["relay"]["url"] = at;
+        form typed;
+        typed.fields = {{"relay_url", "https://other.example/api/training/v1/"}, {"grant", "abc.def"}};
+        const json removal = first(requests_of("remove_grant", form(), relay));
+        const json saved = first(requests_of("save", typed, relay));
+        const json on = first(requests_of("enable", form(), relay)), off = first(requests_of("disable", form(), relay));
+        json moved = removal, kept = removal, emptied = saved;
+        moved["settings"]["url"] = "https://other.example/api/training/v1/";
+        kept["settings"].erase("grant");
+        emptied["settings"]["grant"] = std::string();
+        std::string why;
+        check(staged_values_fit("enable", on, at, why) && !staged_values_fit("enable", off, at, why) &&
+            staged_values_fit("disable", off, at, why) && !staged_values_fit("disable", on, at, why) &&
+            staged_values_fit("remove_grant", removal, at, why) &&
+            !staged_values_fit("remove_grant", moved, at, why) &&
+            !staged_values_fit("remove_grant", kept, at, why) && staged_values_fit("save", saved, at, why) &&
+            !staged_values_fit("save", emptied, at, why) && staged_values_fit("save_policy", removal, at, why),
+            "the values of a change fit its action: Enable turns on and Disable off, Remove the grant keeps the "
+            "address and removes the grant, and Save never removes it");
+        /*
+            The folders of the former policy, which an administrator forgets once some remain, from any account: one
+            with folders of its own too, the service forgetting them for every account.
+        */
+        json former = sample_status(), none = sample_status(), both = sample_status();
+        former["account"] = json::parse_or_null(R"({"known": true, "source": "former", "former": true, "own": false})");
+        none["account"] = json::parse_or_null(R"({"known": true, "source": "own", "former": false, "own": true})");
+        both["account"] = json::parse_or_null(R"({"known": true, "source": "own", "former": true, "own": true})");
+        check(state_json(former, view_choices(), language::english)["actions"]["forget_former"].as_bool(false) &&
+            state_json(both, view_choices(), language::english)["actions"]["forget_former"].as_bool(false) &&
+            !state_json(none, view_choices(), language::english)["actions"]["forget_former"].as_bool(true) &&
+            first(requests_of("forget_former", form(), former))["type"].as_string() == "former_folders_clear",
+            "the folders of the former policy are forgotten by an administrator while some remain");
+        // An account on the folders of the former policy names the folders it reads, which replace them all.
+        form only_excluded;
+        only_excluded.fields = {{"included_folders", ""}, {"excluded_folders", "C:\\Users\\a\\Private"},
+            {"import_folder", ""}};
+        const action_requests from_former = requests_of("save_folders", only_excluded, former);
+        const action_requests from_own = requests_of("save_folders", only_excluded, none);
+        // Former folders out of their form leave the account without folders of its own all the same.
+        json invalid = former;
+        invalid["account"]["source"] = "invalid";
+        const action_requests from_invalid = requests_of("save_folders", only_excluded, invalid);
+        check(from_former.refusal == "folders_name_read" && from_former.row == "included_folders" &&
+            from_invalid.refusal == "folders_name_read" && from_own.refusal.empty() &&
+            first(from_own)["folders"]["excluded_folders"].size() == 1,
+            "an account on the folders of the former policy names the folders it reads, an exclusion alone never "
+            "widening what it reads to its whole profile");
+    }
+}
+
 int main()
 {
     try
@@ -1462,6 +1644,7 @@ int main()
         engines_and_defaults();
         waiting_in_the_pool();
         sentences_of_the_window();
+        staged_requests();
     }
     catch (const std::exception& e)
     {

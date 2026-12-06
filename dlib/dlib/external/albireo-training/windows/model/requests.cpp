@@ -314,20 +314,26 @@ namespace window_model
             const long long daily = f.number("daily_transfer_mb", -1);
             if (daily < 0 || daily > (1LL << 24) || (daily > 0 && daily < 64))
                 return refused_row("daily_quota_form", "daily_transfer_mb");
-            // The fields the page shows, the folders only when it read them: the window keeps every other choice of
-            // the current policy.
-            json p = json::object();
-            if (f.folders_known)
+            /*
+                The fields the page shows: the window keeps every other choice of the current policy. The families of
+                documents are those of the chips, a family the component does not read refused: the families of the
+                core (document_families()), which test_window_bounds checks.
+            */
+            static const std::vector<std::string> families_read = {"word", "powerpoint", "excel", "pdf", "text",
+                "markdown", "html", "data", "code"};
+            json families = json::array();
+            for (const std::string& family : typed_list(f.field("families")))
             {
-                json included = json::array(), excluded = json::array();
-                for (const std::string& folder : typed_list(f.field("included_folders")))
-                    included.push_back(folder);
-                for (const std::string& folder : typed_list(f.field("excluded_folders")))
-                    excluded.push_back(folder);
-                p["included_folders"] = included;
-                p["excluded_folders"] = excluded;
-                p["import_folder"] = trimmed(f.field("import_folder"));
+                if (std::find(families_read.begin(), families_read.end(), family) == families_read.end())
+                    return refused_row("bad_family", "families");
+                bool twice = false;
+                for (const json& held : families.elements())
+                    twice = twice || held.as_string() == family;
+                if (!twice)
+                    families.push_back(family);
             }
+            json p = json::object();
+            p["families"] = families;
             p["max_file_mb"] = clamped(f.number("max_file_mb", 64), 1, 4096);
             p["pseudonymize"] = pseudonymize;
             p["import_pseudonymize"] = import_pseudonymize;
@@ -350,6 +356,32 @@ namespace window_model
             q["fields"] = p;
             q["read"] = f.policy_read;
             return one(q);
+        }
+        if (action == "save_folders")
+        {
+            // The folders of the account of the window (D20), which it saves without the rights of an administrator.
+            json included = json::array(), excluded = json::array();
+            for (const std::string& folder : typed_list(f.field("included_folders")))
+                included.push_back(folder);
+            for (const std::string& folder : typed_list(f.field("excluded_folders")))
+                excluded.push_back(folder);
+            json folders = json::object();
+            folders["included_folders"] = included;
+            folders["excluded_folders"] = excluded;
+            folders["import_folder"] = trimmed(f.field("import_folder"));
+            /*
+                An account that reads the folders of the former policy, which stay unseen, replaces them all with its
+                own: folders that name none to read would read its whole profile instead.
+            */
+            const json& account = status["account"];
+            if (account["former"].as_bool(false) && !account["own"].as_bool(false) && included.size() == 0 &&
+                    (excluded.size() > 0 || !folders["import_folder"].as_string().empty()))
+                return refused_row("folders_name_read", "included_folders");
+            q["type"] = "account_folders";
+            q["folders"] = folders;
+            action_requests a = one(q);
+            a.note = "folders_saved";
+            return a;
         }
         if (action == "create" || action == "new_version")
         {
@@ -726,7 +758,7 @@ namespace window_model
         static const std::map<std::string, std::string> plain = {{"stop_generation", "distillation_stop"},
             {"clear_generation", "distillation_clear"}, {"show_key", "master_key"}, {"leave", "student_leave"},
             {"inventory", "inventory"}, {"lead", "master_become"}, {"selftest", "selftest"},
-            {"purge_datasets", "student_datasets_purge"},
+            {"purge_datasets", "student_datasets_purge"}, {"forget_former", "former_folders_clear"},
             {"check_updates", "update_check"}};
         const auto at = plain.find(action);
         if (at == plain.end())
@@ -896,7 +928,9 @@ namespace window_model
         std::vector<std::string> lines;
         for (const auto& member : request.items())
         {
-            if (member.first == "type")
+            // The type names the request, and the settings it was built over ("base") match those shown, which
+            // the elevated program checks before it shows the change.
+            if (member.first == "type" || member.first == "base")
                 continue;
             std::vector<flat_value> now;
             flatten(member.second, shown(member.first), now);

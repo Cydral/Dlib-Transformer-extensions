@@ -454,21 +454,22 @@ namespace training
     corpus_builder::counts corpus_builder::update(const inventory_scope& scope, int64_t now, const reader& read,
         const pseudonymizer& pseudo, const std::string& writer, const readiness& ready)
     {
+        const effective_policy walked = walked_policy();
         return update([&](const visitor& visit) {
             // The walk of the computer never enters the import folder, which has a walk of its own
             // with the families the session allows.
             inventory_scope computer = scope;
-            if (!policy_.import_folder.empty())
-                computer.excluded.push_back(policy_.import_folder);
-            walk_inventory(computer, policy_, now, visit);
-            if (!policy_.import_folder.empty())
+            if (!walked.import_folder.empty())
+                computer.excluded.push_back(walked.import_folder);
+            walk_inventory(computer, walked, now, visit);
+            if (!walked.import_folder.empty())
             {
                 inventory_scope import = scope;
-                import.roots = { policy_.import_folder };
+                import.roots = { walked.import_folder };
                 import.excluded.erase(std::remove(import.excluded.begin(), import.excluded.end(),
-                    policy_.import_folder), import.excluded.end());
-                effective_policy p = policy_;
-                p.families = policy_.import_families;
+                    walked.import_folder), import.excluded.end());
+                effective_policy p = walked;
+                p.families = walked.import_families;
                 walk_inventory(import, p, now, visit);
             }
         }, now, read, pseudo, writer, ready);
@@ -477,6 +478,8 @@ namespace training
     corpus_builder::counts corpus_builder::update(const walker& walk, int64_t now, const reader& read,
         const pseudonymizer& pseudo, const std::string& writer, const readiness& ready)
     {
+        // The policy with the folders of the account whose documents this update reads (set_folders()).
+        const effective_policy walked = walked_policy();
         counts c;
         std::map<std::string, document_record> known;
         std::map<std::string, document_entry> entries;
@@ -551,9 +554,15 @@ namespace training
             // cut short) is read again, and so is a document out of the corpus whose file the registry still names.
             const bool lost = was_used && !held.count(corpus_path(id));
             const bool stale = !was_used && registered.count(corpus_path(id)) > 0;
+            // The provenance of the document: an account that moves its import folder has its documents read again
+            // under the pseudonymization of their new provenance (D20), an entry without one being of the computer.
+            const bool imported = !walked.import_folder.empty() && path_within(f.path, walked.import_folder);
+            const std::string origin = imported ? "import" : "computer";
+            const bool moved = old != entries.end() && (old->second.origin.empty() ? std::string("computer") :
+                old->second.origin) != origin;
             if (old != entries.end() && old->second.size == f.size && old->second.modified == f.modified &&
                 old->second.path == f.path && (why.empty() || old->second.decision == "excluded") && !passing &&
-                !lost && !stale)
+                !lost && !stale && !moved)
             {
                 ++c.unchanged;
                 continue;
@@ -562,11 +571,10 @@ namespace training
             e.path = f.path;
             e.size = f.size;
             e.modified = f.modified;
-            const bool imported = !policy_.import_folder.empty() && path_within(f.path, policy_.import_folder);
-            e.origin = imported ? "import" : "computer";
+            e.origin = origin;
             // The pseudonymization of the provenance of the document: the import folder of the user
             // follows its own, a document of the computer the stricter of the computer and the master.
-            const bool pseudonymized = imported ? policy_.import_pseudonymize : policy_.pseudonymize;
+            const bool pseudonymized = imported ? walked.import_pseudonymize : walked.pseudonymize;
             std::string reason = why;
             // A document to pseudonymize waits unread while the pseudonymizer does not work (Pseudalis away).
             if (reason.empty() && pseudonymized && ready && !ready()) reason = "pseudonymization";
@@ -591,7 +599,7 @@ namespace training
             }
             if (reason.empty())
             {
-                const text_verdict v = filter_text(text, policy_);
+                const text_verdict v = filter_text(text, walked);
                 reason = v.reason;
                 e.language = v.language;
                 e.characters = v.characters;

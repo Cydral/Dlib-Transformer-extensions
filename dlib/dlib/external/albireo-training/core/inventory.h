@@ -83,6 +83,7 @@ namespace training
         size_t files = 0;
         size_t admitted = 0;
         size_t refused_folders = 0;   // excluded, hidden, system or links
+        size_t refused_roots = 0;     // roots missing, links, reached through a link or on a drive that is not fixed
     };
 
     /*!
@@ -99,6 +100,48 @@ namespace training
 
     // Whether path is folder or lies inside it (case folded on Windows, separators unified).
     bool path_within(const std::string& path, const std::string& folder);
+
+    /*!
+        ensures
+            - Returns whether a folder of path has the shape of a short name (8.3) of Windows, a "~" followed by a
+              digit, which a long name rarely holds (D20).
+    !*/
+    bool holds_short_name(const std::string& path);
+
+    /*!
+        ensures
+            - Returns whether folder, which may keep short names that no one wrote out, may be root, lie within it or
+              hold it (D20): their folders compared from the drive on as path_within() compares them, a folder of
+              folder with the shape of a short name matching any. An exclusion that may meet a root of an inventory
+              so leaves the whole root unread rather than missing the documents it names.
+    !*/
+    bool may_meet(const std::string& folder, const std::string& root);
+
+#if defined(_WIN32)
+    /*!
+        ensures
+            - Returns whether the folder or the file of handle, which Windows opened for path (the full path of a
+              folder or a file of a drive), is the very one named (D20): its normalized name, after any junction or
+              link among its folders and with the long name of each of them, is the device of its drive followed by
+              the rest of the path, compared without regard to case. A short name (8.3) in path therefore refuses
+              it. It reads the device of the drive (QueryDosDeviceW) and the name in the namespace of the system,
+              which a confined process reads as well.
+    !*/
+    bool opened_as_named(void* handle, const std::string& path);
+
+    /*!
+        ensures
+            - Returns path (the full path of a folder of a drive) with the long name of each of its folders, as
+              Windows lists each in its parent from the root of the drive down (D20), so that a folder an account
+              names through a short name (8.3) is matched against the long names an inventory meets; from a folder
+              that is missing, is a link or a junction, which is never entered, holds a wildcard or cannot be
+              listed, the rest of the path as named. *unlisted, when given, says whether a folder could not be
+              listed for another reason than a missing name, which hides the long names below it. The collector
+              calls it under the token of the account (collector_client::long_paths()), never the service: the
+              account learns no name it could not list itself.
+    !*/
+    std::string long_path(const std::string& path, bool* unlisted = nullptr);
+#endif
 }
 }
 

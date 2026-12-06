@@ -164,6 +164,24 @@ namespace
             !policy("daily_transfer_mb", least - 1) && policy("daily_transfer_mb", most) &&
             !policy("daily_transfer_mb", most + 1), "the quota of the day is 0, or the least to the most the service "
             "takes");
+        // The folders of an account (D20): as many as the guide of their rows says, never one more.
+        for (const char* row : {"included_folders", "excluded_folders"})
+        {
+            const long long most_items = layout["rows"][row]["guide"]["max_items"].as_int(-1);
+            const auto folders = [&](long long n) {
+                json f = json::object();
+                f[row] = json::array();
+                for (long long k = 0; k < n; ++k)
+#if defined(_WIN32)
+                    f[row].push_back("C:\\Folder " + std::to_string(k));
+#else
+                    f[row].push_back("/folder-" + std::to_string(k));
+#endif
+                return accepts([&] { document_folders::from_json(f); });
+            };
+            check(most_items > 0 && folders(most_items) && !folders(most_items + 1),
+                std::string("the most items of ") + row + " are those the service takes");
+        }
     }
 
     // The rules of the activity: each row at its bounds, through the reading of the window, then beyond them.
@@ -293,7 +311,6 @@ namespace
         f.fields["computer_name"] = "Atelier";
         f.fields["master_fingerprint"] = std::string(64, 'a');
         f.fields["relay_url"] = "https://cydral-technology.eu/api/training/v1/";
-        f.folders_known = true;
         f.schema = wm::new_schema;
         f.fields["schema_name"] = "main";
         return f;
@@ -357,6 +374,35 @@ namespace
             c(signed_plus.requests)[size_t(0)]["master"]["rounds"].as_int(0) == 5,
             "a number that is no whole number is refused with its row, never read as the default");
     }
+
+    /*
+        The families of documents of the page (D20): those the core reads, in its order, the default ones selected
+        first; the window sends each of them and refuses any other with its row.
+    */
+    void families(const json& layout)
+    {
+        const json& row = layout["rows"]["families"];
+        std::string values;
+        for (const json& v : row["choices"]["values"].elements())
+            values += (values.empty() ? "" : ";") + v.as_string();
+        std::string core, defaults;
+        for (const std::string& family : document_families())
+            core += (core.empty() ? "" : ";") + family;
+        for (const std::string& family : default_document_families())
+            defaults += (defaults.empty() ? "" : ";") + family;
+        wm::form f;
+        f.fields = {{"pseudonymize", "no"}, {"import_pseudonymize", "no"}, {"local_documents", "yes"},
+            {"teacher_generation", "yes"}, {"teacher_documents", "yes"}, {"daily_transfer_mb", "0"},
+            {"max_file_mb", "64"}, {"families", core}};
+        const wm::action_requests all = wm::requests_of("save_policy", f, json::object());
+        f.fields["families"] = core + ";archives";
+        const wm::action_requests other = wm::requests_of("save_policy", f, json::object());
+        check(values == core && row["initial"].as_string() == defaults && all.refusal.empty() &&
+            c(all.requests)[size_t(0)]["fields"]["families"].size() == document_families().size() &&
+            other.refusal == "bad_family" && other.row == "families",
+            "the chips of the families are those the core reads, the default ones selected first, each sent and any "
+            "other refused with its row");
+    }
 }
 
 int main()
@@ -367,6 +413,7 @@ int main()
     patterns(layout);
     rows_read(layout);
     whole_numbers();
+    families(layout);
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
 }

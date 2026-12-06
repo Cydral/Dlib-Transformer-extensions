@@ -4,11 +4,13 @@
 #define ALBIREO_TRAINING_COMMON_VERSION_H_
 
 // Version of the programs of Albireo-Training, compared by its update feed and by its installer
-// over an installation. It moves on its own, apart from the version of Albireo.
+// over an installation. It moves on its own, apart from the version of Albireo: 0.2.0 from the
+// ninth delivery of the MVP to the nineteenth, then one minor number per delivery from 0.7.0 for
+// the twentieth, which the manifests of the programs in windows/ carry too (CMakeLists.txt checks).
 #define ALBIREO_TRAINING_VERSION_MAJOR 0
-#define ALBIREO_TRAINING_VERSION_MINOR 2
+#define ALBIREO_TRAINING_VERSION_MINOR 7
 #define ALBIREO_TRAINING_VERSION_PATCH 0
-#define ALBIREO_TRAINING_VERSION "0.2.0"
+#define ALBIREO_TRAINING_VERSION "0.7.0"
 
 #define ALBIREO_TRAINING_PRODUCT_NAME "Albireo-Training"
 #define ALBIREO_TRAINING_COPYRIGHT "Copyright (C) 2026 Cydral Technology, France"

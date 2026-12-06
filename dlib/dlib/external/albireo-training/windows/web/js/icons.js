@@ -58,7 +58,6 @@ const paths = {
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   chevron: '<path d="M6.5 9.5L12 15l5.5-5.5"/>',
-  up: '<path d="M12 19V6M6.5 11.5L12 6l5.5 5.5"/>',
   alert: '<path d="M12 4l9 16H3z"/><path d="M12 10v4.5"/><circle cx="12" cy="17.3" r=".9" fill="currentColor"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   external: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4.5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 ' +

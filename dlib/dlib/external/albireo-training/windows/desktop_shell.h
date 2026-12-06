@@ -13,8 +13,8 @@
 
 /*
     A program started, or an address opened, by the desktop of the shell of the session: Explorer runs it with the
-    rights of its user, so that an elevated program (the installer, the window of an administrator) hands none of its
-    rights to what it starts, a browser among them.
+    rights of its user, so that an elevated program (the installer) hands none of its rights to what it starts, a
+    browser among them.
 */
 
 namespace albireo

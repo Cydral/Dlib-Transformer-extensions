@@ -1,0 +1,133 @@
+// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// License: Boost Software License   See LICENSE.txt for the full license.
+#ifndef ALBIREO_TRAINING_CORE_STAGED_H_
+#define ALBIREO_TRAINING_CORE_STAGED_H_
+
+#include <cstddef>
+#include <map>
+#include <set>
+#include <string>
+#include "../../albireo/common/json.h"
+#include "../../albireo/host/crypto.h"
+
+/*
+    The changes of the window that an administrator confirms (D20): which actions they are, what requests each sends,
+    and what a request of settings names as the settings it was built over. The service stages them, the elevated
+    program of the component confirms them, and the portable model of the window builds their requests, which
+    test_window_model checks against this table.
+*/
+
+namespace albireo
+{
+namespace training
+{
+    struct staged_action
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                An action of the window that an administrator confirms: the types of the requests the window builds
+                for it (window_model::requests_of()) and how many of them it sends at most.
+        !*/
+        std::set<std::string> types;
+        size_t most = 1;
+    };
+
+    /*!
+        ensures
+            - Returns the actions of the window that an administrator confirms, by their label: the service stages no
+              other action, nor a request of another type or beyond the count of its action, and the elevated
+              program that confirms a change declines any other unseen. "save_folders" is staged only when an import
+              folder needs that consent, the folders of an account being saved without it otherwise.
+    !*/
+    inline const std::map<std::string, staged_action>& staged_actions()
+    {
+        static const std::map<std::string, staged_action> actions = {
+            {"accept", {{"master_accept"}, 64}},
+            {"apply_update", {{"update_apply"}, 1}},
+            {"assign", {{"master_assign", "master_accept"}, 1}},
+            {"assign_teacher", {{"master_teacher"}, 1}},
+            {"clear_generation", {{"distillation_clear"}, 1}},
+            {"create", {{"master_create"}, 1}},
+            {"destroy_schema", {{"master_destroy"}, 1}},
+            {"disable", {{"enable"}, 1}},
+            {"dissolve", {{"master_dissolve"}, 1}},
+            {"download_update", {{"update_download"}, 1}},
+            {"enable", {{"enable"}, 1}},
+            {"exclude", {{"master_exclude"}, 1}},
+            {"export", {{"master_export"}, 1}},
+            {"follow", {{"master_pin"}, 1}},
+            {"forget_former", {{"former_folders_clear"}, 1}},
+            {"generate", {{"distillation_start"}, 1}},
+            {"inventory", {{"inventory"}, 1}},
+            {"join", {{"student_join"}, 1}},
+            {"lead", {{"master_become"}, 1}},
+            {"leave", {{"student_leave"}, 1}},
+            {"new_version", {{"master_version"}, 1}},
+            {"pause", {{"master_pause"}, 1}},
+            {"purge", {{"master_purge"}, 1}},
+            {"purge_datasets", {{"student_datasets_purge"}, 1}},
+            {"readmit", {{"master_readmit"}, 1}},
+            {"remove_grant", {{"relay"}, 1}},
+            {"resources_defaults", {{"resources"}, 1}},
+            {"resume", {{"master_resume"}, 1}},
+            {"save", {{"relay"}, 1}},
+            {"save_computer", {{"student_computer"}, 1}},
+            {"save_folders", {{"account_folders"}, 1}},
+            {"save_policy", {{"policy"}, 1}},
+            {"save_resources", {{"resources"}, 1}},
+            {"selftest", {{"selftest"}, 1}},
+            {"show_key", {{"master_key"}, 1}},
+            {"stop_generation", {{"distillation_stop"}, 1}},
+        };
+        return actions;
+    }
+
+    /*!
+        ensures
+            - Returns whether the values of request fit its action, beyond its type, for the actions that share a type
+              of request: "enable" turns the component on and "disable" turns it off, "remove_grant" removes the
+              grant of the relay at the address the service holds (relay_url) and changes nothing else, and "save"
+              never removes the grant. why says what does not fit.
+    !*/
+    inline bool staged_values_fit(const std::string& action, const json& request, const std::string& relay_url,
+        std::string& why)
+    {
+        why.clear();
+        if (action == "enable" || action == "disable")
+        {
+            if (!request["on"].is_bool() || request["on"].as_bool() != (action == "enable"))
+                why = "request.on: " + std::string(action == "enable" ? "true" : "false") + " expected for " + action;
+        }
+        else if (action == "remove_grant")
+        {
+            const json& r = request["settings"];
+            if (!r.is_object() || r.items().size() != 2 || !r["grant"].is_string() || !r["grant"].as_string().empty() ||
+                    !r["url"].is_string() || r["url"].as_string() != relay_url)
+                why = "request.settings: the address the service holds and an empty grant expected for remove_grant";
+        }
+        else if (action == "save")
+        {
+            const json& r = request["settings"];
+            if (r.is_object() && r.contains("grant") && r["grant"].is_string() && r["grant"].as_string().empty())
+                why = "request.settings.grant: a grant removed by remove_grant alone";
+        }
+        return why.empty();
+    }
+
+    /*!
+        ensures
+            - Returns what a request of the policy or of the resources names as the settings it was built over
+              ("base"): the SHA-256 of those settings as the status gives them, without their member "enabled", which
+              the status takes from the switch of the component. The service refuses the request when its settings
+              changed since, which an administrator confirming it late would otherwise undo unseen.
+    !*/
+    inline std::string settings_base(json settings)
+    {
+        if (settings.is_object())
+            settings.erase("enabled");
+        return sha256_hex(settings.dump());
+    }
+}
+}
+
+#endif // ALBIREO_TRAINING_CORE_STAGED_H_

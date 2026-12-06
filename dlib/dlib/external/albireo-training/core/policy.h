@@ -12,7 +12,8 @@
 
 /*
     What a student lets a session use of its computer. The local policy belongs to the
-    administrator of the computer and never comes from outside it. The rules of a master narrow
+    administrator of the computer and never comes from outside it; the folders of the documents
+    belong to each account, which saves its own (document_folders, D3). The rules of a master narrow
     it with criteria of form taken from closed lists: families of documents, languages, bounds
     of length, of age, of quality and of volume, and the privacy a session demands. No rule names
     a word, a pattern, a path, a file or an author, so that no master can make a student look for
@@ -76,25 +77,42 @@ namespace training
         json to_json() const;
     };
 
+    /*
+        The folders of one account of the computer (D3): those its documents are read from, empty for its profile,
+        those left out, and the folder where it puts raw data for the corpus on purpose, empty for none, which the walk
+        of the computer never enters and whose pseudonymization the local policy gives (import_pseudonymize), over the
+        rules of a master (section 6). Each account saves its own from its window, without the rights of an
+        administrator, and the inventory of the console session takes those of its account. A folder is a full path of
+        a drive (a letter, ":" and "\"; a path from "/" outside Windows), of 1024 bytes at most, without the characters
+        Windows refuses in a name, a stream or a second "\" in a row; 64 folders a list at most.
+    */
+    struct document_folders
+    {
+        std::vector<std::string> included_folders;     // empty for the profile of the account
+        std::vector<std::string> excluded_folders;
+        std::string import_folder;                     // empty for none
+
+        bool empty() const { return included_folders.empty() && excluded_folders.empty() && import_folder.empty(); }
+        // Throws schema_error on any member outside the schema or a folder out of its form.
+        static document_folders from_json(const json& value, const std::string& path = "folders");
+        json to_json() const;
+    };
+
     struct local_policy
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                The choices of the administrator of the computer: which documents may serve,
-                where, and what a session may never relax.
+                The choices of the administrator of the computer: which documents may serve, and
+                what a session may never relax. The folders belong to each account
+                (document_folders, D3).
         !*/
         std::vector<std::string> families = default_document_families();
-        std::vector<std::string> included_folders;     // empty for every fixed drive
-        std::vector<std::string> excluded_folders;
         std::vector<std::string> excluded_extensions;  // without their dot, in lower case
         long long max_file_mb = 64;
         // The values of the same kind that Pseudalis writes in place of the personal data, long on a large corpus:
         // off by default, a master that requires it turning it on for its sessions.
         bool pseudonymize = false;
-        // The folder where the user puts raw data for the corpus on purpose, empty for none: the walk
-        // of the computer never enters it, and its own pseudonymization prevails over the rules of a
-        // master (section 6).
-        std::string import_folder;
+        // The pseudonymization of the import folders of the accounts, which prevails over the rules of a master.
         bool import_pseudonymize = false;
         // The fictive values of Pseudalis: the cities of 50,000 inhabitants or more kept with their postal
         // code (every other place replaced), and the bound of the shift of the dates of a document, in days.
@@ -136,7 +154,13 @@ namespace training
         */
         long long daily_transfer_mb = 0;
 
-        static local_policy from_json(const json& value, const std::string& path = "policy");
+        /*
+            The folders a policy of an earlier delivery held (included_folders, excluded_folders, import_folder) are
+            read and left out of the policy, given to former when it is not null; the folders of D20 belong to the
+            accounts (document_folders).
+        */
+        static local_policy from_json(const json& value, const std::string& path = "policy",
+            document_folders* former = nullptr);
         json to_json() const;
     };
 
@@ -182,13 +206,16 @@ namespace training
         double generated_share = 0;            // and learns them beside its documents, within this share (master_rules)
         std::vector<std::string> families;
         std::vector<std::string> languages;    // empty: any language
-        std::vector<std::string> included_folders, excluded_folders, excluded_extensions;
+        // The folders of the account whose documents an inventory reads (with_folders()), empty in the policy a
+        // subscription freezes since D20: the subscriptions of an earlier delivery froze those of the computer.
+        std::vector<std::string> included_folders, excluded_folders;
+        std::vector<std::string> excluded_extensions;
         long long max_file_mb = 64;
         long long min_chars = 0, max_chars = 0, max_age_days = 0, max_tokens = 0;
         double min_letter_share = 0, max_repetition = 1;
         bool pseudonymize = true;              // of the documents of the computer
-        std::string import_folder;             // empty: none
-        bool import_pseudonymize = true;       // of the documents of the import folder
+        std::string import_folder;             // empty: none, as included_folders
+        bool import_pseudonymize = true;       // of the documents of an import folder
         std::vector<std::string> import_families;
         bool keep_cities = true;               // the fictive values of Pseudalis (local_policy)
         long long date_shift_days = 180;
@@ -202,13 +229,24 @@ namespace training
         std::string fingerprint() const;
         /*
             SHA-256 of what decides which documents of the computer enter a corpus and how they are written there:
-            to_json() without the rules of privacy and of the data of the master, which change neither. The datasets
-            a student keeps between sessions are kept by it (training_host, D15). Of the share of the texts of a
+            to_json() without the rules of privacy and of the data of the master, which change neither, nor the
+            folders, which each account changes at any moment and the next inventory follows (D20). The datasets a
+            student keeps between sessions are kept by it (training_host, D15). Of the share of the texts of a
             foundation, only whether it is above 0 stays in (D18), since a dataset holds the texts of a foundation or
             dialogues, never both.
         */
         std::string corpus_fingerprint() const;
     };
+
+    /*!
+        ensures
+            - Returns policy with the folders of an account (D20): its included folders, its excluded
+              ones and its import folder, which the walk of the computer leaves out; policy alone when
+              it gives no local document.
+            - Folders a policy froze before D20 give way to those of the account, which decides alone
+              what its documents bring (D3).
+    !*/
+    effective_policy with_folders(effective_policy policy, const document_folders& folders);
 
     /*!
         ensures
@@ -221,29 +259,11 @@ namespace training
               its students write examples on their documents as well (generated_documents) and
               the local policy lets its teachers read them (teacher_documents), the documents
               then read as the policy of the computer says.
+            - The result holds no folder: an inventory adds those of its account (with_folders()),
+              and the treatment of an import folder (import_pseudonymize, import_families) holds
+              whatever folder an account names.
     !*/
     effective_policy intersect(const local_policy& local, const master_rules& rules);
-
-    /*!
-        requires
-            - policy is the JSON form of a local_policy (local_policy::to_json()).
-        ensures
-            - Returns the policy as the window of an account that is not an administrator receives it:
-              the folders it includes and excludes replaced by their number, and the import folder,
-              when it has one, by "(set)", since the folders name the accounts of the computer.
-            - The service answers this form to such accounts, and the elevated copy of the window
-              fingerprints it to check that the policy did not change since such a window read it.
-    !*/
-    inline json policy_seen_by_accounts(const json& policy)
-    {
-        json seen = policy;
-        for (const char* name : {"included_folders", "excluded_folders"})
-            if (seen.contains(name))
-                seen[name] = static_cast<long long>(seen[name].size());
-        if (seen.contains("import_folder"))
-            seen["import_folder"] = seen["import_folder"].as_string().empty() ? "" : "(set)";
-        return seen;
-    }
 
 }
 }

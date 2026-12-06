@@ -115,7 +115,6 @@ namespace window_model
         int protection_level = -1;                   // a level chosen anew, -1 to keep the one of the policy
         std::string folder;                          // the folder an export goes to, empty when none was chosen
         std::string policy_read;                     // the fingerprint of the policy the page read
-        bool folders_known = false;                  // the page read the folders of the policy
         // The names of the fields that field() was asked for, which the tests compare with rows_read().
         mutable std::set<std::string> asked;
 
@@ -135,14 +134,15 @@ namespace window_model
         // what to send.
         std::string refusal;
         std::string row;                 // the row a refusal names, whose hint gives its bounds; empty for none
-        // A key of a text to tell beside what is sent ("assign_first", "inventory_asked"), or empty.
+        // A key of a text to tell beside what is sent ("assign_first", "inventory_asked", "folders_saved"), or empty.
         std::string note;
     };
 
     /*!
         ensures
             - Returns the requests of the action of a page, its name as the window names its buttons:
-              "save_policy", "create", "new_version", "accept", "assign", "exclude", "readmit", "assign_teacher",
+              "save_policy" (the families of documents among its rows), "save_folders" (the folders of the account
+              of the window, D20), "create", "new_version", "accept", "assign", "exclude", "readmit", "assign_teacher",
               "pause", "resume", "destroy_schema", "save_computer", "generate", "stop_generation",
               "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "inventory", "save"
               (the relay, whose grant is sent only when one is typed), "remove_grant", "lead", "follow", "enable",
@@ -160,7 +160,8 @@ namespace window_model
     /*!
         ensures
             - Returns the lines a request to the service shows the administrator who confirms it (D15), one by
-              value, none cut: each member but its type, a member of an object named after it
+              value, none cut: each member but its type and the settings it was built over ("base", which the
+              elevated program checks against those it shows), a member of an object named after it
               ("policy.pseudonymize"), an element of a list of objects as "name[i]", each element of a list of
               values on a line of its own; a text as it is, any other value in its JSON form. A character that
               would change how a line reads or hide a difference (a control, a format such as a mark of direction,

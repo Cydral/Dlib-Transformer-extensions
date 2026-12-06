@@ -24,12 +24,10 @@ namespace training
 namespace window_model
 {
     // What the window chose that changes its state: the schema the pages of the master show and act on (its session;
-    // empty for the entry of a new schema or before any choice), and whether the window runs with the rights of an
-    // administrator.
+    // empty for the entry of a new schema or before any choice).
     struct view_choices
     {
         std::string schema;
-        bool administrator = false;
     };
 
     /*!
@@ -48,12 +46,12 @@ namespace window_model
         ensures
             - Returns the state of the window from status, the last answer of the service (null while it does not
               answer), in the language l: "service" (whether it answered with the state of the computation), "leads",
-              "administrator", "hero", "cards" (the facts of each card by its key), "gauges", "events", "pool",
-              "graph", "loss", "generation", "families", "values" (what the service gives each row), "lists" (the
-              lines of the lists the service fills, with the value of each), "actions" (the actions that apply to the
-              state, the others shown disabled or hidden), "folders_known" (whether the page of the data read the
-              folders of the policy, which a saving sends back), and "protection_read" (the level the policy holds).
-              The window adds "policy_read", the fingerprint of the policy the page read.
+              "hero", "cards" (the facts of each card by its key), "gauges", "events", "pool", "graph", "loss",
+              "generation", "values" (what the service gives each row, the folders of the account of the window
+              among them), "lists" (the lines of the lists the service fills, with the value of each), "actions"
+              (the actions that apply to the state, the others shown disabled or hidden), and "protection_read"
+              (the level the policy holds). The window adds "policy_read", the fingerprint of the policy the page
+              read.
     !*/
     json state_json(const json& status, const view_choices& choices, language l);
 

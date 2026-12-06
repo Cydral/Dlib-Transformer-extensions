@@ -46,6 +46,15 @@ endif()
 if (NOT CUDNN_VERSION)
    set(CUDNN_VERSION 9.11.0)
 endif()
+# Each version names a release as major.minor.patch.  PowerShell cuts an argument that begins with a dash at its
+# first period unless the argument is quoted: -DCUDA_VERSION=12.9.1 would reach this script as 12, whose manifest
+# NVIDIA does not publish.
+foreach (v CUDA_VERSION CUDNN_VERSION)
+   if (NOT ${v} MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+      message(FATAL_ERROR "${v} is ${${v}}, not a version major.minor.patch such as 12.9.1: under PowerShell, quote "
+         "the argument (\"-D${v}=...\"), which PowerShell otherwise cuts at its first period")
+   endif()
+endforeach()
 file(TO_CMAKE_PATH "${CACHE}" CACHE)
 string(REGEX MATCH "^[0-9]+" cuda_major "${CUDA_VERSION}")
 set(redist_url https://developer.download.nvidia.com/compute)

@@ -27,14 +27,14 @@ namespace window_model
         const char* kind_name(card_kind k)
         {
             static const char* const names[] = {"form", "facts", "hero", "gauges", "graph", "loss", "generation",
-                "events", "pool", "families", "waiting"};
+                "events", "pool", "waiting"};
             return names[static_cast<int>(k)];
         }
 
         const char* row_kind_name(row_kind k)
         {
             static const char* const names[] = {"text", "number", "choice", "folder", "file", "toggle", "options",
-                "tags", "teachers"};
+                "chips", "tags", "teachers"};
             return names[static_cast<int>(k)];
         }
 
@@ -671,6 +671,24 @@ namespace window_model
             return c;
         }
 
+        /*
+            The folders of the account of the window (D20): its own, those of the policy of an earlier delivery when
+            it saved none, which stay unseen, or its profile; folders out of their form read nothing.
+        */
+        facts_card folders_card(const json& s, language l)
+        {
+            facts_card c;
+            if (!service_answers(s))
+                return c;
+            const json& a = s["account"];
+            const std::string source = a["source"].as_string();
+            c.note = text(!a["known"].as_bool(false) || source == "unknown" ? "folders_unknown" :
+                source == "own" ? "folders_own" : source == "former" ? "folders_former" :
+                source == "invalid" ? "folders_invalid" : "folders_profile", l);
+            c.note_tone = source == "invalid" ? "caution" : "dim";
+            return c;
+        }
+
         // The relay and the grant of its operator, which a master needs to create its sessions.
         facts_card relay_card(const json& s, language l)
         {
@@ -845,11 +863,16 @@ namespace window_model
             if (gpu > 0)
                 gauge(text("gauge_gpu", l), decimal(gpu, 1, l) + " \xC2\xB0" "C", gpu / 100,
                     gpu >= 90 ? "critical" : gpu >= 80 ? "caution" : "good", std::string());
-            const double memory = r["memory_available"].as_double(-1), floor = res["memory_floor"].as_double(0.2);
+            /*
+                The memory as the protection weighs it, with its floor and its margin as the protection applies them
+                (core/protection.cpp): a pause under the floor, a lower intensity under the floor and the margin.
+            */
+            const double memory = r["memory_available"].as_double(-1), floor = res["memory_floor"].as_double(0.2),
+                slower = floor + res["memory_margin"].as_double(0.1);
             if (memory >= 0)
                 gauge(text("gauge_memory", l), percent(memory, l), memory,
-                    memory < floor ? "critical" : memory < floor + res["memory_margin"].as_double(0.1) ? "caution" :
-                    "good", say("gauge_memory_note", l, {{"{m}", percent(floor, l)}}));
+                    memory < floor ? "critical" : memory < slower ? "caution" : "good",
+                    say("gauge_memory_note", l, {{"{m}", percent(floor, l)}, {"{r}", percent(slower, l)}}));
             const long long cap = s["cpu_cap"].as_int(0);
             gauge(text("gauge_cap", l), count(cap) + " %", cap / 100.0, s["compute"].as_bool(false) ? "accent" :
                 "neutral", say("gauge_cap_note", l, {{"{m}", count(res["cpu_cap_percent"].as_int(cap))}}));
@@ -1183,15 +1206,6 @@ namespace window_model
             return out;
         }
 
-        // The families of documents the policy reads, in words.
-        json families_of(const json& s, language l)
-        {
-            json out = json::array();
-            for (const json& f : s["policy"]["families"].elements())
-                out.push_back(named("family_", f.as_string(), l));
-            return out;
-        }
-
         /*
             The rows of the activity, each a member of the settings of the resources: the share of a percent row,
             the factor of the rates, and the bounds the service holds (core/protection.cpp).
@@ -1272,15 +1286,18 @@ namespace window_model
             return end && *end == '\0' && errno == 0 && std::isfinite(v);
         }
 
-        // What the service gives the rows: the policy, this computer, the relay, the master it follows and the
-        // settings of the resources.
-        json values_of(const json& s, language l, bool& folders_known)
+        /*
+            What the service gives the rows: the policy, the folders of the account of the window (D20), this computer,
+            the relay, the master it follows and the settings of the resources.
+        */
+        json values_of(const json& s, language l)
         {
             json v = json::object();
-            folders_known = false;
             if (!service_answers(s))
                 return v;
-            for (const auto& kv : policy_values(s["policy"], folders_known))
+            for (const auto& kv : policy_values(s["policy"]))
+                v[kv.first] = kv.second;
+            for (const auto& kv : folder_values(s["account"]))
                 v[kv.first] = kv.second;
             const json& computer = roles_of(s)["role"]["computer"];
             if (computer.is_object())
@@ -1348,6 +1365,9 @@ namespace window_model
             a["leave"] = st.is_object() && !st["leaving"].as_bool(false);
             a["inventory"] = st.is_object();
             a["purge_datasets"] = roles["datasets"]["kept"].as_int(0) > 0;
+            // The folders of an account whose SID the service read (D20).
+            a["save_folders"] = answers && s["account"]["known"].as_bool(false);
+            a["forget_former"] = answers && s["account"]["former"].as_bool(false);
             const icon_view v = view_of_icon(s, json(), 0, false);
             a["apply_update"] = !v.ready.empty() && v.state != "update_installing";
             a["download_update"] = v.check == "metered" && !v.download.empty();
@@ -1441,15 +1461,15 @@ namespace window_model
             if (*r.unit)
                 one["unit"] = text(r.unit, l);
             one["single"] = r.single;
-            // A list of fixed values names each in words.
-            if ((r.kind == row_kind::choice || r.kind == row_kind::options) && *r.values)
+            // A list of fixed values names each in words, a family of documents by its own text.
+            if ((r.kind == row_kind::choice || r.kind == row_kind::options || r.kind == row_kind::chips) && *r.values)
             {
                 choice_list c;
                 for (const std::string& value : typed_list(r.values))
                 {
                     c.values.push_back(value);
-                    c.lines.push_back(value == "-" ? std::string("-") :
-                        text(std::string("choice_") + r.label + "_" + value, l));
+                    c.lines.push_back(value == "-" ? std::string("-") : std::string(r.label) == "families" ?
+                        text("family_" + value, l) : text(std::string("choice_") + r.label + "_" + value, l));
                 }
                 one["choices"] = list_json(c);
             }
@@ -1523,7 +1543,6 @@ namespace window_model
         const bool answers = service_answers(s);
         out["service"] = answers;
         out["leads"] = leads(s);
-        out["administrator"] = c.administrator;
         out["hero"] = hero_of(s, l);
         json card_map = json::object();
         card_map["card_role"] = role_card(s, l).to_json();
@@ -1536,6 +1555,7 @@ namespace window_model
         card_map["card_budget"] = budget_card(s, l).to_json();
         card_map["card_transfer"] = transfer_card(s, l).to_json();
         card_map["card_corpus"] = corpus_card(s, l).to_json();
+        card_map["card_folders"] = folders_card(s, l).to_json();
         card_map["card_relay"] = relay_card(s, l).to_json();
         card_map["card_infrastructure"] = infrastructure_card(s, l).to_json();
         card_map["card_about"] = about_card(l).to_json();
@@ -1548,10 +1568,7 @@ namespace window_model
         out["graph"] = graph_of(s, l);
         out["loss"] = loss_of(s, l);
         out["generation"] = generation_of(s, l);
-        out["families"] = families_of(s, l);
-        bool folders_known = false;
-        out["values"] = values_of(s, l, folders_known);
-        out["folders_known"] = folders_known;
+        out["values"] = values_of(s, l);
         json lists = json::object();
         if (answers)
         {

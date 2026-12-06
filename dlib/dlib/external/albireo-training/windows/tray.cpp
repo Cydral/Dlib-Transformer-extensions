@@ -11,10 +11,14 @@
                                          at work starts once the service of the same version
                                          answers: it takes the place of that icon and tells once
                                          which version gave way
-        albireo-training --window [--admin] [--page <name>]
+        albireo-training --window [--page <name>]
                                          the window of the component (windows/window_host.h), a
-                                         process of its own, elevated with --admin through the
-                                         prompt of Windows, which takes every action of its page
+                                         process of its own, never elevated
+        albireo-training --confirm <name>
+                                         elevated through the prompt of Windows from the window:
+                                         shows the administrator a change the window of an
+                                         account staged at the service, sends it once confirmed,
+                                         and ends (D20)
         albireo-training --accelerator auto|cpu|cpu-avx2|cuda|openvino
                                          elevated through the prompt of Windows from the menu
                                          Accelerator of the icon: asks the service for that engine
@@ -66,8 +70,8 @@ namespace
     const UINT replace_message = WM_APP + 3;
     // The end of a command of the service from the menu of the icon (control_service()).
     const UINT service_message = WM_APP + 4;
-    // The end of a choice of the accelerator from the menu of the icon (choose_accelerator()); WM_APP + 5 and 6 are
-    // those of the window of an administrator (window_host.h).
+    // The end of a choice of the accelerator from the menu of the icon (choose_accelerator()); WM_APP + 6 is the one
+    // of an elevated start of the window (window_host.h).
     const UINT accelerator_message = WM_APP + 7;
     const wchar_t* const tray_class = window_host::tray_class;
 
@@ -483,34 +487,18 @@ namespace
     }
 
     /*
-        The window of the component, a process of this program (--window), on the page named: the window of an
-        administrator through the prompt of Windows when what is asked needs those rights. An installation under way
-        replaces the program: the window waits for its end, which the tooltip of the icon follows.
+        The window of the component, a process of this program (--window), on the page named, without elevation: a
+        change that needs the rights of an administrator asks for them when it is confirmed (D20). An installation under
+        way replaces the program: the window waits for its end, which the tooltip of the icon follows.
     */
-    void open_window(const std::string& page = "overview", bool administrator = false)
+    void open_window(const std::string& page = "overview")
     {
         if (installation_under_way())
         {
             notify(L"Albireo-Training", tr("tip_installing_wait"));
             return;
         }
-        if (!administrator)
-        {
-            window_host::start(page, false);
-            return;
-        }
-        // The prompt of the elevation on a thread of its own, in its apartment, so that the icon answers meanwhile;
-        // one prompt at a time, whatever the clicks.
-        static std::atomic<bool> asking{false};
-        if (asking.exchange(true))
-            return;
-        std::thread([page] {
-            const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
-            window_host::start(page, true);
-            if (com)
-                CoUninitialize();
-            asking = false;
-        }).detach();
+        window_host::start(page);
     }
 
     /*
@@ -678,21 +666,9 @@ namespace
             return 0;
         }
         /*
-            What the window of an administrator asks the icon to open with the rights of the user of the session
-            (window_host::tray_open_link, tray_open_window): an address of the component or the window of the user on
-            a page, nothing else, whoever posts it.
+            What an elevated start of the window asks the icon to open with the rights of the user of the session
+            (window_host::tray_open_window): the window on a page, nothing else, whoever posts it.
         */
-        if (msg == window_host::tray_open_link)
-        {
-            const char* const address = wp == 1 ? ALBIREO_TRAINING_WEBSITE_URL :
-                wp == 2 ? ALBIREO_TRAINING_PROJECT_URL : nullptr;
-            if (address)
-            {
-                AllowSetForegroundWindow(ASFW_ANY);
-                ShellExecuteW(nullptr, L"open", widen(address).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            return 0;
-        }
         if (msg == window_host::tray_open_window)
         {
             if (wp < static_cast<WPARAM>(window_model::page_count))
@@ -850,9 +826,9 @@ namespace
             }
             else if (cmd == id_download || cmd == id_update)
             {
-                // The window of an administrator, on the page of the updates, which asks before it downloads or
-                // installs: no check downloads on its own while the connection is metered.
-                open_window("about", true);
+                // The page of the updates, whose buttons ask the consent of an administrator before a download or an
+                // installation: no check downloads on its own while the connection is metered.
+                open_window("about");
             }
             return 0;
         }
@@ -878,6 +854,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     const std::wstring args = command_line ? command_line : L"";
     if (args.compare(0, 8, L"--window") == 0)
         return window_host::run(instance, args.substr(8));
+    if (args.compare(0, 10, L"--confirm ") == 0)
+        return window_host::confirm(args.substr(10));
     if (args.compare(0, 14, L"--accelerator ") == 0)
         return window_host::set_accelerator(args.substr(14));
     // The shell, which the menu and the starts of the window call, asks for a single-threaded apartment.
@@ -925,7 +903,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
                 PostMessageW(running, open_message, 0, 0);
             }
             else
-                window_host::start("overview", false);
+                window_host::start("overview");
         }
         if (com)
             CoUninitialize();

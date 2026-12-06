@@ -20,15 +20,30 @@
 # engine it loads at its start, a library built for the processors of its variant (core/engine_api.h).
 
 cmake_minimum_required(VERSION 3.18)
-project(albireo_training VERSION 0.2.0 LANGUAGES C CXX)
+project(albireo_training VERSION 0.7.0 LANGUAGES C CXX)
 
-# The version of project() and the one of common/version.h must agree.
+# The version of project() and those of common/version.h and of the manifests of the programs must agree: each
+# delivery moves it (0.7.0 for the twentieth), so that the installer, the icon and the service name the one installed.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/common/version.h" version_lines REGEX "^#define ALBIREO_TRAINING_VERSION")
 string(REGEX MATCH "#define ALBIREO_TRAINING_VERSION +\"([0-9.]+)\"" found "${version_lines}")
 if (NOT CMAKE_MATCH_1 STREQUAL PROJECT_VERSION)
    message(FATAL_ERROR "the version differs between project() (${PROJECT_VERSION}) and common/version.h "
       "(${CMAKE_MATCH_1})")
 endif()
+foreach (part MAJOR MINOR PATCH)
+   string(REGEX MATCH "#define ALBIREO_TRAINING_VERSION_${part} +([0-9]+)" found "${version_lines}")
+   if (NOT CMAKE_MATCH_1 STREQUAL PROJECT_VERSION_${part})
+      message(FATAL_ERROR "ALBIREO_TRAINING_VERSION_${part} of common/version.h (${CMAKE_MATCH_1}) is not the one of "
+         "project() (${PROJECT_VERSION_${part}})")
+   endif()
+endforeach()
+string(REPLACE "." "\\." version_pattern "${PROJECT_VERSION}")
+foreach (program program setup tray)
+   file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/windows/${program}.manifest" identity REGEX "<assemblyIdentity ")
+   if (NOT identity MATCHES "version=\"${version_pattern}\\.0\"")
+      message(FATAL_ERROR "windows/${program}.manifest does not carry the version ${PROJECT_VERSION}.0 of project()")
+   endif()
+endforeach()
 
 option(ALBIREO_TRAINING_TESTS "Build the test programs" ON)
 # The engines of the devices (D17) are built in trees of their own, dlib being configured for one device per tree:
@@ -429,7 +444,6 @@ if (WIN32)
    include(cmake/webview2.cmake)
    add_executable(albireo-training WIN32 windows/tray.cpp windows/window_host.cpp ${CMAKE_BINARY_DIR}/payload/tray.rc)
    target_include_directories(albireo-training PRIVATE ${TRAINING_WEBVIEW2_INCLUDE})
-   target_compile_definitions(albireo-training PRIVATE ALBIREO_TRAINING_WEBVIEW2_TARGET="${TRAINING_WEBVIEW2_TARGET}")
    target_link_libraries(albireo-training PRIVATE training_programs training_window_model ole32 oleaut32 shell32 uuid
       advapi32 gdi32 dwmapi)
    target_compile_options(albireo-training PRIVATE ${TRAINING_WARNINGS})

@@ -24,9 +24,6 @@ if (NOT TRAINING_TARGETS_X64)
 endif()
 
 set(TRAINING_WEBVIEW2_VERSION 1.0.4078.44)
-# The version of the runtime that this SDK matches (CORE_WEBVIEW_TARGET_PRODUCT_VERSION of its
-# WebView2EnvironmentOptions.h), which the options of the window of an administrator give the loader.
-set(TRAINING_WEBVIEW2_TARGET 150.0.4078.44)
 set(TRAINING_WEBVIEW2_SHA256 dc4d1d9168df26b830398303e50210b6e1729f6ce5a7ac69d2c766852f489962)
 set(TRAINING_WEBVIEW2_FILES
    "build/native/include/WebView2.h:dff1e3181ec7ec203a34ef6efa966590e0ef0ba1a5c3fe3b69da6508c2f8a02e"

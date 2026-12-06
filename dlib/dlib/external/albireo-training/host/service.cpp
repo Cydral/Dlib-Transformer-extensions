@@ -13,13 +13,19 @@
     its start, its pause in memory or its end. Two pipes serve the sessions:
         \\.\pipe\albireo-training-agent   the agents of the sessions write the age of the last
                                           input and the full screen state, every 500 ms;
-        \\.\pipe\albireo-training         the window and the icon read the state ("status"), the
-                                          icon asks the feed of the updates at once
-                                          ("update_check", once a minute at most whoever asks);
-                                          an elevated
+        \\.\pipe\albireo-training         the window and the icon read the state ("status", with
+                                          the folders of the account of the window), the icon
+                                          asks the feed of the updates at once ("update_check",
+                                          once a minute at most whoever asks); each account saves
+                                          its folders ("account_folders", D20, a new import folder
+                                          with the consent of an administrator) and stages the
+                                          changes an administrator confirms ("stage", read back by
+                                          "staged_outcome"), which the elevated program of the
+                                          component takes ("staged_take"), begins once confirmed
+                                          ("staged_begin") and ends ("staged_done"); an elevated
                                           administrator changes the settings ("enable",
                                           "resources", "relay", "policy", "accelerator", the
-                                          engine of the worker), runs the checks
+                                          engine of the worker, "former_folders_clear"), runs the checks
                                           ("selftest"), installs the update staged
                                           ("update_apply"), leads the roles ("master_create",
                                           "master_accept", "master_decline", "master_exclude",
@@ -32,11 +38,10 @@
                                           dialogues of a distillation
                                           ("distillation_start", "distillation_stop",
                                           "distillation_clear") or purges before an uninstallation
-                                          ("uninstall"); the status shows the folders of the
-                                          policy to the accounts of administrators alone, and
-                                          the generative models of Albireo, read every five
-                                          minutes, which the window offers as teachers and as
-                                          the models a session of adapters fine-tunes.
+                                          ("uninstall"); the status shows the generative models of
+                                          Albireo, read every five minutes, which the window offers
+                                          as teachers and as the models a session of adapters
+                                          fine-tunes.
     The roles live in training_host (core/training_host.h): the session of the master and the
     subscription of the student, kept across restarts by their checkpoints, their secrets sealed by
     DPAPI for LocalSystem in the folder state. The worker computes the model of the student, and
@@ -44,7 +49,9 @@
     the automatic one, the engine of a graphics processor of NVIDIA, then the most capable engine
     that the processor runs (choose_engine()); the
     collector of the console session takes the inventory
-    of the documents of its account for the corpus of the subscription, every hour at most while the
+    of the documents of its account, in the folders that account saved (those of the policy of an
+    earlier delivery when it saved none, its profile otherwise), for
+    the corpus of the subscription, every hour at most while the
     computer computes, or at once when the window asks for it or a student joins, while the computer
     computes or the presence of the user alone holds the computation back, pseudonymized by Pseudalis
     as the policy of the session asks. A master that
@@ -95,6 +102,7 @@ int main()
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -130,6 +138,7 @@ int main()
 #include "albireo_request.h"
 #include "updater.h"
 #include "../core/schema.h"
+#include "../core/staged.h"
 #include "../core/training_host.h"
 #include "../core/workspace.h"
 #include "../windows/admin_only.h"
@@ -181,6 +190,125 @@ namespace
         return value == "auto" || value == "cpu" || value == "cpu-avx2" || value == "cuda" || value == "openvino";
     }
 
+    // The accounts whose folders the settings keep (D20), at most.
+    const size_t max_accounts = 32;
+
+    // Whether text is a SID as ConvertSidToStringSid writes it: "S-1-", then digits and dashes, 184 bytes at most.
+    bool sid_form(const std::string& text)
+    {
+        return text.size() > 4 && text.size() <= 184 && text.compare(0, 4, "S-1-") == 0 &&
+            text.find_first_not_of("0123456789-", 4) == std::string::npos && text.back() != '-' &&
+            text.find("--") == std::string::npos;
+    }
+
+    // A text of Windows that LocalFree() releases, released on every way out.
+    struct local_text
+    {
+        LPWSTR p = nullptr;
+        ~local_text()
+        {
+            if (p)
+                LocalFree(p);
+        }
+    };
+
+    // The SID of the account of a token as text (sid_form()), empty when it cannot be read.
+    std::string token_sid(HANDLE token)
+    {
+        DWORD size = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+        std::vector<unsigned char> user(size);
+        local_text text;
+        if (size == 0 || !GetTokenInformation(token, TokenUser, user.data(), size, &size) ||
+                !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &text.p) || !text.p)
+            return std::string();
+        const std::string sid = narrow(text.p);
+        return sid_form(sid) ? sid : std::string();
+    }
+
+    /*
+        Whether the profile of the account sid is gone from this computer, Windows keeping none for it any more: an
+        account offline from its domain keeps its profile, and only a local key is read.
+    */
+    bool profile_gone(const std::string& sid)
+    {
+        HKEY key = nullptr;
+        const std::wstring path = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\" + widen(sid);
+        const LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &key);
+        if (r == ERROR_SUCCESS)
+        {
+            RegCloseKey(key);
+            return false;
+        }
+        return r == ERROR_FILE_NOT_FOUND;
+    }
+
+    /*
+        The folders of the policy of an earlier delivery in the form of the folders of an account (D20): a path of a
+        drive with "\\" for separator and no separator at its end, the root of a drive aside, as the earlier pickers
+        did not always write it.
+    */
+    document_folders former_form(document_folders f)
+    {
+        /*
+            A letter alone names the whole drive only where it leaves documents out: the walk of an earlier delivery
+            read nothing from such a root, which stays out of form in the folders read, and reads nothing.
+        */
+        const auto plain = [](std::string p, bool excluded) {
+            if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':')
+            {
+                std::replace(p.begin(), p.end(), '/', '\\');
+                if (p.size() == 2 && excluded)
+                    p += '\\';
+            }
+            while (p.size() > 3 && (p.back() == '\\' || p.back() == '/'))
+                p.pop_back();
+            return p;
+        };
+        for (std::string& p : f.included_folders)
+            p = plain(p, false);
+        for (std::string& p : f.excluded_folders)
+            p = plain(p, true);
+        f.import_folder = plain(f.import_folder, false);
+        return f;
+    }
+
+    /*
+        The folders of an object as they are, read without the bounds of their form, for former_form(). A member of
+        another type throws: folders that cannot be read are no settings of this computer, whose defaults apply.
+    */
+    document_folders lenient_folders(const json& j)
+    {
+        document_folders f;
+        for (const std::string member : {"included_folders", "excluded_folders"})
+        {
+            if (!j.contains(member))
+                continue;
+            if (!j[member].is_array())
+                throw std::runtime_error("the folders of the former policy hold " + member + " that is no list");
+            for (const json& e : j[member].elements())
+            {
+                if (!e.is_string())
+                    throw std::runtime_error("the folders of the former policy hold " + member + " that are no paths");
+                (member == "included_folders" ? f.included_folders : f.excluded_folders).push_back(e.as_string());
+            }
+        }
+        if (j.contains("import_folder") && !j["import_folder"].is_string())
+            throw std::runtime_error("the folders of the former policy hold an import folder that is no path");
+        f.import_folder = j["import_folder"].as_string();
+        return f;
+    }
+
+    /*
+        A change that the account of a client makes only with the consent of an administrator (D20): its reply says
+        so ("administrator"), and the window stages the change for the elevated program of the component.
+    */
+    class needs_administrator : public std::runtime_error
+    {
+    public:
+        explicit needs_administrator(const std::string& what) : std::runtime_error(what) {}
+    };
+
     struct settings_file
     {
         bool enabled = false;
@@ -189,6 +317,23 @@ namespace
         relay_settings relay;   // the address of the relay and the grant of its operator for a master
         local_policy policy;    // the documents the subscriptions may use
         std::string accelerator = "auto";   // the engine of the worker (accelerator_choice())
+        /*
+            The folders of the accounts (D20): by the SID of each, the folders its window saved, which the inventory
+            of the console session takes for its account; max_accounts at most, each kept as the file holds it and
+            read when it serves (folders_of()), so that an entry out of its form reads nothing rather than the profile.
+        */
+        json accounts = json::object();
+        /*
+            The folders the policy of an earlier delivery held, which an administrator saved for the computer: those
+            of every account that saved none of its own, as they were before D20.
+        */
+        json former = json();
+        /*
+            Whether the settings were read: false when a file exists that could not be read whole, or that SYSTEM or
+            the administrators did not write, the defaults applying then; no account saves its folders over those
+            defaults until a change of an administrator wrote the settings.
+        */
+        bool loaded = true;
 
         // The settings of the file at path, the activity of a file without one taking defaults (host_defaults()).
         static settings_file load(const std::string& path, const resource_settings& defaults)
@@ -201,17 +346,57 @@ namespace
             if (!owned_by_system(path))
             {
                 log_error("settings: the file does not belong to SYSTEM or the administrators; the defaults apply");
+                s.loaded = false;
                 return s;
             }
-            if (!read_file(path, text, 1 << 20)) return s;
+            // The folders of the accounts take 64 KiB each at most, a request of the window bounding them.
+            if (!read_file(path, text, 4 << 20))
+            {
+                log_error("settings: the file cannot be read; the defaults apply");
+                s.loaded = false;
+                return s;
+            }
             const json j = json::parse_or_null(text);
+            if (!j.is_object())
+            {
+                log_error("settings: the file holds no object of JSON; the defaults apply");
+                s.loaded = false;
+                return s;
+            }
             try
             {
                 s.enabled = j["enabled"].as_bool();
                 if (j.contains("resources")) s.resources = resource_settings::from_json(j["resources"]);
                 s.workspace = j["workspace"].as_string();
                 if (j.contains("relay")) s.relay = relay_settings::from_json(j["relay"]);
-                if (j.contains("policy")) s.policy = local_policy::from_json(j["policy"]);
+                if (j.contains("policy"))
+                {
+                    document_folders old;
+                    s.policy = local_policy::from_json(j["policy"], "policy", &old);
+                    if (!old.empty())
+                        s.former = former_form(old).to_json();
+                }
+                // Folders of the accounts that cannot be read are no settings of this computer: the defaults apply,
+                // which turn the component off, rather than the profiles of the accounts.
+                if (j.contains("former_folders"))
+                {
+                    if (!j["former_folders"].is_object())
+                        throw std::runtime_error("the folders of the former policy are no object");
+                    s.former = former_form(lenient_folders(j["former_folders"])).to_json();
+                }
+                if (j.contains("accounts") && !j["accounts"].is_object())
+                    throw std::runtime_error("the folders of the accounts are no object");
+                // The folders of each account as the file holds them, read when they serve (folders_of()).
+                for (const auto& kv : j["accounts"].items())
+                {
+                    if (!sid_form(kv.first) || s.accounts.size() >= max_accounts)
+                    {
+                        log_error("settings: an account out of its form, or beyond " + std::to_string(max_accounts) +
+                            " accounts, is left out");
+                        continue;
+                    }
+                    s.accounts[kv.first] = kv.second;
+                }
                 // An accelerator out of the choices leaves the automatic one, and the rest of the settings in place.
                 if (j.contains("accelerator") && accelerator_choice(j["accelerator"].as_string()))
                     s.accelerator = j["accelerator"].as_string();
@@ -224,11 +409,13 @@ namespace
                 log_error("settings: " + std::string(e.what()) + "; the defaults apply");
                 s = settings_file();
                 s.resources = defaults;
+                s.loaded = false;
             }
             return s;
         }
 
-        bool save(const std::string& path) const
+        // Writes the settings, which then hold what the service holds: an account saves its folders over them.
+        bool save(const std::string& path)
         {
             json j = json::object();
             j["enabled"] = enabled;
@@ -237,7 +424,13 @@ namespace
             j["relay"] = relay.to_json();
             j["policy"] = policy.to_json();
             j["accelerator"] = accelerator;
-            return write_file_restricted(path, j.dump());
+            j["accounts"] = accounts;
+            if (former.is_object())
+                j["former_folders"] = former;
+            if (!write_file_restricted(path, j.dump()))
+                return false;
+            loaded = true;
+            return true;
         }
     };
 
@@ -333,6 +526,74 @@ namespace
         own: a batch of dialogues does not open as a batch of pairs, nor a batch of pairs as dialogues.
     */
     const char* const pairs_entropy = "albireo-training preferences";
+
+    /*
+        The area of the workspace where the data of a master is read (master_data()): 32 hexadecimal digits, as the
+        workspace names its areas, the first ones of the SHA-256 of "albireo-training master data", which no session
+        draws but by one chance in 2^128.
+    */
+    const char* const master_data_area = "eda9245f4ba9ba94d7a409d05b2dece7";
+
+    /*
+        The folders of an account and others the service names (own), under the long names of their folders as the
+        collector lists them with the token of the account (collector_client::long_paths(), D20): a folder named
+        through a short name (8.3) is a root, an exclusion or the import folder under the names the walk meets. The
+        service itself never lists them, so that an account learns no name it could not list and Windows follows no
+        link of its own for the service. Returns the folders the account excludes, and its import folder, that hold
+        the shape of a short name below a folder the collector could not list (hold_unsure_roots()).
+    */
+    std::vector<std::string> long_names(collector_client& collector, document_folders& folders,
+        std::vector<std::string>& own)
+    {
+        std::vector<std::string> paths = folders.included_folders;
+        paths.insert(paths.end(), folders.excluded_folders.begin(), folders.excluded_folders.end());
+        if (!folders.import_folder.empty())
+            paths.push_back(folders.import_folder);
+        paths.insert(paths.end(), own.begin(), own.end());
+        std::vector<bool> unlisted;
+        const std::vector<std::string> longer = collector.long_paths(paths, &unlisted);
+        std::vector<std::string> unsure;
+        size_t k = 0;
+        for (std::string& f : folders.included_folders)
+            f = longer[k++];
+        for (std::string& f : folders.excluded_folders)
+        {
+            f = longer[k];
+            if (unlisted[k++] && holds_short_name(f))
+                unsure.push_back(f);
+        }
+        if (!folders.import_folder.empty())
+        {
+            folders.import_folder = longer[k];
+            if (unlisted[k++] && holds_short_name(folders.import_folder))
+                unsure.push_back(folders.import_folder);
+        }
+        for (std::string& f : own)
+            f = longer[k++];
+        return unsure;
+    }
+
+    /*
+        The roots of an inventory that a folder the account excludes, or its import folder, may meet while it keeps a
+        short name (8.3) its collector could not write out, a folder above it that the account cannot list (unsure,
+        long_names(), D20): each such root is excluded whole, so that no document enters the corpus under a name its
+        exclusion does not match, and the documents the root held leave the corpus. Returns how many roots are left
+        unread.
+    */
+    size_t hold_unsure_roots(inventory_scope& scope, const std::vector<std::string>& unsure)
+    {
+        size_t held = 0;
+        const std::vector<std::string> roots = scope.roots;
+        for (const std::string& root : roots)
+            for (const std::string& u : unsure)
+                if (may_meet(u, root))
+                {
+                    scope.excluded.push_back(root);
+                    ++held;
+                    break;
+                }
+        return held;
+    }
 
     std::string pairs_seal(const std::string&, const std::string& bytes)
     {
@@ -550,15 +811,47 @@ namespace
         void agent_server(std::atomic<bool>& stop);
         void agent_connection(HANDLE pipe);
         void ui_server(std::atomic<bool>& stop);
-        void ui_connection(HANDLE pipe);
-        // The rights of the client of the pipe: an administrator elevated, or the account of an administrator
-        // whose token is not elevated (the window), or neither.
+        void ui_connection(HANDLE pipe, unsigned long session);
+        /*
+            The client of the pipe: whether it runs elevated as an administrator, the SID of its account (empty when its
+            token cannot be read) and its logon session.
+        */
         struct client_rights
         {
             bool elevated = false;
-            bool administrator_account = false;
+            std::string sid;
+            unsigned long session = 0xFFFFFFFFul;
         };
         json answer(const json& request, const client_rights& rights, HANDLE pipe);
+        /*
+            The changes the window of an account stages for an administrator (D20): the window builds the requests of
+            an action that needs the rights of an administrator (staged_actions()) and stages them under a name drawn
+            here; the program of the component, elevated through the prompt of Windows, takes them (staged_take) and
+            shows them whole to the administrator for ten minutes at most, begins them once confirmed (staged_begin),
+            sends them and gives their replies back (staged_done), which the window of the account reads
+            (staged_outcome). A change waits 10 minutes to be taken, begins within 11 minutes of its take and is kept
+            12, ends within 75 minutes of its beginning, longer than its window waits, and its outcome waits 10
+            minutes to be read; 32 at most, 4 of an account that have not ended.
+        */
+        struct staged_change
+        {
+            std::string sid, account, action;
+            json requests;
+            double created = 0, taken_at = -1, begun_at = -1, done_at = -1;
+            json outcome;
+        };
+        json stage_request(const std::string& type, const json& request, const client_rights& rights);
+        /*
+            The folders of the account sid (D20), and where they come from: "own" for those it saved, "former" for
+            those of the policy of an earlier delivery when it saved none, "profile" for none (its profile),
+            "invalid" for folders out of their form, which read nothing, and "unknown" for an account that could not
+            be read. The caller holds m_.
+        */
+        std::string folders_of(const std::string& sid, document_folders& folders);
+        // The SID of the user of the console session, empty when no user is logged on there.
+        std::string console_sid();
+        // The folders of an account saved from its window (request "account_folders").
+        json save_folders(const json& request, const client_rights& rights);
         /*
             Whether an installer of the component runs: one holds the mutex of the installations, or waits for it
             (windows/setup_lock.h), or the progress it writes in the data folder (setup-progress.json) names a
@@ -585,8 +878,15 @@ namespace
         void stop_host();
         void roles_loop(std::atomic<bool>& stop);
         void corpus_inventory(std::shared_ptr<training_host> host);
-        // Starts the collector of the console session, confined, and gives the profile of its account.
-        bool start_collector(win::job& j, win::confined_process& p, std::string& profile, std::string& error);
+        // Starts the collector of the console session, confined, and gives the profile of its account and its SID.
+        bool start_collector(win::job& j, win::confined_process& p, std::string& profile, std::string& sid,
+            std::string& error);
+        /*
+            The folders of the account of the console session for an inventory (D20): its own, the former ones of the
+            policy when it saved none, none for its profile; false when its SID could not be read or its folders are
+            out of their form, the inventory then reading nothing.
+        */
+        bool console_folders(const std::string& sid, document_folders& folders);
         // The documents of a folder of this computer for a session of its master (host_services).
         std::vector<std::string> master_data(const std::string& folder);
         // Ends the reading of the data of a master under way and waits for it, a minute at most; stop_master_data()
@@ -615,6 +915,15 @@ namespace
         std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
         std::mutex m_;
         settings_file settings_;
+        // Under m_: when each account last saved its folders, and when a save last asked for an inventory (D20).
+        std::map<std::string, double> folders_saved_at_;
+        double folders_asked_at_ = -1e9;
+        double folders_ask_due_ = 0;            // an inventory asked by a save within five minutes of the last one
+        // What the folders of the account sid are now (folders_of()), which a change staged for it names. The caller
+        // holds m_.
+        std::string folders_base(const std::string& sid);
+        std::mutex staged_m_;
+        std::map<std::string, staged_change> staged_;
         std::map<DWORD, agent_report> agents_;
         json status_ = json::object();
         json relay_status_ = json::object();   // what the window shows of the access to the relay
@@ -3221,6 +3530,16 @@ namespace
                 start_host();
             else if (!want && host())
                 stop_host();
+            // An inventory a save of folders asked within five minutes of the last one, once they passed.
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (folders_ask_due_ > 0 && now() >= folders_ask_due_)
+                {
+                    folders_ask_due_ = 0;
+                    folders_asked_at_ = now();
+                    ++corpus_asks_;
+                }
+            }
             json roles;
             if (std::shared_ptr<training_host> h = host())
             {
@@ -3532,12 +3851,24 @@ namespace
             corpus_running_ = false;
             return;
         }
-        std::string profile;
+        std::string profile, sid;
         win::job j;
         win::confined_process p;
-        if (!start_collector(j, p, profile, error))
+        if (!start_collector(j, p, profile, sid, error))
         {
             log_error("inventory: " + error);
+            corpus_running_ = false;
+            return;
+        }
+        // The folders of the account of the console session (D20), whose documents the collector reads.
+        document_folders folders;
+        if (!console_folders(sid, folders))
+        {
+            log_error("inventory: the folders of the account of the console session cannot be read; no document is "
+                "read");
+            WaitForSingleObject(p.process, 0);
+            j.terminate(1);
+            p.close();
             corpus_running_ = false;
             return;
         }
@@ -3563,15 +3894,23 @@ namespace
         {
             channel ch = handle_channel(p.from_child, p.to_child, 1u << 20);
             collector_client collector(ch);
-            // The documents of the account by default; the included folders of the policy otherwise. The
-            // folders of the component, of Albireo and of Pseudalis are never entered.
+            // The folders of the account and of its profile under the long names the collector lists (D20).
+            std::vector<std::string> own = {profile, join_path(profile, "AppData"), join_path(profile, "OneDrive")};
+            const std::vector<std::string> unsure = long_names(collector, folders, own);
+            policy = with_folders(policy, folders);
+            // The documents of the account by default; the folders it included otherwise. The folders of the
+            // component, of Albireo and of Pseudalis are never entered.
             inventory_scope scope;
-            scope.roots = policy.included_folders.empty() ? std::vector<std::string>{profile} : policy.included_folders;
+            scope.roots = policy.included_folders.empty() ? std::vector<std::string>{own[0]} :
+                policy.included_folders;
             scope.excluded = policy.excluded_folders;
-            for (const char* sub : {"AppData", "OneDrive"})
-                scope.excluded.push_back(join_path(profile, sub));
+            scope.excluded.push_back(own[1]);
+            scope.excluded.push_back(own[2]);
             scope.excluded.push_back(folder_);
             scope.excluded.push_back(ws_->root());
+            if (const size_t held = hold_unsure_roots(scope, unsure))
+                log_error("inventory: " + std::to_string(held) + " folder(s) of the account read nothing: a folder it "
+                    "excludes, or its import folder, keeps a short name (8.3) that its collector could not write out");
             fictive_pseudonymizer pseudo(*pseudalis_, *journal_, area,
                 fictive_settings_for(policy, computer_language()));
             const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
@@ -3592,7 +3931,7 @@ namespace
                     inventory_scope computer = scope;
                     if (!policy.import_folder.empty())
                         computer.excluded.push_back(policy.import_folder);
-                    collector.inventory(computer, policy, now_unix(), visitor(visit));
+                    size_t refused = collector.inventory(computer, policy, now_unix(), visitor(visit)).refused_roots;
                     // A stop between the two walks ends the inventory there: no document of the import folder
                     // leaves the corpus for not being listed.
                     if (corpus_stop_)
@@ -3601,10 +3940,19 @@ namespace
                     {
                         inventory_scope import = scope;
                         import.roots = {policy.import_folder};
+                        // The import folder held as the roots are, by a folder it may hold under a short name.
+                        if (hold_unsure_roots(import, unsure) > 0)
+                            log_error("inventory: the import folder of the account reads nothing: a folder it "
+                                "excludes keeps a short name (8.3) that its collector could not write out");
                         effective_policy p = policy;
                         p.families = policy.import_families;
-                        collector.inventory(import, p, now_unix(), visitor(visit));
+                        refused += collector.inventory(import, p, now_unix(), visitor(visit)).refused_roots;
                     }
+                    // A folder of the account that is missing, a link, reached through a link or on a drive that is
+                    // not fixed reads nothing: said, its path aside.
+                    if (refused > 0)
+                        log_error("inventory: " + std::to_string(refused) + " folder(s) of the account read nothing: "
+                            "missing, a link, reached through a link, or not on a fixed drive");
                 },
                 [&](const file_facts& f) {
                     if (corpus_stop_)
@@ -3621,7 +3969,7 @@ namespace
                         throw;
                     }
                 },
-                pseudo.function(), pseudo.writer(), pseudo.readiness(), &counts);
+                pseudo.function(), pseudo.writer(), pseudo.readiness(), &counts, &folders);
             collector.quit();
             log_info("inventory: " + std::to_string(counts.used) + " documents in the corpus");
         }
@@ -3635,18 +3983,41 @@ namespace
         corpus_running_ = false;
     }
 
+    bool training_service::console_folders(const std::string& sid, document_folders& folders)
+    {
+        std::string source;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            source = folders_of(sid, folders);
+        }
+        if (source == "invalid")
+            log_error("folders: the folders of the account of the console session are out of their form; no document "
+                "is read until it saves them again from its window");
+        return source != "invalid" && source != "unknown";
+    }
+
     bool training_service::start_collector(win::job& j, win::confined_process& p, std::string& profile,
-        std::string& error)
+        std::string& sid, std::string& error)
     {
         const DWORD console = WTSGetActiveConsoleSessionId();
         HANDLE token = console != 0xFFFFFFFF ? win::collector_token(console, error) : nullptr;
         HANDLE user = nullptr;
+        sid.clear();
         if (console != 0xFFFFFFFF && WTSQueryUserToken(console, &user))
         {
             wchar_t raw[MAX_PATH] = {};
             DWORD size = MAX_PATH;
             if (GetUserProfileDirectoryW(user, raw, &size))
                 profile = narrow(raw);
+            // The account, whose folders the inventory reads (D20).
+            try
+            {
+                sid = token_sid(user);
+            }
+            catch (const std::exception&)
+            {
+                sid.clear();
+            }
             CloseHandle(user);
         }
         if (!token || profile.empty() || !j.limit(512ull << 20, 1, error) ||
@@ -3685,11 +4056,13 @@ namespace
             std::lock_guard<std::mutex> lock(m_);
             policy = intersect(settings_.policy, master_rules());
         }
-        policy.included_folders = {folder};
-        policy.import_folder.clear();
         policy.import_families.clear();
-        // One area for every reading, emptied before and after it: a reading cut short leaves nothing for long.
-        const std::string area = "master-data";
+        /*
+            One area for every reading, emptied before and after it: a reading cut short leaves nothing for long. Its
+            name has the 32 hexadecimal digits of the areas of the workspace (master_data_area), which refused the
+            former "master-data" and every document read under it (D20).
+        */
+        const std::string area = master_data_area;
         const auto purge = [&] {
             try
             {
@@ -3705,11 +4078,21 @@ namespace
         purge();
         // The purge forbids a corpus of Pseudalis to the area (forget_corpus()): this reading makes a new one.
         allow_corpus(*journal_, area);
-        std::string error, profile;
+        std::string error, profile, sid;
         win::job j;
         win::confined_process p;
-        if (!start_collector(j, p, profile, error))
+        if (!start_collector(j, p, profile, sid, error))
             throw std::runtime_error("the data of the master cannot be read: " + error);
+        // The folders the account of the console session left out stay out of the data of its master too (D20).
+        document_folders folders;
+        if (!console_folders(sid, folders))
+        {
+            WaitForSingleObject(p.process, 0);
+            j.terminate(1);
+            p.close();
+            throw std::runtime_error("the data of the master cannot be read: the folders of the account of the "
+                "console session cannot be read");
+        }
         // The job is known while the collector reads, so that a stop of the roles ends it.
         struct known_job
         {
@@ -3741,13 +4124,25 @@ namespace
         {
             channel ch = handle_channel(p.from_child, p.to_child, 1u << 20);
             collector_client collector(ch);
+            // The folder of the master and those of the account and of its profile under their long names (D20).
+            std::vector<std::string> own = {folder, join_path(profile, "AppData"), join_path(profile, "OneDrive")};
+            const std::vector<std::string> unsure = long_names(collector, folders, own);
+            policy.included_folders = {own[0]};
+            policy.excluded_folders = folders.excluded_folders;
+            // The import folder of the account as well, whose documents follow the rule of the import folders.
+            if (!folders.import_folder.empty())
+                policy.excluded_folders.push_back(folders.import_folder);
+            policy.import_folder.clear();
             inventory_scope scope;
-            scope.roots = {folder};
+            scope.roots = {own[0]};
             scope.excluded = policy.excluded_folders;
-            for (const char* sub : {"AppData", "OneDrive"})
-                scope.excluded.push_back(join_path(profile, sub));
+            scope.excluded.push_back(own[1]);
+            scope.excluded.push_back(own[2]);
             scope.excluded.push_back(folder_);
             scope.excluded.push_back(ws_->root());
+            if (hold_unsure_roots(scope, unsure) > 0)
+                throw std::runtime_error("a folder the account of the console session excludes, or its import folder, "
+                    "keeps a short name (8.3) that its collector could not write out, and may lie within the folder");
             fictive_pseudonymizer pseudo(*pseudalis_, *journal_, area,
                 fictive_settings_for(policy, computer_language()));
             const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
@@ -4786,7 +5181,10 @@ namespace
                 // The deletions of corpora of Pseudalis left pending by an earlier run go first, and what a reading
                 // of the data of a master cut short left behind.
                 replay_corpus_deletions(*journal_, *pseudalis_);
-                ws_->purge("master-data");
+                ws_->purge(master_data_area);
+                journal_->erase_documents(master_data_area);
+                forget_corpus(*journal_, *pseudalis_, master_data_area);
+                // The decisions an earlier delivery left under the former name, whose files the workspace refused.
                 journal_->erase_documents("master-data");
                 forget_corpus(*journal_, *pseudalis_, "master-data");
                 dialogue_store store(*ws_, *journal_, store_seal, store_open);
@@ -5156,11 +5554,11 @@ namespace
         CloseHandle(pipe);
     }
 
-    // Whether the client is an elevated administrator, and whether its account is one of an administrator: the
-    // token of the window, not elevated, carries the group of the administrators for denial only.
-    void client_rights_of(HANDLE pipe, bool& elevated, bool& administrator_account)
+    // Whether the client is an elevated administrator, and the SID of its account (D20).
+    void client_rights_of(HANDLE pipe, bool& elevated, std::string& sid)
     {
-        elevated = administrator_account = false;
+        elevated = false;
+        sid.clear();
         if (!ImpersonateNamedPipeClient(pipe)) return;
         HANDLE token = nullptr;
         PSID admins = nullptr;
@@ -5174,22 +5572,15 @@ namespace
                 BOOL member = FALSE;
                 if (CheckTokenMembership(token, admins, &member) && member)
                     elevated = true;
-                DWORD size = 0;
-                GetTokenInformation(token, TokenGroups, nullptr, 0, &size);
-                std::vector<unsigned char> buffer(size);
-                if (size > 0 && GetTokenInformation(token, TokenGroups, buffer.data(), size, &size))
-                {
-                    const TOKEN_GROUPS* groups = reinterpret_cast<const TOKEN_GROUPS*>(buffer.data());
-                    for (DWORD i = 0; i < groups->GroupCount; ++i)
-                        if (EqualSid(groups->Groups[i].Sid, admins))
-                            administrator_account = true;
-                }
+                // The account of the client, which its folders and the changes it stages are kept under.
+                sid = token_sid(token);
             }
         }
         catch (...)
         {
             // A buffer the system refused: no right is told.
-            elevated = administrator_account = false;
+            elevated = false;
+            sid.clear();
         }
         if (admins)
             FreeSid(admins);
@@ -5199,10 +5590,9 @@ namespace
         {
             // The thread keeps the identity of the client: no right is told, and its connection ends.
             identity_kept = true;
-            elevated = administrator_account = false;
-            return;
+            elevated = false;
+            sid.clear();
         }
-        administrator_account = administrator_account || elevated;
     }
 
     void training_service::ui_server(std::atomic<bool>& stop)
@@ -5226,7 +5616,7 @@ namespace
                 try
                 {
                     std::thread([this, pipe, session] {
-                        ui_connection(pipe);
+                        ui_connection(pipe, session);
                         release_slot(false, session);
                     }).detach();
                 }
@@ -5243,7 +5633,7 @@ namespace
         }
     }
 
-    void training_service::ui_connection(HANDLE pipe)
+    void training_service::ui_connection(HANDLE pipe, unsigned long session)
     {
         // A request holds 64 KiB at most, which its reading checks; a status may hold more.
         channel ch = handle_channel(pipe, pipe, 1 << 20);
@@ -5255,7 +5645,8 @@ namespace
             {
                 // The identity of the client is the one of the message just read.
                 client_rights rights;
-                client_rights_of(pipe, rights.elevated, rights.administrator_account);
+                client_rights_of(pipe, rights.elevated, rights.sid);
+                rights.session = session;
                 if (identity_kept)
                     throw std::runtime_error("the service could not take its own identity back: the connection ends");
                 reply = answer(parse_canonical(frame, 1 << 16, 6, 512), rights, pipe);
@@ -5266,6 +5657,13 @@ namespace
                 reply = json::object();
                 reply["error"] = e.what();
                 reply["force_possible"] = true;
+            }
+            catch (const needs_administrator& e)
+            {
+                // The window stages the change for the elevated program of the component (D20).
+                reply = json::object();
+                reply["error"] = e.what();
+                reply["administrator"] = true;
             }
             catch (const std::exception& e)
             {
@@ -5313,6 +5711,383 @@ namespace
         return runs;
     }
 
+    std::string training_service::folders_of(const std::string& sid, document_folders& folders)
+    {
+        folders = document_folders();
+        if (sid.empty())
+            return "unknown";
+        const bool own = settings_.accounts.contains(sid);
+        if (!own && !settings_.former.is_object())
+            return "profile";
+        try
+        {
+            folders = own ? document_folders::from_json(settings_.accounts[sid], "accounts") :
+                document_folders::from_json(settings_.former, "former_folders");
+            return own ? "own" : "former";
+        }
+        catch (const std::exception&)
+        {
+            // Folders out of their form read nothing: the profile would read more than the account chose.
+            folders = document_folders();
+            return "invalid";
+        }
+    }
+
+    std::string training_service::console_sid()
+    {
+        const DWORD console = WTSGetActiveConsoleSessionId();
+        HANDLE user = nullptr;
+        if (console == 0xFFFFFFFF || !WTSQueryUserToken(console, &user))
+            return std::string();
+        std::string sid;
+        try
+        {
+            sid = token_sid(user);
+        }
+        catch (const std::exception&)
+        {
+            sid.clear();
+        }
+        CloseHandle(user);
+        return sid;
+    }
+
+    std::string training_service::folders_base(const std::string& sid)
+    {
+        document_folders folders;
+        const std::string source = folders_of(sid, folders);
+        return sha256_hex(source + "\n" + folders.to_json().dump());
+    }
+
+    json training_service::save_folders(const json& request, const client_rights& rights)
+    {
+        /*
+            The folders of an account (D20), which it saves without the rights of an administrator: each account
+            decides alone what its documents bring (D3), the next inventory of its console session following them;
+            empty folders give it the folders of the former policy again, or its profile. An import folder other
+            than the one the account reads now, whose documents take the families of the session and the
+            pseudonymization of the import folders, needs the consent of an administrator: the window stages the
+            folders then, which the service binds to its account ("account", which an elevated client alone names).
+        */
+        strict_object o(request, "request", 4);
+        o.choice("type", {"account_folders"});
+        const document_folders f = document_folders::from_json(o.raw("folders"));
+        const std::string base = o.has("base") ? o.hex("base", 32) : std::string();
+        std::string sid = rights.sid;
+        if (o.has("account"))
+        {
+            if (!rights.elevated)
+                throw schema_error("request.account: the folders of another account need the rights of an "
+                    "administrator");
+            sid = o.token("account", 184, "-");
+            if (!sid_form(sid))
+                throw schema_error("request.account: the SID of an account expected");
+        }
+        o.done();
+        if (sid.empty())
+            throw std::runtime_error("the account of the window cannot be read: its folders are not saved");
+        const double t = now();
+        /*
+            32 accounts keep their folders at most: when they are full, an account whose profile is gone from this
+            computer gives its place to a new one, read outside the lock.
+        */
+        std::vector<std::string> held;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (!f.empty() && !settings_.accounts.contains(sid) && settings_.accounts.size() >= max_accounts)
+                for (const auto& kv : settings_.accounts.items())
+                    held.push_back(kv.first);
+        }
+        std::string gone;
+        for (const std::string& other : held)
+            if (profile_gone(other))
+            {
+                gone = other;
+                break;
+            }
+        json reply = json::object();
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (!settings_.loaded)
+                throw std::runtime_error("the settings of the service could not be read: no folder is saved until an "
+                    "administrator saves the settings, or the service reads them at its next start");
+            document_folders now_folders;
+            const std::string source = folders_of(sid, now_folders);
+            if (!base.empty() && base != folders_base(sid))
+                throw std::runtime_error("the folders of this account changed since the change was asked for: ask for "
+                    "it again from the window");
+            /*
+                An account that reads the folders of the former policy, which stay unseen, replaces them all with its
+                own: folders that name none to read would read its whole profile instead.
+            */
+            if (!settings_.accounts.contains(sid) && settings_.former.is_object() && !f.empty() &&
+                    f.included_folders.empty())
+                throw std::runtime_error("the folders of the former version still apply to this account: name the "
+                    "folders to read, which replace them all");
+            if (!f.import_folder.empty() && f.import_folder != now_folders.import_folder && !rights.elevated)
+                throw needs_administrator("an import folder other than the one the account reads now needs the "
+                    "consent of an administrator");
+            const bool own = settings_.accounts.contains(sid);
+            changed = f.empty() ? own : !own || source != "own" || f.to_json().dump() != settings_.accounts[sid].dump();
+            if (!changed)
+            {
+                reply["ok"] = true;
+                reply["unchanged"] = true;
+                return reply;
+            }
+            // A program of the account that saves its folders again and again writes the settings once in two
+            // seconds at most; an administrator who confirmed the folders is never held back.
+            for (auto it = folders_saved_at_.begin(); it != folders_saved_at_.end();)
+                it = t - it->second > 60 ? folders_saved_at_.erase(it) : std::next(it);
+            const auto last = folders_saved_at_.find(sid);
+            if (!rights.elevated && last != folders_saved_at_.end() && t - last->second < 2)
+                throw std::runtime_error("the folders of this account were saved a moment ago: save them again in a "
+                    "few seconds");
+            if (!gone.empty() && settings_.accounts.contains(gone))
+            {
+                settings_.accounts.erase(gone);
+                log_info("folders: an account whose profile is gone gives its place to another one");
+            }
+            if (!f.empty() && !own && settings_.accounts.size() >= max_accounts)
+                throw std::runtime_error("the folders of " + std::to_string(max_accounts) + " accounts are kept "
+                    "already");
+            if (f.empty())
+                settings_.accounts.erase(sid);
+            else
+                settings_.accounts[sid] = f.to_json();
+            folders_saved_at_[sid] = t;
+            settings_changed_ = true;
+            reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+        }
+        log_info("folders: an account saved " + std::to_string(f.included_folders.size()) + " included folders, " +
+            std::to_string(f.excluded_folders.size()) + " excluded ones and " +
+            (f.import_folder.empty() ? "no" : "an") + " import folder" +
+            (rights.elevated ? ", which an administrator confirmed" : ""));
+        /*
+            The inventory of the console session follows at once when its account changed its folders, the user
+            being at the computer, once in five minutes at most: a change within five minutes of the last one asks
+            for it once those five minutes passed (roles_loop()).
+        */
+        if (sid == console_sid())
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (t - folders_asked_at_ >= 300)
+            {
+                folders_asked_at_ = t;
+                folders_ask_due_ = 0;
+                ++corpus_asks_;
+            }
+            else
+                folders_ask_due_ = folders_asked_at_ + 300;
+        }
+        return reply;
+    }
+
+    namespace
+    {
+        // The name of the account sid as Windows gives it (domain\name), the SID itself when it has none.
+        std::string account_name(const std::string& sid)
+        {
+            PSID bytes = nullptr;
+            if (!ConvertStringSidToSidW(widen(sid).c_str(), &bytes))
+                return sid;
+            wchar_t name[256] = {}, domain[256] = {};
+            DWORD n = 256, d = 256;
+            SID_NAME_USE use = SidTypeUnknown;
+            const bool found = LookupAccountSidW(nullptr, bytes, name, &n, domain, &d, &use) && *name;
+            LocalFree(bytes);
+            if (!found)
+                return sid;
+            return (*domain ? narrow(domain) + "\\" : std::string()) + narrow(name);
+        }
+    }
+
+    json training_service::stage_request(const std::string& type, const json& request, const client_rights& rights)
+    {
+        json reply = json::object();
+        const double t = now();
+        // The name of the account, which Windows may look up on the network, read before the lock of the changes.
+        const std::string named = type == "stage" && !rights.sid.empty() ? account_name(rights.sid) : std::string();
+        // The address of the relay, which the values of a change are checked against (staged_values_fit()) and
+        // which a change of the relay names, and what the folders of the account are now, which folders staged for
+        // it name.
+        std::string relay_url, folders_now;
+        if (type == "stage")
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            relay_url = settings_.relay.url;
+            folders_now = folders_base(rights.sid);
+        }
+        std::lock_guard<std::mutex> lock(staged_m_);
+        // The changes whose time passed go: untaken, taken and not begun, begun and not ended, or ended and not read.
+        for (auto it = staged_.begin(); it != staged_.end();)
+        {
+            const staged_change& c = it->second;
+            const bool gone = c.done_at >= 0 ? t - c.done_at > 600 : c.begun_at >= 0 ? t - c.begun_at > 4500 :
+                c.taken_at >= 0 ? t - c.taken_at > 720 : t - c.created > 600;
+            if (gone)
+                it = staged_.erase(it);
+            else
+                ++it;
+        }
+        if (type == "stage")
+        {
+            /*
+                An action of the window that an administrator confirms (staged_actions()) and the requests its window
+                built, each of a type of that action and no more of them than it sends: no other change is staged.
+                The requests come as the texts of their JSON, each read under the bounds of a request of this pipe,
+                so that staging one nests nothing deeper than the pipe reads.
+            */
+            strict_object o(request, "request", 3);
+            o.choice("type", {"stage"});
+            const std::string action = o.token("action", 64, "_");
+            const json& texts = o.array("requests", 64);
+            o.done();
+            const auto known = staged_actions().find(action);
+            if (known == staged_actions().end())
+                throw schema_error("request.action: an action of the window that an administrator confirms "
+                    "expected");
+            if (texts.size() == 0 || texts.size() > known->second.most)
+                throw schema_error("request.requests: from 1 to " + std::to_string(known->second.most) +
+                    " requests expected for " + action);
+            if (rights.sid.empty())
+                throw std::runtime_error("the account of the window cannot be read: no change is staged");
+            json requests = json::array();
+            for (size_t i = 0; i < texts.size(); ++i)
+            {
+                json q = texts[i].is_string() ? parse_canonical(texts[i].as_string(), 1 << 16, 6, 512) : json();
+                if (!q.is_object() || !known->second.types.count(q["type"].as_string()))
+                    throw schema_error("request.requests[" + std::to_string(i) + "]: a request of " + action +
+                        " expected");
+                // Values that fit the action, where two actions send requests of one type.
+                std::string why;
+                if (!staged_values_fit(action, q, relay_url, why))
+                    throw schema_error("request.requests[" + std::to_string(i) + "]: " + why);
+                /*
+                    The folders of an account go to the account that staged them, whoever confirms them, over the
+                    folders it has now: a save the account made meanwhile refuses them.
+                */
+                if (q["type"].as_string() == "account_folders")
+                {
+                    q["account"] = rights.sid;
+                    q["base"] = folders_now;
+                }
+                // A change of the relay over the address it was asked over: another change meanwhile refuses it.
+                if (q["type"].as_string() == "relay")
+                    q["base"] = sha256_hex(relay_url);
+                requests.push_back(q);
+            }
+            size_t mine = 0;
+            for (const auto& kv : staged_)
+                if (kv.second.sid == rights.sid && kv.second.done_at < 0)
+                    ++mine;
+            if (mine >= 4)
+                throw std::runtime_error("four changes of this account wait for an administrator already");
+            if (staged_.size() >= 32)
+                throw std::runtime_error("too many changes wait for an administrator: try again in a few minutes");
+            staged_change c;
+            c.sid = rights.sid;
+            c.account = named;
+            c.action = action;
+            c.requests = requests;
+            c.created = t;
+            const std::string id = to_hex(random_bytes(16));
+            staged_[id] = c;
+            reply["id"] = id;
+            return reply;
+        }
+        strict_object o(request, "request", 5);
+        o.choice("type", {type});
+        const std::string id = o.hex("id", 16);
+        const auto found = staged_.find(id);
+        if (type == "staged_outcome")
+        {
+            // The window of the account that staged it alone reads what came of it, once.
+            const bool cancel = o.boolean("cancel", false);
+            o.done();
+            if (found == staged_.end() || rights.sid.empty() || found->second.sid != rights.sid)
+            {
+                reply["state"] = "missing";
+                return reply;
+            }
+            staged_change& c = found->second;
+            if (c.done_at >= 0)
+            {
+                reply["state"] = "done";
+                reply["declined"] = c.outcome["declined"].as_bool(false);
+                reply["replies"] = c.outcome["replies"];
+                reply["reason"] = c.outcome["reason"].as_string();
+                staged_.erase(found);
+                return reply;
+            }
+            if (cancel && c.taken_at < 0)
+            {
+                staged_.erase(found);
+                reply["state"] = "cancelled";
+                return reply;
+            }
+            reply["state"] = c.begun_at >= 0 ? "begun" : c.taken_at >= 0 ? "taken" : "waiting";
+            return reply;
+        }
+        if (type == "staged_take")
+        {
+            o.done();
+            if (found == staged_.end())
+                throw std::runtime_error("no change waits under this name: ask for it again from the window");
+            staged_change& c = found->second;
+            if (c.taken_at >= 0)
+                throw std::runtime_error("this change was taken already");
+            c.taken_at = t;
+            reply["action"] = c.action;
+            reply["requests"] = c.requests;
+            reply["account"] = c.account;
+            // The account that staged it, which answer() reads the folders of and keeps to itself.
+            reply["sid"] = c.sid;
+            // What the administrator has to decide in, after which the change begins no more.
+            reply["decide_seconds"] = 600;
+            return reply;
+        }
+        if (type == "staged_begin")
+        {
+            // Confirmed in time: the change is sent now, and the window waits for its end, however long it runs.
+            o.done();
+            if (found == staged_.end() || found->second.taken_at < 0 || found->second.begun_at >= 0 ||
+                    found->second.done_at >= 0 || t - found->second.taken_at > 660)
+                throw std::runtime_error("the time to confirm this change passed: ask for it again from the window");
+            found->second.begun_at = t;
+            reply["ok"] = true;
+            return reply;
+        }
+        // staged_done: what the administrator decided, and the replies of the requests sent, as the texts of their
+        // JSON, which the window reads.
+        const bool declined = o.boolean("declined");
+        const json& replies = o.array("replies", 64);
+        /*
+            Why the elevated program declined a change unseen: its settings changed, it is no change of the pages,
+            Windows gave its dialog no desktop of its own, or the service did not give its state.
+        */
+        const std::string reason = o.has("reason") ?
+            o.choice("reason", {"changed", "malformed", "no_desktop", "no_service"}) : std::string();
+        o.done();
+        for (size_t i = 0; i < replies.size(); ++i)
+            if (!replies[i].is_string())
+                throw schema_error("request.replies[" + std::to_string(i) + "]: the text of a reply expected");
+        if (found == staged_.end() || found->second.taken_at < 0 || found->second.done_at >= 0 ||
+                (!declined && found->second.begun_at < 0))
+            throw std::runtime_error("no change taken waits under this name");
+        staged_change& c = found->second;
+        c.done_at = t;
+        c.outcome = json::object();
+        c.outcome["declined"] = declined;
+        c.outcome["replies"] = declined ? json::array() : replies;
+        c.outcome["reason"] = declined ? reason : std::string();
+        log_info(std::string("change of an administrator: ") + c.action + (declined ? " declined" : " confirmed") +
+            " for " + c.account);
+        reply["ok"] = true;
+        return reply;
+    }
+
     json training_service::answer(const json& request, const client_rights& rights, HANDLE pipe)
     {
         const std::string type = request["type"].as_string();
@@ -5335,16 +6110,67 @@ namespace
         if (type == "status")
         {
             std::lock_guard<std::mutex> lock(m_);
-            if (rights.administrator_account)
-                return status_;
-            // The folders of the policy name the accounts of the computer: another user sees how many there are.
             json s = status_;
-            if (s.contains("policy"))
-                s["policy"] = policy_seen_by_accounts(s["policy"]);
+            /*
+                The folders of the account of the window (D20), its own alone: those of the former policy, which an
+                administrator saved for the computer, stay unseen as they were, the window saying where they come from.
+            */
+            document_folders folders;
+            const std::string source = folders_of(rights.sid, folders);
+            json account = json::object();
+            account["known"] = !rights.sid.empty();
+            account["source"] = source;
+            // Whether folders of the former policy remain, which an administrator may forget.
+            account["former"] = settings_.former.is_object();
+            // Whether the account saved folders of its own, which replace those of the former policy.
+            account["own"] = !rights.sid.empty() && settings_.accounts.contains(rights.sid);
+            account["folders"] = (source == "own" ? folders : document_folders()).to_json();
+            s["account"] = account;
             return s;
         }
+        if (type == "account_folders")
+            return save_folders(request, rights);
+        if (type == "stage" || type == "staged_outcome")
+            return stage_request(type, request, rights);
         if (!rights.elevated)
             throw schema_error("this request needs the rights of an administrator");
+        if (type == "staged_take")
+        {
+            /*
+                What the service holds now under the folders of the account and the address of the relay that the
+                change names, against which the dialog says what changes, read outside the lock of the changes, with
+                the base the change would be refused under ("base"): the elevated program declines unseen a change
+                whose folders or relay moved since it was staged.
+            */
+            json taken = stage_request(type, request, rights);
+            taken.erase("sid");
+            json befores = json::array();
+            std::lock_guard<std::mutex> lock(m_);
+            for (const json& q : taken["requests"].elements())
+            {
+                json before;
+                if (q["type"].as_string() == "account_folders")
+                {
+                    document_folders folders;
+                    folders_of(q["account"].as_string(), folders);
+                    before = json::object();
+                    before["folders"] = folders.to_json();
+                    before["base"] = folders_base(q["account"].as_string());
+                }
+                else if (q["type"].as_string() == "relay")
+                {
+                    before = json::object();
+                    before["settings"] = json::object();
+                    before["settings"]["url"] = settings_.relay.url;
+                    before["base"] = sha256_hex(settings_.relay.url);
+                }
+                befores.push_back(before);
+            }
+            taken["befores"] = befores;
+            return taken;
+        }
+        if (type == "staged_begin" || type == "staged_done")
+            return stage_request(type, request, rights);
         json reply = json::object();
         if (type == "enable")
         {
@@ -5378,8 +6204,16 @@ namespace
             strict_object o(request, "request", 4);
             o.choice("type", {"resources"});
             const resource_settings r = resource_settings::from_json(o.raw("settings"));
+            const std::string base = o.has("base") ? o.hex("base", 32) : std::string();
             o.done();
             std::lock_guard<std::mutex> lock(m_);
+            /*
+                Rules built over rules that changed since, by another change, are refused: an administrator who
+                confirms them late would undo that change unseen (settings_base(), D20).
+            */
+            if (!base.empty() && base != settings_base(settings_.resources.to_json()))
+                throw std::runtime_error("the rules of the activity changed since the window read them: read them "
+                    "again and save them anew");
             settings_.resources = r;
             settings_changed_ = true;
             reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
@@ -5391,8 +6225,13 @@ namespace
             o.choice("type", {"relay"});
             const json given = o.raw("settings");
             relay_settings r = relay_settings::from_json(given);
+            const std::string base = o.has("base") ? o.hex("base", 32) : std::string();
             o.done();
             std::lock_guard<std::mutex> lock(m_);
+            // A change asked over another address than the one the service holds now would undo a change unseen.
+            if (!base.empty() && base != sha256_hex(settings_.relay.url))
+                throw std::runtime_error("the address of the relay changed since the window read it: read it again "
+                    "and save it anew");
             // The window never reads the grant back: settings without one keep the grant in place, an empty one
             // removes it.
             if (!given.contains("grant"))
@@ -5412,8 +6251,22 @@ namespace
             // in the record of its host. The host takes it at once, and so does a host started meanwhile.
             strict_object o(request, "request", 4);
             o.choice("type", {"policy"});
-            const local_policy p = local_policy::from_json(o.raw("policy"));
+            const json& given = o.raw("policy");
+            // The folders belong to the accounts (D20): a policy that names some is refused.
+            for (const char* name : {"included_folders", "excluded_folders", "import_folder"})
+                if (given.contains(name))
+                    throw schema_error(std::string("request.policy.") + name + ": the folders are those of each "
+                        "account, which saves them from its window");
+            const local_policy p = local_policy::from_json(given);
+            const std::string base = o.has("base") ? o.hex("base", 32) : std::string();
             o.done();
+            // A policy built over a policy that changed since is refused, as the rules of the activity are.
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (!base.empty() && base != settings_base(settings_.policy.to_json()))
+                    throw std::runtime_error("the policy changed since the window read it: read it again and save it "
+                        "anew");
+            }
             std::shared_ptr<training_host> h = host();
             // The check and the change under one lock of the host, which the end of a join holds too (0.2.0).
             if (h && !h->set_policy_unless_subscribed(p))
@@ -5428,6 +6281,19 @@ namespace
             std::shared_ptr<training_host> now_host = host();
             if (now_host && now_host != h)
                 now_host->set_policy_unless_subscribed(p);
+        }
+        else if (type == "former_folders_clear")
+        {
+            // The folders of the policy of an earlier delivery go (D20): the accounts that saved none read their
+            // profile from then on.
+            strict_object o(request, "request", 1);
+            o.choice("type", {"former_folders_clear"});
+            o.done();
+            std::lock_guard<std::mutex> lock(m_);
+            settings_.former = json();
+            settings_changed_ = true;
+            reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+            log_info("folders: an administrator forgot the folders of the former policy");
         }
         else if (type.compare(0, 7, "master_") == 0 || type.compare(0, 8, "student_") == 0 || type == "inventory")
         {

@@ -502,12 +502,14 @@ namespace training
                 - Takes one inventory of the documents of the computer for the subscription, through walk
                   and read (the collector in production), pseudonymized by pseudo as the policy of the
                   session asks; returns false when no subscription needs it.
+                - folders, when given, are those of the account whose documents walk reads (D20): its
+                  import folder decides the provenance of each document.
                 - The worker receives the corpus at its next start or at its first request.
         !*/
         bool update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
             const corpus_builder::pseudonymizer& pseudo, const std::string& writer = std::string(),
             const corpus_builder::readiness& ready = corpus_builder::readiness(),
-            corpus_builder::counts* counts = nullptr);
+            corpus_builder::counts* counts = nullptr, const document_folders* folders = nullptr);
         // The policy the inventory of the subscription applies, and the area of its corpus (its dataset, or the
         // session for a subscription of an earlier release); false when there is no subscription, or one that
         // reads no document of this computer (a session on the data of its master).

@@ -37,24 +37,25 @@ namespace window_model
 
     // What a card shows: rows and their actions, facts the state gives, the head of the overview, the readings of the
     // computer, the drawing of the session, the curve of the loss, the progress of a generation, the events, the
-    // computers of the pool, or the families of documents with the corpus.
-    enum class card_kind { form, facts, hero, gauges, graph, loss, generation, events, pool, families, waiting };
+    // computers of the pool, or the computers that wait for their master.
+    enum class card_kind { form, facts, hero, gauges, graph, loss, generation, events, pool, waiting };
 
-    // What a row holds: a text, a whole number, a choice in a list, folders or one folder, a file, or a switch whose
-    // value is "yes" or "no".
     /*
         What a row offers to fill: a text, a number, a list of fixed values or of values the service gives, folders or
-        a file, a switch; values of a fixed list to tick (options), texts to add one by one (tags), and the teachers
-        of a generation with their weights (teachers). Its value is a text, the items of a list separated by
-        semicolons, which requests_of() reads.
+        a file, a switch; values of a fixed list to tick (options), or shown whole as chips that a click selects
+        (chips), texts to add one by one (tags), and the teachers of a generation with their weights (teachers). Its
+        value is a text, the items of a list separated by semicolons, which requests_of() reads.
     */
-    enum class row_kind { text, number, choice, folder, file, toggle, options, tags, teachers };
+    enum class row_kind { text, number, choice, folder, file, toggle, options, chips, tags, teachers };
 
     // How a button looks: the main action of its card, an ordinary one, or one that removes or stops.
     enum class action_style { primary, standard, danger };
 
-    // Who may run an action: an administrator, through the window in the mode of an administrator; any user of the
-    // computer; or the window alone, which asks nothing of the service (a copy, a link).
+    /*
+        Who may run an action: an administrator, who confirms it through the prompt of Windows and a dialog of the
+        elevated program of the component that names every value it sends (D20); any user of the computer, the
+        folders of an account among them; or the window alone, which asks nothing of the service (a copy, a link).
+    */
     enum class action_reach { administrator, anyone, window };
 
     struct card_spec

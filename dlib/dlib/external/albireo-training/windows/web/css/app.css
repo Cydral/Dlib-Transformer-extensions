@@ -140,7 +140,7 @@ button { cursor: pointer; }
 .dot.neutral { background: var(--text-faint); box-shadow: 0 0 0 3px var(--neutral-bg); }
 .dot.info { background: var(--blue-strong); box-shadow: 0 0 0 3px var(--info-bg); }
 
-/* The head of a section: its title, its note, the mode of the window and the tabs of its pages. */
+/* The head of a section: its title, its note and the tabs of its pages. */
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
 .main > :not(.backdrop) { position: relative; z-index: 1; }
 
@@ -156,14 +156,6 @@ button { cursor: pointer; }
 .head-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
 .titles h1 { margin: 0; font-family: var(--font-display); font-size: 27px; font-weight: 650; letter-spacing: -0.2px; }
 .titles p { margin: 4px 0 0; color: var(--text-soft); }
-.mode { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; padding-top: 4px; }
-.chip {
-  display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 5px 11px;
-  font-size: 12.5px; font-weight: 600; border: 1px solid transparent; white-space: nowrap;
-}
-.chip .icon { width: 15px; height: 15px; }
-.chip.admin { background: var(--master-bg); color: var(--gold-strong); }
-.chip.read { background: var(--neutral-bg); color: var(--text-soft); }
 .tabs { display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--border); overflow-x: auto; }
 .tab {
   border: none; background: transparent; padding: 9px 14px 11px; color: var(--text-soft);
@@ -430,7 +422,6 @@ input.number { width: 110px; text-align: right; }
 }
 .reason.missing { background: var(--neutral-bg); color: var(--text-soft); }
 .hero-actions { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
-.administrator .admin-mark { display: none; }
 .banner {
   grid-column: 1 / -1; display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; border-radius: 10px;
   font-size: 13.5px;
@@ -493,9 +484,20 @@ input.number { width: 110px; text-align: right; }
 .refusals { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .refusals span { padding: 3px 9px; border-radius: 999px; background: var(--neutral-bg); font-size: 12px; }
 
-.families { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
-.family { padding: 5px 11px; border-radius: 999px; background: var(--student-bg); color: var(--student);
-  font-size: 12.5px; font-weight: 600; }
+/* The families of documents, chips that a click selects; a chip set aside keeps its name, dimmed. */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-toggle {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text-soft); font-size: 12.5px;
+  font-weight: 600; cursor: pointer;
+}
+.chip-toggle .icon { width: 14px; height: 14px; visibility: hidden; }
+.chip-toggle[aria-pressed="true"] { background: var(--student-bg); color: var(--student); border-color: transparent; }
+.chip-toggle[aria-pressed="true"] .icon { visibility: visible; }
+.chip-toggle:hover { border-color: var(--student); }
+.chip-toggle:focus-visible { outline: 2px solid var(--blue-strong); outline-offset: 2px; }
+/* A value the list does not hold, which the service gave: its own name, in a dashed frame. */
+.chip-toggle.chip-unknown { border-style: dashed; }
 
 /* The dialog, which asks before an action, and the messages that tell how one went. */
 /* A dialog stands above the notifications, which never cover its buttons. */
@@ -508,25 +510,6 @@ input.number { width: 110px; text-align: right; }
 .dialog pre { margin: 12px 0 0; font-family: var(--mono); font-size: 12px; background: var(--bg-sunken); padding: 10px;
   border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
-/* The list of the browser keeps its height whatever it holds, so that no entry moves under the pointer. */
-.dialog-list {
-  margin-top: 12px; height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px;
-  padding: 4px; display: flex; flex-direction: column; gap: 2px;
-}
-.browse-entry {
-  display: flex; align-items: center; gap: 10px; width: 100%; border: none; background: transparent;
-  padding: 7px 10px; border-radius: 7px; text-align: left; font-size: 13.5px; color: var(--text);
-}
-.browse-entry:hover { background: var(--bg-hover); }
-.browse-entry:focus-visible {
-  background: var(--bg-hover); outline: 2px solid var(--blue-strong); outline-offset: -2px;
-}
-.browse-entry .icon { width: 16px; height: 16px; color: var(--text-soft); flex: 0 0 auto; }
-.browse-entry span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.browse-path {
-  padding: 6px 10px 8px; font-family: var(--mono); font-size: 12.5px; color: var(--text-soft);
-  border-bottom: 1px solid var(--border); margin-bottom: 2px; overflow-wrap: anywhere;
-}
 /* The notifications, above the bar of the page, so that they never cover its buttons. */
 .toasts { position: fixed; right: 24px; bottom: 84px; display: flex; flex-direction: column; gap: 10px; z-index: 30;
   width: min(420px, calc(100vw - 48px)); pointer-events: none; }

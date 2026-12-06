@@ -745,6 +745,17 @@ namespace
         check(std::is_sorted(order.begin(), order.end()), "the walk goes in the order of the names");
         check(path_within(join_path(root, "sub/x"), root) && !path_within(root + "x", root),
             "a folder holds its children, not its namesakes");
+        // The folders that may keep a short name of Windows, and the roots such a folder may meet (D20).
+        check(holds_short_name("C:\\Users\\ALICES~1\\Private") && holds_short_name("D:/Data/PRIVAT~12.TXT") &&
+            !holds_short_name("C:\\Users\\alice\\My~Folder") && !holds_short_name("C:\\a~\\b"),
+            "a folder with the shape of a short name of Windows is told apart");
+        check(may_meet("C:\\Users\\ALICES~1\\Documents\\Private", "C:\\Users\\Alice Smith\\Documents") &&
+            may_meet("D:\\Shared\\Team\\PRIVAT~1", "D:\\Shared\\Team") &&
+            may_meet("C:\\Users\\ALICES~1", "C:\\Users\\Alice Smith\\Documents") &&
+            !may_meet("C:\\Users\\ALICES~1\\Private", "C:\\Data") &&
+            !may_meet("D:\\Users\\ALICES~1", "C:\\Users\\Alice") &&
+            !may_meet("C:\\Users\\ALICES~1\\Private", "C:\\Users\\Alice Smith\\Documents"),
+            "a folder that keeps a short name meets the roots it may be, hold or lie in, its short names matching any");
         check(family_of("A.DOCX") == "word" && family_of("x.tar.gz").empty() && extension_of("noext").empty(),
             "families by extension");
     }
@@ -1014,6 +1025,50 @@ namespace
         check(n.used == 4 && from_import == 1 && kept_words == 1 && substituted == 3,
             "the import folder follows its own pseudonymization, the documents of the computer that of the master");
 
+        /*
+            An account that makes its import folder one of its included folders (D20): the next inventory walks that
+            folder with the computer, and its document, of another provenance now, is read again under the
+            pseudonymization of the computer; the import folder named again gives it back its own.
+        */
+        const corpus_builder::pseudonymizer boards = [](std::string& text, const std::string&, std::string&) {
+            for (size_t at = text.find("committee"); at != std::string::npos; at = text.find("committee"))
+                text.replace(at, 9, "board");
+            return true;
+        };
+        document_folders none;
+        none.included_folders = {root, imports};
+        m.set_folders(none);
+        inventory_scope wide = scope;
+        wide.roots.push_back(imports);
+        n = m.update(wide, now_unix(), read, boards);
+        size_t moved = 0, boarded = 0;
+        for (const auto& e : m.entries())
+            moved += e.origin == "computer" && e.decision == "used" && e.path.find("notes.txt") != std::string::npos;
+        for (const auto& path : m.corpus_files())
+        {
+            const std::string id = path.substr(path.find_last_of('/') + 1);
+            for (const auto& d : corpus_documents(data_key, s4, id, ws.read_file(path, 1 << 24)))
+                boarded += d.find("kept its notes apart") != std::string::npos &&
+                    d.find("committee") == std::string::npos ? 1 : 0;
+        }
+        document_folders back;
+        back.import_folder = imports;
+        m.set_folders(back);
+        n = m.update(both, now_unix(), read, boards);
+        size_t returned = 0, raw_again = 0;
+        for (const auto& e : m.entries())
+            returned += e.origin == "import" && e.decision == "used" ? 1 : 0;
+        for (const auto& path : m.corpus_files())
+        {
+            const std::string id = path.substr(path.find_last_of('/') + 1);
+            for (const auto& d : corpus_documents(data_key, s4, id, ws.read_file(path, 1 << 24)))
+                raw_again += d.find("kept its notes apart") != std::string::npos &&
+                    d.find("committee") != std::string::npos ? 1 : 0;
+        }
+        check(moved == 1 && boarded == 1 && returned == 1 && raw_again == 1 && n.used == 4,
+            "a document whose import folder an account drops is read again as one of the computer, pseudonymized, "
+            "and back, read again with its own words");
+
         // The share of the workspace: a corpus that would exceed it sets its documents aside, read again once
         // the share has room.
         const std::string s5 = new_identifier();
@@ -1132,6 +1187,11 @@ namespace
         check(n.added == 3 && n.used == 3, "a corpus is built through the collector");
         if (n.added != 3 || n.used != 3)
             for (const auto& r : n.reasons) std::printf("     %s: %zu\n", r.first.c_str(), r.second);
+        // The long names of folders, which a collector away from Windows gives back as they are (D20).
+        const std::vector<std::string> asked = {root, join_path(root, "excluded")};
+        std::vector<bool> unlisted;
+        check(client.long_paths(asked, &unlisted) == asked && unlisted == std::vector<bool>(2, false),
+            "the collector gives the long names of folders, here unchanged, none hidden from its listing");
         client.quit();
         int status = 0;
         waitpid(pid, &status, 0);
@@ -1189,7 +1249,7 @@ namespace
         check(lying([&](channel& peer) {
             json end = json::object();
             end["type"] = "end";
-            for (const char* k : {"folders", "files", "admitted", "refused_folders"}) end[k] = 0;
+            for (const char* k : {"folders", "files", "admitted", "refused_folders", "refused_roots"}) end[k] = 0;
             peer.send(end.dump());
             std::string request;
             peer.receive(request);
@@ -1201,6 +1261,64 @@ namespace
             peer.send(head.dump());
             peer.send(std::string(20, 'x'));
         }), "a text longer than announced breaks it");
+
+        /*
+            The long names a collector answers write out the short names of the folders asked, and nothing else (D20):
+            1 when the client takes them, 0 when they break it, 2 otherwise.
+        */
+        const auto long_answer = [&](const std::vector<std::string>& paths, const std::vector<std::string>& given,
+                                     const json& flags) {
+            int sv[2];
+            socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+            std::thread t([&] {
+                channel peer = fd_channel(sv[1], sv[1]);
+                std::string request;
+                peer.receive(request);
+                json m = json::object();
+                m["type"] = "long_paths";
+                m["paths"] = json::array();
+                for (const std::string& p : given)
+                    m["paths"].push_back(p);
+                if (!flags.is_null())
+                    m["unlisted"] = flags;
+                peer.send(m.dump());
+                shutdown(sv[1], SHUT_RDWR);
+            });
+            channel mine = fd_channel(sv[0], sv[0]);
+            collector_client asking(mine);
+            int taken = 2;
+            try
+            {
+                taken = asking.long_paths(paths) == given ? 1 : 2;
+            }
+            catch (const std::exception&)
+            {
+                taken = asking.broken() ? 0 : 2;
+            }
+            t.join();
+            close(sv[0]);
+            close(sv[1]);
+            return taken;
+        };
+        json one = json::array(), two = json::array(), word = json::array();
+        one.push_back(false);
+        two.push_back(false);
+        two.push_back(true);
+        word.push_back("yes");
+        check(long_answer({"C:\\Users\\ALICES~1\\Documents"}, {"C:\\Users\\Alice Smith\\Documents"}, one) == 1 &&
+            long_answer({"C:/Users/alice/Docs"}, {"c:\\users\\ALICE\\docs"}, one) == 1 &&
+            long_answer({"C:\\"}, {"C:\\"}, one) == 1,
+            "long names that write out the short names of the folders are taken");
+        check(long_answer({"C:\\Users\\alice\\Documents"}, {"C:\\Users\\bob\\Documents"}, one) == 0 &&
+            long_answer({"C:\\Users\\ALICES~1"}, {"D:\\Users\\Alice Smith"}, one) == 0 &&
+            long_answer({"C:\\Users\\ALICES~1"}, {"C:\\Users\\.."}, one) == 0 &&
+            long_answer({"C:\\Users\\ALICES~1"}, {"C:\\Users\\Alice:stream"}, one) == 0 &&
+            long_answer({"C:\\Users\\ALICES~1\\x"}, {"C:\\Users\\Alice\\Smith\\x"}, one) == 0 &&
+            long_answer({"C:\\a", "C:\\b"}, {"C:\\a"}, one) == 0 &&
+            long_answer({"C:\\a"}, {"C:\\a"}, json()) == 0 && long_answer({"C:\\a"}, {"C:\\a"}, two) == 0 &&
+            long_answer({"C:\\a"}, {"C:\\a"}, word) == 0,
+            "a collector that changes another folder, the drive or the number of folders or of paths, or that "
+            "says no flag for each, breaks its client");
     }
 #endif
 }

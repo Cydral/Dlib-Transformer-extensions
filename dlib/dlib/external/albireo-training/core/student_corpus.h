@@ -35,7 +35,8 @@ namespace training
         /*!
             WHAT THIS OBJECT REPRESENTS
                 The corpus of one session on this computer. update() takes one inventory through the
-                walker and the reader given (the collector in production). feed() gives the worker the
+                walker and the reader given (the collector in production), with the folders of the
+                account whose documents it reads when they are given (D20). feed() gives the worker the
                 tokenizer of the architecture and every document of the corpus, and throws a transient
                 worker_failure while the corpus holds no document, so that the runner waits for the
                 first inventory. An inventory holds a lock of the object, which a feed takes only to
@@ -59,7 +60,7 @@ namespace training
         corpus_builder::counts update(const corpus_builder::walker& walk, int64_t now,
             const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo,
             const std::string& writer = std::string(), const corpus_builder::readiness& ready =
-            corpus_builder::readiness());
+            corpus_builder::readiness(), const document_folders* folders = nullptr);
 
         /*
             Throws worker_failure, transient while the corpus is empty or the tokenizer of the session has not
@@ -154,7 +155,8 @@ namespace training
         */
         unsigned long revision() const { return revision_; }
 
-        // Fixed for the life of the object.
+        // Fixed for the life of the object, the folders of the account an inventory reads staying apart from it
+        // (corpus_builder::set_folders()).
         const effective_policy& policy() const { return builder_->policy(); }
         size_t documents();
 

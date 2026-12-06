@@ -115,16 +115,16 @@
                            "Letzte Sitzung",
                            "Ultima sessione",
                            "\xC3\x9Altima sesi\xC3\xB3n"}},
-    {"card_documents", {"Documents read",
-                        "Documents lus",
-                        "Gelesene Dokumente",
-                        "Documenti letti",
-                        "Documentos le\xC3\xAD" "dos"}},
     {"card_corpus", {"Families and corpus",
                      "Familles et corpus",
                      "Familien und Korpus",
                      "Famiglie e corpus",
                      "Familias y corpus"}},
+    {"card_folders", {"My folders",
+                      "Mes dossiers",
+                      "Meine Ordner",
+                      "Le mie cartelle",
+                      "Mis carpetas"}},
     {"card_fictive", {"Personal data",
                       "Donn\xC3\xA9" "es personnelles",
                       "Personenbezogene Daten",
@@ -234,27 +234,6 @@
                                       "Assegnati a ogni allievo",
                                       "Asignados a cada alumno"}},
     {"ui_sections", {"Sections", "Sections", "Bereiche", "Sezioni", "Secciones"}},
-    {"ui_admin_mode", {"Administrator mode",
-                       "Mode administrateur",
-                       "Administratormodus",
-                       "Modalit\xC3\xA0 amministratore",
-                       "Modo administrador"}},
-    {"ui_read_mode", {"Read only", "Lecture seule", "Nur Lesen", "Sola lettura", "Solo lectura"}},
-    {"ui_elevate", {"Switch to administrator mode",
-                    "Passer en mode administrateur",
-                    "In den Administratormodus wechseln",
-                    "Passa alla modalit\xC3\xA0 amministratore",
-                    "Pasar al modo administrador"}},
-    {"ui_needs_admin", {"This action requires administrator rights. Windows asks for them once; the window then "
-                        "remains in administrator mode until it is closed.",
-                        "Cette action n\xC3\xA9" "cessite les droits d'administrateur. Windows les demande une seule "
-                        "fois ; la fen\xC3\xAAtre reste ensuite en mode administrateur jusqu'\xC3\xA0 sa fermeture.",
-                        "Diese Aktion erfordert Administratorrechte. Windows fragt einmal danach; das Fenster bleibt "
-                        "dann bis zum Schlie\xC3\x9F" "en im Administratormodus.",
-                        "Questa azione richiede i diritti di amministratore. Windows li chiede una sola volta; la "
-                        "finestra rimane poi in modalit\xC3\xA0 amministratore fino alla chiusura.",
-                        "Esta acci\xC3\xB3n requiere derechos de administrador. Windows los solicita una sola vez; "
-                        "despu\xC3\xA9s, la ventana permanece en modo administrador hasta que se cierra."}},
     {"ui_service_runs", {"Service running", "Service actif", "Dienst aktiv", "Servizio attivo", "Servicio activo"}},
     {"ui_service_absent", {"Service not responding",
                            "Le service ne r\xC3\xA9pond pas",
@@ -365,6 +344,14 @@
                          "Die Datensammlung beginnt, sobald die Regeln der Aktivit\xC3\xA4t es erlauben.",
                          "La raccolta dei dati inizia non appena le regole dell'attivit\xC3\xA0 lo consentono.",
                          "La recopilaci\xC3\xB3n de datos comienza en cuanto las reglas de la actividad lo permiten."}},
+    {"folders_saved", {"Your folders are saved; the next data collection takes them into account.",
+                       "Vos dossiers sont enregistr\xC3\xA9s ; la prochaine collecte des donn\xC3\xA9" "es les prend "
+                       "en compte.",
+                       "Ihre Ordner sind gespeichert; die n\xC3\xA4" "chste Datensammlung ber\xC3\xBC" "cksichtigt "
+                       "sie.",
+                       "Le vostre cartelle sono salvate; la prossima raccolta dei dati ne tiene conto.",
+                       "Sus carpetas se han guardado; la pr\xC3\xB3xima recopilaci\xC3\xB3n de datos las tiene en "
+                       "cuenta."}},
     {"leave", {"Leave", "Quitter", "Verlassen", "Abbandona", "Abandonar"}},
     {"save_computer", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
     {"save_policy", {"Save the policy",
@@ -372,6 +359,31 @@
                      "Richtlinie speichern",
                      "Salva la politica",
                      "Guardar la pol\xC3\xADtica"}},
+    {"save_folders", {"Save my folders",
+                      "Enregistrer mes dossiers",
+                      "Meine Ordner speichern",
+                      "Salva le mie cartelle",
+                      "Guardar mis carpetas"}},
+    {"forget_former", {"Forget the folders of the former version",
+                       "Oublier les dossiers de la version pr\xC3\xA9" "c\xC3\xA9" "dente",
+                       "Ordner der fr\xC3\xBCheren Version vergessen",
+                       "Dimenticare le cartelle della versione precedente",
+                       "Olvidar las carpetas de la versi\xC3\xB3n anterior"}},
+    {"confirm_forget_former", {"The folders an administrator chose for this computer before this version stop "
+                               "applying to the accounts that saved none of their own; those accounts read their user "
+                               "folder.",
+                               "Les dossiers qu'un administrateur a choisis pour ce poste avant cette version cessent "
+                               "de s'appliquer aux comptes qui n'ont pas enregistr\xC3\xA9 les leurs ; ces comptes "
+                               "lisent leur dossier utilisateur.",
+                               "Die Ordner, die ein Administrator vor dieser Version f\xC3\xBCr diesen Rechner "
+                               "gew\xC3\xA4hlt hat, gelten nicht mehr f\xC3\xBCr die Konten, die keine eigenen "
+                               "gespeichert haben; diese Konten lesen ihren Benutzerordner.",
+                               "Le cartelle che un amministratore ha scelto per questo computer prima di questa "
+                               "versione smettono di valere per gli account che non hanno salvato le proprie; questi "
+                               "account leggono la loro cartella utente.",
+                               "Las carpetas que un administrador eligi\xC3\xB3 para este equipo antes de esta "
+                               "versi\xC3\xB3n dejan de aplicarse a las cuentas que no guardaron las suyas; esas "
+                               "cuentas leen su carpeta de usuario."}},
     {"save_resources", {"Save the rules",
                         "Enregistrer les r\xC3\xA8gles",
                         "Regeln speichern",
@@ -497,16 +509,108 @@
                        "Diese Aktion eines Administrators best\xC3\xA4tigen: {a}",
                        "Confermare questa azione di amministratore: {a}",
                        "Confirmar esta acci\xC3\xB3n de administrador: {a}"}},
-    {"admin_confirm_detail", {"What the window sends to the service:",
-                              "Ce que la fen\xC3\xAAtre transmet au service :",
-                              "Was das Fenster an den Dienst sendet:",
-                              "Ci\xC3\xB2 che la finestra invia al servizio:",
-                              "Lo que la ventana env\xC3\xAD" "a al servicio:"}},
+    {"admin_confirm_account", {"Asked from the session of the account {u}.",
+                               "Demand\xC3\xA9" "e depuis la session du compte {u}.",
+                               "Angefordert aus der Sitzung des Kontos {u}.",
+                               "Richiesta dalla sessione dell'account {u}.",
+                               "Solicitada desde la sesi\xC3\xB3n de la cuenta {u}."}},
+    {"admin_save_folders", {"Save the folders of this account",
+                            "Enregistrer les dossiers de ce compte",
+                            "Ordner dieses Kontos speichern",
+                            "Salvare le cartelle di questo account",
+                            "Guardar las carpetas de esta cuenta"}},
+    {"admin_import_folder", {"The documents of an import folder are read with every family the session accepts and "
+                             "follow the rule of the import folders for personal data, whatever the rule of the "
+                             "master.",
+                             "Les documents d'un dossier d'import sont lus avec toutes les familles que la session "
+                             "accepte et suivent la r\xC3\xA8gle des dossiers d'import pour les donn\xC3\xA9" "es "
+                             "personnelles, quelle que soit celle du ma\xC3\xAEtre.",
+                             "Die Dokumente eines Importordners werden mit allen Familien gelesen, die die Sitzung "
+                             "annimmt, und folgen der Regel der Importordner f\xC3\xBCr personenbezogene Daten, "
+                             "unabh\xC3\xA4ngig von der Regel des Masters.",
+                             "I documenti di una cartella di importazione sono letti con tutte le famiglie che la "
+                             "sessione accetta e seguono la regola delle cartelle di importazione per i dati "
+                             "personali, qualunque sia quella del maestro.",
+                             "Los documentos de una carpeta de importaci\xC3\xB3n se leen con todas las familias "
+                             "que la sesi\xC3\xB3n acepta y siguen la regla de las carpetas de importaci\xC3\xB3n "
+                             "para los datos personales, sea cual sea la del maestro."}},
+    {"admin_confirm_detail", {"What the component sends to the service:",
+                              "Ce que le composant transmet au service :",
+                              "Was die Komponente an den Dienst sendet:",
+                              "Ci\xC3\xB2 che il componente invia al servizio:",
+                              "Lo que el componente env\xC3\xAD" "a al servicio:"}},
     {"admin_declined", {"Action cancelled: it was not confirmed.",
                         "Action annul\xC3\xA9" "e : elle n'a pas \xC3\xA9t\xC3\xA9 confirm\xC3\xA9" "e.",
                         "Aktion abgebrochen: Sie wurde nicht best\xC3\xA4tigt.",
                         "Azione annullata: non \xC3\xA8 stata confermata.",
                         "Acci\xC3\xB3n cancelada: no se confirm\xC3\xB3."}},
+    {"confirm_missing", {"The confirmation of the administrator did not come back; try again.",
+                         "La confirmation de l'administrateur n'est pas revenue ; r\xC3\xA9" "essayez.",
+                         "Die Best\xC3\xA4tigung des Administrators kam nicht zur\xC3\xBC" "ck; versuchen Sie es "
+                         "erneut.",
+                         "La conferma dell'amministratore non \xC3\xA8 tornata; riprovate.",
+                         "La confirmaci\xC3\xB3n del administrador no volvi\xC3\xB3; int\xC3\xA9ntelo de nuevo."}},
+    {"confirm_gone", {"This change no longer waits for a confirmation; its time passed, or it was handled already.",
+                      "Cette modification n'attend plus de confirmation ; son d\xC3\xA9lai est pass\xC3\xA9, ou elle "
+                      "a d\xC3\xA9j\xC3\xA0 \xC3\xA9t\xC3\xA9 trait\xC3\xA9" "e.",
+                      "Diese \xC3\x84nderung wartet nicht mehr auf eine Best\xC3\xA4tigung; ihre Frist ist "
+                      "abgelaufen, oder sie wurde bereits behandelt.",
+                      "Questa modifica non attende pi\xC3\xB9 una conferma; il suo tempo \xC3\xA8 scaduto, oppure "
+                      "\xC3\xA8 gi\xC3\xA0 stata trattata.",
+                      "Este cambio ya no espera una confirmaci\xC3\xB3n; su plazo venci\xC3\xB3, o ya se "
+                      "trat\xC3\xB3."}},
+    {"confirm_malformed", {"This change matches no action of the pages of the component; it is refused without being "
+                           "shown.",
+                           "Cette modification ne correspond \xC3\xA0 aucune action des pages du composant ; elle est "
+                           "refus\xC3\xA9" "e sans \xC3\xAAtre affich\xC3\xA9" "e.",
+                           "Diese \xC3\x84nderung entspricht keiner Aktion der Seiten der Komponente; sie wird "
+                           "abgelehnt, ohne angezeigt zu werden.",
+                           "Questa modifica non corrisponde ad alcuna azione delle pagine del componente; viene "
+                           "rifiutata senza essere mostrata.",
+                           "Este cambio no corresponde a ninguna acci\xC3\xB3n de las p\xC3\xA1ginas del "
+                           "componente; se rechaza sin mostrarse."}},
+    {"confirm_no_desktop", {"Windows gave the dialog of this change no desktop of its own (error {e}); the change is "
+                            "refused without being shown, ask for it again from the window.",
+                            "Windows n'a pas donn\xC3\xA9 de bureau propre \xC3\xA0 la bo\xC3\xAEte de dialogue de "
+                            "cette modification (erreur {e}) ; elle est refus\xC3\xA9" "e sans \xC3\xAAtre "
+                            "affich\xC3\xA9" "e, demandez-la de nouveau depuis la fen\xC3\xAAtre.",
+                            "Windows hat dem Dialog dieser \xC3\x84nderung keinen eigenen Desktop gegeben (Fehler "
+                            "{e}); die \xC3\x84nderung wird abgelehnt, ohne angezeigt zu werden, fordern Sie sie im "
+                            "Fenster erneut an.",
+                            "Windows non ha dato alla finestra di dialogo di questa modifica un desktop proprio "
+                            "(errore {e}); la modifica viene rifiutata senza essere mostrata, chiedetela di nuovo "
+                            "dalla finestra.",
+                            "Windows no dio al cuadro de di\xC3\xA1logo de este cambio un escritorio propio (error "
+                            "{e}); el cambio se rechaza sin mostrarse, vuelva a pedirlo desde la ventana."}},
+    {"admin_no_desktop", {"Windows gave the dialog of the administrator no desktop of its own; the change is refused, "
+                          "ask for it again.",
+                          "Windows n'a pas donn\xC3\xA9 de bureau propre \xC3\xA0 la bo\xC3\xAEte de dialogue de "
+                          "l'administrateur ; la modification est refus\xC3\xA9" "e, demandez-la de nouveau.",
+                          "Windows hat dem Dialog des Administrators keinen eigenen Desktop gegeben; die "
+                          "\xC3\x84nderung wird abgelehnt, fordern Sie sie erneut an.",
+                          "Windows non ha dato alla finestra di dialogo dell'amministratore un desktop proprio; la "
+                          "modifica viene rifiutata, chiedetela di nuovo.",
+                          "Windows no dio al cuadro de di\xC3\xA1logo del administrador un escritorio propio; el "
+                          "cambio se rechaza, vuelva a pedirlo."}},
+    {"confirm_changed", {"The settings changed since this change was asked for; ask for it again from the window.",
+                         "Les r\xC3\xA9glages ont chang\xC3\xA9 depuis la demande de cette modification ; demandez-la "
+                         "de nouveau depuis la fen\xC3\xAAtre.",
+                         "Die Einstellungen haben sich seit der Anforderung dieser \xC3\x84nderung ge\xC3\xA4ndert; "
+                         "fordern Sie sie im Fenster erneut an.",
+                         "Le impostazioni sono cambiate da quando \xC3\xA8 stata chiesta questa modifica; chiedetela "
+                         "di nuovo dalla finestra.",
+                         "Los ajustes cambiaron desde que se pidi\xC3\xB3 este cambio; vuelva a pedirlo desde la "
+                         "ventana."}},
+    {"confirm_unfinished", {"The administrator confirmed the change, but its result did not come back; the state of "
+                            "the computer shows what changed.",
+                            "L'administrateur a confirm\xC3\xA9 la modification, mais son r\xC3\xA9sultat n'est pas "
+                            "revenu ; l'\xC3\xA9tat du poste montre ce qui a chang\xC3\xA9.",
+                            "Der Administrator hat die \xC3\x84nderung best\xC3\xA4tigt, aber ihr Ergebnis kam nicht "
+                            "zur\xC3\xBC" "ck; der Zustand des Rechners zeigt, was sich ge\xC3\xA4ndert hat.",
+                            "L'amministratore ha confermato la modifica, ma il suo risultato non \xC3\xA8 tornato; lo "
+                            "stato del computer mostra cosa \xC3\xA8 cambiato.",
+                            "El administrador confirm\xC3\xB3 el cambio, pero su resultado no volvi\xC3\xB3; el "
+                            "estado del equipo muestra lo que cambi\xC3\xB3."}},
     {"admin_confirm_yes", {"Confirm",
                            "Confirmer",
                            "Best\xC3\xA4tigen",
@@ -517,6 +621,21 @@
                           "Abbrechen",
                           "Annulla",
                           "Cancelar"}},
+    {"confirm_pending", {"Windows asks for the consent of an administrator, then a dialog of the component shows the "
+                         "change to confirm.",
+                         "Windows demande l'accord d'un administrateur, puis une bo\xC3\xAEte de dialogue du "
+                         "composant montre la modification \xC3\xA0 confirmer.",
+                         "Windows fragt nach der Zustimmung eines Administrators, dann zeigt ein Dialog der "
+                         "Komponente die zu best\xC3\xA4tigende \xC3\x84nderung.",
+                         "Windows chiede il consenso di un amministratore, poi una finestra di dialogo del componente "
+                         "mostra la modifica da confermare.",
+                         "Windows pide el consentimiento de un administrador y despu\xC3\xA9s un cuadro de "
+                         "di\xC3\xA1logo del componente muestra el cambio que se debe confirmar."}},
+    {"consent_pending", {"Windows asks for the consent of an administrator.",
+                         "Windows demande l'accord d'un administrateur.",
+                         "Windows fragt nach der Zustimmung eines Administrators.",
+                         "Windows chiede il consenso di un amministratore.",
+                         "Windows pide el consentimiento de un administrador."}},
     {"confirm_destroy_schema", {"The schema and its sessions end, and its computers return to the default schema.",
                                 "Le sch\xC3\xA9ma et ses sessions prennent fin, et ses postes reviennent au "
                                 "sch\xC3\xA9ma par d\xC3\xA9" "faut.",
@@ -1031,13 +1150,16 @@
                           "Gelesene Ordner",
                           "Cartelle lette",
                           "Carpetas le\xC3\xAD" "das"}},
-    {"included_folders_hint", {"If none: the Documents folders of the accounts of this computer.",
-                               "Si aucun dossier n'est indiqu\xC3\xA9 : les dossiers Documents des comptes de cet "
-                               "ordinateur.",
-                               "Wenn keiner angegeben ist: die Dokumente-Ordner der Konten dieses Rechners.",
-                               "Se non ne \xC3\xA8 indicata nessuna: le cartelle Documenti degli account di questo "
-                               "computer.",
-                               "Si no se indica ninguna: las carpetas Documentos de las cuentas de este ordenador."}},
+    {"included_folders_hint", {"Without any folder, the data collection reads the user folder of your account; only "
+                               "the fixed drives of this computer are read.",
+                               "Sans dossier indiqu\xC3\xA9, la collecte des donn\xC3\xA9" "es lit le dossier "
+                               "utilisateur de votre compte ; seuls les disques fixes de ce poste sont lus.",
+                               "Ohne angegebenen Ordner liest die Datensammlung den Benutzerordner Ihres Kontos; nur "
+                               "die festen Laufwerke dieses Rechners werden gelesen.",
+                               "Senza cartelle indicate, la raccolta dei dati legge la cartella utente del vostro "
+                               "account; sono lette solo le unit\xC3\xA0 fisse di questo computer.",
+                               "Sin carpetas indicadas, la recopilaci\xC3\xB3n de datos lee la carpeta de usuario "
+                               "de su cuenta; solo se leen las unidades fijas de este equipo."}},
     {"excluded_folders", {"Excluded folders",
                           "Dossiers exclus",
                           "Ausgeschlossene Ordner",
@@ -1048,6 +1170,19 @@
                                "Werden nie gelesen, auch nicht innerhalb eines gelesenen Ordners.",
                                "Mai lette, anche se si trovano in una cartella letta.",
                                "Nunca se leen, aunque est\xC3\xA9n dentro de una carpeta le\xC3\xAD" "da."}},
+    {"families", {"Document families read",
+                  "Familles de documents lues",
+                  "Gelesene Dokumentfamilien",
+                  "Famiglie di documenti lette",
+                  "Familias de documentos le\xC3\xAD" "das"}},
+    {"families_hint", {"A click accepts or sets aside a family; the choice holds once the policy is saved.",
+                       "Un clic accepte ou \xC3\xA9" "carte une famille ; le choix vaut une fois la politique "
+                       "enregistr\xC3\xA9" "e.",
+                       "Ein Klick nimmt eine Familie auf oder schlie\xC3\x9Ft sie aus; die Wahl gilt, sobald die "
+                       "Richtlinie gespeichert ist.",
+                       "Un clic accetta o esclude una famiglia; la scelta vale una volta salvata la politica.",
+                       "Un clic acepta o descarta una familia; la elecci\xC3\xB3n vale una vez guardada la "
+                       "pol\xC3\xADtica."}},
     {"max_file_mb", {"Maximum document size",
                      "Taille maximale d'un document",
                      "Maximale Dokumentgr\xC3\xB6\xC3\x9F" "e",
@@ -1085,26 +1220,35 @@
                        "Importordner",
                        "Cartella di importazione",
                        "Carpeta de importaci\xC3\xB3n"}},
-    {"import_folder_hint", {"Documents read separately from the scan of the folders of this computer, with their own "
-                            "rule below.",
-                            "Documents lus s\xC3\xA9par\xC3\xA9ment de l'exploration des dossiers du poste, avec leur "
-                            "propre r\xC3\xA8gle ci-dessous.",
-                            "Dokumente, die getrennt von der Durchsuchung der Ordner des Rechners gelesen werden, mit "
-                            "eigener Regel unten.",
-                            "Documenti letti separatamente dalla scansione delle cartelle del computer, con una "
-                            "propria regola qui sotto.",
-                            "Documentos le\xC3\xAD" "dos aparte del recorrido de las carpetas del equipo, con su "
-                            "propia regla m\xC3\xA1s abajo."}},
-    {"import_pseudonymize", {"Replace the personal data of the import folder",
-                             "Remplacer les donn\xC3\xA9" "es personnelles du dossier d'import",
-                             "Personenbezogene Daten des Importordners ersetzen",
-                             "Sostituire i dati personali della cartella di importazione",
-                             "Sustituir los datos personales de la carpeta de importaci\xC3\xB3n"}},
-    {"import_pseudonymize_hint", {"The documents in this folder are also processed by Pseudalis.",
-                                  "Les documents de ce dossier sont eux aussi trait\xC3\xA9s par Pseudalis.",
-                                  "Die Dokumente dieses Ordners werden ebenfalls von Pseudalis verarbeitet.",
-                                  "Anche i documenti di questa cartella vengono elaborati da Pseudalis.",
-                                  "Los documentos de esta carpeta tambi\xC3\xA9n se procesan con Pseudalis."}},
+    {"import_folder_hint", {"Documents read apart from the folders above, under the rule of the import folders on the "
+                            "Privacy page; a new import folder asks for the consent of an administrator.",
+                            "Documents lus \xC3\xA0 part des dossiers ci-dessus, sous la r\xC3\xA8gle des dossiers "
+                            "d'import de la page Confidentialit\xC3\xA9 ; un nouveau dossier d'import demande "
+                            "l'accord d'un administrateur.",
+                            "Dokumente, die getrennt von den Ordnern oben gelesen werden, nach der Regel der "
+                            "Importordner auf der Seite Datenschutz; ein neuer Importordner erfordert die Zustimmung "
+                            "eines Administrators.",
+                            "Documenti letti a parte rispetto alle cartelle qui sopra, secondo la regola delle "
+                            "cartelle di importazione della pagina Riservatezza; una nuova cartella di importazione "
+                            "richiede il consenso di un amministratore.",
+                            "Documentos le\xC3\xAD" "dos aparte de las carpetas de arriba, seg\xC3\xBAn la regla de "
+                            "las carpetas de importaci\xC3\xB3n de la p\xC3\xA1gina Privacidad; una nueva carpeta "
+                            "de importaci\xC3\xB3n requiere el consentimiento de un administrador."}},
+    {"import_pseudonymize", {"Replace the personal data of the import folders",
+                             "Remplacer les donn\xC3\xA9" "es personnelles des dossiers d'import",
+                             "Personenbezogene Daten der Importordner ersetzen",
+                             "Sostituire i dati personali delle cartelle di importazione",
+                             "Sustituir los datos personales de las carpetas de importaci\xC3\xB3n"}},
+    {"import_pseudonymize_hint", {"The documents of the import folders of the accounts are also processed by "
+                                  "Pseudalis.",
+                                  "Les documents des dossiers d'import des comptes sont eux aussi trait\xC3\xA9s par "
+                                  "Pseudalis.",
+                                  "Die Dokumente der Importordner der Konten werden ebenfalls von Pseudalis "
+                                  "verarbeitet.",
+                                  "Anche i documenti delle cartelle di importazione degli account vengono elaborati "
+                                  "da Pseudalis.",
+                                  "Los documentos de las carpetas de importaci\xC3\xB3n de las cuentas "
+                                  "tambi\xC3\xA9n se procesan con Pseudalis."}},
     {"local_documents", {"Learn from its documents",
                          "Apprendre \xC3\xA0 partir de ses documents",
                          "Mit seinen Dokumenten lernen",
@@ -1259,15 +1403,21 @@
                       "Freizuhaltender Speicher",
                       "Memoria da lasciare libera",
                       "Memoria que se deja libre"}},
-    {"memory_floor_hint", {"The computation pauses when free memory falls below this percentage (from 5 to 90 %).",
+    {"memory_floor_hint", {"The computation pauses when free memory falls below this percentage (from 5 to 90 %); "
+                           "until a value is saved, this computer takes 30 % under 12 GiB of memory, 20 % under 24 "
+                           "GiB and 15 % from there.",
                            "Le calcul se met en pause lorsque la m\xC3\xA9moire libre descend sous ce pourcentage (de "
-                           "5 \xC3\xA0 90 %).",
+                           "5 \xC3\xA0 90 %) ; sans valeur enregistr\xC3\xA9" "e, ce poste prend 30 % sous 12 Gio de "
+                           "m\xC3\xA9moire, 20 % sous 24 Gio et 15 % au-del\xC3\xA0.",
                            "Die Berechnung h\xC3\xA4lt an, wenn der freie Speicher unter diesen Prozentsatz "
-                           "f\xC3\xA4llt (von 5 bis 90 %).",
+                           "f\xC3\xA4llt (von 5 bis 90 %); ohne gespeicherten Wert nimmt dieser Rechner 30 % unter 12 "
+                           "GiB Speicher, 20 % unter 24 GiB und 15 % dar\xC3\xBC" "ber.",
                            "Il calcolo va in pausa quando la memoria libera scende sotto questa percentuale (da 5 a "
-                           "90 %).",
-                           "El c\xC3\xA1lculo se pausa cuando la memoria libre baja de este porcentaje (del 5 al 90 "
-                           "%)."}},
+                           "90 %); senza un valore salvato, questo computer prende il 30 % sotto 12 GiB di memoria, "
+                           "il 20 % sotto 24 GiB e il 15 % oltre.",
+                           "El c\xC3\xA1lculo se detiene cuando la memoria libre baja de este porcentaje (de 5 a 90 "
+                           "%); sin un valor guardado, este equipo toma el 30 % por debajo de 12 GiB de memoria, el "
+                           "20 % por debajo de 24 GiB y el 15 % por encima."}},
     {"other_cpu_pause", {"Load of other programs",
                          "Charge des autres programmes",
                          "Last anderer Programme",
@@ -2170,6 +2320,72 @@
                      "Kein Abonnement: Der Korpus wird aufgebaut, wenn dieser Rechner einer Sitzung beitritt.",
                      "Nessuna iscrizione: il corpus viene costituito quando questo computer partecipa a una sessione.",
                      "Sin suscripci\xC3\xB3n: el corpus se crea cuando este equipo se une a una sesi\xC3\xB3n."}},
+    {"folders_own", {"These folders are those of your Windows account, which saves them without administrator rights, "
+                     "but for a new import folder.",
+                     "Ces dossiers sont ceux de votre compte Windows, qui les enregistre sans droits "
+                     "d'administrateur, hormis un nouveau dossier d'import.",
+                     "Diese Ordner geh\xC3\xB6ren zu Ihrem Windows-Konto, das sie ohne Administratorrechte speichert, "
+                     "au\xC3\x9F" "er einem neuen Importordner.",
+                     "Queste cartelle sono quelle del vostro account Windows, che le salva senza diritti di "
+                     "amministratore, salvo una nuova cartella di importazione.",
+                     "Estas carpetas son las de su cuenta de Windows, que las guarda sin derechos de administrador, "
+                     "salvo una nueva carpeta de importaci\xC3\xB3n."}},
+    {"folders_former", {"The folders an administrator chose for this computer before this version apply to your "
+                        "account until you save yours; they stay hidden here.",
+                        "Les dossiers qu'un administrateur a choisis pour ce poste avant cette version s'appliquent "
+                        "\xC3\xA0 votre compte tant que vous n'enregistrez pas les v\xC3\xB4tres ; ils restent "
+                        "masqu\xC3\xA9s ici.",
+                        "Die Ordner, die ein Administrator vor dieser Version f\xC3\xBCr diesen Rechner "
+                        "gew\xC3\xA4hlt hat, gelten f\xC3\xBCr Ihr Konto, bis Sie Ihre eigenen speichern; sie bleiben "
+                        "hier verborgen.",
+                        "Le cartelle che un amministratore ha scelto per questo computer prima di questa versione "
+                        "valgono per il vostro account finch\xC3\xA9 non salvate le vostre; qui restano nascoste.",
+                        "Las carpetas que un administrador eligi\xC3\xB3 para este equipo antes de esta "
+                        "versi\xC3\xB3n se aplican a su cuenta hasta que guarde las suyas; aqu\xC3\xAD permanecen "
+                        "ocultas."}},
+    {"folders_invalid", {"The folders that apply to your account no longer follow the rules of the folders; the data "
+                         "collection reads nothing until you save yours.",
+                         "Les dossiers qui s'appliquent \xC3\xA0 votre compte ne suivent plus les r\xC3\xA8gles des "
+                         "dossiers ; la collecte des donn\xC3\xA9" "es ne lit rien tant que vous n'enregistrez pas "
+                         "les v\xC3\xB4tres.",
+                         "Die Ordner, die f\xC3\xBCr Ihr Konto gelten, entsprechen nicht mehr den Regeln der Ordner; "
+                         "die Datensammlung liest nichts, bis Sie Ihre eigenen speichern.",
+                         "Le cartelle che valgono per il vostro account non seguono pi\xC3\xB9 le regole delle "
+                         "cartelle; la raccolta dei dati non legge nulla finch\xC3\xA9 non salvate le vostre.",
+                         "Las carpetas que se aplican a su cuenta ya no siguen las reglas de las carpetas; la "
+                         "recopilaci\xC3\xB3n de datos no lee nada hasta que guarde las suyas."}},
+    {"folders_name_read", {"The folders of the former version still apply to your account; name the folders to read, "
+                           "which replace them all.",
+                           "Les dossiers de la version pr\xC3\xA9" "c\xC3\xA9" "dente s'appliquent encore \xC3\xA0 "
+                           "votre compte ; indiquez les dossiers \xC3\xA0 lire, qui les remplacent tous.",
+                           "Die Ordner der fr\xC3\xBCheren Version gelten noch f\xC3\xBCr Ihr Konto; geben Sie die zu "
+                           "lesenden Ordner an, die sie alle ersetzen.",
+                           "Le cartelle della versione precedente valgono ancora per il vostro account; indicate le "
+                           "cartelle da leggere, che le sostituiscono tutte.",
+                           "Las carpetas de la versi\xC3\xB3n anterior a\xC3\xBAn se aplican a su cuenta; indique "
+                           "las carpetas que se deben leer, que las sustituyen todas."}},
+    {"folders_profile", {"No folder is saved for your Windows account, so the data collection reads its user folder; "
+                         "choose folders here to narrow what it reads.",
+                         "Aucun dossier n'est enregistr\xC3\xA9 pour votre compte Windows, la collecte des "
+                         "donn\xC3\xA9" "es lit donc son dossier utilisateur ; choisissez ici des dossiers pour la "
+                         "restreindre.",
+                         "F\xC3\xBCr Ihr Windows-Konto ist kein Ordner gespeichert, daher liest die Datensammlung "
+                         "seinen Benutzerordner; w\xC3\xA4hlen Sie hier Ordner, um sie einzuschr\xC3\xA4nken.",
+                         "Nessuna cartella \xC3\xA8 salvata per il vostro account Windows, quindi la raccolta dei "
+                         "dati legge la sua cartella utente; scegliete qui delle cartelle per limitarla.",
+                         "No hay ninguna carpeta guardada para su cuenta de Windows, as\xC3\xAD que la "
+                         "recopilaci\xC3\xB3n de datos lee su carpeta de usuario; elija aqu\xC3\xAD carpetas para "
+                         "limitarla."}},
+    {"folders_unknown", {"The service could not read your Windows account; your folders cannot be saved from this "
+                         "window.",
+                         "Le service n'a pas pu lire votre compte Windows ; vos dossiers ne peuvent pas \xC3\xAAtre "
+                         "enregistr\xC3\xA9s depuis cette fen\xC3\xAAtre.",
+                         "Der Dienst konnte Ihr Windows-Konto nicht lesen; Ihre Ordner k\xC3\xB6nnen in diesem "
+                         "Fenster nicht gespeichert werden.",
+                         "Il servizio non ha potuto leggere il vostro account Windows; le vostre cartelle non possono "
+                         "essere salvate da questa finestra.",
+                         "El servicio no pudo leer su cuenta de Windows; sus carpetas no se pueden guardar desde "
+                         "esta ventana."}},
     {"frozen", {"Until it ends, the subscription keeps the policy in force when the session was joined: leave the "
                 "session to change it.",
                 "Jusqu'\xC3\xA0 son terme, l'abonnement conserve la politique en vigueur lors de l'adh\xC3\xA9sion : "
@@ -2198,11 +2414,11 @@
                         "Pausa a {m} \xC2\xB0" "C"}},
     {"gauge_gpu", {"Graphics card", "Carte graphique", "Grafikkarte", "Scheda grafica", "Tarjeta gr\xC3\xA1" "fica"}},
     {"gauge_memory", {"Free memory", "M\xC3\xA9moire libre", "Freier Speicher", "Memoria libera", "Memoria libre"}},
-    {"gauge_memory_note", {"Pause below {m}",
-                           "Pause sous {m}",
-                           "Pause unter {m}",
-                           "Pausa sotto {m}",
-                           "Pausa por debajo de {m}"}},
+    {"gauge_memory_note", {"Pause below {m}, slower below {r}",
+                           "Pause sous {m}, calcul ralenti sous {r}",
+                           "Pause unter {m}, langsamer unter {r}",
+                           "Pausa sotto {m}, pi\xC3\xB9 lento sotto {r}",
+                           "Pausa por debajo de {m}, m\xC3\xA1s lento por debajo de {r}"}},
     {"gauge_cap", {"Computation cap",
                    "Plafond du calcul",
                    "Obergrenze der Berechnung",
@@ -2396,11 +2612,12 @@
                "rel\xC3\xA8 non ne sar\xC3\xA0 informato.",
                "El rel\xC3\xA9 a\xC3\xBAn no ha sido informado. \xC2\xBFRealizar la acci\xC3\xB3n solo en este "
                "equipo? El rel\xC3\xA9 no ser\xC3\xA1 informado."}},
-    {"elevation_cancelled", {"The administrator mode was not granted.",
-                             "Le mode administrateur n'a pas \xC3\xA9t\xC3\xA9 accord\xC3\xA9.",
-                             "Der Administratormodus wurde nicht gew\xC3\xA4hrt.",
-                             "La modalit\xC3\xA0 amministratore non \xC3\xA8 stata concessa.",
-                             "No se concedi\xC3\xB3 el modo administrador."}},
+    {"elevation_cancelled", {"The consent of an administrator was not given; nothing changed.",
+                             "L'accord d'un administrateur n'a pas \xC3\xA9t\xC3\xA9 donn\xC3\xA9 ; rien n'a "
+                             "chang\xC3\xA9.",
+                             "Die Zustimmung eines Administrators wurde nicht erteilt; nichts wurde ge\xC3\xA4ndert.",
+                             "Il consenso di un amministratore non \xC3\xA8 stato dato; nulla \xC3\xA8 cambiato.",
+                             "No se dio el consentimiento de un administrador; no cambi\xC3\xB3 nada."}},
     {"selftest_done", {"The confinement check is complete.",
                        "La v\xC3\xA9rification du confinement est termin\xC3\xA9" "e.",
                        "Die Pr\xC3\xBC" "fung der Abschottung ist abgeschlossen.",
@@ -2864,6 +3081,11 @@
                     "devono essere numeri positivi.",
                     "Revise los campos: el objetivo debe elegirse de su lista y los pesos de los profesores deben "
                     "ser n\xC3\xBAmeros positivos."}},
+    {"bad_family", {"A family of documents is not one this computer reads; set it aside in the list.",
+                    "Une famille de documents n'est pas lue par ce poste ; \xC3\xA9" "cartez-la de la liste.",
+                    "Eine Dokumentfamilie wird von diesem Rechner nicht gelesen; nehmen Sie sie aus der Liste.",
+                    "Una famiglia di documenti non \xC3\xA8 letta da questo computer; escludetela dall'elenco.",
+                    "Este equipo no lee una familia de documentos; desc\xC3\xA1rtela de la lista."}},
     {"step_preparing", {"preparing", "pr\xC3\xA9paration", "Vorbereitung", "preparazione", "preparaci\xC3\xB3n"}},
     {"step_reading", {"reading the documents",
                       "lecture des documents",
@@ -3263,31 +3485,35 @@
                         "e riapritela dall'icona di Albireo-Training.",
                         "WebView2 no pudo iniciarse o se detuvo: cierre esta ventana y vuelva a abrirla desde el "
                         "icono de Albireo-Training."}},
-    {"admin_outside", {"The administrator mode runs only from the folder of the installed component: open the window "
-                       "from the icon of Albireo-Training.",
-                       "Le mode administrateur ne s'ex\xC3\xA9" "cute que depuis le dossier du composant "
-                       "install\xC3\xA9 : ouvrez la fen\xC3\xAAtre depuis l'ic\xC3\xB4ne d'Albireo-Training.",
-                       "Der Administratormodus l\xC3\xA4uft nur aus dem Ordner der installierten Komponente: "
-                       "\xC3\x96" "ffnen Sie das Fenster \xC3\xBC" "ber das Symbol von Albireo-Training.",
-                       "La modalit\xC3\xA0 amministratore funziona solo dalla cartella del componente installato: "
-                       "aprite la finestra dall'icona di Albireo-Training.",
-                       "El modo administrador solo se ejecuta desde la carpeta del componente instalado: abra la "
-                       "ventana desde el icono de Albireo-Training."}},
-    {"profile_refused", {"The administrator mode cannot save its data in the data folder of the component: install "
-                         "Albireo-Training again.",
-                         "Le mode administrateur ne peut pas enregistrer ses donn\xC3\xA9" "es dans le dossier de "
-                         "donn\xC3\xA9" "es du composant : r\xC3\xA9installez Albireo-Training.",
-                         "Der Administratormodus kann seine Daten nicht im Datenordner der Komponente speichern: "
-                         "Installieren Sie Albireo-Training erneut.",
-                         "La modalit\xC3\xA0 amministratore non pu\xC3\xB2 salvare i suoi dati nella cartella dei "
-                         "dati del componente: reinstallate Albireo-Training.",
-                         "El modo administrador no puede guardar sus datos en la carpeta de datos del componente: "
-                         "vuelva a instalar Albireo-Training."}},
-    {"admin_unavailable", {"The administrator mode requires the installed component.",
-                           "Le mode administrateur n\xC3\xA9" "cessite le composant install\xC3\xA9.",
-                           "Der Administratormodus erfordert die installierte Komponente.",
-                           "La modalit\xC3\xA0 amministratore richiede il componente installato.",
-                           "El modo administrador requiere el componente instalado."}},
+    {"admin_outside", {"With administrator rights, this program runs only from the folder of the installed component.",
+                       "Avec les droits d'administrateur, ce programme ne s'ex\xC3\xA9" "cute que depuis le dossier "
+                       "du composant install\xC3\xA9.",
+                       "Mit Administratorrechten l\xC3\xA4uft dieses Programm nur aus dem Ordner der installierten "
+                       "Komponente.",
+                       "Con i diritti di amministratore, questo programma viene eseguito solo dalla cartella del "
+                       "componente installato.",
+                       "Con derechos de administrador, este programa solo se ejecuta desde la carpeta del "
+                       "componente instalado."}},
+    {"window_unelevated", {"The window of Albireo-Training opens without administrator rights; open it from its icon "
+                           "in the notification area. A change that needs those rights asks for them when you confirm "
+                           "it.",
+                           "La fen\xC3\xAAtre d'Albireo-Training s'ouvre sans droits d'administrateur ; ouvrez-la "
+                           "depuis son ic\xC3\xB4ne de la zone de notification. Une modification qui demande ces "
+                           "droits les demande \xC3\xA0 sa validation.",
+                           "Das Fenster von Albireo-Training \xC3\xB6" "ffnet sich ohne Administratorrechte; "
+                           "\xC3\xB6" "ffnen Sie es \xC3\xBC" "ber sein Symbol im Infobereich. Eine \xC3\x84nderung, "
+                           "die diese Rechte braucht, fragt bei ihrer Best\xC3\xA4tigung danach.",
+                           "La finestra di Albireo-Training si apre senza diritti di amministratore; apritela dalla "
+                           "sua icona nell'area di notifica. Una modifica che richiede questi diritti li chiede alla "
+                           "sua conferma.",
+                           "La ventana de Albireo-Training se abre sin derechos de administrador; \xC3\xA1" "brala "
+                           "desde su icono del \xC3\xA1rea de notificaci\xC3\xB3n. Un cambio que necesita esos "
+                           "derechos los pide al confirmarlo."}},
+    {"admin_unavailable", {"The consent of an administrator requires the installed component.",
+                           "L'accord d'un administrateur n\xC3\xA9" "cessite le composant install\xC3\xA9.",
+                           "Die Zustimmung eines Administrators erfordert die installierte Komponente.",
+                           "Il consenso di un amministratore richiede il componente installato.",
+                           "El consentimiento de un administrador requiere el componente instalado."}},
     {"check_asked", {"A check for updates was requested less than a minute ago: its result is shown in the Updates "
                      "card.",
                      "Une recherche de mises \xC3\xA0 jour a \xC3\xA9t\xC3\xA9 demand\xC3\xA9" "e il y a moins d'une "
@@ -3402,56 +3628,6 @@
                        "Keine Lizenz abgelehnt",
                        "Nessuna licenza rifiutata",
                        "Ninguna licencia rechazada"}},
-    {"ui_browse_folder", {"Choose a folder",
-                          "Choisir un dossier",
-                          "Ordner ausw\xC3\xA4hlen",
-                          "Scegli una cartella",
-                          "Elegir una carpeta"}},
-    {"ui_browse_file", {"Choose a file",
-                        "Choisir un fichier",
-                        "Datei ausw\xC3\xA4hlen",
-                        "Scegli un file",
-                        "Elegir un archivo"}},
-    {"ui_browse_drives", {"Drives of this computer",
-                          "Lecteurs de cet ordinateur",
-                          "Laufwerke dieses Rechners",
-                          "Unit\xC3\xA0 di questo computer",
-                          "Unidades de este ordenador"}},
-    {"ui_browse_up", {"Parent folder",
-                      "Dossier parent",
-                      "\xC3\x9C" "bergeordneter Ordner",
-                      "Cartella superiore",
-                      "Carpeta superior"}},
-    {"ui_browse_choose", {"Choose this folder",
-                          "Choisir ce dossier",
-                          "Diesen Ordner ausw\xC3\xA4hlen",
-                          "Scegli questa cartella",
-                          "Elegir esta carpeta"}},
-    {"ui_browse_empty", {"No folder or file to show here.",
-                         "Aucun dossier ni fichier \xC3\xA0 afficher ici.",
-                         "Hier gibt es keinen Ordner und keine Datei anzuzeigen.",
-                         "Nessuna cartella o file da mostrare qui.",
-                         "No hay carpetas ni archivos que mostrar aqu\xC3\xAD."}},
-    {"ui_browse_unreadable", {"This folder cannot be read.",
-                              "Ce dossier ne peut pas \xC3\xAAtre lu.",
-                              "Dieser Ordner kann nicht gelesen werden.",
-                              "Questa cartella non pu\xC3\xB2 essere letta.",
-                              "Esta carpeta no se puede leer."}},
-    {"ui_browse_note", {"In administrator mode, the folders are shown in the window itself, without the dialog boxes "
-                        "of Windows.",
-                        "En mode administrateur, les dossiers s'affichent dans la fen\xC3\xAAtre elle-m\xC3\xAAme, "
-                        "sans les bo\xC3\xAEtes de dialogue de Windows.",
-                        "Im Administratormodus werden die Ordner im Fenster selbst angezeigt, ohne die Dialogfelder "
-                        "von Windows.",
-                        "In modalit\xC3\xA0 amministratore le cartelle vengono mostrate nella finestra stessa, senza "
-                        "le finestre di dialogo di Windows.",
-                        "En modo administrador, las carpetas se muestran en la propia ventana, sin los cuadros de "
-                        "di\xC3\xA1logo de Windows."}},
-    {"ui_browse_truncated", {"Only part of this folder is shown.",
-                             "Seule une partie de ce dossier est affich\xC3\xA9" "e.",
-                             "Nur ein Teil dieses Ordners wird angezeigt.",
-                             "Viene mostrata solo una parte di questa cartella.",
-                             "Solo se muestra una parte de esta carpeta."}},
     {"ui_too_long", {"A value is too long to be sent: shorten it and try again.",
                      "Une valeur est trop longue pour \xC3\xAAtre envoy\xC3\xA9" "e : raccourcissez-la puis "
                      "r\xC3\xA9" "essayez.",

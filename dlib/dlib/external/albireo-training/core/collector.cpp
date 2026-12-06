@@ -3,6 +3,7 @@
 #include "collector.h"
 
 #include <algorithm>
+#include <cctype>
 #include <set>
 #include <stdexcept>
 #include "probe.h"
@@ -108,6 +109,12 @@ namespace training
         else if (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) reason = "not_regular";
         else if (!GetFileSizeEx(h, &size)) reason = "unreadable";
         else if (static_cast<uint64_t>(size.QuadPart) > max_bytes) reason = "too_large";
+        /*
+            The file Windows opened is the one named (opened_as_named(), D20): a junction or a link among its folders,
+            made after the walk met them, would lead to another drive or a share.
+        */
+        if (reason.empty() && !opened_as_named(h, path))
+            reason = "link";
         if (reason.empty())
         {
             bytes.resize(static_cast<size_t>(size.QuadPart));
@@ -203,6 +210,7 @@ namespace training
                     end["files"] = static_cast<unsigned long long>(c.files);
                     end["admitted"] = static_cast<unsigned long long>(c.admitted);
                     end["refused_folders"] = static_cast<unsigned long long>(c.refused_folders);
+                    end["refused_roots"] = static_cast<unsigned long long>(c.refused_roots);
                     if (!ch.send(end.dump()))
                         return 1;
                 }
@@ -234,6 +242,31 @@ namespace training
                 else if (type == "probe")
                 {
                     if (!ch.send(run_probe(request).dump()))
+                        return 1;
+                }
+                else if (type == "long_paths")
+                {
+                    strict_object o(request, "request", 2);
+                    o.choice("type", {"long_paths"});
+                    const std::vector<std::string> paths = texts_of(o.raw("paths"), "paths", 256);
+                    o.done();
+                    json longer = json::array(), unlisted = json::array();
+                    for (const std::string& path : paths)
+                    {
+#if defined(_WIN32)
+                        bool hidden = false;
+                        longer.push_back(long_path(path, &hidden));
+                        unlisted.push_back(hidden);
+#else
+                        longer.push_back(path);
+                        unlisted.push_back(false);
+#endif
+                    }
+                    json answer = json::object();
+                    answer["type"] = "long_paths";
+                    answer["paths"] = longer;
+                    answer["unlisted"] = unlisted;
+                    if (!ch.send(answer.dump()))
                         return 1;
                 }
                 else
@@ -341,6 +374,7 @@ namespace training
                     c.files = static_cast<size_t>(o.integer("files", 0, 1LL << 40));
                     c.admitted = static_cast<size_t>(o.integer("admitted", 0, 1LL << 40));
                     c.refused_folders = static_cast<size_t>(o.integer("refused_folders", 0, 1LL << 40));
+                    c.refused_roots = static_cast<size_t>(o.integer("refused_roots", 0, 1LL << 40));
                     o.done();
                     return c;
                 }
@@ -435,6 +469,105 @@ namespace training
             throw std::runtime_error("the collector broke its protocol");
         }
         return x;
+    }
+
+    namespace
+    {
+        // The folders of a path, its drive or root first, whatever its separators.
+        std::vector<std::string> path_parts(const std::string& path)
+        {
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (start <= path.size())
+            {
+                size_t end = path.find_first_of("/\\", start);
+                if (end == std::string::npos)
+                    end = path.size();
+                if (end > start)
+                    parts.push_back(path.substr(start, end - start));
+                start = end + 1;
+            }
+            return parts;
+        }
+
+        /*
+            Whether longer writes out the short names of named and nothing else: the same drive and folders,
+            compared without regard to case as Windows compares names (the case the disk holds may differ from the
+            one an account wrote, beyond ASCII too), but those of named with a "~", each of which becomes the name
+            of a folder, never "." or "..", a stream or a wildcard.
+        */
+        bool writes_out(const std::string& named, const std::string& longer)
+        {
+            const std::vector<std::string> a = path_parts(named), b = path_parts(longer);
+            if (a.size() != b.size() || a.empty() || longer.find('\0') != std::string::npos)
+                return false;
+            const auto same = [](const std::string& x, const std::string& y) {
+                bool ascii = x.size() == y.size();
+                for (size_t i = 0; ascii && i < x.size(); ++i)
+                    ascii = std::tolower(static_cast<unsigned char>(x[i])) ==
+                        std::tolower(static_cast<unsigned char>(y[i]));
+#if defined(_WIN32)
+                return ascii || CompareStringOrdinal(widen(x).c_str(), -1, widen(y).c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+                return ascii;
+#endif
+            };
+            for (size_t i = 0; i < a.size(); ++i)
+                if (!same(a[i], b[i]) && (i == 0 || a[i].find('~') == std::string::npos || b[i] == "." ||
+                        b[i] == ".." || b[i].find_first_of(":*?\"<>|") != std::string::npos))
+                    return false;
+            return true;
+        }
+    }
+
+    std::vector<std::string> collector_client::long_paths(const std::vector<std::string>& paths,
+        std::vector<bool>* unlisted)
+    {
+        if (broken_)
+            throw std::runtime_error("the collector broke its protocol");
+        if (paths.size() > 256)
+            throw std::invalid_argument("more than 256 paths for their long names");
+        json req = json::object();
+        req["type"] = "long_paths";
+        req["paths"] = paths_json(paths);
+        if (!ch_.send(req.dump()))
+        {
+            broken_ = true;
+            throw std::runtime_error("the collector does not answer");
+        }
+        std::vector<std::string> longer;
+        std::vector<bool> hidden;
+        std::string frame;
+        try
+        {
+            if (!ch_.receive(frame))
+                throw schema_error("no answer");
+            const json m = parse_canonical(frame, 1 << 24, 3, 512);
+            strict_object o(m, "answer", 3);
+            o.choice("type", {"long_paths"});
+            longer = texts_of(o.raw("paths"), "paths", 256);
+            const json& flags = o.raw("unlisted");
+            o.done();
+            if (longer.size() != paths.size() || !flags.is_array() || flags.size() != paths.size())
+                throw schema_error("another number of paths than asked");
+            for (const json& f : flags.elements())
+            {
+                if (!f.is_bool())
+                    throw schema_error("a flag that is not a boolean");
+                hidden.push_back(f.as_bool());
+            }
+            for (size_t i = 0; i < paths.size(); ++i)
+                if (longer[i].size() > 32768 || !writes_out(paths[i], longer[i]))
+                    throw schema_error("a path that is not the one asked");
+        }
+        catch (const std::exception&)
+        {
+            broken_ = true;
+            throw std::runtime_error("the collector broke its protocol");
+        }
+        if (unlisted)
+            *unlisted = hidden;
+        return longer;
     }
 
     void collector_client::quit()

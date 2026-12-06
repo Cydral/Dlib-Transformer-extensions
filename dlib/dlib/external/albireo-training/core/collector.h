@@ -24,6 +24,10 @@
                64 KiB at most;
         {"type":"probe","write":[...],"read":[...],"connect":"host:port"}
             -> what the collector could do (core/probe.h), for the checks of the confinement;
+        {"type":"long_paths","paths":[...]}
+            -> {"type":"long_paths","paths":[...],"unlisted":[...]}, each folder under the long names of
+               its folders (long_path(), D20), listed under the token of the account, and whether a folder of
+               it could not be listed;
         {"type":"quit"}.
     The service reads every answer as untrusted: a collector that a document took over can lie
     about a file, but it cannot make the service read, write or send anything else.
@@ -62,6 +66,17 @@ namespace training
             const std::function<bool(const file_facts&, const std::string&)>& visit);
 
         extraction read(const file_facts& f, uint64_t max_bytes);
+
+        /*!
+            ensures
+                - Returns paths (256 at most), each under the long names of its folders as the collector lists them
+                  with the token of the account (long_path(), D20), in the same order, and in *unlisted, when
+                  given, whether a folder of each could not be listed. A collector that changes a folder other than one
+                  named with a "~", the drive or the number of the folders of a path breaks the protocol: what it
+                  answers can only write out the short names the account gave.
+        !*/
+        std::vector<std::string> long_paths(const std::vector<std::string>& paths,
+            std::vector<bool>* unlisted = nullptr);
 
         void quit();
         bool broken() const { return broken_; }

@@ -12,9 +12,9 @@
     The owner of what an elevated program of the component makes. With the policy "System objects: Default owner for
     objects created by members of the Administrators group" set to "Object creator", what an elevated administrator
     makes belongs to its account, which its unelevated programs share: they would then hold the rights of an owner over
-    it, the right to change its permissions among them. The installer and the window of an administrator give the
-    owner of their token to the administrators at their start, so that what they and their children make belongs to
-    the administrators whatever that policy says.
+    it, the right to change its permissions among them. The installer gives the owner of its token to the
+    administrators at its start, so that what it and its children make belongs to the administrators whatever that
+    policy says.
 */
 
 namespace albireo

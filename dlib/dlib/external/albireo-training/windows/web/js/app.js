@@ -184,58 +184,28 @@ function renderShell() {
   send({ type: 'page', page: currentPage });
 }
 
-function renderMode() {
-  const mode = $('mode');
-  const key = JSON.stringify([state && state.administrator, state && state.service]);
-  if (mode.dataset.shown === key) return;
-  mode.dataset.shown = key;
-  mode.replaceChildren();
-  // The marks of the buttons an administrator runs show while the window runs without those rights.
-  document.body.classList.toggle('administrator', !!(state && state.administrator));
-  if (state && state.administrator) {
-    const chip = element('span', 'chip admin');
-    chip.appendChild(iconElement('admin'));
-    chip.appendChild(element('span', '', t('ui_admin_mode')));
-    mode.appendChild(chip);
-  } else {
-    const chip = element('span', 'chip read');
-    chip.appendChild(iconElement('lock'));
-    chip.appendChild(element('span', '', t('ui_read_mode')));
-    mode.appendChild(chip);
-    const b = element('button', 'button');
-    b.appendChild(iconElement('admin', 'shield'));
-    b.appendChild(element('span', '', t('ui_elevate')));
-    b.addEventListener('click', elevate);
-    mode.appendChild(b);
-  }
+// Whether the service answers, at the foot of the rail.
+function renderServiceLine() {
   const line = $('service-line');
   const answers = state && state.service;
   line.querySelector('.dot').className = 'dot ' + (answers ? 'good' : 'critical');
   line.querySelector('.service-text').textContent = t(answers ? 'ui_service_runs' : 'ui_service_absent');
 }
 
-function elevate() {
-  send({ type: 'elevate', page: currentPage });
-}
+/*
+  The cards folded by the user, by page and key, which the program keeps in the folder of the account from one opening
+  to the next, whatever restarts the program or the computer: it gives them before the layout, and takes each change.
+*/
+let folded = [];
 
-// The cards folded by the user, by page and key, kept for the next openings where the browser keeps them.
 function foldedCards() {
-  try {
-    const list = JSON.parse(window.localStorage.getItem('folded') || '[]');
-    return Array.isArray(list) ? list.filter((x) => typeof x === 'string') : [];
-  } catch (error) {
-    return [];
-  }
+  return folded;
 }
 
-function setFolded(id, folded) {
-  try {
-    const list = foldedCards().filter((x) => x !== id);
-    if (folded) list.push(id);
-    window.localStorage.setItem('folded', JSON.stringify(list));
-  } catch (error) {
-    // Nothing kept: the card folds for this opening alone.
-  }
+function setFolded(id, fold) {
+  folded = folded.filter((x) => x !== id);
+  if (fold) folded.push(id);
+  send({ type: 'folded', cards: folded });
 }
 
 // A card: its head with its icon, its heading, its badge and the button that folds it, then its body.
@@ -360,6 +330,41 @@ function rowControl(label) {
     add.addEventListener('click', () => pick(ui, 'folder'));
     control.appendChild(add);
     ui.input = add;
+  } else if (spec.kind === 'chips') {
+    /*
+      The values of a fixed list shown whole as chips, each selected or not by a click, or by the space bar and Enter on
+      the chip that holds the focus. A value the list does not hold, which the service gives, shows as a chip of its own
+      under its name, selected, so that a click sets it aside.
+    */
+    const list = element('div', 'chips');
+    list.id = id;
+    list.tabIndex = -1;
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', spec.label);
+    const choices = spec.choices || { values: [], lines: [] };
+    ui.items = [];
+    ui.addChip = (value, label, unknown) => {
+      const chip = element('button', 'chip-toggle' + (unknown ? ' chip-unknown' : ''));
+      chip.dataset.value = value;
+      chip.setAttribute('aria-pressed', 'false');
+      chip.appendChild(iconElement('check'));
+      chip.appendChild(element('span', '', label));
+      chip.addEventListener('click', () => {
+        chip.setAttribute('aria-pressed', chip.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
+        ui.value = ui.items.filter((x) => x.getAttribute('aria-pressed') === 'true').map((x) => x.dataset.value)
+          .join(';');
+        ui.edited = true;
+        ui.invalid = false;
+        validateRow(ui);
+      });
+      ui.items.push(chip);
+      list.appendChild(chip);
+      return chip;
+    };
+    choices.values.forEach((value, i) => ui.addChip(value, choices.lines[i], false));
+    ui.list = list;
+    ui.input = list;
+    control.appendChild(list);
   } else if (spec.kind === 'options') {
     // The values of a fixed list in a list two lines high, each selected or not by a click, or by the arrows and the
     // space bar. The list scrolls a whole line at a time by the wheel, the keys or the two arrows at its end, which dim
@@ -617,8 +622,7 @@ function rowControl(label) {
     control.appendChild(spec.kind === 'number' && g.min !== undefined ? stepper(input, g) : input);
     if (spec.unit) control.appendChild(element('span', 'unit', spec.unit));
     if (spec.kind === 'folder' || spec.kind === 'file') {
-      // A path is chosen, never typed: the dialog of Windows, or the browser of the page for an administrator, fills
-      // the field, which a button empties.
+      // A path is chosen, never typed: the dialog of Windows fills the field, which a button empties.
       input.readOnly = true;
       const b = element('button', 'button small');
       b.appendChild(iconElement(spec.kind === 'folder' ? 'folder' : 'files'));
@@ -646,9 +650,9 @@ function rowElement(label) {
   const ui = rowControl(label);
   const spec = ui.spec;
   // The rows whose value or whose choices are long take the width of their card, their control under their name.
-  const wide = spec.kind === 'folder' || spec.kind === 'file' || label === 'teachers' || label === 'grant' ||
-    label === 'master_fingerprint' || label === 'relay_url' || label === 'refused_licenses' || label === 'protection' ||
-    label === 'objective' || label === 'teacher_pick' || label === 'teacher_rule';
+  const wide = spec.kind === 'folder' || spec.kind === 'file' || spec.kind === 'chips' || label === 'teachers' ||
+    label === 'grant' || label === 'master_fingerprint' || label === 'relay_url' || label === 'refused_licenses' ||
+    label === 'protection' || label === 'objective' || label === 'teacher_pick' || label === 'teacher_rule';
   const row = element('div', 'row' + (wide ? ' full' : ''));
   const text = element('div', 'text');
   const name = element('label', 'label', spec.label);
@@ -762,6 +766,17 @@ function setRowValue(ui, value) {
     const ticked = new Set(itemsOf(ui.value).map((x) => x.toLowerCase()));
     for (const item of ui.items) item.setAttribute('aria-selected', ticked.has(item.dataset.value) ? 'true' : 'false');
     ui.reveal();
+  } else if (spec.kind === 'chips') {
+    const pressed = new Set(itemsOf(ui.value).map((x) => x.toLowerCase()));
+    // The chips of values the list does not hold go, and come again for those the value names.
+    ui.items = ui.items.filter((chip) => {
+      if (!chip.classList.contains('chip-unknown')) return true;
+      chip.remove();
+      return false;
+    });
+    const known = new Set(ui.items.map((chip) => chip.dataset.value));
+    for (const value of pressed) if (!known.has(value)) ui.addChip(value, value, true);
+    for (const chip of ui.items) chip.setAttribute('aria-pressed', pressed.has(chip.dataset.value) ? 'true' : 'false');
   } else if (spec.kind === 'tags') {
     ui.list.replaceChildren();
     const items = itemsOf(ui.value);
@@ -912,8 +927,7 @@ function pick(ui, kind) {
   const id = nextId++;
   pending.set(id, { pick: ui.label });
   const initial = ui.spec.single ? ui.value : '';
-  if (state && state.administrator) openBrowser(id, kind, initial);
-  else send({ type: 'pick', id, kind, row: ui.label, initial });
+  send({ type: 'pick', id, kind, row: ui.label, initial });
 }
 
 function actionButton(name) {
@@ -952,21 +966,13 @@ function fields() {
 
 function ask(name) {
   const spec = layout.actions[name];
-  if (spec.reach === 'administrator' && !(state && state.administrator)) {
-    dialog(spec.label, t('ui_needs_admin'), null, [
-      { text: t('ui_elevate'), style: 'primary', icon: 'admin', run: elevate },
-      { text: t('ui_cancel') },
-    ]);
-    return;
-  }
   // The rows it reads keep to their guides before any question is asked.
   if (!guidesHold(name)) return;
   const go = () => {
     if (name === 'export') {
       const id = nextId++;
       pending.set(id, { exportFolder: true });
-      if (state && state.administrator) openBrowser(id, 'folder', '');
-      else send({ type: 'pick', id, kind: 'folder', row: '', initial: '' });
+      send({ type: 'pick', id, kind: 'folder', row: '', initial: '' });
       return;
     }
     run(name, {});
@@ -1030,7 +1036,7 @@ function run(name, extra) {
     type: 'action', id, action: name, fields: fields(), schema: schemaChoice === null ? '' : schemaChoice,
     identity: selected ? selected.identity : '', key: selected ? selected.key : '',
     teacher: rowControl('teacher_assigned').value, protection: level,
-    policy_read: state ? state.policy_read || '' : '', folders_known: !!(state && state.folders_known),
+    policy_read: state ? state.policy_read || '' : '',
   }, extra));
   // An action the program would not read goes nowhere, and says so.
   if (message.length > MESSAGE_MOST) {
@@ -1044,6 +1050,11 @@ function run(name, extra) {
 }
 
 function finish(message) {
+  const notice = actionNotices.get(message.id);
+  if (notice) {
+    notice.remove();
+    actionNotices.delete(message.id);
+  }
   const entry = pending.get(message.id);
   pending.delete(message.id);
   if (!entry || !entry.action) return;
@@ -1115,13 +1126,11 @@ function picked(message) {
   validateRow(ui);
 }
 
-// The control the open dialog gives the focus back to, and what closes it.
+// The control the open dialog gives the focus back to.
 let dialogReturn = null;
-let dialogClose = null;
 /*
-  The second press of a double click that closed a dialog, a file of the browser chosen included, lands on the page
-  under it: until swallowDoubleUntil, a press where the closing one was and the second click reach nothing, neither a
-  list nor the arrows of a number.
+  The second press of a double click that closed a dialog lands on the page under it: until swallowDoubleUntil, a
+  press where the closing one was and the second click reach nothing, neither a list nor the arrows of a number.
 */
 let swallowDoubleUntil = 0;
 let swallowAt = { x: 0, y: 0 };
@@ -1161,12 +1170,9 @@ function dialog(title, text, detail, buttons, onCancel) {
   const pre = $('dialog-detail');
   pre.hidden = !detail;
   pre.textContent = detail || '';
-  $('dialog-list').hidden = true;
-  $('dialog-list').replaceChildren();
   const actions = $('dialog-actions');
   actions.replaceChildren();
   const close = () => {
-    dialogClose = null;
     // A dialog closed by a press of the pointer, which a second press may follow.
     if (Date.now() - lastPress.at < 1000) {
       swallowDoubleUntil = Date.now() + 600;
@@ -1195,7 +1201,6 @@ function dialog(title, text, detail, buttons, onCancel) {
   };
   for (const b of buttons) {
     const button = element('button', 'button ' + (b.style || 'standard'));
-    if (b.icon) button.appendChild(iconElement(b.icon, 'shield'));
     button.appendChild(element('span', '', b.text));
     button.addEventListener('click', () => {
       close();
@@ -1204,88 +1209,8 @@ function dialog(title, text, detail, buttons, onCancel) {
     actions.appendChild(button);
   }
   $('dialog').hidden = false;
-  dialogClose = close;
   document.addEventListener('keydown', onKey);
   actions.lastChild.focus();
-}
-
-/*
-  A folder or a file chosen in the page: the window of an administrator opens no dialog of Windows, whose menus start
-  programs with its rights. The program lists the drives of the computer and the folders of a folder, links and files
-  of the system left out; a folder is chosen as it is shown, a file by a click, then picked() as for a dialog of
-  Windows.
-*/
-let browsing = null;   // {id, kind, path}: the browser open
-
-function openBrowser(id, kind, initial) {
-  browsing = { id, kind, path: '' };
-  const parent = (p) => p.replace(/\\[^\\]*$/, '\\');
-  const start = /^[A-Za-z]:\\/.test(initial || '') ? (kind === 'file' ? parent(initial) : initial) : '';
-  const buttons = [];
-  if (kind !== 'file')
-    buttons.push({ text: t('ui_browse_choose'), style: 'primary', run: () => {
-      // A folder as Windows writes it, without its last separator but at the root of a drive.
-      const chosen = (browsing && browsing.path) || '';
-      browsing = null;
-      picked({ id, path: chosen.length > 3 ? chosen.replace(/\\$/, '') : chosen });
-    } });
-  buttons.push({ text: t('ui_cancel'), run: () => {
-    browsing = null;
-    picked({ id, path: '' });
-  } });
-  dialog(t(kind === 'file' ? 'ui_browse_file' : 'ui_browse_folder'), t('ui_browse_note'), null,
-    buttons, () => {
-      browsing = null;
-      picked({ id, path: '' });
-    });
-  $('dialog-list').hidden = false;
-  browse(start);
-}
-
-function browse(path) {
-  if (!browsing) return;
-  // The list takes no click until the listing asked comes.
-  $('dialog-list').inert = true;
-  send({ type: 'browse', id: browsing.id, kind: browsing.kind, path });
-}
-
-// What the program listed of a folder, shown in the browser open.
-function listed(message) {
-  if (!browsing || message.id !== browsing.id) return;
-  browsing.path = message.path || '';
-  const choose = $('dialog-actions').querySelector('.primary');
-  if (choose) choose.disabled = !message.path;
-  const list = $('dialog-list');
-  list.replaceChildren();
-  list.inert = false;
-  // Where the browser stands, then the folder above it, the folders and the files.
-  list.appendChild(element('div', 'browse-path', message.path || t('ui_browse_drives')));
-  const entry = (name, kind, go) => {
-    const b = element('button', 'browse-entry');
-    b.appendChild(iconElement(kind));
-    b.appendChild(element('span', '', name));
-    // The second click of a double click lands on the list that the first one asked for: it does nothing.
-    b.addEventListener('click', (e) => {
-      if (e.detail <= 1) go();
-    });
-    list.appendChild(b);
-  };
-  if (message.path) entry(t('ui_browse_up'), 'up', () => browse(message.parent || ''));
-  if (message.error) list.appendChild(element('div', 'empty', t('ui_browse_unreadable')));
-  for (const name of message.folders || [])
-    entry(name, 'folder', () => browse(message.path ? message.path + name + '\\' : name));
-  for (const name of message.files || [])
-    entry(name, 'files', () => {
-      const id = browsing.id;
-      browsing = null;
-      if (dialogClose) dialogClose();
-      picked({ id, path: message.path + name });
-    });
-  if (!message.error && !(message.folders || []).length && !(message.files || []).length)
-    list.appendChild(element('div', 'empty', t('ui_browse_empty')));
-  if (message.truncated) list.appendChild(element('div', 'empty', t('ui_browse_truncated')));
-  const first = list.querySelector('button');
-  if (first) first.focus();
 }
 
 function toast(tone, text, detail, report) {
@@ -1310,7 +1235,11 @@ function toast(tone, text, detail, report) {
   box.appendChild(close);
   $('toasts').appendChild(box);
   if (tone === 'good' && !report) setTimeout(() => box.remove(), 6000);
+  return box;
 }
+
+// The notices an action under way showed (the consent of an administrator asked), which its end removes.
+const actionNotices = new Map();
 
 function factElement(f) {
   const line = element('div', 'fact');
@@ -1638,16 +1567,6 @@ function renderGeneration(body) {
   body.appendChild(box);
 }
 
-function renderFamilies(card, body) {
-  body.replaceChildren();
-  const families = element('div', 'families');
-  for (const f of state.families) families.appendChild(element('span', 'family', f));
-  body.appendChild(families);
-  const slot = element('div');
-  body.appendChild(slot);
-  renderFacts(card, slot, state.cards[card.dataset.key]);
-}
-
 // What the state gives the page shown: the cards, the rows and the buttons.
 // The part of the state a card shows, which it is drawn again for when it changes alone.
 function cardContent(card) {
@@ -1660,14 +1579,13 @@ function cardContent(card) {
     case 'graph': return state.graph;
     case 'loss': return state.loss;
     case 'generation': return state.generation;
-    case 'families': return [state.families, state.cards[card.key]];
     default: return state.cards[card.key] || null;
   }
 }
 
 function updatePage() {
   if (!state) return;
-  renderMode();
+  renderServiceLine();
   const page = pageOf(currentPage);
   for (const card of page.cards) {
     const el = document.querySelector('.card[data-key="' + card.key + '"]');
@@ -1687,14 +1605,13 @@ function updatePage() {
     else if (card.kind === 'graph') renderGraph(body);
     else if (card.kind === 'loss') renderLoss(body);
     else if (card.kind === 'generation') renderGeneration(body);
-    else if (card.kind === 'families') renderFamilies(el, body);
   }
   // Each button that does not apply to the state is disabled, and waits while its action runs; the two of the
-  // activation show one at a time.
+  // activation show one at a time, and the forgetting of the folders of a former version shows while some remain.
   for (const b of document.querySelectorAll('button[data-action]')) {
     const name = b.dataset.action;
     const applies = state.actions[name];
-    if (name === 'enable' || name === 'disable') b.hidden = applies === false;
+    if (name === 'enable' || name === 'disable' || name === 'forget_former') b.hidden = applies === false;
     b.disabled = busy.has(name) || applies === false;
   }
 }
@@ -1753,13 +1670,23 @@ function onLayout(next) {
 }
 
 function dispatch(message) {
-  if (message.type === 'layout') onLayout(message.layout);
+  // The cards folded at the last opening, which the program gives before the layout.
+  if (message.type === 'ui') folded = Array.isArray(message.folded) ?
+    message.folded.filter((x) => typeof x === 'string') : [];
+  else if (message.type === 'layout') onLayout(message.layout);
   else if (message.type === 'state' && layout) onState(message.state);
   else if (message.type === 'result') finish(message);
   else if (message.type === 'picked') picked(message);
-  else if (message.type === 'listing') listed(message);
   else if (message.type === 'show' && layout) show(message.page);
-  else if (message.type === 'notice' && layout) toast(message.tone || 'info', message.message, message.detail);
+  else if (message.type === 'notice' && layout) {
+    const box = toast(message.tone || 'info', message.message, message.detail);
+    // A notice of an action under way stays until its end.
+    if (message.action !== undefined && pending.has(message.action)) {
+      const former = actionNotices.get(message.action);
+      if (former) former.remove();
+      actionNotices.set(message.action, box);
+    }
+  }
 }
 
 // The drawing behind the rail and the pages, made once.
@@ -1780,19 +1707,6 @@ if (bridge) {
 document.addEventListener('contextmenu', (e) => {
   if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
 });
-// The inputs of the user, said to the program at most every half minute: the window of an administrator gives its
-// place back to the window of the user after ten minutes without one.
-let inputSaid = 0;
-const onInput = () => {
-  const now = Date.now();
-  if (now - inputSaid >= 30000) {
-    inputSaid = now;
-    send({ type: 'input' });
-  }
-};
-document.addEventListener('pointerdown', onInput, true);
-document.addEventListener('keydown', onInput, true);
-document.addEventListener('wheel', onInput, { capture: true, passive: true });
 // The moment of the last turn of the wheel that no list took, which went to the page.
 let pageWheelAt = -Infinity;
 document.addEventListener('wheel', (e) => {

@@ -174,7 +174,19 @@ namespace training
         counts update(const inventory_scope& scope, int64_t now, const reader& read, const pseudonymizer& pseudo,
             const std::string& writer = std::string(), const readiness& ready = readiness());
 
+        // The policy of the corpus, which its construction fixed: the folders of an account stay apart from it.
         const effective_policy& policy() const { return policy_; }
+        /*
+            The folders of the account whose documents the next update() reads (with_folders(), D20): its import
+            folder decides the provenance of a document, and a document whose provenance changed is read again under
+            the pseudonymization of its new one. Called under the lock that update() runs under; policy() keeps the
+            policy of the construction, which other threads read.
+        */
+        void set_folders(const document_folders& folders)
+        {
+            folders_ = folders;
+            folders_set_ = true;
+        }
         // The bytes of the workspace the corpus may hold, 0 for the budget of the workspace alone.
         void set_share(long long bytes) { share_ = bytes; }
         long long share() const { return share_; }
@@ -202,7 +214,12 @@ namespace training
         std::string data_key_;
         std::string entry_key_;
         std::string id_key_;
+        // The policy that update() follows: the one of the construction with the folders of the account, once set.
+        effective_policy walked_policy() const { return folders_set_ ? with_folders(policy_, folders_) : policy_; }
+
         effective_policy policy_;
+        document_folders folders_;
+        bool folders_set_ = false;
         long long share_ = 0;
     };
 

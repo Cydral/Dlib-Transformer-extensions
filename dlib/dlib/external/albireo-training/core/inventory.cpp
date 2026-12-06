@@ -91,6 +91,40 @@ namespace training
             return false;
         }
 
+#if defined(_WIN32)
+        /*
+            A root of an inventory on Windows (D20): a folder of a fixed drive, which is no link itself, and that
+            Windows opens as the very path named (opened_as_named()), so that a junction or a link among its parents,
+            which would lead to another drive, a share or anywhere else, refuses it, as a short name (8.3) among its
+            folders does, the exclusions being matched against the long names the walk meets (long_path()). A share,
+            or a letter that names one, would be opened through the redirector of the network, and a removable drive
+            is left out as the network is (section 6), whoever named the folder.
+        */
+        bool fixed_root(const std::string& root)
+        {
+            if (root.size() < 3 || !std::isalpha(static_cast<unsigned char>(root[0])) || root[1] != ':' ||
+                    (root[2] != '\\' && root[2] != '/'))
+                return false;
+            if (GetDriveTypeW(widen(root.substr(0, 2) + "\\").c_str()) != DRIVE_FIXED)
+                return false;
+            std::wstring named = widen(root);
+            std::replace(named.begin(), named.end(), L'/', L'\\');
+            while (named.size() > 3 && named.back() == L'\\')
+                named.pop_back();
+            const HANDLE h = CreateFileW(named.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+                return false;
+            BY_HANDLE_FILE_INFORMATION info = {};
+            const bool ok = GetFileInformationByHandle(h, &info) &&
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && opened_as_named(h, narrow(named));
+            CloseHandle(h);
+            return ok;
+        }
+#endif
+
         std::string join(const std::string& folder, const std::string& name)
         {
             if (folder.empty()) return name;
@@ -273,6 +307,126 @@ namespace training
         return "";
     }
 
+#if defined(_WIN32)
+    bool opened_as_named(void* handle, const std::string& path)
+    {
+        if (path.size() < 3 || !std::isalpha(static_cast<unsigned char>(path[0])) || path[1] != ':')
+            return false;
+        wchar_t device[MAX_PATH] = {};
+        if (!QueryDosDeviceW(widen(path.substr(0, 2)).c_str(), device, MAX_PATH))
+            return false;
+        std::wstring named = std::wstring(device) + widen(path.substr(2));
+        std::replace(named.begin(), named.end(), L'/', L'\\');
+        while (named.size() > 1 && named.back() == L'\\')
+            named.pop_back();
+        std::vector<wchar_t> opened(32768);
+        const DWORD n = GetFinalPathNameByHandleW(static_cast<HANDLE>(handle), opened.data(),
+            static_cast<DWORD>(opened.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+        if (n == 0 || n >= opened.size())
+            return false;
+        std::wstring at(opened.data(), n);
+        while (at.size() > 1 && at.back() == L'\\')
+            at.pop_back();
+        return CompareStringOrdinal(at.c_str(), -1, named.c_str(), -1, TRUE) == CSTR_EQUAL;
+    }
+
+    std::string long_path(const std::string& path, bool* unlisted)
+    {
+        if (unlisted)
+            *unlisted = false;
+        if (path.size() < 3 || !std::isalpha(static_cast<unsigned char>(path[0])) || path[1] != ':' ||
+            (path[2] != '\\' && path[2] != '/'))
+            return path;
+        std::wstring named = widen(path);
+        std::replace(named.begin(), named.end(), L'/', L'\\');
+        /*
+            Each folder as Windows lists it in its parent, from the root of the drive down, none entered before it is
+            known to be no link; from a folder that cannot be written out, the rest of the path as named.
+        */
+        std::wstring out = named.substr(0, 3);
+        size_t start = 3;
+        while (start < named.size())
+        {
+            size_t end = named.find(L'\\', start);
+            if (end == std::wstring::npos)
+                end = named.size();
+            const std::wstring part = named.substr(start, end - start);
+            if (part.empty() || part.find_first_of(L"*?") != std::wstring::npos)
+                return narrow(out + named.substr(start));
+            WIN32_FIND_DATAW found = {};
+            const std::wstring at = L"\\\\?\\" + out + part;
+            const HANDLE h = FindFirstFileExW(at.c_str(), FindExInfoBasic, &found, FindExSearchNameMatch, nullptr, 0);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                /*
+                    A missing name, or a name that cannot be a folder there, leaves nothing to walk under it; a folder
+                    that cannot be listed hides those below.
+                */
+                const DWORD error = GetLastError();
+                if (unlisted && error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND &&
+                    error != ERROR_DIRECTORY && error != ERROR_INVALID_NAME && error != ERROR_BAD_PATHNAME)
+                    *unlisted = true;
+                return narrow(out + named.substr(start));
+            }
+            FindClose(h);
+            // A link or a junction is never entered: the rest stays as named, which the walk refuses.
+            if (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                return narrow(out + named.substr(start));
+            out += found.cFileName;
+            if (end < named.size())
+                out += L'\\';
+            start = end + 1;
+        }
+        return narrow(out);
+    }
+#endif
+
+    namespace
+    {
+        // The folders of a path, its drive or root first, whatever its separators.
+        std::vector<std::string> folders_of_path(const std::string& path)
+        {
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (start <= path.size())
+            {
+                size_t end = path.find_first_of("/\\", start);
+                if (end == std::string::npos)
+                    end = path.size();
+                if (end > start)
+                    parts.push_back(path.substr(start, end - start));
+                start = end + 1;
+            }
+            return parts;
+        }
+
+        bool short_shape(const std::string& name)
+        {
+            const size_t tilde = name.find('~');
+            return tilde != std::string::npos && tilde + 1 < name.size() &&
+                std::isdigit(static_cast<unsigned char>(name[tilde + 1]));
+        }
+    }
+
+    bool holds_short_name(const std::string& path)
+    {
+        for (const std::string& part : folders_of_path(path))
+            if (short_shape(part))
+                return true;
+        return false;
+    }
+
+    bool may_meet(const std::string& folder, const std::string& root)
+    {
+        const std::vector<std::string> a = folders_of_path(folder), b = folders_of_path(root);
+        if (a.empty() || b.empty())
+            return false;
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+            if ((i == 0 || !short_shape(a[i])) && folded(a[i]) != folded(b[i]))
+                return false;
+        return true;
+    }
+
     bool path_within(const std::string& path, const std::string& folder)
     {
         const std::string p = folded(path), f = folded(folder);
@@ -289,19 +443,22 @@ namespace training
             if (w.stop) break;
             if (excluded_folder(scope, root)) { ++w.counts.refused_folders; continue; }
 #if defined(_WIN32)
-            // A root on a local drive only: a share would be opened through the redirector of the network.
-            const bool local = root.size() >= 3 && std::isalpha(static_cast<unsigned char>(root[0])) &&
-                root[1] == ':' && (root[2] == '\\' || root[2] == '/');
-            const DWORD a = local ? GetFileAttributesW(widen(root).c_str()) : INVALID_FILE_ATTRIBUTES;
-            if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT))
+            // A folder of a fixed drive that no link leads to (fixed_root()).
+            if (!fixed_root(root))
             {
                 ++w.counts.refused_folders;
+                ++w.counts.refused_roots;
                 continue;
             }
             w.walk(root, 0);
 #else
             const int dir = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (dir < 0) { ++w.counts.refused_folders; continue; }
+            if (dir < 0)
+            {
+                ++w.counts.refused_folders;
+                ++w.counts.refused_roots;
+                continue;
+            }
             w.walk_fd(dir, root, 0);
 #endif
         }

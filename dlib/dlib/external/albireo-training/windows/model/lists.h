@@ -64,12 +64,18 @@ namespace window_model
     /*!
         ensures
             - Returns the values of the rows of the page of the data from the policy of the computer: its lists
-              joined by "; ", its switches as "yes" or "no", its numbers in digits; empty when the status gives no
-              policy.
-            - The folders are given only when the policy holds them, which the service gives to the accounts of
-              administrators alone; folders_known says so.
+              joined by "; " (the families of documents by ";", as the chips write them), its switches as "yes" or
+              "no", its numbers in digits; empty when the status gives no policy.
     !*/
-    std::map<std::string, std::string> policy_values(const json& policy, bool& folders_known);
+    std::map<std::string, std::string> policy_values(const json& policy);
+
+    /*!
+        ensures
+            - Returns the values of the rows of the folders from the account the status gives (its member
+              "account", D20): the folders it includes and excludes joined by "; ", and its import folder;
+              empty when the status gives no account.
+    !*/
+    std::map<std::string, std::string> folder_values(const json& account);
 }
 }
 }
