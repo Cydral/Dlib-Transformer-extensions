@@ -414,11 +414,17 @@ namespace training
                             return;
                         continue;
                     }
-                    // The dialogues written beforehand of the languages of the session, once, and those of the teacher.
-                    for (const std::string& language : settings_.languages)
-                        store.ensure_canonical(language);
+                    /*
+                        The dialogues written beforehand of the languages of the session, once, and those of the
+                        teacher; a foundation learns texts, without them (D18). The plan never writes again what the
+                        store holds.
+                    */
+                    if (!settings_.texts)
+                        for (const std::string& language : settings_.languages)
+                            store.ensure_canonical(language);
                     distillation_plan plan(settings_, documents, forbidden_names(names),
-                        (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()));
+                        (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()),
+                        corpus_->known_examples());
                     for (std::string& t : documents)
                         wipe_secret(t);
                     documents.clear();
@@ -426,26 +432,39 @@ namespace training
                     distillation_counts counts;
                     std::vector<std::string> batch;
                     wiped wipe_batch{batch};
-                    // The key of the document each dialogue of the batch stands on, empty for none, and whether one
-                    // of them left.
-                    std::vector<std::string> batch_sources;
+                    // The key of the document each dialogue of the batch stands on, empty for none, its task and its
+                    // language (D18), and whether one of them left; the pairs of preference likewise.
+                    std::vector<std::string> batch_sources, pairs, pair_sources;
+                    std::vector<example_mark> batch_marks, pair_marks;
+                    wiped wipe_pairs{pairs};
                     bool stale = false;
                     const auto flush = [&] {
-                        if (batch.empty())
+                        if (batch.empty() && pairs.empty())
                             return;
                         long long bytes = 0;
                         for (const std::string& d : batch)
                             bytes += static_cast<long long>(d.size());
+                        for (const std::string& d : pairs)
+                            bytes += static_cast<long long>(d.size());
                         if (room_ && room_() < bytes)
                             throw workspace_error("the workspace leaves no room for more dialogues beside the "
                                 "checkpoints of the session");
-                        stale = stale || !corpus_->add_dialogues(batch, tag, batch_sources);
+                        if (!batch.empty())
+                            stale = stale || !corpus_->add_dialogues(batch, tag, batch_sources, batch_marks);
+                        if (!pairs.empty() && corpus_->preferences())
+                            stale = stale || !corpus_->add_preferences(pairs, tag, pair_sources, pair_marks);
                         batch_sources.clear();
+                        batch_marks.clear();
+                        pair_sources.clear();
+                        pair_marks.clear();
                         // The dialogues, which may hold passages of the documents of this computer, sealed in the
                         // store: their copies here are wiped, as they are on any way out (wipe_batch).
                         for (std::string& d : batch)
                             wipe_secret(d);
                         batch.clear();
+                        for (std::string& d : pairs)
+                            wipe_secret(d);
+                        pairs.clear();
                         refresh(false);
                     };
                     /*
@@ -490,15 +509,26 @@ namespace training
                     };
                     // Batches of 25 dialogues, or of a 64th of the dialogues of a teacher: a few dozen files at most.
                     const size_t batch_size = static_cast<size_t>(std::max<long long>(25, settings_.dialogues / 64));
+                    // The source of the dialogue emitted last: the key of its document, empty for none.
+                    const auto origin_key = [&] {
+                        const long origin = plan.last_origin();
+                        return origin >= 0 && static_cast<size_t>(origin) < sources.size() ?
+                            sources[static_cast<size_t>(origin)] : std::string();
+                    };
                     plan.generate(settings_.dialogues - done, ask, [&] { return moved() || stale; },
                         [&](const std::string& d) {
                             batch.push_back(d);
-                            const long origin = plan.last_origin();
-                            batch_sources.push_back(origin >= 0 && static_cast<size_t>(origin) < sources.size() ?
-                                sources[static_cast<size_t>(origin)] : std::string());
+                            batch_sources.push_back(origin_key());
+                            batch_marks.push_back(plan.last_mark());
                             if (batch.size() >= batch_size)
                                 flush();
-                        }, counts);
+                        }, counts,
+                        [&](const std::string& pair) {
+                            // The pair of the dialogue emitted last, on its document (D18).
+                            pairs.push_back(pair);
+                            pair_sources.push_back(origin_key());
+                            pair_marks.push_back(plan.last_mark());
+                        });
                     flush();
                     if (held_)
                         release();

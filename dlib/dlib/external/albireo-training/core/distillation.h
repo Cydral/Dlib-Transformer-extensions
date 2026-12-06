@@ -109,9 +109,15 @@ namespace training
         The tasks a teacher performs on a passage of documents (D30): summary (a summary, the main ideas),
         explanation, questions (questions on the passage and their answers), translation (into another language of
         the generation) and tool_calls (a request about the passage and the call of a tool of tool_list() that
-        serves it).
+        serves it); and those of the synthetic data (D18): paraphrase (the passage translated into a pivot language
+        and back), continuation (the rest of a passage written from its beginning, the real rest serving as the
+        reference of the checks), expansion (prose written from the notes, the items of a list or the rows of a
+        table of a passage), instructions (extracting, classifying, rewriting in plain words, listing, comparing)
+        and conversation (a question on the passage, its answer, a question that follows up and its answer).
     */
     const std::vector<std::string>& distillation_tasks();
+    // The tasks that write texts for a foundation (D18), among distillation_tasks().
+    const std::vector<std::string>& distillation_text_tasks();
     // The tools of the task tool_calls, with their arguments, all strings: the same for every generation.
     struct tool_description
     {
@@ -133,10 +139,24 @@ namespace training
         // A session whose students write their dialogues: they write examples on segments of their own
         // documents as well (D30).
         bool documents = false;
+        // The answers a teacher writes to each question, 1 to 4, among which the teacher then chooses as a judge
+        // (D18); 1 asks no judge. A conversation takes one answer to each of its questions.
+        long long samples = 1;
+        // With two samples or more, the pairs of the answer chosen and of one set aside are kept apart from what
+        // a session learns, for a session that learns preferences (D18); never with texts.
+        bool preferences = false;
+        /*
+            A foundation (D18): the tasks, among distillation_text_tasks(), write texts on passages of documents
+            instead of dialogues, which take share of the bytes a student learns at most, from 0.05 to 0.5;
+            documents goes with it.
+        */
+        bool texts = false;
+        double share = 0.25;
         /*
             Throws schema_error on a value out of its bounds, a language out of distillation_languages(), a task
             out of distillation_tasks() or given twice, and tasks that a translation alone makes with a single
-            language, which would write nothing on a passage.
+            language, which would write nothing on a passage; on texts without documents, or with a task out of
+            distillation_text_tasks(), and on preferences without two samples or with texts.
         */
         static distillation_settings from_json(const json& value);
         json to_json() const;
@@ -158,10 +178,24 @@ namespace training
     struct distillation_counts
     {
         long long questions = 0;                    // questions put to the teachers
-        long long kept = 0;                         // dialogues kept
+        long long kept = 0;                         // dialogues or texts kept
         std::map<std::string, long long> rejected;  // by reason
+        // The dialogues or texts kept by task (D18): a task of distillation_tasks(), "identity" or "topic".
+        std::map<std::string, long long> tasks;
+        long long preferences = 0;                  // pairs of preference kept (D18)
         std::string error;                          // the failure of a teacher that stopped the generation
         json to_json() const;
+    };
+
+    /*
+        Where an example of a store comes from (D18): its task, a task of distillation_tasks(), "identity" or "topic"
+        for a question of the component, or "canonical" for a dialogue written beforehand, and the language it is
+        written in. The tag of its teacher names its batch, and the key of its document, when it stands on one, goes
+        with it (dialogue_store::add()).
+    */
+    struct example_mark
+    {
+        std::string task, language;
     };
 
     // The shares of total that teachers of these weights generate: proportional, each weight above zero, the
@@ -179,8 +213,11 @@ namespace training
                 dialogue; the checks of an answer make copies of their own, freed without it.
         !*/
     public:
+        // known: the fingerprints (text_fingerprint()) of the dialogues or texts a store holds already, which the plan
+        // writes never again (D18).
         distillation_plan(const distillation_settings& settings, const std::vector<std::string>& documents,
-            const std::vector<std::string>& forbidden, unsigned long seed);
+            const std::vector<std::string>& forbidden, unsigned long seed,
+            const std::set<std::string>& known = std::set<std::string>());
         ~distillation_plan();
         distillation_plan(const distillation_plan&) = delete;
         distillation_plan& operator=(const distillation_plan&) = delete;
@@ -189,13 +226,17 @@ namespace training
         // The rank, among the documents of the plan, of the passage of the dialogue emit received last; -1 for a
         // dialogue on no passage.
         long last_origin() const { return last_origin_; }
+        // The task and the language of the dialogue or text emit received last (D18).
+        const example_mark& last_mark() const { return last_mark_; }
 
         /*!
             ensures
                 - Generates up to count dialogues with one teacher, through ask, and gives each one to emit
-                  as a document of the corpus (encode_dialogue()), never the same twice in this plan. The
-                  teacher answers under cygnus_instructions(), which a bound of the length of an answer in
-                  words follows.
+                  as a document of the corpus (encode_dialogue()), never one of known nor the same twice in
+                  this plan. The teacher answers under cygnus_instructions(), which a bound of the length of
+                  an answer in words follows. With settings.texts, the plan writes texts instead, for a
+                  foundation, on passages alone: a translation after its source, a paraphrase, the beginning
+                  of a passage and its continuation, or prose written from notes.
                 - Stops early when stop() turns true, when the teacher fails (counts.error), or after
                   eight questions per dialogue asked without the count reached.
                 - On a passage, the tasks of the settings alone: an answer that holds more than twelve words
@@ -206,9 +247,21 @@ namespace training
                   and nothing else ("tool"), each argument passing the checks of an answer on its text
                   (encoding, names, secrets, reasoning), and the dialogue then carries the tools in its
                   question and the call between <tool_call> and </tool_call>.
+                - The answers on a passage stay close to it (D18): an answer of twelve words of four letters
+                  or more keeps a share of them from its passage, a quarter for a summary, questions or a
+                  paraphrase, a fifth for instructions, a seventh for an explanation or a conversation
+                  ("grounding"); a translation or a paraphrase keeps every number of its source
+                  ("numbers"); prose written from notes keeps half the words of the notes, and a continuation
+                  a tenth of its words from the passage, without copying its real continuation ("copy").
+                - With settings.samples above 1, each question of one answer takes that many, and the teacher,
+                  as a judge, chooses among those that pass the checks ("judge" when its choice cannot be
+                  read), reading the first two and those that the bytes of two answers at the bound of a text
+                  leave room for; with settings.preferences, the pair of the answer chosen and of one set aside
+                  goes to preference (encode_preference()) when it is given.
         !*/
         void generate(long long count, const teacher_function& ask, const std::function<bool()>& stop,
-            const std::function<void(const std::string&)>& emit, distillation_counts& counts);
+            const std::function<void(const std::string&)>& emit, distillation_counts& counts,
+            const std::function<void(const std::string&)>& preference = std::function<void(const std::string&)>());
 
     private:
         struct passage
@@ -221,9 +274,10 @@ namespace training
         std::vector<passage> passages_;
         std::mt19937 random_;
         std::map<std::string, std::vector<size_t>> by_language_;   // indexes of passages_
-        std::map<std::string, bool> seen_;      // fingerprints of the dialogues emitted
+        std::set<std::string> seen_;            // fingerprints of the dialogues emitted, and of those known
         size_t turn_ = 0;                       // round robin over the languages
         long last_origin_ = -1;
+        example_mark last_mark_;
     };
 
     // The area of the workspace of the generated dialogues: 32 hexadecimal digits, fixed for an installation.
@@ -238,26 +292,32 @@ namespace training
                 its sessions, in distillation_area(); with an area and a folder, those a student writes for
                 one session (D25), in a folder of the area of that session, which its purge erases. The
                 dialogues written beforehand of a language have files of their own, written once. The
-                sealers receive the name of the file, which a sealer may bind the batch to.
+                sealers receive the name of the file, which a sealer may bind the batch to. A batch keeps
+                the task and the language of each dialogue (example_mark, D18), and a store of pairs keeps
+                pairs of preference (encode_preference()) in batches of a form of their own, which a store of
+                dialogues never opens, so that no pair reaches what a session learns.
         !*/
     public:
         typedef std::function<std::string(const std::string& name, const std::string& bytes)> sealer;
         // The store of the master, in distillation_area().
         dialogue_store(workspace& ws, journal& j, sealer seal, sealer open);
-        // A store in folder, a path of the workspace within area ("corpus/<area>/dialogues" for a student).
+        // A store in folder, a path of the workspace within area ("corpus/<area>/dialogues" for a student); pairs: a
+        // store of pairs of preference (D18).
         dialogue_store(workspace& ws, journal& j, sealer seal, sealer open, const std::string& area,
-            const std::string& folder);
+            const std::string& folder, bool pairs = false);
 
         /*
             Writes one batch; nothing for an empty one. teacher, 16 hexadecimal digits that a student derives
             from the model under a key of its corpus (teacher_tag()), names the teacher that wrote it, and empty a
             batch of the generation of a master. sources: for each dialogue, the key of the document of a student
             it was written on (D30), empty for a dialogue on none, which the batch keeps sealed with it; or no key
-            at all. Throws workspace_error, and std::invalid_argument when sources is neither empty nor as long as
-            dialogues.
+            at all. marks: the task and the language of each dialogue (D18), or none. Throws workspace_error, and
+            std::invalid_argument when sources or marks is neither empty nor as long as dialogues, or when a mark
+            holds a task or a language out of its form (16 letters, digits or underscores at most).
         */
         void add(const std::vector<std::string>& dialogues, const std::string& teacher = std::string(),
-            const std::vector<std::string>& sources = std::vector<std::string>());
+            const std::vector<std::string>& sources = std::vector<std::string>(),
+            const std::vector<example_mark>& marks = std::vector<example_mark>());
         /*
             Takes out of the store the dialogues written on a document whose key current no longer holds, and
             returns how many (D30): a batch that keeps others is written again without them, under its sequence.
@@ -297,6 +357,21 @@ namespace training
             const std::function<bool(std::string& dialogue)>& each);
         // Forgets the keys of the batches read so far: the next drop_stale() opens every batch again.
         void forget_keys() { keys_.clear(); }
+        /*
+            The fingerprints (text_fingerprint()) of the dialogues a generation wrote that for_each_current() gives
+            with current (D18), which a plan writes never again; throws workspace_error as for_each_current().
+        */
+        std::set<std::string> fingerprints(const std::set<std::string>& current);
+        // The bytes of the sealed batches a generation wrote, as their files take them, which tells the size of
+        // what the store gives without opening it (D18).
+        long long bytes();
+        /*
+            Gives each dialogue a generation wrote, of the documents current holds or of none, with its mark (D18),
+            as for_each_current() reads them, without those written beforehand; a batch written before the marks
+            gives its dialogues an empty mark.
+        */
+        void for_each_marked(const std::set<std::string>& current,
+            const std::function<bool(std::string& dialogue, const example_mark& mark)>& each);
         // Removes every file of the store.
         void clear();
 
@@ -304,16 +379,22 @@ namespace training
         std::vector<file_entry> entries();
         std::vector<std::string> read(bool generated, bool canonical);
         std::vector<std::string> read_file(const file_entry& e);
-        // Opens a batch: its dialogues, and with sources the key of the document of each, empty for none.
-        void open_batch(const file_entry& e, std::vector<std::string>& batch, std::vector<std::string>* sources);
+        // Opens a batch: its dialogues, with sources the key of the document of each, empty for none, and with marks
+        // the mark of each, empty for a batch written before the marks.
+        void open_batch(const file_entry& e, std::vector<std::string>& batch, std::vector<std::string>* sources,
+            std::vector<example_mark>* marks = nullptr);
         // The dialogues of the files generated (or written beforehand) whose names start with prefix.
         long long counted(bool generated, const std::string& prefix);
         void write_batch(const std::string& teacher, long long sequence, const std::vector<std::string>& dialogues,
-            const std::vector<std::string>& sources);
+            const std::vector<std::string>& sources, const std::vector<example_mark>& marks);
+        // The batches of each sequence, the one that holds the fewest dialogues alone, in the order they were
+        // written, after those written beforehand when canonical is true.
+        std::vector<file_entry> current_files(bool canonical);
         workspace& ws_;
         journal& j_;
         sealer seal_, open_;
         std::string area_, folder_;
+        bool pairs_ = false;
         std::map<std::string, std::set<std::string>> keys_;    // the keys of the documents of each batch, by path
     };
 

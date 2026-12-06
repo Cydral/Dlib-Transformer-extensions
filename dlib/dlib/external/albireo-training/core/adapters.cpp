@@ -678,6 +678,35 @@ namespace training
         return !out.prompt.empty() && !out.response.empty();
     }
 
+    bool base_tokenizer::example_of(const std::vector<std::string>& texts, supervised_tokens& out) const
+    {
+        if (texts.size() < 2 || texts.size() % 2 != 0)
+            return false;
+        if (texts.size() == 2)
+            return example_of(texts[0], texts[1], out);
+        const dlib::hf_tokenizer& tok = p_->tokenizer;
+        std::vector<dlib::chat_turn> turns;
+        for (size_t k = 0; k + 1 < texts.size(); k += 2)
+        {
+            dlib::chat_turn t;
+            t.user = without_marks(texts[k], p_->marks);
+            // The answer of the last turn is the response, which the prompt leaves out.
+            if (k + 2 < texts.size())
+                t.assistant = without_marks(texts[k + 1], p_->marks);
+            turns.push_back(t);
+        }
+        out.prompt = dlib::encode_conversation(tok, *p_->format, std::string(), turns);
+        out.response = tok.encode(without_marks(texts.back(), p_->marks), false, false, true, false);
+        if (!out.response.empty() && tok.eos_id() >= 0)
+            out.response.push_back(tok.eos_id());
+        for (const std::vector<int>* part : {&out.prompt, &out.response})
+            for (int t : *part)
+                if (t < 0 || t >= p_->vocabulary)
+                    throw std::invalid_argument("adapters: the tokenizer of the container gave a token out of its "
+                        "vocabulary");
+        return !out.prompt.empty() && !out.response.empty();
+    }
+
     long base_tokenizer::vocabulary() const { return p_->vocabulary; }
 }
 }

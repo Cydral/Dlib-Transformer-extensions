@@ -274,29 +274,47 @@ namespace
         return j;
     }
 
-    // The secrets of the roles, sealed by DPAPI for the account of the service, LocalSystem: no other
-    // account opens them, and they stay on this computer.
-    std::string dpapi_seal(const std::string& plain)
+    /*
+        The secrets of the roles, sealed by DPAPI for the account of the service, LocalSystem: no other account opens
+        them, and they stay on this computer. A secret sealed with an entropy opens with that entropy alone (D18).
+    */
+    std::string dpapi_seal_with(const std::string& plain, const std::string& entropy)
     {
         DATA_BLOB in = {static_cast<DWORD>(plain.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))};
+        DATA_BLOB extra = {static_cast<DWORD>(entropy.size()),
+            reinterpret_cast<BYTE*>(const_cast<char*>(entropy.data()))};
         DATA_BLOB out = {};
-        if (!CryptProtectData(&in, L"albireo-training", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        if (!CryptProtectData(&in, L"albireo-training", entropy.empty() ? nullptr : &extra, nullptr, nullptr,
+                CRYPTPROTECT_UI_FORBIDDEN, &out))
             throw std::runtime_error("DPAPI refused to seal (error " + std::to_string(GetLastError()) + ")");
         std::string sealed(reinterpret_cast<const char*>(out.pbData), out.cbData);
         LocalFree(out.pbData);
         return sealed;
     }
 
-    std::string dpapi_open(const std::string& sealed)
+    std::string dpapi_open_with(const std::string& sealed, const std::string& entropy)
     {
         DATA_BLOB in = {static_cast<DWORD>(sealed.size()), reinterpret_cast<BYTE*>(const_cast<char*>(sealed.data()))};
+        DATA_BLOB extra = {static_cast<DWORD>(entropy.size()),
+            reinterpret_cast<BYTE*>(const_cast<char*>(entropy.data()))};
         DATA_BLOB out = {};
-        if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        if (!CryptUnprotectData(&in, nullptr, entropy.empty() ? nullptr : &extra, nullptr, nullptr,
+                CRYPTPROTECT_UI_FORBIDDEN, &out))
             throw std::runtime_error("DPAPI refused to open a secret (error " + std::to_string(GetLastError()) + ")");
         std::string plain(reinterpret_cast<const char*>(out.pbData), out.cbData);
         SecureZeroMemory(out.pbData, out.cbData);
         LocalFree(out.pbData);
         return plain;
+    }
+
+    std::string dpapi_seal(const std::string& plain)
+    {
+        return dpapi_seal_with(plain, std::string());
+    }
+
+    std::string dpapi_open(const std::string& sealed)
+    {
+        return dpapi_open_with(sealed, std::string());
     }
 
     // The store of the dialogues of the generation of the master, sealed by DPAPI whatever the name of each file.
@@ -308,6 +326,22 @@ namespace
     std::string store_open(const std::string&, const std::string& sealed)
     {
         return dpapi_open(sealed);
+    }
+
+    /*
+        The store of the pairs of preference of the generation of the master (D18), sealed under an entropy of its
+        own: a batch of dialogues does not open as a batch of pairs, nor a batch of pairs as dialogues.
+    */
+    const char* const pairs_entropy = "albireo-training preferences";
+
+    std::string pairs_seal(const std::string&, const std::string& bytes)
+    {
+        return dpapi_seal_with(bytes, pairs_entropy);
+    }
+
+    std::string pairs_open(const std::string&, const std::string& sealed)
+    {
+        return dpapi_open_with(sealed, pairs_entropy);
     }
 
     // The workspace a setting names: a local folder on a fixed volume that keeps permissions.
@@ -2145,10 +2179,23 @@ namespace
                     throw std::runtime_error("the folder of the data of the master gives no document");
             }
             std::random_device device;
-            distillation_plan plan(job.settings, documents, forbidden_names(forbidden),
-                (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()));
-            documents.clear();
             store.reset(new dialogue_store(*ws_, *journal_, store_seal, store_open));
+            // The pairs of preference of the generation (D18), in a store of their own that no session reads.
+            dialogue_store pairs_store(*ws_, *journal_, pairs_seal, pairs_open, distillation_area(),
+                "corpus/" + distillation_area() + "/preferences", true);
+            // The dialogues the store holds, which the plan never writes again (D18).
+            std::set<std::string> known;
+            try
+            {
+                known = store->fingerprints(std::set<std::string>());
+            }
+            catch (const std::exception&)
+            {
+                known.clear();
+            }
+            distillation_plan plan(job.settings, documents, forbidden_names(forbidden),
+                (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()), known);
+            documents.clear();
             for (const std::string& language : job.settings.languages)
                 store->ensure_canonical(language);
             distillation_count(*store);
@@ -2182,12 +2229,18 @@ namespace
                     throw std::runtime_error("teacher " + std::to_string(k + 1) + ": " + e.what());
                 }
                 show("generating", k + 1);
-                std::vector<std::string> batch;
+                // The dialogues and their marks (D18), and the pairs of preference.
+                std::vector<std::string> batch, pairs;
+                std::vector<example_mark> marks, pair_marks;
                 const auto flush = [&] {
-                    if (batch.empty())
-                        return;
-                    store->add(batch);
+                    if (!batch.empty())
+                        store->add(batch, std::string(), std::vector<std::string>(), marks);
+                    if (!pairs.empty())
+                        pairs_store.add(pairs, std::string(), std::vector<std::string>(), pair_marks);
                     batch.clear();
+                    marks.clear();
+                    pairs.clear();
+                    pair_marks.clear();
                     distillation_count(*store);
                 };
                 const teacher_function ask = [&](const std::string& instructions, const std::string& question,
@@ -2196,10 +2249,14 @@ namespace
                 };
                 plan.generate(shares[k], ask, stopped, [&](const std::string& d) {
                     batch.push_back(d);
+                    marks.push_back(plan.last_mark());
                     if (batch.size() >= 25)
                         flush();
                     show("generating", k + 1);
-                }, counts);
+                }, counts, [&](const std::string& pair) {
+                    pairs.push_back(pair);
+                    pair_marks.push_back(plan.last_mark());
+                });
                 flush();
                 // The general model of Albireo goes back to the model it was, before the next teacher.
                 {
@@ -5279,7 +5336,8 @@ namespace
         }
         else if (type == "distillation_clear")
         {
-            // The dialogues a generation wrote, erased while none runs: a session created keeps its shares.
+            // The dialogues a generation wrote, erased while none runs with the area that holds them and their pairs
+            // of preference (D18): a session created keeps its shares.
             strict_object o(request, "request", 1);
             o.choice("type", {"distillation_clear"});
             o.done();

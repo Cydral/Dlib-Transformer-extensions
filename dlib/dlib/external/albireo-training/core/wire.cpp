@@ -227,20 +227,27 @@ namespace training
             }
             /*
                 A distillation whose students write their dialogues with the teachers their master lists (D25),
-                or a fine tuning whose students write their examples so (D30): the rule that gives each student
-                its teacher, the number of teachers of the list, whose models reach each member sealed for it
-                alone, the dialogues each student writes with each teacher it receives, their languages, the bound
-                and the temperature of an answer, the tasks on passages and whether the students write examples on
-                segments of their own documents, which its rules say as well. Such a session brings no data of its
-                master; its students read none of their documents unless they write examples on them.
+                a fine tuning whose students write their examples so (D30), or a foundation whose students write
+                texts on their documents and learn them beside their documents (D18): the rule that gives each
+                student its teacher, the number of teachers of the list, whose models reach each member sealed for
+                it alone, the dialogues or texts each student writes with each teacher it receives, their languages,
+                the bound and the temperature of an answer, the tasks on passages, whether the students write
+                examples on segments of their own documents, which its rules say as well, the answers a teacher
+                writes for each question and a judge chooses among, whether the students keep the pairs of the
+                answer chosen and of one set aside, and for a foundation the share of the texts in what its students
+                learn, which its rules give as well. Such a session brings no data of its master; its students read
+                none of their documents unless they write examples or texts on them.
             */
             if (b.has("distillation"))
             {
                 // A session of adapters is a fine tuning, whose students may write their examples so as well.
-                if ((objective != "distillation" && objective != "fine_tuning") || !rules.generated)
+                const bool texts = rules.generated_share > 0;
+                if ((objective != "distillation" && objective != "fine_tuning" && !(objective == "foundation" &&
+                        texts)) || !rules.generated || (texts && objective != "foundation"))
                     throw schema_error("body.distillation: a distillation or a fine tuning whose rules have the "
-                        "students write their dialogues");
-                strict_object d = b.object("distillation", 10);
+                        "students write their dialogues, or a foundation whose rules have them write texts on their "
+                        "documents");
+                strict_object d = b.object("distillation", 14);
                 d.choice("rule", {"draw", "assigned"});
                 d.integer("teachers", 1, 8);
                 d.integer("dialogues", 10, 100000);
@@ -249,8 +256,8 @@ namespace training
                     throw schema_error("body.distillation.languages: one language at least is expected");
                 d.integer("max_answer_tokens", 32, 4096);
                 d.number("temperature", 0, 2);
-                const std::vector<std::string> tasks = d.has("tasks") ? d.choices("tasks", dialogue_tasks()) :
-                    std::vector<std::string>(1, "summary");
+                const std::vector<std::string> tasks = d.has("tasks") ? d.choices("tasks", texts ? text_tasks() :
+                    dialogue_tasks()) : std::vector<std::string>(1, texts ? "paraphrase" : "summary");
                 if (tasks.empty())
                     throw schema_error("body.distillation.tasks: one task at least is expected");
                 // A translation goes from one language of the session into another: alone, it needs two.
@@ -261,6 +268,15 @@ namespace training
                 if (d.boolean("documents", false) != rules.generated_documents)
                     throw schema_error("body.distillation.documents: the rules of the session say whether its "
                         "students write examples on their documents");
+                const long long samples = d.integer("samples", 1, 4, 1);
+                if (d.boolean("preferences", false) && (samples < 2 || texts))
+                    throw schema_error("body.distillation.preferences: the pairs of preference come from two answers "
+                        "at least to a question of a dialogue");
+                if (d.boolean("texts", false) != texts)
+                    throw schema_error("body.distillation.texts: the rules of the session say whether its students "
+                        "learn texts beside their documents");
+                if (texts && d.number("share", 0.05, 0.5) != rules.generated_share)
+                    throw schema_error("body.distillation.share: the share the rules of the session give");
                 d.done();
             }
             else if (rules.generated)
@@ -392,7 +408,14 @@ namespace training
 
     const std::vector<std::string>& dialogue_tasks()
     {
-        static const std::vector<std::string> v = {"summary", "explanation", "questions", "translation", "tool_calls"};
+        static const std::vector<std::string> v = {"summary", "explanation", "questions", "translation", "tool_calls",
+            "paraphrase", "continuation", "expansion", "instructions", "conversation"};
+        return v;
+    }
+
+    const std::vector<std::string>& text_tasks()
+    {
+        static const std::vector<std::string> v = {"translation", "paraphrase", "continuation", "expansion"};
         return v;
     }
 

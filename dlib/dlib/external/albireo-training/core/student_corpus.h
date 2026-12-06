@@ -87,6 +87,25 @@ namespace training
         */
         dialogue_store* dialogues() { return dialogues_.get(); }
         void dialogues_changed() { ++revision_; }
+        /*
+            A session whose students write their dialogues: the store of the pairs of preference this computer keeps
+            for the session (D18), in the folder "preferences" of its area, sealed as the dialogues under the name of
+            each batch behind that of its folder, which the purge of the session erases and no feed reads; nullptr for
+            another session.
+        */
+        dialogue_store* preferences() { return preferences_.get(); }
+        /*
+            A foundation whose students learn the texts of their teachers beside their documents (D18,
+            policy().generated_share above 0): feed() gives the worker the documents of the corpus, then the texts of
+            dialogues() on the documents it holds, drawn at random within the share of the policy of the bytes it
+            gives; the revision grows with the documents as well.
+        */
+        bool mixes() const { return builder_->policy().generated && builder_->policy().generated_share > 0; }
+        /*
+            The fingerprints of the dialogues or texts the store holds on the documents the corpus holds (D18), which
+            a generation writes never again; empty when a batch cannot be read.
+        */
+        std::set<std::string> known_examples();
         // The tag of the batches of a teacher in dialogues(), under a key of this corpus (teacher_tag()).
         std::string teacher_tag(const std::string& model) const;
         /*
@@ -118,7 +137,12 @@ namespace training
             inventory stopped by the end of the service replaced.
         */
         bool add_dialogues(const std::vector<std::string>& batch, const std::string& tag,
-            const std::vector<std::string>& sources);
+            const std::vector<std::string>& sources,
+            const std::vector<example_mark>& marks = std::vector<example_mark>());
+        // As add_dialogues(), for a batch of pairs of preference (D18), which the comparisons drop alike.
+        bool add_preferences(const std::vector<std::string>& batch, const std::string& tag,
+            const std::vector<std::string>& sources,
+            const std::vector<example_mark>& marks = std::vector<example_mark>());
         bool take_rewrite();
 
         void cancel() { cancelled_ = true; }
@@ -126,7 +150,7 @@ namespace training
         void wait_idle() { std::lock_guard<std::mutex> lock(m_); }
         /*
             Grows each time an inventory adds a document to the corpus or removes one from it, but in a session
-            whose students write their dialogues, where it grows with the dialogues alone.
+            whose students write their dialogues, where it grows with the dialogues alone, unless it mixes() them.
         */
         unsigned long revision() const { return revision_; }
 
@@ -159,6 +183,7 @@ namespace training
         std::shared_ptr<const std::vector<std::string>> master_data_;   // under m_
         std::shared_ptr<const std::string> tokenizer_;                   // under m_
         std::unique_ptr<dialogue_store> dialogues_;
+        std::unique_ptr<dialogue_store> preferences_;
         std::string tag_key_;
     };
 }

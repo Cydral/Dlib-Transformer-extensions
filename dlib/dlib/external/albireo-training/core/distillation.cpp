@@ -3,9 +3,11 @@
 #include "distillation.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <sstream>
 #include <dlib/data_io/language_model_data.h>
@@ -473,6 +475,101 @@ namespace training
             {"Englische", "Franz\xC3\xB6sische", "Deutsche", "Spanische", "Italienische"},
             {"ingl\xC3\xA9s", "franc\xC3\xA9s", "alem\xC3\xA1n", "espa\xC3\xB1ol", "italiano"},
             {"inglese", "francese", "tedesco", "spagnolo", "italiano"},
+        };
+
+        // The tasks of the synthetic data on a passage (D18), as a dialogue asks them in each language.
+        const char* const paraphrase_task[language_count] = {
+            "Rephrase the following text in other words, keeping its meaning.",
+            "Reformule le texte suivant avec d'autres mots, sans en changer le sens.",
+            "Formuliere den folgenden Text mit anderen Worten um, ohne seinen Sinn zu ver\xC3\xA4ndern.",
+            "Reformula el siguiente texto con otras palabras, sin cambiar su sentido.",
+            "Riformula il seguente testo con altre parole, senza cambiarne il senso.",
+        };
+        const char* const continuation_task[language_count] = {
+            "Continue the following text in the same language and style, without repeating its beginning.",
+            "Poursuis le texte suivant dans la m\xC3\xAAme langue et le m\xC3\xAAme style, sans en "
+            "r\xC3\xA9p\xC3\xA9ter le d\xC3\xA9" "but.",
+            "Setze den folgenden Text in derselben Sprache und im selben Stil fort, ohne seinen Anfang zu "
+            "wiederholen.",
+            "Contin\xC3\xBA" "a el siguiente texto en el mismo idioma y el mismo estilo, sin repetir su comienzo.",
+            "Prosegui il seguente testo nella stessa lingua e nello stesso stile, senza ripeterne l'inizio.",
+        };
+        const char* const expansion_task[language_count] = {
+            "Write a paragraph of prose from the following notes, without their layout.",
+            "R\xC3\xA9" "dige un paragraphe en prose \xC3\xA0 partir des notes suivantes, sans en reprendre la mise en "
+            "forme.",
+            "Schreibe aus den folgenden Notizen einen Absatz in Prosa, ohne ihre Gliederung zu \xC3\xBC" "bernehmen.",
+            "Redacta un p\xC3\xA1rrafo en prosa a partir de las siguientes notas, sin conservar su formato.",
+            "Scrivi un paragrafo in prosa a partire dai seguenti appunti, senza riprenderne l'impaginazione.",
+        };
+        // The instructions on a passage: extracting, classifying, rewriting in plain words, listing, comparing.
+        const size_t instruction_count = 5;
+        const char* const instruction_tasks[instruction_count][language_count] = {
+            {
+                "Extract the important facts, figures and names from the following text.",
+                "Extrais les faits, les chiffres et les noms importants du texte suivant.",
+                "Entnimm dem folgenden Text die wichtigen Fakten, Zahlen und Namen.",
+                "Extrae los hechos, las cifras y los nombres importantes del siguiente texto.",
+                "Estrai i fatti, le cifre e i nomi importanti dal seguente testo.",
+            },
+            {
+                "Say which field and which kind of document the following text belongs to, and explain why in one "
+                "sentence.",
+                "Indique le domaine et le type de document dont rel\xC3\xA8ve le texte suivant, et explique pourquoi "
+                "en une phrase.",
+                "Gib an, zu welchem Fachgebiet und zu welcher Art von Dokument der folgende Text geh\xC3\xB6rt, und "
+                "begr\xC3\xBCnde es in einem Satz.",
+                "Indica a qu\xC3\xA9 campo y a qu\xC3\xA9 tipo de documento pertenece el siguiente texto, y explica "
+                "por qu\xC3\xA9 en una frase.",
+                "Indica a quale ambito e a quale tipo di documento appartiene il seguente testo, e spiega "
+                "perch\xC3\xA9 in una frase.",
+            },
+            {
+                "Rewrite the following text in plain words for a reader in a hurry.",
+                "R\xC3\xA9\xC3\xA9" "cris le texte suivant en langage clair, pour un lecteur press\xC3\xA9.",
+                "Schreibe den folgenden Text in einfachen Worten f\xC3\xBCr eilige Leser um.",
+                "Reescribe el siguiente texto con palabras sencillas, para un lector con prisa.",
+                "Riscrivi il seguente testo con parole semplici, per un lettore che ha fretta.",
+            },
+            {
+                "Make a list of the points or steps that the following text presents.",
+                "Dresse la liste des points ou des \xC3\xA9tapes que pr\xC3\xA9sente le texte suivant.",
+                "Erstelle eine Liste der Punkte oder Schritte, die der folgende Text darlegt.",
+                "Haz una lista de los puntos o los pasos que presenta el siguiente texto.",
+                "Fai un elenco dei punti o dei passaggi che il seguente testo presenta.",
+            },
+            {
+                "Compare two ideas, elements or points of view that the following text presents.",
+                "Compare deux id\xC3\xA9" "es, \xC3\xA9l\xC3\xA9ments ou points de vue que pr\xC3\xA9sente le texte "
+                "suivant.",
+                "Vergleiche zwei Gedanken, Elemente oder Sichtweisen, die der folgende Text darlegt.",
+                "Compara dos ideas, elementos o puntos de vista que presenta el siguiente texto.",
+                "Confronta due idee, elementi o punti di vista che il seguente testo presenta.",
+            },
+        };
+
+        // The requests of a conversation on a passage: its first question, then the question that follows up.
+        const char* const conversation_writer[2] = {
+            "Read the text below. Write one question that a person could ask an assistant about this text. Write the "
+            "question in ",
+            ", as the person would type it, without quoting the text. Reply with the question only.\n\n",
+        };
+        const char* const follow_up_writer[2] = {
+            "Here are a text, a question a person asked about it and the answer of an assistant. Write the next "
+            "question the person could ask to go further, in ",
+            ", as the person would type it. Reply with the question only.\n\n",
+        };
+
+        /*
+            The request that has a teacher judge answers (D18): the request, then each answer behind its letter; it
+            replies with the letter of the best one, and with that of the worst one after it when asked.
+        */
+        const char* const judge_writer[3] = {
+            "Here are a request and several answers to it, each behind its letter. Choose the answer that serves the "
+            "request best: accurate, faithful to the text the request gives, complete and clearly written.\n\n"
+            "Request:\n",
+            "Reply with the letter of the best answer only.",
+            "Reply with two letters only: the letter of the best answer, then the letter of the worst one.",
         };
 
         // The request that has a teacher write what a person asks of an assistant with tools, about a passage.
@@ -1526,6 +1623,230 @@ namespace training
             return std::string();
         }
 
+        // The words of four letters or more of a text, as copy_words() reads them.
+        std::vector<std::string> long_words(const std::string& text)
+        {
+            std::vector<std::string> out;
+            for (std::string& w : copy_words(text))
+            {
+                size_t letters = 0;
+                for (char c : w)
+                    letters += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+                if (letters >= 4)
+                    out.push_back(std::move(w));
+            }
+            return out;
+        }
+
+        /*
+            The share of the distinct words of four letters or more of text that source holds (D18); 1 for a text of
+            fewer than twelve such words, of which the share tells nothing.
+        */
+        double grounding(const std::string& text, const std::string& source)
+        {
+            const std::vector<std::string> words = long_words(text);
+            const std::set<std::string> own(words.begin(), words.end());
+            if (own.size() < 12)
+                return 1;
+            const std::vector<std::string> from = long_words(source);
+            const std::set<std::string> held(from.begin(), from.end());
+            size_t found = 0;
+            for (const std::string& w : own)
+                found += held.count(w);
+            return static_cast<double>(found) / static_cast<double>(own.size());
+        }
+
+        // The share of the distinct words of four letters or more of notes that text holds (D18), 1 for notes without
+        // such a word.
+        double notes_kept(const std::string& notes, const std::string& text)
+        {
+            const std::vector<std::string> words = long_words(notes);
+            const std::set<std::string> own(words.begin(), words.end());
+            if (own.empty())
+                return 1;
+            const std::vector<std::string> in = long_words(text);
+            const std::set<std::string> held(in.begin(), in.end());
+            size_t found = 0;
+            for (const std::string& w : own)
+                found += held.count(w);
+            return static_cast<double>(found) / static_cast<double>(own.size());
+        }
+
+        /*
+            The numbers of a text as runs of three digits or more (D18), a separator of thousands between a digit and
+            three more removed, so that 1 000, 1,000, 1.000 and 1000 read alike: a space, a dot, a comma, an
+            apostrophe, a no-break space or a thin space.
+        */
+        std::set<std::string> number_runs(const std::string& text)
+        {
+            std::set<std::string> out;
+            std::string run;
+            const auto digit = [&](size_t i) { return i < text.size() && text[i] >= '0' && text[i] <= '9'; };
+            for (size_t i = 0; i <= text.size();)
+            {
+                if (digit(i))
+                {
+                    run += text[i++];
+                    continue;
+                }
+                size_t width = 0;
+                if (i < text.size() && (text[i] == ' ' || text[i] == '.' || text[i] == ',' || text[i] == '\''))
+                    width = 1;
+                else if (text.compare(i, 2, "\xC2\xA0") == 0)
+                    width = 2;
+                else if (text.compare(i, 3, "\xE2\x80\xAF") == 0 || text.compare(i, 3, "\xE2\x80\x89") == 0)
+                    width = 3;
+                const size_t after = i + width;
+                if (width > 0 && !run.empty() && digit(after) && digit(after + 1) && digit(after + 2) &&
+                        !digit(after + 3))
+                {
+                    i = after;
+                    continue;
+                }
+                if (run.size() >= 3)
+                    out.insert(run);
+                run.clear();
+                i += width > 0 ? width : 1;
+            }
+            return out;
+        }
+
+        // Whether text keeps every number of three digits or more of source (number_runs()).
+        bool numbers_kept(const std::string& source, const std::string& text)
+        {
+            const std::set<std::string> held = number_runs(text);
+            for (const std::string& n : number_runs(source))
+                if (!held.count(n))
+                    return false;
+            return true;
+        }
+
+        /*
+            The notes of a passage (D18): its longest run of items of a list (behind a dash, a star, a plus, a
+            bullet, an en dash, a middle dot or a number and a dot or a parenthesis) or of rows of a table (holding a
+            tab or a vertical bar), two at least, each of 160 bytes at most, which a short line without the end of a
+            sentence may head as a title; eight lines at most and 40 bytes at least, empty for a passage without them.
+        */
+        std::string notes_of(const std::string& passage)
+        {
+            std::vector<std::string> lines;
+            std::istringstream in(passage);
+            std::string line;
+            while (std::getline(in, line))
+                lines.push_back(trimmed(line));
+            const auto item = [](const std::string& l) {
+                if (l.size() < 2 || l.size() > 160)
+                    return false;
+                if (l.find('\t') != std::string::npos || l.find('|') != std::string::npos)
+                    return true;
+                if ((l[0] == '-' || l[0] == '*' || l[0] == '+') && l[1] == ' ')
+                    return true;
+                for (const char* bullet : {"\xE2\x80\xA2", "\xE2\x80\x93", "\xC2\xB7"})
+                    if (l.compare(0, std::string(bullet).size(), bullet) == 0)
+                        return true;
+                size_t k = 0;
+                while (k < l.size() && k < 3 && l[k] >= '0' && l[k] <= '9')
+                    ++k;
+                return k > 0 && k + 1 < l.size() && (l[k] == '.' || l[k] == ')') && l[k + 1] == ' ';
+            };
+            const auto title = [](const std::string& l) {
+                if (l.empty() || l.size() > 60)
+                    return false;
+                const char last = l.back();
+                return last != '.' && last != '!' && last != '?' && last != ':' && last != ';' && last != ',';
+            };
+            size_t best_from = 0, best_size = 0;
+            for (size_t k = 0; k < lines.size(); ++k)
+            {
+                if (!item(lines[k]))
+                    continue;
+                size_t end = k;
+                while (end < lines.size() && item(lines[end]))
+                    ++end;
+                const size_t from = k > 0 && title(lines[k - 1]) && !item(lines[k - 1]) ? k - 1 : k;
+                if (end - k >= 2 && end - from > best_size)
+                {
+                    best_from = from;
+                    best_size = end - from;
+                }
+                k = end;
+            }
+            std::string notes;
+            for (size_t k = best_from; k < best_from + std::min<size_t>(best_size, 8); ++k)
+            {
+                if (!notes.empty())
+                    notes += '\n';
+                notes += lines[k];
+            }
+            for (std::string& l : lines)
+                wipe_text(l);
+            wipe_text(line);
+            if (notes.size() < 40)
+            {
+                wipe_text(notes);
+                return std::string();
+            }
+            return notes;
+        }
+
+        /*
+            The beginning of a passage and the rest of it (D18): cut at the first end of a sentence or of a line from
+            the fourth of the passage, or 60 bytes, to its half, the beginning of 60 bytes and the rest of 100 at
+            least; false for a passage without such a cut.
+        */
+        bool continuation_split(const std::string& passage, std::string& head, std::string& rest)
+        {
+            const size_t low = std::max<size_t>(60, passage.size() / 4), high = passage.size() / 2;
+            for (size_t i = low; i < high; ++i)
+            {
+                const char c = passage[i];
+                size_t cut = std::string::npos, next = 0;
+                if (c == '\n')
+                {
+                    cut = i;
+                    next = i + 1;
+                }
+                else if ((c == '.' || c == '!' || c == '?') && i + 1 < passage.size() &&
+                         (passage[i + 1] == ' ' || passage[i + 1] == '\n'))
+                {
+                    cut = i + 1;
+                    next = i + 1;
+                }
+                if (cut == std::string::npos)
+                    continue;
+                head = trimmed(passage.substr(0, cut));
+                rest = trimmed(passage.substr(next));
+                if (head.size() >= 60 && rest.size() >= 100)
+                    return true;
+                wipe_text(head);
+                wipe_text(rest);
+            }
+            return false;
+        }
+
+        /*
+            The answers a judge chose (D18), in the order of its reply: each letter among the first count capitals that
+            stands as a word, given once; nothing for a reply of more than 40 bytes, which is no choice of letters.
+        */
+        std::vector<size_t> judged(const std::string& reply, size_t count)
+        {
+            std::vector<size_t> out;
+            if (reply.size() > 40)
+                return out;
+            for (size_t i = 0; i < reply.size(); ++i)
+            {
+                const char c = reply[i];
+                if (c < 'A' || c >= static_cast<char>('A' + count))
+                    continue;
+                const bool before = i == 0 || !std::isalnum(static_cast<unsigned char>(reply[i - 1]));
+                const bool after = i + 1 >= reply.size() || !std::isalnum(static_cast<unsigned char>(reply[i + 1]));
+                const size_t k = static_cast<size_t>(c - 'A');
+                if (before && after && std::find(out.begin(), out.end(), k) == out.end())
+                    out.push_back(k);
+            }
+            return out;
+        }
+
         // The question a teacher wrote: its first line, without a label or quotation marks around it.
         std::string written_question(const std::string& text)
         {
@@ -1567,6 +1888,11 @@ namespace training
     const std::vector<std::string>& distillation_tasks()
     {
         return dialogue_tasks();
+    }
+
+    const std::vector<std::string>& distillation_text_tasks()
+    {
+        return text_tasks();
     }
 
     const std::vector<tool_description>& tool_list()
@@ -1711,7 +2037,7 @@ namespace training
     distillation_settings distillation_settings::from_json(const json& value)
     {
         distillation_settings s;
-        strict_object o(value, "distillation", 8);
+        strict_object o(value, "distillation", 12);
         s.dialogues = o.integer("dialogues", 1, 200000, s.dialogues);
         if (o.has("languages"))
         {
@@ -1722,9 +2048,12 @@ namespace training
         s.max_answer_tokens = o.integer("max_answer_tokens", 32, 4096, s.max_answer_tokens);
         s.passage_chars = o.integer("passage_chars", 200, 8000, s.passage_chars);
         s.temperature = o.number("temperature", 0, 2, s.temperature);
+        s.texts = o.boolean("texts", false);
+        if (s.texts)
+            s.tasks = {"paraphrase"};
         if (o.has("tasks"))
         {
-            s.tasks = o.choices("tasks", distillation_tasks());
+            s.tasks = o.choices("tasks", s.texts ? distillation_text_tasks() : distillation_tasks());
             if (s.tasks.empty())
                 throw schema_error("distillation.tasks: one task at least is expected");
         }
@@ -1732,7 +2061,17 @@ namespace training
         if (s.tasks.size() == 1 && s.tasks[0] == "translation" && s.languages.size() < 2)
             throw schema_error("distillation.tasks: a translation alone needs two languages");
         s.documents = o.boolean("documents", false);
+        s.samples = o.integer("samples", 1, 4, s.samples);
+        s.preferences = o.boolean("preferences", false);
+        if (o.has("share"))
+            s.share = o.number("share", 0.05, 0.5);
         o.done();
+        // The texts of a foundation stand on passages of documents (D18).
+        if (s.texts && !s.documents)
+            throw schema_error("distillation.texts: the texts of a foundation are written on documents");
+        if (s.preferences && (s.samples < 2 || s.texts))
+            throw schema_error("distillation.preferences: the pairs of preference come from two answers at least to a "
+                "question of a dialogue");
         return s;
     }
 
@@ -1753,6 +2092,15 @@ namespace training
         j["tasks"] = t;
         if (documents)
             j["documents"] = true;
+        if (samples > 1)
+            j["samples"] = samples;
+        if (preferences)
+            j["preferences"] = true;
+        if (texts)
+        {
+            j["texts"] = true;
+            j["share"] = share;
+        }
         return j;
     }
 
@@ -1765,6 +2113,11 @@ namespace training
         for (const auto& kv : rejected)
             r[kv.first] = kv.second;
         j["rejected"] = r;
+        json by_task = json::object();
+        for (const auto& kv : tasks)
+            by_task[kv.first] = kv.second;
+        j["tasks"] = by_task;
+        j["preferences"] = preferences;
         if (!error.empty())
             j["error"] = error;
         return j;
@@ -1798,8 +2151,9 @@ namespace training
 // ----------------------------------------------------------------------------------------
 
     distillation_plan::distillation_plan(const distillation_settings& settings,
-        const std::vector<std::string>& documents, const std::vector<std::string>& forbidden, unsigned long seed)
-        : settings_(settings), forbidden_(forbidden), random_(seed)
+        const std::vector<std::string>& documents, const std::vector<std::string>& forbidden, unsigned long seed,
+        const std::set<std::string>& known)
+        : settings_(settings), forbidden_(forbidden), random_(seed), seen_(known)
     {
         // The passages: lines of a document gathered up to the size of a passage, a line too long cut at a space;
         // kept in a language of the settings, of 120 characters at least, 20 000 passages at most.
@@ -1884,17 +2238,38 @@ namespace training
     }
 
     void distillation_plan::generate(long long count, const teacher_function& ask, const std::function<bool()>& stop,
-        const std::function<void(const std::string&)>& emit, distillation_counts& counts)
+        const std::function<void(const std::string&)>& emit, distillation_counts& counts,
+        const std::function<void(const std::string&)>& preference)
     {
-        const std::vector<std::string>& languages = settings_.languages;
-        if (languages.empty() || count <= 0)
+        if (settings_.languages.empty() || count <= 0)
+            return;
+        // A foundation writes texts on passages alone (D18): the languages that hold passages take turns.
+        std::vector<std::string> languages;
+        for (const std::string& language : settings_.languages)
+            if (!settings_.texts || by_language_.count(language))
+                languages.push_back(language);
+        if (languages.empty())
             return;
         std::uniform_real_distribution<double> uniform(0, 1);
         long long made = 0, attempts = 0;
-        // The instructions of the Cygnus models, and the length of an answer within the bound of the settings: two
-        // words for five tokens, since a word of French, German, Spanish or Italian takes up to two tokens or more.
-        const std::string instructions = cygnus_instructions() + "\n\nKeep each answer under about " +
-            std::to_string(std::max<long long>(10, settings_.max_answer_tokens * 2 / 5)) + " words.";
+        /*
+            The instructions of the Cygnus models, and the length of an answer within its bound: two words for five
+            tokens, since a word of French, German, Spanish or Italian takes up to two tokens or more. The texts of a
+            foundation, and the translations a paraphrase goes through, are written without the instructions of the
+            models: plain texts, without anything around them (D18).
+        */
+        const auto bounded = [](const std::string& head, long long tokens) {
+            return head + (head.empty() ? "" : "\n\n") + "Keep each answer under about " +
+                std::to_string(std::max<long long>(10, tokens * 2 / 5)) + " words.";
+        };
+        const long long answer_tokens = settings_.max_answer_tokens;
+        // A text of a foundation takes the length of its passage when its bound is shorter (D18).
+        const long long text_tokens = std::max<long long>(answer_tokens, settings_.passage_chars / 2);
+        const long long half_tokens = std::max<long long>(32, answer_tokens / 2);
+        const std::string instructions = bounded(cygnus_instructions(), answer_tokens);
+        const std::string half_instructions = bounded(cygnus_instructions(), half_tokens);
+        const std::string plain_instructions = bounded("Write plain text only, without a title, a comment or a note "
+            "around it.", text_tokens);
         const auto put = [&](const std::string& instructions, const std::string& question, long long max_tokens,
                              double temperature, teacher_answer& a) {
             ++counts.questions;
@@ -1903,11 +2278,16 @@ namespace training
                 counts.error = a.error.empty() ? std::string("the teacher gave no answer") : a.error;
             return a.ok;
         };
-        // The tasks on passages: those of the settings, a translation only between two languages of the settings.
+        /*
+            The tasks on passages: those of the settings, a translation only between two languages of the settings,
+            its target among them all, which need no passage of their own.
+        */
         std::vector<std::string> kinds;
         for (const std::string& task : settings_.tasks)
-            if (task != "translation" || languages.size() >= 2)
+            if (task != "translation" || settings_.languages.size() >= 2)
                 kinds.push_back(task);
+        if (settings_.texts && kinds.empty())
+            return;
         // The tools of the task tool_calls, as the question of a dialogue gives them and as a teacher reads them.
         std::string tools;
         for (const tool_description& t : tool_list())
@@ -1928,26 +2308,37 @@ namespace training
             const auto own_passages = by_language_.find(language);
             const std::vector<size_t>* mine = own_passages == by_language_.end() ? nullptr : &own_passages->second;
             const double u = uniform(random_);
-            std::string question, answer, document;
-            // The question, the answer and the dialogue of a turn, which may copy a passage, are wiped once it ends.
+            /*
+                The texts of a turn, which may copy a passage, are wiped once it ends: the question and the answer of
+                the dialogue, the beginning and the rest of a continuation, the notes of an expansion, the answers a
+                judge weighed and the one it set aside.
+            */
+            std::string question, answer, document, head, rest, notes, set_aside, first_answer, second_question,
+                exchange;
+            std::vector<std::string> passed;
             struct turn_texts
             {
-                std::string& question;
-                std::string& answer;
-                std::string& document;
+                std::vector<std::string*> texts;
+                std::vector<std::string>& passed;
                 ~turn_texts()
                 {
-                    wipe_text(question);
-                    wipe_text(answer);
-                    wipe_text(document);
+                    for (std::string* t : texts)
+                        wipe_text(*t);
+                    for (std::string& t : passed)
+                        wipe_text(t);
                 }
-            } wipe{question, answer, document};
+            } wipe{{&question, &answer, &document, &head, &rest, &notes, &set_aside, &first_answer,
+                &second_question, &exchange}, passed};
             bool identity = false;
             // A question on a passage: its task, the passage, and the language its answer is written in.
             std::string task, answer_language = language;
             const std::string* source = nullptr;
             long origin = -1;
-            if (u < 0.08)
+            const bool on_passage = mine && !mine->empty() && !kinds.empty() &&
+                (settings_.texts || (u >= 0.08 && u < 0.55));
+            if (!on_passage && settings_.texts)
+                continue;
+            if (!on_passage && u < 0.08)
             {
                 // A question of identity or of principles, which the teacher answers in its own words.
                 std::vector<const canonical_text*> own;
@@ -1957,13 +2348,26 @@ namespace training
                 const canonical_text& t = *own[static_cast<size_t>(random_() % own.size())];
                 question = t.text[li][0];
                 identity = std::string(t.kind) == "identity";
+                task = "identity";
             }
-            else if (mine && !mine->empty() && !kinds.empty() && u < 0.55)
+            else if (on_passage)
             {
                 const passage& p = passages_[(*mine)[static_cast<size_t>(random_() % mine->size())]];
                 source = &p.text;
                 origin = static_cast<long>(p.origin);
-                task = kinds[static_cast<size_t>(random_() % kinds.size())];
+                // The tasks that apply to the passage: an expansion needs notes, a continuation a beginning and a rest.
+                notes = notes_of(p.text);
+                const bool cut = continuation_split(p.text, head, rest);
+                std::vector<std::string> open;
+                for (const std::string& k : kinds)
+                    if ((k != "expansion" || !notes.empty()) && (k != "continuation" || cut))
+                        open.push_back(k);
+                if (open.empty())
+                {
+                    ++counts.rejected["passage"];
+                    continue;
+                }
+                task = open[static_cast<size_t>(random_() % open.size())];
                 if (task == "summary" || task == "explanation" || task == "questions")
                 {
                     const size_t k = task == "summary" ? static_cast<size_t>(random_() % 2) : task == "explanation" ?
@@ -1973,7 +2377,7 @@ namespace training
                 else if (task == "translation")
                 {
                     std::vector<std::string> others;
-                    for (const std::string& l : languages)
+                    for (const std::string& l : settings_.languages)
                         if (l != language)
                             others.push_back(l);
                     answer_language = others[static_cast<size_t>(random_() % others.size())];
@@ -1981,12 +2385,26 @@ namespace training
                         target_names[li][language_index(answer_language)] + translation_task[li][1] + "\n\n" +
                         p.text;
                 }
+                else if (task == "paraphrase")
+                    question = std::string(paraphrase_task[li]) + "\n\n" + p.text;
+                else if (task == "continuation")
+                    question = std::string(continuation_task[li]) + "\n\n" + head;
+                else if (task == "expansion")
+                    question = std::string(expansion_task[li]) + "\n\n" + notes;
+                else if (task == "instructions")
+                    question = std::string(instruction_tasks[static_cast<size_t>(random_() % instruction_count)][li]) +
+                        "\n\n" + p.text;
                 else
                 {
-                    // A request a person makes about the passage, which a tool serves: the question of the dialogue,
-                    // after the tools, which the dialogue carries without the passage.
-                    std::string request = std::string(tool_request_writer[0]) + tools + tool_request_writer[1] +
-                        language_names[li] + tool_request_writer[2] + p.text;
+                    /*
+                        A request a person makes about the passage, which a tool serves, or the first question of a
+                        conversation on it: the question of the dialogue, after the tools, which the dialogue carries
+                        without the passage, or before the passage, which the first turn of a conversation carries.
+                    */
+                    const bool tool = task == "tool_calls";
+                    std::string request = tool ? std::string(tool_request_writer[0]) + tools + tool_request_writer[1] +
+                        language_names[li] + tool_request_writer[2] + p.text : std::string(conversation_writer[0]) +
+                        language_names[li] + conversation_writer[1] + p.text;
                     teacher_answer a;
                     const bool asked = put(std::string(), request, 200, std::min(1.2, settings_.temperature + 0.2), a);
                     wipe_text(request);
@@ -2003,7 +2421,9 @@ namespace training
                         ++counts.rejected["question_" + why];
                         continue;
                     }
-                    question = "Tools:\n" + tools + "\n" + written;
+                    question = tool ? "Tools:\n" + tools + "\n" + written : written + "\n\n" + p.text;
+                    if (!tool)
+                        second_question = written;
                     wipe_text(written);
                 }
             }
@@ -2022,6 +2442,7 @@ namespace training
                     ++counts.rejected["question_" + why];
                     continue;
                 }
+                task = "topic";
             }
             if (question.size() > 12000)
             {
@@ -2041,58 +2462,278 @@ namespace training
                     continue;
                 }
             }
-            teacher_answer a;
             const bool tool = task == "tool_calls";
-            if (!put(tool ? tool_instructions : instructions, question, tool ? 300 : settings_.max_answer_tokens,
-                    tool ? std::min(0.7, settings_.temperature) : settings_.temperature, a))
-                return;
-            answer = clean_answer(a.text);
-            wipe_text(a.text);
-            // An empty answer is all reasoning, or cut by its length before it began.
-            std::string why = answer.empty() ? std::string(a.finish == "length" ? "truncated" : "reasoning") :
-                tool ? std::string() : check_answer(answer, a.finish, answer_language, forbidden_);
-            if (why.empty() && tool)
+            const bool plain = settings_.texts;
+            /*
+                Why an answer to the question of the turn is refused, "" when it passes: the checks of an answer, then
+                for an answer on a passage its copies, its share of the passage and its numbers (D18).
+            */
+            const auto refusal = [&](const std::string& text, const std::string& finish,
+                                     const std::string& in_language, double grounded) -> std::string {
+                if (text.empty())
+                    return finish == "length" ? "truncated" : "reasoning";
+                std::string why = check_answer(text, finish, in_language, forbidden_);
+                if (why.empty() && source && copies_passage(text, *source))
+                    why = "copy";
+                if (why.empty() && source && grounded > 0 && grounding(text, *source) < grounded)
+                    why = "grounding";
+                if (why.empty() && source && (task == "translation" || task == "paraphrase") &&
+                        !numbers_kept(*source, text))
+                    why = "numbers";
+                if (why.empty() && task == "expansion" && notes_kept(notes, text) < 0.5)
+                    why = "grounding";
+                return why;
+            };
+            const double grounded = !source ? 0 : task == "summary" || task == "questions" || task == "paraphrase" ?
+                0.25 : task == "instructions" ? 0.2 : task == "explanation" || task == "conversation" ? 1.0 / 7 :
+                task == "continuation" ? 0.1 : 0;
+            if (task == "conversation")
             {
-                // The call of a tool of the list, with each of its arguments and nothing else, whose arguments pass
-                // the checks of an answer on their words: written again as the component writes it, between the
-                // marks of a call.
-                const json call = tool_call(answer);
-                if (!call.is_object())
-                    why = "tool";
-                else
+                /*
+                    A conversation (D18): the first answer on the passage, the question that follows up, written by the
+                    teacher from the passage and the first exchange, and its answer; each answer within half the bound
+                    of an answer, so that the conversation fits where one answer does.
+                */
+                teacher_answer a;
+                if (!put(half_instructions, question, half_tokens, settings_.temperature, a))
+                    return;
+                first_answer = clean_answer(a.text);
+                wipe_text(a.text);
+                std::string why = refusal(first_answer, a.finish, language, grounded);
+                if (!why.empty())
                 {
-                    why = tool_arguments_refused(call, language, forbidden_);
-                    std::string written = "<tool_call>" + call.dump() + "</tool_call>";
-                    wipe_text(answer);
-                    answer = std::move(written);
+                    ++counts.rejected[why];
+                    continue;
                 }
+                exchange = "Text:\n" + *source + "\n\nQuestion: " + second_question + "\n\nAnswer: " + first_answer;
+                std::string request = std::string(follow_up_writer[0]) + language_names[li] + follow_up_writer[1] +
+                    exchange;
+                const bool asked = put(std::string(), request, 200, std::min(1.2, settings_.temperature + 0.2), a);
+                wipe_text(request);
+                if (!asked)
+                    return;
+                wipe_text(second_question);
+                second_question = written_question(clean_answer(a.text));
+                wipe_text(a.text);
+                why = check_answer(second_question, a.finish, language, forbidden_, true);
+                if (why.empty() && copies_passage(second_question, *source))
+                    why = "copy";
+                if (!why.empty())
+                {
+                    ++counts.rejected["question_" + why];
+                    continue;
+                }
+                request = exchange + "\n\nFollow-up question: " + second_question + "\n\nAnswer the follow-up question "
+                    "in " + language_names[li] + ".";
+                const bool answered = put(half_instructions, request, half_tokens, settings_.temperature, a);
+                wipe_text(request);
+                if (!answered)
+                    return;
+                answer = clean_answer(a.text);
+                wipe_text(a.text);
+                why = refusal(answer, a.finish, language, grounded);
+                if (!why.empty())
+                {
+                    ++counts.rejected[why];
+                    continue;
+                }
+                document = encode_dialogue({{"question", question}, {"answer", first_answer},
+                    {"question", second_question}, {"answer", answer}});
             }
-            // An example that holds more than twelve words in a row of its passage teaches the passage itself.
-            if (why.empty() && source && copies_passage(answer, *source))
-                why = "copy";
-            if (why.empty() && identity)
+            else
             {
-                const std::string lowered = lower_text(answer);
-                if (lowered.find("cygnus") == std::string::npos || lowered.find("cydral") == std::string::npos)
-                    why = "identity";
+                /*
+                    The answers of the question, settings.samples of them, each checked: a paraphrase is the passage
+                    translated into a pivot language, English or French for a passage in English, and back.
+                */
+                const long long samples = std::max<long long>(1, settings_.samples);
+                for (long long k = 0; k < samples; ++k)
+                {
+                    teacher_answer a;
+                    std::string text, why;
+                    if (task == "paraphrase")
+                    {
+                        const size_t pivot = language_index(language == "en" ? "fr" : "en");
+                        std::string request = std::string(translation_task[li][0]) + target_names[li][pivot] +
+                            translation_task[li][1] + "\n\n" + *source;
+                        const bool asked = put(plain_instructions, request, text_tokens, settings_.temperature, a);
+                        wipe_text(request);
+                        if (!asked)
+                            return;
+                        std::string pivoted = clean_answer(a.text);
+                        wipe_text(a.text);
+                        why = pivoted.empty() ? std::string(a.finish == "length" ? "truncated" : "reasoning") :
+                            check_answer(pivoted, a.finish, distillation_languages()[pivot], forbidden_);
+                        if (why.empty())
+                        {
+                            request = std::string(translation_task[pivot][0]) + target_names[pivot][li] +
+                                translation_task[pivot][1] + "\n\n" + pivoted;
+                            const bool back = put(plain_instructions, request, text_tokens, settings_.temperature, a);
+                            wipe_text(request);
+                            if (!back)
+                            {
+                                wipe_text(pivoted);
+                                return;
+                            }
+                            text = clean_answer(a.text);
+                            wipe_text(a.text);
+                            why = refusal(text, a.finish, language, grounded);
+                        }
+                        else
+                            why = "pivot";
+                        wipe_text(pivoted);
+                    }
+                    else
+                    {
+                        const std::string& asked_with = tool ? tool_instructions : plain ? plain_instructions :
+                            instructions;
+                        const long long bound = tool ? 300 : plain ? text_tokens : answer_tokens;
+                        if (!put(asked_with, question, bound, tool ? std::min(0.7, settings_.temperature) :
+                                settings_.temperature, a))
+                            return;
+                        text = clean_answer(a.text);
+                        wipe_text(a.text);
+                        if (tool)
+                        {
+                            /*
+                                The call of a tool of the list, with each of its arguments and nothing else, whose
+                                arguments pass the checks of an answer on their words: written again as the
+                                component writes it, between the marks of a call.
+                            */
+                            const json call = text.empty() ? json() : tool_call(text);
+                            why = text.empty() ? std::string(a.finish == "length" ? "truncated" : "reasoning") :
+                                !call.is_object() ? std::string("tool") : tool_arguments_refused(call, language,
+                                forbidden_);
+                            if (call.is_object())
+                            {
+                                std::string written = "<tool_call>" + call.dump() + "</tool_call>";
+                                wipe_text(text);
+                                text = std::move(written);
+                            }
+                            // An example that holds more than twelve words in a row of its passage teaches the passage.
+                            if (why.empty() && copies_passage(text, *source))
+                                why = "copy";
+                        }
+                        else
+                            why = refusal(text, a.finish, answer_language, grounded);
+                    }
+                    if (why.empty() && identity)
+                    {
+                        const std::string lowered = lower_text(text);
+                        if (lowered.find("cygnus") == std::string::npos || lowered.find("cydral") == std::string::npos)
+                            why = "identity";
+                    }
+                    if (!why.empty())
+                    {
+                        wipe_text(text);
+                        ++counts.rejected[why];
+                        continue;
+                    }
+                    passed.push_back(std::move(text));
+                }
+                if (passed.empty())
+                    continue;
+                /*
+                    The answers a judge reads: the first two, then those that the bytes of two answers at the bound of a
+                    text leave room for, so that its request stays near the length of the question and two answers;
+                    the others leave, wiped.
+                */
+                const size_t room = static_cast<size_t>(8 * text_tokens) + 1024;
+                size_t weighed = 0, judged_count = 0;
+                for (const std::string& t : passed)
+                {
+                    weighed += t.size();
+                    if (judged_count >= 2 && weighed > room)
+                        break;
+                    ++judged_count;
+                }
+                for (size_t k = judged_count; k < passed.size(); ++k)
+                    wipe_text(passed[k]);
+                passed.resize(judged_count);
+                size_t best = 0, worst = passed.size();
+                if (passed.size() >= 2)
+                {
+                    /*
+                        The teacher as a judge (D18): the question, then each answer behind its letter; with two
+                        answers, the one it does not choose is the one set aside, and with more, the one it names
+                        second. The request is written in place, with no copy of an answer left behind.
+                    */
+                    const bool two = settings_.preferences && passed.size() > 2;
+                    size_t length = std::strlen(judge_writer[0]) + question.size() + 2 + std::strlen(judge_writer[2]);
+                    for (const std::string& t : passed)
+                        length += t.size() + 12;
+                    std::string request;
+                    request.reserve(length);
+                    request += judge_writer[0];
+                    request += question;
+                    request += "\n\n";
+                    for (size_t k = 0; k < passed.size(); ++k)
+                    {
+                        request += "Answer ";
+                        request += static_cast<char>('A' + k);
+                        request += ":\n";
+                        request += passed[k];
+                        request += "\n\n";
+                    }
+                    request += judge_writer[two ? 2 : 1];
+                    teacher_answer a;
+                    const bool asked = put(std::string(), request, 200, 0, a);
+                    wipe_text(request);
+                    if (!asked)
+                        return;
+                    const std::vector<size_t> letters = judged(clean_answer(a.text), passed.size());
+                    wipe_text(a.text);
+                    if (letters.empty())
+                    {
+                        ++counts.rejected["judge"];
+                        continue;
+                    }
+                    best = letters[0];
+                    worst = passed.size() == 2 ? 1 - best : letters.size() >= 2 ? letters[1] : passed.size();
+                }
+                answer = std::move(passed[best]);
+                if (worst < passed.size())
+                    set_aside = std::move(passed[worst]);
+                /*
+                    The document of the turn: a dialogue, or for a foundation a text (D18), a translation after its
+                    source and a continuation after its beginning, so that each stands as a text of its own.
+                */
+                if (!settings_.texts)
+                    document = encode_dialogue({{"question", question}, {"answer", answer}});
+                else if (task == "translation")
+                    document = *source + "\n\n" + answer;
+                else if (task == "continuation")
+                    document = head + "\n" + answer;
+                else
+                    document = answer;
             }
-            const std::string fingerprint = text_fingerprint(question + "\n" + answer);
-            if (why.empty() && seen_.count(fingerprint))
-                why = "duplicate";
-            if (why.empty())
-                document = encode_dialogue({{"question", question}, {"answer", answer}});
-            if (why.empty() && document.empty())
-                why = "form";
+            const std::string fingerprint = text_fingerprint(document);
+            std::string why = document.empty() ? std::string("form") : seen_.count(fingerprint) ?
+                std::string("duplicate") : std::string();
             if (!why.empty())
             {
                 ++counts.rejected[why];
                 continue;
             }
-            seen_[fingerprint] = true;
+            seen_.insert(fingerprint);
             last_origin_ = origin;
+            last_mark_.task = task;
+            last_mark_.language = answer_language;
             emit(document);
             ++made;
             ++counts.kept;
+            ++counts.tasks[task];
+            // The pair of the answer chosen and of the one set aside, kept apart from what a session learns (D18).
+            if (settings_.preferences && preference && !set_aside.empty())
+            {
+                std::string pair = encode_preference(question, answer, set_aside);
+                if (!pair.empty())
+                {
+                    preference(pair);
+                    ++counts.preferences;
+                }
+                wipe_text(pair);
+            }
         }
     }
 
@@ -2108,46 +2749,60 @@ namespace training
         const char* const store_magic = "ATD1";
         // A batch whose dialogues were written on documents of a student (D30): the keys of those documents first.
         const char* const sourced_magic = "ATD2";
+        // A batch that keeps the task and the language of each dialogue (D18), with the keys of its documents, if any.
+        const char* const marked_magic = "ATD3";
+        // A batch of pairs of preference (D18), in the form of marked_magic, which a store of dialogues never opens.
+        const char* const pairs_magic = "ATP1";
+
+        // Whether a task or a language of a mark may stand in a batch: 1 to 16 small letters, digits or underscores.
+        bool mark_token(const std::string& token)
+        {
+            return !token.empty() && token.size() <= 16 &&
+                token.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos;
+        }
 
         /*
             A batch: the count of its dialogues, then each one behind its size, as decimal lines. A batch written on
             documents of a student holds first the count of their keys and each key on a line, then puts before the
-            size of each dialogue the rank of the key of its document, -1 for a dialogue on none. The whole batch is
-            reserved at once, so that no copy of a dialogue is left behind by a growing buffer.
+            size of each dialogue the rank of the key of its document, -1 for a dialogue on none. A batch with marks
+            (D18), and a batch of pairs, always holds the count of the keys, which may be 0, and puts the task and the
+            language of each dialogue between the rank and the size, "-" for none. The whole batch is reserved at
+            once, so that no copy of a dialogue is left behind by a growing buffer.
         */
         std::string pack(const std::vector<std::string>& dialogues,
-            const std::vector<std::string>& sources = std::vector<std::string>())
+            const std::vector<std::string>& sources = std::vector<std::string>(),
+            const std::vector<example_mark>& marks = std::vector<example_mark>(), bool pairs = false)
         {
             bool sourced = false;
             for (const std::string& key : sources)
                 sourced = sourced || !key.empty();
+            const bool marked = pairs || !marks.empty();
             std::vector<std::string> keys;
-            std::vector<long long> ranks;
+            std::vector<long long> ranks(dialogues.size(), -1);
             if (sourced)
             {
                 std::map<std::string, long long> rank_of;
-                for (const std::string& key : sources)
+                for (size_t i = 0; i < sources.size(); ++i)
                 {
+                    const std::string& key = sources[i];
                     if (key.empty())
-                    {
-                        ranks.push_back(-1);
                         continue;
-                    }
                     const auto it = rank_of.emplace(key, static_cast<long long>(keys.size()));
                     if (it.second)
                         keys.push_back(key);
-                    ranks.push_back(it.first->second);
+                    ranks[i] = it.first->second;
                 }
             }
             size_t total = 64;
             for (const std::string& key : keys)
                 total += key.size() + 1;
             for (const std::string& d : dialogues)
-                total += d.size() + 48;
+                total += d.size() + 96;
             std::string out;
             out.reserve(total);
-            out += std::string(sourced ? sourced_magic : store_magic) + "\n";
-            if (sourced)
+            out += std::string(pairs ? pairs_magic : marked ? marked_magic : sourced ? sourced_magic : store_magic) +
+                "\n";
+            if (sourced || marked)
             {
                 out += std::to_string(keys.size()) + "\n";
                 for (const std::string& key : keys)
@@ -2156,8 +2811,15 @@ namespace training
             out += std::to_string(dialogues.size()) + "\n";
             for (size_t i = 0; i < dialogues.size(); ++i)
             {
-                if (sourced)
+                if (sourced || marked)
                     out += std::to_string(ranks[i]) + " ";
+                if (marked)
+                {
+                    const example_mark none;
+                    const example_mark& m = i < marks.size() ? marks[i] : none;
+                    out += (m.task.empty() ? std::string("-") : m.task) + " " +
+                        (m.language.empty() ? std::string("-") : m.language) + " ";
+                }
                 out += std::to_string(dialogues[i].size()) + "\n";
                 out += dialogues[i];
             }
@@ -2190,23 +2852,26 @@ namespace training
         /*
             Reads a batch in place, its dialogues copied once each into dialogues; sources, when given, receives for
             each dialogue the key of the document it was written on, empty for none (nothing for a batch written on
-            no document).
+            no document), and marks, when given, the mark of each dialogue (nothing for a batch without marks). A store
+            of pairs reads batches of pairs alone, and a store of dialogues never reads them.
         */
         bool unpack(const std::string& bytes, std::vector<std::string>& dialogues,
-            std::vector<std::string>* sources = nullptr)
+            std::vector<std::string>* sources = nullptr, std::vector<example_mark>* marks = nullptr, bool pairs = false)
         {
             size_t at = 0;
             std::string magic, line;
-            if (!next_line(bytes, at, magic) || (magic != store_magic && magic != sourced_magic) ||
-                    !next_line(bytes, at, line))
+            if (!next_line(bytes, at, magic) || !next_line(bytes, at, line))
                 return false;
-            const bool sourced = magic == sourced_magic;
+            if (pairs ? magic != pairs_magic : magic != store_magic && magic != sourced_magic && magic != marked_magic)
+                return false;
+            const bool marked = magic == marked_magic || magic == pairs_magic;
+            const bool sourced = magic == sourced_magic || marked;
             std::vector<std::string> keys;
             long long n = 0;
             if (sourced)
             {
                 long long count = 0;
-                if (!number_of(line, 1, 100000, count))
+                if (!number_of(line, marked ? 0 : 1, 100000, count))
                     return false;
                 for (long long k = 0; k < count; ++k)
                 {
@@ -2224,6 +2889,7 @@ namespace training
                 if (!next_line(bytes, at, line))
                     return false;
                 long long rank = -1, size = 0;
+                example_mark mark;
                 if (sourced)
                 {
                     const size_t space = line.find(' ');
@@ -2232,12 +2898,31 @@ namespace training
                         return false;
                     line.erase(0, space + 1);
                 }
+                if (marked)
+                {
+                    const size_t first = line.find(' ');
+                    const size_t second = first == std::string::npos ? first : line.find(' ', first + 1);
+                    if (second == std::string::npos)
+                        return false;
+                    mark.task = line.substr(0, first);
+                    mark.language = line.substr(first + 1, second - first - 1);
+                    for (std::string* token : {&mark.task, &mark.language})
+                    {
+                        if (*token == "-")
+                            token->clear();
+                        else if (!mark_token(*token))
+                            return false;
+                    }
+                    line.erase(0, second + 1);
+                }
                 if (!number_of(line, 0, 64LL << 20, size) || static_cast<size_t>(size) > bytes.size() - at)
                     return false;
                 dialogues.push_back(bytes.substr(at, static_cast<size_t>(size)));
                 at += static_cast<size_t>(size);
                 if (sourced && sources)
                     sources->push_back(rank < 0 ? std::string() : keys[static_cast<size_t>(rank)]);
+                if (marked && marks)
+                    marks->push_back(mark);
             }
             return at == bytes.size();
         }
@@ -2292,8 +2977,8 @@ namespace training
     }
 
     dialogue_store::dialogue_store(workspace& ws, journal& j, sealer seal, sealer open, const std::string& area,
-        const std::string& folder)
-        : ws_(ws), j_(j), seal_(std::move(seal)), open_(std::move(open)), area_(area), folder_(folder)
+        const std::string& folder, bool pairs)
+        : ws_(ws), j_(j), seal_(std::move(seal)), open_(std::move(open)), area_(area), folder_(folder), pairs_(pairs)
     {
     }
 
@@ -2311,7 +2996,7 @@ namespace training
     }
 
     void dialogue_store::add(const std::vector<std::string>& dialogues, const std::string& teacher,
-        const std::vector<std::string>& sources)
+        const std::vector<std::string>& sources, const std::vector<example_mark>& marks)
     {
         if (dialogues.empty())
             return;
@@ -2319,6 +3004,12 @@ namespace training
             throw workspace_error("the tag of a teacher is 16 hexadecimal digits");
         if (!sources.empty() && sources.size() != dialogues.size())
             throw std::invalid_argument("dialogue_store::add: one key a dialogue, or none");
+        if (!marks.empty() && marks.size() != dialogues.size())
+            throw std::invalid_argument("dialogue_store::add: one mark a dialogue, or none");
+        for (const example_mark& m : marks)
+            if ((!m.task.empty() && !mark_token(m.task)) || (!m.language.empty() && !mark_token(m.language)))
+                throw std::invalid_argument("dialogue_store::add: a mark holds 16 small letters, digits or "
+                    "underscores at most");
         long long sequence = 0;
         for (const file_entry& e : entries())
         {
@@ -2326,11 +3017,12 @@ namespace training
             if (generated_file(name))
                 sequence = std::max(sequence, named_sequence(name));
         }
-        write_batch(teacher, sequence + 1, dialogues, sources);
+        write_batch(teacher, sequence + 1, dialogues, sources, marks);
     }
 
     void dialogue_store::write_batch(const std::string& teacher, long long sequence,
-        const std::vector<std::string>& dialogues, const std::vector<std::string>& sources)
+        const std::vector<std::string>& dialogues, const std::vector<std::string>& sources,
+        const std::vector<example_mark>& marks)
     {
         char name[96];
         if (teacher.empty())
@@ -2339,7 +3031,7 @@ namespace training
         else
             std::snprintf(name, sizeof(name), "teacher-%s-%06lld-%lld.bin", teacher.c_str(), sequence,
                 static_cast<long long>(dialogues.size()));
-        std::string packed = pack(dialogues, sources);
+        std::string packed = pack(dialogues, sources, marks, pairs_);
         const std::string sealed = seal_(name, packed);
         wipe_text(packed);
         const std::string path = folder_ + "/" + name;
@@ -2382,7 +3074,8 @@ namespace training
             again.
         */
         const auto keys_of = [&](const file_entry& e, std::vector<std::string>* batch,
-                                 std::vector<std::string>* sources) -> const std::set<std::string>* {
+                                 std::vector<std::string>* sources,
+                                 std::vector<example_mark>* marks) -> const std::set<std::string>* {
             const auto known = keys_.find(e.path);
             if (known != keys_.end() && !batch)
                 return &known->second;
@@ -2391,7 +3084,7 @@ namespace training
             std::vector<std::string>& keys = sources ? *sources : read_sources;
             try
             {
-                open_batch(e, dialogues, &keys);
+                open_batch(e, dialogues, &keys, marks);
             }
             catch (const workspace_error&)
             {
@@ -2417,10 +3110,11 @@ namespace training
             const std::string name = file_name(e.path);
             if (!generated_file(name) || !by_path.count(e.path))
                 continue;
-            const std::set<std::string>* keys = keys_of(e, nullptr, nullptr);
+            const std::set<std::string>* keys = keys_of(e, nullptr, nullptr, nullptr);
             if (!keys || all_current(*keys))
                 continue;
             std::vector<std::string> batch, sources, kept, kept_sources;
+            std::vector<example_mark> marks, kept_marks;
             struct wiped
             {
                 std::vector<std::string>& first;
@@ -2433,7 +3127,7 @@ namespace training
                         wipe_text(t);
                 }
             } wipe{batch, kept};
-            if (!keys_of(e, &batch, &sources))
+            if (!keys_of(e, &batch, &sources, &marks))
                 continue;
             // The dialogues the batch loses once it leaves the store: those on a document gone, and those it keeps
             // when they cannot be written again. They count once the batch has left.
@@ -2444,6 +3138,8 @@ namespace training
                 {
                     kept.push_back(std::move(batch[i]));
                     kept_sources.push_back(sources[i]);
+                    if (i < marks.size())
+                        kept_marks.push_back(marks[i]);
                 }
                 else
                     ++lost;
@@ -2466,14 +3162,14 @@ namespace training
                 if (left != by_path.end())
                 {
                     const file_entry leftover = left->second;
-                    const std::set<std::string>* leftover_keys = keys_of(leftover, nullptr, nullptr);
+                    const std::set<std::string>* leftover_keys = keys_of(leftover, nullptr, nullptr, nullptr);
                     written = leftover_keys && all_current(*leftover_keys);
                 }
                 if (!written && (!by_path.count(path) || remove(path)))
                 {
                     try
                     {
-                        write_batch(teacher, named_sequence(name), kept, kept_sources);
+                        write_batch(teacher, named_sequence(name), kept, kept_sources, kept_marks);
                         file_entry made;
                         made.path = path;
                         by_path[path] = made;
@@ -2494,8 +3190,7 @@ namespace training
         return dropped;
     }
 
-    void dialogue_store::for_each_current(const std::set<std::string>& current,
-        const std::function<bool(std::string& dialogue)>& each)
+    std::vector<file_entry> dialogue_store::current_files(bool canonical)
     {
         // Those written beforehand, then of the batches of each sequence the one that holds the fewest dialogues, in
         // the order they were written.
@@ -2506,7 +3201,8 @@ namespace training
             const std::string name = file_name(e.path);
             if (!generated_file(name))
             {
-                ordered.push_back(e);
+                if (canonical)
+                    ordered.push_back(e);
                 continue;
             }
             const auto it = smallest.find(named_sequence(name));
@@ -2515,7 +3211,13 @@ namespace training
         }
         for (const auto& s : smallest)
             ordered.push_back(s.second);
-        for (const file_entry& e : ordered)
+        return ordered;
+    }
+
+    void dialogue_store::for_each_current(const std::set<std::string>& current,
+        const std::function<bool(std::string& dialogue)>& each)
+    {
+        for (const file_entry& e : current_files(true))
         {
             std::vector<std::string> batch, sources;
             struct wiped
@@ -2534,8 +3236,49 @@ namespace training
         }
     }
 
+    void dialogue_store::for_each_marked(const std::set<std::string>& current,
+        const std::function<bool(std::string& dialogue, const example_mark& mark)>& each)
+    {
+        for (const file_entry& e : current_files(false))
+        {
+            std::vector<std::string> batch, sources;
+            std::vector<example_mark> marks;
+            struct wiped
+            {
+                std::vector<std::string>& texts;
+                ~wiped()
+                {
+                    for (std::string& t : texts)
+                        wipe_text(t);
+                }
+            } wipe{batch};
+            open_batch(e, batch, &sources, &marks);
+            for (size_t i = 0; i < batch.size(); ++i)
+                if ((sources[i].empty() || current.count(sources[i])) && !each(batch[i], marks[i]))
+                    return;
+        }
+    }
+
+    std::set<std::string> dialogue_store::fingerprints(const std::set<std::string>& current)
+    {
+        std::set<std::string> out;
+        for_each_marked(current, [&](std::string& dialogue, const example_mark&) {
+            out.insert(text_fingerprint(dialogue));
+            return true;
+        });
+        return out;
+    }
+
+    long long dialogue_store::bytes()
+    {
+        long long n = 0;
+        for (const file_entry& e : current_files(false))
+            n += e.size;
+        return n;
+    }
+
     void dialogue_store::open_batch(const file_entry& e, std::vector<std::string>& batch,
-        std::vector<std::string>* sources)
+        std::vector<std::string>* sources, std::vector<example_mark>* marks)
     {
         std::string opened;
         try
@@ -2546,8 +3289,12 @@ namespace training
         {
             throw workspace_error("the dialogues of " + e.path + " cannot be read: " + x.what());
         }
-        const bool read = unpack(opened, batch, sources) && static_cast<long long>(batch.size()) == named_count(e.path)
-            && (!sources || sources->empty() || sources->size() == batch.size());
+        if (marks)
+            marks->clear();
+        const bool read = unpack(opened, batch, sources, marks, pairs_) &&
+            static_cast<long long>(batch.size()) == named_count(e.path) &&
+            (!sources || sources->empty() || sources->size() == batch.size()) &&
+            (!marks || marks->empty() || marks->size() == batch.size());
         wipe_text(opened);
         if (!read)
         {
@@ -2556,13 +3303,18 @@ namespace training
             batch.clear();
             throw workspace_error("the dialogues of " + e.path + " are out of their form");
         }
-        // A batch written on no document: no key for any of its dialogues.
+        // A batch written on no document: no key for any of its dialogues; a batch written before the marks: none.
         if (sources && sources->empty())
             sources->assign(batch.size(), std::string());
+        if (marks && marks->empty())
+            marks->assign(batch.size(), example_mark());
     }
 
     void dialogue_store::ensure_canonical(const std::string& language)
     {
+        // A store of pairs holds no dialogue written beforehand.
+        if (pairs_)
+            return;
         const std::string prefix = "canonical-" + language + "-";
         for (const file_entry& e : entries())
             if (file_name(e.path).compare(0, prefix.size(), prefix) == 0)

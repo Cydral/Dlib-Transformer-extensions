@@ -64,6 +64,11 @@ namespace training
         // With generated: the students write examples on segments of their own documents as well, which their
         // policy gives them (D30).
         bool generated_documents = false;
+        /*
+            With generated_documents, above 0 (from 0.05 to 0.5): a foundation whose students learn their documents
+            and the texts their teachers write on them, which take this share of the bytes they learn at most (D18).
+        */
+        double generated_share = 0;
         privacy_rules privacy;
 
         // Throws schema_error on any member outside the schema or value outside its bounds.
@@ -174,6 +179,7 @@ namespace training
         // and writes examples on segments of its documents as well (master_rules), local_documents saying whether
         // its policy gives them
         bool generated_documents = false;
+        double generated_share = 0;            // and learns them beside its documents, within this share (master_rules)
         std::vector<std::string> families;
         std::vector<std::string> languages;    // empty: any language
         std::vector<std::string> included_folders, excluded_folders, excluded_extensions;
@@ -197,7 +203,9 @@ namespace training
         /*
             SHA-256 of what decides which documents of the computer enter a corpus and how they are written there:
             to_json() without the rules of privacy and of the data of the master, which change neither. The datasets
-            a student keeps between sessions are kept by it (training_host, D15).
+            a student keeps between sessions are kept by it (training_host, D15). Of the share of the texts of a
+            foundation, only whether it is above 0 stays in (D18), since a dataset holds the texts of a foundation or
+            dialogues, never both.
         */
         std::string corpus_fingerprint() const;
     };

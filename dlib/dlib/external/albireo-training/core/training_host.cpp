@@ -78,6 +78,18 @@ namespace training
             g.temperature = d["temperature"].as_double(g.temperature);
             // The examples on the documents of the students, their tasks and the length of their passages (D30).
             g.documents = d["documents"].as_bool(false);
+            /*
+                The answers of each question a judge chooses among, the pairs of preference, and the texts of a
+                foundation with their share, a paraphrase when the description gives no task (D18).
+            */
+            g.samples = d["samples"].as_int(1);
+            g.preferences = d["preferences"].as_bool(false);
+            g.texts = d["texts"].as_bool(false);
+            if (g.texts)
+            {
+                g.share = d["share"].as_double(g.share);
+                g.tasks = {"paraphrase"};
+            }
             if (d.contains("tasks"))
             {
                 g.tasks.clear();
@@ -108,6 +120,16 @@ namespace training
                 o["tasks"] = tasks;
                 o["passage_chars"] = g.passage_chars;
                 o["documents"] = true;
+            }
+            // The answers a judge chooses among, the pairs of preference, and the texts of a foundation (D18).
+            if (g.samples > 1)
+                o["samples"] = g.samples;
+            if (g.preferences)
+                o["preferences"] = true;
+            if (g.texts)
+            {
+                o["texts"] = true;
+                o["share"] = g.share;
             }
             return o;
         }
@@ -496,8 +518,13 @@ namespace training
         o.done();
         if ((o.has("teacher_rule") || o.has("generation")) && r.teachers.empty())
             throw schema_error("master.teachers: the rule and the generation of the students go with their teachers");
-        if (!r.teachers.empty() && r.objective != "distillation" && r.objective != "fine_tuning")
-            throw schema_error("master.teachers: the teachers of the students serve a distillation or a fine tuning");
+        // A foundation has its students write texts on their documents with its teachers (D18), and only such texts.
+        if (!r.teachers.empty() && r.objective != "distillation" && r.objective != "fine_tuning" &&
+                !(r.objective == "foundation" && r.generation.texts))
+            throw schema_error("master.teachers: the teachers of the students serve a distillation, a fine tuning, or "
+                "a foundation whose students write texts on their documents");
+        if (r.generation.texts && r.objective != "foundation")
+            throw schema_error("master.generation.texts: the texts of the students serve a foundation");
         // An example of a session of adapters takes 1024 tokens at most (D30): a passage, its task and its answer
         // within these bounds fit in it.
         if (!r.base_model.empty() && !r.teachers.empty() &&
@@ -1757,12 +1784,14 @@ namespace training
         */
         // A distillation brings the dialogues the generation of this computer wrote, or has its students write theirs
         // with the teachers it lists (D25), and then brings no data.
-        // A fine tuning has its students write their examples with its teachers as well (D30).
-        const bool at_students = (req.objective == "distillation" || req.objective == "fine_tuning") &&
-            !req.teachers.empty();
+        // A fine tuning has its students write their examples with its teachers as well (D30), and a foundation has
+        // them write texts on their documents, which they learn beside them (D18).
+        const bool at_students = (req.objective == "distillation" || req.objective == "fine_tuning" ||
+            (req.objective == "foundation" && req.generation.texts)) && !req.teachers.empty();
         const bool generated = req.objective == "distillation" && !at_students;
         if (!req.teachers.empty() && !at_students)
-            throw std::runtime_error("the teachers of the students serve a distillation or a fine tuning");
+            throw std::runtime_error("the teachers of the students serve a distillation, a fine tuning, or a "
+                "foundation whose students write texts on their documents");
         // A session of adapters fine-tunes a model of Albireo from that model as its container holds it.
         const bool low_rank = !req.base_model.empty();
         const struct architecture* arch = low_rank ? nullptr : find_architecture(req.architecture);
@@ -2913,9 +2942,9 @@ namespace training
         /*
             The dialogues a student writes for a fine tuning, or on its documents as well (D30), are examples whose
             questions the loss leaves out; those of a distillation of the questions of the component are learned
-            whole, as text.
+            whole, as text, and so are the texts of a foundation (D18).
         */
-        const bool examples = effective.generated &&
+        const bool examples = effective.generated && !corpus->mixes() &&
             (s["description"]["objective"].as_string() == "fine_tuning" || effective.generated_documents);
         if (feed && !effective.master_data && !effective.generated)
             give = [feed, session](worker_client& client) { feed(client, session); };

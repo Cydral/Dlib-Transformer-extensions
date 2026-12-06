@@ -47,11 +47,14 @@ namespace window_model
     /*!
         ensures
             - Reads the tasks on passages typed in their field (D30), in lower case: known ones (summary,
-              explanation, questions, translation, tool_calls), each once, one at least; a translation alone needs
-              two languages among those typed, an empty field of languages giving the two of the component.
-              False otherwise.
+              explanation, questions, translation, tool_calls, and those of the synthetic data of D18, paraphrase,
+              continuation, expansion, instructions, conversation), each once, one at least; with texts, for a
+              foundation, those that write texts alone (translation, paraphrase, continuation, expansion); a
+              translation alone needs two languages among those typed, an empty field of languages giving the two
+              of the component. False otherwise.
     !*/
-    bool typed_tasks(const std::string& tasks_text, const std::string& languages_text, json& tasks);
+    bool typed_tasks(const std::string& tasks_text, const std::string& languages_text, json& tasks,
+        bool texts = false);
 
     // The computers of the pool of the master as the page lists them.
     struct pool_entry

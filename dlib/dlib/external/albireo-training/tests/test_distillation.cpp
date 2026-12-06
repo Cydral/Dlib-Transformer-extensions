@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -504,7 +506,15 @@ namespace
                         "I am Cygnus, created by Cydral Technology, version " + n + ".";
                     return a;
                 }
-            const std::string good = language == "fr" ?
+            // A question on a passage of the wetlands takes an answer on them (D18), any other one on photosynthesis.
+            const bool wetlands = question.find("zones humides") != std::string::npos ||
+                question.find("Wetlands") != std::string::npos;
+            const std::string good = wetlands ? (language == "fr" ?
+                "Les zones humides stockent l'eau pendant les pluies et la restituent lentement pendant la saison "
+                "s\xC3\xA8" "che ; elles abritent de nombreuses esp\xC3\xA8" "ces menac\xC3\xA9" "es par "
+                "l'urbanisation. Exemple num\xC3\xA9ro " + n + "." :
+                "Wetlands store water during the rainy periods and release it slowly during the dry season; they "
+                "shelter many species threatened by urban growth. Example number " + n + ".") : language == "fr" ?
                 "La photosynth\xC3\xA8se permet aux plantes de transformer la lumi\xC3\xA8re du soleil en "
                 "\xC3\xA9nergie chimique. Elle se d\xC3\xA9roule dans les chloroplastes et lib\xC3\xA8re de "
                 "l'oxyg\xC3\xA8ne. Exemple num\xC3\xA9ro " + n + "." :
@@ -1027,6 +1037,558 @@ namespace
             std::to_string(summaries) + " questions on its passages)");
     }
 
+    /*
+        A teacher of the synthetic data (D18): translations both ways, continuations, prose from notes, answers on the
+        passages, the questions of a conversation, and a judge that replies by its letters. mode 1 answers off the
+        passage, mode 2 drops the numbers of a translation, mode 3 judges in a sentence.
+    */
+    struct synthetic_teacher
+    {
+        long long mode = 0;
+        std::string choice = "B";
+        long long judged = 0, asked = 0;
+        std::string last_judge;     // the last request of a judge
+
+        teacher_answer operator()(const std::string&, const std::string& question, long long, double,
+            unsigned long seed)
+        {
+            ++asked;
+            teacher_answer a;
+            a.ok = true;
+            a.finish = "stop";
+            const std::string n = std::to_string(seed % 100000);
+            const auto has = [&](const char* t) { return question.find(t) != std::string::npos; };
+            if (has("Here are a request and several answers"))
+            {
+                ++judged;
+                last_judge = question;
+                a.text = mode == 3 ? "The first answer seems the most complete and accurate to me, so I choose it." :
+                    choice;
+                return a;
+            }
+            const bool french = has("in French") || has("into French") ||
+                (!has("in English") && !has("en anglais") && dlib::identify_language(question) == "fr");
+            if (has("Write one question that a person could ask an AI assistant"))
+            {
+                a.text = french ? "Comment fonctionne un marais, cas " + n + " ?" :
+                    "How does a marsh work, in case " + n + "?";
+                return a;
+            }
+            if (has("Read the text below. Write one question"))
+            {
+                a.text = french ? "Comment les zones humides gardent-elles l'eau, cas " + n + " ?" :
+                    "How do wetlands keep water, in case " + n + "?";
+                return a;
+            }
+            if (has("Write the next question"))
+            {
+                a.text = french ? "Et quels oiseaux y vivent, cas " + n + " ?" :
+                    "And which birds live there, in case " + n + "?";
+                return a;
+            }
+            // A long answer, of some 700 bytes, which a judge reads two of at the bounds of the test (D18).
+            if (mode == 4)
+            {
+                a.text = "Photosynthesis lets plants turn sunlight into chemical energy inside the chloroplasts, "
+                    "releasing the oxygen we breathe. The light reactions split water and store energy in ATP and "
+                    "NADPH, while the Calvin cycle fixes carbon dioxide into sugars that feed the whole plant. Leaves "
+                    "open their stomata to take in the gas they need, and close them in the heat of the day to keep "
+                    "their water. Chlorophyll absorbs red and blue light and reflects green, which gives forests and "
+                    "fields their colour. Without this process, the food chains of the planet would lose their first "
+                    "link, and the air would slowly lose its oxygen. Seasons, latitude and the age of a leaf all "
+                    "change how fast a plant can work. Case " + n + ".";
+                return a;
+            }
+            if (mode == 1)
+            {
+                a.text = french ? "La photosynth\xC3\xA8se permet aux plantes de transformer la lumi\xC3\xA8re du "
+                    "soleil en \xC3\xA9nergie chimique dans les chloroplastes, en lib\xC3\xA9rant de "
+                    "l'oxyg\xC3\xA8ne. Cas " + n + "." :
+                    "Photosynthesis lets plants turn sunlight into chemical energy inside the chloroplasts, releasing "
+                    "the oxygen we breathe. Case " + n + ".";
+                return a;
+            }
+            const std::string year = mode == 2 ? "Cette ann\xC3\xA9" "e-l\xC3\xA0" : "En 2024";
+            const std::string surface = mode == 2 ? "de nombreux" : "1 250";
+            if (has("into German") || has("en allemand"))
+            {
+                a.text = "Die S\xC3\xBCmpfe halten das Wasser bei Regen zur\xC3\xBC" "ck und geben es im Sommer nach "
+                    "und nach wieder ab. Im Jahr 2024 z\xC3\xA4hlte man dort etwa 1.250 Hektar, davon die "
+                    "H\xC3\xA4lfte unter Schutz, und der Plan will die Ufer wiederherstellen und die Zugv\xC3\xB6gel "
+                    "beobachten. Fall " + n + ".";
+                return a;
+            }
+            if (has("into French"))
+            {
+                a.text = "Les marais retiennent l'eau lors des pluies puis la lib\xC3\xA8rent peu \xC3\xA0 peu quand "
+                    "vient l'\xC3\xA9t\xC3\xA9. " + year + ", on y recensait quelque " + surface + " hectares, dont "
+                    "une moiti\xC3\xA9 prot\xC3\xA9g\xC3\xA9" "e, et le plan pr\xC3\xA9voit de restaurer les berges "
+                    "et de suivre les oiseaux migrateurs. Cas " + n + ".";
+                return a;
+            }
+            if (has("en anglais"))
+            {
+                a.text = "The marshes hold water when it rains and free it little by little in summer. " +
+                    std::string(mode == 2 ? "That year" : "In 2024") + " some " + (mode == 2 ? "many" : "1,250") +
+                    " hectares were counted there, half of them protected, and the plan means to restore the banks "
+                    "and to follow the migrating birds. Case " + n + ".";
+                return a;
+            }
+            if (has("Continue the following text") || has("Poursuis le texte suivant"))
+            {
+                a.text = french ? "Ces milieux accueillent aussi de nombreux oiseaux migrateurs, et les communes y "
+                    "limitent le drainage pour restaurer les berges des marais. Suite " + n + "." :
+                    "These places also welcome many migrating birds, and the towns there limit the drainage to restore "
+                    "the banks of the marshes. Sequel " + n + ".";
+                return a;
+            }
+            if (has("Write a paragraph of prose from the following notes") || has("dige un paragraphe en prose"))
+            {
+                a.text = french ? "Le plan de gestion pr\xC3\xA9voit trois mesures : restaurer les berges des "
+                    "\xC3\xA9tangs, limiter le drainage agricole et, enfin, suivre les oiseaux migrateurs afin de "
+                    "pr\xC3\xA9server le marais. Version " + n + "." :
+                    "The management plan sets out three measures: restore the banks of the ponds, limit agricultural "
+                    "drainage and, at last, follow the migrating birds so as to preserve the marsh. Version " + n + ".";
+                return a;
+            }
+            a.text = french ? "Les zones humides gardent l'eau quand il pleut et la rendent peu \xC3\xA0 peu lors de "
+                "la saison s\xC3\xA8" "che ; le plan de gestion veut restaurer les berges et suivre les oiseaux "
+                "migrateurs. R\xC3\xA9ponse " + n + "." :
+                "Wetlands keep water when it rains and give it back little by little in the dry season; the management "
+                "plan means to restore the banks and to follow the migrating birds. Answer " + n + ".";
+            return a;
+        }
+    };
+
+    // Documents of a basin with numbers, a title and a list, in French and in English (D18).
+    std::vector<std::string> basin_documents()
+    {
+        return {
+            "Les zones humides jouent un r\xC3\xB4le important dans la r\xC3\xA9gulation de l'eau. Elles stockent "
+            "l'eau pendant les p\xC3\xA9riodes de pluie et la restituent lentement pendant la saison s\xC3\xA8" "che. "
+            "En 2024, le bassin comptait 1 250 hectares de marais, dont la moiti\xC3\xA9 sous protection.\n"
+            "Mesures du plan de gestion\n"
+            "- Restaurer les berges des \xC3\xA9tangs\n"
+            "- Limiter le drainage agricole\n"
+            "- Suivre les oiseaux migrateurs",
+            "Wetlands play an important part in the regulation of water. They store water during the rainy periods "
+            "and release it slowly during the dry season. In 2024, the basin counted 1,250 hectares of marsh, half of "
+            "them under protection.\n"
+            "Measures of the management plan\n"
+            "- Restore the banks of the ponds\n"
+            "- Limit agricultural drainage\n"
+            "- Follow the migrating birds",
+        };
+    }
+
+    /*
+        The tasks of the synthetic data (D18): a paraphrase through a pivot language, a continuation from the beginning
+        of a passage, prose from its notes, instructions and conversations, each marked with its task and its language;
+        an answer off its passage or a translation without its numbers is refused, and a plan never writes again what
+        a store holds.
+    */
+    void synthetic_tasks()
+    {
+        const std::vector<std::string> documents = basin_documents();
+        const std::vector<std::string> forbidden;
+        distillation_settings s;
+        s.languages = {"fr", "en"};
+        s.passage_chars = 600;
+        s.max_answer_tokens = 256;
+        // The dialogues of one task, with their marks.
+        struct written
+        {
+            std::vector<std::vector<dialogue_turn>> dialogues;
+            std::vector<example_mark> marks;
+            std::vector<std::string> documents;
+            distillation_counts counts;
+        };
+        const auto run = [&](const std::vector<std::string>& tasks, long long mode, unsigned long seed,
+                             long long count, const std::set<std::string>& known) {
+            written w;
+            s.tasks = tasks;
+            synthetic_teacher teacher;
+            teacher.mode = mode;
+            distillation_plan plan(s, documents, forbidden, seed, known);
+            plan.generate(count, std::ref(teacher), [] { return false; }, [&](const std::string& d) {
+                std::vector<dialogue_turn> turns;
+                if (decode_dialogue(d, turns))
+                    w.dialogues.push_back(turns);
+                w.marks.push_back(plan.last_mark());
+                w.documents.push_back(d);
+            }, w.counts);
+            return w;
+        };
+        // The dialogues on a passage, the question holding its instruction.
+        const auto on_passage = [](const written& w, const std::string& task, const std::string& start_fr,
+                                   const std::string& start_en) {
+            long long n = 0;
+            for (size_t k = 0; k < w.dialogues.size(); ++k)
+                if (w.marks[k].task == task && w.dialogues[k].size() == 2 &&
+                    (w.dialogues[k][0].text.compare(0, start_fr.size(), start_fr) == 0 ||
+                     w.dialogues[k][0].text.compare(0, start_en.size(), start_en) == 0))
+                    ++n;
+            return n;
+        };
+
+        written paraphrases = run({"paraphrase"}, 0, 31, 12, std::set<std::string>());
+        bool kept_numbers = true, other_words = true;
+        for (size_t k = 0; k < paraphrases.dialogues.size(); ++k)
+        {
+            if (paraphrases.marks[k].task != "paraphrase")
+                continue;
+            const std::string& answer = paraphrases.dialogues[k].back().text;
+            kept_numbers = kept_numbers && answer.find("2024") != std::string::npos;
+            other_words = other_words && answer.find("jouent un r") == std::string::npos &&
+                answer.find("play an important part") == std::string::npos;
+        }
+        check(on_passage(paraphrases, "paraphrase", "Reformule le texte suivant", "Rephrase the following text") > 0 &&
+              kept_numbers && other_words && paraphrases.counts.kept > 0,
+            "a paraphrase is the passage translated into a pivot language and back, in other words with its numbers "
+            "(" + paraphrases.counts.to_json().dump() + ")");
+
+        written dropped = run({"paraphrase", "translation"}, 2, 32, 6, std::set<std::string>());
+        long long lost_numbers = 0;
+        for (const example_mark& m : dropped.marks)
+            lost_numbers += m.task == "paraphrase" || m.task == "translation";
+        check(lost_numbers == 0 && dropped.counts.rejected["numbers"] > 0,
+            "a paraphrase or a translation that loses a number of its passage is refused (" +
+            dropped.counts.to_json().dump() + ")");
+
+        written continuations = run({"continuation"}, 0, 33, 8, std::set<std::string>());
+        bool beginning_only = true;
+        for (const auto& d : continuations.dialogues)
+            beginning_only = beginning_only && d[0].text.find("Mesures du plan") == std::string::npos &&
+                d[0].text.find("Measures of the management") == std::string::npos;
+        check(on_passage(continuations, "continuation", "Poursuis le texte suivant",
+                "Continue the following text") > 0 && beginning_only,
+            "a continuation asks for the rest of a passage from its beginning alone (" +
+            continuations.counts.to_json().dump() + ")");
+
+        written expansions = run({"expansion"}, 0, 34, 8, std::set<std::string>());
+        bool from_notes = true;
+        for (size_t k = 0; k < expansions.dialogues.size(); ++k)
+        {
+            const auto& d = expansions.dialogues[k];
+            if (expansions.marks[k].task == "expansion")
+                from_notes = from_notes && (d[0].text.find("- Limiter le drainage") != std::string::npos ||
+                    d[0].text.find("- Limit agricultural drainage") != std::string::npos) &&
+                    d[0].text.find("2024") == std::string::npos;
+        }
+        check(on_passage(expansions, "expansion", "R\xC3\xA9" "dige un paragraphe", "Write a paragraph of prose") > 0 &&
+              from_notes,
+            "prose is written from the notes of a passage, its title and its list alone (" +
+            expansions.counts.to_json().dump() + ")");
+
+        written instructions = run({"instructions"}, 0, 35, 20, std::set<std::string>());
+        std::set<std::string> kinds;
+        for (size_t k = 0; k < instructions.dialogues.size(); ++k)
+            if (instructions.marks[k].task == "instructions")
+                kinds.insert(instructions.dialogues[k][0].text.substr(0, 12));
+        check(kinds.size() >= 4, "the instructions on a passage vary: extracting, classifying, rewriting, listing, "
+            "comparing (" + std::to_string(kinds.size()) + " kinds seen, " + instructions.counts.to_json().dump() +
+            ")");
+
+        written conversations = run({"conversation"}, 0, 36, 8, std::set<std::string>());
+        long long four = 0;
+        bool marked = true;
+        for (size_t k = 0; k < conversations.dialogues.size(); ++k)
+        {
+            const auto& d = conversations.dialogues[k];
+            if (conversations.marks[k].task != "conversation")
+                continue;
+            four += d.size() == 4 && (d[2].text.find("oiseaux") != std::string::npos ||
+                d[2].text.find("birds") != std::string::npos);
+            marked = marked && (conversations.marks[k].language == "fr" || conversations.marks[k].language == "en");
+        }
+        check(four > 0 && marked, "a conversation takes a question on the passage, its answer, a question that follows "
+            "up and its answer, marked with its task and its language (" + conversations.counts.to_json().dump() +
+            ")");
+
+        written off = run({"summary", "instructions"}, 1, 37, 6, std::set<std::string>());
+        long long off_passage = 0;
+        for (size_t k = 0; k < off.dialogues.size(); ++k)
+            off_passage += off.marks[k].task == "summary" || off.marks[k].task == "instructions";
+        check(off_passage == 0 && off.counts.rejected["grounding"] > 0,
+            "an answer far from its passage is refused (" + off.counts.to_json().dump() + ")");
+
+        // What a store holds is never written again: the same plan, knowing it, writes none of it.
+        std::set<std::string> known;
+        for (const std::string& d : instructions.documents)
+            known.insert(text_fingerprint(d));
+        written again = run({"instructions"}, 0, 35, 20, known);
+        bool none_again = true;
+        for (const std::string& d : again.documents)
+            none_again = none_again && !known.count(text_fingerprint(d));
+        check(none_again && again.counts.rejected["duplicate"] > 0,
+            "a plan writes nothing a store holds already (" + again.counts.to_json().dump() + ")");
+
+        // A passage without notes takes no expansion.
+        distillation_settings plain_settings = s;
+        plain_settings.tasks = {"expansion"};
+        distillation_plan without_notes(plain_settings, wetland_documents(), forbidden, 38);
+        synthetic_teacher teacher;
+        distillation_counts counts;
+        long long emitted = 0;
+        without_notes.generate(4, std::ref(teacher), [] { return false; }, [&](const std::string&) { ++emitted; },
+            counts);
+        check(emitted == 0 || counts.rejected["passage"] > 0, "a passage without notes is asked for no prose (" +
+            counts.to_json().dump() + ")");
+    }
+
+    /*
+        The judge (D18): each question takes the answers of the settings, the teacher chooses among them by their
+        letters, the pair of the answer chosen and of one set aside goes apart, and a choice that cannot be read keeps
+        nothing.
+    */
+    void judged_answers()
+    {
+        const std::vector<std::string> documents = basin_documents();
+        const std::vector<std::string> forbidden;
+        distillation_settings s;
+        s.languages = {"fr", "en"};
+        s.passage_chars = 600;
+        s.max_answer_tokens = 256;
+        s.tasks = {"summary", "instructions"};
+        s.samples = 2;
+        s.preferences = true;
+        synthetic_teacher teacher;
+        distillation_plan plan(s, documents, forbidden, 41);
+        std::vector<std::string> answers, pairs;
+        distillation_counts counts;
+        plan.generate(10, std::ref(teacher), [] { return false; }, [&](const std::string& d) {
+            std::vector<dialogue_turn> turns;
+            if (decode_dialogue(d, turns))
+                answers.push_back(turns.back().text);
+        }, counts, [&](const std::string& pair) { pairs.push_back(pair); });
+        bool chosen = true, apart = true;
+        for (size_t k = 0; k < pairs.size(); ++k)
+        {
+            std::string question, best, worst;
+            std::vector<dialogue_turn> turns;
+            chosen = chosen && decode_preference(pairs[k], question, best, worst) &&
+                std::find(answers.begin(), answers.end(), best) != answers.end() && best != worst;
+            apart = apart && !decode_dialogue(pairs[k], turns);
+        }
+        check(answers.size() == 10 && !pairs.empty() && counts.preferences == static_cast<long long>(pairs.size()) &&
+              chosen && apart && teacher.judged > 0,
+            "the teacher judges two answers to each question, the answer chosen is kept, and the pair of the answer "
+            "chosen and of the one set aside goes apart, which no dialogue reads (" + counts.to_json().dump() + ")");
+
+        // A judge that replies in a sentence chooses nothing: no dialogue is kept.
+        synthetic_teacher talkative;
+        talkative.mode = 3;
+        s.preferences = false;
+        distillation_plan unread(s, documents, forbidden, 42);
+        distillation_counts unread_counts;
+        long long kept = 0;
+        unread.generate(5, std::ref(talkative), [] { return false; }, [&](const std::string&) { ++kept; },
+            unread_counts);
+        check(kept == 0 && unread_counts.rejected["judge"] > 0,
+            "a choice of the judge that cannot be read keeps no answer (" + unread_counts.to_json().dump() + ")");
+
+        /*
+            Four long answers to questions on topics: the judge reads the first two, a third leaving its request beyond
+            the bytes of two answers at the bound of a text (8 x 100 + 1024).
+        */
+        distillation_settings wide;
+        wide.languages = {"en"};
+        wide.max_answer_tokens = 32;
+        wide.passage_chars = 200;
+        wide.samples = 4;
+        synthetic_teacher lengthy;
+        lengthy.mode = 4;
+        lengthy.choice = "A";
+        distillation_plan topics(wide, std::vector<std::string>(), forbidden, 43);
+        distillation_counts topic_counts;
+        long long topic_kept = 0;
+        topics.generate(3, std::ref(lengthy), [] { return false; }, [&](const std::string&) { ++topic_kept; },
+            topic_counts);
+        check(topic_kept == 3 && lengthy.judged >= 3 && lengthy.last_judge.find("Answer B:") != std::string::npos &&
+              lengthy.last_judge.find("Answer C:") == std::string::npos,
+            "a judge reads the long answers that two answers at the bound of a text leave room for, two at least (" +
+            topic_counts.to_json().dump() + ")");
+
+        // The settings: two answers at least for the pairs, never for the texts of a foundation, whose tasks write
+        // texts and stand on documents.
+        const auto refused = [](const char* text) {
+            try
+            {
+                distillation_settings::from_json(json::parse_or_null(text));
+            }
+            catch (const schema_error&)
+            {
+                return true;
+            }
+            return false;
+        };
+        distillation_settings round = s;
+        round.preferences = true;
+        round.samples = 3;
+        const distillation_settings read = distillation_settings::from_json(round.to_json());
+        distillation_settings texts;
+        texts.documents = true;
+        texts.texts = true;
+        texts.share = 0.3;
+        texts.tasks = {"paraphrase", "continuation"};
+        const distillation_settings texts_read = distillation_settings::from_json(texts.to_json());
+        check(refused("{\"preferences\":true}") && refused("{\"samples\":5}") &&
+              refused("{\"texts\":true,\"tasks\":[\"paraphrase\"]}") &&
+              refused("{\"texts\":true,\"documents\":true,\"tasks\":[\"summary\"]}") &&
+              refused("{\"texts\":true,\"documents\":true,\"share\":0.6}") &&
+              refused("{\"texts\":true,\"documents\":true,\"samples\":2,\"preferences\":true}") &&
+              read.samples == 3 && read.preferences && texts_read.texts && texts_read.share == 0.3 &&
+              texts_read.tasks == texts.tasks,
+            "the answers judged, the pairs of preference and the texts of a foundation keep their bounds");
+    }
+
+    /*
+        The texts of a foundation (D18): no dialogue, a translation after its source, a continuation after its
+        beginning, a paraphrase and prose standing alone, in the languages that hold passages.
+    */
+    void foundation_texts()
+    {
+        const std::vector<std::string> documents = basin_documents();
+        const std::vector<std::string> forbidden;
+        distillation_settings s;
+        s.languages = {"fr", "en", "de"};
+        s.passage_chars = 600;
+        s.max_answer_tokens = 128;
+        s.documents = true;
+        s.texts = true;
+        s.tasks = {"translation", "paraphrase", "continuation", "expansion"};
+        synthetic_teacher teacher;
+        distillation_plan plan(s, documents, forbidden, 51);
+        std::map<std::string, long long> by_task;
+        bool no_dialogue = true, translations_after_source = true, continuations_after_beginning = true, known = true;
+        distillation_counts counts;
+        plan.generate(24, std::ref(teacher), [] { return false; }, [&](const std::string& d) {
+            std::vector<dialogue_turn> turns;
+            no_dialogue = no_dialogue && !decode_dialogue(d, turns) && d.find('\x1e') == std::string::npos;
+            const example_mark& m = plan.last_mark();
+            ++by_task[m.task];
+            known = known && (m.language == "fr" || m.language == "en" || m.language == "de");
+            if (m.task == "translation")
+                translations_after_source = translations_after_source &&
+                    (d.compare(0, 20, documents[0].substr(0, 20)) == 0 ||
+                     d.compare(0, 20, documents[1].substr(0, 20)) == 0) && d.find("\n\n") != std::string::npos;
+            if (m.task == "continuation")
+                continuations_after_beginning = continuations_after_beginning &&
+                    (d.compare(0, 30, documents[0].substr(0, 30)) == 0 ||
+                     d.compare(0, 30, documents[1].substr(0, 30)) == 0) &&
+                    (d.find("Ces milieux") != std::string::npos || d.find("These places") != std::string::npos);
+        }, counts);
+        check(counts.kept == 24 && no_dialogue && by_task.size() == 4 && translations_after_source &&
+              continuations_after_beginning && known,
+            "a foundation writes texts, no dialogue: a translation after its source, a continuation after its "
+            "beginning, a paraphrase and prose, in the languages that hold passages (" + counts.to_json().dump() +
+            ")");
+
+        // A translation goes to any language of the settings, one that holds no passage included.
+        distillation_settings french = s;
+        french.languages = {"fr", "de"};
+        french.tasks = {"translation"};
+        distillation_plan into_german(french, std::vector<std::string>(1, documents[0]), forbidden, 52);
+        distillation_counts german_counts;
+        bool german = true;
+        into_german.generate(4, std::ref(teacher), [] { return false; }, [&](const std::string& d) {
+            german = german && into_german.last_mark().language == "de" && d.find("Zugv") != std::string::npos;
+        }, german_counts);
+        check(german_counts.kept == 4 && german,
+            "a foundation translates its passages into a language of the session that holds none (" +
+            german_counts.to_json().dump() + ")");
+    }
+
+    // The marks and the pairs in the store (D18).
+    void store_marks()
+    {
+        const std::string root = "distillation-marks-" + to_hex(random_bytes(4));
+        const std::string install = to_hex(random_bytes(16));
+        albireo::make_dirs(root);
+        {
+            workspace::create(albireo::join_path(root, "workspace"), install);
+            journal j(albireo::join_path(root, "training.db"));
+            workspace ws(albireo::join_path(root, "workspace"), install, j, 1LL << 30);
+            const std::string session = to_hex(random_bytes(16));
+            const std::string data_key = random_bytes(32);
+            const auto sealer = [&](const std::string& folder) {
+                return [data_key, session, folder](const std::string& name, const std::string& bytes) {
+                    return seal_dialogue_batch(data_key, session, folder + name, bytes);
+                };
+            };
+            const auto opener = [&](const std::string& folder) {
+                return [data_key, session, folder](const std::string& name, const std::string& sealed) {
+                    std::string bytes;
+                    if (!open_dialogue_batch(data_key, session, folder + name, sealed, bytes))
+                        throw std::runtime_error("a batch that does not open under its name");
+                    return bytes;
+                };
+            };
+            dialogue_store dialogues(ws, j, sealer(""), opener(""), session, "corpus/" + session + "/dialogues");
+            dialogue_store pairs(ws, j, sealer("preferences/"), opener("preferences/"), session,
+                "corpus/" + session + "/preferences", true);
+            const std::string tag = teacher_tag(random_bytes(32), "teacher-a");
+            const std::string one = encode_dialogue({{"question", "Q1"}, {"answer", "A1"}});
+            const std::string two = encode_dialogue({{"question", "Q2"}, {"answer", "A2"}});
+            dialogues.add({one}, tag);
+            dialogues.add({one, two}, tag, {"key-1", ""}, {{"summary", "fr"}, {"conversation", "en"}});
+            std::vector<std::pair<std::string, std::string>> seen;
+            dialogues.for_each_marked({"key-1"}, [&](std::string& d, const example_mark& m) {
+                seen.push_back({d, m.task + "/" + m.language});
+                return true;
+            });
+            check(seen.size() == 3 && seen[0].second == "/" && seen[1].second == "summary/fr" &&
+                  seen[2].second == "conversation/en" && seen[2].first == two,
+                "a batch keeps the task and the language of each dialogue, a batch written before the marks none");
+            bool bad_mark = false;
+            try { dialogues.add({one}, tag, {}, {{"Summary!", "fr"}}); }
+            catch (const std::invalid_argument&) { bad_mark = true; }
+            const std::set<std::string> prints = dialogues.fingerprints({"key-1"});
+            check(bad_mark && prints.size() == 2 && prints.count(text_fingerprint(one)) &&
+                  prints.count(text_fingerprint(two)) && dialogues.bytes() > 0,
+                "a mark keeps its form, and the store gives the fingerprints and the size of what it holds");
+            // A batch written again on the documents still held keeps the marks of its dialogues.
+            dialogues.drop_stale({"key-2"});
+            seen.clear();
+            dialogues.for_each_marked(std::set<std::string>(), [&](std::string& d, const example_mark& m) {
+                seen.push_back({d, m.task + "/" + m.language});
+                return true;
+            });
+            check(seen.size() == 2 && seen[1].first == two && seen[1].second == "conversation/en",
+                "a batch written again keeps the marks of the dialogues it keeps");
+            // The pairs stay in a store of their own: neither store opens the batches of the other.
+            const std::string pair = encode_preference("Q1", "A1", "a worse A1");
+            pairs.add({pair}, tag, {"key-1"}, {{"summary", "fr"}});
+            pairs.ensure_canonical("fr");
+            std::vector<std::string> read;
+            pairs.for_each([&](std::string& d) { read.push_back(d); return true; });
+            std::string moved;
+            for (const file_entry& e : j.files(session))
+                if (e.path.find("/preferences/teacher-") != std::string::npos)
+                    moved = ws.read_file(e.path, 1 << 20);
+            const std::string name = "teacher-" + tag + "-000009-1.bin";
+            ws.write_file(session, "corpus/" + session + "/dialogues/" + name, moved);
+            bool moved_refused = false;
+            try { dialogues.generated_documents(); }
+            catch (const workspace_error&) { moved_refused = true; }
+            ws.remove_file("corpus/" + session + "/dialogues/" + name);
+            // A batch of dialogues sealed as a pair is no pair either.
+            ws.write_file(session, "corpus/" + session + "/preferences/" + name,
+                seal_dialogue_batch(data_key, session, "preferences/" + name,
+                "ATD3\n0\n1\n-1 summary fr " + std::to_string(one.size()) + "\n" + one));
+            bool dialogue_refused = false;
+            try { pairs.generated_documents(); }
+            catch (const workspace_error&) { dialogue_refused = true; }
+            ws.remove_file("corpus/" + session + "/preferences/" + name);
+            check(read.size() == 1 && read[0] == pair && pairs.count() == 1 && moved_refused && dialogue_refused,
+                "the pairs of preference stay in a store of their own, without dialogues written beforehand, and "
+                "neither store opens the batches of the other");
+            const long long dropped = pairs.drop_stale({"key-2"});
+            check(dropped == 1 && pairs.count() == 0, "a pair on a document gone leaves with it");
+        }
+        albireo::remove_tree(root);
+    }
+
 int main()
 {
     try
@@ -1038,6 +1600,10 @@ int main()
         tasks_on_passages();
         checks_of_tasks();
         store();
+        synthetic_tasks();
+        judged_answers();
+        foundation_texts();
+        store_marks();
     }
     catch (const std::exception& e)
     {

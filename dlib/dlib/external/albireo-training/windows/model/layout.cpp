@@ -120,7 +120,16 @@ namespace window_model
             {page::distillation, "students_write", "no", row_kind::toggle, "card_dialogues"},
             {page::distillation, "students_documents", "no", row_kind::toggle, "card_dialogues"},
             {page::distillation, "tasks", "summary;explanation;questions", row_kind::options, "card_dialogues", "",
-                "summary;explanation;questions;translation;tool_calls"},
+                "summary;explanation;questions;translation;tool_calls;paraphrase;continuation;expansion;instructions;"
+                "conversation"},
+            /*
+                The synthetic data (D18): the answers to each question among which the teacher chooses as a judge,
+                whether the pairs of preference are kept, and the share of the texts in what the students of a
+                foundation learn, in percent.
+            */
+            {page::distillation, "samples", "1", row_kind::number, "card_dialogues", "unit_answers"},
+            {page::distillation, "preferences", "no", row_kind::toggle, "card_dialogues"},
+            {page::distillation, "synthetic_share", "25", row_kind::number, "card_dialogues", "unit_percent"},
             // This computer as its master sees it, and whether it asks to join the sessions of its master on its own.
             {page::computer, "computer_name", "", row_kind::text, "card_computer"},
             {page::computer, "available", "yes", row_kind::toggle, "card_computer"},
@@ -203,6 +212,8 @@ namespace window_model
             number("min_students", 1, 100000);
             number("min_contribution", 0, 90);
             number("dialogues", 10, 100000);
+            number("samples", 1, 4);
+            number("synthetic_share", 5, 50);
             number("max_file_mb", 1, 4096);
             number("daily_transfer_mb", 0, 16777216);
             g.back().zero_or_min = 64;
@@ -239,7 +250,7 @@ namespace window_model
                 g.push_back(r);
             };
             items("languages", 5, 1, 0);
-            items("tasks", 5, 0, 0);
+            items("tasks", 10, 0, 0);
             items("refused_licenses", 16, 0, 64);
             items("included_folders", 256, 0, 0);
             items("excluded_folders", 256, 0, 0);
@@ -318,12 +329,13 @@ namespace window_model
             {"create", {"schema_name", "title", "architecture", "objective", "data_folder", "base_model",
                 "adapter_rank", "adapter_exact", "start_from", "rounds", "round_minutes", "min_students",
                 "secure_aggregation", "min_contribution", "students_write", "students_documents", "teacher_rule",
-                "teachers", "tasks", "languages", "dialogues"}},
+                "teachers", "tasks", "languages", "dialogues", "samples", "preferences", "synthetic_share"}},
             {"new_version", {"title", "architecture", "objective", "data_folder", "base_model", "adapter_rank",
                 "adapter_exact", "reset_data", "rounds", "round_minutes", "min_students", "secure_aggregation",
                 "min_contribution", "students_write", "students_documents", "teacher_rule", "teachers", "tasks",
-                "languages", "dialogues"}},
-            {"generate", {"teachers", "architecture", "dialogues", "languages", "tasks", "data_folder"}},
+                "languages", "dialogues", "samples", "preferences", "synthetic_share"}},
+            {"generate", {"teachers", "architecture", "dialogues", "languages", "tasks", "data_folder", "samples",
+                "preferences"}},
             {"save_computer", {"computer_name", "available"}},
             {"save", {"relay_url", "grant"}},
             {"follow", {"master_fingerprint"}},

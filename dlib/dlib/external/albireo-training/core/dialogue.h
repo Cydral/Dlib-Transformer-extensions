@@ -80,6 +80,53 @@ namespace training
         return !turns.empty();
     }
 
+    /*
+        A pair of preference (D18): a question, the answer a judge chose and one it set aside, each behind its role,
+        "question", "chosen" or "rejected", in the marks of a dialogue. Kept apart from the dialogues a session
+        learns, in a store of its own: decode_dialogue() refuses it. Empty when a text is out of form.
+    */
+    inline std::string encode_preference(const std::string& question, const std::string& chosen,
+        const std::string& rejected)
+    {
+        if (!dialogue_text(question) || !dialogue_text(chosen) || !dialogue_text(rejected))
+            return std::string();
+        // Written in place, its length known first, so that no copy of a text is left behind in freed memory.
+        std::string out;
+        out.reserve(question.size() + chosen.size() + rejected.size() + 32);
+        const std::string* texts[3] = {&question, &chosen, &rejected};
+        const char* const roles[3] = {"question", "chosen", "rejected"};
+        for (int k = 0; k < 3; ++k)
+        {
+            out += dialogue_record;
+            out += roles[k];
+            out += dialogue_unit;
+            out += *texts[k];
+        }
+        return out;
+    }
+
+    // The three texts of a pair of preference; false for a document out of that form.
+    inline bool decode_preference(const std::string& document, std::string& question, std::string& chosen,
+        std::string& rejected)
+    {
+        const char* const roles[3] = {"question", "chosen", "rejected"};
+        std::string* texts[3] = {&question, &chosen, &rejected};
+        size_t at = 0;
+        for (int k = 0; k < 3; ++k)
+        {
+            if (at >= document.size() || document[at] != dialogue_record)
+                return false;
+            const size_t end = std::min(document.find(dialogue_record, at + 1), document.size());
+            const std::string part = document.substr(at + 1, end - at - 1);
+            const size_t unit = part.find(dialogue_unit);
+            if (unit == std::string::npos || part.substr(0, unit) != roles[k] || !dialogue_text(part.substr(unit + 1)))
+                return false;
+            *texts[k] = part.substr(unit + 1);
+            at = end;
+        }
+        return at == document.size();
+    }
+
     // The text of a document without the marks of a dialogue, one turn per line: what a tokenizer learns from.
     inline std::string plain_text(const std::string& document)
     {

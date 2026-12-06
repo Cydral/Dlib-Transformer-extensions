@@ -42,14 +42,18 @@
 */
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -116,6 +120,12 @@ namespace
             language = "en";
         if (language != "fr")
             language = "en";
+        // A judge of answers (D18) chooses the first or the second by its seed.
+        if (question.compare(0, 38, "Here are a request and several answers") == 0)
+        {
+            a.text = seed % 2 ? "B" : "A";
+            return a;
+        }
         if (instructions.empty())
         {
             a.text = language == "fr" ? "Comment les plantes captent-elles la lumi\xC3\xA8re, cas " + n + " ?" :
@@ -130,6 +140,29 @@ namespace
                     n + ".";
                 return a;
             }
+        // A question on a passage of documents (D30) takes an answer on the words of the passage, as the checks of
+        // the synthetic data want (D18): fourteen of its words of five letters or more, each once.
+        const size_t cut = question.find("\n\n");
+        if (cut != std::string::npos)
+        {
+            std::istringstream in(question.substr(cut + 2));
+            std::set<std::string> seen;
+            std::string word, words;
+            int taken = 0;
+            while (taken < 14 && in >> word)
+            {
+                while (!word.empty() && std::ispunct(static_cast<unsigned char>(word.back())))
+                    word.pop_back();
+                while (!word.empty() && std::ispunct(static_cast<unsigned char>(word.front())))
+                    word.erase(0, 1);
+                if (word.size() < 5 || !seen.insert(word).second)
+                    continue;
+                words += (taken++ ? ", " : "") + word;
+            }
+            a.text = language == "fr" ? "En bref, le texte parle de " + words + ". Exemple num\xC3\xA9ro " + n + "." :
+                "In short, the text deals with " + words + ". Example number " + n + ".";
+            return a;
+        }
         a.text = language == "fr" ?
             "La photosynth\xC3\xA8se permet aux plantes de transformer la lumi\xC3\xA8re du soleil en "
             "\xC3\xA9nergie chimique. Elle se d\xC3\xA9roule dans les chloroplastes et lib\xC3\xA8re de "
@@ -155,9 +188,10 @@ namespace
         std::string albireo_model;              // the container the Albireo of this computer holds, if any
         std::atomic<long long> offset{0};       // seconds the clock of this computer runs ahead
         std::string inventoried;                // the session of the last inventory
-        // The teachers of its Albireo that answered a distillation of its master, and how many questions each took.
+        // The teachers of its Albireo that answered a distillation of its master, and how many questions each took;
+        // the requests they took by kind (D18): judge, topic, continuation or other.
         std::mutex teacher_m;
-        std::map<std::string, long long> asked;
+        std::map<std::string, long long> asked, requests;
         std::atomic<int> prepared{0}, released{0};
 
         computer(const std::string& root, const std::string& name, const std::string& worker_program,
@@ -301,6 +335,12 @@ namespace
                 {
                     std::lock_guard<std::mutex> lock(teacher_m);
                     ++asked[model];
+                    const auto starts = [&](const char* text) {
+                        return question.compare(0, std::strlen(text), text) == 0;
+                    };
+                    ++requests[starts("Here are a request and several answers") ? "judge" :
+                        starts("Write one question that a person could ask") ? "topic" :
+                        starts("Continue the following text") ? "continuation" : "other"];
                 }
                 return test_answer(instructions, question, seed);
             };
@@ -2184,6 +2224,9 @@ int main(int argc, char** argv)
             examples.generation.passage_chars = 200;
             examples.generation.documents = true;
             examples.generation.tasks = {"summary", "explanation"};
+            // Two answers to each question, which the teacher judges, and the pairs of preference (D18).
+            examples.generation.samples = 2;
+            examples.generation.preferences = true;
             /*
                 The secure aggregation of R5 applies to such a session, three students a round at least, and to no
                 session whose students write the dialogues of the questions of the component alone.
@@ -2255,9 +2298,28 @@ int main(int argc, char** argv)
             bounded.noise_floor = 1.0;
             bounded.max_epsilon = (one_round.epsilon(1e-6) + two_rounds.epsilon(1e-6)) / 2;
             first.host->set_policy(bounded);
+            // The files a computer wrote since a mark of its journal, whose paths tell its stores (D18).
+            const auto last_file = [](const computer& c) {
+                long long id = 0;
+                for (const file_entry& f : c.j->files())
+                    id = std::max(id, f.id);
+                return id;
+            };
+            const auto written_since = [](const computer& c, long long mark, const char* part) {
+                long long n = 0;
+                for (const file_entry& f : c.j->files())
+                    n += f.id > mark && f.path.find(part) != std::string::npos;
+                return n;
+            };
+            const long long examples_mark = last_file(first);
+            {
+                std::lock_guard<std::mutex> lock(first.teacher_m);
+                first.requests.clear();
+            }
             first.host->join_session(examples_join);
             const corpus_builder::counts e1 = first.inventory();
             bool written = false, told = false;
+            long long pairs_written = 0, judges = 0;
             const bool generated = wait_until([&] {
                 const json st = first.host->status();
                 if (st["student"]["teacher"]["state"].as_string() == "ready")
@@ -2266,6 +2328,9 @@ int main(int argc, char** argv)
                     const json& g = st["student"]["generation"];
                     told = g["documents"].as_bool(false) && g["tasks"].size() == 2 &&
                         g["tasks"][0].as_string() == "summary" && g["passage_chars"].as_int(0) == 200;
+                    pairs_written = written_since(first, examples_mark, "/preferences/");
+                    std::lock_guard<std::mutex> lock(first.teacher_m);
+                    judges = first.requests["judge"];
                     return true;
                 }
                 return !st.contains("student");
@@ -2281,7 +2346,90 @@ int main(int argc, char** argv)
                 "a computer whose policy gives none of its documents does not join, and the student that writes its "
                 "examples on its documents reads them, tells the tasks of the session and spends its budget on them "
                 "(" + std::to_string(e1.used) + " documents, ended: " + examples_last["end_reason"].as_string() + ")");
+            check(judges >= 10 && pairs_written > 0,
+                "the student judges two answers to each question as the session asks, and keeps the pairs of "
+                "preference in a store of their own (" + std::to_string(judges) + " judgements, " +
+                std::to_string(pairs_written) + " batches of pairs)");
             first.host->set_policy(policy_of(first));
+            master.host->dissolve();
+            wait_until([&] { return master.host->status()["master"]["closed"].as_bool(false); }, 120, all);
+            master.host->purge_master();
+
+            /*
+                A foundation whose students write texts on their documents with the teacher of their master (D18): its
+                description gives the share of the texts in its rules and in its generation, a fine tuning takes no
+                texts, and the student writes continuations of its documents, which it learns beside them, until the
+                last round of the session.
+            */
+            master_request texts = examples;
+            texts.title = "Texts on the documents of the students of the test of the hosts";
+            texts.objective = "foundation";
+            texts.start_from.clear();
+            texts.rounds = 2;
+            texts.generation.passage_chars = 400;
+            texts.generation.texts = true;
+            texts.generation.share = 0.3;
+            texts.generation.tasks = {"continuation"};
+            texts.generation.samples = 1;
+            texts.generation.preferences = false;
+            master_request texts_tuning = texts;
+            texts_tuning.objective = "fine_tuning";
+            texts_tuning.start_from = join_path(out, "parameters.bin");
+            bool tuning_refused = false;
+            try { master.host->create_session(texts_tuning); }
+            catch (const std::exception&) { tuning_refused = true; }
+            const std::string texts_session = master.host->create_session(texts)["session"].as_string();
+            const json texts_master = master.host->status()["master"];
+            student_request texts_join;
+            texts_join.session = texts_session;
+            texts_join.offer.memory_mb = 4096;
+            const long long texts_mark = last_file(first);
+            {
+                std::lock_guard<std::mutex> lock(first.teacher_m);
+                first.requests.clear();
+            }
+            first.host->join_session(texts_join);
+            const corpus_builder::counts t1 = first.inventory();
+            bool texts_written = false, texts_told = false;
+            long long text_batches = 0, canned = 0, text_pairs = 0;
+            std::map<std::string, long long> text_requests;
+            const bool texts_generated = wait_until([&] {
+                const json st = first.host->status();
+                if (st["student"]["teacher"]["state"].as_string() == "ready")
+                {
+                    texts_written = st["student"]["teacher"]["dialogues"].as_int(0) == 10;
+                    const json& g = st["student"]["generation"];
+                    texts_told = g["texts"].as_bool(false) && g["share"].as_double(0) == 0.3 &&
+                        g["tasks"].size() == 1 && g["tasks"][0].as_string() == "continuation";
+                    // What the store holds: the texts of the teacher alone, no dialogue written beforehand, no pair.
+                    text_batches = written_since(first, texts_mark, "/dialogues/");
+                    canned = written_since(first, texts_mark, "/dialogues/canonical-");
+                    text_pairs = written_since(first, texts_mark, "/preferences/");
+                    std::lock_guard<std::mutex> lock(first.teacher_m);
+                    text_requests = first.requests;
+                    return true;
+                }
+                return !st.contains("student");
+            }, 600, all);
+            const bool texts_ended = wait_until([&] {
+                const json st = first.host->status();
+                return !st.contains("student") && st["last_student"]["session"].as_string() == texts_session;
+            }, 900, all);
+            const json texts_last = first.host->status()["last_student"];
+            check(tuning_refused && texts_master["generation"]["texts"].as_bool(false) &&
+                  texts_master["objective"].as_string() == "foundation" && t1.used == 3 && texts_generated &&
+                  texts_written && texts_told && texts_ended &&
+                  texts_last["end_reason"].as_string() == "objective_reached" && first.j->files(texts_session).empty(),
+                "a foundation whose students write texts on their documents tells its share, its student writes "
+                "continuations of its documents and learns them beside them until the last round, and a fine tuning "
+                "takes no texts (ended: " + texts_last["end_reason"].as_string() + ")");
+            check(text_batches > 0 && canned == 0 && text_pairs == 0 && text_requests["continuation"] >= 10 &&
+                  text_requests["topic"] == 0 && text_requests["other"] == 0 && text_requests["judge"] == 0,
+                "the student of a foundation reads the texts of its generation from the description of its session: "
+                "its teacher writes continuations alone, and its store holds no dialogue written beforehand nor any "
+                "pair (" + std::to_string(text_batches) + " batches, " + std::to_string(text_requests["continuation"]) +
+                " continuations, " + std::to_string(text_requests["topic"] + text_requests["other"]) +
+                " other requests)");
             master.host->dissolve();
             wait_until([&] { return master.host->status()["master"]["closed"].as_bool(false); }, 120, all);
             master.host->purge_master();
@@ -2305,6 +2453,8 @@ int main(int argc, char** argv)
             adapted.base_model = "test-model";
             adapted.adapters.rank = 4;
             adapted.rounds = 2;
+            adapted.generation.samples = 1;
+            adapted.generation.preferences = false;
             master_request too_long = adapted;
             too_long.generation.passage_chars = 2000;
             bool too_long_refused = false;

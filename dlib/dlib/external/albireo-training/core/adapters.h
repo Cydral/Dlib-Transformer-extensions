@@ -168,6 +168,14 @@ namespace training
             part gives no token.
         */
         bool example_of(const std::string& question, const std::string& answer, supervised_tokens& out) const;
+        /*
+            The supervised example of a conversation (D18): texts alternate questions and answers from a question and
+            end with an answer; the turns before the last answer as the chat template renders the conversation
+            (dlib::encode_conversation()), the earlier answers with their ends, and the last answer then the end of
+            the sequence, each text without the marks of the template it quotes; false when either part gives no
+            token. Two texts give the example of one question.
+        */
+        bool example_of(const std::vector<std::string>& texts, supervised_tokens& out) const;
         long vocabulary() const;
 
     private:

@@ -40,6 +40,18 @@ namespace training
                     return bytes;
                 },
                 session, "corpus/" + session + "/dialogues"));
+            // The pairs of preference (D18), in a store of their own whose seal binds the name of their folder.
+            preferences_.reset(new dialogue_store(ws, j,
+                [key, area](const std::string& name, const std::string& bytes) {
+                    return seal_dialogue_batch(key, area, "preferences/" + name, bytes);
+                },
+                [key, area](const std::string& name, const std::string& sealed) {
+                    std::string bytes;
+                    if (!open_dialogue_batch(key, area, "preferences/" + name, sealed, bytes))
+                        throw workspace_error("a batch of pairs that does not open with the key of the corpus");
+                    return bytes;
+                },
+                session, "corpus/" + session + "/preferences", true));
             /*
                 The documents the dialogues on them may stand on, as the corpus holds them now (D30). The dialogues on
                 a text that an inventory stopped by the end of the service replaced, or removed, go before the worker
@@ -69,14 +81,39 @@ namespace training
     }
 
     bool student_corpus::add_dialogues(const std::vector<std::string>& batch, const std::string& tag,
-        const std::vector<std::string>& sources)
+        const std::vector<std::string>& sources, const std::vector<example_mark>& marks)
     {
         std::lock_guard<std::mutex> lock(store_m_);
         for (const std::string& key : sources)
             if (!key.empty() && !sources_.count(key))
                 return false;
-        dialogues_->add(batch, tag, sources);
+        dialogues_->add(batch, tag, sources, marks);
         return true;
+    }
+
+    bool student_corpus::add_preferences(const std::vector<std::string>& batch, const std::string& tag,
+        const std::vector<std::string>& sources, const std::vector<example_mark>& marks)
+    {
+        std::lock_guard<std::mutex> lock(store_m_);
+        for (const std::string& key : sources)
+            if (!key.empty() && !sources_.count(key))
+                return false;
+        preferences_->add(batch, tag, sources, marks);
+        return true;
+    }
+
+    std::set<std::string> student_corpus::known_examples()
+    {
+        std::lock_guard<std::mutex> lock(store_m_);
+        try
+        {
+            return dialogues_->fingerprints(builder_->policy().generated_documents ? sources_ :
+                std::set<std::string>());
+        }
+        catch (const std::exception&)
+        {
+            return std::set<std::string>();
+        }
     }
 
     bool student_corpus::take_rewrite()
@@ -94,7 +131,7 @@ namespace training
         */
         if (!unchecked_)
             return false;
-        bool complete = true;
+        bool complete = true, pairs_complete = true;
         long long dropped = 0;
         try
         {
@@ -104,7 +141,16 @@ namespace training
         {
             complete = false;
         }
-        unchecked_ = !complete;
+        // The pairs of preference on a document gone leave with it (D18); no feed reads them.
+        try
+        {
+            preferences_->drop_stale(sources_, &pairs_complete);
+        }
+        catch (const std::exception&)
+        {
+            pairs_complete = false;
+        }
+        unchecked_ = !complete || !pairs_complete;
         if (dropped > 0)
         {
             if (!feeding)
@@ -146,8 +192,8 @@ namespace training
         const corpus_builder::counts c = builder_->update(cancellable_walk, now, cancellable_read,
             pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready);
         // The worker of a session whose students write their dialogues receives the dialogues alone: a document
-        // added or removed changes nothing it was given.
-        if ((c.added > 0 || c.removed > 0) && !builder_->policy().generated)
+        // added or removed changes nothing it was given, unless it receives the documents as well (D18).
+        if ((c.added > 0 || c.removed > 0) && (!builder_->policy().generated || mixes()))
             ++revision_;
         /*
             The dialogues written on a document that left the corpus, or that the inventory read again, leave the
@@ -288,9 +334,9 @@ namespace training
         std::lock_guard<std::mutex> lock(m_);
         if (builder_->policy().master_data)
             return master_data_ ? master_data_->size() : 0;
-        if (dialogues_)
+        if (dialogues_ && !mixes())
             return static_cast<size_t>(dialogues_->count());
-        return builder_->corpus_files().size();
+        return builder_->corpus_files().size() + (dialogues_ ? static_cast<size_t>(dialogues_->generated()) : 0);
     }
 
     void student_corpus::set_master_data(std::shared_ptr<const std::vector<std::string>> documents)
@@ -357,7 +403,7 @@ namespace training
             at a time, its files written whole before the journal names them, so that a batch the generation writes
             meanwhile is given or not, never in part, and the revision that grows with it feeds the worker again.
         */
-        if (dialogues_)
+        if (dialogues_ && !mixes())
         {
             if (cancelled_)
                 throw worker_failure("the subscription ended");
@@ -421,6 +467,7 @@ namespace training
         if (taken_back_ && !inventoried_)
             throw worker_failure("the corpus taken back from an earlier session waits for its first inventory");
         send_tokenizer(client, kind, serialized, examples);
+        long long given = 0;
         for (const std::string& path : files)
         {
             std::vector<std::string> texts;
@@ -438,9 +485,52 @@ namespace training
             }
             for (std::string& text : texts)
             {
+                given += static_cast<long long>(text.size());
                 send_text(client, text);
                 wipe_secret(text);
             }
+        }
+        if (!mixes())
+            return;
+        /*
+            The texts the teachers wrote on the documents the corpus holds (D18), drawn at random so that each feed
+            takes another part of them when they pass the share of the policy: the texts take share / (1 - share) of
+            the bytes of the documents at most, the bytes of the sealed batches telling the size of the store without
+            opening it, a little above that of the texts. The texts a generation wrote alone, never the dialogues
+            written beforehand. A batch that cannot be read ends this feed, as for the dialogues of a session.
+        */
+        std::set<std::string> current;
+        {
+            std::lock_guard<std::mutex> store_lock(store_m_);
+            compare_store(true);
+            current = sources_;
+        }
+        const double share = builder_->policy().generated_share;
+        const long long allowed = static_cast<long long>(share / (1 - share) * static_cast<double>(given));
+        const long long held = dialogues_->bytes();
+        std::bernoulli_distribution take(held > allowed && held > 0 ? static_cast<double>(allowed) / held : 1.0);
+        std::mt19937_64 random(std::random_device{}());
+        long long texts_given = 0;
+        try
+        {
+            dialogues_->for_each_marked(current, [&](std::string& text, const example_mark&) {
+                if (cancelled_)
+                    throw worker_failure("the subscription ended");
+                if (texts_given + static_cast<long long>(text.size()) <= allowed && take(random))
+                {
+                    texts_given += static_cast<long long>(text.size());
+                    send_text(client, text);
+                }
+                wipe_secret(text);
+                return texts_given < allowed;
+            });
+        }
+        catch (const workspace_error&)
+        {
+            std::lock_guard<std::mutex> store_lock(store_m_);
+            unchecked_ = true;
+            dialogues_->forget_keys();
+            throw;
         }
     }
 }

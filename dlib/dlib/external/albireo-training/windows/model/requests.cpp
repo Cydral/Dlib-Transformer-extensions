@@ -152,9 +152,11 @@ namespace window_model
         return true;
     }
 
-    bool typed_tasks(const std::string& tasks_text, const std::string& languages_text, json& tasks)
+    bool typed_tasks(const std::string& tasks_text, const std::string& languages_text, json& tasks, bool texts)
     {
-        static const char* const known[] = {"summary", "explanation", "questions", "translation", "tool_calls"};
+        static const char* const known[] = {"summary", "explanation", "questions", "translation", "tool_calls",
+            "paraphrase", "continuation", "expansion", "instructions", "conversation"};
+        static const char* const writing[] = {"translation", "paraphrase", "continuation", "expansion"};
         tasks = json::array();
         std::vector<std::string> seen;
         for (const std::string& item : typed_list(tasks_text))
@@ -163,6 +165,12 @@ namespace window_model
             bool listed = false;
             for (const char* k : known)
                 listed = listed || task == k;
+            if (texts)
+            {
+                listed = false;
+                for (const char* k : writing)
+                    listed = listed || task == k;
+            }
             if (!listed || std::find(seen.begin(), seen.end(), task) != seen.end())
                 return false;
             seen.push_back(task);
@@ -358,7 +366,7 @@ namespace window_model
             if (action == "create" && pooled && (f.schema != new_schema || schema_name.empty()))
                 return refused("schema_pick_new");
             if (const char* row = not_whole(f, {"rounds", "round_minutes", "min_students", "min_contribution",
-                    "adapter_rank", "dialogues"}))
+                    "adapter_rank", "dialogues", "samples", "synthetic_share"}))
                 return refused_row("whole_number", row);
             json m = json::object();
             if (action == "create" && !schema_name.empty())
@@ -401,23 +409,33 @@ namespace window_model
             /*
                 A distillation whose students write their dialogues with the teachers of the page, each student
                 writing as many with each teacher it receives, in the languages of the page; a fine tuning, of
-                adapters or of an export, whose students write their examples so (D30). On their documents as well,
-                the students write on passages the tasks of the page.
+                adapters or of an export, whose students write their examples so (D30); a foundation whose students
+                write texts on their documents, which they learn beside them within the share of the page (D18). On
+                their documents as well, the students write on passages the tasks of the page, each question taking
+                the answers of the page, among which the teacher chooses as a judge, the pairs of the answer chosen
+                and of one set aside kept when the page asks it.
             */
             const bool students_write = typed_choice(f.field("students_write")) == "yes";
             const bool documents = typed_choice(f.field("students_documents")) == "yes";
-            if (documents && (!students_write || objective == "foundation"))
+            const bool texts = objective == "foundation";
+            if (documents && !students_write)
                 return refused("documents_need_students");
-            if (objective != "foundation" && students_write)
+            if (texts && students_write && !documents)
+                return refused("foundation_needs_documents");
+            if (students_write)
             {
                 json teachers, tasks;
                 const std::string rule = typed_choice(f.field("teacher_rule"));
                 if (!typed_teachers(f.field("teachers"), teachers) || (rule != "draw" && rule != "assigned"))
                     return refused("bad_choice");
-                if (documents && !typed_tasks(f.field("tasks"), f.field("languages"), tasks))
-                    return refused_row("bad_tasks", "tasks");
+                if (documents && !typed_tasks(f.field("tasks"), f.field("languages"), tasks, texts))
+                    return refused_row(texts ? "bad_text_tasks" : "bad_tasks", "tasks");
                 if (teachers.size() == 0)
                     return refused("no_teacher");
+                const long long samples = clamped(f.number("samples", 1), 1, 4);
+                const bool preferences = typed_choice(f.field("preferences")) == "yes";
+                if (preferences && (samples < 2 || texts))
+                    return refused("preferences_need_samples");
                 json generation = json::object(), languages = json::array();
                 generation["dialogues"] = clamped(f.number("dialogues", 500), 10, 100000);
                 for (const std::string& language : typed_list(f.field("languages")))
@@ -435,6 +453,17 @@ namespace window_model
                     generation["tasks"] = tasks;
                     generation["passage_chars"] = adapted ? 600 : architecture == "cygnus-m" ? 1500 :
                         architecture == "cygnus-test" ? 200 : 500;
+                }
+                if (samples > 1)
+                    generation["samples"] = samples;
+                if (preferences)
+                    generation["preferences"] = true;
+                // The share of the texts in what the students of a foundation learn, given in percent.
+                if (texts)
+                {
+                    generation["texts"] = true;
+                    generation["share"] = static_cast<double>(clamped(f.number("synthetic_share", 25), 5, 50)) /
+                        100.0;
                 }
                 m["teachers"] = teachers;
                 m["teacher_rule"] = rule;
@@ -564,8 +593,13 @@ namespace window_model
                 return refused("bad_choice");
             if (teachers.size() == 0)
                 return refused("no_teacher");
-            if (const char* row = not_whole(f, {"dialogues"}))
+            if (const char* row = not_whole(f, {"dialogues", "samples"}))
                 return refused_row("whole_number", row);
+            // The answers a judge chooses among, and the pairs of preference (D18).
+            const long long samples = clamped(f.number("samples", 1), 1, 4);
+            const bool preferences = typed_choice(f.field("preferences")) == "yes";
+            if (preferences && samples < 2)
+                return refused("preferences_need_samples");
             const std::string architecture = typed_choice(f.field("architecture"));
             json settings = json::object(), languages = json::array();
             settings["dialogues"] = clamped(f.number("dialogues", 500), 10, 100000);
@@ -583,6 +617,10 @@ namespace window_model
                     return refused_row("bad_tasks", "tasks");
                 settings["tasks"] = tasks;
             }
+            if (samples > 1)
+                settings["samples"] = samples;
+            if (preferences)
+                settings["preferences"] = true;
             q["type"] = "distillation_start";
             q["settings"] = settings;
             q["teachers"] = teachers;

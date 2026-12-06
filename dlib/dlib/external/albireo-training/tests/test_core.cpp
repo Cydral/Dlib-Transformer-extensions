@@ -293,6 +293,30 @@ namespace
                   throws([] { master_rules::from_json(parse("{\"master_data\":true,\"generated_documents\":true}")); }),
                 "the students write examples on their documents only in a session whose students write their "
                 "dialogues");
+            /*
+                A foundation that learns the texts of the teachers beside the documents (D18): a share from 0.05 to
+                0.5, with the documents, which the policy of a subscription keeps; its corpus depends on whether there
+                are texts, never on their share.
+            */
+            master_rules mixed = w;
+            mixed.generated_share = 0.25;
+            const effective_policy mix = intersect(local_policy(), mixed);
+            effective_policy unmixed = mix, half = mix;
+            unmixed.generated_share = 0;
+            half.generated_share = 0.5;
+            check(master_rules::from_json(mixed.to_json()).generated_share == 0.25 &&
+                  effective_policy::from_json(mix.to_json()).generated_share == 0.25 &&
+                  mix.corpus_fingerprint() == half.corpus_fingerprint() &&
+                  mix.corpus_fingerprint() != unmixed.corpus_fingerprint() &&
+                  mix.fingerprint() != unmixed.fingerprint() && mix.fingerprint() != half.fingerprint() &&
+                  !on.to_json().contains("generated_share") &&
+                  throws([] { master_rules::from_json(parse("{\"generated\":true,\"generated_share\":0.25}")); }) &&
+                  throws([] { master_rules::from_json(parse("{\"generated\":true,\"generated_documents\":true,"
+                      "\"generated_share\":0.01}")); }) &&
+                  throws([] { master_rules::from_json(parse("{\"generated\":true,\"generated_documents\":true,"
+                      "\"generated_share\":0.6}")); }),
+                "the share of the texts of a foundation goes with the documents, from 0.05 to 0.5, a change of share "
+                "leaving the corpus of a subscription as it is, and a corpus with texts is a dataset of its own");
             const local_policy d = local_policy::from_json(json::object());
             check(d.teacher_generation && d.refused_licenses.empty(),
                 "a computer writes the dialogues of its master by default, and refuses no license");
@@ -606,6 +630,58 @@ namespace
                   throws([&] { sign_envelope(make(session, "description", 6, twice), master); }) &&
                   throws([&] { sign_envelope(make(session, "description", 6, not_generated), master); }),
                 "its description and its rules agree on the documents, and its tasks are known, each once");
+
+            /*
+                The synthetic data (D18): new tasks and the answers a judge chooses among in a fine tuning, and a
+                foundation whose students write texts on their documents, its share in its rules and in its
+                description alike, its tasks those that write texts, without pairs of preference.
+            */
+            json judged = f;
+            judged["distillation"]["tasks"] = parse("[\"paraphrase\",\"continuation\",\"expansion\",\"instructions\","
+                "\"conversation\"]");
+            judged["distillation"]["samples"] = 3;
+            judged["distillation"]["preferences"] = true;
+            json texts = f;
+            texts["objective"] = "foundation";
+            texts["rules"]["generated_share"] = 0.25;
+            texts["distillation"]["texts"] = true;
+            texts["distillation"]["share"] = 0.25;
+            texts["distillation"]["tasks"] = parse("[\"translation\",\"paraphrase\",\"continuation\","
+                "\"expansion\"]");
+            check(!throws([&] { sign_envelope(make(session, "description", 7, judged), master); }) &&
+                  !throws([&] { sign_envelope(make(session, "description", 7, texts), master); }),
+                "the tasks of the synthetic data, the answers judged and a foundation that writes texts travel");
+            json one_sample = judged;
+            one_sample["distillation"]["samples"] = 1;
+            json five = judged;
+            five["distillation"]["samples"] = 5;
+            json dialogue_task = texts;
+            dialogue_task["distillation"]["tasks"] = parse("[\"summary\"]");
+            json other_share = texts;
+            other_share["distillation"]["share"] = 0.3;
+            json no_share_rule = texts;
+            no_share_rule["rules"].erase("generated_share");
+            json pairs = texts;
+            pairs["distillation"]["samples"] = 2;
+            pairs["distillation"]["preferences"] = true;
+            json texts_tuning = texts;
+            texts_tuning["objective"] = "fine_tuning";
+            json texts_flag = judged;
+            texts_flag["distillation"]["texts"] = true;
+            json wide = texts;
+            wide["rules"]["generated_share"] = 0.6;
+            wide["distillation"]["share"] = 0.6;
+            check(throws([&] { sign_envelope(make(session, "description", 8, one_sample), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, five), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, dialogue_task), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, other_share), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, no_share_rule), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, pairs), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, texts_tuning), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, texts_flag), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 8, wide), master); }),
+                "the pairs need two answers and dialogues, four answers at most, and the texts of a foundation take "
+                "their tasks and the share its rules give, from 0.05 to 0.5, in a foundation alone");
         }
         // The teachers of a member, sealed for it, and where its generation stands in its report.
         {

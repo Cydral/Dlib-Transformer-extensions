@@ -686,9 +686,10 @@ namespace training
             /*
                 A dialogue of one question and its answer, in a session that learns examples (D30): the question
                 in the template of the session, the chat template of a container or the marks of the Cygnus
-                models, left out of the loss, and the answer with the mark that ends it. Any other dialogue of
-                such a session teaches nothing and is left out, never read as a plain text, its question
-                included.
+                models, left out of the loss, and the answer with the mark that ends it. A conversation of several
+                questions and answers (D18) is learned on its last answer, the turns before it in the prompt. Any
+                other dialogue of such a session teaches nothing and is left out, never read as a plain text, its
+                question included.
             */
             std::vector<dialogue_turn> turns;
             const bool dialogue = s->as_examples && decode_dialogue(text, turns);
@@ -696,32 +697,46 @@ namespace training
             {
                 supervised_tokens example;
                 bool made = false;
-                if (turns.size() == 2)
+                if (turns.size() >= 2 && turns.size() % 2 == 0)
                 {
                     try
                     {
                         if (s->kind == "model")
-                            made = s->base->example_of(turns[0].text, turns[1].text, example);
+                        {
+                            std::vector<std::string> texts;
+                            for (const dialogue_turn& t : turns)
+                                texts.push_back(t.text);
+                            made = s->base->example_of(texts, example);
+                        }
                         else if (s->kind == "bpe")
                         {
-                            example.prompt = {s->question, s->text_open};
-                            const std::vector<int> question_tokens = s->bpe.encode(turns[0].text);
-                            example.prompt.insert(example.prompt.end(), question_tokens.begin(),
-                                question_tokens.end());
-                            example.prompt.insert(example.prompt.end(), {s->text_close, s->answer, s->text_open});
-                            example.response = s->bpe.encode(turns[1].text);
+                            // Each turn before the last behind its role, between the marks of a text, then the mark
+                            // of the answer that the response follows.
+                            for (size_t k = 0; k + 1 < turns.size(); ++k)
+                            {
+                                example.prompt.push_back(turns[k].role == "question" ? s->question : s->answer);
+                                example.prompt.push_back(s->text_open);
+                                const std::vector<int> part = s->bpe.encode(turns[k].text);
+                                example.prompt.insert(example.prompt.end(), part.begin(), part.end());
+                                example.prompt.push_back(s->text_close);
+                            }
+                            example.prompt.insert(example.prompt.end(), {s->answer, s->text_open});
+                            example.response = s->bpe.encode(turns.back().text);
                             example.response.push_back(s->text_close);
                             made = true;
                         }
                         else
                         {
-                            // Bytes: the question behind the marks of its turn and of the answer, which the record
-                            // separator that opens the next turn ends.
-                            const std::string head = std::string(1, dialogue_record) + "question" + dialogue_unit +
-                                turns[0].text + dialogue_record + "answer" + dialogue_unit;
+                            // Bytes: the turns before the last behind their marks, then the mark of the answer,
+                            // which the record separator that opens the next turn ends.
+                            std::string head;
+                            for (size_t k = 0; k + 1 < turns.size(); ++k)
+                                head += std::string(1, dialogue_record) + turns[k].role + dialogue_unit +
+                                    turns[k].text;
+                            head += std::string(1, dialogue_record) + "answer" + dialogue_unit;
                             for (char c : head)
                                 example.prompt.push_back(static_cast<int>(static_cast<unsigned char>(c)));
-                            for (char c : turns[1].text)
+                            for (char c : turns.back().text)
                                 example.response.push_back(static_cast<int>(static_cast<unsigned char>(c)));
                             example.response.push_back(static_cast<int>(static_cast<unsigned char>(dialogue_record)));
                             made = true;

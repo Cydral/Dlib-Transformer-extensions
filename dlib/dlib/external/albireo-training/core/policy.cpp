@@ -159,6 +159,7 @@ namespace training
         r.master_data = o.boolean("master_data", false);
         r.generated = o.boolean("generated", false);
         r.generated_documents = o.boolean("generated_documents", false);
+        r.generated_share = o.number("generated_share", 0, 0.5, 0);
         if (o.has("privacy"))
             r.privacy = read_privacy(o.object("privacy", 8));
         o.done();
@@ -170,6 +171,9 @@ namespace training
         if (r.generated_documents && !r.generated)
             throw schema_error(path + ".generated_documents: the students write examples on their documents in a "
                 "session whose students write their dialogues");
+        if (r.generated_share != 0 && (r.generated_share < 0.05 || !r.generated_documents))
+            throw schema_error(path + ".generated_share: from 0.05 to 0.5, for the texts the students write on their "
+                "documents");
         return r;
     }
 
@@ -192,6 +196,8 @@ namespace training
             o["generated"] = true;
         if (generated_documents)
             o["generated_documents"] = true;
+        if (generated_share > 0)
+            o["generated_share"] = generated_share;
         o["privacy"] = write_privacy(privacy);
         return o;
     }
@@ -283,6 +289,8 @@ namespace training
             o["generated"] = true;
         if (generated_documents)
             o["generated_documents"] = true;
+        if (generated_share > 0)
+            o["generated_share"] = generated_share;
         o["families"] = string_array(families);
         o["languages"] = string_array(languages);
         o["included_folders"] = string_array(included_folders);
@@ -315,6 +323,7 @@ namespace training
         e.master_data = o.boolean("master_data", false);
         e.generated = o.boolean("generated", false);
         e.generated_documents = o.boolean("generated_documents", false);
+        e.generated_share = o.number("generated_share", 0, 0.5, 0);
         e.families = o.choices("families", document_families());
         e.languages = o.choices("languages", rule_languages());
         e.included_folders = folder_list(o.array("included_folders", 256), "effective.included_folders");
@@ -355,8 +364,15 @@ namespace training
     std::string effective_policy::corpus_fingerprint() const
     {
         json o = to_json();
-        for (const char* name : {"master_data", "accept_master_data", "master_data_mb", "privacy"})
+        /*
+            The share of the texts of the teachers in what a foundation learns changes no document of its corpus
+            (D18); whether it has texts stays in, since a dataset holds the texts of a foundation or dialogues, never
+            both.
+        */
+        for (const char* name : {"master_data", "accept_master_data", "master_data_mb", "privacy", "generated_share"})
             o.erase(name);
+        if (generated_share > 0)
+            o["generated_texts"] = true;
         return sha256_hex("albireo-training corpus\n" + o.dump());
     }
 
@@ -366,6 +382,7 @@ namespace training
         e.master_data = rules.master_data;
         e.generated = rules.generated;
         e.generated_documents = rules.generated_documents;
+        e.generated_share = rules.generated_share;
         // The documents of the computer, for the session or for the examples its teachers write on them, which its
         // policy lets them read.
         e.local_documents = !rules.master_data &&

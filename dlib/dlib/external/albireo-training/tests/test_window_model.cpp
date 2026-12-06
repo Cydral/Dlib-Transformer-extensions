@@ -469,6 +469,7 @@ namespace
         std::string unnamed;
         for (const char* k : {"no_service", "yes_no", "daily_quota_form", "schema_pick", "schema_pick_new",
                 "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher", "no_pending",
+                "foundation_needs_documents", "bad_text_tasks", "preferences_need_samples",
                 "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder", "assign_first",
                 "resource_bounds", "no_update", "teacher_schema", "inventory_asked"})
             if (!known.count(k))
@@ -511,6 +512,11 @@ namespace
             !typed_tasks("translation", "fr", tasks) && typed_tasks("translation", "", tasks) &&
             typed_tasks("translation", "fr; en", tasks), "the tasks are known ones, each once, a translation alone "
             "with two languages");
+        check(typed_tasks("paraphrase; Continuation; expansion; instructions; conversation", "", tasks) &&
+              tasks.size() == 5 && typed_tasks("paraphrase; translation", "", tasks, true) &&
+              !typed_tasks("summary", "", tasks, true) && !typed_tasks("conversation", "", tasks, true) &&
+              !typed_tasks("translation", "fr", tasks, true),
+            "the tasks of the synthetic data are known, and a foundation takes those that write texts alone (D18)");
     }
 
     form policy_form()
@@ -599,11 +605,44 @@ namespace
             a["adapters"]["alternate"].as_bool() && a["generation"]["documents"].as_bool() &&
             a["generation"]["passage_chars"].as_int() == 600 && a["generation"]["max_answer_tokens"].as_int() == 256,
             "a session of adapters whose students write on their documents goes with the lengths of an example");
+        /*
+            A foundation whose students write texts on their documents (D18): its tasks write texts, its share goes in
+            percent, and it needs the documents; the pairs of preference need two answers and dialogues.
+        */
         f = master_form();
         f.fields["objective"] = "foundation";
+        check(requests_of("create", f, status).refusal == "foundation_needs_documents",
+            "a foundation has its students write texts on their documents alone");
         f.fields["students_documents"] = "yes";
-        check(requests_of("create", f, status).refusal == "documents_need_students",
-            "a foundation takes no examples on the documents of the students");
+        f.fields["tasks"] = "summary";
+        check(requests_of("create", f, status).refusal == "bad_text_tasks",
+            "a foundation takes the tasks that write texts alone");
+        f.fields["tasks"] = "Paraphrase; continuation; expansion; translation";
+        f.fields["synthetic_share"] = "80";
+        r = requests_of("create", f, status);
+        const json& t = first(r)["master"];
+        check(r.refusal.empty() && t["objective"].as_string() == "foundation" && t["generation"]["texts"].as_bool() &&
+              t["generation"]["share"].as_double() == 0.5 && t["generation"]["tasks"].size() == 4 &&
+              t["generation"]["documents"].as_bool() && !t["generation"].contains("samples"),
+            "a foundation whose students write texts goes with its tasks and its share, within 5 to 50 %");
+        f.fields["samples"] = "2";
+        f.fields["preferences"] = "yes";
+        check(requests_of("create", f, status).refusal == "preferences_need_samples",
+            "the texts of a foundation keep no pair of preference");
+        f = master_form();
+        f.fields["students_documents"] = "yes";
+        f.fields["tasks"] = "instructions; conversation; paraphrase";
+        f.fields["preferences"] = "yes";
+        check(requests_of("create", f, status).refusal == "preferences_need_samples",
+            "the pairs of preference need two answers to each question");
+        f.fields["samples"] = "9";
+        r = requests_of("create", f, status);
+        const json& j = first(r)["master"]["generation"];
+        check(r.refusal.empty() && j["samples"].as_int() == 4 && j["preferences"].as_bool() &&
+              j["tasks"].size() == 3 && !j.contains("texts"),
+            "the answers judged, four at most, and the pairs of preference go with the tasks of the synthetic data");
+        f.fields["samples"] = "2.5";
+        check(requests_of("create", f, status).refusal == "whole_number", "the answers are a whole number");
         f = master_form();
         f.fields["objective"] = "essay";
         check(requests_of("create", f, status).refusal == "bad_choice", "an unknown objective is refused");
@@ -824,6 +863,18 @@ namespace
         f.fields["tasks"] = "poems";
         check(requests_of("generate", f, json::object()).refusal == "bad_tasks",
             "a task the component does not know is refused");
+        // The generation of the master takes the answers judged and the pairs of preference (D18).
+        f.fields["tasks"] = "conversation";
+        f.fields["preferences"] = "yes";
+        check(requests_of("generate", f, json::object()).refusal == "preferences_need_samples",
+            "the pairs of preference of a generation need two answers to each question");
+        f.fields["samples"] = "3";
+        r = requests_of("generate", f, json::object());
+        check(first(r)["settings"]["samples"].as_int() == 3 && first(r)["settings"]["preferences"].as_bool() &&
+              first(r)["settings"]["tasks"].size() == 1,
+            "a generation goes with its answers judged and its pairs of preference");
+        f.fields["samples"] = "";
+        f.fields["preferences"] = "";
         f.fields["tasks"] = "";
         check(requests_of("export", f, json::object()).refusal == "pick_folder", "an export needs its folder");
         f.folder = "D:\\exports";

@@ -219,6 +219,40 @@ namespace
             }
             check(std::isfinite(long_loss), "answers longer than the window of the architecture are learned across "
                 "the windows they span");
+            /*
+                A conversation of two exchanges (D18) is an example of its last answer, the turns before it in the
+                prompt behind their marks, as the trainable built here on the same example has it.
+            */
+            send_tokenizer(c, "bytes", "", true);
+            std::vector<supervised_tokens> conversations;
+            for (int k = 0; k < 6; ++k)
+            {
+                const std::string q = "Shall I compare thee, case " + std::to_string(k) + "?", a = "Thou art lovely.",
+                    follow = "And what else?", last = "More temperate.";
+                send_text(c, encode_dialogue({{"question", q}, {"answer", a}, {"question", follow}, {"answer", last}}));
+                supervised_tokens e;
+                const std::string head = std::string(1, dialogue_record) + "question" + dialogue_unit + q +
+                    dialogue_record + "answer" + dialogue_unit + a + dialogue_record + "question" + dialogue_unit +
+                    follow + dialogue_record + "answer" + dialogue_unit;
+                for (char ch : head)
+                    e.prompt.push_back(static_cast<int>(static_cast<unsigned char>(ch)));
+                for (char ch : last)
+                    e.response.push_back(static_cast<int>(static_cast<unsigned char>(ch)));
+                e.response.push_back(static_cast<int>(static_cast<unsigned char>(dialogue_record)));
+                conversations.push_back(e);
+            }
+            remote_trainable remote_conversations(c, "cygnus-test", eo);
+            std::unique_ptr<trainable> local_conversations = make_trainable("cygnus-test",
+                std::vector<std::vector<int>>(), eo, conversations);
+            std::vector<float> from;
+            local_conversations->get_parameters(from);
+            remote_conversations.set_parameters(from);
+            const double remote_conversation = remote_conversations.evaluation_loss();
+            const double local_conversation = local_conversations->evaluation_loss();
+            check(std::isfinite(local_conversation) && std::abs(remote_conversation - local_conversation) < 1e-6,
+                "a conversation of two exchanges is an example of its last answer, the turns before it in the prompt "
+                "(" + std::to_string(remote_conversation) + " in the worker, " + std::to_string(local_conversation) +
+                " here)");
         }
         send_tokenizer(c, "bytes", "");
         check(send_text(c, text) == static_cast<long long>(text.size()), "the worker keeps a token per byte of a text");
@@ -826,6 +860,45 @@ namespace
         std::remove(container.c_str());
         check(built && learned, "dialogues fed for a container become examples of its chat template, whose steps "
             "bring the loss of the answers down (" + std::to_string(before) + " to " + std::to_string(after) + ")");
+        // Conversations of two exchanges (D18) become examples of the chat template too, on their last answer.
+        test_support::write_container(container, 40);
+        built = learned = false;
+        try
+        {
+            restartable_worker w(program);
+            w.start();
+            std::vector<std::string> conversations;
+            for (int k = 0; k < 8; ++k)
+                conversations.push_back(encode_dialogue({{"question", "What stays, note " + std::to_string(k) + "?"},
+                    {"answer", "Love stays."}, {"question", "And after it?"}, {"answer", "Hope stays."}}));
+            training_options o;
+            o.learning_rate = 1e-2;
+            o.held_out = 0.25;
+            std::shared_ptr<adapter_settings> plan = std::make_shared<adapter_settings>();
+            plan->rank = 4;
+            worker_trainable adapters(w.client, w.generation, [container, conversations](worker_client& c) {
+                send_tokenizer(c, "model", container);
+                for (const std::string& d : conversations)
+                    send_text(c, d);
+            }, "adapters", o, nullptr, plan);
+            dlib::parameter_layout layout;
+            std::vector<float> initial;
+            initial_adapters(container, *plan, 1, layout, initial);
+            built = adapters.layout() == layout;
+            adapters.set_parameters(initial);
+            before = adapters.evaluation_loss();
+            adapters.train_steps(40, 1, nullptr);
+            after = adapters.evaluation_loss();
+            learned = std::isfinite(before) && std::isfinite(after) && after < before;
+        }
+        catch (const std::exception& e)
+        {
+            std::printf("     %s\n", e.what());
+        }
+        std::remove(container.c_str());
+        check(built && learned, "conversations fed for a container become examples of its chat template on their "
+            "last answer, whose steps bring its loss down (" + std::to_string(before) + " to " +
+            std::to_string(after) + ")");
     }
 
     /*

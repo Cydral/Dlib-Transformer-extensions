@@ -195,6 +195,11 @@
     {"unit_seconds", {"s", "s", "s", "s", "s"}},
     {"unit_students", {"students", "\xC3\xA9l\xC3\xA8ves", "Sch\xC3\xBCler", "allievi", "alumnos"}},
     {"unit_dialogues", {"dialogues", "dialogues", "Dialoge", "dialoghi", "di\xC3\xA1logos"}},
+    {"unit_answers", {"answers",
+                      "r\xC3\xA9ponses",
+                      "Antworten",
+                      "risposte",
+                      "respuestas"}},
     {"unit_percent", {"%", "%", "%", "%", "%"}},
     {"unit_celsius", {"\xC2\xB0" "C", "\xC2\xB0" "C", "\xC2\xB0" "C", "\xC2\xB0" "C", "\xC2\xB0" "C"}},
     {"unit_kbps", {"kB/s", "ko/s", "kB/s", "kB/s", "kB/s"}},
@@ -884,6 +889,59 @@
                                  "limiti della sua politica.",
                                  "Cada alumno escribe tambi\xC3\xA9n ejemplos a partir de pasajes de sus "
                                  "documentos, dentro de los l\xC3\xADmites de su pol\xC3\xADtica."}},
+    {"samples", {"Answers per question",
+                 "R\xC3\xA9ponses par question",
+                 "Antworten je Frage",
+                 "Risposte per domanda",
+                 "Respuestas por pregunta"}},
+    {"samples_hint", {"From 2 to 4, the teacher writes several answers to each question and keeps the best as a "
+                      "judge; 1 asks no judge.",
+                      "De 2 \xC3\xA0 4, l'enseignant r\xC3\xA9" "dige plusieurs r\xC3\xA9ponses \xC3\xA0 chaque "
+                      "question et garde la meilleure en juge ; 1 ne demande aucun jugement.",
+                      "Von 2 bis 4 schreibt der Lehrer mehrere Antworten auf jede Frage und beh\xC3\xA4lt als "
+                      "Richter die beste; 1 verlangt kein Urteil.",
+                      "Da 2 a 4, l'insegnante scrive pi\xC3\xB9 risposte a ogni domanda e, come giudice, conserva "
+                      "la migliore; 1 non chiede alcun giudizio.",
+                      "De 2 a 4, el profesor escribe varias respuestas a cada pregunta y, como juez, conserva la "
+                      "mejor; 1 no pide ning\xC3\xBAn juicio."}},
+    {"preferences", {"Keep preference pairs",
+                     "Conserver les paires de pr\xC3\xA9" "f\xC3\xA9rence",
+                     "Pr\xC3\xA4" "ferenzpaare aufbewahren",
+                     "Conservare le coppie di preferenza",
+                     "Conservar los pares de preferencia"}},
+    {"preferences_hint", {"Each student keeps the answer chosen and an answer set aside, apart from what it learns, "
+                          "for a later training on preferences; needs two answers per question.",
+                          "Chaque \xC3\xA9l\xC3\xA8ve garde la r\xC3\xA9ponse retenue et une r\xC3\xA9ponse "
+                          "\xC3\xA9" "cart\xC3\xA9" "e, \xC3\xA0 part de ce qu'il apprend, pour un apprentissage "
+                          "ult\xC3\xA9rieur des pr\xC3\xA9" "f\xC3\xA9rences ; demande deux r\xC3\xA9ponses par "
+                          "question.",
+                          "Jeder Sch\xC3\xBCler beh\xC3\xA4lt die gew\xC3\xA4hlte und eine verworfene Antwort, "
+                          "getrennt von dem, was er lernt, f\xC3\xBCr ein sp\xC3\xA4teres Training mit "
+                          "Pr\xC3\xA4" "ferenzen; erfordert zwei Antworten je Frage.",
+                          "Ogni allievo conserva la risposta scelta e una risposta scartata, separate da ci\xC3\xB2 "
+                          "che apprende, per un addestramento successivo sulle preferenze; richiede due risposte "
+                          "per domanda.",
+                          "Cada alumno conserva la respuesta elegida y una respuesta descartada, aparte de lo que "
+                          "aprende, para un entrenamiento posterior con preferencias; requiere dos respuestas por "
+                          "pregunta."}},
+    {"synthetic_share", {"Share of written texts",
+                         "Part des textes r\xC3\xA9" "dig\xC3\xA9s",
+                         "Anteil der geschriebenen Texte",
+                         "Quota dei testi scritti",
+                         "Proporci\xC3\xB3n de textos escritos"}},
+    {"synthetic_share_hint", {"For a foundation model whose students write texts from their documents: the largest "
+                              "share of these texts in what each student learns (from 5 to 50 %).",
+                              "Pour un mod\xC3\xA8le de fondation dont les \xC3\xA9l\xC3\xA8ves r\xC3\xA9" "digent "
+                              "des textes \xC3\xA0 partir de leurs documents : la part maximale de ces textes dans "
+                              "ce qu'apprend chaque \xC3\xA9l\xC3\xA8ve (de 5 \xC3\xA0 50 %).",
+                              "F\xC3\xBCr ein Grundmodell, dessen Sch\xC3\xBCler Texte anhand ihrer Dokumente "
+                              "schreiben: der h\xC3\xB6" "chste Anteil dieser Texte an dem, was jeder "
+                              "Sch\xC3\xBCler lernt (von 5 bis 50 %).",
+                              "Per un modello di base i cui allievi scrivono testi a partire dai loro documenti: la "
+                              "quota massima di questi testi in ci\xC3\xB2 che apprende ogni allievo (da 5 a 50 %).",
+                              "Para un modelo fundacional cuyos alumnos escriben textos a partir de sus documentos: "
+                              "la proporci\xC3\xB3n m\xC3\xA1xima de estos textos en lo que aprende cada alumno (de "
+                              "5 a 50 %)."}},
     {"tasks", {"Tasks on the passages",
                "T\xC3\xA2" "ches sur les passages",
                "Aufgaben zu den Passagen",
@@ -921,6 +979,31 @@
                                  "Werkzeugaufrufe",
                                  "Chiamate a strumenti",
                                  "Llamadas a herramientas"}},
+    {"choice_tasks_paraphrase", {"Paraphrase",
+                                 "Paraphrase",
+                                 "Paraphrase",
+                                 "Parafrasi",
+                                 "Par\xC3\xA1" "frasis"}},
+    {"choice_tasks_continuation", {"Continuation of a text",
+                                   "Suite d'un texte",
+                                   "Fortsetzung eines Textes",
+                                   "Continuazione di un testo",
+                                   "Continuaci\xC3\xB3n de un texto"}},
+    {"choice_tasks_expansion", {"Prose from notes",
+                                "R\xC3\xA9" "daction \xC3\xA0 partir de notes",
+                                "Prosa aus Notizen",
+                                "Prosa da appunti",
+                                "Prosa a partir de notas"}},
+    {"choice_tasks_instructions", {"Varied instructions",
+                                   "Consignes vari\xC3\xA9" "es",
+                                   "Verschiedene Anweisungen",
+                                   "Istruzioni varie",
+                                   "Instrucciones variadas"}},
+    {"choice_tasks_conversation", {"Conversations",
+                                   "Conversations",
+                                   "Gespr\xC3\xA4" "che",
+                                   "Conversazioni",
+                                   "Conversaciones"}},
     {"computer_name", {"Name shown to the master",
                        "Nom affich\xC3\xA9 chez le ma\xC3\xAEtre",
                        "Anzeigename beim Master",
@@ -2223,6 +2306,31 @@
     {"rejected_duplicate", {"duplicate", "doublon", "Duplikat", "duplicato", "duplicado"}},
     {"rejected_secret", {"secret", "secret", "Geheimnis", "segreto", "secreto"}},
     {"rejected_length", {"length", "longueur", "L\xC3\xA4nge", "lunghezza", "longitud"}},
+    {"rejected_grounding", {"far from the passage",
+                            "\xC3\xA9loign\xC3\xA9" "e du passage",
+                            "zu weit von der Passage",
+                            "lontana dal passaggio",
+                            "alejada del pasaje"}},
+    {"rejected_numbers", {"numbers changed",
+                          "nombres modifi\xC3\xA9s",
+                          "Zahlen ver\xC3\xA4ndert",
+                          "numeri modificati",
+                          "n\xC3\xBAmeros modificados"}},
+    {"rejected_judge", {"choice of the judge unreadable",
+                        "choix du juge illisible",
+                        "Wahl des Richters unlesbar",
+                        "scelta del giudice illeggibile",
+                        "elecci\xC3\xB3n del juez ilegible"}},
+    {"rejected_passage", {"passage without a possible task",
+                          "passage sans t\xC3\xA2" "che possible",
+                          "Passage ohne passende Aufgabe",
+                          "passaggio senza compito possibile",
+                          "pasaje sin tarea posible"}},
+    {"rejected_pivot", {"failed back translation",
+                        "r\xC3\xA9trotraduction \xC3\xA9" "chou\xC3\xA9" "e",
+                        "misslungene R\xC3\xBC" "ck\xC3\xBC" "bersetzung",
+                        "retrotraduzione non riuscita",
+                        "retrotraducci\xC3\xB3n fallida"}},
     {"family_word", {"Word", "Word", "Word", "Word", "Word"}},
     {"family_powerpoint", {"PowerPoint", "PowerPoint", "PowerPoint", "PowerPoint", "PowerPoint"}},
     {"family_excel", {"Excel", "Excel", "Excel", "Excel", "Excel"}},
@@ -2790,6 +2898,38 @@
                                  "Gli allievi scrivono a partire dai loro documenti solo quando scrivono i dialoghi.",
                                  "Los alumnos escriben a partir de sus documentos solo cuando escriben los "
                                  "di\xC3\xA1logos."}},
+    {"foundation_needs_documents", {"A foundation model has its students write texts from their documents: turn on "
+                                    "Also from their documents.",
+                                    "Un mod\xC3\xA8le de fondation fait r\xC3\xA9" "diger \xC3\xA0 ses "
+                                    "\xC3\xA9l\xC3\xA8ves des textes \xC3\xA0 partir de leurs documents : activez "
+                                    "\xC3\x89galement \xC3\xA0 partir de leurs documents.",
+                                    "Ein Grundmodell l\xC3\xA4sst seine Sch\xC3\xBCler Texte anhand ihrer Dokumente "
+                                    "schreiben: aktivieren Sie Auch anhand ihrer Dokumente.",
+                                    "Un modello di base fa scrivere ai suoi allievi testi a partire dai loro "
+                                    "documenti: attivate Anche dai loro documenti.",
+                                    "Un modelo fundacional hace que sus alumnos escriban textos a partir de sus "
+                                    "documentos: active Tambi\xC3\xA9n a partir de sus documentos."}},
+    {"bad_text_tasks", {"For a foundation model, choose among paraphrase, continuation of a text, prose from notes "
+                        "and translation; translation alone needs two languages.",
+                        "Pour un mod\xC3\xA8le de fondation, choisissez parmi la paraphrase, la suite d'un texte, "
+                        "la r\xC3\xA9" "daction \xC3\xA0 partir de notes et la traduction ; la traduction seule "
+                        "demande deux langues.",
+                        "W\xC3\xA4hlen Sie f\xC3\xBCr ein Grundmodell unter Paraphrase, Fortsetzung eines Textes, "
+                        "Prosa aus Notizen und \xC3\x9C" "bersetzung; die \xC3\x9C" "bersetzung allein erfordert "
+                        "zwei Sprachen.",
+                        "Per un modello di base, scegliete tra parafrasi, continuazione di un testo, prosa da "
+                        "appunti e traduzione; la sola traduzione richiede due lingue.",
+                        "Para un modelo fundacional, elija entre par\xC3\xA1" "frasis, continuaci\xC3\xB3n de un "
+                        "texto, prosa a partir de notas y traducci\xC3\xB3n; la traducci\xC3\xB3n sola requiere dos "
+                        "idiomas."}},
+    {"preferences_need_samples", {"Preference pairs need two answers per question at least, in dialogues.",
+                                  "Les paires de pr\xC3\xA9" "f\xC3\xA9rence demandent au moins deux "
+                                  "r\xC3\xA9ponses par question, dans des dialogues.",
+                                  "Pr\xC3\xA4" "ferenzpaare erfordern mindestens zwei Antworten je Frage, in "
+                                  "Dialogen.",
+                                  "Le coppie di preferenza richiedono almeno due risposte per domanda, in dialoghi.",
+                                  "Los pares de preferencia requieren al menos dos respuestas por pregunta, en "
+                                  "di\xC3\xA1logos."}},
     {"teacher_draw", {"random draw", "tirage au sort", "Auslosung", "sorteggio", "sorteo"}},
     {"pick_teacher", {"Choose the teacher to assign.",
                       "Choisissez l'enseignant \xC3\xA0 affecter.",

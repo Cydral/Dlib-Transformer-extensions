@@ -3,6 +3,7 @@
 #ifndef ALBIREO_TRAINING_CORE_STUDENT_GENERATION_H_
 #define ALBIREO_TRAINING_CORE_STUDENT_GENERATION_H_
 
+#include <algorithm>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -136,11 +137,18 @@ namespace training
         };
         state snapshot() const;
 
-        // What a dialogue takes in the workspace at most, by the bound of an answer: its question, with its passage
-        // when the students write on their documents (D30), and its answer.
+        /*
+            What a dialogue takes in the workspace at most, by the bound of an answer: its question, with its passage
+            when the students write on their documents (D30), and its answer; a text of a foundation, after its
+            passage, takes the length of the passage when its bound is shorter, and a pair of preference kept beside a
+            dialogue (D18) takes as much again.
+        */
         static long long dialogue_bytes(const distillation_settings& settings)
         {
-            return 4 * settings.max_answer_tokens + 4096 + (settings.documents ? settings.passage_chars : 0);
+            const long long answer = settings.texts ? std::max(settings.max_answer_tokens, settings.passage_chars / 2) :
+                settings.max_answer_tokens;
+            const long long one = 4 * answer + 4096 + (settings.documents ? settings.passage_chars : 0);
+            return settings.preferences ? 2 * one + 4 * answer : one;
         }
 
     private:
