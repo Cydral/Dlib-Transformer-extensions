@@ -156,15 +156,25 @@ button { cursor: pointer; }
 .head-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
 .titles h1 { margin: 0; font-family: var(--font-display); font-size: 27px; font-weight: 650; letter-spacing: -0.2px; }
 .titles p { margin: 4px 0 0; color: var(--text-soft); }
-.tabs { display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--border); overflow-x: auto; }
+/*
+  The tabs of a section: a narrow window scrolls them sideways without a bar, and nothing of them overflows
+  downwards, which would give the row a bar of its own.
+*/
+.tabs {
+  display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--border);
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar { display: none; }
 .tab {
   border: none; background: transparent; padding: 9px 14px 11px; color: var(--text-soft);
   position: relative; white-space: nowrap; border-radius: 8px 8px 0 0; font-size: 14px;
 }
 .tab:hover { color: var(--text); background: var(--bg-hover); }
+/* Inside the tab, which the row clips. */
+.tab:focus-visible { outline: 2px solid var(--blue-strong); outline-offset: -2px; }
 .tab.current { color: var(--text); font-weight: 600; }
 .tab.current::after {
-  content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 3px; border-radius: 3px 3px 0 0;
+  content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 3px; border-radius: 3px 3px 0 0;
   background: var(--accent);
 }
 

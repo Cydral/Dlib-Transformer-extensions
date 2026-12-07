@@ -14,11 +14,11 @@
         albireo-training --window [--page <name>]
                                          the window of the component (windows/window_host.h), a
                                          process of its own, never elevated
-        albireo-training --confirm <name>
+        albireo-training --confirm <name> <action>
                                          elevated through the prompt of Windows from the window:
-                                         shows the administrator a change the window of an
-                                         account staged at the service, sends it once confirmed,
-                                         and ends (D20)
+                                         takes a change the window of an account staged at the
+                                         service (D20), checks it, sends it at once without a
+                                         dialog (D21), and ends
         albireo-training --accelerator auto|cpu|cpu-avx2|cuda|openvino
                                          elevated through the prompt of Windows from the menu
                                          Accelerator of the icon: asks the service for that engine

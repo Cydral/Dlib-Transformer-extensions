@@ -394,30 +394,6 @@
                             "Werte dieses Computers wiederherstellen",
                             "Ripristina i valori di questo computer",
                             "Restablecer los valores de este equipo"}},
-    {"confirm_resources_defaults", {"The cap of the processor, the floor of the memory, the highest temperature of "
-                                    "the processor and the cap of the card go back to the values drawn from this "
-                                    "computer: its logical processors, its memory, its battery and its graphics "
-                                    "card. The other rules and the schedule keep their values.",
-                                    "Le plafond du processeur, le plancher de la m\xC3\xA9moire, la "
-                                    "temp\xC3\xA9rature maximale du processeur et le plafond de la carte reprennent "
-                                    "les valeurs tir\xC3\xA9" "es de ce poste : ses processeurs logiques, sa "
-                                    "m\xC3\xA9moire, sa batterie et sa carte graphique. Les autres r\xC3\xA8gles et "
-                                    "les plages horaires gardent leurs valeurs.",
-                                    "Die Obergrenze des Prozessors, die Untergrenze des Arbeitsspeichers, die "
-                                    "H\xC3\xB6" "chsttemperatur des Prozessors und die Obergrenze der Grafikkarte "
-                                    "erhalten wieder die aus diesem Computer abgeleiteten Werte: seine logischen "
-                                    "Prozessoren, sein Arbeitsspeicher, sein Akku und seine Grafikkarte. Die "
-                                    "anderen Regeln und die Zeitfenster behalten ihre Werte.",
-                                    "Il limite del processore, la soglia della memoria, la temperatura massima del "
-                                    "processore e il limite della scheda riprendono i valori ricavati da questo "
-                                    "computer: i suoi processori logici, la sua memoria, la sua batteria e la sua "
-                                    "scheda grafica. Le altre regole e le fasce orarie mantengono i loro valori.",
-                                    "El l\xC3\xADmite del procesador, el m\xC3\xADnimo de la memoria, la "
-                                    "temperatura m\xC3\xA1xima del procesador y el l\xC3\xADmite de la tarjeta "
-                                    "recuperan los valores obtenidos de este equipo: sus procesadores "
-                                    "l\xC3\xB3gicos, su memoria, su bater\xC3\xAD" "a y su tarjeta "
-                                    "gr\xC3\xA1" "fica. Las dem\xC3\xA1s reglas y las franjas horarias conservan "
-                                    "sus valores."}},
     {"save", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
     {"copy_installation", {"Copy the identifier",
                            "Copier l'identifiant",
@@ -461,16 +437,6 @@
                          "Jetzt herunterladen",
                          "Scarica ora",
                          "Descargar ahora"}},
-    {"confirm_disable", {"Albireo-Training stops computing on this computer until it is enabled again. The sessions "
-                         "are kept.",
-                         "Albireo-Training cesse de calculer sur cet ordinateur jusqu'\xC3\xA0 sa "
-                         "r\xC3\xA9" "activation. Les sessions sont conserv\xC3\xA9" "es.",
-                         "Albireo-Training rechnet auf diesem Rechner nicht mehr, bis es wieder aktiviert wird. Die "
-                         "Sitzungen bleiben erhalten.",
-                         "Albireo-Training smette di calcolare su questo computer finch\xC3\xA9 non viene riattivato. "
-                         "Le sessioni vengono mantenute.",
-                         "Albireo-Training deja de calcular en este ordenador hasta que se reactive. Las sesiones "
-                         "se conservan."}},
     {"confirm_dissolve", {"The session ends immediately: every student stops and deletes the data it holds from it.",
                           "La session prend fin imm\xC3\xA9" "diatement : chaque \xC3\xA9l\xC3\xA8ve s'arr\xC3\xAAte "
                           "et supprime les donn\xC3\xA9" "es qu'il en conserve.",
@@ -504,94 +470,25 @@
                                 "Se eliminan los corpus que este equipo conserva para las siguientes sesiones de "
                                 "sus esquemas; el de la sesi\xC3\xB3n en la que participa se elimina al final de "
                                 "esa sesi\xC3\xB3n."}},
-    {"admin_confirm", {"Confirm this action of an administrator: {a}",
-                       "Confirmer cette action d'administrateur : {a}",
-                       "Diese Aktion eines Administrators best\xC3\xA4tigen: {a}",
-                       "Confermare questa azione di amministratore: {a}",
-                       "Confirmar esta acci\xC3\xB3n de administrador: {a}"}},
-    {"admin_confirm_account", {"Asked from the session of the account {u}.",
-                               "Demand\xC3\xA9" "e depuis la session du compte {u}.",
-                               "Angefordert aus der Sitzung des Kontos {u}.",
-                               "Richiesta dalla sessione dell'account {u}.",
-                               "Solicitada desde la sesi\xC3\xB3n de la cuenta {u}."}},
-    {"admin_save_folders", {"Save the folders of this account",
-                            "Enregistrer les dossiers de ce compte",
-                            "Ordner dieses Kontos speichern",
-                            "Salvare le cartelle di questo account",
-                            "Guardar las carpetas de esta cuenta"}},
-    {"admin_import_folder", {"The documents of an import folder are read with every family the session accepts and "
-                             "follow the rule of the import folders for personal data, whatever the rule of the "
-                             "master.",
-                             "Les documents d'un dossier d'import sont lus avec toutes les familles que la session "
-                             "accepte et suivent la r\xC3\xA8gle des dossiers d'import pour les donn\xC3\xA9" "es "
-                             "personnelles, quelle que soit celle du ma\xC3\xAEtre.",
-                             "Die Dokumente eines Importordners werden mit allen Familien gelesen, die die Sitzung "
-                             "annimmt, und folgen der Regel der Importordner f\xC3\xBCr personenbezogene Daten, "
-                             "unabh\xC3\xA4ngig von der Regel des Masters.",
-                             "I documenti di una cartella di importazione sono letti con tutte le famiglie che la "
-                             "sessione accetta e seguono la regola delle cartelle di importazione per i dati "
-                             "personali, qualunque sia quella del maestro.",
-                             "Los documentos de una carpeta de importaci\xC3\xB3n se leen con todas las familias "
-                             "que la sesi\xC3\xB3n acepta y siguen la regla de las carpetas de importaci\xC3\xB3n "
-                             "para los datos personales, sea cual sea la del maestro."}},
-    {"admin_confirm_detail", {"What the component sends to the service:",
-                              "Ce que le composant transmet au service :",
-                              "Was die Komponente an den Dienst sendet:",
-                              "Ci\xC3\xB2 che il componente invia al servizio:",
-                              "Lo que el componente env\xC3\xAD" "a al servicio:"}},
-    {"admin_declined", {"Action cancelled: it was not confirmed.",
-                        "Action annul\xC3\xA9" "e : elle n'a pas \xC3\xA9t\xC3\xA9 confirm\xC3\xA9" "e.",
-                        "Aktion abgebrochen: Sie wurde nicht best\xC3\xA4tigt.",
-                        "Azione annullata: non \xC3\xA8 stata confermata.",
-                        "Acci\xC3\xB3n cancelada: no se confirm\xC3\xB3."}},
-    {"confirm_missing", {"The confirmation of the administrator did not come back; try again.",
-                         "La confirmation de l'administrateur n'est pas revenue ; r\xC3\xA9" "essayez.",
-                         "Die Best\xC3\xA4tigung des Administrators kam nicht zur\xC3\xBC" "ck; versuchen Sie es "
-                         "erneut.",
-                         "La conferma dell'amministratore non \xC3\xA8 tornata; riprovate.",
-                         "La confirmaci\xC3\xB3n del administrador no volvi\xC3\xB3; int\xC3\xA9ntelo de nuevo."}},
-    {"confirm_gone", {"This change no longer waits for a confirmation; its time passed, or it was handled already.",
-                      "Cette modification n'attend plus de confirmation ; son d\xC3\xA9lai est pass\xC3\xA9, ou elle "
-                      "a d\xC3\xA9j\xC3\xA0 \xC3\xA9t\xC3\xA9 trait\xC3\xA9" "e.",
-                      "Diese \xC3\x84nderung wartet nicht mehr auf eine Best\xC3\xA4tigung; ihre Frist ist "
-                      "abgelaufen, oder sie wurde bereits behandelt.",
-                      "Questa modifica non attende pi\xC3\xB9 una conferma; il suo tempo \xC3\xA8 scaduto, oppure "
-                      "\xC3\xA8 gi\xC3\xA0 stata trattata.",
-                      "Este cambio ya no espera una confirmaci\xC3\xB3n; su plazo venci\xC3\xB3, o ya se "
-                      "trat\xC3\xB3."}},
-    {"confirm_malformed", {"This change matches no action of the pages of the component; it is refused without being "
-                           "shown.",
+    {"admin_declined", {"Action cancelled; try again.",
+                        "Action annul\xC3\xA9" "e ; r\xC3\xA9" "essayez.",
+                        "Aktion abgebrochen; versuchen Sie es erneut.",
+                        "Azione annullata; riprovate.",
+                        "Acci\xC3\xB3n cancelada; int\xC3\xA9ntelo de nuevo."}},
+    {"confirm_missing", {"The result of the change did not come back; try again.",
+                         "Le r\xC3\xA9sultat de la modification n'est pas revenu ; r\xC3\xA9" "essayez.",
+                         "Das Ergebnis der \xC3\x84nderung kam nicht zur\xC3\xBC" "ck; versuchen Sie es erneut.",
+                         "Il risultato della modifica non \xC3\xA8 tornato; riprovate.",
+                         "El resultado del cambio no volvi\xC3\xB3; int\xC3\xA9ntelo de nuevo."}},
+    {"confirm_malformed", {"This change matches no action of the pages of the component; it is refused.",
                            "Cette modification ne correspond \xC3\xA0 aucune action des pages du composant ; elle est "
-                           "refus\xC3\xA9" "e sans \xC3\xAAtre affich\xC3\xA9" "e.",
+                           "refus\xC3\xA9" "e.",
                            "Diese \xC3\x84nderung entspricht keiner Aktion der Seiten der Komponente; sie wird "
-                           "abgelehnt, ohne angezeigt zu werden.",
+                           "abgelehnt.",
                            "Questa modifica non corrisponde ad alcuna azione delle pagine del componente; viene "
-                           "rifiutata senza essere mostrata.",
+                           "rifiutata.",
                            "Este cambio no corresponde a ninguna acci\xC3\xB3n de las p\xC3\xA1ginas del "
-                           "componente; se rechaza sin mostrarse."}},
-    {"confirm_no_desktop", {"Windows gave the dialog of this change no desktop of its own (error {e}); the change is "
-                            "refused without being shown, ask for it again from the window.",
-                            "Windows n'a pas donn\xC3\xA9 de bureau propre \xC3\xA0 la bo\xC3\xAEte de dialogue de "
-                            "cette modification (erreur {e}) ; elle est refus\xC3\xA9" "e sans \xC3\xAAtre "
-                            "affich\xC3\xA9" "e, demandez-la de nouveau depuis la fen\xC3\xAAtre.",
-                            "Windows hat dem Dialog dieser \xC3\x84nderung keinen eigenen Desktop gegeben (Fehler "
-                            "{e}); die \xC3\x84nderung wird abgelehnt, ohne angezeigt zu werden, fordern Sie sie im "
-                            "Fenster erneut an.",
-                            "Windows non ha dato alla finestra di dialogo di questa modifica un desktop proprio "
-                            "(errore {e}); la modifica viene rifiutata senza essere mostrata, chiedetela di nuovo "
-                            "dalla finestra.",
-                            "Windows no dio al cuadro de di\xC3\xA1logo de este cambio un escritorio propio (error "
-                            "{e}); el cambio se rechaza sin mostrarse, vuelva a pedirlo desde la ventana."}},
-    {"admin_no_desktop", {"Windows gave the dialog of the administrator no desktop of its own; the change is refused, "
-                          "ask for it again.",
-                          "Windows n'a pas donn\xC3\xA9 de bureau propre \xC3\xA0 la bo\xC3\xAEte de dialogue de "
-                          "l'administrateur ; la modification est refus\xC3\xA9" "e, demandez-la de nouveau.",
-                          "Windows hat dem Dialog des Administrators keinen eigenen Desktop gegeben; die "
-                          "\xC3\x84nderung wird abgelehnt, fordern Sie sie erneut an.",
-                          "Windows non ha dato alla finestra di dialogo dell'amministratore un desktop proprio; la "
-                          "modifica viene rifiutata, chiedetela di nuovo.",
-                          "Windows no dio al cuadro de di\xC3\xA1logo del administrador un escritorio propio; el "
-                          "cambio se rechaza, vuelva a pedirlo."}},
+                           "componente; se rechaza."}},
     {"confirm_changed", {"The settings changed since this change was asked for; ask for it again from the window.",
                          "Les r\xC3\xA9glages ont chang\xC3\xA9 depuis la demande de cette modification ; demandez-la "
                          "de nouveau depuis la fen\xC3\xAAtre.",
@@ -601,36 +498,16 @@
                          "di nuovo dalla finestra.",
                          "Los ajustes cambiaron desde que se pidi\xC3\xB3 este cambio; vuelva a pedirlo desde la "
                          "ventana."}},
-    {"confirm_unfinished", {"The administrator confirmed the change, but its result did not come back; the state of "
-                            "the computer shows what changed.",
-                            "L'administrateur a confirm\xC3\xA9 la modification, mais son r\xC3\xA9sultat n'est pas "
-                            "revenu ; l'\xC3\xA9tat du poste montre ce qui a chang\xC3\xA9.",
-                            "Der Administrator hat die \xC3\x84nderung best\xC3\xA4tigt, aber ihr Ergebnis kam nicht "
-                            "zur\xC3\xBC" "ck; der Zustand des Rechners zeigt, was sich ge\xC3\xA4ndert hat.",
-                            "L'amministratore ha confermato la modifica, ma il suo risultato non \xC3\xA8 tornato; lo "
+    {"confirm_unfinished", {"The change was sent, but its result did not come back; the state of the computer "
+                            "shows what changed.",
+                            "La modification a \xC3\xA9t\xC3\xA9 envoy\xC3\xA9" "e, mais son r\xC3\xA9sultat "
+                            "n'est pas revenu ; l'\xC3\xA9tat du poste montre ce qui a chang\xC3\xA9.",
+                            "Die \xC3\x84nderung wurde gesendet, aber ihr Ergebnis kam nicht zur\xC3\xBC" "ck; "
+                            "der Zustand des Rechners zeigt, was sich ge\xC3\xA4ndert hat.",
+                            "La modifica \xC3\xA8 stata inviata, ma il suo risultato non \xC3\xA8 tornato; lo "
                             "stato del computer mostra cosa \xC3\xA8 cambiato.",
-                            "El administrador confirm\xC3\xB3 el cambio, pero su resultado no volvi\xC3\xB3; el "
-                            "estado del equipo muestra lo que cambi\xC3\xB3."}},
-    {"admin_confirm_yes", {"Confirm",
-                           "Confirmer",
-                           "Best\xC3\xA4tigen",
-                           "Conferma",
-                           "Confirmar"}},
-    {"admin_confirm_no", {"Cancel",
-                          "Annuler",
-                          "Abbrechen",
-                          "Annulla",
-                          "Cancelar"}},
-    {"confirm_pending", {"Windows asks for the consent of an administrator, then a dialog of the component shows the "
-                         "change to confirm.",
-                         "Windows demande l'accord d'un administrateur, puis une bo\xC3\xAEte de dialogue du "
-                         "composant montre la modification \xC3\xA0 confirmer.",
-                         "Windows fragt nach der Zustimmung eines Administrators, dann zeigt ein Dialog der "
-                         "Komponente die zu best\xC3\xA4tigende \xC3\x84nderung.",
-                         "Windows chiede il consenso di un amministratore, poi una finestra di dialogo del componente "
-                         "mostra la modifica da confermare.",
-                         "Windows pide el consentimiento de un administrador y despu\xC3\xA9s un cuadro de "
-                         "di\xC3\xA1logo del componente muestra el cambio que se debe confirmar."}},
+                            "El cambio se envi\xC3\xB3, pero su resultado no volvi\xC3\xB3; el estado del equipo "
+                            "muestra lo que cambi\xC3\xB3."}},
     {"consent_pending", {"Windows asks for the consent of an administrator.",
                          "Windows demande l'accord d'un administrateur.",
                          "Windows fragt nach der Zustimmung eines Administrators.",
@@ -714,16 +591,6 @@
                       "Este ordenador pasa a ser el maestro de la infraestructura. La identidad que genera "
                       "permanece en este ordenador y cada alumno registra su huella: conserve una copia de "
                       "seguridad de este ordenador."}},
-    {"confirm_apply_update", {"The service stops for a few minutes while the new version is installed, then starts "
-                              "again.",
-                              "Le service s'arr\xC3\xAAte quelques minutes, le temps que la nouvelle version "
-                              "s'installe, puis red\xC3\xA9marre.",
-                              "Der Dienst h\xC3\xA4lt f\xC3\xBCr einige Minuten an, w\xC3\xA4hrend die neue Version "
-                              "installiert wird, und startet dann neu.",
-                              "Il servizio si arresta per qualche minuto mentre viene installata la nuova versione, "
-                              "poi si riavvia.",
-                              "El servicio se detiene unos minutos mientras se instala la nueva versi\xC3\xB3n y "
-                              "luego se reinicia."}},
     {"schema", {"Schema", "Sch\xC3\xA9ma", "Schema", "Schema", "Esquema"}},
     {"schema_hint", {"The schema that the pages of the master display and act on; the last entry creates a new one.",
                      "Le sch\xC3\xA9ma affich\xC3\xA9 par les pages du ma\xC3\xAEtre et auquel s'appliquent leurs "

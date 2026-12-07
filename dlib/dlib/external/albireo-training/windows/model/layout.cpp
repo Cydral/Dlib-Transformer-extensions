@@ -279,7 +279,9 @@ namespace window_model
         using r = action_reach;
         static const std::vector<action_spec> list = {
             {page::overview, "enable", "card_hero", st::primary},
-            {page::overview, "disable", "card_hero", st::standard, r::administrator, "confirm_disable"},
+            // A plain sentence asks for confirmation only before an action that deletes data or ends a membership
+            // (D21): the others, a change of settings included, run at once.
+            {page::overview, "disable", "card_hero", st::standard, r::administrator},
             {page::overview, "selftest", "card_hero"},
             {page::session, "pause", "card_current_session"},
             {page::session, "resume", "card_current_session"},
@@ -313,7 +315,7 @@ namespace window_model
             {page::sharing, "save_policy", "", st::primary},
             {page::activity, "save_resources", "", st::primary},
             // The values the service drew from this computer (D16).
-            {page::activity, "resources_defaults", "", st::standard, r::administrator, "confirm_resources_defaults"},
+            {page::activity, "resources_defaults", "", st::standard, r::administrator},
             {page::connection, "save", "card_relay", st::primary},
             {page::connection, "copy_installation", "card_relay", st::standard, r::window},
             {page::connection, "remove_grant", "card_relay", st::danger, r::administrator, "confirm_remove_grant"},
@@ -323,7 +325,7 @@ namespace window_model
             {page::about, "open_site", "card_about", st::standard, r::window},
             {page::about, "open_project", "card_about", st::standard, r::window},
             {page::about, "check_updates", "card_updates", st::standard, r::anyone},
-            {page::about, "apply_update", "card_updates", st::primary, r::administrator, "confirm_apply_update"},
+            {page::about, "apply_update", "card_updates", st::primary, r::administrator},
             {page::about, "download_update", "card_updates"},
         };
         return list;

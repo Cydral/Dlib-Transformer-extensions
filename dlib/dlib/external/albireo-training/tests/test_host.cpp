@@ -194,6 +194,10 @@ namespace
         std::mutex teacher_m;
         std::map<std::string, long long> asked, requests;
         std::atomic<int> prepared{0}, released{0};
+        // The exports the host read through the service to take them up (D21), which the service reads as the
+        // account that staged the session.
+        std::mutex taken_m;
+        std::vector<std::string> taken_reads;
 
         computer(const std::string& root, const std::string& name, const std::string& worker_program,
             const std::string& relay, const std::string& text_)
@@ -289,6 +293,14 @@ namespace
                         documents.push_back(bytes);
                 }
                 return documents;
+            };
+            s.taken_model = [this](const std::string& path, const std::string& root, std::string& bytes,
+                uint64_t bound) {
+                {
+                    std::lock_guard<std::mutex> lock(taken_m);
+                    taken_reads.push_back(path);
+                }
+                return read_file_link_free(path, root, bytes, bound);
             };
             s.generated_documents = [this] { return generated; };
             s.common_documents = [this] { return common; };
@@ -1906,6 +1918,14 @@ int main(int argc, char** argv)
                   opened_on["objective"].as_string() == "fine_tuning",
                 "a session of fine tuning starts at the state of the model it takes up");
             const std::string tuned = opened_on["session"].as_string();
+            bool read_by_service = false;
+            {
+                std::lock_guard<std::mutex> lock(master.taken_m);
+                for (const std::string& path : master.taken_reads)
+                    read_by_service = read_by_service || path == taken;
+            }
+            check(read_by_service, "the host reads the export it takes up through the service, which reads it as the "
+                "account that asked for the session");
             master.host->dissolve();
             const bool tuned_ended = wait_until([&] {
                 return master.host->status()["master"]["closed"].as_bool(false);

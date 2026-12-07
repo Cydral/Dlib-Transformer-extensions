@@ -52,9 +52,9 @@ namespace window_model
     enum class action_style { primary, standard, danger };
 
     /*
-        Who may run an action: an administrator, who confirms it through the prompt of Windows and a dialog of the
-        elevated program of the component that names every value it sends (D20); any user of the computer, the
-        folders of an account among them; or the window alone, which asks nothing of the service (a copy, a link).
+        Who may run an action: an administrator, who confirms it through the prompt of Windows, the elevated program
+        of the component then sending it at once (D20, D21); any user of the computer, the folders of an account
+        among them; or the window alone, which asks nothing of the service (a copy, a link).
     */
     enum class action_reach { administrator, anyone, window };
 

@@ -4,6 +4,7 @@
 #define ALBIREO_TRAINING_CORE_TRAINING_HOST_H_
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -218,6 +219,13 @@ namespace training
         // asks, for a session that brings the data of its master; empty when
         // this computer offers none.
         std::function<std::vector<std::string>(const std::string& folder)> master_documents;
+        /*
+            Reads the export a new session takes up (master_request::start_from) through no link of its way, from
+            the root of its path, bound bytes at most, as read_file_link_free() does; the service reads it as the
+            account that chose it (D21). This process reads it when empty.
+        */
+        std::function<bool(const std::string& path, const std::string& root, std::string& bytes, uint64_t bound)>
+            taken_model;
         // The dialogues the generation of this computer wrote for the session of its master (dialogue.h), split
         // between the shares, and the dialogues written beforehand (identity and policy of the models), which every
         // share carries; common_documents may stay empty.

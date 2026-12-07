@@ -36,8 +36,8 @@ namespace training
         ensures
             - Returns the actions of the window that an administrator confirms, by their label: the service stages no
               other action, nor a request of another type or beyond the count of its action, and the elevated
-              program that confirms a change declines any other unseen. "save_folders" is staged only when an import
-              folder needs that consent, the folders of an account being saved without it otherwise.
+              program that confirms a change declines any other. "save_folders" is staged only when an import folder
+              needs that consent, the folders of an account being saved without it otherwise.
     !*/
     inline const std::map<std::string, staged_action>& staged_actions()
     {

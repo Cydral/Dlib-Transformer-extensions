@@ -15,10 +15,10 @@
     program under a host name of its own, and gives it the layout and the state of the service written by the
     portable model (windows/model/view.h); the actions of the page come back as messages, which the window turns into
     requests (windows/model/requests.h). Those any account runs, the folders of its documents among them, go to the
-    service at once; those of an administrator are staged at the service and confirmed by the program of the installed
-    component, elevated through the prompt of Windows (--confirm), which shows every value it sends in a dialog that
-    no program without elevation can answer. Nothing of the page reaches a command line, and the page reaches nothing
-    but the messages the window reads.
+    service at once; those of an administrator are staged at the service and applied by the program of the installed
+    component, elevated through the prompt of Windows (--confirm), which checks them and sends them at once, without
+    a dialog of its own (D21). Nothing of the page reaches a command line but the name of an action of the table of
+    the changes of an administrator (staged_actions()), and the page reaches nothing but the messages the window reads.
 */
 
 namespace albireo
@@ -64,13 +64,16 @@ namespace window_host
         requires
             - This process runs elevated from the folder of the installed component (elevated_outside() is false).
         ensures
-            - Takes from the service the change staged under name (32 hexadecimal digits) by the window of an
-              account (D20), shows the administrator the action, the account and every value of its requests in a
-              dialog of its own, then sends them once confirmed and gives their replies back to the service, which the
-              window reads; a change declined is sent nowhere. Returns 0 once the requests were sent, 1 when the
-              change was declined or could not be taken, 2 for a process not elevated or a name out of form.
+            - arguments are those after --confirm: "<name> <action>", the name of the change (32 hexadecimal digits)
+              and its action (a key of staged_actions()), which the details of the prompt of Windows show.
+            - Takes from the service the change staged under name by the window of an account in the session of this
+              process (D20, D21), declines it when its action is not the one named, when it is out of the table, when
+              the settings it was built over moved or when its values do not fit its action, and otherwise sends its
+              requests at once, without a dialog of its own (D21), and gives their replies back to the service, which
+              the window reads; a change declined is sent nowhere. Returns 0 once the requests were sent, 1 when the
+              change was declined or could not be taken, 2 for a process not elevated or arguments out of form.
     !*/
-    int confirm(const std::wstring& name);
+    int confirm(const std::wstring& arguments);
 
     /*!
         ensures

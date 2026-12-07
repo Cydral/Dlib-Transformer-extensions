@@ -1890,10 +1890,11 @@ namespace training
         /*
             A session of fine tuning takes up a model that a session exported: the parameters of an export
             of the same architecture, with the tokenizer they were learned for, read as they were written
-            and in place of a model drawn from a seed. The file is named by an administrator through the
-            elevated pipe, as the folder of an export is. It is read here, before anything is decided and
-            outside the lock, through no link of any folder of its way, since a path that blocks on open
-            would otherwise hold the host for as long as it takes.
+            and in place of a model drawn from a seed. The file is named by the account that asked for the
+            session, as which the service reads it (host_services::taken_model, D21), as it writes the files
+            of an export. It is read here, before anything is decided and outside the lock, through no link
+            of any folder of its way, since a path that blocks on open would otherwise hold the host for as
+            long as it takes.
         */
         std::vector<float> taken;
         std::string taken_tokenizer;
@@ -1906,7 +1907,10 @@ namespace training
             std::string bytes;
             const long long bound = 4LL * static_cast<long long>(parameter_count(req.architecture)) +
                 static_cast<long long>(max_session_tokenizer_bytes) + (1LL << 20);
-            if (!read_file_link_free(req.start_from, root, bytes, static_cast<uint64_t>(bound)))
+            const bool read = services_.taken_model ?
+                services_.taken_model(req.start_from, root, bytes, static_cast<uint64_t>(bound)) :
+                read_file_link_free(req.start_from, root, bytes, static_cast<uint64_t>(bound));
+            if (!read)
                 throw std::runtime_error("the model to take up cannot be read: " + req.start_from);
             std::string magic, form;
             try

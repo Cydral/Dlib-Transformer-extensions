@@ -13,15 +13,17 @@
     its start, its pause in memory or its end. Two pipes serve the sessions:
         \\.\pipe\albireo-training-agent   the agents of the sessions write the age of the last
                                           input and the full screen state, every 500 ms;
-        \\.\pipe\albireo-training         the window and the icon read the state ("status", with
-                                          the folders of the account of the window), the icon
-                                          asks the feed of the updates at once ("update_check",
-                                          once a minute at most whoever asks); each account saves
+        \\.\pipe\albireo-training         one request a connection (D21): the window and the
+                                          icon read the state ("status", with the folders of the
+                                          account of the window), the icon asks the feed of the
+                                          updates at once ("update_check", once a minute at most
+                                          whoever asks); each account saves
                                           its folders ("account_folders", D20, a new import folder
                                           with the consent of an administrator) and stages the
                                           changes an administrator confirms ("stage", read back by
                                           "staged_outcome"), which the elevated program of the
-                                          component takes ("staged_take"), begins once confirmed
+                                          component takes in the session of Windows of that
+                                          window ("staged_take", D21), begins at once
                                           ("staged_begin") and ends ("staged_done"); an elevated
                                           administrator changes the settings ("enable",
                                           "resources", "relay", "policy", "accelerator", the
@@ -55,11 +57,13 @@
     computer computes, or at once when the window asks for it or a student joins, while the computer
     computes or the presence of the user alone holds the computation back, pseudonymized by Pseudalis
     as the policy of the session asks. A master that
-    brings its data has the collector read the folder its administrator chose (master_data()), under
-    the local policy and pseudonymized as it asks, in an area of the workspace emptied before and
-    after, and at the start of the service; a stop or an uninstallation of the roles ends that reading
-    and waits for it. The export of the model is
-    written as the client of the window, in a folder that is no link. The uninstallation ends both
+    brings its data has the collector of the console session read the folder that the account of that
+    session chose (master_data(), D21), under the local policy and pseudonymized as it asks, in an area
+    of the workspace emptied before and after, and at the start of the service; a stop or an
+    uninstallation of the roles ends that reading and waits for it. The export of the model is
+    written as the client of the window, or as the account that staged it when an administrator confirmed it (D21),
+    in a folder that is no link, and the export a new session takes up is read as that account. A change of an
+    administrator is staged by the program of the component beside the service alone. The uninstallation ends both
     roles, gives their ends a minute to reach the relay, then purges here the checkpoints, the
     workspace, the corpora of Pseudalis, the journal and the folder of the state before it answers;
     a component turned off contacts no relay and purges at once. The dialogues of a distillation are
@@ -535,6 +539,20 @@ namespace
     const char* const master_data_area = "eda9245f4ba9ba94d7a409d05b2dece7";
 
     /*
+        The account a request of a session or a version of a master acts for while the host serves it on this thread
+        (D21): the account that staged its change, or the client of the pipe. The reading of its data folder checks
+        that the console session is that account (master_data()), and the export it takes up is read with the
+        identity its window lent when it staged it (token), or by the service without one.
+    */
+    struct acting_account
+    {
+        std::string sid;
+        HANDLE token = nullptr;
+    };
+    thread_local const acting_account* acting = nullptr;
+    void as_client(HANDLE pipe, HANDLE stager, const std::function<void()>& act);
+
+    /*
         The folders of an account and others the service names (own), under the long names of their folders as the
         collector lists them with the token of the account (collector_client::long_paths(), D20): a folder named
         through a short name (8.3) is a root, an exclusion or the import folder under the names the walk meets. The
@@ -811,7 +829,7 @@ namespace
         void agent_server(std::atomic<bool>& stop);
         void agent_connection(HANDLE pipe);
         void ui_server(std::atomic<bool>& stop);
-        void ui_connection(HANDLE pipe, unsigned long session);
+        void ui_connection(HANDLE pipe, unsigned long session, unsigned long long connected);
         /*
             The client of the pipe: whether it runs elevated as an administrator, the SID of its account (empty when its
             token cannot be read) and its logon session.
@@ -821,26 +839,47 @@ namespace
             bool elevated = false;
             std::string sid;
             unsigned long session = 0xFFFFFFFFul;
+            // When the client connected, in units of 100 ns since 1601 (GetSystemTimeAsFileTime()), which its process
+            // was created before (client_runs_installed_program(), D21).
+            unsigned long long connected = 0;
         };
         json answer(const json& request, const client_rights& rights, HANDLE pipe);
         /*
             The changes the window of an account stages for an administrator (D20): the window builds the requests of
             an action that needs the rights of an administrator (staged_actions()) and stages them under a name drawn
-            here; the program of the component, elevated through the prompt of Windows, takes them (staged_take) and
-            shows them whole to the administrator for ten minutes at most, begins them once confirmed (staged_begin),
+            here; the program of the component, elevated through the prompt of Windows in the session of Windows of
+            that window (D21), takes them (staged_take), checks them and begins them at once (staged_begin, D21),
             sends them and gives their replies back (staged_done), which the window of the account reads
             (staged_outcome). A change waits 10 minutes to be taken, begins within 11 minutes of its take and is kept
             12, ends within 75 minutes of its beginning, longer than its window waits, and its outcome waits 10
-            minutes to be read; 32 at most, 4 of an account that have not ended.
+            minutes to be read; 32 at most, 4 of an account that have not ended. An export or a new session keeps the
+            identity of the window that staged it (stager) until its change ends, as which the files of the export are
+            written and the export a session takes up is read (D21): the administrator who accepts the prompt lends the
+            rights of the service to the change, which reaches no file that account could not reach.
         */
         struct staged_change
         {
             std::string sid, account, action;
+            unsigned long session = 0xFFFFFFFFul;
             json requests;
             double created = 0, taken_at = -1, begun_at = -1, done_at = -1;
             json outcome;
+            std::shared_ptr<void> stager;
         };
-        json stage_request(const std::string& type, const json& request, const client_rights& rights);
+        json stage_request(const std::string& type, const json& request, const client_rights& rights, HANDLE pipe);
+        /*
+            The account that staged the change id (D21), which the elevated program of the component names in the
+            requests of an export, of a session or a version of a master and of a generation, once it began that
+            change: its SID, and the identity its window lent when it staged an export or a session, as which the
+            service writes the export and reads the export a session takes up. Throws when id names no change of one
+            of actions begun and not ended.
+        */
+        struct staged_account
+        {
+            std::string sid;
+            std::shared_ptr<void> token;
+        };
+        staged_account staged_actor(const std::string& id, const std::set<std::string>& actions);
         /*
             The folders of the account sid (D20), and where they come from: "own" for those it saved, "former" for
             those of the policy of an earlier delivery when it saved none, "profile" for none (its profile),
@@ -887,14 +926,18 @@ namespace
             out of their form, the inventory then reading nothing.
         */
         bool console_folders(const std::string& sid, document_folders& folders);
-        // The documents of a folder of this computer for a session of its master (host_services).
-        std::vector<std::string> master_data(const std::string& folder);
+        /*
+            The documents of a folder of this computer for a session of its master (host_services), which the
+            collector of the console session reads as its account: chooser, the account that chose the folder, must
+            be that account (D21).
+        */
+        std::vector<std::string> master_data(const std::string& folder, const std::string& chooser);
         // Ends the reading of the data of a master under way and waits for it, a minute at most; stop_master_data()
         // also refuses every reading until the roles start again.
         void end_master_data();
         void stop_master_data();
         static json roles_status(training_host& host);
-        json role_request(const std::string& type, const json& request, HANDLE pipe);
+        json role_request(const std::string& type, const json& request, const client_rights& rights, HANDLE pipe);
         bool send_control(const json& m);
         std::shared_ptr<training_host> host();
 
@@ -1067,10 +1110,11 @@ namespace
             distillation_settings settings;
             std::vector<std::pair<std::string, double>> teachers;   // model, weight
             std::string data_folder;        // its passages read under the local policy, pseudonymized as it asks
+            std::string chooser;            // the account that chose that folder (master_data(), D21)
         };
         // Reads the generative models of Albireo again into albireo_models_; false when Albireo does not answer.
         bool read_albireo_models(const albireo_link& albireo);
-        json distillation_start(const json& request);
+        json distillation_start(const json& request, const client_rights& rights);
         void distillation_run(const distillation_job& job);
         // Asks the generation to stop and waits for its end, seconds at most; false when it runs still.
         bool distillation_end(int seconds);
@@ -1457,7 +1501,7 @@ namespace
         return true;
     }
 
-    json training_service::distillation_start(const json& request)
+    json training_service::distillation_start(const json& request, const client_rights& rights)
     {
         strict_object o(request, "request", 6);
         o.choice("type", {"distillation_start"});
@@ -1488,7 +1532,10 @@ namespace
             if (job.data_folder.find('\0') != std::string::npos)
                 throw schema_error("request.data_folder: a folder is expected");
         }
+        // The account that chose the folder: the one that staged the generation (D21), or the client of the pipe.
+        const std::string staged = o.has("staged") ? o.hex("staged", 16) : std::string();
         o.done();
+        job.chooser = staged.empty() ? rights.sid : staged_actor(staged, {"generate"}).sid;
         {
             // A component turned off computes nothing for its roles, and generates nothing either.
             std::lock_guard<std::mutex> lock(m_);
@@ -2514,7 +2561,7 @@ namespace
             {
                 // Read under the policy of this computer, which says whether they are pseudonymized.
                 show("reading", 0);
-                documents = master_data(job.data_folder);
+                documents = master_data(job.data_folder, job.chooser);
                 if (documents.empty())
                     throw std::runtime_error("the folder of the data of the master gives no document");
             }
@@ -3317,7 +3364,14 @@ namespace
         hs.worker = client_.get();
         hs.generation = &generation_;
         hs.master_documents = [this](const std::string& folder) {
-            return master_data(folder);
+            return master_data(folder, acting ? acting->sid : std::string());
+        };
+        hs.taken_model = [](const std::string& path, const std::string& root, std::string& bytes, uint64_t bound) {
+            if (!acting || !acting->token)
+                return read_file_link_free(path, root, bytes, bound);
+            bool read = false;
+            as_client(nullptr, acting->token, [&] { read = read_file_link_free(path, root, bytes, bound); });
+            return read;
         };
         // The dialogues a generation wrote, split between the shares, and those written beforehand, which every
         // share carries.
@@ -4033,13 +4087,13 @@ namespace
         return true;
     }
 
-    std::vector<std::string> training_service::master_data(const std::string& folder)
+    std::vector<std::string> training_service::master_data(const std::string& folder, const std::string& chooser)
     {
-        // The documents of the folder the administrator of the master chose, read by the collector of the console
-        // session as an inventory reads them, under the local policy of this computer and pseudonymized as it asks,
-        // in an area of the workspace of their own that the reading empties
-        // again: the session holds them, split into shares sealed for the students that receive them. A stop or
-        // an uninstallation of the roles ends the reading and waits for it.
+        // The documents of the folder the account of the console session chose for its master (D21), read by the
+        // collector of that session as an inventory reads them, under the local policy of this computer and
+        // pseudonymized as it asks, in an area of the workspace of their own that the reading empties again: the
+        // session holds them, split into shares sealed for the students that receive them. A stop or an
+        // uninstallation of the roles ends the reading and waits for it.
         std::unique_lock<std::mutex> one(master_data_m_, std::try_to_lock);
         if (!one.owns_lock())
             throw std::runtime_error("the data of a master is being read already");
@@ -4083,6 +4137,18 @@ namespace
         win::confined_process p;
         if (!start_collector(j, p, profile, sid, error))
             throw std::runtime_error("the data of the master cannot be read: " + error);
+        /*
+            The collector reads as the account of the console session: the account that chose the folder, which
+            staged the change or sent the request (D21), must be that one, whoever logged on since.
+        */
+        if (chooser.empty() || chooser != sid)
+        {
+            WaitForSingleObject(p.process, 0);
+            j.terminate(1);
+            p.close();
+            throw std::runtime_error("the data of the master cannot be read: the folder is read as the account of the "
+                "console session, which did not choose it");
+        }
         // The folders the account of the console session left out stay out of the data of its master too (D20).
         document_folders folders;
         if (!console_folders(sid, folders))
@@ -4205,12 +4271,14 @@ namespace
     // Set on a thread whose RevertToSelf() failed: it acts as the client still, and its connection ends.
     thread_local bool identity_kept = false;
 
-    // Runs act as the client of the pipe, which opened it for impersonation (win::open_service_pipe): an
-    // identification alone opens no file. What act throws comes back once the service is itself again.
-    void as_client(HANDLE pipe, const std::function<void()>& act)
+    // Runs act as the client of the pipe, which opened it for impersonation (win::open_service_pipe), or, given the
+    // identity an account lent when it staged an export (stager, D21), as that account: an identification alone
+    // opens no file. What act throws comes back once the service is itself again.
+    void as_client(HANDLE pipe, HANDLE stager, const std::function<void()>& act)
     {
-        if (!ImpersonateNamedPipeClient(pipe))
-            throw std::runtime_error("the export cannot be written as the client of the window");
+        if (stager ? !ImpersonateLoggedOnUser(stager) : !ImpersonateNamedPipeClient(pipe))
+            throw std::runtime_error(stager ? "the service cannot act as the account that asked for this change" :
+                "the service cannot act as the client of the window");
         bool failed = false;
         std::string error;
         try
@@ -4224,7 +4292,7 @@ namespace
                 CloseHandle(token);
             }
             if (level < SecurityImpersonation)
-                throw std::runtime_error("the window did not let the service write the export as itself");
+                throw std::runtime_error("the window did not let the service act as its account");
             act();
         }
         catch (const std::exception& e)
@@ -4715,22 +4783,22 @@ namespace
     };
 
     /*
-        Writes the files of an export as the client of the pipe, in a folder that holds no link: the service writes
-        nothing where the client could not, and the files of an export take their names together, once all are
-        written. The model of a session of adapters (merges) is merged by the service in its own data folder
-        (staging), from the model of Albireo that the client may read itself, then copied as the client: no file the
-        service writes as itself lies where the client could put a link. When that model cannot be written, the
-        parameters and the report are exported alone, which the error says, unless the folder holds a model.gguf
-        that would stay beside them; an export without that model refuses such a folder from the start. The journal
-        names the former files that kept a name set aside, their deletion failing.
+        Writes the files of an export as the client of the pipe, or as the account that staged it (stager, D21), in a
+        folder that holds no link: the service writes nothing where the client could not, and the files of an export
+        take their names together, once all are written. The model of a session of adapters (merges) is merged by the
+        service in its own data folder (staging), from the model of Albireo that the client may read itself, then
+        copied as the client: no file the service writes as itself lies where the client could put a link. When that
+        model cannot be written, the parameters and the report are exported alone, which the error says, unless the
+        folder holds a model.gguf that would stay beside them; an export without that model refuses such a folder from
+        the start. The journal names the former files that kept a name set aside, their deletion failing.
     */
-    void write_export_as_client(HANDLE pipe, const std::string& folder, const std::string& parameters,
+    void write_export_as_client(HANDLE pipe, HANDLE stager, const std::string& folder, const std::string& parameters,
         const std::string& report, bool merges, const std::string& staging,
         const std::function<bool(const std::string&,
             const std::function<void(const std::string&, unsigned long long)>&)>& merged)
     {
         std::unique_ptr<client_folder> out;
-        as_client(pipe, [&] {
+        as_client(pipe, stager, [&] {
             out.reset(new client_folder(folder));
             out->sweep();
             if (!merges && out->holds("model.gguf"))
@@ -4745,8 +4813,9 @@ namespace
         // client has the room of its merged copy (a bound and a margin), twice when the data folder of the service
         // shares its volume, in files of the size it takes.
         const unsigned long staging_volume = volume_of(parent_path(staging));
-        const auto client_check = [pipe, &out, staging_volume](const std::string& path, unsigned long long bound) {
-            as_client(pipe, [&] {
+        const auto client_check = [pipe, stager, &out, staging_volume](const std::string& path,
+            unsigned long long bound) {
+            as_client(pipe, stager, [&] {
                 owned_handle h(CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
                     FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
                 if (!h.valid())
@@ -4787,7 +4856,7 @@ namespace
                         if (!source.valid() || !GetFileSizeEx(source.h, &size))
                             throw std::runtime_error("the adapted model written in " + staging +
                                 " cannot be read again");
-                        as_client(pipe, [&] {
+                        as_client(pipe, stager, [&] {
                             const unsigned long long room = out->free_space();
                             if (room < static_cast<unsigned long long>(size.QuadPart))
                                 throw std::runtime_error("the adapted model takes " +
@@ -4822,14 +4891,14 @@ namespace
                 if (model_failed)
                 {
                     bool other_model = false;
-                    as_client(pipe, [&] { other_model = out->holds("model.gguf"); });
+                    as_client(pipe, stager, [&] { other_model = out->holds("model.gguf"); });
                     if (other_model)
                         throw std::runtime_error("the adapted model cannot be written (" + model_error + "), and the "
                             "folder " + folder + " holds the model.gguf of another export, which would stay beside "
                             "these parameters: nothing is exported; choose another folder");
                 }
             }
-            as_client(pipe, [&] { left = out->commit(); });
+            as_client(pipe, stager, [&] { left = out->commit(); });
         }
         catch (...)
         {
@@ -4851,14 +4920,17 @@ namespace
                 "adapted model: " + model_error);
     }
 
-    json training_service::role_request(const std::string& type, const json& request, HANDLE pipe)
+    json training_service::role_request(const std::string& type, const json& request, const client_rights& rights,
+        HANDLE pipe)
     {
         // A copy of the host: the thread of the roles may stop it meanwhile, and it ends with the last copy.
         const std::shared_ptr<training_host> h = host();
         if (!h)
             throw std::runtime_error("the component is off, or its workspace is not ready");
         json reply = json::object();
-        strict_object o(request, "request", 4);
+        // Five members at most: a version of a master holds its type, its session, its request, the purge of the
+        // datasets and the change that staged it (D21), and a staged export four.
+        strict_object o(request, "request", 5);
         o.choice("type", {type});
         // The session of the pool a request of the master names, the current session of the default schema without.
         const auto session_of = [&o]() { return o.has("session") ? o.hex("session", 16) : std::string(); };
@@ -4869,11 +4941,23 @@ namespace
             master_request r = master_request::from_json(o.raw("master"));
             // A version may ask its students to purge the datasets they keep for the schema (D15).
             const bool reset_data = type == "master_version" && o.boolean("reset_data", false);
+            // The account the request acts for (D21): the one that staged its change, or the client of the pipe.
+            const std::string staged = o.has("staged") ? o.hex("staged", 16) : std::string();
             {
                 std::lock_guard<std::mutex> lock(m_);
                 r.grant = settings_.relay.grant;
             }
             o.done();
+            const staged_account by = staged.empty() ? staged_account{rights.sid, nullptr} :
+                staged_actor(staged, {"create", "new_version"});
+            acting_account account;
+            account.sid = by.sid;
+            account.token = static_cast<HANDLE>(by.token.get());
+            struct acting_now
+            {
+                explicit acting_now(const acting_account& a) { acting = &a; }
+                ~acting_now() { acting = nullptr; }
+            } now(account);
             reply = type == "master_create" ? h->create_session(r) : h->new_version(session, r, reset_data);
         }
         else if (type == "master_assign")
@@ -4977,7 +5061,14 @@ namespace
         {
             const std::string folder = o.text("folder", 1024);
             const std::string session = session_of();
+            // The change of an account that staged this export (D21), which the service named when it was staged:
+            // the files are written as that account.
+            const std::string staged = o.has("staged") ? o.hex("staged", 16) : std::string();
             o.done();
+            const std::shared_ptr<void> stager = staged.empty() ? std::shared_ptr<void>() :
+                staged_actor(staged, {"export"}).token;
+            if (!staged.empty() && !stager)
+                throw std::runtime_error("the export cannot be written as the account that asked for it");
             // One export at a time: the model of a session of adapters takes its file in the data folder.
             std::unique_lock<std::mutex> exporting(export_m_, std::try_to_lock);
             if (!exporting.owns_lock())
@@ -4987,7 +5078,8 @@ namespace
             h->export_bytes(parameters, report, session);
             // A session of adapters, whose report names the model it adapted, gives that model merged too.
             const bool merges = json::parse_or_null(report)["base_model"].is_object();
-            write_export_as_client(pipe, folder, parameters, report, merges, export_staging_file(),
+            write_export_as_client(pipe, static_cast<HANDLE>(stager.get()), folder, parameters, report, merges,
+                export_staging_file(),
                 [h, session](const std::string& path,
                     const std::function<void(const std::string&, unsigned long long)>& check) {
                     return h->export_merged_model(path, check, session);
@@ -5613,10 +5705,15 @@ namespace
             if ((ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) &&
                 connection_slot(pipe, false, session))
             {
+                // The moment of the connection, before which the process of the client was created.
+                FILETIME at = {};
+                GetSystemTimeAsFileTime(&at);
+                const unsigned long long connected = (static_cast<unsigned long long>(at.dwHighDateTime) << 32) |
+                    at.dwLowDateTime;
                 try
                 {
-                    std::thread([this, pipe, session] {
-                        ui_connection(pipe, session);
+                    std::thread([this, pipe, session, connected] {
+                        ui_connection(pipe, session, connected);
                         release_slot(false, session);
                     }).detach();
                 }
@@ -5633,7 +5730,7 @@ namespace
         }
     }
 
-    void training_service::ui_connection(HANDLE pipe, unsigned long session)
+    void training_service::ui_connection(HANDLE pipe, unsigned long session, unsigned long long connected)
     {
         // A request holds 64 KiB at most, which its reading checks; a status may hold more.
         channel ch = handle_channel(pipe, pipe, 1 << 20);
@@ -5647,6 +5744,7 @@ namespace
                 client_rights rights;
                 client_rights_of(pipe, rights.elevated, rights.sid);
                 rights.session = session;
+                rights.connected = connected;
                 if (identity_kept)
                     throw std::runtime_error("the service could not take its own identity back: the connection ends");
                 reply = answer(parse_canonical(frame, 1 << 16, 6, 512), rights, pipe);
@@ -5677,7 +5775,14 @@ namespace
                 log_error("pipe of the window: the service could not take its own identity back; the connection ends");
                 break;
             }
+            /*
+                One request a connection (D21): every client sends one, and a program of the session that copied the
+                handle of a connection of the window writes nothing after the request of the window.
+            */
+            break;
         }
+        // The client reads its reply before the pipe disconnects, which drops what it has not read yet.
+        FlushFileBuffers(pipe);
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
     }
@@ -5903,12 +6008,95 @@ namespace
         }
     }
 
-    json training_service::stage_request(const std::string& type, const json& request, const client_rights& rights)
+    /*
+        Whether the client of the pipe runs the program of the component beside the service, as the window of the
+        installed component does (D21): a script of the session that writes to the pipe stages no change, and so
+        raises no prompt of Windows for a change of its own. The two files are compared by their volume and their
+        index, whatever the form of their paths, and the process must have been created before the connection
+        (connected), so that a process that took the identifier of a client gone is no client.
+    */
+    bool client_runs_installed_program(HANDLE pipe, unsigned long long connected)
+    {
+        ULONG pid = 0;
+        if (!GetNamedPipeClientProcessId(pipe, &pid))
+            return false;
+        owned_handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        if (!process.valid())
+            return false;
+        FILETIME created = {}, ended = {}, kernel = {}, user = {};
+        if (!GetProcessTimes(process.h, &created, &ended, &kernel, &user) ||
+                ((static_cast<unsigned long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime) > connected)
+            return false;
+        std::vector<wchar_t> image(32768);
+        DWORD size = static_cast<DWORD>(image.size());
+        if (!QueryFullProcessImageNameW(process.h, 0, image.data(), &size))
+            return false;
+        const auto identity = [](const std::wstring& path, BY_HANDLE_FILE_INFORMATION& info) {
+            owned_handle file(CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, 0, nullptr));
+            return file.valid() && GetFileInformationByHandle(file.h, &info) != FALSE;
+        };
+        BY_HANDLE_FILE_INFORMATION client = {}, installed = {};
+        return identity(std::wstring(image.data(), size), client) &&
+            identity(widen(program("albireo-training.exe")), installed) &&
+            client.dwVolumeSerialNumber == installed.dwVolumeSerialNumber &&
+            client.nFileIndexHigh == installed.nFileIndexHigh && client.nFileIndexLow == installed.nFileIndexLow;
+    }
+
+    training_service::staged_account training_service::staged_actor(const std::string& id,
+        const std::set<std::string>& actions)
+    {
+        std::lock_guard<std::mutex> lock(staged_m_);
+        const auto found = staged_.find(id);
+        if (found == staged_.end() || !actions.count(found->second.action) || found->second.begun_at < 0 ||
+                found->second.done_at >= 0)
+            throw std::runtime_error("no change staged by an account is under way under this name");
+        staged_account a;
+        a.sid = found->second.sid;
+        a.token = found->second.stager;
+        return a;
+    }
+
+    json training_service::stage_request(const std::string& type, const json& request, const client_rights& rights,
+        HANDLE pipe)
     {
         json reply = json::object();
         const double t = now();
+        // A change of an administrator comes from the window of the installed component alone (D21).
+        if (type == "stage" && !client_runs_installed_program(pipe, rights.connected))
+            throw std::runtime_error("a change of an administrator is staged by the window of the installed component "
+                "alone: open the window again if the component was installed since it opened");
         // The name of the account, which Windows may look up on the network, read before the lock of the changes.
         const std::string named = type == "stage" && !rights.sid.empty() ? account_name(rights.sid) : std::string();
+        /*
+            The identity of the window that stages an export or a new session (D21), lent for the impersonation of
+            its pipe (win::ask_service()) and kept, as the service itself opens it, until the change ends: the files
+            of the export are written as that account, and the export a session takes up is read as it
+            (staged_actor()). The action is checked again below.
+        */
+        const std::string& asked = request["action"].as_string();
+        const bool lends = type == "stage" && (asked == "export" || asked == "create");
+        std::shared_ptr<void> stager;
+        if (lends)
+        {
+            HANDLE token = nullptr;
+            try
+            {
+                as_client(pipe, nullptr, [&token] {
+                    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, TRUE, &token))
+                        throw std::runtime_error("the identity of the window cannot be kept for its change (error " +
+                            std::to_string(GetLastError()) + ")");
+                });
+            }
+            catch (...)
+            {
+                // A token opened before the service could not take its own identity back goes with the error.
+                if (token)
+                    CloseHandle(token);
+                throw;
+            }
+            stager.reset(token, CloseHandle);
+        }
         // The address of the relay, which the values of a change are checked against (staged_values_fit()) and
         // which a change of the relay names, and what the folders of the account are now, which folders staged for
         // it name.
@@ -5919,6 +6107,11 @@ namespace
             relay_url = settings_.relay.url;
             folders_now = folders_base(rights.sid);
         }
+        /*
+            The account of the console session, whose collector reads the data folder of a master as that account
+            (master_data()): only that account stages a change that names one (D21).
+        */
+        const std::string console = type == "stage" ? console_sid() : std::string();
         std::lock_guard<std::mutex> lock(staged_m_);
         // The changes whose time passed go: untaken, taken and not begun, begun and not ended, or ended and not read.
         for (auto it = staged_.begin(); it != staged_.end();)
@@ -5953,6 +6146,11 @@ namespace
                     " requests expected for " + action);
             if (rights.sid.empty())
                 throw std::runtime_error("the account of the window cannot be read: no change is staged");
+            if (rights.session == 0xFFFFFFFFul)
+                throw std::runtime_error("the session of Windows of the window cannot be read: no change is staged");
+            if ((action == "export" || action == "create") && !stager)
+                throw std::runtime_error("the identity of the window cannot be kept for its change");
+            const std::string id = to_hex(random_bytes(16));
             json requests = json::array();
             for (size_t i = 0; i < texts.size(); ++i)
             {
@@ -5976,6 +6174,21 @@ namespace
                 // A change of the relay over the address it was asked over: another change meanwhile refuses it.
                 if (q["type"].as_string() == "relay")
                     q["base"] = sha256_hex(relay_url);
+                /*
+                    A data folder of a master is read as the account of the console session, which alone chooses it
+                    (D21): the collector checks it again when it reads it (master_data()).
+                */
+                const json& given = q;
+                const std::string& folder = given["type"].as_string() == "distillation_start" ?
+                    given["data_folder"].as_string() : given["master"]["data_folder"].as_string();
+                if (!folder.empty() && (console.empty() || console != rights.sid))
+                    throw std::runtime_error("the data folder of a master is read as the account of the console "
+                        "session, which alone may choose it: no change is staged");
+                // The requests that name a path name their change, whose account they act for (staged_actor()).
+                const std::string kind = given["type"].as_string();
+                if (kind == "master_export" || kind == "master_create" || kind == "master_version" ||
+                        kind == "distillation_start")
+                    q["staged"] = id;
                 requests.push_back(q);
             }
             size_t mine = 0;
@@ -5990,9 +6203,10 @@ namespace
             c.sid = rights.sid;
             c.account = named;
             c.action = action;
+            c.session = rights.session;
             c.requests = requests;
             c.created = t;
-            const std::string id = to_hex(random_bytes(16));
+            c.stager = stager;
             staged_[id] = c;
             reply["id"] = id;
             return reply;
@@ -6038,19 +6252,23 @@ namespace
             staged_change& c = found->second;
             if (c.taken_at >= 0)
                 throw std::runtime_error("this change was taken already");
+            // Taken in the session of Windows of the window that staged it alone (D21), where its prompt shows.
+            if (rights.session != c.session)
+                throw std::runtime_error("this change was asked for in another session of Windows");
             c.taken_at = t;
             reply["action"] = c.action;
             reply["requests"] = c.requests;
             reply["account"] = c.account;
             // The account that staged it, which answer() reads the folders of and keeps to itself.
             reply["sid"] = c.sid;
-            // What the administrator has to decide in, after which the change begins no more.
-            reply["decide_seconds"] = 600;
             return reply;
         }
         if (type == "staged_begin")
         {
-            // Confirmed in time: the change is sent now, and the window waits for its end, however long it runs.
+            /*
+                The elevated program begins the change once it took and checked it (D21), within eleven minutes of the
+                take: the change is sent now, and the window waits for its end, however long it runs.
+            */
             o.done();
             if (found == staged_.end() || found->second.taken_at < 0 || found->second.begun_at >= 0 ||
                     found->second.done_at >= 0 || t - found->second.taken_at > 660)
@@ -6059,16 +6277,14 @@ namespace
             reply["ok"] = true;
             return reply;
         }
-        // staged_done: what the administrator decided, and the replies of the requests sent, as the texts of their
-        // JSON, which the window reads.
+        // staged_done: how the change ended, and the replies of the requests sent, as the texts of their JSON, which
+        // the window reads.
         const bool declined = o.boolean("declined");
         const json& replies = o.array("replies", 64);
-        /*
-            Why the elevated program declined a change unseen: its settings changed, it is no change of the pages,
-            Windows gave its dialog no desktop of its own, or the service did not give its state.
-        */
-        const std::string reason = o.has("reason") ?
-            o.choice("reason", {"changed", "malformed", "no_desktop", "no_service"}) : std::string();
+        // Why the elevated program declined a change: its settings changed, it is no change of the pages, or the
+        // service did not give its state.
+        const std::string reason = o.has("reason") ? o.choice("reason", {"changed", "malformed", "no_service"}) :
+            std::string();
         o.done();
         for (size_t i = 0; i < replies.size(); ++i)
             if (!replies[i].is_string())
@@ -6078,6 +6294,8 @@ namespace
             throw std::runtime_error("no change taken waits under this name");
         staged_change& c = found->second;
         c.done_at = t;
+        // The identity the window lent goes once the change ended: an export under way holds its own copy.
+        c.stager.reset();
         c.outcome = json::object();
         c.outcome["declined"] = declined;
         c.outcome["replies"] = declined ? json::array() : replies;
@@ -6131,18 +6349,17 @@ namespace
         if (type == "account_folders")
             return save_folders(request, rights);
         if (type == "stage" || type == "staged_outcome")
-            return stage_request(type, request, rights);
+            return stage_request(type, request, rights, pipe);
         if (!rights.elevated)
             throw schema_error("this request needs the rights of an administrator");
         if (type == "staged_take")
         {
             /*
                 What the service holds now under the folders of the account and the address of the relay that the
-                change names, against which the dialog says what changes, read outside the lock of the changes, with
-                the base the change would be refused under ("base"): the elevated program declines unseen a change
-                whose folders or relay moved since it was staged.
+                change names, read outside the lock of the changes, with the base the change would be refused under
+                ("base"): the elevated program declines a change whose folders or relay moved since it was staged.
             */
-            json taken = stage_request(type, request, rights);
+            json taken = stage_request(type, request, rights, pipe);
             taken.erase("sid");
             json befores = json::array();
             std::lock_guard<std::mutex> lock(m_);
@@ -6170,7 +6387,7 @@ namespace
             return taken;
         }
         if (type == "staged_begin" || type == "staged_done")
-            return stage_request(type, request, rights);
+            return stage_request(type, request, rights, pipe);
         json reply = json::object();
         if (type == "enable")
         {
@@ -6304,11 +6521,11 @@ namespace
                 "student_datasets_purge", "inventory"};
             if (!known.count(type))
                 throw schema_error("unknown request " + type);
-            reply = role_request(type, request, pipe);
+            reply = role_request(type, request, rights, pipe);
         }
         else if (type == "distillation_start")
         {
-            reply = distillation_start(request);
+            reply = distillation_start(request, rights);
         }
         else if (type == "distillation_stop")
         {

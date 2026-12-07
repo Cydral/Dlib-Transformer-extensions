@@ -7,11 +7,11 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <sddl.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <condition_variable>
 #include <deque>
@@ -65,16 +65,12 @@ namespace window_host
         // profile go.
         const UINT_PTR restart_timer = 1;
         /*
-            The consent of an administrator to a change (D20): the program of the component, elevated through the
-            prompt of Windows, gives the administrator ten minutes at most to decide, the service refusing to begin
-            the change later, then sends it once confirmed however long it runs; the window waits for that program an
-            hour and ten minutes at most, the service keeping a change begun an hour.
+            The consent of an administrator to a change (D20, D21): the program of the component, elevated through the
+            prompt of Windows, sends the change at once, however long it runs, the service refusing to begin it once
+            its time passed; the window waits for that program an hour and ten minutes at most, the service keeping a
+            change begun an hour.
         */
-        const ULONGLONG decide_ms = 10ull * 60 * 1000;
         const ULONGLONG consent_wait_ms = 70ull * 60 * 1000;
-#ifndef DWMWA_CLOAKED
-        const DWORD DWMWA_CLOAKED = 14;
-#endif
         // The longest path the page sends, in bytes of UTF-8: a longer one is refused, never cut, since a shorter path
         // would name another folder.
         const size_t path_bytes = 4096;
@@ -508,365 +504,6 @@ namespace window_host
             return PostMessageW(tray, message, what, 0) != FALSE;
         }
 
-        // What the dialog of a change holds: its text, when it closes on its own, and since when it shows.
-        struct confirm_state
-        {
-            const wchar_t* text = nullptr;
-            ULONGLONG until = 0;
-            ULONGLONG shown = 0;
-        };
-
-        /*
-            Whether a window of another program covers the dialog: a visible window above it that meets its rectangle,
-            one that lets the clicks through and shows something else over its text included. A window that the
-            manager of the desktop hides (cloaked) covers nothing.
-        */
-        bool covered(HWND dialog)
-        {
-            RECT r = {};
-            if (!GetWindowRect(dialog, &r))
-                return true;
-            const DWORD own = GetCurrentProcessId();
-            for (HWND w = GetWindow(dialog, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV))
-            {
-                DWORD process = 0;
-                GetWindowThreadProcessId(w, &process);
-                if (process == own || !IsWindowVisible(w) || IsIconic(w))
-                    continue;
-                BOOL cloaked = FALSE;
-                if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
-                    continue;
-                RECT o = {}, both = {};
-                if (GetWindowRect(w, &o) && IntersectRect(&both, &r, &o))
-                    return true;
-            }
-            return false;
-        }
-
-        /*
-            The dialog of confirm_dialog(): its text in a field that scrolls, Cancel by default, in front of the
-            windows. Its button of confirmation answers a second and a half after the dialog shows and while no
-            window of another program covers it, and the dialog closes as a refusal at its time.
-        */
-        INT_PTR CALLBACK confirm_proc(HWND dialog, UINT message, WPARAM w, LPARAM l)
-        {
-            confirm_state* c = reinterpret_cast<confirm_state*>(GetWindowLongPtrW(dialog, DWLP_USER));
-            if (message == WM_INITDIALOG)
-            {
-                c = reinterpret_cast<confirm_state*>(l);
-                SetWindowLongPtrW(dialog, DWLP_USER, l);
-                c->shown = GetTickCount64();
-                SetDlgItemTextW(dialog, 100, c->text);
-                EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
-                SetTimer(dialog, 1, 250, nullptr);
-                SetFocus(GetDlgItem(dialog, IDCANCEL));
-                SetForegroundWindow(dialog);
-                return FALSE;
-            }
-            if (!c)
-                return FALSE;
-            const auto ready = [&] { return GetTickCount64() - c->shown >= 1500 && !covered(dialog); };
-            if (message == WM_TIMER && w == 1)
-            {
-                if (c->until && GetTickCount64() >= c->until)
-                {
-                    KillTimer(dialog, 1);
-                    EndDialog(dialog, IDCANCEL);
-                    return TRUE;
-                }
-                const bool can = ready();
-                const HWND yes = GetDlgItem(dialog, IDOK);
-                if ((IsWindowEnabled(yes) != FALSE) != can)
-                {
-                    // The focus never stays on a button turned off.
-                    if (!can && GetFocus() == yes)
-                        SetFocus(GetDlgItem(dialog, IDCANCEL));
-                    EnableWindow(yes, can ? TRUE : FALSE);
-                }
-                return TRUE;
-            }
-            if (message == WM_COMMAND && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL))
-            {
-                // A confirmation counts only while nothing covers the dialog.
-                if (LOWORD(w) == IDOK && !ready())
-                {
-                    MessageBeep(MB_ICONWARNING);
-                    return TRUE;
-                }
-                KillTimer(dialog, 1);
-                EndDialog(dialog, LOWORD(w));
-                return TRUE;
-            }
-            return FALSE;
-        }
-
-        /*
-            A dialog of this program, modal over owner (none: a window of its own, above the others), built in memory:
-            text read whole in a read-only field that scrolls, and two buttons, yes and no, no being the default one
-            that Enter and Escape answer; it closes as a no at until (GetTickCount64(), 0 for never). True for yes.
-        */
-        bool confirm_dialog(HWND owner, const std::wstring& title, const std::wstring& text, const std::wstring& yes,
-            const std::wstring& no, ULONGLONG until)
-        {
-            std::vector<WORD> t;
-            const auto word = [&t](unsigned v) { t.push_back(static_cast<WORD>(v)); };
-            const auto dword = [&t](DWORD v) {
-                t.push_back(LOWORD(v));
-                t.push_back(HIWORD(v));
-            };
-            const auto str = [&t](const std::wstring& v) {
-                for (const wchar_t c : v)
-                    t.push_back(static_cast<WORD>(c));
-                t.push_back(0);
-            };
-            // Each item of the template starts on a boundary of four bytes.
-            const auto align = [&t] {
-                if (t.size() % 2)
-                    t.push_back(0);
-            };
-            dword(DS_SETFONT | DS_MODALFRAME | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU);
-            dword(owner ? 0 : WS_EX_TOPMOST);
-            word(3);
-            for (const unsigned v : {0u, 0u, 340u, 230u})
-                word(v);
-            word(0);
-            word(0);
-            str(title);
-            word(9);
-            str(L"Segoe UI");
-            const auto item = [&](DWORD style, unsigned x, unsigned y, unsigned cx, unsigned cy, unsigned id,
-                                  unsigned kind, const std::wstring& label) {
-                align();
-                dword(WS_CHILD | WS_VISIBLE | WS_TABSTOP | style);
-                dword(0);
-                for (const unsigned v : {x, y, cx, cy, id})
-                    word(v);
-                word(0xFFFF);
-                word(kind);
-                str(label);
-                word(0);
-            };
-            item(WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 7, 7, 326, 194, 100, 0x0081,
-                std::wstring());
-            item(BS_PUSHBUTTON, 199, 208, 64, 15, IDOK, 0x0080, yes);
-            item(BS_DEFPUSHBUTTON, 269, 208, 64, 15, IDCANCEL, 0x0080, no);
-            confirm_state c;
-            c.text = text.c_str();
-            c.until = until;
-            return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<LPCDLGTEMPLATEW>(t.data()),
-                owner, confirm_proc, reinterpret_cast<LPARAM>(&c)) == IDOK;
-        }
-
-        /*
-            A desktop of its own for the dialog of a change (D20): SYSTEM and the administrators alone open it, at a
-            high integrity, under a name drawn at random that no program prepares, so that no program without
-            elevation draws on it, covers the dialog or reads it; the input switches to it while the dialog shows,
-            and back to the desktop the user had.
-        */
-        class private_desktop
-        {
-        public:
-            private_desktop()
-            {
-                input_ = OpenInputDesktop(0, FALSE, DESKTOP_SWITCHDESKTOP);
-                PSECURITY_DESCRIPTOR sd = nullptr;
-                if (!input_ || !ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NWNRNX;;;HI)", SDDL_REVISION_1, &sd, nullptr))
-                {
-                    error_ = GetLastError();
-                    return;
-                }
-                SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
-                const std::wstring name = L"AlbireoTraining-confirm-" + widen(to_hex(random_bytes(16)));
-                SetLastError(ERROR_SUCCESS);
-                desk_ = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, &sa);
-                error_ = GetLastError();
-                // A desktop of that name made by another program before this one is never used.
-                if (desk_ && error_ == ERROR_ALREADY_EXISTS)
-                {
-                    CloseDesktop(desk_);
-                    desk_ = nullptr;
-                }
-                LocalFree(sd);
-            }
-
-            ~private_desktop()
-            {
-                leave();
-                if (desk_)
-                    CloseDesktop(desk_);
-                if (input_)
-                    CloseDesktop(input_);
-            }
-
-            private_desktop(const private_desktop&) = delete;
-            private_desktop& operator=(const private_desktop&) = delete;
-
-            // How a thread entered the desktop of its own.
-            enum class entry { entered, later, never };
-
-            /*
-                Gives the calling thread, which has no window yet, the desktop of its own and switches the input to
-                it: later when the input cannot switch now (a session locked, a screen saver), the thread keeping its
-                desktop, and never when Windows gave no desktop of its own.
-            */
-            entry enter()
-            {
-                if (!desk_ || !input_)
-                    return entry::never;
-                const HDESK own = GetThreadDesktop(GetCurrentThreadId());
-                if (!SetThreadDesktop(desk_))
-                {
-                    error_ = GetLastError();
-                    return entry::never;
-                }
-                if (!SwitchDesktop(desk_))
-                {
-                    error_ = GetLastError();
-                    SetThreadDesktop(own);
-                    return entry::later;
-                }
-                switched_ = true;
-                return entry::entered;
-            }
-
-            // The input back to the desktop the user had.
-            void leave()
-            {
-                if (switched_ && SwitchDesktop(input_))
-                    switched_ = false;
-            }
-
-            HDESK input() const { return input_; }
-            bool usable() const { return input_ && desk_; }
-            // The last error of Windows that kept the desktop away.
-            DWORD error() const { return error_; }
-
-        private:
-            HDESK input_ = nullptr;
-            HDESK desk_ = nullptr;
-            bool switched_ = false;
-            DWORD error_ = ERROR_SUCCESS;
-        };
-
-        // The desktop the input goes back to when the program fails while the dialog of a change shows.
-        HDESK input_desktop = nullptr;
-
-        LONG WINAPI back_to_input(EXCEPTION_POINTERS*)
-        {
-            if (input_desktop)
-                SwitchDesktop(input_desktop);
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-
-        // How the dialog of a change ended: confirmed, refused or closed at its time, or never shown.
-        enum class decision { yes, no, no_desktop };
-
-        /*
-            The dialog of a change on a desktop of its own (private_desktop), never on the desktop of the user, where
-            a program of the session could cover it; a window that covers it all the same holds its confirmation
-            back (covered()), and it closes as a refusal at until. A session locked, or a screen saver, holds the
-            input on a desktop of Windows: the dialog waits for the input to come back, and its time passing
-            meanwhile closes it as a refusal too. no_desktop when Windows gave no desktop of its own, error naming
-            why.
-        */
-        decision confirm_change(const std::wstring& text, ULONGLONG until, wm::language l, DWORD& error)
-        {
-            error = ERROR_SUCCESS;
-            std::unique_ptr<private_desktop> desktop(new private_desktop());
-            while (!desktop->input() && GetTickCount64() < until)
-            {
-                Sleep(500);
-                desktop.reset(new private_desktop());
-            }
-            // The time to decide passed while the input stayed on a desktop of Windows: not confirmed.
-            if (!desktop->input())
-                return decision::no;
-            if (!desktop->usable())
-            {
-                error = desktop->error();
-                return decision::no_desktop;
-            }
-            input_desktop = desktop->input();
-            const LPTOP_LEVEL_EXCEPTION_FILTER former = SetUnhandledExceptionFilter(back_to_input);
-            decision result = decision::no;
-            // A thread without any window yet, which the desktop of its own takes, and which ends on every way out.
-            std::thread shown([&] {
-                try
-                {
-                    private_desktop::entry e = desktop->enter();
-                    while (e == private_desktop::entry::later && GetTickCount64() < until)
-                    {
-                        Sleep(500);
-                        e = desktop->enter();
-                    }
-                    // Still later at its time: the input never came back, and the change was not confirmed.
-                    if (e == private_desktop::entry::later)
-                    {
-                        result = decision::no;
-                        return;
-                    }
-                    if (e != private_desktop::entry::entered)
-                    {
-                        result = decision::no_desktop;
-                        error = desktop->error();
-                        return;
-                    }
-                    result = confirm_dialog(nullptr, L"Albireo-Training", text,
-                        widen(wm::text("admin_confirm_yes", l)), widen(wm::text("admin_confirm_no", l)), until) ?
-                        decision::yes : decision::no;
-                }
-                catch (...)
-                {
-                    result = decision::no;
-                }
-                desktop->leave();
-            });
-            shown.join();
-            SetUnhandledExceptionFilter(former);
-            input_desktop = nullptr;
-            return result;
-        }
-
-        /*
-            What the elevated program shows the administrator before a change (D15, D20): the action, the account
-            that asked for it, and every value of the requests it sends, none cut, a policy or resources by what
-            changes against the values the service holds now (wm::request_lines()); empty when the requests change
-            nothing (readings alone). befores: for each request, what the service holds now under its members, or a
-            null value.
-        */
-        std::string confirmation_text(const std::string& action, const std::string& account, const json& requests,
-            const json& befores, wm::language l)
-        {
-            static const std::set<std::string> reading = {"status", "update_check", "master_key"};
-            std::string details;
-            size_t k = 0;
-            for (const json& q : requests.elements())
-            {
-                const std::string type = q["type"].as_string();
-                const json& before = befores[k++];
-                if (reading.count(type))
-                    continue;
-                details += "\r\n[" + type + "]\r\n";
-                for (const std::string& line : wm::request_lines(q, l, before))
-                    details += line + "\r\n";
-            }
-            if (details.empty())
-                return std::string();
-            // The folders of an account read under a name of their own, with what an import folder takes.
-            const bool folders = action == "save_folders";
-            std::string text = wm::say("admin_confirm", l, {{"{a}", wm::text(folders ? "admin_save_folders" : action,
-                l)}});
-            if (!account.empty())
-                text += "\r\n" + wm::say("admin_confirm_account", l, {{"{u}", account}});
-            if (folders)
-                text += "\r\n" + wm::text("admin_import_folder", l);
-            // What forgetting the folders of the former policy does, which the page said before.
-            if (action == "forget_former")
-                text += "\r\n" + wm::text("confirm_forget_former", l);
-            return text + "\r\n\r\n" + wm::text("admin_confirm_detail", l) + "\r\n" + details;
-        }
-
         /*
             Sends requests to the service in their order and gives their replies: the sending stops at the first one
             the service refused, or did not take but for a check of the updates already under way; false when the
@@ -963,14 +600,13 @@ namespace window_host
         enum class consent { done, declined, cancelled, missing, unfinished, unavailable, refused, no_service };
 
         /*
-            A change that needs the rights of an administrator (D20): the window stages its requests at the service,
-            under a name the service draws and binds to the account of the window, then starts the program of the
-            installed component through the prompt of Windows (--confirm <name>), which takes them, shows them whole
-            to the administrator and sends them once confirmed, then waits for that program and reads the replies the
-            service kept for this account. The window never runs elevated, and no request of the page reaches the
-            service with those rights unless an administrator read it in a dialog of the elevated program, which no
-            program without elevation can answer, send keys to or cover. On the thread of the changes; id is the
-            action of the page, which its notice names; detail gives why the service refused the change
+            A change that needs the rights of an administrator (D20, D21): the window stages its requests at the
+            service, under a name the service draws and binds to the account and the session of the window, then
+            starts the program of the installed component through the prompt of Windows (--confirm <name> <action>),
+            which takes them, checks them and sends them, then waits for that program and reads the replies the service
+            kept for this account. The window never runs elevated, and no request of the page reaches the service with
+            those rights unless an administrator accepted the prompt of Windows. On the thread of the changes; id is
+            the action of the page, which its notice names; detail gives why the service refused the change
             (consent::refused).
         */
         consent through_administrator(long long id, const std::string& action, const json& requests, json& replies,
@@ -1006,18 +642,15 @@ namespace window_host
                     reply = json();
                 return reply;
             };
-            // The notice says what comes: the prompt of Windows, then the dialog of the change, which a reading lacks.
-            static const std::set<std::string> reading = {"status", "update_check", "master_key"};
-            bool shown = false;
-            for (const json& r : requests.elements())
-                shown = shown || !reading.count(r["type"].as_string());
+            // The notice says what comes: the prompt of Windows, the change following once it is accepted.
             json notice = json::object();
             notice["type"] = "notice";
             notice["tone"] = "info";
-            notice["message"] = t(shown ? "confirm_pending" : "consent_pending");
+            notice["message"] = t("consent_pending");
             notice["action"] = id;
             post_to_page(notice.dump());
-            const std::wstring params = L"--confirm " + widen(name);
+            // The action follows the name, so that the details of the prompt of Windows name it (D21).
+            const std::wstring params = L"--confirm " + widen(name) + L" " + widen(action);
             SHELLEXECUTEINFOW info = {};
             info.cbSize = sizeof(info);
             info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -1033,12 +666,9 @@ namespace window_host
                 outcome(true);
                 return error == ERROR_CANCELLED ? consent::cancelled : consent::unavailable;
             }
-            // The dialog of the elevated program takes the front the window holds: that program alone.
-            AllowSetForegroundWindow(GetProcessId(info.hProcess));
             /*
-                The program shows the change for ten minutes at most, then sends it once confirmed, however long it
-                runs: the window waits for it, an hour and ten minutes at most, and a close of the window stops the
-                wait.
+                The program sends the change at once, however long it runs: the window waits for it, an hour and ten
+                minutes at most, and a close of the window stops the wait.
             */
             const ULONGLONG until = GetTickCount64() + consent_wait_ms;
             json polled;
@@ -1046,10 +676,7 @@ namespace window_host
             while (!state->ending && GetTickCount64() < until &&
                     WaitForSingleObject(info.hProcess, 200) == WAIT_TIMEOUT)
             {
-                /*
-                    What came of the change, read every two seconds: a change the program ended ends the wait, while
-                    the program still shows the administrator why it refused it.
-                */
+                // What came of the change, read every two seconds: a change the program ended ends the wait.
                 if (GetTickCount64() - asked < 2000)
                     continue;
                 asked = GetTickCount64();
@@ -1060,9 +687,15 @@ namespace window_host
                     break;
                 }
             }
-            // The program ends with 0 once it sent the change, whatever became of its replies.
+            /*
+                The program ends with 0 once it sent the change, whatever became of its replies, and with 2 when it
+                runs without the rights of an administrator, as a standard account does where the prompt of Windows
+                is turned off.
+            */
             DWORD code = STILL_ACTIVE;
-            const bool sent = GetExitCodeProcess(info.hProcess, &code) && code == 0;
+            const bool exited = GetExitCodeProcess(info.hProcess, &code) != FALSE;
+            const bool sent = exited && code == 0;
+            const bool without_rights = exited && code == 2;
             CloseHandle(info.hProcess);
             // Read through a constant: a member read never adds itself to an answer the service did not give.
             const json r = polled.is_object() ? polled : outcome(false);
@@ -1081,9 +714,13 @@ namespace window_host
                     replies.push_back(json::parse_or_null(text.as_string()));
                 return consent::done;
             }
-            // A change the program did not take: the service forgets it.
+            // A change the program did not take: the service forgets it, the rights of an administrator not given.
             if (ended == "waiting")
+            {
                 outcome(true);
+                if (without_rights)
+                    return consent::cancelled;
+            }
             /*
                 A change begun or sent whose replies did not come back, the service silent after a change sent among
                 them: the state of the service says what came of it.
@@ -1102,8 +739,7 @@ namespace window_host
             if (c == consent::declined)
             {
                 post_to_page(result(id, false, t(detail == "changed" ? "confirm_changed" : detail == "malformed" ?
-                    "confirm_malformed" : detail == "no_desktop" ? "admin_no_desktop" : detail == "no_service" ?
-                    "no_service" : "admin_declined")).dump());
+                    "confirm_malformed" : detail == "no_service" ? "no_service" : "admin_declined")).dump());
                 state->refresh = true;
                 return;
             }
@@ -1953,6 +1589,32 @@ namespace window_host
                 fail("webview_missing");
                 return;
             }
+            /*
+                The variables of the environment that WebView2 reads, all named WEBVIEW2_..., which a program of the
+                session can set for the account (D21): a port of remote debugging, another runtime or channel,
+                another profile or a debugger of scripts would let it drive the page, whose actions stage the changes
+                of an administrator. WebView2 starts without any of them.
+            */
+            // The names WebView2 documents, cleared even when Windows cannot copy the environment to list the others.
+            std::vector<std::wstring> webview_variables = {L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", L"WEBVIEW2_USER_DATA_FOLDER",
+                L"WEBVIEW2_RELEASE_CHANNEL_PREFERENCE", L"WEBVIEW2_RELEASE_CHANNELS", L"WEBVIEW2_CHANNEL_SEARCH_KIND",
+                L"WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER", L"WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER"};
+            const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> block(GetEnvironmentStringsW(),
+                &FreeEnvironmentStringsW);
+            if (block)
+            {
+                for (const wchar_t* entry = block.get(); *entry; entry += std::wcslen(entry) + 1)
+                {
+                    const std::wstring line(entry);
+                    const size_t equal = line.find(L'=', 1);
+                    if (equal != std::wstring::npos && equal > 9 && CompareStringOrdinal(line.c_str(), 9,
+                            L"WEBVIEW2_", 9, TRUE) == CSTR_EQUAL)
+                        webview_variables.push_back(line.substr(0, equal));
+                }
+            }
+            for (const std::wstring& name : webview_variables)
+                SetEnvironmentVariableW(name.c_str(), nullptr);
             auto* h = make_handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT,
                 ICoreWebView2Environment*>(L"{4e8a3389-c9d8-4bd2-b6b5-124fee6cc14d}", on_environment);
             if (FAILED(create(nullptr, data.c_str(), nullptr, h)))
@@ -2315,28 +1977,28 @@ namespace window_host
         return answer["ok"].as_bool(false) ? 0 : 1;
     }
 
-    int confirm(const std::wstring& name)
+    int confirm(const std::wstring& arguments)
     {
         // The program of the folder of the installed component alone, elevated: wWinMain() refused a copy elsewhere.
-        if (!elevated() || name.size() != 32 || name.find_first_not_of(L"0123456789abcdef") != std::wstring::npos)
+        const std::wstring name = arguments.substr(0, 32);
+        const std::wstring named = arguments.size() > 33 && arguments[32] == L' ' ? arguments.substr(33) :
+            std::wstring();
+        if (!elevated() || name.size() != 32 || name.find_first_not_of(L"0123456789abcdef") != std::wstring::npos ||
+                named.empty() || named.size() > 64 ||
+                named.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz_") != std::wstring::npos)
             return 2;
-        const wm::language l = windows_language();
+        /*
+            The change the window staged, applied once the administrator accepted the prompt of Windows (D21): no
+            dialog of its own and no message, the window saying what came of it (through_administrator()).
+        */
         json ask = json::object(), taken;
         ask["type"] = "staged_take";
         ask["id"] = narrow(name);
-        const bool reached = win::ask_service(ask, taken);
-        const ULONGLONG taken_at = GetTickCount64();
-        // What the administrator reads when the change cannot be shown: gone, or not one of the pages.
-        const auto refuse = [&](const char* key, const std::string& why) {
-            MessageBoxW(nullptr, widen(wm::text(key, l) + (why.empty() ? "" : "\n\n" + why)).c_str(),
-                L"Albireo-Training", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+        if (!win::ask_service(ask, taken) || taken.contains("error"))
             return 1;
-        };
-        if (!reached)
-            return refuse("confirm_gone", wm::text("no_service", l));
-        if (taken.contains("error"))
-            return refuse("confirm_gone", taken["error"].as_string());
-        // What the service ends the change with, once the administrator decided, and why it was refused unseen.
+        // The reply read through a constant view, which adds no member it lacks.
+        const json& given = taken;
+        // What the service ends the change with, and why it was declined.
         const auto end = [&](bool declined, const json& replies, const std::string& reason) {
             json done = json::object(), reply;
             done["type"] = "staged_done";
@@ -2349,110 +2011,82 @@ namespace window_host
         };
         /*
             An action of the pages that an administrator confirms, and requests of the types its window builds, no
-            more of them than it sends (staged_actions()): anything else is declined unseen. The service checks each
-            request again when it comes.
+            more of them than it sends (staged_actions()): anything else is declined. The service checks each request
+            again when it comes.
         */
-        const std::string action = taken["action"].as_string();
-        const json& requests = taken["requests"];
+        const std::string action = given["action"].as_string();
+        const json& requests = given["requests"];
         const auto known = staged_actions().find(action);
-        bool formed = known != staged_actions().end() && requests.is_array() && requests.size() >= 1 &&
-            requests.size() <= known->second.most;
+        // The action the prompt of Windows named, which the change must be.
+        bool formed = known != staged_actions().end() && action == narrow(named) && requests.is_array() &&
+            requests.size() >= 1 && requests.size() <= known->second.most;
         for (const json& q : requests.elements())
             formed = formed && q.is_object() && known->second.types.count(q["type"].as_string()) > 0;
         if (!formed)
         {
             end(true, json::array(), "malformed");
-            return refuse("confirm_malformed", std::string());
+            return 1;
         }
         /*
-            What the service holds now under the members of a policy or of the resources, and under the folders of the
-            account or the address of the relay that the service gave with the change, against which the dialog says
-            what changes. A policy or rules of the activity built over other settings than those shown, and values
-            that do not fit their action (staged_values_fit()), are declined unseen: what the dialog shows is what the
-            service applies.
+            What the service holds now under the members of a policy or of the resources, and the folders of the
+            account or the address of the relay the service gave with the change: a policy or rules of the activity
+            built over other settings than those the window read, folders or a relay that moved since the change was
+            staged, and values that do not fit their action (staged_values_fit()), are declined.
         */
         json status = json::object(), current;
         status["type"] = "status";
         if (!win::ask_service(status, current))
         {
             end(true, json::array(), "no_service");
-            return refuse("no_service", std::string());
+            return 1;
         }
-        json befores = json::array();
         bool changed = false, fitting = true;
-        const json& given = taken;
         size_t k = 0;
         for (const json& q : requests.elements())
         {
             const std::string type = q["type"].as_string();
-            json before = given["befores"][k++];
+            const json& before = given["befores"][k++];
             if (type == "policy" || type == "resources")
             {
                 const json& now = current[type == "policy" ? "policy" : "resources"];
                 changed = changed || !now.is_object() || q["base"].as_string() != settings_base(now);
-                before = json::object();
-                before[type == "policy" ? "policy" : "settings"] = now;
             }
             else if (type == "account_folders" || type == "relay")
             {
-                // The folders of the account or the address of the relay as the service holds them now.
                 changed = changed || !before.is_object() || q["base"].as_string() != before["base"].as_string();
             }
             std::string why;
             fitting = fitting && staged_values_fit(action, q, current["relay"]["url"].as_string(), why);
-            befores.push_back(before.is_object() ? before : json());
         }
-        if (!fitting)
+        if (!fitting || changed)
         {
-            end(true, json::array(), "malformed");
-            return refuse("confirm_malformed", std::string());
-        }
-        if (changed)
-        {
-            end(true, json::array(), "changed");
-            return refuse("confirm_changed", std::string());
+            end(true, json::array(), !fitting ? "malformed" : "changed");
+            return 1;
         }
         /*
-            The administrator decides within the time the service gives, a quarter of a minute kept for the change to
-            begin: the dialog closes as a refusal then.
+            The service begins the change, which it refuses once its time passed: it ends declined then. A beginning
+            whose reply did not come back ends declined too, nothing being sent, so that the window does not read it as
+            sent; a service gone lets it expire.
         */
-        const long long seconds = std::max(60LL, std::min(static_cast<long long>(decide_ms / 1000),
-            taken["decide_seconds"].as_int(600))) - 15;
-        const ULONGLONG until = taken_at + static_cast<ULONGLONG>(seconds) * 1000;
-        const std::string text = confirmation_text(action, taken["account"].as_string(), requests, befores, l);
-        DWORD desktop_error = ERROR_SUCCESS;
-        const decision d = text.empty() ? decision::yes : confirm_change(widen(text), until, l, desktop_error);
-        if (d == decision::no_desktop)
-        {
-            end(true, json::array(), "no_desktop");
-            const std::string said = wm::say("confirm_no_desktop", l, {{"{e}", std::to_string(desktop_error)}});
-            MessageBoxW(nullptr, widen(said).c_str(), L"Albireo-Training", MB_OK | MB_ICONWARNING | MB_TOPMOST |
-                MB_SETFOREGROUND);
-            return 1;
-        }
-        if (d == decision::no)
-        {
-            end(true, json::array(), std::string());
-            return 1;
-        }
-        // Confirmed in time: the service begins the change, which it refuses once that time passed.
         json begin = json::object(), begun;
         begin["type"] = "staged_begin";
         begin["id"] = narrow(name);
         if (!win::ask_service(begin, begun))
-            return refuse("confirm_gone", wm::text("no_service", l));
-        // A change the service begins no more ends declined, so that the window does not wait for this message.
+        {
+            end(true, json::array(), "no_service");
+            return 1;
+        }
         if (begun.contains("error"))
         {
             end(true, json::array(), std::string());
-            return refuse("confirm_gone", begun["error"].as_string());
+            return 1;
         }
         // A request the service did not answer is said with the replies, so that no one reads the change as done.
         json replies;
         if (!send_requests(requests, replies))
         {
             json none = json::object();
-            none["error"] = wm::text("no_service", l);
+            none["error"] = wm::text("no_service", windows_language());
             replies.push_back(none);
         }
         /*
@@ -2497,9 +2131,8 @@ namespace window_host
             The window runs without elevation (D20): a start elevated by the prompt of Windows, whose logon holds a
             limited token beside, asks the icon of the session to open the window with the rights of its user, or
             says where to open it, and ends. With the prompt of Windows turned off, or for the account Administrator
-            of Windows, whose programs all run with the one token they have, the window opens as it is, each change
-            still shown to the administrator in the dialog of the elevated program. A change that needs the rights of
-            an administrator asks for them when it is confirmed (through_administrator()).
+            of Windows, whose programs all run with the one token they have, the window opens as it is. A change that
+            needs the rights of an administrator asks for them when it is saved (through_administrator()).
         */
         if (elevated() && split_elevated())
         {

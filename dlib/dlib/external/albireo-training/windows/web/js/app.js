@@ -181,6 +181,14 @@ function renderShell() {
     b.addEventListener('click', () => show(p));
     tabs.appendChild(b);
   }
+  // The current tab in view within its row, which scrolls sideways without a bar when the zoom makes it overflow.
+  const current = tabs.querySelector('.tab.current');
+  if (current && !tabs.hidden) {
+    const row = tabs.getBoundingClientRect();
+    const box = current.getBoundingClientRect();
+    if (box.left < row.left) tabs.scrollLeft -= row.left - box.left;
+    else if (box.right > row.right) tabs.scrollLeft += box.right - row.right;
+  }
   send({ type: 'page', page: currentPage });
 }
 
@@ -1707,6 +1715,21 @@ if (bridge) {
 document.addEventListener('contextmenu', (e) => {
   if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
 });
+/*
+  A turn of the wheel over the tabs scrolls their row sideways while it overflows, since the row shows no bar; at an
+  end of the row, the turn is left to the browser.
+*/
+$('tabs').addEventListener('wheel', (e) => {
+  const tabs = $('tabs');
+  if (!e.cancelable || e.ctrlKey || !e.deltaY || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+  const room = tabs.scrollWidth - tabs.clientWidth;
+  const unit = e.deltaMode === 0 ? 1 : e.deltaMode === 1 ? 40 : tabs.clientWidth;
+  const next = Math.max(0, Math.min(room, tabs.scrollLeft + e.deltaY * unit));
+  // Under a zoom, the row may stop a fraction of a pixel short of its end.
+  if (room <= 0 || Math.abs(next - tabs.scrollLeft) <= 1) return;
+  e.preventDefault();
+  tabs.scrollLeft = next;
+}, { passive: false });
 // The moment of the last turn of the wheel that no list took, which went to the page.
 let pageWheelAt = -Infinity;
 document.addEventListener('wheel', (e) => {
