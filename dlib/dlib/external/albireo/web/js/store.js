@@ -483,8 +483,70 @@ export async function getSettings() {
   await open();
   const rows = await request(store('settings', 'readonly').getAll());
   const s = {};
-  for (const r of rows) s[r.key] = r.value;
+  for (const r of rows) if (!isDraft(r.key)) s[r.key] = r.value;
   return s;
+}
+
+/*
+    The drafts of the composer (app.js): the text typed in each discussion, kept across a reload of the page as a
+    record of the settings under draftPrefix and the key of its discussion.  The drafts stay out of the settings the
+    application reads, of the copy and of the exports; they leave with the database, which the uninstallation of
+    Albireo deletes with the data.
+*/
+const draftPrefix = 'draft:';
+
+function isDraft(key) {
+  return typeof key === 'string' && key.startsWith(draftPrefix);
+}
+
+// The texts of the drafts, as a Map from the keys of their discussions.
+export async function getDrafts() {
+  await open();
+  const range = IDBKeyRange.bound(draftPrefix, draftPrefix + '\uffff');
+  const rows = await request(store('settings', 'readonly').getAll(range));
+  const drafts = new Map();
+  for (const r of rows) {
+    if (isDraft(r.key) && typeof r.value === 'string') drafts.set(r.key.slice(draftPrefix.length), r.value);
+  }
+  return drafts;
+}
+
+// The text of the draft of the discussion key, '' without one.
+export async function getDraft(key) {
+  await open();
+  const r = await request(store('settings', 'readonly').get(draftPrefix + key));
+  return r && typeof r.value === 'string' ? r.value : '';
+}
+
+/*
+    Keeps the texts of drafts, {key: text}, an empty text deleting the draft of its key, in one transaction, which
+    commits at once: the text typed last before the page is left reaches the disk.
+*/
+export async function putDrafts(texts) {
+  const keys = Object.keys(texts);
+  if (!keys.length) return;
+  await open();
+  const tx = db.transaction('settings', 'readwrite');
+  const s = tx.objectStore('settings');
+  for (const key of keys) {
+    if (texts[key]) s.put({ key: draftPrefix + key, value: texts[key] });
+    else s.delete(draftPrefix + key);
+  }
+  const done = completed(tx);
+  if (typeof tx.commit === 'function') tx.commit();
+  await done;
+}
+
+// Deletes the drafts, those of the keys of kept aside.
+export async function clearDrafts(kept) {
+  await open();
+  const tx = db.transaction('settings', 'readwrite');
+  const s = tx.objectStore('settings');
+  const r = s.getAllKeys(IDBKeyRange.bound(draftPrefix, draftPrefix + '\uffff'));
+  r.onsuccess = () => {
+    for (const key of r.result) if (isDraft(key) && !kept.includes(key.slice(draftPrefix.length))) s.delete(key);
+  };
+  await completed(tx);
 }
 
 /*
@@ -699,8 +761,8 @@ export async function importAll(data) {
 */
 const followedKey = 'copyFollows';
 
-// The keys of the settings the copy leaves out: those that only one visit of the browser needs, and the mark.
-const uncopied = /Lease$|^copyFollows$/;
+// The keys of the settings the copy leaves out: those that one visit of the browser alone needs, the mark, the drafts.
+const uncopied = /Lease$|^copyFollows$|^draft:/;
 
 /*
     Deletes every discussion, project, passage and image and puts the settings of reset, in one transaction; the other

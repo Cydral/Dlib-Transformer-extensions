@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,6 +119,42 @@ namespace setup
         that lie in folder, with the files of their downloads and imports in progress.
     */
     std::vector<std::string> recorded_model_files(const std::string& folder);
+
+    /*
+        The ports at which the service served the web application: the port of the settings
+        (settings.json of data_folder, 8443 without one) and those its database recorded
+        (albireo.db: server_port, served_ports).
+    */
+    std::set<int> served_ports(const std::string& data_folder);
+
+    struct browser_storage_removal
+    {
+        // The folders deleted, and the browsers that keep folders, as "Microsoft Edge (account)".
+        size_t removed = 0;
+        std::vector<std::string> kept;
+    };
+
+    /*
+        Deletes the storage that the browsers of every account of this computer keep for the
+        web application (common/browser_storage.h): its discussions, projects, documents,
+        images and settings, at the ports given and at those the storage of a profile marks as
+        its own, for that profile.  Each folder goes through remove_tree_link_free() from the
+        folder of the account, never through a link, and moves first within the folder of its
+        profile, which a browser that still holds one of its files open refuses: busy, given
+        the browsers that hold such folders, returns whether to try them again, as the wizard
+        asks the user once these browsers are closed.  Nothing waits for the restart of
+        Windows, the folders of an account being its own to change until then: what stays is
+        named in kept and in the log.
+    */
+    browser_storage_removal remove_browser_storage(const std::set<int>& ports,
+        const std::function<bool(const std::vector<std::string>& busy)>& retry);
+
+    /*
+        Deletes the key Software\Albireo, the preferences of the icon, from the registry of the
+        account of this program and of the accounts signed in (HKEY_USERS); the registry of an
+        account that is not signed in is not loaded for it.
+    */
+    void remove_user_settings();
 
     // The installation recorded in the registry: folder and version, empty when none.
     std::string installed_dir();

@@ -1137,6 +1137,249 @@ namespace albireo
         return true;
     }
 
+    namespace
+    {
+        // The deepest folder remove_tree_link_free() goes down to.
+        const int removal_depth = 64;
+
+#if defined(_WIN32)
+        const ULONG nt_backup_intent = 0x00004000;
+        const LONG nt_sharing_violation = static_cast<LONG>(0xC0000043);
+
+        // Opens dir, which is folder itself or lies under it, as link_free_folder() reaches it.
+        HANDLE open_folder_link_free(const std::string& dir, const std::string& folder, std::string& why)
+        {
+            std::wstring a = widen(dir), b = widen(folder);
+            std::replace(a.begin(), a.end(), L'/', L'\\');
+            std::replace(b.begin(), b.end(), L'/', L'\\');
+            while (a.size() > 3 && a.back() == L'\\') a.pop_back();
+            while (b.size() > 3 && b.back() == L'\\') b.pop_back();
+            if (!same_text(a, b)) return open_link_free(dir, folder, true, why);
+            const HANDLE h = CreateFileW(b.c_str(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if (h == INVALID_HANDLE_VALUE) why = "missing";
+            return h;
+        }
+
+        // Marks the open entry h for deletion, a mark "read-only" taken off first; it goes when h closes.
+        bool dispose_open(HANDLE h, DWORD attributes)
+        {
+            FILE_DISPOSITION_INFO d = {};
+            d.DeleteFile = TRUE;
+            if (SetFileInformationByHandle(h, FileDispositionInfo, &d, sizeof(d))) return true;
+            if (!(attributes & FILE_ATTRIBUTE_READONLY)) return false;
+            FILE_BASIC_INFO basic = {};
+            if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) return false;
+            basic.FileAttributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+            if (basic.FileAttributes == 0) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            return SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic))
+                && SetFileInformationByHandle(h, FileDispositionInfo, &d, sizeof(d));
+        }
+
+        bool delete_open(HANDLE h, int depth);
+
+        // Deletes what the open folder dir holds, each entry opened within it; false when something stays.
+        bool empty_open(HANDLE dir, int depth)
+        {
+            if (depth > removal_depth) return false;
+            // The names first: the folder changes as its entries go.
+            std::vector<std::wstring> names;
+            std::vector<unsigned long long> buffer(8192);
+            FILE_INFO_BY_HANDLE_CLASS what = FileIdBothDirectoryRestartInfo;
+            for (;;)
+            {
+                if (!GetFileInformationByHandleEx(dir, what, buffer.data(),
+                        static_cast<DWORD>(buffer.size() * sizeof(buffer[0]))))
+                {
+                    if (GetLastError() == ERROR_NO_MORE_FILES) break;
+                    return false;
+                }
+                what = FileIdBothDirectoryInfo;
+                const char* at = reinterpret_cast<const char*>(buffer.data());
+                for (;;)
+                {
+                    const FILE_ID_BOTH_DIR_INFO* e = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(at);
+                    const std::wstring name(e->FileName, e->FileNameLength / sizeof(wchar_t));
+                    if (name != L"." && name != L"..") names.push_back(name);
+                    if (e->NextEntryOffset == 0) break;
+                    at += e->NextEntryOffset;
+                }
+            }
+            bool ok = true;
+            for (const auto& name : names)
+            {
+                LONG status = 0;
+                const HANDLE h = open_within(dir, name, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+                    | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nt_synchronous | nt_reparse_point | nt_backup_intent, status);
+                if (h == INVALID_HANDLE_VALUE)
+                {
+                    // An entry gone meanwhile leaves nothing.
+                    if (status != nt_name_not_found) ok = false;
+                    continue;
+                }
+                if (!delete_open(h, depth + 1)) ok = false;
+                CloseHandle(h);
+            }
+            return ok;
+        }
+
+        // Deletes the open entry h: a folder after what it holds, a link alone, without what it leads to.
+        bool delete_open(HANDLE h, int depth)
+        {
+            FILE_ATTRIBUTE_TAG_INFO tag = {};
+            if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag))) return false;
+            const bool folder = (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                && !(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+            if (folder && !empty_open(h, depth)) return false;
+            return dispose_open(h, tag.FileAttributes);
+        }
+
+        // Gives the open entry h the name name in the open folder to, on the same drive.
+        bool rename_open(HANDLE h, HANDLE to, const std::wstring& name)
+        {
+            const size_t bytes = name.size() * sizeof(wchar_t);
+            std::vector<unsigned long long> buffer((sizeof(FILE_RENAME_INFO) + bytes) / sizeof(unsigned long long) + 1);
+            FILE_RENAME_INFO* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+            // The buffer starts at zero: no replacement of an existing entry.
+            info->RootDirectory = to;
+            info->FileNameLength = static_cast<DWORD>(bytes);
+            std::memcpy(info->FileName, name.c_str(), bytes);
+            return SetFileInformationByHandle(h, FileRenameInfo, info,
+                static_cast<DWORD>(buffer.size() * sizeof(unsigned long long))) != 0;
+        }
+#else
+        // Deletes what the open folder dir holds, each entry opened within it; false when something stays.
+        bool empty_open(int dir, int depth)
+        {
+            if (depth > removal_depth) return false;
+            std::vector<std::string> names;
+            const int listed = ::openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            DIR* d = listed < 0 ? nullptr : fdopendir(listed);
+            if (!d)
+            {
+                if (listed >= 0) ::close(listed);
+                return false;
+            }
+            while (dirent* e = readdir(d))
+            {
+                const std::string n = e->d_name;
+                if (n != "." && n != "..") names.push_back(n);
+            }
+            closedir(d);
+            bool ok = true;
+            for (const auto& name : names)
+            {
+                struct stat st;
+                if (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
+                {
+                    if (errno != ENOENT) ok = false;
+                    continue;
+                }
+                if (!S_ISDIR(st.st_mode))
+                {
+                    if (unlinkat(dir, name.c_str(), 0) != 0 && errno != ENOENT) ok = false;
+                    continue;
+                }
+                // A folder swapped for a link meanwhile fails the opening: the link is never followed.
+                const int child = ::openat(dir, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (child < 0)
+                {
+                    ok = false;
+                    continue;
+                }
+                const bool emptied = empty_open(child, depth + 1);
+                ::close(child);
+                if (!emptied || unlinkat(dir, name.c_str(), AT_REMOVEDIR) != 0) ok = false;
+            }
+            return ok;
+        }
+#endif
+    }
+
+    tree_removal remove_tree_link_free(const std::string& path, const std::string& folder, const std::string& aside)
+    {
+        const std::string name = file_name(path);
+        if (name.empty() || name == "." || name == "..") return tree_removal::failed;
+        const std::string moved = name + ".removed-" + random_hex(8);
+        std::string why;
+#if defined(_WIN32)
+        const HANDLE from = open_folder_link_free(parent_path(path), folder, why);
+        if (from == INVALID_HANDLE_VALUE) return why == "missing" ? tree_removal::absent : tree_removal::failed;
+        LONG status = 0;
+        const HANDLE h = open_within(from, widen(name), DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+            | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nt_synchronous | nt_reparse_point | nt_backup_intent, status);
+        CloseHandle(from);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            if (status == nt_name_not_found || status == nt_path_not_found) return tree_removal::absent;
+            return status == nt_sharing_violation ? tree_removal::busy : tree_removal::failed;
+        }
+        const HANDLE to = open_folder_link_free(aside, folder, why);
+        if (to == INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(h);
+            return tree_removal::failed;
+        }
+        /*
+            A folder of which a program holds an entry open cannot move: it stays whole, rather than losing
+            the files the program does not hold.
+        */
+        const bool renamed = rename_open(h, to, widen(moved));
+        const DWORD error = renamed ? 0 : GetLastError();
+        CloseHandle(to);
+        if (!renamed)
+        {
+            CloseHandle(h);
+            return error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION
+                ? tree_removal::busy : tree_removal::failed;
+        }
+        const bool deleted = delete_open(h, 0);
+        CloseHandle(h);
+        return deleted ? tree_removal::removed : tree_removal::failed;
+#else
+        int from = -1;
+        std::string p = parent_path(path), f = folder;
+        while (p.size() > 1 && p.back() == '/') p.pop_back();
+        while (f.size() > 1 && f.back() == '/') f.pop_back();
+        from = p == f ? ::open(f.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) : open_link_free(p, f, true, why);
+        if (from < 0) return why.empty() || why == "missing" ? tree_removal::absent : tree_removal::failed;
+        struct stat st;
+        if (fstatat(from, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
+        {
+            const bool missing = errno == ENOENT;
+            ::close(from);
+            return missing ? tree_removal::absent : tree_removal::failed;
+        }
+        std::string a = aside;
+        while (a.size() > 1 && a.back() == '/') a.pop_back();
+        const int to = a == f ? ::open(f.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) : open_link_free(a, f, true, why);
+        if (to < 0)
+        {
+            ::close(from);
+            return tree_removal::failed;
+        }
+        const bool renamed = renameat(from, name.c_str(), to, moved.c_str()) == 0;
+        ::close(from);
+        bool deleted = false;
+        if (renamed && S_ISDIR(st.st_mode))
+        {
+            const int dir = ::openat(to, moved.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            deleted = dir >= 0 && empty_open(dir, 0);
+            if (dir >= 0) ::close(dir);
+            deleted = deleted && unlinkat(to, moved.c_str(), AT_REMOVEDIR) == 0;
+        }
+        else if (renamed)
+        {
+            deleted = unlinkat(to, moved.c_str(), 0) == 0;
+        }
+        ::close(to);
+        return deleted ? tree_removal::removed : tree_removal::failed;
+#endif
+    }
+
     std::string file_identity(const std::string& p)
     {
 #if defined(_WIN32)

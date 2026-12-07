@@ -45,6 +45,7 @@
 #include <thread>
 #include <vector>
 
+#include "../common/browser_storage.h"
 #include "../common/builtin_models.h"
 #include "../common/json.h"
 #include "../common/log.h"
@@ -2389,6 +2390,242 @@ namespace setup
         }
         if (!RemoveDirectoryW(widen(path).c_str()))
             MoveFileExW(widen(path).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+
+    std::set<int> served_ports(const std::string& data_folder)
+    {
+        std::string text;
+        const json settings = read_file(join_path(data_folder, "settings.json"), text, 1u << 20)
+            ? json::parse_or_null(text) : json();
+        std::set<int> ports;
+        const long long port = settings["port"].as_int(8443);
+        if (port >= 1 && port <= 65535) ports.insert(static_cast<int>(port));
+        const std::string db = join_path(data_folder, "albireo.db");
+        if (!file_exists(db)) return ports;
+        try
+        {
+            store s(db);
+            for (int p : browser_storage::parse_ports(s.value("server_port") + "," + s.value("served_ports")))
+                ports.insert(p);
+        }
+        catch (const std::exception& e)
+        {
+            log(std::string("the ports served cannot be read from the database: ") + e.what());
+        }
+        return ports;
+    }
+
+    namespace
+    {
+        // An account that has a profile on this computer: its identifier and the folder of its profile.
+        struct account
+        {
+            std::wstring sid;
+            std::string home;
+        };
+
+        // A value of the registry of type REG_SZ or REG_EXPAND_SZ, not expanded, or an empty string.
+        std::wstring raw_string(HKEY root, const std::wstring& key, const wchar_t* name)
+        {
+            std::vector<wchar_t> buf(2048);
+            DWORD bytes = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+            if (RegGetValueW(root, key.c_str(), name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr,
+                    buf.data(), &bytes) != ERROR_SUCCESS)
+                return std::wstring();
+            return buf.data();
+        }
+
+        // The accounts of the people of this computer, the accounts of the services aside.
+        std::vector<account> accounts()
+        {
+            std::vector<account> out;
+            const std::wstring list = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
+            HKEY k = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, list.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS)
+                return out;
+            const std::wstring windows = full_folder(known_folder(FOLDERID_Windows, "C:\\Windows"));
+            for (DWORD i = 0;; ++i)
+            {
+                wchar_t name[256];
+                DWORD size = 256;
+                const LONG r = RegEnumKeyExW(k, i, name, &size, nullptr, nullptr, nullptr, nullptr);
+                if (r == ERROR_NO_MORE_ITEMS) break;
+                if (r != ERROR_SUCCESS) continue;
+                const std::wstring sid(name, size);
+                // SYSTEM, the local service and the network service.
+                if (sid == L"S-1-5-18" || sid == L"S-1-5-19" || sid == L"S-1-5-20") continue;
+                const std::wstring raw = raw_string(k, sid, L"ProfileImagePath");
+                wchar_t expanded[2048];
+                const DWORD n = raw.empty() ? 0 : ExpandEnvironmentStringsW(raw.c_str(), expanded, 2048);
+                if (n == 0 || n > 2048) continue;
+                account a;
+                a.sid = sid;
+                a.home = narrow(expanded);
+                if (!dir_exists(a.home) || same_or_inside(full_folder(a.home), windows)) continue;
+                out.push_back(a);
+            }
+            RegCloseKey(k);
+            return out;
+        }
+
+        // A folder of the application data of an account, the folder from which it is reached through no link.
+        struct data_root
+        {
+            std::string folder;
+            std::string base;
+            bool local = true;      // AppData\Local, else AppData\Roaming
+        };
+
+        /*
+            The folders of the application data of an account: those of its profile, and those the
+            registry of the account, when it is signed in, places elsewhere (User Shell Folders),
+            each reached from itself.
+        */
+        std::vector<data_root> data_roots(const account& a)
+        {
+            const std::string app_data = join_path(a.home, "AppData");
+            std::vector<data_root> out;
+            data_root local, roaming;
+            local.folder = join_path(app_data, "Local");
+            local.base = a.home;
+            roaming.folder = join_path(app_data, "Roaming");
+            roaming.base = a.home;
+            roaming.local = false;
+            out.push_back(local);
+            out.push_back(roaming);
+            const std::wstring key
+                = a.sid + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+            for (const data_root& usual : { local, roaming })
+            {
+                std::wstring p = raw_string(HKEY_USERS, key, usual.local ? L"Local AppData" : L"AppData");
+                // %USERPROFILE% alone names the account: the other variables would be those of this program.
+                const std::wstring profile = L"%USERPROFILE%";
+                if (p.size() >= profile.size() && same_text(p.substr(0, profile.size()), profile))
+                    p = widen(a.home) + p.substr(profile.size());
+                if (p.empty() || p.find(L'%') != std::wstring::npos) continue;
+                data_root moved = usual;
+                moved.folder = narrow(p);
+                moved.base = moved.folder;
+                if (!dir_exists(moved.folder) || same_text(full_folder(moved.folder), full_folder(usual.folder)))
+                    continue;
+                out.push_back(moved);
+            }
+            return out;
+        }
+
+        void add_once(std::vector<std::string>& list, const std::string& item)
+        {
+            if (std::find(list.begin(), list.end(), item) == list.end()) list.push_back(item);
+        }
+    }
+
+    browser_storage_removal remove_browser_storage(const std::set<int>& ports,
+        const std::function<bool(const std::vector<std::string>& busy)>& retry)
+    {
+        browser_storage_removal result;
+        // The rights of the administrators over the files of every account, used through handles alone.
+        enable_privilege(L"SeBackupPrivilege");
+        enable_privilege(L"SeRestorePrivilege");
+        struct target
+        {
+            std::string path;
+            std::string base;
+            std::string aside;
+            std::string who;
+        };
+        std::vector<target> targets;
+        size_t profiles = 0;
+        for (const auto& a : accounts())
+        {
+            const std::string account_name = file_name(a.home);
+            for (const auto& root : data_roots(a))
+            {
+                const std::vector<browser_storage::profile> found = root.local
+                    ? browser_storage::find_profiles(root.folder, std::string())
+                    : browser_storage::find_profiles(std::string(), root.folder);
+                for (const auto& p : found)
+                {
+                    ++profiles;
+                    // The ports the storage of a profile marks as those of Albireo count for that profile alone.
+                    std::set<int> own = ports;
+                    for (int port : browser_storage::marked_ports(p)) own.insert(port);
+                    // A profile that profiles.ini places outside the folder of the account is reached from itself.
+                    const bool inside = same_or_inside(full_folder(p.folder), full_folder(root.base));
+                    for (const auto& path : browser_storage::find_storage(p, own))
+                    {
+                        target t;
+                        t.path = path;
+                        t.base = inside ? root.base : p.folder;
+                        t.aside = p.folder;
+                        t.who = p.browser + " (" + account_name + ")";
+                        targets.push_back(t);
+                    }
+                }
+            }
+        }
+        std::string listed;
+        for (int port : ports) listed += (listed.empty() ? "" : ", ") + std::to_string(port);
+        log("browsers: " + std::to_string(profiles) + " profiles, " + std::to_string(targets.size())
+            + " folders of the storage of Albireo, the ports served " + listed);
+        // The folders deleted, counted by browser: the log names the folders that stay alone.
+        std::map<std::string, size_t> deleted;
+        for (;;)
+        {
+            std::vector<target> busy;
+            for (const auto& t : targets)
+            {
+                switch (remove_tree_link_free(t.path, t.base, t.aside))
+                {
+                case tree_removal::removed:
+                    ++result.removed;
+                    ++deleted[t.who];
+                    break;
+                case tree_removal::absent:
+                    break;
+                case tree_removal::busy:
+                    busy.push_back(t);
+                    break;
+                case tree_removal::failed:
+                    add_once(result.kept, t.who);
+                    log("the folder " + t.path + " stays: a link leads to it, or an entry of it cannot be deleted");
+                    break;
+                }
+            }
+            if (busy.empty()) break;
+            std::vector<std::string> names;
+            for (const auto& t : busy) add_once(names, t.who);
+            if (retry && retry(names))
+            {
+                targets = busy;
+                continue;
+            }
+            for (const auto& t : busy)
+            {
+                add_once(result.kept, t.who);
+                log("the folder " + t.path + " stays: a browser holds it open");
+            }
+            break;
+        }
+        for (const auto& d : deleted) log("browsers: " + std::to_string(d.second) + " folders deleted for " + d.first);
+        return result;
+    }
+
+    void remove_user_settings()
+    {
+        const std::wstring key = L"Software\\Albireo";
+        RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
+        for (DWORD i = 0;; ++i)
+        {
+            wchar_t name[256];
+            DWORD size = 256;
+            const LONG r = RegEnumKeyExW(HKEY_USERS, i, name, &size, nullptr, nullptr, nullptr, nullptr);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r != ERROR_SUCCESS) continue;
+            const std::wstring sid(name, size);
+            // The classes of an account and the profile of the new accounts hold no preference of the icon.
+            if (sid == L".DEFAULT" || (sid.size() > 8 && sid.compare(sid.size() - 8, 8, L"_Classes") == 0)) continue;
+            RegDeleteTreeW(HKEY_USERS, (sid + L"\\" + key).c_str());
+        }
     }
 
     void write_file_list(const std::string& program_dir, const std::vector<std::string>& files)

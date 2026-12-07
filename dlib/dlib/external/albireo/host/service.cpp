@@ -18,6 +18,7 @@
 #include <functional>
 #include <iostream>
 
+#include "../common/browser_storage.h"
 #include "../common/builtin_models.h"
 #include "../common/engine_api.h"
 #include "../common/engine_loader.h"
@@ -777,6 +778,10 @@ namespace albireo
         try
         {
             db_->set_value("server_port", std::to_string(port_));
+            // Every port served, whose origins the uninstaller deletes from the storage of the browsers.
+            const std::string served = db_->value("served_ports");
+            const std::string with_port = browser_storage::add_port(served, port_);
+            if (with_port != served) db_->set_value("served_ports", with_port);
         }
         catch (const std::exception& e)
         {

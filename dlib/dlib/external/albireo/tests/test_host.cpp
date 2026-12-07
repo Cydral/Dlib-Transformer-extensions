@@ -58,6 +58,11 @@
     OpenAI itself (the Responses interface), as Ollama and as Claude, and as Pseudalis: the texts
     and the descriptions of the images leave pseudonymized, the answers come back with their
     values, and a refusal of the key names neither the key nor the address.
+
+    The storage that the browsers keep for the web application, which the uninstaller deletes, is
+    found in the profiles of an account by the names of its origins and by what the application
+    writes there, profile by profile, and deleted through no link: a link inside goes alone, and a
+    link on the way from the folder of the account refuses the deletion.
 */
 
 #include <algorithm>
@@ -73,6 +78,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -89,7 +95,11 @@
 
 #include <dlib/data_io/gguf_reader.h>
 #include <dlib/external/httplib/httplib.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
+#include "../common/browser_storage.h"
 #include "../common/builtin_models.h"
 #include "../common/engine_api.h"
 #include "../common/log.h"
@@ -3851,6 +3861,190 @@ int main(int argc, char** argv)
         albireo::relay_origin_for_tests("foundry", "");
         relay_server.stop();
         relay_listener.join();
+    }
+
+    /*
+        The storage the browsers keep for the web application, which the uninstaller deletes (common/browser_storage.h):
+        the names of the origins, the profiles of an account, the ports marked by the storage of a profile, the
+        folders of the origins, and their deletion through no link.
+    */
+    {
+        namespace bs = albireo::browser_storage;
+        using albireo::join_path;
+        check(bs::chromium_identifier("localhost", 8443) == "https_localhost_8443"
+            && bs::chromium_identifier("[::1]", 8443) == "https_[__1]_8443"
+            && bs::chromium_identifier("127.0.0.1", 443) == "https_127.0.0.1_0"
+            && bs::origin_address("localhost", 8443) == "https://localhost:8443/"
+            && bs::origin_address("[::1]", 443) == "https://[::1]/",
+            "the names Chromium gives to the storage of the origins of the application");
+        check(bs::firefox_folder("localhost", 8443) == "https+++localhost+8443"
+            && bs::firefox_folder("[::1]", 9443) == "https+++[++1]+9443" && bs::firefox_folder("127.0.0.1", 443)
+            == "https+++127.0.0.1", "the folders Firefox gives to the origins of the application");
+        check(bs::firefox_database_part("albireo") == "aolebri" && bs::firefox_database_part("html5test") == "httsmelt5"
+            && bs::firefox_database_part("pushapi") == "piupsah" && bs::firefox_database_part("wawc") == "wcaw"
+            && bs::firefox_database_part("a b").empty(), "the part of the name of a database Firefox gives its file");
+        check(bs::parse_ports("8443, 9443,x,0,70000,8443") == std::set<int>({ 8443, 9443 })
+            && bs::add_port("8443", 9443) == "8443,9443" && bs::add_port("8443,9443", 8443) == "8443,9443"
+            && bs::add_port("", 8443) == "8443" && bs::add_port("8443", 0) == "8443", "the list of the ports served");
+        std::string folder_host;
+        int folder_port = 0;
+        const bool container = bs::parse_firefox_folder("https+++localhost+8443^userContextId=2", folder_host,
+            folder_port) && folder_host == "localhost" && folder_port == 8443;
+        const bool default_port = bs::parse_firefox_folder("https+++[++1]", folder_host, folder_port)
+            && folder_host == "[::1]" && folder_port == 443;
+        check(container && default_port
+            && !bs::parse_firefox_folder("https+++localhost.example+8443", folder_host, folder_port)
+            && !bs::parse_firefox_folder("http+++localhost+8443", folder_host, folder_port)
+            && !bs::parse_firefox_folder("https+++localhost+844300", folder_host, folder_port),
+            "the folders of the local origins of Firefox, a container included, and no other");
+        check(bs::indexed_ports(std::string("\x0a\x0c" "albireo-copy" "\x12\x17" "https://localhost:9443/")
+            + "https://127.0.0.1/x https://localhost.example:1/ https://[::1]:7000/ https://localhost:80")
+            == std::set<int>({ 443, 7000, 9443 }), "the ports of the local origins that an index of Chromium names");
+
+        // An account: Edge and two profiles of Firefox, one of them out of the folder of Firefox.
+        const std::string home = join_path(work, "account");
+        const std::string local = join_path(join_path(home, "AppData"), "Local");
+        const std::string roaming = join_path(join_path(home, "AppData"), "Roaming");
+        const std::string edge = join_path(join_path(join_path(join_path(local, "Microsoft"), "Edge"), "User Data"),
+            "Default");
+        const std::string idb = join_path(edge, "IndexedDB");
+        const std::string caches = join_path(join_path(edge, "Service Worker"), "CacheStorage");
+        auto put = [](const std::string& path, const std::string& text) {
+            albireo::make_dirs(albireo::parent_path(path));
+            write_text(path, text);
+        };
+        put(join_path(join_path(idb, "https_localhost_8443.indexeddb.leveldb"), "000003.log"), "records");
+        put(join_path(join_path(join_path(idb, "https_localhost_8443.indexeddb.blob"), "1"), "00"), "image");
+        put(join_path(join_path(idb, "https_127.0.0.1_9555.indexeddb.leveldb"), "CURRENT"), "records");
+        put(join_path(join_path(idb, "https_example.com_0.indexeddb.leveldb"), "CURRENT"), "other site");
+        put(join_path(join_path(idb, "https_localhost_84430.indexeddb.leveldb"), "CURRENT"), "other port");
+        // The cache storage of https://localhost:8443, named by the digest of its identifier, without its index.
+        put(join_path(join_path(caches, "ab48f2bb9620dded33d72793d13dbc5cd8c6a87e"), "entry"), "copy");
+        put(join_path(join_path(caches, "aaaa"), "index.txt"), std::string("\x0a\x0c" "albireo-copy" "\x12")
+            + "https://127.0.0.1:9555/");
+        put(join_path(join_path(caches, "bbbb"), "index.txt"), "https://example.com/ albireo-copy");
+        albireo::make_dirs(join_path(join_path(join_path(local, "Google"), "Chrome"), "User Data"));
+        const std::string firefox = join_path(join_path(roaming, "Mozilla"), "Firefox");
+        const std::string ff = join_path(join_path(firefox, "Profiles"), "abc.default");
+        const std::string other_ff = join_path(work, "elsewhere.profile");
+        put(join_path(firefox, "profiles.ini"), "[Install1]\r\nDefault=Profiles/abc.default\r\n\r\n[Profile0]\r\n"
+            "Name=default\r\nIsRelative=1\r\nPath=Profiles/abc.default\r\n\r\n[Profile1]\r\nName=other\r\n"
+            "IsRelative=0\r\nPath=" + other_ff + "\r\n");
+        const std::string ff_default = join_path(join_path(ff, "storage"), "default");
+        put(join_path(join_path(join_path(ff_default, "https+++localhost+8443"), "idb"), "3561208386aolebri.sqlite"),
+            "records");
+        put(join_path(join_path(join_path(ff_default, "https+++localhost+8443^userContextId=1"), "ls"), "data.sqlite"),
+            "values");
+        put(join_path(join_path(join_path(ff_default, "https+++localhost+7777"), "idb"), "3561208386aolebri.sqlite"),
+            "records");
+        put(join_path(join_path(join_path(ff_default, "https+++localhost+6666"), "idb"), "1234567abc.sqlite"), "other");
+        put(join_path(join_path(join_path(ff_default, "https+++example.com"), "idb"), "1x.sqlite"), "other site");
+        const std::string other_cache = join_path(join_path(join_path(join_path(join_path(other_ff, "storage"),
+            "default"), "https+++127.0.0.1+5555"), "cache"), "caches.sqlite");
+        put(other_cache, std::string("SQLite") + std::string("a\0l\0b\0i\0r\0e\0o\0-\0c\0o\0p\0y\0", 24));
+
+        const std::vector<bs::profile> profiles = bs::find_profiles(local, roaming);
+        bool edge_found = false, ff_found = false, other_found = false;
+        for (const auto& p : profiles)
+        {
+            edge_found = edge_found || (p.folder == edge && !p.firefox && p.browser == "Microsoft Edge");
+            ff_found = ff_found || (p.folder == ff && p.firefox && p.browser == "Mozilla Firefox");
+            other_found = other_found || (p.folder == other_ff && p.firefox);
+        }
+        check(profiles.size() == 3 && edge_found && ff_found && other_found,
+            "the profiles of an account: Edge, and Firefox by its folder Profiles and by profiles.ini ("
+            + std::to_string(profiles.size()) + ")");
+        std::set<int> edge_marks, ff_marks, other_marks;
+        for (const auto& p : profiles)
+        {
+            if (p.folder == edge) edge_marks = bs::marked_ports(p);
+            if (p.folder == ff) ff_marks = bs::marked_ports(p);
+            if (p.folder == other_ff) other_marks = bs::marked_ports(p);
+        }
+        check(edge_marks == std::set<int>({ 9555 }) && ff_marks == std::set<int>({ 7777, 8443 })
+            && other_marks == std::set<int>({ 5555 }),
+            "the ports whose storage holds the copy or the database of the application, profile by profile");
+        size_t found = 0, removed = 0;
+        for (const auto& p : profiles)
+        {
+            std::set<int> ports = { 8443 };
+            for (int m : bs::marked_ports(p)) ports.insert(m);
+            // A profile outside the folder of the account is reached from its own folder.
+            const std::string base = p.folder == other_ff ? other_ff : home;
+            for (const auto& path : bs::find_storage(p, ports))
+            {
+                ++found;
+                if (albireo::remove_tree_link_free(path, base, p.folder) == albireo::tree_removal::removed) ++removed;
+            }
+        }
+        const bool kept_others = albireo::dir_exists(join_path(idb, "https_example.com_0.indexeddb.leveldb"))
+            && albireo::dir_exists(join_path(idb, "https_localhost_84430.indexeddb.leveldb"))
+            && albireo::dir_exists(join_path(caches, "bbbb")) && albireo::dir_exists(join_path(ff_default,
+            "https+++example.com")) && albireo::dir_exists(join_path(ff_default, "https+++localhost+6666"));
+        const bool gone = !albireo::dir_exists(join_path(idb, "https_localhost_8443.indexeddb.leveldb"))
+            && !albireo::dir_exists(join_path(idb, "https_localhost_8443.indexeddb.blob"))
+            && !albireo::dir_exists(join_path(idb, "https_127.0.0.1_9555.indexeddb.leveldb"))
+            && !albireo::dir_exists(join_path(caches, "ab48f2bb9620dded33d72793d13dbc5cd8c6a87e"))
+            && !albireo::dir_exists(join_path(caches, "aaaa"))
+            && !albireo::dir_exists(join_path(ff_default, "https+++localhost+8443"))
+            && !albireo::dir_exists(join_path(ff_default, "https+++localhost+8443^userContextId=1"))
+            && !albireo::dir_exists(join_path(ff_default, "https+++localhost+7777"))
+            && !albireo::file_exists(other_cache);
+        size_t aside = 0;
+        for (const auto& p : profiles)
+            for (const auto& name : albireo::list_dir(p.folder)) aside += name.find(".removed-") != std::string::npos;
+        check(found == 9 && removed == 9 && gone && kept_others && aside == 0,
+            "the storage of the origins of the application leaves every profile, that of the other sites stays ("
+            + std::to_string(removed) + " of " + std::to_string(found) + ")");
+        check(albireo::remove_tree_link_free(join_path(idb, "https_localhost_8443.indexeddb.leveldb"), home, edge)
+            == albireo::tree_removal::absent, "a folder already deleted is absent");
+#if defined(_WIN32)
+        // A folder of which a program holds a file open stays whole, whatever the sharing of that file.
+        for (const DWORD share : { static_cast<DWORD>(FILE_SHARE_READ),
+                 static_cast<DWORD>(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) })
+        {
+            const std::string open_folder = join_path(idb, "https_localhost_8443.indexeddb.leveldb");
+            put(join_path(open_folder, "000007.log"), "records");
+            put(join_path(open_folder, "LOCK"), "lock");
+            const HANDLE held_open = CreateFileW(albireo::widen(join_path(open_folder, "000007.log")).c_str(),
+                GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+            const albireo::tree_removal while_open = albireo::remove_tree_link_free(open_folder, home, edge);
+            const bool whole = albireo::file_exists(join_path(open_folder, "LOCK"))
+                && albireo::file_exists(join_path(open_folder, "000007.log"));
+            if (held_open != INVALID_HANDLE_VALUE) CloseHandle(held_open);
+            const albireo::tree_removal after = albireo::remove_tree_link_free(open_folder, home, edge);
+            check(held_open != INVALID_HANDLE_VALUE && while_open == albireo::tree_removal::busy && whole
+                && after == albireo::tree_removal::removed && !albireo::dir_exists(open_folder),
+                "a folder of which a program holds a file open (sharing " + std::to_string(share)
+                + ") stays whole, then leaves once the file is closed");
+        }
+#endif
+#if !defined(_WIN32)
+        // Links inside the storage go alone; a link on the way from the folder of the account leaves everything.
+        const std::string victim = join_path(work, "victim");
+        put(join_path(victim, "keep.txt"), "kept");
+        const std::string held = join_path(idb, "https_localhost_8443.indexeddb.leveldb");
+        put(join_path(held, "000005.ldb"), "records");
+        make_symlink(victim, join_path(held, "linked"));
+        make_symlink(join_path(victim, "keep.txt"), join_path(held, "file-link"));
+        const albireo::tree_removal inner = albireo::remove_tree_link_free(held, home, edge);
+        const std::string swapped = join_path(idb, "https_localhost_9443.indexeddb.leveldb");
+        make_symlink(victim, swapped);
+        const albireo::tree_removal itself = albireo::remove_tree_link_free(swapped, home, edge);
+        const std::string real_edge = join_path(work, "edge-elsewhere");
+        const std::string real_current = join_path(join_path(join_path(real_edge, "IndexedDB"),
+            "https_localhost_8443.indexeddb.leveldb"), "CURRENT");
+        put(real_current, "records");
+        const std::string via = join_path(join_path(local, "Microsoft"), "Edge Beta");
+        make_symlink(real_edge, via);
+        const albireo::tree_removal through = albireo::remove_tree_link_free(join_path(join_path(via, "IndexedDB"),
+            "https_localhost_8443.indexeddb.leveldb"), home, via);
+        check(inner == albireo::tree_removal::removed && itself == albireo::tree_removal::removed
+            && through == albireo::tree_removal::failed && !albireo::dir_exists(held) && !albireo::is_link(swapped)
+            && read_text(join_path(victim, "keep.txt")) == "kept"
+            && albireo::file_exists(real_current),
+            "the deletion takes the links away without following them, and refuses a link on the way");
+#endif
     }
 
     contents_server.stop();

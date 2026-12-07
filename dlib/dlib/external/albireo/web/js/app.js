@@ -945,9 +945,9 @@ async function saveSettings(values, unless) {
 
 /*
     The tabs of the application tell each other the settings they change, the reset of the
-    memory, the discussions and the projects they save or delete, and the discussions they are
-    answering, so that each tab shows the current state at once.  The messages go by a
-    BroadcastChannel, else by the storage event of localStorage.
+    memory, the discussions, the projects and the drafts they save or delete, and the discussions
+    they are answering, so that each tab shows the current state at once.  The messages go by a
+    BroadcastChannel, else by the storage event of localStorage, whose value leaves at once.
 */
 let channel = null;
 try {
@@ -967,8 +967,14 @@ try {
 
 function broadcast(message) {
   try {
-    if (channel) channel.postMessage(message);
-    else localStorage.setItem('albireo-message', JSON.stringify({ message, n: Math.random() }));
+    if (channel) {
+      channel.postMessage(message);
+    } else {
+      // The event reaches the other tabs with the value written, which localStorage, shared on disk by every site
+      // of the browser, does not keep.
+      localStorage.setItem('albireo-message', JSON.stringify({ message, n: Math.random() }));
+      localStorage.removeItem('albireo-message');
+    }
   } catch (e) {
     // The other tabs read the settings again at their next start.
   }
@@ -1048,6 +1054,8 @@ function receive(message) {
     syncProjects();
   } else if (message.type === 'busy' && typeof message.id === 'string' && typeof message.tab === 'string') {
     busyElsewhere(message.id, message.tab, !!message.busy);
+  } else if (message.type === 'draft' && typeof message.key === 'string') {
+    draftChanged(message.key);
   }
 }
 
@@ -3649,16 +3657,22 @@ function guardFileDrops() {
     The drafts of the composer, one per discussion: the text typed and the documents and images waiting to be sent.
     The composer holds the draft of the discussion shown (ui.input, state.pending), drafts those of the other
     discussions of this tab, by their key (draftKey).  The discussion that "New chat" opens keeps its draft under
-    newDraft until its first question creates the discussion.  The texts stay across a reload of the page in
-    localStorage, one key per discussion, removed once its question is sent or the discussion deleted; the files stay
-    in the memory of the tab.  An incognito discussion keeps no draft.
+    newDraft until its first question creates the discussion.  The texts stay across a reload of the page in the
+    database of the browser (store.getDrafts), one record per discussion, removed once its question is sent or the
+    discussion deleted: keptDrafts holds them in memory, and the other tabs read again each text a tab changes.  The
+    files stay in the memory of the tab.  An incognito discussion keeps no draft.  The texts an earlier version kept
+    in localStorage, which every site of the browser shares on disk, move to the database at the start (loadDrafts),
+    so that they leave with the data of Albireo.
 */
 const drafts = new Map();
+const keptDrafts = new Map();
 const newDraft = 'new';
-const draftPrefix = 'albireo-draft-';
+const legacyDraftPrefix = 'albireo-draft-';
 // The text typed is kept this many milliseconds after the last key.
 const draftDelay = 400;
 let draftTimer = 0;
+// The readings of the drafts other tabs changed, by key: a reading that a later change passed is dropped.
+const draftReadings = new Map();
 
 // The key of the draft of c: its id, newDraft while it is not stored, '' for an incognito or deleted discussion.
 function draftKey(c) {
@@ -3666,25 +3680,75 @@ function draftKey(c) {
   return c.messages.length || state.conversations.some((x) => x.id === c.id) ? c.id : newDraft;
 }
 
-// The text of the draft key that localStorage keeps, '' without one.
-function storedDraft(key) {
-  if (!key) return '';
+/*
+    Reads the drafts the database keeps, once it took those an earlier version left in localStorage, which then
+    leave it.  Without the database, those texts stay where they are and show from memory.
+*/
+async function loadDrafts() {
+  const legacy = {};
   try {
-    return localStorage.getItem(draftPrefix + key) || '';
+    for (let i = localStorage.length - 1; i >= 0; --i) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(legacyDraftPrefix)) legacy[k.slice(legacyDraftPrefix.length)] = localStorage.getItem(k);
+    }
   } catch (e) {
-    return '';
+    // Without localStorage, no text was kept there.
   }
+  let kept = new Map();
+  try {
+    kept = await store.getDrafts();
+    const moved = {};
+    for (const key of Object.keys(legacy)) {
+      if (!kept.has(key) && String(legacy[key] || '').trim()) moved[key] = legacy[key];
+    }
+    await store.putDrafts(moved);
+    for (const key of Object.keys(moved)) kept.set(key, moved[key]);
+    for (const key of Object.keys(legacy)) localStorage.removeItem(legacyDraftPrefix + key);
+  } catch (e) {
+    for (const key of Object.keys(legacy)) {
+      if (!kept.has(key) && String(legacy[key] || '').trim()) kept.set(key, legacy[key]);
+    }
+  }
+  keptDrafts.clear();
+  for (const [key, text] of kept) keptDrafts.set(key, text);
 }
 
-// Keeps the text of the draft key in localStorage, or removes it when the text holds nothing to send.
+// The text of the draft key that the database keeps, '' without one.
+function storedDraft(key) {
+  return key ? keptDrafts.get(key) || '' : '';
+}
+
+// Writes texts of drafts, {key: text}, into the database, then tells the other tabs the keys changed.
+function writeDrafts(texts) {
+  const keys = Object.keys(texts);
+  if (!keys.length) return;
+  store.putDrafts(texts).then(() => {
+    for (const key of keys) broadcast({ type: 'draft', key });
+  }, () => {
+    // Without the database, or beyond its room, the texts stay in the memory of the tab.
+  });
+}
+
+// Keeps the text of the draft key in the database, or removes it when the text holds nothing to send.
 function storeDraft(key, text) {
   if (!key) return;
-  try {
-    if (String(text || '').trim()) localStorage.setItem(draftPrefix + key, text);
-    else localStorage.removeItem(draftPrefix + key);
-  } catch (e) {
-    // Without localStorage, or beyond its room, the text stays in the memory of the tab.
-  }
+  const value = String(text || '').trim() ? String(text) : '';
+  draftReadings.set(key, (draftReadings.get(key) || 0) + 1);
+  if ((keptDrafts.get(key) || '') === value) return;
+  if (value) keptDrafts.set(key, value);
+  else keptDrafts.delete(key);
+  writeDrafts({ [key]: value });
+}
+
+// Reads again the draft key that another tab changed.
+function draftChanged(key) {
+  const reading = (draftReadings.get(key) || 0) + 1;
+  draftReadings.set(key, reading);
+  store.getDraft(key).then((text) => {
+    if (draftReadings.get(key) !== reading) return;
+    if (text) keptDrafts.set(key, text);
+    else keptDrafts.delete(key);
+  }, () => {});
 }
 
 // Keeps the text of the composer for the discussion shown once the user stops typing, at once with now.
@@ -3709,47 +3773,43 @@ function waitingImages() {
   return new Set(imageIdsOf(state.pending.concat(d ? d.files : [])));
 }
 
-// Forgets the draft key, once its question is sent or its discussion deleted, here or in another tab.
+/*
+    Forgets the draft key, once its question is sent or its discussion deleted, here or in another tab: its record
+    leaves the database whatever this tab last read of it.
+*/
 function forgetDraft(key) {
   if (!key) return;
   const d = drafts.get(key);
   if (d) images.drop(imageIdsOf(d.files));
   drafts.delete(key);
-  storeDraft(key, '');
+  keptDrafts.delete(key);
+  draftReadings.set(key, (draftReadings.get(key) || 0) + 1);
+  writeDrafts({ [key]: '' });
 }
 
 // Forgets the drafts of the stored discussions, once everything was deleted; the one of "New chat" stays.
 function forgetStoredDrafts() {
   for (const key of Array.from(drafts.keys())) if (key !== newDraft) forgetDraft(key);
-  try {
-    for (let i = localStorage.length - 1; i >= 0; --i) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(draftPrefix) && k !== draftPrefix + newDraft) localStorage.removeItem(k);
-    }
-  } catch (e) {
-    // Without localStorage, no text was kept.
-  }
+  for (const key of Array.from(keptDrafts.keys())) if (key !== newDraft) keptDrafts.delete(key);
+  store.clearDrafts([newDraft]).catch(() => {});
 }
 
 // Removes the texts kept for discussions that no longer exist, such as those deleted while no tab was open.
 function pruneDrafts() {
   const ids = new Set(state.conversations.map((c) => c.id));
-  try {
-    for (let i = localStorage.length - 1; i >= 0; --i) {
-      const k = localStorage.key(i);
-      if (!k || !k.startsWith(draftPrefix)) continue;
-      const id = k.slice(draftPrefix.length);
-      if (id !== newDraft && !ids.has(id)) localStorage.removeItem(k);
-    }
-  } catch (e) {
-    // Without localStorage, no text was kept.
+  const gone = {};
+  for (const key of Array.from(keptDrafts.keys())) {
+    if (key === newDraft || ids.has(key)) continue;
+    keptDrafts.delete(key);
+    gone[key] = '';
   }
+  writeDrafts(gone);
 }
 
 /*
     Shows the discussion c in place of the one shown, each with its own draft.  The draft of the one shown leaves the
-    composer for drafts and localStorage, or leaves the memory for an incognito or deleted discussion; the draft of c
-    takes its place: the one this tab keeps, else the text of localStorage, else nothing.
+    composer for drafts and the database, or leaves the memory for an incognito or deleted discussion; the draft of c
+    takes its place: the one this tab keeps, else the text of the database, else nothing.
 */
 function showDiscussion(c) {
   clearTimeout(draftTimer);
@@ -8335,6 +8395,8 @@ async function init() {
     if (!blocked) unopened = e || new Error('unavailable');
     state.incognito = true;
   }
+  // The texts typed and not sent, which the composer shows again.
+  await loadDrafts();
   // The language of Albireo, when this interface follows it, before the first texts.
   state.status = await api.status().catch(() => null);
   applyLanguage();

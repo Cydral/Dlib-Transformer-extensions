@@ -181,6 +181,30 @@ namespace albireo
     // Whether the folder path, under folder, is reached through no link, as link_free_file opens a file.
     bool link_free_folder(const std::string& path, const std::string& folder);
 
+    // What remove_tree_link_free() did.
+    enum class tree_removal
+    {
+        removed,    // path and everything it held are deleted
+        absent,     // path does not exist
+        busy,       // a program holds an entry of path open (Windows): path stays as it was
+        failed      // a link on the way from folder, or an entry that stays
+    };
+
+    /*!
+        requires
+            - path lies under folder, and aside is folder or a folder under it, on the same drive.
+        ensures
+            - Deletes path, a file or a folder with everything it holds, reached from folder through no
+              link, as link_free_folder() reaches a folder.  path first moves into aside, under its name
+              followed by ".removed-" and a random suffix, which Windows refuses while a program holds an
+              entry of path open: path then stays as it was (busy).  Its entries are then deleted through
+              handles opened within their folders: a symbolic link, a junction or a mount point goes alone,
+              what it leads to staying, and a link swapped in meanwhile is never followed.
+            - What cannot be deleted stays in aside under the name it moved to (failed); nothing waits for
+              a restart of the system.
+    !*/
+    tree_removal remove_tree_link_free(const std::string& path, const std::string& folder, const std::string& aside);
+
     // The identity of the file p itself, a link not followed, as link_free_file::identity() gives it, or
     // an empty string for a link, a folder or a missing entry.
     std::string file_identity(const std::string& p);

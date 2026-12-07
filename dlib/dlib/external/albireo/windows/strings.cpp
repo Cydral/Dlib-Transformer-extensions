@@ -1571,16 +1571,52 @@ namespace albireo
                 "computer. I suoi modelli e le sue impostazioni restano per un'installazione successiva.", "Albireo, "
                 "su servicio y su icono de notificación se eliminarán de este equipo. Sus modelos y sus ajustes se "
                 "conservan para una instalación posterior." } },
-            { "uninstall_keep_data", { "Keep the models and the settings for a later installation",
-                "Conserver les modèles et les réglages pour une installation ultérieure",
-                "Modelle und Einstellungen für eine spätere Installation behalten",
-                "Conserva i modelli e le impostazioni per un'installazione successiva",
-                "Conservar los modelos y los ajustes para una instalación posterior" } },
-            { "uninstall_browser", { "The discussions are kept by each browser; Albireo does not store them.",
-                "Les discussions sont conservées par chaque navigateur ; Albireo ne les stocke pas.",
-                "Die Unterhaltungen werden von jedem Browser gespeichert; Albireo speichert sie nicht.",
-                "Le conversazioni sono conservate da ciascun browser; Albireo non le memorizza.",
-                "Las conversaciones las conserva cada navegador; Albireo no las almacena." } },
+            { "uninstall_keep_data", { "Keep the models, the settings and the discussions for a later installation",
+                "Conserver les modèles, les réglages et les discussions pour une installation ultérieure",
+                "Modelle, Einstellungen und Unterhaltungen für eine spätere Installation behalten",
+                "Conserva i modelli, le impostazioni e le conversazioni per un'installazione successiva",
+                "Conservar los modelos, los ajustes y las conversaciones para una instalación posterior" } },
+            { "uninstall_browsers", { "The discussions, projects and documents that the browsers of every account of "
+                "this computer keep for Albireo are deleted too. Close the tabs and windows of Albireo in the browsers "
+                "first.", "Les discussions, projets et documents que les navigateurs de chaque compte de cet "
+                "ordinateur conservent pour Albireo sont également supprimés. Fermez d'abord les onglets et fenêtres "
+                "d'Albireo dans les navigateurs.", "Die Unterhaltungen, Projekte und Dokumente, die die Browser aller "
+                "Konten dieses Computers für Albireo speichern, werden ebenfalls gelöscht. Schließen Sie zuerst die "
+                "Tabs und Fenster von Albireo in den Browsern.", "Anche le conversazioni, i progetti e i documenti che "
+                "i browser di ogni account di questo computer conservano per Albireo vengono eliminati. Chiudi prima "
+                "le schede e le finestre di Albireo nei browser.", "También se eliminan las conversaciones, los "
+                "proyectos y los documentos que los navegadores de cada cuenta de este equipo conservan para Albireo. "
+                "Cierre primero las pestañas y ventanas de Albireo en los navegadores." } },
+            { "uninstall_browsers_keep", { "The browsers keep the discussions, projects and documents of Albireo: a "
+                "later installation on the same port finds them again.", "Les navigateurs conservent les discussions, "
+                "projets et documents d'Albireo : une installation ultérieure sur le même port les retrouve.", "Die "
+                "Browser behalten die Unterhaltungen, Projekte und Dokumente von Albireo: Eine spätere Installation am "
+                "selben Port findet sie wieder.", "I browser conservano le conversazioni, i progetti e i documenti di "
+                "Albireo: un'installazione successiva sulla stessa porta li ritrova.", "Los navegadores conservan las "
+                "conversaciones, los proyectos y los documentos de Albireo: una instalación posterior en el mismo "
+                "puerto los recupera." } },
+            { "step_browsers", { "Deleting the discussions kept by the browsers",
+                "Suppression des discussions conservées par les navigateurs",
+                "Die von den Browsern gespeicherten Unterhaltungen werden gelöscht",
+                "Eliminazione delle conversazioni conservate dai browser",
+                "Eliminando las conversaciones conservadas por los navegadores" } },
+            { "browsers_busy", { "Albireo is still open in {b}. Close its tabs and windows there, or the browser, then "
+                "choose Retry. With Cancel, its discussions stay in these browsers.", "Albireo est encore ouvert dans "
+                "{b}. Fermez-y ses onglets et fenêtres, ou le navigateur, puis choisissez Réessayer. Avec Annuler, ses "
+                "discussions restent dans ces navigateurs.", "Albireo ist noch geöffnet in {b}. Schließen Sie dort "
+                "seine Tabs und Fenster oder den Browser und wählen Sie dann Wiederholen. Mit Abbrechen bleiben seine "
+                "Unterhaltungen in diesen Browsern.", "Albireo è ancora aperto in {b}. Chiudi lì le sue schede e "
+                "finestre, o il browser, poi scegli Riprova. Con Annulla, le sue conversazioni restano in questi "
+                "browser.", "Albireo sigue abierto en {b}. Cierre allí sus pestañas y ventanas, o el navegador, y "
+                "elija Reintentar. Con Cancelar, sus conversaciones se quedan en estos navegadores." } },
+            { "uninstall_browsers_kept", { "The discussions of Albireo stay in {b}. To delete them, remove the data of "
+                "the site localhost in the settings of these browsers.", "Les discussions d'Albireo restent dans {b}. "
+                "Pour les supprimer, effacez les données du site localhost dans les paramètres de ces navigateurs.",
+                "Die Unterhaltungen von Albireo bleiben in {b}. Um sie zu löschen, entfernen Sie die Daten der Website "
+                "localhost in den Einstellungen dieser Browser.", "Le conversazioni di Albireo restano in {b}. Per "
+                "eliminarle, cancella i dati del sito localhost nelle impostazioni di questi browser.", "Las "
+                "conversaciones de Albireo se quedan en {b}. Para eliminarlas, borre los datos del sitio localhost en "
+                "la configuración de estos navegadores." } },
             { "uninstall_done", { "Albireo was removed from this computer.", "Albireo a été retiré de cet ordinateur.",
                 "Albireo wurde von diesem Computer entfernt.", "Albireo è stato rimosso da questo computer.",
                 "Albireo se eliminó de este equipo." } },

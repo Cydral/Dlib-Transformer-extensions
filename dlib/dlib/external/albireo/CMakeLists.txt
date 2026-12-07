@@ -16,7 +16,7 @@
 # folders whose files go into the engines folder of the installation.
 
 cmake_minimum_required(VERSION 3.16)
-project(albireo VERSION 1.1.4 LANGUAGES C CXX)
+project(albireo VERSION 1.1.5 LANGUAGES C CXX)
 
 # The version is written in four places that must agree: project() above, the numbers of
 # common/version.h, which the version resources of the programs and of the installer carry and
@@ -618,7 +618,7 @@ if (ALBIREO_PROGRAMS)
 
    # Code shared by the service, the tray and the installer.
    add_library(albireo_common STATIC common/log.cpp common/platform.cpp common/system_info.cpp
-      common/engine_loader.cpp)
+      common/engine_loader.cpp common/browser_storage.cpp)
    target_include_directories(albireo_common PUBLIC ${ALBIREO_INCLUDE_DIR})
    target_compile_options(albireo_common PRIVATE ${ALBIREO_WARNINGS})
    if (WIN32)

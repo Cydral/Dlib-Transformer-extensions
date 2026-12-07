@@ -13,9 +13,11 @@
                                             without Internet access
         albireo-setup /update /silent       update started by the service (keeps everything)
         albireo-setup /uninstall [/silent] [/keep-data]
-                                            removal of the programs and of the data, the
-                                            models and the settings staying with /keep-data
-                                            (/purge, accepted, is the default)
+                                            removal of the programs and of the data, with
+                                            the discussions the browsers of every account
+                                            keep for Albireo; the models, the settings and
+                                            the discussions stay with /keep-data (/purge,
+                                            accepted, is the default)
         albireo-setup /models-dir <folder>  moves the models folder (asked by the tray)
         albireo-setup /service start|stop|restart
                                             the service started with its start with Windows
@@ -69,6 +71,8 @@ namespace albireo
     {
         const UINT WM_STEP = WM_APP + 1;
         const UINT WM_DONE = WM_APP + 2;
+        // Sent by the uninstallation with the browsers that hold the storage of Albireo open.
+        const UINT WM_BROWSERS = WM_APP + 3;
         // The space of the drive is read again once the folder typed stays the same for a moment.
         const UINT_PTR TIMER_SPACE = 1;
 
@@ -646,14 +650,20 @@ namespace albireo
             RemoveDirectoryW(widen(models).c_str());
         }
 
+        // Given the browsers that hold the storage of Albireo open, whether to try them again.
+        typedef std::function<bool(const std::vector<std::string>& browsers)> browsers_fn;
+
         /*
             Removes the installation registered on this computer; false when there is none.
             The folder of the programs and the data folder go whole, with the models folder
-            (remove_models_folder()); with keep_data, the data and the models stay for a later
-            installation, without the certificates, the keys, the token of the tray and the
-            caches.
+            (remove_models_folder()), the storage the browsers of every account keep for the
+            web application (setup::remove_browser_storage(), which asks through busy) and the
+            preferences of the icon; with keep_data, the data, the models and the storage of the
+            browsers stay for a later installation, without the certificates, the keys, the
+            token of the tray and the caches.
         */
-        bool perform_uninstall(bool keep_data, const progress_fn& progress, install_report& report)
+        bool perform_uninstall(bool keep_data, const progress_fn& progress, const browsers_fn& busy,
+            install_report& report)
         {
             std::string& error = report.error;
             const std::string dir = setup::installed_dir();
@@ -682,10 +692,24 @@ namespace albireo
             setup::remove_shortcuts();
             setup::untrust_authority();
             remove_certificates();
+            // The discussions the browsers keep go with the data, the ports read before the data folder goes.
+            std::string browsers_kept;
+            if (!keep_data)
+            {
+                progress(500, tr("step_browsers"), false);
+                const setup::browser_storage_removal browsers
+                    = setup::remove_browser_storage(setup::served_ports(data), busy);
+                setup::remove_user_settings();
+                std::string names;
+                for (const auto& b : browsers.kept) names += (names.empty() ? "" : ", ") + b;
+                if (!names.empty()) browsers_kept = narrow(tr("uninstall_browsers_kept", { { "b", names } }));
+                progress(600, tr("uninstall_progress"), false);
+            }
             std::vector<std::string> keep;
             if (keep_data) keep = { data, models };
             else if (!path_inside(models, data)) remove_models_folder(models);
             if (!setup::remove_installation(dir, keep)) report.notice = narrow(tr("uninstall_kept", { { "d", dir } }));
+            if (!browsers_kept.empty()) report.notice += (report.notice.empty() ? "" : "\n\n") + browsers_kept;
             progress(800, tr("uninstall_progress"), false);
             if (keep_data)
             {
@@ -696,6 +720,8 @@ namespace albireo
             else if (setup::removable_folder(data))
             {
                 setup::log("removal of the data folder " + data);
+                // What stays is told in %TEMP%\albireo-setup.log once the log of the data folder is gone.
+                if (!report.notice.empty()) setup::detach_log();
                 setup::remove_folder(data);
                 setup::forget_folders();
             }
@@ -821,11 +847,13 @@ namespace albireo
             ui::set_text(ctl(IDC_CANCEL), tr("btn_cancel"));
         }
 
-        // The text of the uninstallation page follows the choice of keeping the models and the settings.
+        // The text of the uninstallation page follows the choice of keeping the models, the settings and the
+        // discussions.
         std::wstring uninstall_text()
         {
-            return tr(ui::checked(ctl(IDC_KEEP_DATA)) ? "uninstall_text_keep" : "uninstall_text") + L"\n\n"
-                + tr("uninstall_browser");
+            const bool keep = ui::checked(ctl(IDC_KEEP_DATA));
+            return tr(keep ? "uninstall_text_keep" : "uninstall_text") + L"\n\n"
+                + tr(keep ? "uninstall_browsers_keep" : "uninstall_browsers");
         }
 
         void show_page(page p)
@@ -1058,10 +1086,16 @@ namespace albireo
             if (wz.uninstall)
             {
                 const bool keep_data = ui::checked(ctl(IDC_KEEP_DATA));
-                std::thread([target, keep_data, progress]() {
+                // The wizard asks the user to close the browsers that hold the storage of Albireo open.
+                auto busy = [target](const std::vector<std::string>& browsers) {
+                    std::string names;
+                    for (const auto& b : browsers) names += (names.empty() ? "" : ", ") + b;
+                    return SendMessageW(target, WM_BROWSERS, 0, reinterpret_cast<LPARAM>(&names)) == IDRETRY;
+                };
+                std::thread([target, keep_data, progress, busy]() {
                     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                     install_report* r = new install_report();
-                    const bool ok = perform_uninstall(keep_data, progress, *r);
+                    const bool ok = perform_uninstall(keep_data, progress, busy, *r);
                     CoUninitialize();
                     if (!PostMessageW(target, WM_DONE, ok ? 1 : 0, reinterpret_cast<LPARAM>(r))) delete r;
                 }).detach();
@@ -1257,6 +1291,12 @@ namespace albireo
                 }
                 delete t;
                 return 0;
+            }
+            case WM_BROWSERS:
+            {
+                const std::string* names = reinterpret_cast<const std::string*>(lp);
+                return ui::message(w, tr("browsers_busy", { { "b", names ? *names : std::string() } }),
+                    MB_RETRYCANCEL | MB_ICONWARNING);
             }
             case WM_DONE:
             {
@@ -1540,7 +1580,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         {
             // The data goes with the programs, unless /keep-data keeps it; /purge says the same.
             install_report report;
-            if (!perform_uninstall(has_arg(args, L"/keep-data"), [](int, const std::wstring&, bool) {}, report))
+            if (!perform_uninstall(has_arg(args, L"/keep-data"), [](int, const std::wstring&, bool) {}, nullptr,
+                    report))
             {
                 setup::log("uninstallation: " + report.error);
                 code = 1;
