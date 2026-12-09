@@ -562,14 +562,17 @@ namespace training
 
         /*
             The request that has a teacher judge answers (D18): the request, then each answer behind its letter; it
-            replies with the letter of the best one, and with that of the worst one after it when asked.
+            replies with the letter of the best one, and with that of the worst one after it when asked, each between
+            square brackets (0.9.0), which a teacher that explains its choice keeps apart from the words around them.
+            The form shown names no answer: X and Y are letters of none, four answers at most going by A to D.
         */
         const char* const judge_writer[3] = {
             "Here are a request and several answers to it, each behind its letter. Choose the answer that serves the "
             "request best: accurate, faithful to the text the request gives, complete and clearly written.\n\n"
             "Request:\n",
-            "Reply with the letter of the best answer only.",
-            "Reply with two letters only: the letter of the best answer, then the letter of the worst one.",
+            "Reply with the letter of the best answer between square brackets, in the form [X], and nothing else.",
+            "Reply with two letters, each between square brackets: the letter of the best answer, then the letter of "
+            "the worst one, in the form [X] [Y], and nothing else.",
         };
 
         // The request that has a teacher write what a person asks of an assistant with tools, about a passage.
@@ -1623,15 +1626,25 @@ namespace training
             return std::string();
         }
 
-        // The words of four letters or more of a text, as copy_words() reads them.
+        /*
+            The words of four letters or more of a text, as copy_words() reads them, each by its first five characters
+            when it holds seven or more (0.9.0): the forms of one word, its plural, its feminine or its endings in the
+            five languages, count as one.
+        */
         std::vector<std::string> long_words(const std::string& text)
         {
             std::vector<std::string> out;
             for (std::string& w : copy_words(text))
             {
-                size_t letters = 0;
-                for (char c : w)
-                    letters += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+                size_t letters = 0, stem = 0;
+                for (size_t i = 0; i < w.size(); ++i)
+                    if ((static_cast<unsigned char>(w[i]) & 0xC0) != 0x80)
+                    {
+                        if (++letters == 6)
+                            stem = i;
+                    }
+                if (letters >= 7)
+                    w.resize(stem);
                 if (letters >= 4)
                     out.push_back(std::move(w));
             }
@@ -1825,13 +1838,27 @@ namespace training
         }
 
         /*
-            The answers a judge chose (D18), in the order of its reply: each letter among the first count capitals that
-            stands as a word, given once; nothing for a reply of more than 40 bytes, which is no choice of letters.
+            The answers a judge chose (D18), in the order of its reply: the last wanted of the letters among the first
+            count capitals that it writes between square brackets (0.9.0), each given once, so that a judge that names
+            answers while it explains its choice ends on the letters it chose; without such a letter, each one that
+            stands as a word in a reply of 40 bytes at most, a longer reply then being no choice of letters.
         */
-        std::vector<size_t> judged(const std::string& reply, size_t count)
+        std::vector<size_t> judged(const std::string& reply, size_t count, size_t wanted)
         {
+            std::vector<size_t> last;
+            for (size_t end = reply.size(); end >= 3 && last.size() < wanted; --end)
+            {
+                const size_t i = end - 3;
+                const char c = reply[i + 1];
+                if (reply[i] != '[' || reply[i + 2] != ']' || c < 'A' || c >= static_cast<char>('A' + count))
+                    continue;
+                last.push_back(static_cast<size_t>(c - 'A'));
+            }
             std::vector<size_t> out;
-            if (reply.size() > 40)
+            for (auto k = last.rbegin(); k != last.rend(); ++k)
+                if (std::find(out.begin(), out.end(), *k) == out.end())
+                    out.push_back(*k);
+            if (!out.empty() || reply.size() > 40)
                 return out;
             for (size_t i = 0; i < reply.size(); ++i)
             {
@@ -1875,6 +1902,324 @@ namespace training
                     q.compare(q.size() - p.second.size(), p.second.size(), p.second) == 0)
                     q = trimmed(q.substr(p.first.size(), q.size() - p.first.size() - p.second.size()));
             return q;
+        }
+
+        // The share of the words of text that runs of run words or more of passage cover (0.9.0), as copy_words()
+        // reads them; 0 for a text or a passage shorter than a run.
+        double copied_share(const std::string& text, const std::string& passage, size_t run)
+        {
+            const std::vector<std::string> from = copy_words(passage), in = copy_words(text);
+            if (from.size() < run || in.size() < run)
+                return 0;
+            std::set<std::string> runs;
+            for (size_t k = 0; k + run <= from.size(); ++k)
+            {
+                std::string r;
+                for (size_t i = 0; i < run; ++i)
+                    r += from[k + i] + ' ';
+                runs.insert(r);
+            }
+            std::vector<bool> covered(in.size(), false);
+            for (size_t k = 0; k + run <= in.size(); ++k)
+            {
+                std::string r;
+                for (size_t i = 0; i < run; ++i)
+                    r += in[k + i] + ' ';
+                if (runs.count(r))
+                    for (size_t i = 0; i < run; ++i)
+                        covered[k + i] = true;
+            }
+            const size_t copied = static_cast<size_t>(std::count(covered.begin(), covered.end(), true));
+            return static_cast<double>(copied) / static_cast<double>(in.size());
+        }
+
+        // Whether a code point is a letter of a word, as word_code_point() tells it beyond ASCII.
+        bool letter_at(const std::string& s, size_t i, size_t& size)
+        {
+            const unsigned long cp = code_point(s, i, size);
+            if (cp < 0x80)
+                return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
+            return word_code_point(cp);
+        }
+
+        // A line with the characters a reader does not see removed and its spaces and tabs as single spaces.
+        std::string clean_line(const std::string& raw)
+        {
+            std::string out;
+            bool space = false;
+            for (size_t i = 0; i < raw.size();)
+            {
+                const unsigned char c = static_cast<unsigned char>(raw[i]);
+                // The soft hyphen, the spaces of zero width, the joiners and the mark of the order of the bytes.
+                static const char* const unseen[] = {"\xC2\xAD", "\xE2\x80\x8B", "\xE2\x80\x8C", "\xE2\x80\x8D",
+                    "\xE2\x81\xA0", "\xEF\xBB\xBF"};
+                bool skipped = false;
+                for (const char* u : unseen)
+                {
+                    const size_t n = std::strlen(u);
+                    if (raw.compare(i, n, u) == 0)
+                    {
+                        i += n;
+                        skipped = true;
+                        break;
+                    }
+                }
+                if (skipped)
+                    continue;
+                if (c == ' ' || c == '\t' || c == '\f' || c == '\v')
+                {
+                    space = !out.empty();
+                    ++i;
+                    continue;
+                }
+                if (c == '\r' || c == '\0' || c == static_cast<unsigned char>(dialogue_record) ||
+                        c == static_cast<unsigned char>(dialogue_unit))
+                {
+                    ++i;
+                    continue;
+                }
+                if (space)
+                    out += ' ';
+                space = false;
+                out += raw[i++];
+            }
+            return out;
+        }
+
+        /*
+            Whether a line is what repeats around the text of a document rather than its text (0.9.0): a number of a
+            page ("12", "- 12 -", "Page 3 of 10", "3/10"), a line of a table of contents led by dots to its number, or a
+            line of fewer letters than other characters, as a row of numbers.
+        */
+        bool furniture_line(const std::string& line)
+        {
+            if (line.find(".....") != std::string::npos || line.find(". . . .") != std::string::npos ||
+                    line.find("\xE2\x80\xA6\xE2\x80\xA6") != std::string::npos)
+                return true;
+            size_t letters = 0, others = 0, digits = 0;
+            std::string word, words;
+            for (size_t i = 0; i < line.size();)
+            {
+                size_t size = 1;
+                const bool letter = letter_at(line, i, size);
+                const char c = line[i];
+                if (letter)
+                {
+                    ++letters;
+                    word.append(line, i, size);
+                }
+                else
+                {
+                    if (c >= '0' && c <= '9')
+                        ++digits;
+                    if (c != ' ')
+                        ++others;
+                    if (!word.empty())
+                        words += lower_ascii(word) + ' ';
+                    word.clear();
+                }
+                i += size;
+            }
+            if (!word.empty())
+                words += lower_ascii(word) + ' ';
+            wipe_text(word);
+            // A number of a page, with at most the words of a page; the words of a longer line go unread.
+            bool page = digits > 0 && line.size() <= 30;
+            for (size_t at = 0; page && at < words.size();)
+            {
+                const size_t space = words.find(' ', at), length = space - at;
+                page = false;
+                for (const char* name : {"page", "pages", "p", "of", "sur", "de", "von", "seite", "di", "pagina",
+                        "p\xC3\xA1gina"})
+                    page = page || words.compare(at, length, name) == 0;
+                at = space + 1;
+            }
+            wipe_text(words);
+            if (page)
+                return true;
+            return letters > 0 ? others > letters : others > 0;
+        }
+
+        // Whether a line ends a sentence or a clause: its last character, closing marks of quotation left aside.
+        bool ends_sentence(const std::string& line)
+        {
+            // Read in place, from its end: a paragraph that grows line by line is never copied.
+            size_t end = line.size();
+            while (end > 0)
+            {
+                const char last = line[end - 1];
+                if (last == '"' || last == ')' || last == '\'')
+                    --end;
+                else if (end >= 2 && line.compare(end - 2, 2, "\xC2\xBB") == 0)
+                    end -= 2;
+                else if (end >= 3 && (line.compare(end - 3, 3, "\xE2\x80\x9D") == 0 ||
+                        line.compare(end - 3, 3, "\xE2\x80\x99") == 0))
+                    end -= 3;
+                else
+                    break;
+            }
+            if (end == 0)
+                return false;
+            const char c = line[end - 1];
+            return c == '.' || c == '!' || c == '?' || c == ':' || c == ';' ||
+                (end >= 3 && line.compare(end - 3, 3, "\xE2\x80\xA6") == 0);
+        }
+
+        // Whether a line starts with a small letter, which continues the sentence of the line before.
+        bool starts_small(const std::string& line)
+        {
+            if (line.empty())
+                return false;
+            size_t size = 0;
+            const unsigned long cp = code_point(line, 0, size);
+            return (cp >= 'a' && cp <= 'z') || (cp >= 0xDF && cp <= 0xFF && cp != 0xF7);
+        }
+
+        /*
+            The paragraphs of the text of a document (0.9.0): its lines cleaned (clean_line()), those around its text
+            set aside (furniture_line(), and a short line seen three times or more, as a running head or foot), a word
+            cut at the end of a line joined again, a line that goes on with a small letter after a line that ends no
+            sentence joined to it, and a blank line or a heading, a short line that ends no sentence, starting a new
+            paragraph, which the heading opens. set_aside counts the lines left out.
+        */
+        std::vector<std::string> paragraphs_of(const std::string& text, long long& set_aside)
+        {
+            std::vector<std::string> lines;
+            for (size_t at = 0; at <= text.size();)
+            {
+                const size_t end = std::min(text.find('\n', at), text.size());
+                std::string raw = text.substr(at, end - at);
+                lines.push_back(clean_line(raw));
+                wipe_text(raw);
+                at = end + 1;
+            }
+            // The short lines counted by their hashes, which keep no copy of them.
+            std::map<size_t, int> seen;
+            for (const std::string& l : lines)
+                if (!l.empty() && l.size() <= 100)
+                    ++seen[std::hash<std::string>()(l)];
+            std::vector<std::string> out;
+            std::string current;
+            const auto close = [&] {
+                if (!current.empty())
+                    out.push_back(std::move(current));
+                current.clear();
+            };
+            for (std::string& l : lines)
+            {
+                if (l.empty())
+                {
+                    close();
+                    continue;
+                }
+                if ((l.size() <= 100 && seen[std::hash<std::string>()(l)] >= 3) || furniture_line(l))
+                {
+                    ++set_aside;
+                    wipe_text(l);
+                    continue;
+                }
+                const bool heading = l.size() < 60 && !ends_sentence(l);
+                // The character before a dash that ends the paragraph so far, from its first byte.
+                size_t before = current.size() >= 2 ? current.size() - 2 : 0, letter_size = 0;
+                while (before > 0 && (static_cast<unsigned char>(current[before]) & 0xC0) == 0x80)
+                    --before;
+                if (current.empty())
+                {
+                    current = l;
+                }
+                else if (current.size() >= 2 && current.back() == '-' && starts_small(l) &&
+                        letter_at(current, before, letter_size))
+                {
+                    // A word cut at the end of a line, joined again.
+                    current.pop_back();
+                    current += l;
+                }
+                else if (!ends_sentence(current) && starts_small(l))
+                {
+                    current += ' ';
+                    current += l;
+                }
+                else if (heading)
+                {
+                    close();
+                    current = l;
+                }
+                else
+                {
+                    current += '\n';
+                    current += l;
+                }
+                wipe_text(l);
+            }
+            close();
+            return out;
+        }
+
+        /*
+            The sentences of a paragraph (0.9.0): cut after a mark that ends a sentence followed by a space or a line
+            end, and at each line end.
+        */
+        std::vector<std::string> sentences_of(const std::string& paragraph)
+        {
+            std::vector<std::string> out;
+            std::string current;
+            for (size_t i = 0; i < paragraph.size(); ++i)
+            {
+                const char c = paragraph[i];
+                if (c == '\n')
+                {
+                    if (!current.empty())
+                        out.push_back(std::move(current));
+                    current.clear();
+                    continue;
+                }
+                current += c;
+                const bool mark = c == '.' || c == '!' || c == '?';
+                if (mark && (i + 1 >= paragraph.size() || paragraph[i + 1] == ' ' || paragraph[i + 1] == '\n'))
+                {
+                    out.push_back(std::move(current));
+                    current.clear();
+                    if (i + 1 < paragraph.size() && paragraph[i + 1] == ' ')
+                        ++i;
+                }
+            }
+            if (!current.empty())
+                out.push_back(std::move(current));
+            return out;
+        }
+
+        /*
+            Whether a passage holds text worth a question (0.9.0): more letters than three fifths of its characters
+            that are not spaces, fifteen words or more, more than a third of them distinct, and not mostly capitals.
+        */
+        bool worth_a_question(const std::string& passage)
+        {
+            size_t letters = 0, visible = 0, capitals = 0;
+            for (size_t i = 0; i < passage.size();)
+            {
+                size_t size = 1;
+                const char c = passage[i];
+                if (letter_at(passage, i, size))
+                {
+                    ++letters;
+                    if (c >= 'A' && c <= 'Z')
+                        ++capitals;
+                }
+                if (c != ' ' && c != '\n')
+                    ++visible;
+                i += size;
+            }
+            if (visible == 0 || letters * 5 < visible * 3 || capitals * 5 > letters * 3)
+                return false;
+            // The words counted, then wiped; their distinct ones counted by their hashes.
+            std::vector<std::string> words = copy_words(passage);
+            std::set<size_t> distinct;
+            for (std::string& w : words)
+            {
+                distinct.insert(std::hash<std::string>()(w));
+                wipe_text(w);
+            }
+            return words.size() >= 15 && distinct.size() * 3 > words.size();
         }
     }
 
@@ -2155,76 +2500,127 @@ namespace training
         const std::set<std::string>& known)
         : settings_(settings), forbidden_(forbidden), random_(seed), seen_(known)
     {
-        // The passages: lines of a document gathered up to the size of a passage, a line too long cut at a space;
-        // kept in a language of the settings, of 120 characters at least, 20 000 passages at most.
+        /*
+            The passages (0.9.0): the paragraphs of each document (paragraphs_of()), gathered whole up to the size of a
+            passage, a paragraph longer than a passage cut between its sentences, and a sentence longer than a passage
+            cut at a space, a paragraph met already left out; kept in a language of the settings, of 120 characters at
+            least, when they hold text worth a question (worth_a_question()), name no model nor any maker of one, and
+            were not kept already, 20 000 passages at most. set_aside() counts what was left out, by reason.
+        */
         const size_t size = static_cast<size_t>(settings_.passage_chars);
         const size_t least = std::min<size_t>(120, size / 2);
         size_t origin = 0;
-        const auto keep = [&](const std::string& text) {
-            std::string t = trimmed(text);
-            if (t.size() >= least && passages_.size() < 20000)
+        // The fingerprints of the passages kept, and of the paragraphs of 40 characters or more already read.
+        std::set<std::string> kept, read;
+        // Takes the text out of its holder, which it leaves empty, and keeps it when it serves.
+        const auto keep = [&](std::string& holder) {
+            std::string t = trimmed(holder);
+            wipe_text(holder);
+            if (t.empty())
+                return;
+            const char* why = nullptr;
+            std::string language;
+            if (passages_.size() >= 20000)
+                why = "beyond";
+            else if (t.size() < least)
+                why = "short";
+            else if (!worth_a_question(t))
+                why = "quality";
+            else
             {
-                const std::string language = dlib::identify_language(t);
+                language = dlib::identify_language(t);
                 const std::vector<std::string>& wanted = settings_.languages;
-                if (std::find(wanted.begin(), wanted.end(), language) != wanted.end())
+                if (std::find(wanted.begin(), wanted.end(), language) == wanted.end())
+                    why = "language";
+                else if (!kept.insert(text_fingerprint(t)).second)
+                    why = "duplicate";
+                else
                 {
-                    passages_.push_back({language, std::move(t), origin});
-                    return;
+                    // A passage that names a model or its maker would ask no teacher: it stays out of the plan.
+                    std::string plain = plain_punctuation(t), lowered = lower_text(plain);
+                    bool named = names_known(plain, lowered, language);
+                    for (const std::string& name : forbidden_)
+                        named = named || holds_teacher_word(plain, lowered, name);
+                    wipe_text(plain);
+                    wipe_text(lowered);
+                    if (named)
+                        why = "name";
                 }
             }
+            if (!why)
+            {
+                passages_.push_back({language, std::move(t), origin});
+                return;
+            }
+            ++set_aside_[why];
             wipe_text(t);
         };
         for (; origin < documents.size(); ++origin)
         {
-            const std::string& document = documents[origin];
-            // The text of the document, read a line at a time in place; every copy is wiped once read.
-            std::string text = plain_text(document), current, line;
-            for (size_t at = 0; at <= text.size();)
+            // The text of the document; every copy is wiped once read.
+            std::string text = plain_text(documents[origin]), current;
+            long long furniture = 0;
+            std::vector<std::string> paragraphs = paragraphs_of(text, furniture);
+            wipe_text(text);
+            if (furniture > 0)
+                set_aside_["furniture"] += furniture;
+            for (std::string& paragraph : paragraphs)
             {
-                const size_t end = std::min(text.find('\n', at), text.size());
-                std::string raw = text.substr(at, end - at);
-                wipe_text(line);
-                line = trimmed(raw);
-                wipe_text(raw);
-                at = end + 1;
-                line.erase(std::remove_if(line.begin(), line.end(), [](char c) { return c == dialogue_record ||
-                    c == dialogue_unit || c == '\0' || c == '\r'; }), line.end());
-                while (line.size() > size)
+                // A paragraph met already, in this document or another, as a notice repeated in each, is kept once.
+                if (paragraph.size() >= 40 && !read.insert(text_fingerprint(paragraph)).second)
                 {
-                    size_t cut = line.rfind(' ', size);
-                    if (cut == std::string::npos || cut < size / 2)
-                        cut = size;
-                    // A cut inside a character of UTF-8 moves back to its first byte.
-                    while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0) == 0x80)
-                        --cut;
-                    if (cut == 0)
-                        cut = size;     // a line out of form, cut where it stands
-                    keep(current);
-                    wipe_text(current);
-                    std::string head = line.substr(0, cut), tail = line.substr(cut);
-                    keep(head);
-                    wipe_text(head);
-                    std::string rest = trimmed(tail);
-                    wipe_text(tail);
-                    wipe_text(line);
-                    line = std::move(rest);
+                    ++set_aside_["duplicate"];
+                    wipe_text(paragraph);
+                    continue;
                 }
-                if (current.size() + line.size() + 1 > size)
+                if (paragraph.size() <= size)
                 {
-                    keep(current);
-                    wipe_text(current);
-                }
-                if (!line.empty())
-                {
+                    if (!current.empty() && current.size() + 1 + paragraph.size() > size)
+                        keep(current);
                     if (!current.empty())
                         current += '\n';
-                    current += line;
+                    current += paragraph;
+                    wipe_text(paragraph);
+                    continue;
                 }
+                // A paragraph longer than a passage: its sentences gathered up to the size of a passage.
+                keep(current);
+                std::vector<std::string> sentences = sentences_of(paragraph);
+                wipe_text(paragraph);
+                for (std::string& sentence : sentences)
+                {
+                    // A sentence longer than a passage, cut at its last space before the size.
+                    while (sentence.size() > size)
+                    {
+                        size_t cut = sentence.rfind(' ', size);
+                        if (cut == std::string::npos || cut < size / 2)
+                            cut = size;
+                        // A cut inside a character of UTF-8 moves back to its first byte.
+                        while (cut > 0 && (static_cast<unsigned char>(sentence[cut]) & 0xC0) == 0x80)
+                            --cut;
+                        if (cut == 0)
+                            cut = size;     // a sentence out of form, cut where it stands
+                        keep(current);
+                        std::string head = sentence.substr(0, cut), tail = sentence.substr(cut);
+                        keep(head);
+                        std::string rest = trimmed(tail);
+                        wipe_text(tail);
+                        wipe_text(sentence);
+                        sentence = std::move(rest);
+                    }
+                    if (!current.empty() && current.size() + 1 + sentence.size() > size)
+                        keep(current);
+                    if (!sentence.empty())
+                    {
+                        if (!current.empty())
+                            current += ' ';
+                        current += sentence;
+                    }
+                    wipe_text(sentence);
+                }
+                keep(current);
             }
             keep(current);
-            wipe_text(current);
-            wipe_text(line);
-            wipe_text(text);
         }
         std::shuffle(passages_.begin(), passages_.end(), random_);
         for (size_t k = 0; k < passages_.size(); ++k)
@@ -2266,6 +2662,18 @@ namespace training
         // A text of a foundation takes the length of its passage when its bound is shorter (D18).
         const long long text_tokens = std::max<long long>(answer_tokens, settings_.passage_chars / 2);
         const long long half_tokens = std::max<long long>(32, answer_tokens / 2);
+        /*
+            The room of an answer (0.9.0): the instructions ask for the length of its bound, and the teacher writes
+            within twice that many tokens, so that an answer a little longer than asked ends on its own rather than cut
+            at the bound, as one answer in two was with the teachers of the first trials; the answers of a session of
+            adapters keep within their bound (bounded_answers). A question a teacher writes takes 300 tokens at most,
+            its text 600 bytes (check_answer()).
+        */
+        const bool within_bound = settings_.bounded_answers;
+        const auto answer_room = [within_bound](long long tokens) {
+            return within_bound ? tokens : std::min<long long>(8192, 2 * tokens);
+        };
+        const long long question_room = 300;
         const std::string instructions = bounded(cygnus_instructions(), answer_tokens);
         const std::string half_instructions = bounded(cygnus_instructions(), half_tokens);
         const std::string plain_instructions = bounded("Write plain text only, without a title, a comment or a note "
@@ -2417,7 +2825,8 @@ namespace training
                         language_names[li] + tool_request_writer[2] + p.text : std::string(conversation_writer[0]) +
                         language_names[li] + conversation_writer[1] + p.text;
                     teacher_answer a;
-                    const bool asked = put(std::string(), request, 200, std::min(1.2, settings_.temperature + 0.2), a);
+                    const bool asked = put(std::string(), request, question_room,
+                        std::min(1.2, settings_.temperature + 0.2), a);
                     wipe_text(request);
                     if (!asked)
                         return;
@@ -2444,7 +2853,7 @@ namespace training
                 const std::string request = std::string(question_writer[0]) + topics[static_cast<size_t>(random_() %
                     topic_count)] + question_writer[1] + language_names[li] + question_writer[2];
                 teacher_answer a;
-                if (!put(std::string(), request, 160, std::min(1.2, settings_.temperature + 0.2), a))
+                if (!put(std::string(), request, question_room, std::min(1.2, settings_.temperature + 0.2), a))
                     return;
                 question = written_question(clean_answer(a.text));
                 const std::string why = check_answer(question, a.finish, language, forbidden_, true);
@@ -2484,7 +2893,15 @@ namespace training
                 if (text.empty())
                     return finish == "length" ? "truncated" : "reasoning";
                 std::string why = check_answer(text, finish, in_language, forbidden_);
-                if (why.empty() && source && copies_passage(text, *source))
+                /*
+                    An answer that copies its passage (0.9.0): a summary, a paraphrase, prose from notes or a
+                    continuation copies no run of thirteen words of it, and questions, an explanation, instructions or
+                    a conversation, which quote their passage, copy at most half of their words in such runs.
+                */
+                const bool quoting = task == "questions" || task == "explanation" || task == "instructions" ||
+                    task == "conversation";
+                if (why.empty() && source && (quoting ? copied_share(text, *source, 13) > 0.5 :
+                        copies_passage(text, *source)))
                     why = "copy";
                 if (why.empty() && source && grounded > 0 && grounding(text, *source) < grounded)
                     why = "grounding";
@@ -2506,7 +2923,7 @@ namespace training
                     of an answer, so that the conversation fits where one answer does.
                 */
                 teacher_answer a;
-                if (!put(half_instructions, question, half_tokens, settings_.temperature, a))
+                if (!put(half_instructions, question, answer_room(half_tokens), settings_.temperature, a))
                     return;
                 first_answer = clean_answer(a.text);
                 wipe_text(a.text);
@@ -2519,7 +2936,8 @@ namespace training
                 exchange = "Text:\n" + *source + "\n\nQuestion: " + second_question + "\n\nAnswer: " + first_answer;
                 std::string request = std::string(follow_up_writer[0]) + language_names[li] + follow_up_writer[1] +
                     exchange;
-                const bool asked = put(std::string(), request, 200, std::min(1.2, settings_.temperature + 0.2), a);
+                const bool asked = put(std::string(), request, question_room,
+                    std::min(1.2, settings_.temperature + 0.2), a);
                 wipe_text(request);
                 if (!asked)
                     return;
@@ -2536,7 +2954,8 @@ namespace training
                 }
                 request = exchange + "\n\nFollow-up question: " + second_question + "\n\nAnswer the follow-up question "
                     "in " + language_names[li] + ".";
-                const bool answered = put(half_instructions, request, half_tokens, settings_.temperature, a);
+                const bool answered = put(half_instructions, request, answer_room(half_tokens), settings_.temperature,
+                    a);
                 wipe_text(request);
                 if (!answered)
                     return;
@@ -2567,7 +2986,8 @@ namespace training
                         const size_t pivot = language_index(language == "en" ? "fr" : "en");
                         std::string request = std::string(translation_task[li][0]) + target_names[li][pivot] +
                             translation_task[li][1] + "\n\n" + *source;
-                        const bool asked = put(plain_instructions, request, text_tokens, settings_.temperature, a);
+                        const bool asked = put(plain_instructions, request, answer_room(text_tokens),
+                            settings_.temperature, a);
                         wipe_text(request);
                         if (!asked)
                             return;
@@ -2579,7 +2999,8 @@ namespace training
                         {
                             request = std::string(translation_task[pivot][0]) + target_names[pivot][li] +
                                 translation_task[pivot][1] + "\n\n" + pivoted;
-                            const bool back = put(plain_instructions, request, text_tokens, settings_.temperature, a);
+                            const bool back = put(plain_instructions, request, answer_room(text_tokens),
+                                settings_.temperature, a);
                             wipe_text(request);
                             if (!back)
                             {
@@ -2598,7 +3019,7 @@ namespace training
                     {
                         const std::string& asked_with = tool ? tool_instructions : plain ? plain_instructions :
                             instructions;
-                        const long long bound = tool ? 300 : plain ? text_tokens : answer_tokens;
+                        const long long bound = tool ? 300 : answer_room(plain ? text_tokens : answer_tokens);
                         if (!put(asked_with, question, bound, tool ? std::min(0.7, settings_.temperature) :
                                 settings_.temperature, a))
                             return;
@@ -2692,7 +3113,9 @@ namespace training
                     wipe_text(request);
                     if (!asked)
                         return;
-                    const std::vector<size_t> letters = judged(clean_answer(a.text), passed.size());
+                    // A reply cut at its bound ends on no verdict: the letters it last named are no choice (0.9.0).
+                    const std::vector<size_t> letters = a.finish == "length" ? std::vector<size_t>() :
+                        judged(clean_answer(a.text), passed.size(), two ? 2 : 1);
                     wipe_text(a.text);
                     if (letters.empty())
                     {

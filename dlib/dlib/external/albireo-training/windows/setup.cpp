@@ -81,9 +81,11 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -98,6 +100,7 @@
 #include "../common/payload.h"
 #include "../common/version.h"
 #include "../core/channel.h"
+#include "../core/journal.h"
 #include "../core/keys.h"
 #include "admin_only.h"
 #include "admin_token.h"
@@ -480,10 +483,16 @@ namespace
     }
 
     /*
+        The longest wait for the stop of the service, before its process is ended: the end of a distillation, which
+        waits a minute for its answers, then of the runners and of the worker, take more than a minute together.
+    */
+    const int service_stop_seconds = 180;
+
+    /*
         Stops the service and waits seconds at most for it, then ends its process, so that its files can be
         replaced, and waits ten seconds for the process to end; true when the service ran.
     */
-    bool stop_service(int seconds = 60)
+    bool stop_service(int seconds = service_stop_seconds)
     {
         opened_service o(SERVICE_STOP | SERVICE_QUERY_STATUS);
         if (!o.s.h) return false;
@@ -527,6 +536,14 @@ namespace
             }
         }
         return running;
+    }
+
+    // Whether the service runs, or starts or stops, now.
+    bool service_running()
+    {
+        opened_service o(SERVICE_QUERY_STATUS);
+        SERVICE_STATUS st = {};
+        return o.s.h && QueryServiceStatus(o.s.h, &st) && st.dwCurrentState != SERVICE_STOPPED;
     }
 
     /*
@@ -693,11 +710,11 @@ namespace
         return true;
     }
 
-    // The last lines of the log of the service, which tell why its start failed.
-    void say_service_log_tail()
+    // The last lines of the log of the service, which tell why its start failed; empty without a log.
+    std::string service_log_tail()
     {
         std::string text;
-        if (!read_file(join_path(data_dir(), "service.log"), text, 64u << 20) || text.empty()) return;
+        if (!read_file(join_path(data_dir(), "service.log"), text, 64u << 20) || text.empty()) return std::string();
         size_t from = text.size();
         for (int lines = 0; lines < 6 && from > 0; ++lines)
         {
@@ -705,15 +722,22 @@ namespace
             from = at == std::string::npos ? 0 : at + 1;
             if (at == std::string::npos) break;
         }
-        say("the end of the log of the service:\n" + text.substr(from), true);
+        return text.substr(from);
+    }
+
+    void say_service_log_tail()
+    {
+        const std::string tail = service_log_tail();
+        if (!tail.empty()) say("the end of the log of the service:\n" + tail, true);
     }
 
     /*
-        Starts the service of the programs just placed and waits until it answers, two minutes at most, the wait
-        cut in seconds that the wizard shows. A service an administrator disabled stays stopped and counts as
-        started. A service that a user started meanwhile runs the previous programs: it stops first.
+        Starts the service of the programs just placed and waits until it answers, two minutes at most, or seconds
+        (a service that brings the journal of the state to its version as it opens it), the wait cut in seconds that
+        the wizard shows. A service an administrator disabled stays stopped and counts as started. A service that a
+        user started meanwhile runs the previous programs: it stops first.
     */
-    bool start_new_service(std::string& error)
+    bool start_new_service(std::string& error, int seconds = 120)
     {
         if (service_disabled())
         {
@@ -722,7 +746,7 @@ namespace
         }
         // A process ended at the end of the wait would count as a failure, which the manager restarts.
         suspend_recovery();
-        stop_service(60);
+        stop_service();
         restore_recovery();
         DWORD why = ERROR_SUCCESS;
         if (!start_service(&why))
@@ -731,21 +755,42 @@ namespace
             say_service_log_tail();
             return false;
         }
-        for (int second = 0; second < 120; ++second)
+        for (int second = 0; second < seconds; ++second)
         {
-            step(760 + second, tr("step_wait"));
+            step(760 + std::min(second, 119), tr("step_wait"));
             if (service_answers(1)) return true;
         }
+        // A service that answers late would run roles that a way back discards: it stops before anything is said,
+        // its log read first, which tells why it did not answer.
+        const std::string tail = service_log_tail();
+        suspend_recovery();
+        stop_service();
+        restore_recovery();
         error = "the service does not answer";
-        say_service_log_tail();
+        if (!tail.empty()) say("the end of the log of the service:\n" + tail, true);
         return false;
+    }
+
+    /*
+        A service that holds its roles for a plan that went since, started while no installer could be seen (another
+        account holding the name of the mutex of the installations): it starts again, without the plan.
+    */
+    void restart_if_held()
+    {
+        json request = json::object(), reply;
+        request["type"] = "status";
+        if (!ask_service(request, reply) || reply["update_interrupted"].as_string().empty()) return;
+        suspend_recovery();
+        stop_service();
+        restore_recovery();
+        start_service();
     }
 
     // Stops and deletes the service, no restart of the manager coming between; true when no service is left.
     bool remove_service()
     {
         suspend_recovery();
-        stop_service(60);
+        stop_service();
         opened_service o(DELETE, SC_MANAGER_ALL_ACCESS);
         return !o.s.h || DeleteService(o.s.h) || GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE;
     }
@@ -2052,7 +2097,8 @@ namespace
         the folder of the programs. Without that copy no entry is written: an entry whose uninstaller is
         missing cannot be removed from that list by the user.
     */
-    void register_uninstall(const std::string& dir, unsigned long long bytes)
+    void register_uninstall(const std::string& dir, unsigned long long bytes,
+        const std::string& version = ALBIREO_TRAINING_VERSION)
     {
         const std::string uninstaller = join_path(dir, "albireo-training-setup.exe");
         if (!file_exists(uninstaller)) return;
@@ -2070,7 +2116,7 @@ namespace
         };
         const std::wstring quoted = L"\"" + widen(uninstaller) + L"\"";
         text(L"DisplayName", L"Albireo-Training");
-        text(L"DisplayVersion", widen(ALBIREO_TRAINING_VERSION));
+        text(L"DisplayVersion", widen(version));
         text(L"DisplayIcon", widen(join_path(dir, "albireo-training.exe")) + L",0");
         text(L"InstallLocation", widen(dir));
         text(L"UninstallString", quoted + L" /uninstall");
@@ -2087,8 +2133,12 @@ namespace
         number(L"EstimatedSize", static_cast<DWORD>(bytes / 1024));
         number(L"NoModify", 1);
         number(L"NoRepair", 1);
-        number(L"VersionMajor", ALBIREO_TRAINING_VERSION_MAJOR);
-        number(L"VersionMinor", ALBIREO_TRAINING_VERSION_MINOR);
+        unsigned major = 0, minor = 0;
+        if (std::sscanf(version.c_str(), "%u.%u", &major, &minor) == 2)
+        {
+            number(L"VersionMajor", major);
+            number(L"VersionMinor", minor);
+        }
         RegCloseKey(key);
     }
 
@@ -2190,6 +2240,546 @@ namespace
         if (!stripped)
             tell("the uninstaller keeps the programs it carries: it takes the room of an installer in the "
                 "folder of the programs");
+        // On the disk before its rename, as every file the copy places (write_file_atomic()).
+        const HANDLE h = CreateFileW(beside.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        const bool flushed = h != INVALID_HANDLE_VALUE && FlushFileBuffers(h);
+        const DWORD why = flushed ? ERROR_SUCCESS : GetLastError();
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (!flushed)
+        {
+            error = "cannot write the uninstaller to the disk (error " + std::to_string(why) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    /*
+        The version of the journal of the state, read in the header of its file (the user version of SQLite, four
+        bytes at byte 60, big-endian): the installer opens no database. -1 when the file cannot be read.
+    */
+    int journal_version_of(const std::string& path)
+    {
+        const HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        unsigned char head[100] = {};
+        DWORD n = 0;
+        const bool read = ReadFile(h, head, sizeof(head), &n, nullptr) && n == sizeof(head);
+        CloseHandle(h);
+        if (!read || std::memcmp(head, "SQLite format 3", 16) != 0) return -1;
+        return static_cast<int>(static_cast<unsigned>(head[60]) << 24 | static_cast<unsigned>(head[61]) << 16 |
+            static_cast<unsigned>(head[62]) << 8 | static_cast<unsigned>(head[63]));
+    }
+
+    /*
+        The report of the migration that brought the journal of the state from the version before to the one it
+        carries now, which a migration writes before it replaces the journal (migrate_journal()): its program may end
+        before its last line, stopped at the end of its wait, the journal replaced. Only the folders that the migration
+        made count, those named in earlier being there before it. Null when the version before is unknown, when the
+        journal still carries it, or when no report says the versions.
+    */
+    json migration_that_replaced(const std::string& journal_path, int before, const std::set<std::string>& earlier)
+    {
+        const int now_version = journal_version_of(journal_path);
+        if (before < 0 || now_version < 0 || now_version == before) return json();
+        // A journal written before the versions carries version 0, which a migration reads as version 1.
+        const long long from = before == 0 ? 1 : before;
+        const std::string root = join_path(parent_path(journal_path), "migration");
+        std::vector<std::string> names = list_dir(root);
+        // The names of the folders sort as their times: the latest first, among those this migration made.
+        std::sort(names.rbegin(), names.rend());
+        for (const std::string& name : names)
+        {
+            std::string text;
+            if (earlier.count(name) || !read_file(join_path(join_path(root, name), "report.json"), text, 1 << 20))
+                continue;
+            const json r = json::parse_or_null(text);
+            if (r.is_object() && r["to"].as_int(-1) == now_version && r["from"].as_int(-1) == from) return r;
+        }
+        return json();
+    }
+
+    /*
+        Puts the copy of a journal back in its place in one rename, once whole on the disk: a stop at any moment leaves
+        the journal as it was or the copy whole in its place, never a file cut short. The temporary name is one that
+        the service sweeps when it starts. The logs of the journal go first, which SQLite would read with the copy.
+    */
+    bool put_journal_back(const std::string& copy, const std::string& journal)
+    {
+        const std::string temp = journal + ".tmp-" + to_hex(random_bytes(4));
+        bool whole = copy_file(copy, temp);
+        if (whole)
+        {
+            // Written now, so that a service started meanwhile sweeps no copy under way (windows/leftovers.h).
+            const HANDLE h = CreateFileW(widen(temp).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            FILETIME now = {};
+            GetSystemTimeAsFileTime(&now);
+            whole = h != INVALID_HANDLE_VALUE && SetFileTime(h, nullptr, nullptr, &now) && FlushFileBuffers(h);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        // A log of the journal that cannot go would be read with the copy: nothing is put back then.
+        if (whole)
+        {
+            remove_file(journal + "-wal");
+            remove_file(journal + "-shm");
+            whole = !file_exists(journal + "-wal") && !file_exists(journal + "-shm") &&
+                MoveFileExW(widen(temp).c_str(), widen(journal).c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        }
+        if (!whole)
+        {
+            remove_file(temp);
+            return false;
+        }
+        // The name reaches the disk with the record of the file, written through the log of the volume.
+        const HANDLE h = CreateFileW(widen(journal).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            FlushFileBuffers(h);
+            CloseHandle(h);
+        }
+        return true;
+    }
+
+    /*
+        Puts back the file that an update set aside as <target>.old: a new file that a program still runs from goes
+        aside first, removed at the next start of Windows. Says which file could not be put back.
+    */
+    bool put_back(const std::string& t)
+    {
+        const DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        if (MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), flags)) return true;
+        const std::string held = t + ".failed-" + to_hex(random_bytes(4));
+        const bool aside = MoveFileExW(widen(t).c_str(), widen(held).c_str(), 0) != 0;
+        if (aside && MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), flags))
+        {
+            MoveFileExW(widen(held).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            return true;
+        }
+        if (aside) MoveFileExW(widen(held).c_str(), widen(t).c_str(), 0);
+        say("cannot put back " + t, true);
+        return false;
+    }
+
+    /*
+        Removes the files of the previous version that the files of the new one do not carry (the lists of
+        training-files.json), then the folders they leave empty.
+    */
+    void remove_uncarried(const std::string& dir, const std::string& previous_manifest, const json& files)
+    {
+        const json previous = json::parse_or_null(previous_manifest);
+        for (const json& old : previous["files"].elements())
+        {
+            const std::string name = old["name"].as_string();
+            bool carried = false;
+            for (const json& f : files.elements())
+                carried = carried || _stricmp(f["name"].as_string().c_str(), name.c_str()) == 0;
+            if (carried || !payload_name(name)) continue;
+            const std::string path = join_path(dir, payload_windows_path(name));
+            if (remove_file(path) || !file_exists(path)) remove_emptied_folders(dir, name);
+            else remove_or_defer(path);
+        }
+    }
+
+    /*
+        The plan of an update in place (update-plan.json in the data folder, which SYSTEM and the administrators alone
+        write), on the disk before each step it names starts, so that an update that a stop of Windows or a power loss
+        cuts is settled by the next installer, whatever it installs or removes (settle_interrupted_update()), and that
+        the service never runs the programs of two versions (host/service.cpp):
+          - "version", "previous" and "dir": the versions and the folder of the programs;
+          - "step": "stop" while the service stops, "copy" while the programs are replaced, "migrate" once they all
+            are, "start" once the journal of the state came to the new version, "done" once the new service answered,
+            while what the previous version left goes, and "restore" while the previous version comes back after a
+            failure, with "journal_backup", the copy of the former journal, once the migration made one, and
+            "journal_before" and "migrations_before", the version of the journal and the folders of the migrations
+            before it, and "journal_target", the version of the journal that the new programs write;
+          - "targets": the files the copy replaces or adds, in the order of the copy, the uninstaller first and the
+            service last, and "existing", those of them in place before it, each one the copy replaces set aside as
+            <file>.old until the update holds;
+          - "folders": the folders the copy may make, the parents first;
+          - "manifest": the list of the files of the previous version (training-files.json), or null;
+          - "running": whether the service ran.
+    */
+    std::string update_plan_path() { return join_path(data_dir(), "update-plan.json"); }
+
+    bool write_update_plan(const json& plan)
+    {
+        return folder_admin_only(data_dir()) && write_file_restricted(update_plan_path(), plan.dump());
+    }
+
+    // The plan goes once the update holds or the previous version came back; a plan that comes back after a power
+    // loss settles again what is settled already. True when no plan is left.
+    bool remove_update_plan() { return remove_file(update_plan_path()) || !file_exists(update_plan_path()); }
+
+    // Whether path names a file or a folder below dir by plain names, without ".", "..", a stream or another separator.
+    bool plain_path_under(const std::string& path, const std::string& dir)
+    {
+        const std::wstring w = widen(path), d = widen(dir);
+        if (w.size() <= d.size() + 1 || !same_text(w.substr(0, d.size()), d) || w[d.size()] != L'\\' ||
+                w.find_first_of(L"/:", d.size()) != std::wstring::npos)
+            return false;
+        for (size_t at = d.size() + 1; at <= w.size();)
+        {
+            const size_t end = std::min(w.find(L'\\', at), w.size());
+            const std::wstring part = w.substr(at, end - at);
+            if (part.empty() || part == L"." || part == L"..") return false;
+            at = end + 1;
+        }
+        return true;
+    }
+
+    // Whether backup is the former journal that a migration kept, in a folder of a migration beside the journal,
+    // named as migrate_journal() names it.
+    bool migration_backup(const std::string& backup, const std::string& journal_path)
+    {
+        const std::string stamp = file_name(parent_path(backup));
+        return parent_path(parent_path(backup)) == join_path(parent_path(journal_path), "migration") &&
+            !stamp.empty() && stamp.find_first_not_of("0123456789abcdef-") == std::string::npos &&
+            file_name(backup).compare(0, 13, "training.db.v") == 0;
+    }
+
+    // A folder without a separator at its end, as join_path() writes the paths under it (D:\Albireo for D:\Albireo\).
+    std::string without_end_separator(std::string dir)
+    {
+        while (dir.size() > 3 && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
+        return dir;
+    }
+
+    /*
+        Removes what a copy cut before its end left beside the files of the programs: <file>.new, and the
+        <file>.new.tmp-<8 hexadecimal digits> that write_file_atomic() left when the cut came within it. The caller
+        holds the lock of the installations, so that no copy writes them meanwhile.
+    */
+    void remove_unplaced(const std::vector<std::string>& targets)
+    {
+        std::map<std::wstring, std::vector<std::wstring>> by_folder;
+        for (const std::string& t : targets)
+        {
+            remove_or_defer(t + ".new");
+            by_folder[widen(parent_path(t))].push_back(widen(file_name(t)));
+        }
+        const std::wstring suffix = L".new.tmp-";
+        for (const auto& folder : by_folder)
+            for (const std::string& entry : list_dir(narrow(folder.first)))
+            {
+                const std::wstring name = widen(entry);
+                if (name.size() <= suffix.size() + 8) continue;
+                const size_t at = name.size() - suffix.size() - 8;
+                if (!same_text(name.substr(at, suffix.size()), suffix) ||
+                        name.find_first_not_of(L"0123456789abcdef", at + suffix.size()) != std::wstring::npos)
+                    continue;
+                const std::wstring base = name.substr(0, at);
+                for (const std::wstring& f : folder.second)
+                    if (same_text(base, f))
+                    {
+                        remove_or_defer(join_path(narrow(folder.first), entry));
+                        break;
+                    }
+            }
+    }
+
+    /*
+        Whether the installer may settle a plan in the folder of the programs, elevated: SYSTEM and the administrators
+        alone change the folder, and no folder on the way to a file or a folder of the plan is a link, which would
+        lead a removal or a rename elsewhere.
+    */
+    bool settling_folder_sound(const std::string& dir, const json& plan)
+    {
+        if (!folder_admin_only(dir)) return false;
+        for (const char* list : {"targets", "existing", "folders"})
+            for (const json& t : plan[list].elements())
+            {
+                const std::string path = t.as_string();
+                for (size_t at = path.find('\\', dir.size() + 1); at != std::string::npos;
+                        at = path.find('\\', at + 1))
+                    if (is_link(path.substr(0, at))) return false;
+                if (dir_exists(path) && is_link(path)) return false;
+            }
+        return true;
+    }
+
+    /*
+        What ends an update whose new service answered: the files the previous version carried and this one does not,
+        and the files the copy set aside, go; the version and the entry of the uninstallation are those of the new
+        version. The step "done" is on the disk before, so that a cut in the middle ends it the same way.
+    */
+    void finish_update(const std::string& dir, const json& plan)
+    {
+        for (const json& t : plan["targets"].elements())
+            remove_or_defer(t.as_string() + ".old");
+        std::string current;
+        const json manifest = read_file(join_path(dir, "training-files.json"), current, 16 << 20) ?
+            json::parse_or_null(current) : json();
+        if (plan["manifest"].is_string() && manifest["files"].is_array())
+            remove_uncarried(dir, plan["manifest"].as_string(), manifest["files"]);
+        const std::string version = plan["version"].as_string();
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Albireo-Training", 0, nullptr, 0,
+                KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, nullptr) == ERROR_SUCCESS)
+        {
+            const std::wstring v = widen(version);
+            RegSetValueExW(key, L"Version", 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()),
+                static_cast<DWORD>((v.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(key);
+        }
+        unsigned long long bytes = 0;
+        for (const json& f : manifest["files"].elements())
+            bytes += static_cast<unsigned long long>(f["size"].as_int(0));
+        register_uninstall(dir, bytes, version);
+    }
+
+    /*
+        Settles an update in place that a stop of Windows or a power loss cut, before this installer does anything
+        else. Cut before its programs were all replaced, or while the previous version came back ("stop", "copy",
+        "restore"), the previous version comes back, as install() brings it back, with the journal of the state when
+        the plan names its copy. Cut once they were all replaced ("migrate", "start"), the new service starts, as the
+        update would have started it, ten minutes at most while the journal waits for its migration, and its programs
+        stay once it answers with its journal at the version they write; a service that does not brings the previous
+        version back, with the journal the migration kept (0.9.0), the new programs staying when that copy is gone,
+        which a new installation of their version repairs. Cut while the new version was kept ("done"), the update
+        ends. Each decision is written before its first change ("done", "restore"), so that a cut of it is settled the
+        same way again; the plan goes before the service of the previous version starts, which would hold its roles
+        while it is there. Nothing is settled in a folder of the programs that other accounts could change. False when
+        a file could not be put back or the plan cannot go: the plan stays for the next installer, after a restart of
+        Windows frees the files held.
+    */
+    bool settle_interrupted_update()
+    {
+        if (!file_exists(update_plan_path())) return true;
+        // A plan in a data folder that other accounts could change is no plan of an installer.
+        std::string text;
+        json plan = folder_admin_only(data_dir()) && read_file(update_plan_path(), text, 16 << 20) ?
+            json::parse_or_null(text) : json();
+        const json& p = plan;
+        const std::string step_name = p["step"].as_string(), dir = without_end_separator(p["dir"].as_string());
+        const std::string version = p["version"].as_string(), previous = p["previous"].as_string();
+        std::string backup = p["journal_backup"].as_string();
+        const std::string journal_path = join_path(join_path(data_dir(), "state"), "training.db");
+        // A plan out of its form, or one of another folder than the installation in place, settles nothing.
+        bool valid = p.is_object() && !dir.empty() && p["targets"].is_array() &&
+            same_text(full_folder(dir), full_folder(folder_in_place())) &&
+            (backup.empty() || migration_backup(backup, journal_path));
+        for (const char* list : {"targets", "existing", "folders"})
+            for (const json& t : p[list].elements())
+                valid = valid && plain_path_under(t.as_string(), dir);
+        if (!valid)
+        {
+            say("the plan of an interrupted update cannot be followed: " + update_plan_path() + " is removed", true);
+            remove_update_plan();
+            return true;
+        }
+        // A folder of the programs that went since holds nothing to settle: the journal stays as it is.
+        if (!dir_exists(dir))
+        {
+            say("the update to version " + version + " was interrupted, and the folder of the programs " + dir +
+                " is gone: its plan is removed" + (backup.empty() ? std::string() : ", the journal of version " +
+                previous + " staying in " + backup), true);
+            remove_update_plan();
+            return true;
+        }
+        if (!settling_folder_sound(dir, p))
+        {
+            say("the update to version " + version + " was interrupted, and the folder of the programs " + dir +
+                " can be changed by other accounts than the administrators, or leads elsewhere through a link: "
+                "nothing is settled there; restore its permissions, then run the installation again (the plan of the "
+                "update stays in " + update_plan_path() + ")", true);
+            return false;
+        }
+        const bool start_again = p["running"].as_bool(true);
+        std::vector<std::string> targets;
+        for (const json& t : p["targets"].elements())
+            targets.push_back(t.as_string());
+        // The copy of the journal that a migration cut short kept, which its report names (migration_that_replaced()).
+        const auto look_for_backup = [&]() {
+            if (!backup.empty() || !p["journal_before"].is_number()) return;
+            std::set<std::string> earlier;
+            for (const json& e : p["migrations_before"].elements())
+                earlier.insert(e.as_string());
+            const json replaced = migration_that_replaced(journal_path,
+                static_cast<int>(p["journal_before"].as_int()), earlier);
+            if (replaced.is_object() && migration_backup(replaced["backup"].as_string(), journal_path))
+                backup = replaced["backup"].as_string();
+        };
+        if (step_name == "done")
+        {
+            say("the update to version " + version + " was interrupted once its service answered: it ends");
+            finish_update(dir, p);
+            if (!remove_update_plan())
+            {
+                say("the plan of the update cannot be removed from " + data_dir() + ": restart Windows, then run the "
+                    "installation again", true);
+                return false;
+            }
+            return true;
+        }
+        if (step_name == "migrate" || step_name == "start")
+        {
+            if (step_name == "migrate") look_for_backup();
+            /*
+                A journal still under the version the new programs write is brought to it by the service as it opens
+                it, which may take long; a service that answers with its journal under that version did not bring it
+                there (a plan that names neither version checks nothing).
+            */
+            const int target = static_cast<int>(p["journal_target"].as_int(0));
+            const int journal_now = journal_version_of(journal_path);
+            // A plan that names no target version holds that the migration is due while the journal keeps the
+            // version it had before it.
+            const bool due_before = target == 0 && step_name == "migrate" && backup.empty() &&
+                p["journal_before"].is_number() && journal_now == static_cast<int>(p["journal_before"].as_int()) &&
+                journal_now < journal_version;
+            const bool migrating = (target > 0 && journal_now < target) || due_before;
+            say("the update to version " + version + " was interrupted once its programs were in place: its service "
+                "starts, and version " + previous + " comes back if it does not answer");
+            std::string error;
+            bool answered = register_service(dir, true, error) && start_new_service(error, migrating ? 600 : 120);
+            const int journal_then = journal_version_of(journal_path);
+            if (answered && !service_disabled() && ((target > 0 && journal_then < target) ||
+                    (due_before && journal_then == journal_now)))
+            {
+                // Its log tells why, read before it stops.
+                const std::string tail = service_log_tail();
+                suspend_recovery();
+                stop_service();
+                restore_recovery();
+                answered = false;
+                error = "the journal of the state did not come to the version of its programs";
+                if (!tail.empty()) say("the end of the log of the service:\n" + tail, true);
+            }
+            if (answered)
+            {
+                plan["step"] = "done";
+                if (!write_update_plan(plan))
+                {
+                    // The new service runs no roles while the plan can still bring the former journal back.
+                    suspend_recovery();
+                    stop_service();
+                    restore_recovery();
+                    say("the plan of the update cannot be written in " + data_dir() + ": restart Windows, then run the "
+                        "installation again", true);
+                    return false;
+                }
+                finish_update(dir, p);
+                // A service that did not run before the update stops again once it answered.
+                if (!start_again) stop_service();
+                if (!remove_update_plan())
+                {
+                    say("the plan of the update cannot be removed from " + data_dir() + ": restart Windows, then run "
+                        "the installation again", true);
+                    return false;
+                }
+                if (start_again) restart_if_held();
+                return true;
+            }
+            say("the service of version " + version + " does not answer (" + error + "): version " + previous +
+                " comes back", true);
+        }
+        else
+        {
+            say("the update to version " + version + " was interrupted before its programs were all in place: "
+                "version " + previous + " comes back first");
+        }
+        // Nothing of the component runs while its programs change.
+        suspend_recovery();
+        stop_service();
+        for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
+            end_processes(dir, program);
+        // A migration that the stopped service made as it opened the journal names its copy now.
+        look_for_backup();
+        /*
+            Once the programs were all in place, the way back needs the copy of the former journal that the plan
+            names: gone, the journal of the new version stays with its programs, and the update ends, its service
+            stopped, which a new installation of that version repairs; a plan left in place would hold every later
+            command.
+        */
+        if ((step_name == "migrate" || step_name == "start") && !backup.empty() && !file_exists(backup))
+        {
+            restore_recovery();
+            plan["step"] = "done";
+            if (!write_update_plan(plan))
+            {
+                say("the plan of the update cannot be written in " + data_dir() + ": restart Windows, then run the "
+                    "installation again", true);
+                return false;
+            }
+            finish_update(dir, p);
+            say("the copy of the journal of version " + previous + " that the way back needs is gone (" + backup +
+                "): the programs of version " + version + " stay, and their service, which did not answer, is "
+                "repaired by a new installation of that version", true);
+            if (!remove_update_plan())
+            {
+                say("the plan of the update cannot be removed from " + data_dir() + ": restart Windows, then run the "
+                    "installation again", true);
+                return false;
+            }
+            return true;
+        }
+        // The way back is written before it starts, with the copy of the journal it puts back.
+        if (step_name != "restore" || backup != p["journal_backup"].as_string())
+        {
+            plan["step"] = "restore";
+            if (!backup.empty()) plan["journal_backup"] = backup;
+            if (!write_update_plan(plan))
+            {
+                restore_recovery();
+                say("the plan of the update cannot be written in " + data_dir() + ": restart Windows, then run the "
+                    "installation again", true);
+                return false;
+            }
+        }
+        std::set<std::string> existing;
+        for (const json& e : p["existing"].elements())
+            existing.insert(e.as_string());
+        remove_unplaced(targets);
+        bool all = true;
+        // The service, placed last, comes back first: a cut of the way back leaves the service of the previous version.
+        for (size_t k = targets.size(); k > 0; --k)
+        {
+            const std::string& target = targets[k - 1];
+            if (file_exists(target + ".old"))
+                all = put_back(target) && all;
+            else if (!existing.count(target) && file_exists(target))
+                all = remove_or_defer(target) && all;
+        }
+        const json& folders = p["folders"];
+        for (size_t k = folders.size(); k > 0; --k)
+            RemoveDirectoryW(widen(folders[k - 1].as_string()).c_str());
+        const std::string manifest_path = join_path(dir, "training-files.json");
+        if (p["manifest"].is_string()) write_file_atomic(manifest_path, p["manifest"].as_string());
+        else remove_file(manifest_path);
+        /*
+            The journal of the previous version, which the migration kept, comes back with it; the plan forgets the
+            copy, and the copy goes, before any service starts, so that no later settling puts it back over a journal
+            that the previous version wrote since.
+        */
+        if (!backup.empty() && file_exists(backup))
+        {
+            if (put_journal_back(backup, journal_path))
+            {
+                plan.erase("journal_backup");
+                write_update_plan(plan);
+                remove_or_defer(backup);
+                remove_or_defer(join_path(parent_path(backup), "export.json"));
+            }
+            else
+            {
+                say("the journal of the previous version cannot come back: copy " + backup + " to " + journal_path,
+                    true);
+                all = false;
+            }
+        }
+        else if (backup.empty())
+            remove_unfinished_migrations(parent_path(journal_path));
+        restore_recovery();
+        if (!all || !remove_update_plan())
+        {
+            say("the previous version could not come back whole: restart Windows, then run the installation again",
+                true);
+            return false;
+        }
+        if (start_again && !service_disabled()) start_service();
         return true;
     }
 
@@ -2229,6 +2819,9 @@ namespace
         win::setup_lock lock;
         if (!wait_other_setups(lock))
             return 1;
+        // An update that a stop of Windows or a power loss cut is settled first: the version in place depends on it.
+        if (!settle_interrupted_update())
+            return 1;
         // A newer version in place is left as it is, the wizard and the silent installation alike.
         const std::string in_place = version_in_place();
         if (!in_place.empty() && compare_versions(in_place, ALBIREO_TRAINING_VERSION) > 0)
@@ -2237,8 +2830,8 @@ namespace
             return 0;
         }
         // An update keeps the folder of the installation in place, whatever the options carry.
-        const std::string dir = !in_place.empty() ? folder_in_place()
-            : chosen.program_dir.empty() ? install_dir() : chosen.program_dir;
+        const std::string dir = without_end_separator(!in_place.empty() ? folder_in_place()
+            : chosen.program_dir.empty() ? install_dir() : chosen.program_dir);
         /*
             The folders are weighed before anything stops or changes: the programs of a new installation, and a
             workspace the options name, which an update checks only when it changes it, the folders in place having
@@ -2363,43 +2956,160 @@ namespace
         const std::string manifest_path = join_path(dir, "training-files.json");
         std::string previous_manifest;
         const bool had_manifest = read_file(manifest_path, previous_manifest, 16 << 20);
+        /*
+            The members of the payload in the order of their copy, the service last: while the copy runs, the service
+            in place is the previous one, which keeps the installer of an update it staged, since it is newer, so that
+            the menu of the icon still offers it, and which holds its roles before the programs of two versions from
+            0.9.0 on (host/service.cpp), the service of 0.8.0 knowing no plan; an update that a power loss cuts is
+            settled by the installer that runs next.
+        */
+        std::string unreadable;
+        const dlib::zip_archive_reader* archive = payload_reader(unreadable);
+        std::vector<std::string> members;
+        if (archive)
+        {
+            for (int last = 0; last < 2; ++last)
+                for (const auto& e : archive->entries())
+                    if ((e.name == "albireo-training-service.exe") == (last == 1)) members.push_back(e.name);
+        }
+        if (!archive)
+        {
+            say("installation: " + unreadable, true);
+            progress.end();
+            remove_new_folders();
+            return 1;
+        }
+        // The uninstaller: this installer without its payload, unless this copy runs from that folder already.
+        const std::string uninstaller = join_path(dir, "albireo-training-setup.exe");
+        const bool write_own_uninstaller = _wcsicmp(widen(executable_path()).c_str(), widen(uninstaller).c_str()) != 0;
+        /*
+            The plan of an update in place, on the disk before the service stops (update-plan.json): the files the copy
+            replaces or adds, those in place before it, and the folders it may make. A file that an earlier update set
+            aside and that a program held until now goes first: each <file>.old the copy finds is then one it made.
+        */
+        json plan;
+        // The files the copy writes, in its order: the uninstaller first, the service last.
+        std::vector<std::string> copy_targets;
+        if (write_own_uninstaller) copy_targets.push_back(uninstaller);
+        for (const std::string& name : members)
+            if (name.empty() || name[name.size() - 1] != '/')
+                copy_targets.push_back(join_path(dir, payload_windows_path(name)));
+        if (!in_place.empty())
+        {
+            json targets = json::array(), existing = json::array(), folders = json::array();
+            std::set<std::string> seen;
+            const auto add = [&](const std::string& target) {
+                targets.push_back(target);
+                if (file_exists(target)) existing.push_back(target);
+            };
+            if (write_own_uninstaller) add(uninstaller);
+            for (const std::string& name : members)
+            {
+                const bool folder = !name.empty() && name[name.size() - 1] == '/';
+                const std::string file = folder ? name.substr(0, name.size() - 1) : name;
+                for (size_t at = file.find('/'); at != std::string::npos; at = file.find('/', at + 1))
+                {
+                    const std::string f = join_path(dir, payload_windows_path(file.substr(0, at)));
+                    if (seen.insert(f).second && !dir_exists(f)) folders.push_back(f);
+                }
+                if (folder)
+                {
+                    const std::string f = join_path(dir, payload_windows_path(file));
+                    if (seen.insert(f).second && !dir_exists(f)) folders.push_back(f);
+                    continue;
+                }
+                add(join_path(dir, payload_windows_path(name)));
+            }
+            // What a copy cut before its end left goes first (the lock of the installations is held).
+            remove_unplaced(copy_targets);
+            for (const json& t : targets.elements())
+            {
+                const std::string old = t.as_string() + ".old";
+                if (file_exists(old) && (!remove_or_defer(old) || file_exists(old)))
+                {
+                    say("installation: " + old + ", which an earlier update set aside, is still held: restart "
+                        "Windows, then run the installation again", true);
+                    progress.end();
+                    remove_new_folders();
+                    return 1;
+                }
+            }
+            plan["version"] = ALBIREO_TRAINING_VERSION;
+            plan["previous"] = in_place;
+            plan["dir"] = dir;
+            plan["step"] = "stop";
+            plan["targets"] = targets;
+            plan["existing"] = existing;
+            plan["folders"] = folders;
+            plan["manifest"] = had_manifest ? json(previous_manifest) : json();
+            plan["running"] = service_running();
+            if (!write_update_plan(plan))
+            {
+                say("installation: the plan of the update cannot be written in " + data_dir(), true);
+                progress.end();
+                remove_new_folders();
+                return 1;
+            }
+        }
         step(60, tr("step_stop"));
         // No restart of the service manager comes in the middle of the copy; the registration sets them again.
         suspend_recovery();
-        const bool was_running = stop_service(60);
+        const bool was_running = stop_service();
         // The worker and the collector end with the service: one that outlived it goes now. The icons and the
         // windows of the sessions run on: each file they hold is written beside the one it replaces, and the window
         // of a program an update replaced gives its place to the new one once the service of that version answers.
         for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
             end_processes(dir, program);
+        /*
+            The plan steps forward on the disk before what its step names starts. The copy and the migration wait for
+            their step: written over a plan left at the step before, they would be settled the wrong way.
+        */
+        const auto plan_step = [&](const char* name) {
+            if (!plan.is_object()) return true;
+            plan["step"] = name;
+            if (write_update_plan(plan)) return true;
+            say("the plan of the update cannot be written in " + data_dir(), true);
+            return false;
+        };
+        /*
+            A way back whose step the plan cannot take is left to the next installer, which settles the plan at the step
+            it names (settle_interrupted_update()): undone without it, a cut of the way back would be settled as the
+            step before it says.
+        */
+        const auto left_to_next_installer = [&]() {
+            say("nothing is undone now: restart Windows, then run the installation again, which settles the update",
+                true);
+            progress.end();
+            restore_recovery();
+            return 1;
+        };
+        if (plan.is_object()) plan["running"] = was_running;
+        if (!plan_step("copy"))
+        {
+            progress.end();
+            remove_new_folders();
+            restore_recovery();
+            remove_update_plan();
+            if (was_running) start_service();
+            return 1;
+        }
         std::vector<std::string> written, kept, made;
         json files = json::array();
         /*
             Puts back the files set aside, removes the new ones and the folders the copy made, and the list of the
             files with them; says which could not be put back. A new file that a program still runs from goes aside
-            first, removed at the next start of Windows.
+            first, removed at the next start of Windows. The service, placed last, comes back first: a cut of the way
+            back leaves the service of the previous version, which holds its roles before the programs of two
+            versions until an installer settles the plan.
         */
         const auto restore = [&]() {
             bool all = true;
-            for (const auto& t : kept)
-            {
-                if (MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), MOVEFILE_REPLACE_EXISTING))
-                    continue;
-                const std::string held = t + ".failed-" + to_hex(random_bytes(4));
-                const bool aside = MoveFileExW(widen(t).c_str(), widen(held).c_str(), 0) != 0;
-                if (aside && MoveFileExW(widen(t + ".old").c_str(), widen(t).c_str(), MOVEFILE_REPLACE_EXISTING))
-                {
-                    MoveFileExW(widen(held).c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-                    continue;
-                }
-                if (aside)
-                    MoveFileExW(widen(held).c_str(), widen(t).c_str(), 0);
-                say("cannot put back " + t, true);
-                all = false;
-            }
-            for (const auto& t : written)
-                if (std::find(kept.begin(), kept.end(), t) == kept.end())
-                    remove_or_defer(t);
+            for (auto t = kept.rbegin(); t != kept.rend(); ++t)
+                all = put_back(*t) && all;
+            for (auto t = written.rbegin(); t != written.rend(); ++t)
+                if (std::find(kept.begin(), kept.end(), *t) == kept.end())
+                    remove_or_defer(*t);
+            remove_unplaced(copy_targets);
             for (auto f = made.rbegin(); f != made.rend(); ++f)
                 RemoveDirectoryW(widen(*f).c_str());
             if (had_manifest) write_file_atomic(manifest_path, previous_manifest);
@@ -2412,41 +3122,51 @@ namespace
             {
                 // A file an earlier update set aside, which a program of another session may still hold.
                 remove_or_defer(target + ".old");
-                if (!MoveFileExW(widen(target).c_str(), widen(target + ".old").c_str(), MOVEFILE_REPLACE_EXISTING))
+                if (!MoveFileExW(widen(target).c_str(), widen(target + ".old").c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                     throw std::runtime_error("cannot set aside " + target);
                 kept.push_back(target);
             }
-            if (!MoveFileExW(widen(target + ".new").c_str(), widen(target).c_str(), MOVEFILE_REPLACE_EXISTING))
+            if (!MoveFileExW(widen(target + ".new").c_str(), widen(target).c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                 throw std::runtime_error("cannot install " + target);
             written.push_back(target);
         };
         step(100, tr("step_copy"));
         try
         {
-            std::string unreadable;
-            const dlib::zip_archive_reader* archive = payload_reader(unreadable);
-            if (!archive)
-                throw std::runtime_error(unreadable);
+            /*
+                The uninstaller first: this installer without its payload, which the list of the installed programs of
+                Windows starts, and whose writing takes long; the service of the previous version stays in place
+                meanwhile. The copy that already uninstalls from that folder writes nothing over itself.
+            */
+            const std::string target = uninstaller;
+            if (write_own_uninstaller)
+            {
+                detail(100, widen(file_name(target)));
+                std::string why;
+                if (!write_uninstaller(target, why)) throw std::runtime_error(why);
+                place(target);
+            }
             const dlib::zip_archive_reader& reader = *archive;
-            const size_t count = reader.entries().size();
+            const size_t count = members.size();
             size_t done = 0;
-            for (const auto& e : reader.entries())
+            for (const std::string& name : members)
             {
                 ++done;
                 // A folder of the payload is made with the first file it holds.
-                if (!e.name.empty() && e.name[e.name.size() - 1] == '/' &&
-                        payload_name(e.name.substr(0, e.name.size() - 1)))
+                if (!name.empty() && name[name.size() - 1] == '/' && payload_name(name.substr(0, name.size() - 1)))
                     continue;
-                if (!payload_name(e.name))
-                    throw std::runtime_error("unexpected member " + e.name);
-                detail(100 + static_cast<int>(600 * done / (count ? count : 1)), widen(e.name));
-                const std::string data = reader.read(e.name);
-                const std::string target = join_path(dir, payload_windows_path(e.name));
+                if (!payload_name(name))
+                    throw std::runtime_error("unexpected member " + name);
+                detail(100 + static_cast<int>(600 * done / (count ? count : 1)), widen(name));
+                const std::string data = reader.read(name);
+                const std::string target = join_path(dir, payload_windows_path(name));
                 // The subfolders inherit the permissions of the folder of the programs; one reached through a link
                 // takes no file.
-                for (size_t at = e.name.find('/'); at != std::string::npos; at = e.name.find('/', at + 1))
+                for (size_t at = name.find('/'); at != std::string::npos; at = name.find('/', at + 1))
                 {
-                    const std::string folder = join_path(dir, payload_windows_path(e.name.substr(0, at)));
+                    const std::string folder = join_path(dir, payload_windows_path(name.substr(0, at)));
                     if (is_link(folder))
                         throw std::runtime_error(folder + " is a link");
                     if (dir_exists(folder)) continue;
@@ -2458,25 +3178,12 @@ namespace
                     throw std::runtime_error("cannot write " + target);
                 place(target);
                 json f = json::object();
-                f["name"] = e.name;
+                f["name"] = name;
                 f["size"] = static_cast<unsigned long long>(data.size());
                 f["sha256"] = sha256_hex(data);
                 files.push_back(f);
             }
-            /*
-                The uninstaller: this installer without its payload, which the list of the installed
-                programs of Windows starts.  The copy that already uninstalls from that folder writes
-                nothing over itself.
-            */
-            const std::string target = join_path(dir, "albireo-training-setup.exe");
-            if (_wcsicmp(widen(executable_path()).c_str(), widen(target).c_str()) != 0)
-            {
-                detail(710, widen(file_name(target)));
-                std::string why;
-                if (!write_uninstaller(target, why)) throw std::runtime_error(why);
-                place(target);
-            }
-            // Listed in every case, the copy that runs from that folder too, which stays the uninstaller.
+            // The uninstaller listed in every case, the copy that runs from that folder too, which stays one.
             std::string copy;
             json f = json::object();
             f["name"] = std::string("albireo-training-setup.exe");
@@ -2487,10 +3194,13 @@ namespace
         catch (const std::exception& ex)
         {
             say(std::string("installation: ") + ex.what(), true);
-            restore();
+            if (!plan_step("restore")) return left_to_next_installer();
+            const bool restored = restore();
             progress.end();
             remove_new_folders();
             restore_recovery();
+            // The plan goes before the service starts, which would hold its roles while it is there.
+            if (restored) remove_update_plan();
             if (was_running) start_service();
             return 1;
         }
@@ -2499,15 +3209,46 @@ namespace
         manifest["files"] = files;
         write_file_atomic(manifest_path, manifest.dump());
         /*
+            The programs are all in place: a cut from now on starts their service, once the plan says so, and keeps
+            them if it answers. The plan holds the version of the journal and the folders of the migrations before the
+            migration, from which a settling finds the copy of the journal that a migration cut short kept.
+        */
+        const std::string journal_path = join_path(join_path(data_dir(), "state"), "training.db");
+        const bool migrates = !in_place.empty() && file_exists(journal_path);
+        const int journal_before = migrates ? journal_version_of(journal_path) : 0;
+        std::set<std::string> earlier;
+        if (migrates)
+            for (const std::string& name : list_dir(join_path(parent_path(journal_path), "migration")))
+                earlier.insert(name);
+        if (plan.is_object() && migrates)
+        {
+            plan["journal_before"] = static_cast<long long>(journal_before);
+            plan["journal_target"] = static_cast<long long>(journal_version);
+            json listed = json::array();
+            for (const std::string& name : earlier)
+                listed.push_back(name);
+            plan["migrations_before"] = listed;
+        }
+        if (!plan_step("migrate"))
+        {
+            if (!plan_step("restore")) return left_to_next_installer();
+            const bool restored = restore();
+            progress.end();
+            remove_new_folders();
+            restore_recovery();
+            if (restored) remove_update_plan();
+            if (was_running) start_service();
+            return 1;
+        }
+        /*
             An update brings the journal of the state to the version of the new service before it starts, through that
             service (--migrate-state, migrate_journal()): the export of the former journal, the former file and the
             report stay in the folder migration of the state. A migration that fails leaves the former journal as it
             was, and the previous version comes back; one whose service then does not answer gives the former journal
             back with the previous version.
         */
-        const std::string journal_path = join_path(join_path(data_dir(), "state"), "training.db");
         std::string journal_backup;
-        if (!in_place.empty() && file_exists(journal_path))
+        if (migrates)
         {
             step(720, tr("step_migrate"));
             std::string output;
@@ -2523,19 +3264,36 @@ namespace
                 if (!l.empty()) last = l;
                 at = end + 1;
             }
-            const json migrated = json::parse_or_null(last);
+            json migrated = json::parse_or_null(last);
             if (code != 0 || !migrated.is_object() || migrated.contains("error"))
             {
-                say("the local data cannot come to this version (" + (migrated["error"].as_string().empty() ?
-                    std::string("the migration did not end") : migrated["error"].as_string()) + "): the previous "
-                    "version comes back", true);
-                remove_unfinished_migrations(parent_path(journal_path));
-                restore();
-                progress.end();
-                remove_new_folders();
-                restore_recovery();
-                if (was_running) start_service();
-                return 1;
+                /*
+                    A migration that replaced the journal before its program ended wrote its report first: the journal
+                    carries the version of the new service, whose report the folder of the migration keeps.
+                */
+                const json replaced = migration_that_replaced(journal_path, journal_before, earlier);
+                if (replaced.is_object())
+                {
+                    say("the migration of the local data ended without its last line: the journal carries version " +
+                        std::to_string(replaced["to"].as_int()) + ", as the report in " +
+                        replaced["folder"].as_string() + " says", true);
+                    migrated = replaced;
+                }
+                else
+                {
+                    say("the local data cannot come to this version (" + (migrated["error"].as_string().empty() ?
+                        std::string("the migration did not end") : migrated["error"].as_string()) + "): the previous "
+                        "version comes back", true);
+                    if (!plan_step("restore")) return left_to_next_installer();
+                    remove_unfinished_migrations(parent_path(journal_path));
+                    const bool restored = restore();
+                    progress.end();
+                    remove_new_folders();
+                    restore_recovery();
+                    if (restored) remove_update_plan();
+                    if (was_running) start_service();
+                    return 1;
+                }
             }
             if (migrated["from"].as_int() != migrated["to"].as_int())
             {
@@ -2547,10 +3305,8 @@ namespace
                 }
                 // The former file the migration kept, which the previous version takes back if the new service does
                 // not answer: in a folder of a migration beside the journal, named as migrate_journal() names it.
-                const std::string backup = migrated["backup"].as_string(), stamp = file_name(parent_path(backup));
-                if (parent_path(parent_path(backup)) == join_path(parent_path(journal_path), "migration") &&
-                        !stamp.empty() && stamp.find_first_not_of("0123456789abcdef-") == std::string::npos &&
-                        file_name(backup).compare(0, 13, "training.db.v") == 0)
+                const std::string backup = migrated["backup"].as_string();
+                if (migration_backup(backup, journal_path))
                     journal_backup = backup;
                 say("the local data came from version " + std::to_string(migrated["from"].as_int()) + " to version " +
                     std::to_string(migrated["to"].as_int()) + ": " + std::to_string(written) + " rows kept, " +
@@ -2565,37 +3321,48 @@ namespace
                         say("not kept: " + n.as_string(), true);
             }
         }
+        if (plan.is_object() && !journal_backup.empty()) plan["journal_backup"] = journal_backup;
+        plan_step("start");
         step(730, tr("step_service"));
         const bool started = register_service(dir, !in_place.empty(), error) && start_new_service(error);
         if (!started)
         {
             say("the service does not answer: " + error, true);
             suspend_recovery();
-            stop_service(60);
-            const bool restored = restore();
+            stop_service();
+            if (!plan_step("restore")) return left_to_next_installer();
+            bool restored = restore();
             /*
-                The journal of the previous version comes back with it, as the migration kept it; the copies of its
-                rows go then, since the previous version, which knows no migration, would keep them past its purges.
+                The journal of the previous version comes back with it, as the migration kept it, in one rename once
+                whole; the copies of its rows go then, since the previous version would keep them past its purges.
             */
             if (!journal_backup.empty())
             {
-                remove_file(journal_path + "-wal");
-                remove_file(journal_path + "-shm");
-                if (!copy_file(journal_backup, journal_path))
+                if (!put_journal_back(journal_backup, journal_path))
+                {
                     say("the journal of the previous version cannot come back: copy " + journal_backup + " to " +
                         journal_path, true);
+                    restored = false;
+                }
                 else
                 {
-                    remove_or_defer(join_path(parent_path(journal_backup), "export.json"));
+                    // The plan forgets the copy, and the copy goes, before any service starts (as the settling does).
+                    if (plan.is_object())
+                    {
+                        plan.erase("journal_backup");
+                        write_update_plan(plan);
+                    }
                     remove_or_defer(journal_backup);
+                    remove_or_defer(join_path(parent_path(journal_backup), "export.json"));
                 }
             }
             if (!in_place.empty())
             {
-                // The previous version comes back, its service as it was.
+                // The previous version comes back, its service as it was, once the plan went.
                 say("the previous version comes back", true);
                 std::string again;
                 register_service(dir, true, again);
+                if (restored) remove_update_plan();
                 if (was_running) start_service();
                 return restored ? 3 : 1;
             }
@@ -2605,22 +3372,24 @@ namespace
             remove_new_folders();
             return 1;
         }
-        // The files of the previous version that this one does not carry go, then the folders they leave empty.
-        if (had_manifest)
+        /*
+            The new service answers: the update holds from now on, which the plan says before anything of the previous
+            version goes, so that a cut from here ends it (settle_interrupted_update()). A plan that cannot say it
+            keeps what the previous version left, for the next installer.
+        */
+        if (!plan_step("done"))
         {
-            const json previous = json::parse_or_null(previous_manifest);
-            for (const json& old : previous["files"].elements())
-            {
-                const std::string name = old["name"].as_string();
-                bool carried = false;
-                for (const json& f : files.elements())
-                    carried = carried || _stricmp(f["name"].as_string().c_str(), name.c_str()) == 0;
-                if (carried || !payload_name(name)) continue;
-                const std::string path = join_path(dir, payload_windows_path(name));
-                if (remove_file(path) || !file_exists(path)) remove_emptied_folders(dir, name);
-                else remove_or_defer(path);
-            }
+            // The new service runs no roles while the plan can still bring the former journal back.
+            suspend_recovery();
+            stop_service();
+            restore_recovery();
+            progress.end();
+            say("the update holds, and its end waits for the next installation: restart Windows, then run the "
+                "installation again", true);
+            return 1;
         }
+        // The files of the previous version that this one does not carry go, then the folders they leave empty.
+        if (had_manifest) remove_uncarried(dir, previous_manifest, files);
         step(900, tr("step_register"));
         for (const auto& t : kept) remove_or_defer(t + ".old");
         set_run_key(dir, chosen.autostart);
@@ -2661,6 +3430,9 @@ namespace
         // The file set aside that the icon of the former version ran from goes now, or at the next start of Windows.
         for (const auto& t : kept)
             remove_or_defer(t + ".old");
+        // The update holds: its plan goes, and a service that held its roles for it starts again without it.
+        remove_update_plan();
+        if (!in_place.empty()) restart_if_held();
         if (!open_window_for_user(window, chosen.open_window ? "--open" : ""))
             tell("the window of the component opens at your next logon, or now by starting " + window);
         step(1000, tr("finish_title"));
@@ -2705,7 +3477,7 @@ namespace
         if (!started) return;
         const bool recovery = recovery_on();
         suspend_recovery();
-        stop_service(60);
+        stop_service();
         if (recovery) restore_recovery();
     }
 
@@ -2713,6 +3485,9 @@ namespace
     {
         win::setup_lock lock;
         if (!wait_other_setups(lock))
+            return 1;
+        // An update that a stop of Windows or a power loss cut is settled first, so that the service answers.
+        if (!settle_interrupted_update())
             return 1;
         // The folder the installation recorded, which is not the default one when it was chosen.
         const std::string recorded = folder_in_place();
@@ -2917,6 +3692,9 @@ namespace
             say("an installation of Albireo-Training is under way: the service is left as it is", true);
             return 1;
         }
+        // An update that a stop of Windows or a power loss cut is settled first: the service runs whole programs.
+        if (!settle_interrupted_update())
+            return 1;
         if (!opened_service(SERVICE_QUERY_STATUS).s.h)
         {
             say("the service AlbireoTraining is not installed", true);
@@ -2927,7 +3705,7 @@ namespace
             // A process ended at the end of the wait would count as a failure, which the manager restarts.
             const bool recovery = recovery_on();
             suspend_recovery();
-            stop_service(60);
+            stop_service();
             if (recovery) restore_recovery();
             for (const char* program : {"albireo-training-worker.exe", "albireo-training-collector.exe"})
                 end_processes(folder_in_place(), program);
@@ -2938,6 +3716,8 @@ namespace
             say("the service is disabled: an administrator enables it in the services of Windows", true);
             return 1;
         }
+        // A service that starts while an installer holds the mutex waits for its end: the mutex goes first.
+        lock.release();
         opened_service o(SERVICE_START);
         if (!o.s.h || (!StartServiceW(o.s.h, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING))
         {

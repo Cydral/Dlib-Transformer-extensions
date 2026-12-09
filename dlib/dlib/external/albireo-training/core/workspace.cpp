@@ -218,6 +218,18 @@ namespace training
         {
             return final_of(reinterpret_cast<HANDLE>(root_handle));
         }
+
+        /*
+            Brings to the disk the name a rename just gave: the file opened for writing and flushed, its record with
+            its new name written through the log of the volume. MOVEFILE_WRITE_THROUGH holds only for a move made as a
+            copy.
+        */
+        bool flush_name(const std::wstring& path)
+        {
+            handle f(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            return f.ok() && FlushFileBuffers(f.h);
+        }
     }
 
     void workspace::create(const std::string& root, const std::string& installation_id)
@@ -232,13 +244,83 @@ namespace training
             if (!h.ok() || is_reparse(h.h, directory) || !directory || !names_in(w).empty())
                 throw workspace_error("the workspace must be a new or empty folder: " + root);
         }
-        handle f(CreateFileW((w + L"\\" + widen(marker_name)).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL, nullptr));
+        /*
+            The marker is written whole under a temporary name and reaches the disk, then takes its name, which it
+            never replaces, and its name reaches the disk in turn: a crash leaves no marker cut short, at most a
+            temporary copy, which settle_marker() removes.
+        */
+        const std::wstring temp = w + L"\\" + widen(std::string(marker_name) + ".tmp-" + to_hex(random_bytes(4)));
+        const std::wstring marker = w + L"\\" + widen(marker_name);
         const std::string text = installation_id + "\n";
-        DWORD written = 0;
-        if (!f.ok() || !WriteFile(f.h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
-            written != text.size() || !FlushFileBuffers(f.h))
+        bool written = false;
+        {
+            handle f(CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+                nullptr));
+            DWORD n = 0;
+            written = f.ok() && WriteFile(f.h, text.data(), static_cast<DWORD>(text.size()), &n, nullptr) &&
+                n == text.size() && FlushFileBuffers(f.h);
+        }
+        if (!written || !MoveFileExW(temp.c_str(), marker.c_str(), MOVEFILE_WRITE_THROUGH))
+        {
+            DeleteFileW(temp.c_str());
             throw workspace_error("the marker of the workspace cannot be written");
+        }
+        if (!flush_name(marker))
+            throw workspace_error("the marker of the workspace cannot reach the disk");
+    }
+
+    void workspace::settle_marker(const std::string& root, const std::string& installation_id)
+    {
+        const std::wstring w = widen(root);
+        bool missing = false;
+        {
+            handle d(open_dir(w));
+            bool directory = false;
+            missing = !d.ok() && GetLastError() == ERROR_FILE_NOT_FOUND;
+            if (!missing && (!d.ok() || is_reparse(d.h, directory) || !directory))
+                return;
+        }
+        if (missing)
+        {
+            create(root, installation_id);
+            return;
+        }
+        const std::string copies = std::string(marker_name) + ".tmp-";
+        bool marker = false, others = false;
+        for (const std::string& n : names_in(w))
+        {
+            if (n == marker_name)
+                marker = true;
+            else if (n.compare(0, copies.size(), copies) == 0)
+                DeleteFileW((w + L"\\" + widen(n)).c_str());
+            else
+                others = true;
+        }
+        // Nothing but the marker is left, a copy that could not be removed holding the folder as well.
+        if (others || names_in(w).size() != (marker ? 1u : 0u))
+            return;
+        const std::wstring path = w + L"\\" + widen(marker_name);
+        if (marker)
+        {
+            const std::string expected = installation_id + "\n";
+            {
+                handle m(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+                char buf[128];
+                DWORD n = 0;
+                bool directory = false;
+                if (!m.ok() || is_reparse(m.h, directory) || directory || !ReadFile(m.h, buf, sizeof(buf), &n, nullptr))
+                    return;
+                // A whole marker, this one or one of another installation, stays; anything else is written again.
+                const std::string held(buf, n);
+                if (held.size() == expected.size() && held.back() == '\n' &&
+                        held.find_first_not_of("0123456789abcdef") == expected.size() - 1)
+                    return;
+            }
+            if (!DeleteFileW(path.c_str()))
+                return;
+        }
+        create(root, installation_id);
     }
 
     workspace::workspace(const std::string& root, const std::string& installation_id, journal& j, long long budget)
@@ -326,6 +408,19 @@ namespace training
             throw workspace_error(written ? "the file " + path + " cannot take its name" :
                 "the file " + path + " cannot be written");
         }
+        /*
+            A complete entry names a file whose name reached the disk. A name that a program holding the file keeps
+            from the disk for a moment is tried again; past that, the entry stays incomplete, as a crash leaves it, and
+            settle(), remove_file() or a new writing of the path take the file away.
+        */
+        bool flushed = flush_name(fw);
+        for (int attempt = 0; !flushed && attempt < 10; ++attempt)
+        {
+            Sleep(50);
+            flushed = flush_name(fw);
+        }
+        if (!flushed)
+            throw workspace_error("the file " + path + " cannot reach the disk now");
         j_.complete_file(id, static_cast<long long>(data.size()), digest);
     }
 
@@ -671,9 +766,63 @@ namespace training
         fd_holder d(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (d.fd < 0)
             throw workspace_error("the workspace cannot be opened: " + root);
-        fd_holder m(::openat(d.fd, marker_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-        if (m.fd < 0 || !write_all(m.fd, installation_id + "\n") || ::fsync(m.fd) != 0 || ::fsync(d.fd) != 0)
+        /*
+            The marker is written whole under a temporary name and reaches the disk, then a link gives it its name,
+            which a link never replaces, and the folder reaches the disk: a crash leaves no marker cut short, at most
+            a temporary copy, which settle_marker() removes.
+        */
+        const std::string temp = std::string(marker_name) + ".tmp-" + to_hex(random_bytes(4));
+        bool written = false;
+        {
+            fd_holder m(::openat(d.fd, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+            written = m.fd >= 0 && write_all(m.fd, installation_id + "\n") && ::fsync(m.fd) == 0;
+        }
+        const bool linked = written && ::linkat(d.fd, temp.c_str(), d.fd, marker_name, 0) == 0;
+        ::unlinkat(d.fd, temp.c_str(), 0);
+        if (!linked || ::fsync(d.fd) != 0)
             throw workspace_error("the marker of the workspace cannot be written");
+    }
+
+    void workspace::settle_marker(const std::string& root, const std::string& installation_id)
+    {
+        fd_holder d(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (d.fd < 0)
+        {
+            if (errno == ENOENT)
+                create(root, installation_id);
+            return;
+        }
+        const std::string copies = std::string(marker_name) + ".tmp-";
+        bool marker = false, others = false;
+        for (const std::string& n : list_dir(root))
+        {
+            if (n == marker_name)
+                marker = true;
+            else if (n.compare(0, copies.size(), copies) == 0)
+                ::unlinkat(d.fd, n.c_str(), 0);
+            else
+                others = true;
+        }
+        // Nothing but the marker is left, a copy that could not be removed holding the folder as well.
+        if (others || list_dir(root).size() != (marker ? 1u : 0u))
+            return;
+        if (marker)
+        {
+            const std::string expected = installation_id + "\n";
+            fd_holder m(::openat(d.fd, marker_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+            char buf[128];
+            const ssize_t n = m.fd < 0 ? -1 : ::read(m.fd, buf, sizeof(buf));
+            if (n < 0)
+                return;
+            // A whole marker, this one or one of another installation, stays; anything else is written again.
+            const std::string held(buf, static_cast<size_t>(n));
+            if (held.size() == expected.size() && held.back() == '\n' &&
+                    held.find_first_not_of("0123456789abcdef") == expected.size() - 1)
+                return;
+            if (::unlinkat(d.fd, marker_name, 0) != 0)
+                return;
+        }
+        create(root, installation_id);
     }
 
     workspace::workspace(const std::string& root, const std::string& installation_id, journal& j, long long budget)
@@ -886,6 +1035,26 @@ namespace training
     }
 
 #endif
+
+    settle_report workspace::settle()
+    {
+        settle_report r;
+        for (const file_entry& e : j_.files())
+        {
+            if (e.complete)
+                continue;
+            try
+            {
+                remove_file(e.path);
+                ++r.removed;
+            }
+            catch (const workspace_error&)
+            {
+                r.kept.push_back(e.path);
+            }
+        }
+        return r;
+    }
 
 }
 }

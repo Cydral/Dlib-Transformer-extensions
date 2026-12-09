@@ -108,7 +108,7 @@ namespace training
         !*/
         std::vector<std::string> families = default_document_families();
         std::vector<std::string> excluded_extensions;  // without their dot, in lower case
-        long long max_file_mb = 64;
+        long long max_file_mb = 25;                    // 64 before 0.9.0
         // The values of the same kind that Pseudalis writes in place of the personal data, long on a large corpus:
         // off by default, a master that requires it turning it on for its sessions.
         bool pseudonymize = false;
@@ -210,7 +210,7 @@ namespace training
         // subscription freezes since D20: the subscriptions of an earlier delivery froze those of the computer.
         std::vector<std::string> included_folders, excluded_folders;
         std::vector<std::string> excluded_extensions;
-        long long max_file_mb = 64;
+        long long max_file_mb = 25;
         long long min_chars = 0, max_chars = 0, max_age_days = 0, max_tokens = 0;
         double min_letter_share = 0, max_repetition = 1;
         bool pseudonymize = true;              // of the documents of the computer

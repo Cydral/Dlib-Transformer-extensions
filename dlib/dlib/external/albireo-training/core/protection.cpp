@@ -3,6 +3,7 @@
 #include "protection.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cwchar>
 #include <map>
 #include "schema.h"
@@ -58,19 +59,59 @@ namespace training
         resource_settings s;
         if (h.logical_processors >= 1)
         {
-            const int kept = 100 * (h.logical_processors - 2) / h.logical_processors;
-            s.cpu_cap_percent = std::max(25, std::min(60, kept));
+            const int kept = 100 * (h.logical_processors - 1) / h.logical_processors;
+            s.cpu_cap_percent = std::max(50, std::min(90, kept));
         }
         if (h.battery)
+            s.cpu_max_celsius = 87;
+        if (h.memory_gib > 0)
+            s.memory_floor = h.memory_gib < 12 ? 0.25 : h.memory_gib < 24 ? 0.15 : 0.12;
+        if (h.card_memory_gib >= 0)
+            s.gpu_cap_percent = h.card_memory_gib >= 1 ? 80 : 60;
+        return s;
+    }
+
+    resource_settings raise_former_defaults(const resource_settings& stored, const host_profile& h)
+    {
+        // The defaults before 0.9.0: those of the former resource_settings(), then those the former host_defaults()
+        // drew.
+        int drawn_cpu = 60, drawn_gpu = 70;
+        double drawn_floor = 0.20, drawn_celsius = 90;
+        if (h.logical_processors >= 1)
+            drawn_cpu = std::max(25, std::min(60, 100 * (h.logical_processors - 2) / h.logical_processors));
+        if (h.battery)
         {
-            s.cpu_cap_percent = std::max(25, s.cpu_cap_percent - 10);
-            s.cpu_max_celsius = 85;
+            drawn_cpu = std::max(25, drawn_cpu - 10);
+            drawn_celsius = 85;
         }
         if (h.memory_gib > 0)
-            s.memory_floor = h.memory_gib < 12 ? 0.30 : h.memory_gib < 24 ? 0.20 : 0.15;
+            drawn_floor = h.memory_gib < 12 ? 0.30 : h.memory_gib < 24 ? 0.20 : 0.15;
         if (h.card_memory_gib >= 0)
-            s.gpu_cap_percent = h.card_memory_gib >= 1 ? 70 : 50;
-        return s;
+            drawn_gpu = h.card_memory_gib >= 1 ? 70 : 50;
+        const resource_settings now = host_defaults(h);
+        resource_settings out = stored;
+        // A value read back from the settings equals its default within the rounding of its text.
+        const auto former = [](double value, double a, double b) {
+            return std::fabs(value - a) < 1e-9 || std::fabs(value - b) < 1e-9;
+        };
+        const auto raise = [&](double& value, double a, double b, double raised) {
+            if (former(value, a, b))
+                value = raised;
+        };
+        raise(out.other_cpu_limit, 0.25, 0.25, now.other_cpu_limit);
+        raise(out.other_cpu_pause, 0.80, 0.80, now.other_cpu_pause);
+        raise(out.other_gpu_active, 0.25, 0.25, now.other_gpu_active);
+        raise(out.headroom_margin, 0.10, 0.10, now.headroom_margin);
+        raise(out.min_intensity, 0.10, 0.10, now.min_intensity);
+        raise(out.memory_floor, 0.20, drawn_floor, now.memory_floor);
+        raise(out.cpu_max_celsius, 90, drawn_celsius, now.cpu_max_celsius);
+        raise(out.work_minutes, 50, 50, now.work_minutes);
+        raise(out.rest_minutes, 10, 10, now.rest_minutes);
+        if (out.cpu_cap_percent == 60 || out.cpu_cap_percent == drawn_cpu)
+            out.cpu_cap_percent = now.cpu_cap_percent;
+        if (out.gpu_cap_percent == 70 || out.gpu_cap_percent == drawn_gpu)
+            out.gpu_cap_percent = now.gpu_cap_percent;
+        return out;
     }
 
     resource_settings resource_settings::from_json(const json& value)
@@ -191,6 +232,47 @@ namespace training
         for (const auto& e : engines)
             busiest = std::max(busiest, e.second);
         return std::min(1.0, busiest / 100.0);
+    }
+
+    std::map<std::string, double> busiest_engine_by_card(const std::vector<std::pair<std::wstring, double>>& instances)
+    {
+        // Each engine of each card, its processes summed, read as busiest_gpu_engine() reads the names.
+        std::map<std::wstring, double> engines;
+        for (const auto& item : instances)
+        {
+            const std::wstring& name = item.first;
+            const size_t card = name.find(L"_luid_");
+            if (name.compare(0, 4, L"pid_") != 0 || card == std::wstring::npos || card == 4 ||
+                    name.find_first_not_of(L"0123456789", 4) != card || card - 4 > 10)
+                continue;
+            const double use = item.second;
+            engines[name.substr(card + 1)] += use > 0 ? std::min(100.0, use) : 0.0;
+        }
+        std::map<std::string, double> cards;
+        for (const auto& e : engines)
+        {
+            // luid_0x00000000_0x0000D1B5_phys_0_eng_3_engtype_3D: the card is what comes before its physical part.
+            const size_t phys = e.first.find(L"_phys_");
+            if (phys == std::wstring::npos || phys > 32)
+                continue;
+            std::string key;
+            bool plain = true;
+            for (size_t k = 0; k < phys; ++k)
+            {
+                const wchar_t c = e.first[k];
+                if (c >= L'A' && c <= L'Z')
+                    key += static_cast<char>(c - L'A' + L'a');
+                else if ((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'_')
+                    key += static_cast<char>(c);
+                else
+                    plain = false;
+            }
+            if (!plain)
+                continue;
+            double& busiest = cards[key];
+            busiest = std::max(busiest, std::min(1.0, e.second / 100.0));
+        }
+        return cards;
     }
 
     disk_budget automatic_disk_budget(uint64_t volume_bytes, uint64_t free_bytes, uint64_t max_bytes)

@@ -389,11 +389,11 @@
                         "Regeln speichern",
                         "Salva le regole",
                         "Guardar las reglas"}},
-    {"resources_defaults", {"Restore the values of this computer",
-                            "R\xC3\xA9tablir les valeurs de ce poste",
-                            "Werte dieses Computers wiederherstellen",
-                            "Ripristina i valori di questo computer",
-                            "Restablecer los valores de este equipo"}},
+    {"reset_defaults", {"Restore the default values",
+                        "R\xC3\xA9tablir les valeurs par d\xC3\xA9" "faut",
+                        "Standardwerte wiederherstellen",
+                        "Ripristina i valori predefiniti",
+                        "Restablecer los valores predeterminados"}},
     {"save", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
     {"copy_installation", {"Copy the identifier",
                            "Copier l'identifiant",
@@ -420,6 +420,11 @@
               "Diese Infrastruktur leiten",
               "Dirigi questa infrastruttura",
               "Dirigir esta infraestructura"}},
+    {"relinquish", {"Stop leading this infrastructure",
+                    "Ne plus diriger cette infrastructure",
+                    "Diese Infrastruktur nicht mehr leiten",
+                    "Non dirigere pi\xC3\xB9 questa infrastruttura",
+                    "Dejar de dirigir esta infraestructura"}},
     {"open_site", {"Website", "Site Web", "Website", "Sito web", "Sitio web"}},
     {"open_project", {"Source code", "Code source", "Quellcode", "Codice sorgente", "C\xC3\xB3" "digo fuente"}},
     {"check_updates", {"Check for updates",
@@ -2273,13 +2278,42 @@
                         "disco.",
                         "El componente no escribe nada m\xC3\xA1s all\xC3\xA1 de su presupuesto y siempre deja "
                         "libre la reserva del disco."}},
-    {"gauge_cpu", {"Processor", "Processeur", "Prozessor", "Processore", "Procesador"}},
+    {"gauge_cpu", {"Processor temperature",
+                   "Temp\xC3\xA9rature du processeur",
+                   "Prozessortemperatur",
+                   "Temperatura del processore",
+                   "Temperatura del procesador"}},
     {"gauge_cpu_note", {"Pause at {m} \xC2\xB0" "C",
                         "Pause \xC3\xA0 {m} \xC2\xB0" "C",
                         "Pause bei {m} \xC2\xB0" "C",
                         "Pausa a {m} \xC2\xB0" "C",
                         "Pausa a {m} \xC2\xB0" "C"}},
-    {"gauge_gpu", {"Graphics card", "Carte graphique", "Grafikkarte", "Scheda grafica", "Tarjeta gr\xC3\xA1" "fica"}},
+    {"gauge_gpu", {"Graphics card temperature",
+                   "Temp\xC3\xA9rature de la carte graphique",
+                   "Temperatur der Grafikkarte",
+                   "Temperatura della scheda grafica",
+                   "Temperatura de la tarjeta gr\xC3\xA1" "fica"}},
+    {"gauge_cpu_load", {"Processor load",
+                        "Charge du processeur",
+                        "Prozessorlast",
+                        "Carico del processore",
+                        "Carga del procesador"}},
+    {"gauge_nvidia_load", {"NVIDIA graphics card load",
+                           "Charge de la carte graphique NVIDIA",
+                           "Last der NVIDIA-Grafikkarte",
+                           "Carico della scheda grafica NVIDIA",
+                           "Carga de la tarjeta gr\xC3\xA1" "fica NVIDIA"}},
+    {"gauge_intel_load", {"Intel graphics processor load",
+                          "Charge du processeur graphique Intel",
+                          "Last des Intel-Grafikprozessors",
+                          "Carico del processore grafico Intel",
+                          "Carga del procesador gr\xC3\xA1" "fico Intel"}},
+    {"gauge_npu_load", {"NPU load", "Charge du NPU", "NPU-Last", "Carico della NPU", "Carga de la NPU"}},
+    {"gauge_load_note", {"Over the last 5 seconds",
+                         "Sur les 5 derni\xC3\xA8res secondes",
+                         "In den letzten 5 Sekunden",
+                         "Negli ultimi 5 secondi",
+                         "En los \xC3\xBAltimos 5 segundos"}},
     {"gauge_memory", {"Free memory", "M\xC3\xA9moire libre", "Freier Speicher", "Memoria libera", "Memoria libre"}},
     {"gauge_memory_note", {"Pause below {m}, slower below {r}",
                            "Pause sous {m}, calcul ralenti sous {r}",
@@ -2372,6 +2406,317 @@
                     "insegnante {t} su {n}",
                     "profesor {t} de {n}"}},
     {"refused_reason", {"{r}: {n}", "{r} : {n}", "{r}: {n}", "{r}: {n}", "{r}: {n}"}},
+    {"generation_computing", {"Albireo computes with its engine {e}, on the processor and {d}.",
+                              "Albireo calcule avec son moteur {e}, sur le processeur et {d}.",
+                              "Albireo rechnet mit seiner Engine {e}, auf dem Prozessor und {d}.",
+                              "Albireo calcola con il suo motore {e}, sul processore e {d}.",
+                              "Albireo calcula con su motor {e}, en el procesador y {d}."}},
+    {"generation_computing_cpu", {"Albireo computes with its engine {e}, on the processor alone.",
+                                  "Albireo calcule avec son moteur {e}, sur le processeur seul.",
+                                  "Albireo rechnet mit seiner Engine {e}, nur auf dem Prozessor.",
+                                  "Albireo calcola con il suo motore {e}, solo sul processore.",
+                                  "Albireo calcula con su motor {e}, solo en el procesador."}},
+    {"generation_speed", {"The teacher writes {s} tokens a second.",
+                          "L'enseignant \xC3\xA9" "crit {s} jetons par seconde.",
+                          "Der Lehrer schreibt {s} Token pro Sekunde.",
+                          "L'insegnante scrive {s} token al secondo.",
+                          "El profesor escribe {s} tokens por segundo."}},
+    {"refusal_grant_missing", {"To create its sessions, this master needs the grant of the operator of the relay: "
+                               "paste it in Settings, Connection, card Relay.",
+                               "Pour cr\xC3\xA9" "er ses sessions, ce ma\xC3\xAEtre a besoin de l'autorisation de "
+                               "l'op\xC3\xA9rateur du relais : collez-la dans Param\xC3\xA8tres, Connexion, carte "
+                               "Relais.",
+                               "Zum Erstellen seiner Sitzungen braucht dieser Master die Berechtigung des Betreibers "
+                               "des Relays: F\xC3\xBCgen Sie sie unter Einstellungen, Verbindung, Karte Relay ein.",
+                               "Per creare le sue sessioni, questo maestro ha bisogno dell'autorizzazione "
+                               "dell'operatore del rel\xC3\xA8: incollatela in Impostazioni, Connessione, scheda "
+                               "Rel\xC3\xA8.",
+                               "Para crear sus sesiones, este maestro necesita la autorizaci\xC3\xB3n del operador "
+                               "del rel\xC3\xA9: p\xC3\xA9guela en Configuraci\xC3\xB3n, Conexi\xC3\xB3n, "
+                               "tarjeta Rel\xC3\xA9."}},
+    {"refusal_grant_installation", {"The grant entered is for another installation: ask the operator for the one of "
+                                    "the identifier this window shows in Settings, Connection.",
+                                    "L'autorisation saisie concerne une autre installation : demandez \xC3\xA0 "
+                                    "l'op\xC3\xA9rateur celle de l'identifiant affich\xC3\xA9 dans Param\xC3\xA8tres, "
+                                    "Connexion.",
+                                    "Die eingegebene Berechtigung gilt f\xC3\xBCr eine andere Installation: Bitten Sie "
+                                    "den Betreiber um die Berechtigung f\xC3\xBCr die Kennung unter Einstellungen, "
+                                    "Verbindung.",
+                                    "L'autorizzazione inserita riguarda un'altra installazione: chiedete all'operatore "
+                                    "quella dell'identificativo mostrato in Impostazioni, Connessione.",
+                                    "La autorizaci\xC3\xB3n introducida corresponde a otra instalaci\xC3\xB3n: pida "
+                                    "al operador la del identificador que muestra Configuraci\xC3\xB3n, "
+                                    "Conexi\xC3\xB3n."}},
+    {"refusal_grant_expired", {"The grant of the operator expired: ask the operator for another one.",
+                               "L'autorisation de l'op\xC3\xA9rateur a expir\xC3\xA9 : demandez-en une autre \xC3\xA0 "
+                               "l'op\xC3\xA9rateur.",
+                               "Die Berechtigung des Betreibers ist abgelaufen: Bitten Sie den Betreiber um eine neue.",
+                               "L'autorizzazione dell'operatore \xC3\xA8 scaduta: chiedetene un'altra all'operatore.",
+                               "La autorizaci\xC3\xB3n del operador ha caducado: pida otra al operador."}},
+    {"refusal_grant_dates", {"The relay finds the grant of the operator expired or not valid yet: ask the operator "
+                             "for another one, issued on a computer whose date and time are right.",
+                             "Le relais trouve l'autorisation de l'op\xC3\xA9rateur expir\xC3\xA9" "e ou pas encore "
+                             "valide : demandez-en une autre \xC3\xA0 l'op\xC3\xA9rateur, \xC3\xA9mise sur un "
+                             "ordinateur \xC3\xA0 la bonne date et \xC3\xA0 la bonne heure.",
+                             "Das Relay h\xC3\xA4lt die Berechtigung des Betreibers f\xC3\xBCr abgelaufen oder noch "
+                             "nicht g\xC3\xBCltig: Bitten Sie den Betreiber um eine neue, ausgestellt auf einem "
+                             "Rechner mit richtigem Datum und richtiger Uhrzeit.",
+                             "Il rel\xC3\xA8 considera l'autorizzazione dell'operatore scaduta o non ancora valida: "
+                             "chiedetene un'altra all'operatore, emessa su un computer con data e ora corrette.",
+                             "El rel\xC3\xA9 considera la autorizaci\xC3\xB3n del operador caducada o a\xC3\xBAn no "
+                             "v\xC3\xA1lida: pida otra al operador, emitida en un equipo con la fecha y la hora "
+                             "correctas."}},
+    {"refusal_grant_not_yet", {"The grant of the operator is not valid yet: check the date and the time of this "
+                               "computer.",
+                               "L'autorisation de l'op\xC3\xA9rateur n'est pas encore valide : v\xC3\xA9rifiez la date "
+                               "et l'heure de cet ordinateur.",
+                               "Die Berechtigung des Betreibers ist noch nicht g\xC3\xBCltig: Pr\xC3\xBC" "fen Sie "
+                               "Datum und Uhrzeit dieses Rechners.",
+                               "L'autorizzazione dell'operatore non \xC3\xA8 ancora valida: verificate la data e l'ora "
+                               "di questo computer.",
+                               "La autorizaci\xC3\xB3n del operador a\xC3\xBAn no es v\xC3\xA1lida: compruebe la "
+                               "fecha y la hora de este ordenador."}},
+    {"refusal_grant_relay", {"The grant entered is for another relay than the one of Settings, Connection.",
+                             "L'autorisation saisie concerne un autre relais que celui de Param\xC3\xA8tres, "
+                             "Connexion.",
+                             "Die eingegebene Berechtigung gilt f\xC3\xBCr ein anderes Relay als das unter "
+                             "Einstellungen, Verbindung.",
+                             "L'autorizzazione inserita riguarda un rel\xC3\xA8 diverso da quello di Impostazioni, "
+                             "Connessione.",
+                             "La autorizaci\xC3\xB3n introducida corresponde a otro rel\xC3\xA9 distinto del de "
+                             "Configuraci\xC3\xB3n, Conexi\xC3\xB3n."}},
+    {"refusal_grant_signature", {"The grant entered is not signed by the operator of this relay.",
+                                 "L'autorisation saisie n'est pas sign\xC3\xA9" "e par l'op\xC3\xA9rateur de ce "
+                                 "relais.",
+                                 "Die eingegebene Berechtigung ist nicht vom Betreiber dieses Relays signiert.",
+                                 "L'autorizzazione inserita non \xC3\xA8 firmata dall'operatore di questo rel\xC3\xA8.",
+                                 "La autorizaci\xC3\xB3n introducida no est\xC3\xA1 firmada por el operador de este "
+                                 "rel\xC3\xA9."}},
+    {"refusal_grant_form", {"The grant entered is incomplete or damaged: paste it again as the operator gave it.",
+                            "L'autorisation saisie est incompl\xC3\xA8te ou alt\xC3\xA9r\xC3\xA9" "e : collez-la de "
+                            "nouveau telle que l'op\xC3\xA9rateur l'a donn\xC3\xA9" "e.",
+                            "Die eingegebene Berechtigung ist unvollst\xC3\xA4ndig oder besch\xC3\xA4" "digt: "
+                            "F\xC3\xBCgen Sie sie erneut so ein, wie der Betreiber sie gegeben hat.",
+                            "L'autorizzazione inserita \xC3\xA8 incompleta o alterata: incollatela di nuovo "
+                            "cos\xC3\xAC come l'ha data l'operatore.",
+                            "La autorizaci\xC3\xB3n introducida est\xC3\xA1 incompleta o da\xC3\xB1" "ada: "
+                            "p\xC3\xA9guela de nuevo tal como la dio el operador."}},
+    {"refusal_grant_revoked", {"The operator of the relay revoked this grant.",
+                               "L'op\xC3\xA9rateur du relais a r\xC3\xA9voqu\xC3\xA9 cette autorisation.",
+                               "Der Betreiber des Relays hat diese Berechtigung widerrufen.",
+                               "L'operatore del rel\xC3\xA8 ha revocato questa autorizzazione.",
+                               "El operador del rel\xC3\xA9 ha revocado esta autorizaci\xC3\xB3n."}},
+    {"refusal_grant_sessions", {"The grant of the operator allows no more open sessions: end a session, or ask the "
+                                "operator for a grant of more sessions.",
+                                "L'autorisation de l'op\xC3\xA9rateur ne permet pas davantage de sessions ouvertes : "
+                                "terminez une session, ou demandez une autorisation pour plus de sessions.",
+                                "Die Berechtigung des Betreibers erlaubt keine weiteren offenen Sitzungen: Beenden Sie "
+                                "eine Sitzung oder bitten Sie um eine Berechtigung f\xC3\xBCr mehr Sitzungen.",
+                                "L'autorizzazione dell'operatore non consente altre sessioni aperte: terminate una "
+                                "sessione, o chiedete un'autorizzazione per pi\xC3\xB9 sessioni.",
+                                "La autorizaci\xC3\xB3n del operador no permite m\xC3\xA1s sesiones abiertas: "
+                                "termine una sesi\xC3\xB3n o pida una autorizaci\xC3\xB3n para m\xC3\xA1s sesiones."}},
+    {"refusal_infrastructure", {"The relay creates the sessions of the infrastructures its operator declared alone: "
+                                "the fingerprint of this master must be in its settings.",
+                                "Le relais ne cr\xC3\xA9" "e que les sessions des infrastructures que son "
+                                "op\xC3\xA9rateur a d\xC3\xA9" "clar\xC3\xA9" "es : l'empreinte de ce ma\xC3\xAEtre "
+                                "doit figurer dans ses r\xC3\xA9glages.",
+                                "Das Relay erstellt nur die Sitzungen der Infrastrukturen, die sein Betreiber "
+                                "angegeben hat: Der Fingerabdruck dieses Masters muss in seinen Einstellungen stehen.",
+                                "Il rel\xC3\xA8 crea solo le sessioni delle infrastrutture dichiarate dal suo "
+                                "operatore: l'impronta di questo maestro deve figurare nelle sue impostazioni.",
+                                "El rel\xC3\xA9 solo crea las sesiones de las infraestructuras que su operador "
+                                "declar\xC3\xB3: la huella de este maestro debe figurar en sus ajustes."}},
+    {"refusal_banned", {"The operator of the relay refuses this installation.",
+                        "L'op\xC3\xA9rateur du relais refuse cette installation.",
+                        "Der Betreiber des Relays lehnt diese Installation ab.",
+                        "L'operatore del rel\xC3\xA8 rifiuta questa installazione.",
+                        "El operador del rel\xC3\xA9 rechaza esta instalaci\xC3\xB3n."}},
+    {"refusal_no_open_session", {"The master has opened no session yet: this computer joins it once the master creates "
+                                 "it.",
+                                 "Le ma\xC3\xAEtre n'a encore ouvert aucune session : ce poste la rejoindra une fois "
+                                 "que le ma\xC3\xAEtre l'aura cr\xC3\xA9\xC3\xA9" "e.",
+                                 "Der Master hat noch keine Sitzung ge\xC3\xB6" "ffnet: Dieser Rechner tritt ihr bei, "
+                                 "sobald der Master sie erstellt hat.",
+                                 "Il maestro non ha ancora aperto alcuna sessione: questo computer la "
+                                 "raggiunger\xC3\xA0 una volta che il maestro l'avr\xC3\xA0 creata.",
+                                 "El maestro a\xC3\xBAn no ha abierto ninguna sesi\xC3\xB3n: este ordenador se "
+                                 "unir\xC3\xA1 a ella cuando el maestro la cree."}},
+    {"refusal_not_master", {"This computer leads no infrastructure: choose Lead this infrastructure in Settings, "
+                            "Connection.",
+                            "Ce poste ne dirige aucune infrastructure : choisissez \xC2\xAB\xC2\xA0" "Diriger cette "
+                            "infrastructure\xC2\xA0\xC2\xBB dans Param\xC3\xA8tres, Connexion.",
+                            "Dieser Rechner leitet keine Infrastruktur: W\xC3\xA4hlen Sie \xE2\x80\x9E" "Diese "
+                            "Infrastruktur leiten\xE2\x80\x9C unter Einstellungen, Verbindung.",
+                            "Questo computer non dirige alcuna infrastruttura: scegliete \xC2\xAB" "Dirigi questa "
+                            "infrastruttura\xC2\xBB in Impostazioni, Connessione.",
+                            "Este ordenador no dirige ninguna infraestructura: elija \xC2\xAB" "Dirigir esta "
+                            "infraestructura\xC2\xBB en Configuraci\xC3\xB3n, Conexi\xC3\xB3n."}},
+    {"refusal_follows", {"This computer follows a master: it cannot lead an infrastructure as well.",
+                         "Ce poste suit un ma\xC3\xAEtre : il ne peut pas diriger en plus une infrastructure.",
+                         "Dieser Rechner folgt einem Master: Er kann nicht zus\xC3\xA4tzlich eine Infrastruktur "
+                         "leiten.",
+                         "Questo computer segue un maestro: non pu\xC3\xB2 dirigere anche un'infrastruttura.",
+                         "Este ordenador sigue a un maestro: no puede dirigir adem\xC3\xA1s una infraestructura."}},
+    {"refusal_leads", {"This computer leads its infrastructure: it follows no other master.",
+                       "Ce poste dirige son infrastructure : il ne suit aucun autre ma\xC3\xAEtre.",
+                       "Dieser Rechner leitet seine Infrastruktur: Er folgt keinem anderen Master.",
+                       "Questo computer dirige la sua infrastruttura: non segue nessun altro maestro.",
+                       "Este ordenador dirige su infraestructura: no sigue a ning\xC3\xBAn otro maestro."}},
+    {"refusal_generation_running", {"A generation of dialogues is under way: wait for its end, or stop it.",
+                                    "Une g\xC3\xA9n\xC3\xA9ration de dialogues est en cours : attendez sa fin, ou "
+                                    "arr\xC3\xAAtez-la.",
+                                    "Eine Erzeugung von Dialogen l\xC3\xA4uft: Warten Sie auf ihr Ende oder halten Sie "
+                                    "sie an.",
+                                    "\xC3\x88 in corso una generazione di dialoghi: attendetene la fine, o fermatela.",
+                                    "Hay una generaci\xC3\xB3n de di\xC3\xA1logos en curso: espere a que termine o "
+                                    "det\xC3\xA9ngala."}},
+    {"refusal_export_running", {"An export is under way: wait for its end.",
+                                "Une exportation est en cours : attendez sa fin.",
+                                "Ein Export l\xC3\xA4uft: Warten Sie auf sein Ende.",
+                                "\xC3\x88 in corso un'esportazione: attendetene la fine.",
+                                "Hay una exportaci\xC3\xB3n en curso: espere a que termine."}},
+    {"refusal_component_off", {"The component is off, or its workspace is not ready: turn it on in the Overview.",
+                               "Le composant est arr\xC3\xAAt\xC3\xA9, ou son espace de travail n'est pas pr\xC3\xAAt "
+                               ": activez-le dans la Vue d'ensemble.",
+                               "Die Komponente ist aus oder ihr Arbeitsbereich ist nicht bereit: Schalten Sie sie in "
+                               "der \xC3\x9C" "bersicht ein.",
+                               "Il componente \xC3\xA8 spento, o il suo spazio di lavoro non \xC3\xA8 pronto: "
+                               "attivatelo nella Panoramica.",
+                               "El componente est\xC3\xA1 apagado o su espacio de trabajo no est\xC3\xA1 listo: "
+                               "act\xC3\xADvelo en el Resumen."}},
+    {"refusal_roles_stopping", {"The roles of this computer are starting again: try again in a moment.",
+                                "Les r\xC3\xB4les de ce poste red\xC3\xA9marrent : r\xC3\xA9" "essayez dans un "
+                                "instant.",
+                                "Die Rollen dieses Rechners starten neu: Versuchen Sie es gleich noch einmal.",
+                                "I ruoli di questo computer stanno ripartendo: riprovate tra un momento.",
+                                "Los roles de este ordenador se est\xC3\xA1n reiniciando: vuelva a intentarlo en un "
+                                "momento."}},
+    {"refusal_relay_silent", {"The relay does not answer: the component tries again on its own once it answers.",
+                              "Le relais ne r\xC3\xA9pond pas : le composant r\xC3\xA9" "essaie de lui-m\xC3\xAAme "
+                              "d\xC3\xA8s qu'il r\xC3\xA9pond.",
+                              "Das Relay antwortet nicht: Die Komponente versucht es selbst erneut, sobald es "
+                              "antwortet.",
+                              "Il rel\xC3\xA8 non risponde: il componente riprova da solo appena risponde.",
+                              "El rel\xC3\xA9 no responde: el componente lo vuelve a intentar por s\xC3\xAD solo en "
+                              "cuanto responda."}},
+    {"short_join", {"This computer joins the session of its master and sends it what it learns from its documents. "
+                    "Continue?",
+                    "Ce poste rejoint la session de son ma\xC3\xAEtre et lui envoie ce qu'il apprend de ses documents. "
+                    "Continuer\xC2\xA0?",
+                    "Dieser Rechner tritt der Sitzung seines Masters bei und sendet ihr, was er aus seinen Dokumenten "
+                    "lernt. Fortfahren?",
+                    "Questo computer si unisce alla sessione del suo maestro e le invia ci\xC3\xB2 che impara dai suoi "
+                    "documenti. Continuare?",
+                    "Este ordenador se une a la sesi\xC3\xB3n de su maestro y le env\xC3\xAD" "a lo que aprende de "
+                    "sus documentos. \xC2\xBF" "Continuar?"}},
+    {"short_follow", {"This computer follows the master {f}: it takes part in its sessions and sends them what it "
+                      "learns. Continue?",
+                      "Ce poste suit le ma\xC3\xAEtre {f}\xC2\xA0: il prend part \xC3\xA0 ses sessions et leur envoie "
+                      "ce qu'il apprend. Continuer\xC2\xA0?",
+                      "Dieser Rechner folgt dem Master {f}: Er nimmt an dessen Sitzungen teil und sendet ihnen, was er "
+                      "lernt. Fortfahren?",
+                      "Questo computer segue il maestro {f}: partecipa alle sue sessioni e invia loro ci\xC3\xB2 che "
+                      "impara. Continuare?",
+                      "Este ordenador sigue al maestro {f}: participa en sus sesiones y les env\xC3\xAD" "a lo que "
+                      "aprende. \xC2\xBF" "Continuar?"}},
+    {"short_lead", {"This computer leads its infrastructure: it holds the identity its students pin, which never "
+                    "leaves it. Continue?",
+                    "Ce poste dirige son infrastructure\xC2\xA0: il d\xC3\xA9tient l'identit\xC3\xA9 que ses "
+                    "\xC3\xA9l\xC3\xA8ves \xC3\xA9pinglent, qui ne le quitte jamais. Continuer\xC2\xA0?",
+                    "Dieser Rechner leitet seine Infrastruktur: Er h\xC3\xA4lt die Identit\xC3\xA4t, die seine "
+                    "Sch\xC3\xBCler festlegen und die ihn nie verl\xC3\xA4sst. Fortfahren?",
+                    "Questo computer dirige la sua infrastruttura: detiene l'identit\xC3\xA0 che i suoi allievi "
+                    "fissano, che non lo lascia mai. Continuare?",
+                    "Este ordenador dirige su infraestructura: guarda la identidad que fijan sus alumnos, que nunca "
+                    "sale de \xC3\xA9l. \xC2\xBF" "Continuar?"}},
+    {"short_relinquish", {"This computer stops leading its infrastructure. Its identity stays on it, and Lead this "
+                          "infrastructure takes it back. Continue?",
+                          "Ce poste ne dirige plus son infrastructure. Son identit\xC3\xA9 reste sur ce poste, et "
+                          "\xC2\xAB\xC2\xA0" "Diriger cette infrastructure\xC2\xA0\xC2\xBB la reprend. "
+                          "Continuer\xC2\xA0?",
+                          "Dieser Rechner leitet seine Infrastruktur nicht mehr. Seine Identit\xC3\xA4t bleibt auf "
+                          "ihm, und \xE2\x80\x9E" "Diese Infrastruktur leiten\xE2\x80\x9C \xC3\xBC" "bernimmt sie "
+                          "wieder. Fortfahren?",
+                          "Questo computer non dirige pi\xC3\xB9 la sua infrastruttura. La sua identit\xC3\xA0 resta "
+                          "su di esso, e \xC2\xAB" "Dirigi questa infrastruttura\xC2\xBB la riprende. Continuare?",
+                          "Este ordenador deja de dirigir su infraestructura. Su identidad se queda en \xC3\xA9l, y "
+                          "\xC2\xAB" "Dirigir esta infraestructura\xC2\xBB la recupera. \xC2\xBF" "Continuar?"}},
+    {"short_export", {"The model of the session is written to {p}. Continue?",
+                      "Le mod\xC3\xA8le de la session est \xC3\xA9" "crit dans {p}. Continuer\xC2\xA0?",
+                      "Das Modell der Sitzung wird nach {p} geschrieben. Fortfahren?",
+                      "Il modello della sessione viene scritto in {p}. Continuare?",
+                      "El modelo de la sesi\xC3\xB3n se escribe en {p}. \xC2\xBF" "Continuar?"}},
+    {"short_relay", {"The exchanges of this computer go through the relay {h} from now on. Continue?",
+                     "Les \xC3\xA9" "changes de ce poste passent d\xC3\xA9sormais par le relais {h}. "
+                     "Continuer\xC2\xA0?",
+                     "Der Austausch dieses Rechners l\xC3\xA4uft von nun an \xC3\xBC" "ber das Relay {h}. Fortfahren?",
+                     "Gli scambi di questo computer passano d'ora in poi per il rel\xC3\xA8 {h}. Continuare?",
+                     "Los intercambios de este ordenador pasan desde ahora por el rel\xC3\xA9 {h}. \xC2\xBF"
+                     "Continuar?"}},
+    {"short_import", {"The component reads and imports the documents placed in {p}. Continue?",
+                      "Le composant lit et importe les documents d\xC3\xA9pos\xC3\xA9s dans {p}. Continuer\xC2\xA0?",
+                      "Die Komponente liest und importiert die in {p} abgelegten Dokumente. Fortfahren?",
+                      "Il componente legge e importa i documenti depositati in {p}. Continuare?",
+                      "El componente lee e importa los documentos depositados en {p}. \xC2\xBF" "Continuar?"}},
+    {"short_policy", {"This policy gives more of the documents of this computer: {w}. Continue?",
+                      "Cette politique donne davantage des documents de ce poste\xC2\xA0: {w}. Continuer\xC2\xA0?",
+                      "Diese Richtlinie gibt mehr von den Dokumenten dieses Rechners preis: {w}. Fortfahren?",
+                      "Questa politica cede di pi\xC3\xB9 dei documenti di questo computer: {w}. Continuare?",
+                      "Esta pol\xC3\xADtica cede m\xC3\xA1s de los documentos de este ordenador: {w}. \xC2\xBF"
+                      "Continuar?"}},
+    {"short_more_documents", {"its documents given to the sessions",
+                              "ses documents donn\xC3\xA9s aux sessions",
+                              "seine Dokumente f\xC3\xBCr die Sitzungen",
+                              "i suoi documenti dati alle sessioni",
+                              "sus documentos cedidos a las sesiones"}},
+    {"short_more_fictive", {"the fictive values turned off",
+                            "les valeurs fictives d\xC3\xA9sactiv\xC3\xA9" "es",
+                            "die fiktiven Werte ausgeschaltet",
+                            "i valori fittizi disattivati",
+                            "los valores ficticios desactivados"}},
+    {"short_more_protection", {"a weaker protection",
+                               "une protection plus faible",
+                               "ein schw\xC3\xA4" "cherer Schutz",
+                               "una protezione pi\xC3\xB9 debole",
+                               "una protecci\xC3\xB3n m\xC3\xA1s d\xC3\xA9" "bil"}},
+    {"short_more_quota", {"a larger daily quota",
+                          "un quota quotidien plus large",
+                          "ein gr\xC3\xB6\xC3\x9F" "eres Tageskontingent",
+                          "una quota giornaliera pi\xC3\xB9 ampia",
+                          "una cuota diaria mayor"}},
+    {"short_more_teachers", {"its passages read by the teachers of its Albireo",
+                             "ses passages lus par les enseignants de son Albireo",
+                             "seine Passagen von den Lehrern seines Albireo gelesen",
+                             "i suoi passaggi letti dagli insegnanti del suo Albireo",
+                             "sus pasajes le\xC3\xAD" "dos por los profesores de su Albireo"}},
+    {"notify_up_to_date", {"Albireo-Training {v} is up to date.",
+                           "Albireo-Training {v} est \xC3\xA0 jour.",
+                           "Albireo-Training {v} ist auf dem neuesten Stand.",
+                           "Albireo-Training {v} \xC3\xA8 aggiornato.",
+                           "Albireo-Training {v} est\xC3\xA1 actualizado."}},
+    {"notify_update_ready", {"Version {v} is ready: it installs at the next start of the service, or now from the "
+                             "menu.",
+                             "La version {v} est pr\xC3\xAAte : elle s'installe au prochain d\xC3\xA9marrage du "
+                             "service, ou d\xC3\xA8s maintenant depuis le menu.",
+                             "Version {v} ist bereit: Sie wird beim n\xC3\xA4" "chsten Start des Dienstes installiert, "
+                             "oder sofort \xC3\xBC" "ber das Men\xC3\xBC.",
+                             "La versione {v} \xC3\xA8 pronta: si installa al prossimo avvio del servizio, o subito "
+                             "dal menu.",
+                             "La versi\xC3\xB3n {v} est\xC3\xA1 lista: se instala en el pr\xC3\xB3ximo inicio del "
+                             "servicio, o ahora desde el men\xC3\xBA."}},
+    {"notify_update_ready_menu", {"Version {v} is ready: install it from the menu of the icon.",
+                                  "La version {v} est pr\xC3\xAAte : installez-la depuis le menu de l'ic\xC3\xB4ne.",
+                                  "Version {v} ist bereit: Installieren Sie sie \xC3\xBC" "ber das Men\xC3\xBC des "
+                                  "Symbols.",
+                                  "La versione {v} \xC3\xA8 pronta: installatela dal menu dell'icona.",
+                                  "La versi\xC3\xB3n {v} est\xC3\xA1 lista: inst\xC3\xA1lela desde el men\xC3\xBA "
+                                  "del icono."}},
+    {"notify_check_off", {"The updates are not checked on this computer.",
+                          "Les mises \xC3\xA0 jour ne sont pas recherch\xC3\xA9" "es sur cet ordinateur.",
+                          "Auf diesem Rechner wird nicht nach Updates gesucht.",
+                          "Su questo computer gli aggiornamenti non vengono cercati.",
+                          "En este ordenador no se buscan actualizaciones."}},
     {"rejected_question", {"question, {r}", "question, {r}", "Frage, {r}", "domanda, {r}", "pregunta, {r}"}},
     {"rejected_identity", {"identity", "identit\xC3\xA9", "Identit\xC3\xA4t", "identit\xC3\xA0", "identidad"}},
     {"rejected_language", {"language", "langue", "Sprache", "lingua", "idioma"}},
@@ -3286,6 +3631,47 @@
                "\xC3\x9C" "ber Albireo-Training",
                "Informazioni su Albireo-Training",
                "Acerca de Albireo-Training"}},
+    {"hero_update_cut", {"An update was cut short",
+                         "Une mise \xC3\xA0 jour a \xC3\xA9t\xC3\xA9 interrompue",
+                         "Eine Aktualisierung wurde unterbrochen",
+                         "Un aggiornamento \xC3\xA8 stato interrotto",
+                         "Una actualizaci\xC3\xB3n se interrumpi\xC3\xB3"}},
+    {"hero_update_cut_detail", {"The update to version {v} stopped before its end. Nothing runs until its installer "
+                                "runs again, or until the service restarts from the menu of the icon: the update then "
+                                "ends, or the previous version comes back.",
+                                "La mise \xC3\xA0 jour vers la version {v} s'est arr\xC3\xAAt\xC3\xA9" "e avant sa "
+                                "fin. Rien ne s'ex\xC3\xA9" "cute tant que son programme d'installation n'a pas "
+                                "\xC3\xA9t\xC3\xA9 relanc\xC3\xA9 ou que le service n'a pas red\xC3\xA9marr\xC3\xA9 "
+                                "depuis le menu de l'ic\xC3\xB4ne : la mise \xC3\xA0 jour s'ach\xC3\xA8ve alors, ou "
+                                "la version pr\xC3\xA9" "c\xC3\xA9" "dente revient.",
+                                "Die Aktualisierung auf Version {v} wurde vor ihrem Ende unterbrochen. Nichts "
+                                "l\xC3\xA4uft, bis ihr Installationsprogramm erneut ausgef\xC3\xBChrt oder der Dienst "
+                                "\xC3\xBC" "ber das Men\xC3\xBC des Symbols neu gestartet wird: Die Aktualisierung "
+                                "wird dann abgeschlossen, oder die vorherige Version kehrt zur\xC3\xBC" "ck.",
+                                "L'aggiornamento alla versione {v} si \xC3\xA8 interrotto prima della fine. Nulla "
+                                "viene eseguito finch\xC3\xA9 il suo programma di installazione non viene avviato di "
+                                "nuovo o il servizio non viene riavviato dal menu dell'icona: l'aggiornamento allora "
+                                "si conclude, oppure torna la versione precedente.",
+                                "La actualizaci\xC3\xB3n a la versi\xC3\xB3n {v} se detuvo antes de terminar. No se "
+                                "ejecuta nada hasta que se vuelva a ejecutar su instalador o se reinicie el servicio "
+                                "desde el men\xC3\xBA del icono: la actualizaci\xC3\xB3n termina entonces, o vuelve la "
+                                "versi\xC3\xB3n anterior."}},
+    {"hero_workspace_closed", {"The workspace is not open",
+                               "L'espace de travail n'est pas ouvert",
+                               "Der Arbeitsbereich ist nicht ge\xC3\xB6" "ffnet",
+                               "Lo spazio di lavoro non \xC3\xA8 aperto",
+                               "El espacio de trabajo no est\xC3\xA1 abierto"}},
+    {"hero_workspace_closed_detail", {"The roles stay stopped until the service starts again with a workspace it can "
+                                      "open. Reason given by the service: {e}",
+                                      "Les r\xC3\xB4les restent arr\xC3\xAAt\xC3\xA9s jusqu'au prochain "
+                                      "d\xC3\xA9marrage du service avec un espace de travail qu'il peut ouvrir. "
+                                      "Raison donn\xC3\xA9" "e par le service : {e}",
+                                      "Die Rollen bleiben angehalten, bis der Dienst mit einem Arbeitsbereich neu "
+                                      "startet, den er \xC3\xB6" "ffnen kann. Vom Dienst genannter Grund: {e}",
+                                      "I ruoli restano fermi finch\xC3\xA9 il servizio non riparte con uno spazio di "
+                                      "lavoro che pu\xC3\xB2 aprire. Motivo indicato dal servizio: {e}",
+                                      "Los roles siguen detenidos hasta que el servicio vuelva a iniciarse con un "
+                                      "espacio de trabajo que pueda abrir. Motivo indicado por el servicio: {e}"}},
     {"hero_unconfined", {"The confinement is not ensured",
                          "Le confinement n'est pas assur\xC3\xA9",
                          "Die Abschottung ist nicht gew\xC3\xA4hrleistet",

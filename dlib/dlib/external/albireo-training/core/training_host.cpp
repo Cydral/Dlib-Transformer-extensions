@@ -48,6 +48,18 @@ namespace training
 #endif
         }
 
+        /*
+            Whether a file of the folder of the state is gone: the folder lists its files, the record of the host among
+            them, and not that one. A folder that cannot be listed, or a file there that cannot be read now, is no file
+            gone (0.9.0).
+        */
+        bool gone_from(const std::string& folder, const std::string& name)
+        {
+            const std::vector<std::string> names = list_dir(folder);
+            return std::find(names.begin(), names.end(), "host.record") != names.end() &&
+                std::find(names.begin(), names.end(), name) == names.end();
+        }
+
         // An area of the workspace that the host purges: 32 hexadecimal digits in lower case, never empty, which the
         // journal would read as every area (0.2.0).
         bool area_name(const std::string& area)
@@ -608,12 +620,21 @@ namespace training
         std::unique_ptr<installation>& slot = name == "master" ? master_role_ : student_role_;
         if (slot)
             return *slot;
-        // The token of an installation is drawn once and kept sealed: the relay knows the installation by it.
+        /*
+            The token of an installation is drawn once and kept sealed: the relay knows the installation by it. A file
+            the disk does not give now is never taken for an absent one (0.9.0): drawn again, the token would make the
+            relay forget the installation and its sessions. What needs the role waits, and reads the file again at its
+            next attempt.
+        */
         const std::string path = join_path(folder_, "installation-" + name + ".token");
         std::string token;
         std::string sealed;
-        if (file_exists(path) && read_file(path, sealed, 1 << 16))
+        if (file_exists(path))
+        {
+            if (!read_file(path, sealed, 1 << 16))
+                throw std::runtime_error("the token of the installation cannot be read now");
             token = services_.open(sealed);
+        }
         if (token.size() != 64)
         {
             token = to_hex(random_bytes(32));
@@ -640,6 +661,15 @@ namespace training
         return record_["identity"]["private"].as_string().size() > 0;
     }
 
+    std::string training_host::installation_id(const std::string& role_name)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (role_name != "master" && role_name != "student")
+            throw std::invalid_argument("a role is master or student");
+        return role(role_name).id;
+    }
+
     std::string training_host::master_fingerprint() const
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
@@ -663,9 +693,30 @@ namespace training
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         check_running();
-        if (!record_["identity"]["fingerprint"].as_string().empty())
+        const json& kept = record_;
+        if (!kept["identity"]["fingerprint"].as_string().empty())
             throw std::runtime_error(is_master() ? "this computer already leads this infrastructure"
                 : "this computer follows a master already: it cannot lead one");
+        // The identity this computer set aside when it stopped leading comes back (0.9.0): the students that pinned
+        // it, and the relay that names it, need nothing. A copy first: the record may grow under a reference to it.
+        if (!kept["retired_identity"]["private"].as_string().empty())
+        {
+            const json before = record_, retired = kept["retired_identity"];
+            record_["identity"] = retired;
+            record_.erase("retired_identity");
+            try
+            {
+                save_record();
+            }
+            catch (...)
+            {
+                record_ = before;
+                throw;
+            }
+            event("this computer leads its infrastructure again (" + record_["identity"]["fingerprint"].as_string() +
+                ")");
+            return record_["identity"]["fingerprint"].as_string();
+        }
         const key_pair identity = key_pair::generate();
         json held = json::object();
         held["private"] = identity.private_pem();
@@ -676,6 +727,33 @@ namespace training
         event("the identity of the master of this infrastructure is drawn on this computer (" +
             held["fingerprint"].as_string() + ")");
         return held["fingerprint"].as_string();
+    }
+
+    void training_host::relinquish_master()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!is_master())
+            throw std::runtime_error("this computer leads no infrastructure");
+        const json& held = record_;
+        if (held["masters"].size() > 0)
+            throw std::runtime_error("the pool of this master holds sessions: purge them before it stops leading");
+        // A copy first: the record may grow under a reference to it. A record that cannot be written changes nothing.
+        const json before = record_, identity = static_cast<const json&>(record_)["identity"];
+        const std::string fingerprint = identity["fingerprint"].as_string();
+        record_["retired_identity"] = identity;
+        record_.erase("identity");
+        try
+        {
+            save_record();
+        }
+        catch (...)
+        {
+            record_ = before;
+            throw;
+        }
+        event("this computer no longer leads its infrastructure (" + fingerprint + "): its identity stays on it, "
+            "for a lead taken again");
     }
 
     void training_host::pin_master(const std::string& fingerprint, const std::vector<std::string>& acts)
@@ -860,11 +938,16 @@ namespace training
 
     std::string training_host::secret()
     {
-        // The secret of the computer from which the keys of the corpora derive, drawn once and kept sealed.
+        // The secret of the computer from which the keys of the corpora derive, drawn once and kept sealed; a file the
+        // disk does not give now is never taken for an absent one (0.9.0), which would lose every corpus.
         const std::string path = join_path(folder_, "corpus.secret");
         std::string sealed, value;
-        if (file_exists(path) && read_file(path, sealed, 1 << 16))
+        if (file_exists(path))
+        {
+            if (!read_file(path, sealed, 1 << 16))
+                throw std::runtime_error("the secret of the corpora cannot be read now");
             value = services_.open(sealed);
+        }
         if (value.size() != 32)
         {
             value = random_bytes(32);
@@ -900,6 +983,20 @@ namespace training
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         stopped_ = false;
+        // A removal of everything that a stop or a power loss cut (uninstall()) goes to its end: no role starts over
+        // what it removed.
+        const json& marked = record_;
+        if (marked["uninstalling"].as_bool(false))
+        {
+            event("uninstall: a removal that a stop cut short goes to its end; no role starts");
+            if (!remove_everything())
+            {
+                // No role runs over a record that still holds what the removal takes away.
+                stopped_ = true;
+                event("uninstall: the removal stays unfinished until the next start of the service");
+            }
+            return;
+        }
         /*
             The datasets kept between sessions (D15) that a change made while the roles were off reaches: another
             processing, a local policy that would read their documents otherwise, a hold no subscription takes.
@@ -935,6 +1032,8 @@ namespace training
                 continue;
             try
             {
+                if (entry.second["created"].as_bool(false) && orphan_master(session))
+                    continue;
                 if (entry.second["created"].as_bool(false))
                     start_master_runner(session, true);
                 else
@@ -1093,6 +1192,21 @@ namespace training
         throw std::runtime_error("no session of a master runs here");
     }
 
+    bool training_host::orphan_master(const std::string& session)
+    {
+        master_slot& s = slot(session);
+        const json& kept = record_;
+        if (s.runner || s.pending ||
+                !gone_from(folder_, kept["masters"][session]["checkpoint"].str("master-" + session + ".checkpoint")))
+            return false;
+        json& m = masters()[session];
+        m["purging"] = true;
+        m["purge_alone"] = false;
+        save_record();
+        event("master: session " + session + " has no checkpoint left; it is closed on the relay and purged");
+        return true;
+    }
+
     void training_host::start_master_runner(const std::string& session, bool resume)
     {
         const json& m = masters()[session];
@@ -1140,6 +1254,7 @@ namespace training
     void training_host::publish_master(const std::string& session)
     {
         std::string lookup, description, join_key, grant;
+        bool sent_before = false;
         installation* r = nullptr;
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
@@ -1151,18 +1266,42 @@ namespace training
             if (s.publishing || m["created"].as_bool(false) || m.contains("create_error") ||
                     m["destroyed"].as_bool(false))
                 return;
-            r = &role("master");
+            try
+            {
+                r = &role("master");
+            }
+            catch (const std::exception& e)
+            {
+                // The installation that the disk does not give now: the creation waits a minute, told once a try.
+                s.publish_retry_at = services_.clock() + 60;
+                event("master: session " + session + " waits for the installation of the master (" + e.what() + ")");
+                throw;
+            }
             if (!s.store)
                 s.store = store_for("master", session);
             if (!s.pending)
             {
                 if (!s.store->exists())
                 {
-                    // The creation stopped before the first checkpoint: nothing of it reached the relay.
+                    /*
+                        The creation stopped before the first checkpoint: nothing of it reached the relay. The parts
+                        its checkpoint may have written before the stop go with the next purge of the leftovers
+                        (0.9.0), rather than holding room of the workspace for good.
+                    */
                     event("master: the creation of session " + session + " stopped before its checkpoint; nothing "
                         "to resume");
                     release_former(session);
                     masters().erase(session);
+                    const std::string area = master_area(session);
+                    json& leftovers = record_["leftover_areas"];
+                    if (!leftovers.is_array())
+                        leftovers = json::array();
+                    bool listed = false;
+                    for (const json& a : leftovers.elements())
+                        listed = listed || a.as_string() == area;
+                    if (!listed && area_name(area))
+                        leftovers.push_back(area);
+                    leftovers_retry_at_ = services_.clock();
                     save_record();
                     slots_.erase(session);
                     return;
@@ -1220,6 +1359,29 @@ namespace training
             lookup = keys.lookup_id;
             join_key = keys.join_key;
             grant = m["grant"].as_string();
+            /*
+                Whether a request of creation left already (0.9.0), marked on the disk before the first one: the relay
+                checks the grant before the name, so that a refusal of a later request does not tell that the session
+                was never created, its answer lost on the way.
+            */
+            sent_before = m["create_sent"].as_bool(false);
+            if (!sent_before)
+            {
+                // The mark is held only once on the disk: a record that cannot be written sends nothing, and the
+                // creation waits a minute, told once a try.
+                masters()[session]["create_sent"] = true;
+                try
+                {
+                    save_record();
+                }
+                catch (const std::exception& e)
+                {
+                    masters()[session].erase("create_sent");
+                    s.publish_retry_at = services_.clock() + 60;
+                    event("master: session " + session + " waits for its record (" + e.what() + ")");
+                    throw;
+                }
+            }
             s.publishing = true;
         }
         try
@@ -1236,9 +1398,22 @@ namespace training
                 slot(session).publishing = false;
                 if (stopped_ || !masters().contains(session))
                     throw std::runtime_error("the roles are stopping: try again in a moment");
+                /*
+                    The relay refuses a grant, or an infrastructure its line masters does not name, before it writes
+                    anything: a session whose first request is so refused goes whole, and the administrator creates
+                    it again once the grant or the settings of the relay serve, with no purge (0.9.0). A later request
+                    may follow one that the relay took, its answer lost: that session waits for its purge, which
+                    closes it on the relay.
+                */
+                if (!sent_before && f.status() == 403 && (f.code() == "grant" || f.code() == "infrastructure"))
+                {
+                    withdraw_master(session);
+                    event(std::string("master: the relay refused the session (") + f.what() + "); it is withdrawn");
+                    throw std::runtime_error(std::string("the relay refused the session (") + f.what() + ")");
+                }
                 if (!f.transient() && !f.full())
                 {
-                    // A refusal stays: the administrator purges the session, then creates another; a version
+                    // Another refusal stays: the administrator purges the session, then creates another; a version
                     // refused gives its schema back to the version it was to replace.
                     masters()[session]["create_error"] = std::string(f.what());
                     release_former(session);
@@ -1268,6 +1443,7 @@ namespace training
             return;
         masters()[session]["created"] = true;
         masters()[session].erase("grant");
+        masters()[session].erase("create_sent");
         // The version runs: the former one it paused stays paused, its members moving to the version.
         for (auto& entry : masters().items())
         {
@@ -1285,6 +1461,43 @@ namespace training
             slot(session).runner->dissolve("master_stopped");
             slot(session).dissolving = true;
         }
+    }
+
+    void training_host::withdraw_master(const std::string& session)
+    {
+        /*
+            The caller holds m_. The files go before the record: a stop between them leaves a session whose
+            checkpoint is gone and that publish_master() drops at the next start, never files that no record names.
+        */
+        const std::string area = master_area(session);
+        const json& record = record_;
+        const std::string orders = record["masters"][session]["orders"].str("master-" + session + ".orders");
+        master_slot& s = slot(session);
+        s.pending.reset();
+        bool left = false;
+        try
+        {
+            if (s.store)
+                s.store->erase();
+            else
+                store_for("master", session)->erase();
+            remove_file(join_path(folder_, orders));
+            if (services_.purge)
+                services_.purge(area);
+            left = services_.j != nullptr && !services_.j->files(area).empty();
+        }
+        catch (const std::exception& e)
+        {
+            left = true;
+            event(std::string("master: files of session ") + session + " stay to purge (" + e.what() + ")");
+        }
+        s.store.reset();
+        release_former(session);
+        masters().erase(session);
+        slots_.erase(session);
+        if (left)
+            leave_for_later(area);
+        save_record();
     }
 
     void training_host::clear_version_mark(const std::string& session)
@@ -1574,9 +1787,10 @@ namespace training
             throw std::runtime_error("the default schema of the pool pauses, and is never destroyed");
         if (masters()[session]["destroyed"].as_bool(false))
             throw std::runtime_error("this schema is destroyed already");
-        // Copies: the record changes below.
+        // Copies: the record changes below, and comes back as it was when it cannot be written.
         const std::string lineage = masters()[session]["lineage"].str(session);
         const std::string schema_name = masters()[session]["schema"].as_string();
+        const json before = record_;
         json& students = record_["students"];
         if (!students.is_object())
             students = json::object();
@@ -1594,19 +1808,36 @@ namespace training
                     known.second["schema"] = fallback;
                 known.second["schema_since"] = services_.clock() + 86400;
             }
-        // Every version of the schema ends: its members stop and purge what they produced for it.
+        /*
+            Every version of the schema ends: its members stop and purge what they produced for it. The record says so
+            before any runner is told (0.9.0): a cut of the power between the two leaves a schema destroyed whose
+            sessions end at the next start, never sessions ended under a schema that is not.
+        */
+        std::vector<std::string> ending;
         for (auto& entry : masters().items())
             if (entry.second["lineage"].str(entry.first) == lineage)
             {
                 entry.second["destroyed"] = true;
-                master_slot& s = slot(entry.first);
-                if (s.runner && !s.runner->snapshot().ended)
-                {
-                    s.runner->dissolve("master_stopped");
-                    s.dissolving = true;
-                }
+                ending.push_back(entry.first);
             }
-        save_record();
+        try
+        {
+            save_record();
+        }
+        catch (...)
+        {
+            record_ = before;
+            throw;
+        }
+        for (const std::string& version : ending)
+        {
+            master_slot& s = slot(version);
+            if (s.runner && !s.runner->snapshot().ended)
+            {
+                s.runner->dissolve("master_stopped");
+                s.dissolving = true;
+            }
+        }
         event("master: the schema \"" + schema_name + "\" is destroyed; its computers join the default schema in a "
             "day");
     }
@@ -2183,10 +2414,12 @@ namespace training
                 d.distillation = distillation;
                 engine->description(d);
             }
-            // The keys reach the disk first, then the record of the host, then the relay.
-            std::unique_ptr<workspace_checkpoint_store> store = store_for("master", session);
-            store->erase();
-            engine->checkpoint(*store);
+            /*
+                The record of the host reaches the disk first, the session not created yet, then its keys in its
+                checkpoint, then the relay: a stop between the record and the checkpoint leaves a session that
+                publish_master() drops, the parts already written purged with the leftovers, never a checkpoint
+                that no record names (0.9.0).
+            */
             remove_file(join_path(folder_, "master-" + session + ".orders"));
             json m = json::object();
             m["schema"] = schema["name"].as_string();
@@ -2223,6 +2456,53 @@ namespace training
             if (!supersedes.empty())
                 masters()[supersedes]["superseded"] = session;
             save_record();
+            std::unique_ptr<workspace_checkpoint_store> store = store_for("master", session);
+            try
+            {
+                store->erase();
+                engine->checkpoint(*store);
+            }
+            catch (...)
+            {
+                /*
+                    A checkpoint that cannot be written takes the session out of the record again, and a version gives
+                    its schema back; the parts it wrote go with it, or with the purge of the leftovers when they cannot
+                    go now.
+                */
+                bool erased = false;
+                try
+                {
+                    store->erase();
+                    erased = services_.j == nullptr || services_.j->files(master_area(session)).empty();
+                }
+                catch (const std::exception&)
+                {
+                }
+                if (!erased)
+                {
+                    const std::string area = master_area(session);
+                    json& leftovers = record_["leftover_areas"];
+                    if (!leftovers.is_array())
+                        leftovers = json::array();
+                    bool listed = false;
+                    for (const json& a : leftovers.elements())
+                        listed = listed || a.as_string() == area;
+                    if (!listed && area_name(area))
+                        leftovers.push_back(area);
+                    leftovers_retry_at_ = services_.clock();
+                }
+                release_former(session);
+                masters().erase(session);
+                try
+                {
+                    save_record();
+                }
+                catch (const std::exception&)
+                {
+                    // The record written last names a session without checkpoint, which publish_master() drops.
+                }
+                throw;
+            }
             master_slot& s = slot(session);
             s.store = std::move(store);
             s.pending = std::move(engine);
@@ -3116,7 +3396,9 @@ namespace training
                     return ws->budget() - ws->used() - std::max(0LL, reserve - held);
                 };
             // The policy the subscription joined with, which it keeps for its life.
-            const distillation_settings settings = generation_settings(s["description"]["distillation"]);
+            distillation_settings settings = generation_settings(s["description"]["distillation"]);
+            // The answers of a session of adapters keep within their bound: its examples take 1024 tokens at most.
+            settings.bounded_answers = low_rank;
             const std::vector<std::string> languages = settings.languages;
             generation.reset(new student_generation(services_.teachers, corpus, session, settings,
                 [local] { return local; },
@@ -3363,7 +3645,8 @@ namespace training
                         "the policy of this computer does not give");
                 // The dialogues of a teacher, and the checkpoints of the subscription beside them: the parameters of
                 // the architecture, or of the adapters of a fine tuning.
-                const distillation_settings g = generation_settings(desc.body["distillation"]);
+                distillation_settings g = generation_settings(desc.body["distillation"]);
+                g.bounded_answers = low_rank;
                 const long long dialogues = g.dialogues * student_generation::dialogue_bytes(g);
                 long long parameters = 0;
                 if (low_rank)
@@ -4586,9 +4869,14 @@ namespace training
                         {
                             // A session whose restore failed at the start of the roles is taken again.
                             s.restore_retry_at = services_.clock() + std::max<long long>(60, services_.restart_seconds);
-                            start_master_runner(session, true);
-                            s.restore_retry_at = 0;
-                            event("master: session " + session + " restored after a failed start");
+                            if (orphan_master(session))
+                                s.restore_retry_at = 0;
+                            else
+                            {
+                                start_master_runner(session, true);
+                                s.restore_retry_at = 0;
+                                event("master: session " + session + " restored after a failed start");
+                            }
                         }
                         else if (destroyed && !created && !s.publishing)
                         {
@@ -4659,9 +4947,14 @@ namespace training
             of the master on the first and only those of a student on the others.
         */
         json role_held = json::object();
-        const std::string pinned = record_["identity"]["fingerprint"].as_string();
-        role_held["master"] = !record_["identity"]["private"].as_string().empty();
+        // Read only: the status adds nothing to the record.
+        const json& held_record = record_;
+        const std::string pinned = held_record["identity"]["fingerprint"].as_string();
+        role_held["master"] = !held_record["identity"]["private"].as_string().empty();
         role_held["fingerprint"] = pinned;
+        // The identity this computer set aside when it stopped leading, which a lead takes back (0.9.0).
+        if (!held_record["retired_identity"]["fingerprint"].as_string().empty())
+            role_held["retired"] = held_record["retired_identity"]["fingerprint"].as_string();
         if (!pinned.empty())
         {
             const identity_state state = identity_in_force();
@@ -5151,15 +5444,34 @@ namespace training
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+        /*
+            From here the removal goes to its end: the mark reaches the disk first, so that a stop or a power loss in
+            the middle leaves no role to restore over what is gone, the next start finishing it.
+        */
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            record_["uninstalling"] = true;
+            save_record();
+        }
+        if (!remove_everything())
+            throw std::runtime_error("files of the roles could not be removed now; the removal goes on at the next "
+                "start of the service");
+        report["purged"] = true;
+        return report;
+    }
+
+    bool training_host::remove_everything()
+    {
         std::shared_ptr<student_corpus> corpus;
         std::string student_session;
         std::vector<std::string> master_sessions;
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
             corpus.swap(corpus_);
-            if (record_.contains("student"))
-                student_session = record_["student"]["session"].as_string();
-            for (const auto& entry : masters().items())
+            const json& kept = record_;
+            if (kept.contains("student"))
+                student_session = kept["student"]["session"].as_string();
+            for (const auto& entry : kept["masters"].items())
                 master_sessions.push_back(entry.first);
             for (auto& entry : slots_)
                 entry.second->pending.reset();
@@ -5170,46 +5482,57 @@ namespace training
             corpus->wait_idle();
         }
         std::lock_guard<std::recursive_mutex> lock(m_);
+        /*
+            Each removal goes on whatever the one before it did; one that fails keeps the mark and the record, so that
+            the next start of the roles takes the removal up again (start()).
+        */
+        bool whole = true;
+        const auto step = [&](const std::function<void()>& removal) {
+            try
+            {
+                removal();
+            }
+            catch (const std::exception& e)
+            {
+                whole = false;
+                event(std::string("uninstall: ") + e.what() + "; the removal goes on at the next start");
+            }
+        };
+        const json& kept = record_;
         for (const std::string& session : master_sessions)
         {
-            master_slot& s = slot(session);
-            (s.store ? std::move(s.store) : store_for("master", session))->erase();
-            remove_file(join_path(folder_, masters()[session]["orders"].str("master-" + session + ".orders")));
-            if (services_.purge)
-                services_.purge(master_area(session));
+            step([&] {
+                master_slot& s = slot(session);
+                (s.store ? std::move(s.store) : store_for("master", session))->erase();
+                remove_file(join_path(folder_, kept["masters"][session]["orders"].str("master-" + session +
+                    ".orders")));
+                if (services_.purge)
+                    services_.purge(master_area(session));
+            });
         }
         slots_.clear();
         if (!student_session.empty())
-        {
-            (student_store_ ? std::move(student_store_) : store_for("student", student_session))->erase();
-            if (services_.purge)
-                services_.purge(student_session);
-        }
+            step([&] {
+                (student_store_ ? std::move(student_store_) : store_for("student", student_session))->erase();
+                if (services_.purge)
+                    services_.purge(student_session);
+            });
         student_store_.reset();
         // The datasets kept between sessions go too, the one of the subscription included (D15).
-        const json& kept = record_;
         if (kept["datasets"].is_object() && services_.purge)
             for (const auto& entry : kept["datasets"].items())
-                services_.purge(entry.first);
+                step([&] { services_.purge(entry.first); });
         // And the files that earlier purges left, which a program held then (0.2.0).
         if (kept["leftover_areas"].is_array() && services_.purge)
             for (const json& area : kept["leftover_areas"].elements())
-            {
-                try
-                {
-                    services_.purge(area.as_string());
-                }
-                catch (const std::exception& e)
-                {
-                    event(std::string("uninstall: files left by a purge stay (") + e.what() + ")");
-                }
-            }
+                step([&] { services_.purge(area.as_string()); });
+        if (!whole)
+            return false;
         record_ = json::object();
         for (const char* name : {"host.record", "master.orders", "corpus.secret", "installation-master.token",
                                  "installation-student.token", "master.checkpoint", "student.checkpoint"})
             remove_file(join_path(folder_, name));
-        report["purged"] = true;
-        return report;
+        return true;
     }
 }
 }

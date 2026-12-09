@@ -9,8 +9,8 @@
 
 /*
     The words the window gives the values of the service, in the language of the window: why a session ended, a
-    teacher as the catalog of Albireo names it, and a schema. A text is UTF-8; nothing here reads a control, a file
-    or the service, so that every sentence is tested on any system.
+    teacher as the catalog of Albireo names it, a schema, and why the service refused an action. A text is UTF-8;
+    nothing here reads a control, a file or the service, so that every sentence is tested on any system.
 */
 
 namespace albireo
@@ -29,6 +29,16 @@ namespace window_model
     // A schema of the pool of the master as its list names it: its name, its version, whether it is the default one,
     // and why its current session ended.
     std::string schema_line(const json& schema, language l);
+
+    /*!
+        ensures
+            - Returns the key of the text that says in plain words why the service, or the relay through it, refused an
+              action, from the words of its error (0.9.0): the refusals of the first steps of an infrastructure (the
+              grant of the operator, the infrastructure the relay serves, the master and its sessions, the component
+              off, a work under way, a relay that does not answer). Returns "" for any other error, which the window
+              says as a failure, the error as its detail.
+    !*/
+    std::string plain_refusal(const std::string& error);
 }
 }
 }

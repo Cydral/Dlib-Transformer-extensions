@@ -107,12 +107,13 @@ namespace training
                 The database of the state of the component (training.db, SQLite):
                     - the intents: a transition writes its intent before its effects and marks it
                       done after them, so that the program, started again after a power loss,
-                      replays what an intent left unfinished; every step of a transition can be
-                      replayed and reaches the same state;
+                      replays what an intent left unfinished. The corpora of Pseudalis use them
+                      alone (create_corpus, forget_corpus, core/pseudonymize.cpp); the roles keep
+                      their transitions in the record of the host and in their checkpoints;
                     - the registry of the files the component produces, each entered before it
                       exists, which the purge walks: the disk itself is never walked;
-                    - the messages to send, kept until the relay acknowledges them, a purge
-                      included, so that an unsubscription or a dissolution reaches its recipients;
+                    - a table of messages to send (enqueue(), outbox(), acknowledge()), which no
+                      role writes: the runners keep what they send in their checkpoints;
                     - named values: the role, the session, the frozen policy and its fingerprint;
                     - the documents a session considered, each under a keyed hash of its path with
                       its description sealed, which the Data tab shows and the purge erases.

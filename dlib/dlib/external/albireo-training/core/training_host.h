@@ -422,8 +422,13 @@ namespace training
                   or the one this computer pinned when it was installed, in 64 hexadecimal digits.
                 - become_master() draws the identity of a master on this computer, once: the private
                   half never leaves it, and the fingerprint returned is what the students of this
-                  infrastructure pin. It throws when this computer already holds an identity or pinned
-                  another one.
+                  infrastructure pin. A computer that stopped leading takes back the identity it set aside,
+                  under the same fingerprint (0.9.0). It throws when this computer already holds an identity
+                  or pinned another one.
+                - relinquish_master() makes this computer stop leading its infrastructure once its pool holds
+                  no session (0.9.0): its identity is set aside, sealed with the record of the roles, for
+                  become_master() to take back, and the computer then leads nothing and may follow a master.
+                  It throws while this computer leads no infrastructure or its pool holds a session.
                 - pin_master() records the identity a student takes its sessions from, and the acts of
                   succession and revocation published for it; it throws when this computer leads
                   sessions of its own, and replaces what was pinned otherwise.
@@ -432,7 +437,11 @@ namespace training
         // The identity in force for this computer, followed from what it pinned through the acts it holds.
         identity_state identity_in_force() const;
         std::string master_fingerprint() const;
+        // The identifier the relay knows the installation of a role by, "master" or "student": 32 hexadecimal digits,
+        // drawn with the token of the role at its first use and kept with it (0.9.0).
+        std::string installation_id(const std::string& role_name);
         std::string become_master();
+        void relinquish_master();
         void pin_master(const std::string& fingerprint, const std::vector<std::string>& acts);
         void accept(const std::string& key_id);
         void decline(const std::string& key_id);
@@ -634,8 +643,25 @@ namespace training
         void clear_version_mark(const std::string& session);
         // Starts the runner of a session the relay holds; the caller holds m_.
         void start_master_runner(const std::string& session, bool resume);
+        /*
+            A session of a master whose checkpoint is gone (a stop in the middle of a removal, a disk that lost it)
+            cannot be restored: it is marked to purge, closed on the relay first, in place of a restore tried again
+            every minute (0.9.0). True when it was so marked.
+        */
+        bool orphan_master(const std::string& session);
+        /*
+            What uninstall() removes once the roles stopped, which start() finishes when a stop cut it (0.9.0): false
+            when a removal failed, the mark and the record kept for the next start.
+        */
+        bool remove_everything();
         // Creates on the relay the session the record names, outside the lock, then starts its runner.
         void publish_master(const std::string& session);
+        /*
+            Removes a session that the relay refused before writing anything of it, for its grant or for the line
+            masters of its settings: its checkpoint, its orders, its record and its slot, a version giving its
+            schema back; the files a program holds go with the purge of the leftovers (0.9.0). The caller holds m_.
+        */
+        void withdraw_master(const std::string& session);
         void start_student(bool resume);
         dlib::parameter_layout layout_of(const std::string& architecture);
         // The layout of the adapters of a subscription of adapters (its record), as the description of its session

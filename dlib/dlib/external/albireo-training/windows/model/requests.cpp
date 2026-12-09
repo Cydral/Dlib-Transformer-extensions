@@ -285,6 +285,123 @@ namespace window_model
         return end && *end == '\0' && errno == 0 ? v : def;
     }
 
+    namespace
+    {
+        /*
+            A path as the confirmation shows it, without the marks of direction of Unicode (U+061C, U+200E, U+200F,
+            U+202A to U+202E, U+2066 to U+2069), which would show its names in another order than Windows reads them.
+        */
+        std::string plain_direction(const std::string& path)
+        {
+            std::string out;
+            for (size_t i = 0; i < path.size(); ++i)
+            {
+                const unsigned char a = static_cast<unsigned char>(path[i]);
+                const unsigned char b = i + 1 < path.size() ? static_cast<unsigned char>(path[i + 1]) : 0;
+                const unsigned char c = i + 2 < path.size() ? static_cast<unsigned char>(path[i + 2]) : 0;
+                if (a == 0xD8 && b == 0x9C)
+                {
+                    ++i;
+                    continue;
+                }
+                if (a == 0xE2 && ((b == 0x80 && (c == 0x8E || c == 0x8F || (c >= 0xAA && c <= 0xAE))) ||
+                        (b == 0x81 && c >= 0xA6 && c <= 0xA9)))
+                {
+                    i += 2;
+                    continue;
+                }
+                out += path[i];
+            }
+            return out;
+        }
+
+        // The host of an address of the relay, as its grants name it (relay_settings::relay_name()): the authority
+        // up to its first "/", "?" or "#", without its port, in lower case; empty for an address out of that form.
+        std::string relay_host(const std::string& url)
+        {
+            const size_t colon = url.find("://");
+            if (colon == std::string::npos)
+                return std::string();
+            const size_t start = colon + 3;
+            const size_t end = url.find_first_of("/?#", start);
+            const std::string authority = url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (authority.empty() || authority.find('@') != std::string::npos)
+                return std::string();
+            std::string host = authority[0] == '[' ? authority.substr(0, authority.find(']') + 1) :
+                authority.substr(0, authority.find(':'));
+            for (char& c : host)
+            {
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+                if (static_cast<unsigned char>(c) < 33 || static_cast<unsigned char>(c) > 126)
+                    return std::string();
+            }
+            return host;
+        }
+    }
+
+    std::string sensitive_sentence(const std::string& action, const json& requests, const json& status, language l)
+    {
+        const json& q = requests.is_array() && requests.size() > 0 ? requests.elements()[0] : json();
+        if (action == "join")
+            return text("short_join", l);
+        if (action == "follow")
+            return say("short_follow", l, {{"{f}", plain_direction(q["fingerprint"].as_string())}});
+        if (action == "lead")
+            return text("short_lead", l);
+        if (action == "relinquish")
+            return text("short_relinquish", l);
+        if (action == "export")
+            return say("short_export", l, {{"{p}", plain_direction(q["folder"].as_string())}});
+        if (action == "save" && q["type"].as_string() == "relay")
+        {
+            // Another address of the relay; a grant entered alone over the same address asks nothing more.
+            const std::string url = q["settings"]["url"].as_string();
+            if (url.empty() || url == status["relay"]["url"].as_string())
+                return std::string();
+            // The host the service takes from the address, which its grants name; the address whole otherwise.
+            const std::string host = relay_host(url);
+            return say("short_relay", l, {{"{h}", plain_direction(host.empty() ? url : host)}});
+        }
+        if (action == "save_folders" && q["type"].as_string() == "account_folders")
+        {
+            const std::string folder = q["folders"]["import_folder"].as_string();
+            return folder.empty() ? std::string() : say("short_import", l, {{"{p}", plain_direction(folder)}});
+        }
+        if (action == "save_policy" && q["type"].as_string() == "policy")
+        {
+            // What the new policy gives of the documents beyond the one in force: the whole policy the window stages
+            // over the one the service holds (merged_policy()), or the fields of the page.
+            const json& now = status["policy"];
+            const json& next = q.contains("policy") ? q["policy"] : q["fields"];
+            std::vector<std::string> more;
+            if (next.contains("local_documents") && next["local_documents"].as_bool(true) &&
+                    !now["local_documents"].as_bool(true))
+                more.push_back(text("short_more_documents", l));
+            if ((next.contains("pseudonymize") && !next["pseudonymize"].as_bool(false) &&
+                    now["pseudonymize"].as_bool(false)) || (next.contains("import_pseudonymize") &&
+                    !next["import_pseudonymize"].as_bool(false) && now["import_pseudonymize"].as_bool(false)))
+                more.push_back(text("short_more_fictive", l));
+            if (next.contains("noise_floor") && (next["noise_floor"].as_double(0) < now["noise_floor"].as_double(0) ||
+                    (now["max_epsilon"].as_double(0) > 0 && (next["max_epsilon"].as_double(0) == 0 ||
+                    next["max_epsilon"].as_double(0) > now["max_epsilon"].as_double(0)))))
+                more.push_back(text("short_more_protection", l));
+            const long long daily = next["daily_transfer_mb"].as_int(-1), held = now["daily_transfer_mb"].as_int(0);
+            if (next.contains("daily_transfer_mb") && held > 0 && (daily == 0 || daily > held))
+                more.push_back(text("short_more_quota", l));
+            if (next.contains("teacher_documents") && next["teacher_documents"].as_bool(true) &&
+                    !now["teacher_documents"].as_bool(true))
+                more.push_back(text("short_more_teachers", l));
+            if (more.empty())
+                return std::string();
+            std::string listed;
+            for (const std::string& m : more)
+                listed += (listed.empty() ? "" : ", ") + m;
+            return say("short_policy", l, {{"{w}", listed}});
+        }
+        return std::string();
+    }
+
     action_requests requests_of(const std::string& action, const form& f, const json& status)
     {
         /*
@@ -334,7 +451,7 @@ namespace window_model
             }
             json p = json::object();
             p["families"] = families;
-            p["max_file_mb"] = clamped(f.number("max_file_mb", 64), 1, 4096);
+            p["max_file_mb"] = clamped(f.number("max_file_mb", 25), 1, 4096);
             p["pseudonymize"] = pseudonymize;
             p["import_pseudonymize"] = import_pseudonymize;
             p["local_documents"] = local_documents;
@@ -716,23 +833,6 @@ namespace window_model
             q["settings"] = settings;
             return one(q);
         }
-        if (action == "resources_defaults")
-        {
-            /*
-                The rules the service draws from this computer (host_defaults()) over the settings it holds now: the
-                other rules, the schedule among them, keep their values.
-            */
-            const json& defaults = status["resource_defaults"];
-            if (!status["resources"].is_object() || !defaults.is_object())
-                return refused("no_service");
-            json settings = status["resources"];
-            for (const char* name : {"cpu_cap_percent", "memory_floor", "cpu_max_celsius", "gpu_cap_percent"})
-                if (defaults.contains(name))
-                    settings[name] = defaults[name];
-            q["type"] = "resources";
-            q["settings"] = settings;
-            return one(q);
-        }
         if (action == "apply_update" || action == "download_update")
         {
             // The version the state of the updates names: the one staged, or the one the feed announces over a
@@ -757,7 +857,8 @@ namespace window_model
         // The actions that send their request alone.
         static const std::map<std::string, std::string> plain = {{"stop_generation", "distillation_stop"},
             {"clear_generation", "distillation_clear"}, {"show_key", "master_key"}, {"leave", "student_leave"},
-            {"inventory", "inventory"}, {"lead", "master_become"}, {"selftest", "selftest"},
+            {"inventory", "inventory"}, {"lead", "master_become"}, {"relinquish", "master_relinquish"},
+            {"selftest", "selftest"},
             {"purge_datasets", "student_datasets_purge"}, {"forget_former", "former_folders_clear"},
             {"check_updates", "update_check"}};
         const auto at = plain.find(action);

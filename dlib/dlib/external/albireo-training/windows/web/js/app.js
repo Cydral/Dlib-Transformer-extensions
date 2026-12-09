@@ -21,8 +21,9 @@ let nextId = 1 + Math.floor(Math.random() * 1e9);
 const pending = new Map();          // the actions sent, by their identifier: their name
 const busy = new Set();             // the names of the actions under way, whose buttons wait
 const rowUi = {};                   // the controls of each row, made once and kept across the pages
-let selected = null;                // the computer chosen in the pool: {identity, key}
+let selected = null;                // the computer chosen in the pool: {identity, key, state}
 let schemaChoice = null;            // the schema the pages of the master show, null before any choice
+let savedSchema = null;             // the schema chosen at the last opening, which the first list takes (0.9.0)
 
 const $ = (id) => document.getElementById(id);
 // The most a message to the program may hold, in units of UTF-16: the program reads a megabyte at most.
@@ -314,6 +315,7 @@ function rowControl(label) {
     s.addEventListener('click', () => {
       setRowValue(ui, ui.value === 'yes' ? 'no' : 'yes');
       ui.edited = true;
+      changed(ui, AUTO_SOON);
     });
     ui.input = s;
     control.appendChild(s);
@@ -324,6 +326,7 @@ function rowControl(label) {
       ui.value = select.value;
       ui.edited = true;
       onChoice(ui);
+      changed(ui, AUTO_SOON);
     });
     ui.input = select;
     control.appendChild(select);
@@ -364,6 +367,7 @@ function rowControl(label) {
         ui.edited = true;
         ui.invalid = false;
         validateRow(ui);
+        changed(ui, AUTO_SOON);
       });
       ui.items.push(chip);
       list.appendChild(chip);
@@ -405,6 +409,7 @@ function rowControl(label) {
       ui.invalid = false;
       validateRow(ui);
       if (label === 'languages' && rowUi.tasks) validateRow(rowUi.tasks);
+      changed(ui, AUTO_SOON);
     };
     choices.values.forEach((value, i) => {
       const item = element('div', 'multi-item');
@@ -573,6 +578,7 @@ function rowControl(label) {
       ui.edited = true;
       input.value = '';
       validateRow(ui);
+      changed(ui, AUTO_SOON);
     };
     add.addEventListener('click', addItem);
     input.addEventListener('keydown', (e) => {
@@ -581,10 +587,11 @@ function rowControl(label) {
         addItem();
       }
     });
-    // A text typed and not added holds the actions back (pendingError()).
+    // A text typed and not added holds the actions back (pendingError()); cleared, it lets them go.
     input.addEventListener('input', () => {
       ui.edited = true;
       validateRow(ui);
+      if (trimmed(input.value) === '') changed(ui, AUTO_SOON);
     });
     entry.appendChild(input);
     entry.appendChild(add);
@@ -615,7 +622,7 @@ function rowControl(label) {
       input.inputMode = 'numeric';
     }
     input.value = ui.value;
-    input.addEventListener('input', () => {
+    input.addEventListener('input', (e) => {
       // A fingerprint is written in lower case, without spaces.
       if (g.lower) {
         const clean = input.value.toLowerCase().replace(/\s+/g, '');
@@ -625,6 +632,25 @@ function rowControl(label) {
       ui.edited = true;
       ui.invalid = false;
       validateRow(ui);
+      /*
+        A number saves itself once its changes pause, a text once it is left or pasted whole; typing in a text puts the
+        save its action waits for off until the row is left, whether its value changed or not.
+      */
+      if (spec.kind === 'number') changed(ui, AUTO_PAUSE);
+      else if (e.inputType === 'insertFromPaste' || e.inputType === 'insertFromDrop') changed(ui, AUTO_SOON);
+      else if (autoGroups[ui.label] && autoTimers.has(autoGroups[ui.label])) {
+        clearTimeout(autoTimers.get(autoGroups[ui.label]));
+        autoTimers.delete(autoGroups[ui.label]);
+        ui.held = autoGroups[ui.label];
+      }
+    });
+    // A text or a number left, or validated by Enter, saves itself at once, as does a save it put off.
+    input.addEventListener('change', () => changed(ui, AUTO_NOW));
+    input.addEventListener('blur', () => {
+      if (!ui.held) return;
+      const name = ui.held;
+      ui.held = null;
+      saveIn(name, AUTO_NOW);
     });
     ui.input = input;
     control.appendChild(spec.kind === 'number' && g.min !== undefined ? stepper(input, g) : input);
@@ -645,6 +671,7 @@ function rowControl(label) {
         setRowValue(ui, '');
         ui.edited = true;
         validateRow(ui);
+        changed(ui, AUTO_SOON);
       });
       control.appendChild(clear);
     }
@@ -800,6 +827,7 @@ function setRowValue(ui, value) {
         setRowValue(ui, items.filter((x) => x !== item).join('; '));
         ui.edited = true;
         validateRow(ui);
+        changed(ui, AUTO_SOON);
       });
       chip.appendChild(remove);
       ui.list.appendChild(chip);
@@ -863,6 +891,8 @@ function setRowValue(ui, value) {
       remove.addEventListener('click', () => {
         setRowValue(ui, folders.filter((f) => f !== folder).join('; '));
         ui.edited = true;
+        validateRow(ui);
+        changed(ui, AUTO_SOON);
       });
       chip.appendChild(remove);
       ui.list.appendChild(chip);
@@ -880,10 +910,10 @@ function fillList(ui, list) {
   const first = ui.listed === undefined;
   const before = first ? [] : JSON.parse(ui.listed).values;
   ui.listed = known;
-  // The choice made stays while its value is listed; the first list of the schemas shows the default one, before
-  // the entry of a new schema.
-  let chosen = !first ? select.value : ui.label === 'schema' ? (list.values.length ? list.values[0] : '') :
-    ui.value;
+  // The choice made stays while its value is listed; the first list of the schemas shows the schema chosen at the
+  // last opening while it is listed, the default one otherwise, before the entry of a new schema.
+  let chosen = !first ? select.value : ui.label === 'schema' ? (savedSchema !== null &&
+    list.values.includes(savedSchema) ? savedSchema : list.values.length ? list.values[0] : '') : ui.value;
   // On the entry of a new schema, the schema that its session made comes into the list: the bar shows it.
   if (ui.label === 'schema' && chosen === layout.new_schema) {
     const made = list.values.find((v) => v !== layout.new_schema && !before.includes(v));
@@ -961,7 +991,7 @@ function markButtons(name) {
   for (const b of document.querySelectorAll('button[data-action="' + name + '"]')) {
     const waiting = busy.has(name);
     b.classList.toggle('busy', waiting);
-    b.disabled = waiting || !!(state && state.actions && state.actions[name] === false);
+    b.disabled = waiting || !!(state && state.actions && state.actions[name] === false) || !fitsSelection(name);
   }
 }
 
@@ -972,7 +1002,184 @@ function fields() {
   return out;
 }
 
+/*
+  The settings save themselves (0.9.0): a change of a row that an automatic action reads
+  (layout.actions[name].automatic: the folders of the account, the policy, the rules of the activity, the relay and
+  this computer) runs that action once its changes pause, at once for a switch, a choice or a list, once left or pasted
+  for a text, two seconds after the last keystroke for a number. A change made while the action runs, or after its end
+  and before the state shows what it saved, waits for that state, so that it is built over what the service then
+  holds; a state that shows what an action sent before its result came keeps the changes made since. An action that
+  does not save puts its rows back to what the service holds, but a row the service refused, which stays as typed and
+  marked, and the rows changed since the values it sent, which the next save takes. A change not saved yet (a text
+  not left, a number within its pause) goes with the window if it closes first.
+*/
+const AUTO_NOW = 100, AUTO_SOON = 350, AUTO_PAUSE = 2000;
+const autoGroups = {};          // the automatic action of each row one reads
+const autoTimers = new Map();   // the saves waiting for the changes to pause, by action
+const autoAgain = new Set();    // the actions changed while they ran
+const autoAfterState = new Set();   // those of them that ended, which run once the state shows what they saved
+/*
+  The values an automatic save sent, by row, until the state shows them: { value, action, flying, states }, flying
+  while the action runs, states counting those seen since it ended.
+*/
+const autoSent = new Map();
+// The automatic actions that ended, until the state shows what they saved: { policyRead, states }.
+const autoSettling = new Map();
+const AUTO_STATES = 3;          // the states an automatic save waits for at most once it ended
+// The pause the service asks between two saves of an action (the folders of an account: two seconds), by its end.
+const AUTO_GAP = { save_folders: 2500 };
+const autoLastEnd = new Map();
+
+// Whether an action waits for the state to show what it saved.
+function settling(name) {
+  return autoSettling.has(name) || Array.from(autoSent.values()).some((sent) => sent.action === name);
+}
+
+// Whether two values of a row differ, the items of a list compared without spaces.
+function valuesDiffer(ui, a, b) {
+  const kind = ui.spec.kind;
+  if (kind === 'chips' || kind === 'options' || kind === 'tags' || (kind === 'folder' && !ui.spec.single)) {
+    const x = itemsOf(a);
+    const y = itemsOf(b);
+    return x.length !== y.length || x.some((item, i) => item !== y[i]);
+  }
+  if (kind === 'number') return Number(trimmed(a)) !== Number(trimmed(b));
+  return trimmed(a) !== trimmed(b);
+}
+
+// Whether a row holds a value other than the one the service gave it; for the level of protection, other than the
+// level the state reads in the policy (protection_read, -1 for values of no level, the last entry of the list).
+function differs(ui) {
+  // The service never gives the grant back: an empty field keeps the one in place, which changes nothing.
+  if (ui.label === 'grant') return ui.edited && trimmed(ui.value) !== '';
+  if (ui.label === 'protection') {
+    if (!ui.edited || !state || state.protection_read === undefined) return ui.edited;
+    const shown = state.protection_read >= 0 ? state.protection_read : ui.input.options.length - 1;
+    return ui.input.selectedIndex !== shown;
+  }
+  if (ui.filled === null || ui.filled === undefined) return ui.edited;
+  return valuesDiffer(ui, String(ui.value), String(ui.filled));
+}
+
+// A row the user changed: the action that saves it runs after delay milliseconds, unless a later change comes first.
+function changed(ui, delay) {
+  const name = autoGroups[ui.label];
+  if (!name || !ui.edited) return;
+  saveIn(name, delay);
+}
+
+// The automatic action saved after delay milliseconds, unless a later change comes first.
+function saveIn(name, delay) {
+  clearTimeout(autoTimers.get(name));
+  autoTimers.set(name, setTimeout(() => {
+    autoTimers.delete(name);
+    saveNow(name);
+  }, delay));
+}
+
+/*
+  The automatic action run now, when one of its rows differs from the service and every row keeps to its guide. An
+  action the state does not allow now saves nothing: its rows take back what the service holds.
+*/
+function saveNow(name) {
+  if (busy.has(name)) {
+    autoAgain.add(name);
+    return;
+  }
+  if (state && state.actions && state.actions[name] === false) {
+    putBack(name);
+    toast('critical', t(name === 'save_folders' && state.service !== false ? 'folders_unknown' : 'ui_service_absent'));
+    return;
+  }
+  if (settling(name)) {
+    autoAfterState.add(name);
+    return;
+  }
+  const gap = AUTO_GAP[name] && autoLastEnd.has(name) ? autoLastEnd.get(name) + AUTO_GAP[name] - performance.now() : 0;
+  if (gap > 0) {
+    saveIn(name, gap);
+    return;
+  }
+  const reads = layout.actions[name].reads || [];
+  let changes = false, elsewhere = false, blocked = false;
+  for (const label of reads) {
+    const ui = rowUi[label];
+    if (!ui) continue;
+    // A row whose guide holds against it, or a tag typed and not added, keeps the save waiting, said under the row.
+    const error = (ui.edited ? guideError(ui) : '') || pendingError(ui);
+    if (error) {
+      ui.guideError = error;
+      sayGuide(ui, error);
+      markRow(ui);
+      blocked = true;
+      elsewhere = elsewhere || ui.spec.page !== currentPage;
+      continue;
+    }
+    if (!ui.edited) continue;
+    if (differs(ui)) changes = true;
+    else ui.edited = false;
+  }
+  // A row of another page that holds the save back is named by a notice, the page staying as it is.
+  if (changes && blocked && elsewhere) toast('critical', t('guide_fix_rows'));
+  if (changes && !blocked) run(name, {}, true);
+}
+
+/*
+  The rows of an action that did not save, put back to what the service holds, but the row it refused and the rows
+  changed since the values sent, which the save that follows takes.
+*/
+function putBack(name, kept, sent) {
+  for (const label of layout.actions[name].reads || []) {
+    const ui = rowUi[label];
+    if (!ui || !ui.edited || label === kept) continue;
+    if (sent && sent[label] !== undefined && ui.value !== sent[label]) continue;
+    ui.edited = false;
+    // A grant not saved leaves its field, which the service never fills.
+    if (label === 'grant') setRowValue(ui, '');
+    else if (label !== 'protection' && ui.filled !== null && ui.filled !== undefined) setRowValue(ui, ui.filled);
+    validateRow(ui);
+  }
+  if (state) updateRows();
+}
+
+/*
+  "Restore the default values": the rows of the page shown take the values the state gives as defaults
+  (window_model::defaults_of()), then save themselves.
+*/
+function resetDefaults() {
+  const defaults = (state && state.defaults) || {};
+  const names = new Set();
+  for (const card of pageOf(currentPage).cards) {
+    for (const label of card.rows || []) {
+      const name = autoGroups[label];
+      if (!name || defaults[label] === undefined) continue;
+      const ui = rowControl(label);
+      if (label === 'protection') {
+        const at = Array.from(ui.input.options).findIndex((o) => o.value === String(defaults[label]));
+        if (at < 0) continue;
+        ui.input.selectedIndex = at;
+        ui.value = ui.input.value;
+      } else {
+        setRowValue(ui, defaults[label]);
+      }
+      ui.edited = true;
+      ui.invalid = false;
+      validateRow(ui);
+      names.add(name);
+    }
+  }
+  for (const name of names) {
+    clearTimeout(autoTimers.get(name));
+    autoTimers.delete(name);
+    saveNow(name);
+  }
+}
+
 function ask(name) {
+  if (name === 'reset_defaults') {
+    resetDefaults();
+    return;
+  }
   const spec = layout.actions[name];
   // The rows it reads keep to their guides before any question is asked.
   if (!guidesHold(name)) return;
@@ -1030,18 +1237,22 @@ function guidesHold(name) {
   return false;
 }
 
-function run(name, extra) {
+function run(name, extra, auto) {
   if (!guidesHold(name)) return;
   const id = nextId++;
-  for (const ui of Object.values(rowUi)) {
+  // The marks of a refusal go from the rows the action reads; another refusal keeps its row marked.
+  for (const label of layout.actions[name].reads || []) {
+    const ui = rowUi[label];
+    if (!ui) continue;
     ui.invalid = false;
     markRow(ui);
   }
   // The level of protection chosen anew, by its value; -1 keeps the one of the policy.
   const protection = rowControl('protection');
   const level = protection.edited && /^[0-3]$/.test(protection.value) ? Number(protection.value) : -1;
+  const sent = fields();
   const message = JSON.stringify(Object.assign({
-    type: 'action', id, action: name, fields: fields(), schema: schemaChoice === null ? '' : schemaChoice,
+    type: 'action', id, action: name, fields: sent, schema: schemaChoice === null ? '' : schemaChoice,
     identity: selected ? selected.identity : '', key: selected ? selected.key : '',
     teacher: rowControl('teacher_assigned').value, protection: level,
     policy_read: state ? state.policy_read || '' : '',
@@ -1051,7 +1262,23 @@ function run(name, extra) {
     toast('critical', t('ui_too_long'));
     return;
   }
-  pending.set(id, { action: name });
+  /*
+    The values of the rows as sent, and those of the rows it reads that differ from the service, which an automatic
+    save waits to see in the state from now on: a state may show them before the result comes.
+  */
+  const changes = {};
+  for (const label of layout.actions[name].reads || []) {
+    if (!layout.rows[label]) continue;
+    const ui = rowControl(label);
+    if (ui.edited && differs(ui)) changes[label] = ui.value;
+  }
+  if (auto) {
+    for (const label of Object.keys(changes)) {
+      if (label === 'grant' || label === 'protection') continue;
+      autoSent.set(label, { value: changes[label], action: name, flying: true, states: 0 });
+    }
+  }
+  pending.set(id, { action: name, auto: !!auto, sent, policyRead: state ? state.policy_read || '' : '' });
   busy.add(name);
   markButtons(name);
   if (bridge) bridge.postMessage(message);
@@ -1068,14 +1295,33 @@ function finish(message) {
   if (!entry || !entry.action) return;
   busy.delete(entry.action);
   markButtons(entry.action);
-  // What a success leaves as the service holds it: the grant, which the service never gives back, and the level of
-  // protection, which follows the policy again.
-  if (message.ok && (entry.action === 'save' || entry.action === 'remove_grant')) {
+  /*
+    What a success leaves as the service holds it: the grant, which the service never gives back, and the level of
+    protection, which follows the policy again; a row changed again while the action ran keeps its change.
+  */
+  const sent = entry.sent || {};
+  const unchanged = (label) => sent[label] !== undefined && rowControl(label).value === sent[label];
+  if (message.ok && (entry.action === 'save' || entry.action === 'remove_grant') && unchanged('grant')) {
     const grant = rowControl('grant');
     setRowValue(grant, '');
     grant.edited = false;
+    validateRow(grant);
   }
-  if (message.ok && entry.action === 'save_policy') rowControl('protection').edited = false;
+  if (message.ok && entry.action === 'save_policy' && unchanged('protection')) rowControl('protection').edited = false;
+  /*
+    An automatic save that ended waits for the state that shows what it saved, the policy read anew for a policy; one
+    that failed waits for nothing, and puts its rows back, but the row the service refused and the rows changed since
+    the values it sent, which the next save takes. A change made while it ran is saved over that state.
+  */
+  autoLastEnd.set(entry.action, performance.now());
+  for (const [label, waiting] of Array.from(autoSent)) {
+    if (waiting.action !== entry.action) continue;
+    if (message.ok && entry.auto) waiting.flying = false;
+    else autoSent.delete(label);
+  }
+  if (message.ok && entry.auto) autoSettling.set(entry.action, { policyRead: entry.policyRead, states: 0 });
+  if (entry.auto && !message.ok && !message.force) putBack(entry.action, message.row, entry.sent);
+  if (autoAgain.delete(entry.action)) autoAfterState.add(entry.action);
   // The row a refusal names, shown on its page and marked.
   if (message.row && rowUi[message.row]) {
     const ui = rowUi[message.row];
@@ -1100,8 +1346,10 @@ function finish(message) {
     ]);
     return;
   }
-  // A report of the check of the confinement, line by line; nothing to say for a link opened.
-  if (message.message) toast(message.ok ? 'good' : 'critical', message.message, message.detail, message.report);
+  // A report of the check of the confinement, line by line; nothing to say for a link opened, nor for a setting
+  // that saved itself.
+  if (message.message && !(entry.auto && message.ok))
+    toast(message.ok ? 'good' : 'critical', message.message, message.detail, message.report);
 }
 
 function picked(message) {
@@ -1132,6 +1380,7 @@ function picked(message) {
   }
   ui.edited = true;
   validateRow(ui);
+  changed(ui, AUTO_SOON);
 }
 
 // The control the open dialog gives the focus back to.
@@ -1377,12 +1626,13 @@ function renderPool(body) {
   if (!pool.lines.length) {
     body.appendChild(element('div', 'empty', pool.empty || ''));
     selected = null;
+    for (const name of ['assign', 'exclude', 'readmit', 'assign_teacher']) markButtons(name);
     return;
   }
   // The computer chosen stays while its identity is listed, with the key of its line: a move gives it a new one.
   if (selected) {
     const line = pool.lines.find((l) => l.identity === selected.identity);
-    selected = line ? { identity: line.identity, key: line.key } : null;
+    selected = line ? { identity: line.identity, key: line.key, state: line.state } : null;
   }
   const wrap = element('div', 'pool-wrap');
   const table = element('table', 'pool');
@@ -1403,9 +1653,11 @@ function renderPool(body) {
       tr.appendChild(td);
     });
     const choose = () => {
-      selected = { identity: line.identity, key: line.key };
+      selected = { identity: line.identity, key: line.key, state: line.state };
       for (const other of tbody.children) other.classList.remove('selected');
       tr.classList.add('selected');
+      // The buttons that act on the computer chosen follow it.
+      for (const name of ['assign', 'exclude', 'readmit', 'assign_teacher']) markButtons(name);
     };
     tr.addEventListener('click', choose);
     tr.addEventListener('keydown', (e) => {
@@ -1566,6 +1818,7 @@ function renderGeneration(body) {
   meter.appendChild(fill);
   box.appendChild(meter);
   box.appendChild(element('div', 'counts', g.counts));
+  if (g.computing) box.appendChild(element('div', 'counts', g.computing));
   if (g.refused && g.refused.length) {
     const r = element('div', 'refusals');
     for (const x of g.refused) r.appendChild(element('span', '', x));
@@ -1618,10 +1871,32 @@ function updatePage() {
   // activation show one at a time, and the forgetting of the folders of a former version shows while some remain.
   for (const b of document.querySelectorAll('button[data-action]')) {
     const name = b.dataset.action;
-    const applies = state.actions[name];
-    if (name === 'enable' || name === 'disable' || name === 'forget_former') b.hidden = applies === false;
-    b.disabled = busy.has(name) || applies === false;
+    const applies = state.actions[name] !== false && fitsSelection(name);
+    if (name === 'enable' || name === 'disable' || name === 'forget_former') b.hidden = state.actions[name] === false;
+    b.disabled = busy.has(name) || !applies;
   }
+}
+
+/*
+  Whether the computer chosen in the pool fits an action that applies to it (0.9.0), as the requests of the program
+  weigh it (window_model::requests_of()): an assignment takes a computer waiting, or any computer not excluded when a
+  schema is shown; an exclusion a computer neither excluded nor leaving; a readmission an excluded one; a teacher a
+  member assigned or joining. Every other action needs no choice.
+*/
+function fitsSelection(name) {
+  const at = selected ? selected.state : '';
+  // A computer goes to a schema of the pool, never to the entry of a new one, which the model refuses (schema_pick).
+  if (name === 'assign') {
+    if (layout && schemaChoice === layout.new_schema) return false;
+    return !!selected && (schemaChoice ? at !== 'excluded' : at === 'waiting' || at === 'returning');
+  }
+  if (name === 'exclude') return !!selected && at !== 'excluded' && at !== 'leaving';
+  if (name === 'readmit') return !!selected && at === 'excluded';
+  if (name === 'assign_teacher') {
+    if (layout && schemaChoice === layout.new_schema) return false;
+    return !!selected && (at === 'assigned' || at === 'joining');
+  }
+  return true;
 }
 
 // The values the service gives the rows: a row the user changed keeps its change while the service keeps the value
@@ -1634,7 +1909,16 @@ function updateRows() {
   for (const label of Object.keys(state.values || {})) {
     const ui = rowControl(label);
     const v = String(state.values[label]);
-    if (!ui.edited || v !== ui.filled) {
+    // The state shows what an automatic save sent: a change made since then stays, to save over it.
+    const sent = autoSent.get(label);
+    let kept = false;
+    if (sent !== undefined && !valuesDiffer(ui, v, sent.value)) {
+      autoSent.delete(label);
+      kept = ui.edited && valuesDiffer(ui, String(ui.value), sent.value);
+    }
+    if (kept) {
+      if (ui.guideError && !pendingError(ui)) validateRow(ui);
+    } else if (!ui.edited || v !== ui.filled) {
       // A value the row shows already is not drawn again, so that its chips keep the focus.
       if (v !== ui.value) setRowValue(ui, v);
       ui.edited = false;
@@ -1658,6 +1942,22 @@ function onState(next) {
   const leadsBefore = state ? state.leads : null;
   state = next;
   updateRows();
+  // A value sent that the state does not show a few states after the end of its action is no longer waited for.
+  for (const [label, sent] of Array.from(autoSent)) {
+    if (!sent.flying && ++sent.states >= AUTO_STATES) autoSent.delete(label);
+  }
+  // An action that ended waits until the state shows what it saved, the policy read anew for a policy.
+  for (const [name, settled] of Array.from(autoSettling)) {
+    const shown = (name !== 'save_policy' || (state.policy_read || '') !== settled.policyRead) &&
+      !Array.from(autoSent.values()).some((sent) => sent.action === name);
+    if (shown || ++settled.states >= AUTO_STATES) autoSettling.delete(name);
+  }
+  // The changes made while their action ran or settled, saved over the state that shows what it saved.
+  for (const name of Array.from(autoAfterState)) {
+    if (settling(name)) continue;
+    autoAfterState.delete(name);
+    saveNow(name);
+  }
   if (leadsBefore !== null && leadsBefore !== state.leads) {
     show(currentPage);
     return;
@@ -1667,6 +1967,11 @@ function onState(next) {
 
 function onLayout(next) {
   layout = next;
+  // The automatic action of each row that one reads.
+  for (const name of Object.keys(layout.actions)) {
+    if (!layout.actions[name].automatic) continue;
+    for (const label of layout.actions[name].reads || []) autoGroups[label] = name;
+  }
   document.documentElement.lang = layout.language;
   document.title = layout.product;
   $('product').textContent = layout.product;
@@ -1678,10 +1983,11 @@ function onLayout(next) {
 }
 
 function dispatch(message) {
-  // The cards folded at the last opening, which the program gives before the layout.
-  if (message.type === 'ui') folded = Array.isArray(message.folded) ?
-    message.folded.filter((x) => typeof x === 'string') : [];
-  else if (message.type === 'layout') onLayout(message.layout);
+  // The cards folded and the schema chosen at the last opening, which the program gives before the layout.
+  if (message.type === 'ui') {
+    folded = Array.isArray(message.folded) ? message.folded.filter((x) => typeof x === 'string') : [];
+    savedSchema = typeof message.schema === 'string' ? message.schema : null;
+  } else if (message.type === 'layout') onLayout(message.layout);
   else if (message.type === 'state' && layout) onState(message.state);
   else if (message.type === 'result') finish(message);
   else if (message.type === 'picked') picked(message);
@@ -1698,8 +2004,7 @@ function dispatch(message) {
 }
 
 // The drawing behind the rail and the pages, made once.
-$('rail-backdrop').innerHTML = backdrop('rail');
-$('main-backdrop').innerHTML = backdrop('main');
+$('backdrop').innerHTML = backdrop();
 
 if (bridge) {
   bridge.addEventListener('message', (e) => {

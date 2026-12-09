@@ -282,7 +282,11 @@ namespace training
 
     std::string text_fingerprint(const std::string& text)
     {
-        return to_hex(sha256(lower_words(text)));
+        // The lowered copy of the words of the text goes once hashed.
+        std::string lowered = lower_words(text);
+        const std::string fingerprint = to_hex(sha256(lowered));
+        wipe_text(lowered);
+        return fingerprint;
     }
 
     std::string seal_corpus_document(const std::string& data_key, const std::string& session,

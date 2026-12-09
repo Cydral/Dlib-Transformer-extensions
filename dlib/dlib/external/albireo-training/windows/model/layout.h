@@ -88,6 +88,9 @@ namespace window_model
         action_style style = action_style::standard;
         action_reach reach = action_reach::administrator;
         const char* confirm = "";       // the key of the question the window asks before the action, empty for none
+        // An action without a button, which the page runs once the rows it reads change (0.9.0): the settings save
+        // themselves.
+        bool automatic = false;
     };
 
     /*

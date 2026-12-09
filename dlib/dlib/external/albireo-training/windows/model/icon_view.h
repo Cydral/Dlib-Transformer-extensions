@@ -41,6 +41,9 @@ namespace window_model
         int percent = -1;           // the share of the copy of the programs, 0 to 100, -1 for the other steps
         std::string ready;          // the version of an update ready to install, which the menu offers
         bool ready_automatic = false;   // it installs at the next start of the service, from the menu alone otherwise
+        // The version of an update in place cut before its end, which a start of the service through the installer
+        // of its folder settles (0.9.0); empty for none.
+        std::string update_cut;
         // What the last check says: "off" (the component holds no key of its feed: no entry), empty (nothing to
         // say), "checking", "up_to_date", "waits_for_albireo", "unreachable" (website out of reach),
         // "not_published" (the update is not online yet), "download" (its download failed), "metered" (its

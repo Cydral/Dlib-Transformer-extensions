@@ -13,7 +13,8 @@
 /*
     The workspace: the only folder where the component writes. The component creates it itself,
     new or empty, and marks it with a file .albireo-training that carries the identifier of the
-    installation; a folder without this marker is never taken for a workspace.
+    installation, written whole under a temporary name before it takes its own; a folder without
+    this marker is never taken for a workspace.
 
     Every file enters the registry of the journal before it exists, under its final name and
     the temporary name it is written under; it is written, reaches the disk, takes its name, and
@@ -54,6 +55,12 @@ namespace training
         size_t folders_removed = 0;
     };
 
+    struct settle_report
+    {
+        size_t removed = 0;                 // entries a crash left incomplete, removed with what they wrote
+        std::vector<std::string> kept;      // such entries whose files cannot be removed now
+    };
+
     class workspace
     {
         /*!
@@ -64,6 +71,17 @@ namespace training
     public:
         // Creates the folder root, which must not exist or be an empty folder, and its marker.
         static void create(const std::string& root, const std::string& installation_id);
+
+        /*!
+            ensures
+                - Settles the marker of the folder root that a crash left unfinished: its temporary copies go,
+                  and when the folder holds nothing else, a missing marker, or one that is not 32 hexadecimal
+                  digits and an end of line (empty, cut short, zeros), is written again with create(), which
+                  also makes a folder root that does not exist. A whole marker of another installation, or a
+                  folder that holds any other name, stays as it is, for the constructor to refuse.
+                - Throws workspace_error when the marker cannot be written again.
+        !*/
+        static void settle_marker(const std::string& root, const std::string& installation_id);
 
         // Opens a workspace; throws workspace_error when its marker is missing or names another
         // installation, or when root is a link.
@@ -92,6 +110,16 @@ namespace training
 
         // The files of the folders of a session, and of the root, that no entry names.
         std::vector<std::string> foreign_files(const std::string& session);
+
+        /*!
+            ensures
+                - Removes each entry of the registry that a crash left incomplete, with its temporary file, and its
+                  final name when that holds what the entry planned, as remove_file() does: no caller holds a file
+                  whose write_file() never returned, and a writer that writes the same path again finds it free.
+                - Returns what was removed and the entries whose files cannot be removed now, which stay.
+                - Called once the workspace is open, before any writing.
+        !*/
+        settle_report settle();
 
         long long budget() const { return budget_; }
         long long used() { return j_.registered_bytes(); }

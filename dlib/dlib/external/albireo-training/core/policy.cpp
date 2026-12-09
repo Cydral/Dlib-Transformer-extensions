@@ -302,7 +302,7 @@ namespace training
             old.excluded_folders = folder_list(o.array("excluded_folders", 256), path + ".excluded_folders");
         if (o.has("excluded_extensions"))
             p.excluded_extensions = extension_list(o.array("excluded_extensions", 256), path + ".excluded_extensions");
-        p.max_file_mb = o.integer("max_file_mb", 1, 4096, 64);
+        p.max_file_mb = o.integer("max_file_mb", 1, 4096, p.max_file_mb);
         p.pseudonymize = o.boolean("pseudonymize", false);
         if (o.has("import_folder"))
         {

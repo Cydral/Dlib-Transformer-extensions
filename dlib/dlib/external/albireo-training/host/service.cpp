@@ -34,7 +34,8 @@
                                           "master_readmit", "master_pause", "master_resume",
                                           "master_dissolve", "master_export", "master_purge",
                                           "master_version", "master_assign", "master_destroy",
-                                          "master_teacher", "master_key", "master_become", "master_pin",
+                                          "master_teacher", "master_key", "master_become",
+                                          "master_relinquish", "master_pin",
                                           "student_join", "student_leave", "student_computer",
                                           "student_datasets_purge", "inventory"), generates the
                                           dialogues of a distillation
@@ -146,6 +147,7 @@ int main()
 #include "../core/training_host.h"
 #include "../core/workspace.h"
 #include "../windows/admin_only.h"
+#include "../windows/leftovers.h"
 #include "../windows/confine.h"
 #include "../windows/setup_lock.h"
 #include "../windows/sensors.h"
@@ -338,9 +340,16 @@ namespace
             defaults until a change of an administrator wrote the settings.
         */
         bool loaded = true;
+        /*
+            Whether the file was written before 0.9.0 (no defaults_version 2): its thresholds that still held the
+            defaults of that time took those of now (raise_former_defaults()), and so did a size of document of
+            64 MB, the former default, which became 25 MB; the service writes the settings again once.
+        */
+        bool raised = false;
 
         // The settings of the file at path, the activity of a file without one taking defaults (host_defaults()).
-        static settings_file load(const std::string& path, const resource_settings& defaults)
+        static settings_file load(const std::string& path, const resource_settings& defaults,
+            const host_profile& profile)
         {
             settings_file s;
             s.resources = defaults;
@@ -407,6 +416,14 @@ namespace
                 else if (j.contains("accelerator"))
                     log_error("settings: an accelerator out of auto, cpu, cpu-avx2, cuda and openvino; the automatic "
                         "one applies");
+                // The defaults of a computer of heavy computation (0.9.0) replace those of a former version.
+                if (j["defaults_version"].as_int(1) < 2)
+                {
+                    s.resources = raise_former_defaults(s.resources, profile);
+                    if (s.policy.max_file_mb == 64)
+                        s.policy.max_file_mb = 25;
+                    s.raised = true;
+                }
             }
             catch (const std::exception& e)
             {
@@ -429,6 +446,8 @@ namespace
             j["policy"] = policy.to_json();
             j["accelerator"] = accelerator;
             j["accounts"] = accounts;
+            // The defaults the thresholds took (0.9.0): those of a former version are raised once at the next start.
+            j["defaults_version"] = 2LL;
             if (former.is_object())
                 j["former_folders"] = former;
             if (!write_file_restricted(path, j.dump()))
@@ -469,6 +488,34 @@ namespace
             j["grant_error"] = "form";
         }
         return j;
+    }
+
+    /*
+        Why the master of this computer cannot create a session on the relay of the settings with the grant entered
+        (0.9.0), "" when it can as far as this computer knows (grant_problem()): a grant out of its form, for another
+        relay or another installation, not valid yet, or expired. With no grant entered, the relay says whether it
+        needs one (require_grant of its settings), and a session it refuses for that goes whole
+        (training_host::publish_master()). The relay checks the rest, the signature and the sessions open under the
+        grant.
+    */
+    std::string grant_refusal(const relay_settings& relay, const std::string& installation, int64_t now)
+    {
+        if (relay.grant.empty())
+            return std::string();
+        const std::string p = grant_problem(relay.grant, installation, relay.relay_name(), now);
+        if (p.empty())
+            return std::string();
+        if (p == "form")
+            return "the grant of the operator entered is not in its form";
+        if (p == "signature")
+            return "the grant of the operator entered is not signed by the key this component knows";
+        if (p == "relay")
+            return "the grant of the operator entered is for another relay";
+        if (p == "installation")
+            return "the grant of the operator entered is for another installation";
+        if (p == "not_yet")
+            return "the grant of the operator entered is not valid yet";
+        return "the grant of the operator entered expired";
     }
 
     /*
@@ -796,7 +843,13 @@ namespace
             defaults_ = host_defaults(profile_);
             settings_.resources = defaults_;
             if (secure_)
-                settings_ = settings_file::load(join_path(folder_, "settings.json"), defaults_);
+                settings_ = settings_file::load(join_path(folder_, "settings.json"), defaults_, profile_);
+            // Written again once, so that a later change of a threshold to a former default stays (0.9.0).
+            if (secure_ && settings_.raised && settings_.loaded)
+            {
+                settings_.raised = false;
+                defaults_raised_ = settings_.save(join_path(folder_, "settings.json"));
+            }
             relay_status_ = relay_status(settings_.relay);
             // The requests of the student reach the worker of the moment through its pipe, whose writers
             // take turns.
@@ -946,6 +999,7 @@ namespace
         std::string secure_error_;
         host_profile profile_;                  // what the defaults of the activity take from this computer
         resource_settings defaults_;            // those defaults (host_defaults())
+        bool defaults_raised_ = false;          // the settings of a former version took them at this start (0.9.0)
         std::atomic<double> session_event_at_{-100};
         /*
             The connections at once (0.2.0): 16 of the agents and 32 of the windows, each logon session holding 2
@@ -1037,6 +1091,15 @@ namespace
         std::unique_ptr<workspace> ws_;
         std::unique_ptr<pseudalis_corpora> pseudalis_;
         std::string workspace_problem_;         // why the workspace did not open at the start, guarded by m_
+        std::string update_interrupted_;        // the version of an update cut before its end, by m_
+        // Whether an update in place may still go back, putting the former journal back (update-plan.json).
+        bool update_may_go_back();
+        /*
+            The version of an update in place cut before its end, empty for none: while its programs were replaced or
+            put back, or once they were all in place and before its service answered, unless an installer runs now,
+            which settles it.
+        */
+        std::string interrupted_update();
         // The host of the roles, started and stopped by the thread of the roles, which alone talks to the relay:
         // the loop of the protection never waits for the network. A request of the window holds a copy of it.
         std::mutex host_m_;
@@ -2523,10 +2586,45 @@ namespace
         std::string failure;
         albireo_link albireo;
         std::unique_ptr<dialogue_store> store;
+        /*
+            What Albireo computes the answers on (0.9.0): the variant of its engine, the devices of that engine beside
+            the processor, and the speed of the teacher it serves, as its status gives them, read again every 30 s at
+            most while the teacher answers; empty until read.
+        */
+        json computing = json::object();
+        std::chrono::steady_clock::time_point computing_read;
+        const auto printable = [](const std::string& t, size_t most) {
+            std::string out;
+            for (const char c : t)
+                if (c >= 0x20 && c < 0x7F && out.size() < most)
+                    out += c;
+            return out;
+        };
+        const auto read_computing = [&](const std::string& model) {
+            computing_read = std::chrono::steady_clock::now();
+            json status;
+            std::string error;
+            if (!albireo.get("/albireo/v1/status", status, error, 10) || !status.is_object())
+                return;
+            json c = json::object();
+            const json& engine = status["engine"];
+            c["variant"] = printable(engine["variant"].as_string(), 32);
+            std::string devices;
+            for (const json& d : engine["description"]["devices"].elements())
+                if (d["type"].as_string() != "cpu" && !d["name"].as_string().empty())
+                    devices += (devices.empty() ? "" : ", ") + printable(d["name"].as_string(), 80);
+            c["devices"] = printable(devices, 160);
+            for (const json& m : status["loaded_models"].elements())
+                if (m["id"].as_string() == model)
+                    c["tokens_per_second"] = m["generation_tokens_per_second"].as_double(0);
+            computing = c;
+        };
         const auto show = [&](const std::string& step, size_t k) {
             json v = json::object();
             v["teacher"] = static_cast<long long>(k);
             v["counts"] = counts.to_json();
+            if (computing.size() > 0)
+                v["computing"] = computing;
             distillation_show(step, v);
         };
         try
@@ -2582,6 +2680,16 @@ namespace
             }
             distillation_plan plan(job.settings, documents, forbidden_names(forbidden),
                 (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()), known);
+            if (!documents.empty())
+            {
+                // What the documents gave as passages and what they left out, by reason (0.9.0).
+                std::string aside;
+                for (const auto& kv : plan.set_aside())
+                    aside += ", " + kv.first + " " + std::to_string(kv.second);
+                log_info("distillation: " + std::to_string(plan.passages()) + " passages from " +
+                    std::to_string(documents.size()) + " documents" + (aside.empty() ? std::string() :
+                    "; set aside" + aside.substr(1)));
+            }
             documents.clear();
             for (const std::string& language : job.settings.languages)
                 store->ensure_canonical(language);
@@ -2615,6 +2723,7 @@ namespace
                 {
                     throw std::runtime_error("teacher " + std::to_string(k + 1) + ": " + e.what());
                 }
+                read_computing(model);
                 show("generating", k + 1);
                 // The dialogues and their marks (D18), and the pairs of preference.
                 std::vector<std::string> batch, pairs;
@@ -2632,6 +2741,11 @@ namespace
                 };
                 const teacher_function ask = [&](const std::string& instructions, const std::string& question,
                                                  long long max_tokens, double temperature, unsigned long seed) {
+                    if (std::chrono::steady_clock::now() - computing_read > std::chrono::seconds(30))
+                    {
+                        read_computing(model);
+                        show("generating", k + 1);
+                    }
                     return ask_teacher(albireo, model, instructions, question, max_tokens, temperature, seed, stopped);
                 };
                 plan.generate(shares[k], ask, stopped, [&](const std::string& d) {
@@ -2744,14 +2858,18 @@ namespace
                     break;
                 }
                 const std::string variant = m["variant"].as_string(), refused = m["error"].as_string();
+                // A worker of another build than this service, which programs of two versions would start, computes
+                // nothing.
+                const bool same_build = m["build"].as_string() == engine_build();
                 std::lock_guard<std::mutex> lock(m_);
-                if (!variant.empty() && refused.empty() && variant == engine_started_)
+                if (!variant.empty() && refused.empty() && variant == engine_started_ && same_build)
                 {
                     engine_in_use_ = variant;
                     log_info("worker: computes with the engine " + variant);
                     continue;
                 }
-                const std::string why = reasons.count(refused) ? refused : "interface";
+                const std::string why = !refused.empty() ? (reasons.count(refused) ? refused : "interface") :
+                    !same_build ? std::string("build") : std::string("interface");
                 set_engine_aside(engine_started_, why, passing.count(why) ? 600 : -1);
                 log_error("worker: the engine " + engine_started_ + " did not load (" + why + ") and is set aside");
                 worker_out_of_protocol_ = true;
@@ -3150,11 +3268,14 @@ namespace
         return win::prepare_workspace_acl(w, error);
     }
 
-    // Whether a workspace holds nothing but its marker; a folder that does not exist holds nothing.
+    /*
+        Whether a workspace holds nothing but its marker and the temporary copies of it that a crash left
+        (workspace::create()); a folder that does not exist holds nothing.
+    */
     bool holds_only_marker(const std::string& workspace)
     {
         for (const std::string& name : list_dir(workspace))
-            if (name != ".albireo-training")
+            if (name != ".albireo-training" && name.compare(0, 22, ".albireo-training.tmp-") != 0)
                 return false;
         return true;
     }
@@ -3243,14 +3364,9 @@ namespace
             if (!write_file_atomic(id_path, id))
                 throw std::runtime_error("the identifier of the workspace cannot be kept");
         }
-        if (!file_exists(join_path(folder, ".albireo-training")))
-        {
-            bool empty = true;
-            for (const std::string& name : list_dir(folder))
-                empty = empty && (name == "." || name == "..");
-            if (empty)
-                workspace::create(folder, id);
-        }
+        // An empty folder takes its marker, and a marker that a crash left unfinished in a folder that holds nothing
+        // else is written again.
+        workspace::settle_marker(folder, id);
         journal_.reset(new journal(join_path(state, "training.db")));
         // A journal of a former version came to this one (migrate_journal()): what it kept and what it could not.
         const json& migrated = journal_->migration();
@@ -3272,8 +3388,10 @@ namespace
                 log_error("state: rows of the journal could not be read; what remained readable is kept, as the "
                     "report says");
         }
-        // The copies of the rows of a migration go once the new version ran its days (migration_copy_days).
-        if (retire_migration_copies(journal_->path(), now_unix() - migration_copy_days * 86400))
+        // The copies of the rows of a migration go once the new version ran its days (migration_copy_days), but
+        // while an update may still put its copy of the journal back.
+        if (!update_may_go_back() &&
+                retire_migration_copies(journal_->path(), now_unix() - migration_copy_days * 86400))
             log_warning("state: copies of a migration of the journal could not be removed; they go later");
         ULARGE_INTEGER free_bytes = {}, total = {}, free_total = {};
         GetDiskFreeSpaceExW(widen(folder).c_str(), &free_bytes, &total, &free_total);
@@ -3281,6 +3399,14 @@ namespace
         ws_.reset(new workspace(folder, id, *journal_, static_cast<long long>(budget.budget)));
         pseudalis_.reset(new pseudalis_corpora());
         log_info("workspace: opened, budget " + std::to_string(budget.budget >> 20) + " MiB");
+        // The files a stop or a crash left before their completion go before anything is written.
+        const settle_report settled = ws_->settle();
+        if (settled.removed)
+            log_warning("workspace: " + std::to_string(settled.removed) + " files that a stop left unfinished were "
+                "removed");
+        if (!settled.kept.empty())
+            log_warning("workspace: " + std::to_string(settled.kept.size()) + " files that a stop left unfinished "
+                "cannot be removed now, among them " + settled.kept.front());
     }
 
     std::shared_ptr<training_host> training_service::host()
@@ -3446,9 +3572,13 @@ namespace
             const purge_report r = ws_->purge(area);
             journal_->erase_documents(area);
             forget_corpus(*journal_, *pseudalis_, area);
-            // The copies a migration made of the rows outlive no purge, and the pages the purge freed go back to the
-            // disk, a failure of which leaves the purge done.
-            if (retire_migration_copies(journal_->path(), now_unix() + 1))
+            /*
+                The copies a migration made of the rows outlive no purge, but while an update may still go back
+                (update_may_go_back()), which puts its copy of the journal back: they go at the next purge after it,
+                or once their days ran. The pages the purge freed go back to the disk, a failure of which leaves the
+                purge done.
+            */
+            if (!update_may_go_back() && retire_migration_copies(journal_->path(), now_unix() + 1))
                 log_warning("purge: copies of a migration of the journal could not be removed; they go later");
             try
             {
@@ -3851,6 +3981,17 @@ namespace
         }
         ws_.reset();
         journal_.reset();
+        /*
+            The workspace first, emptied by the purges: its folders, each removed only when empty, then its marker and
+            its copies, then the folder itself. The folder of the state follows, the identifier of the workspace last:
+            a stop at any moment leaves a workspace that its marker and that identifier still open.
+        */
+        for (const std::string& top : workspace_folders())
+            RemoveDirectoryW(widen(join_path(workspace_root, top)).c_str());
+        for (const std::string& name : list_dir(workspace_root))
+            if (name == ".albireo-training" || name.compare(0, 22, ".albireo-training.tmp-") == 0)
+                remove_file(join_path(workspace_root, name));
+        RemoveDirectoryW(widen(workspace_root).c_str());
         // The folder of the state, which SYSTEM and the administrators alone change, empties whole, the exports of the
         // migrations of its journal included.
         const std::string state = join_path(folder_, "state");
@@ -3861,12 +4002,14 @@ namespace
         {
             do
             {
-                if (!(found.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+                if (!(found.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                        _wcsicmp(found.cFileName, L"workspace.id") != 0)
                     DeleteFileW(widen(join_path(state, narrow(found.cFileName))).c_str());
             }
             while (FindNextFileW(walk, &found));
             FindClose(walk);
         }
+        remove_file(join_path(state, "workspace.id"));
         RemoveDirectoryW(widen(state).c_str());
         // The updates staged go too, a check under way ended first: no installer of the component stays behind.
         if (updater_)
@@ -3874,13 +4017,6 @@ namespace
             http_cancel_all("the uninstallation");
             updater_->purge();
             restore_requests(false);
-        }
-        {
-            // The workspace, emptied by the purges: its marker, then its folders, each removed only when empty.
-            remove_file(join_path(workspace_root, ".albireo-training"));
-            for (const std::string& top : workspace_folders())
-                RemoveDirectoryW(widen(join_path(workspace_root, top)).c_str());
-            RemoveDirectoryW(widen(workspace_root).c_str());
         }
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -4943,11 +5079,18 @@ namespace
             const bool reset_data = type == "master_version" && o.boolean("reset_data", false);
             // The account the request acts for (D21): the one that staged its change, or the client of the pipe.
             const std::string staged = o.has("staged") ? o.hex("staged", 16) : std::string();
+            relay_settings relay;
             {
                 std::lock_guard<std::mutex> lock(m_);
-                r.grant = settings_.relay.grant;
+                relay = settings_.relay;
             }
+            r.grant = relay.grant;
             o.done();
+            // A grant entered that cannot serve refuses the creation before anything is prepared (0.9.0): no session
+            // waits refused for a purge.
+            const std::string refused = grant_refusal(relay, h->installation_id("master"), now_unix());
+            if (!refused.empty())
+                throw std::runtime_error(refused);
             const staged_account by = staged.empty() ? staged_account{rights.sid, nullptr} :
                 staged_actor(staged, {"create", "new_version"});
             acting_account account;
@@ -5035,6 +5178,13 @@ namespace
             o.done();
             reply["fingerprint"] = h->become_master();
             reply["master"] = true;
+        }
+        else if (type == "master_relinquish")
+        {
+            // This computer stops leading its infrastructure; its identity stays on it, for a lead taken again (0.9.0).
+            o.done();
+            h->relinquish_master();
+            reply["ok"] = true;
         }
         else if (type == "master_pin")
         {
@@ -5143,6 +5293,8 @@ namespace
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         log_file::instance().open(join_path(folder_, "service.log"));
         log_info(std::string("Albireo-Training ") + ALBIREO_TRAINING_VERSION + " starts");
+        if (defaults_raised_)
+            log_info("settings: the thresholds that held the defaults of a former version take those of this one");
         {
             // What the defaults of the activity took from this computer, and the engines its processor runs.
             char line[256];
@@ -5153,6 +5305,14 @@ namespace
                 "without the instructions of the engine cpu-avx2");
             log_info(line);
         }
+        // The temporary files of the writings that a stop or a power loss cut, beside the settings, the state and the
+        // updates (windows/leftovers.h), unless an installer runs, whose copies are its own.
+        size_t swept = 0;
+        if (!win::setup_running())
+            for (const std::string& f : {folder_, join_path(folder_, "state"), join_path(folder_, "updates")})
+                swept += win::sweep_temporaries(f);
+        if (swept)
+            log_info("start: " + std::to_string(swept) + " temporary files that a stop left were removed");
         // A merged model an export left when the service ended meanwhile.
         remove_file(export_staging_file());
         remove_file(export_staging_file() + ".part");
@@ -5249,9 +5409,26 @@ namespace
         std::thread ui([this, &stop] { ui_server(stop); });
         std::thread albireo([this, &stop] { albireo_prober(stop); });
 
+        /*
+            An update in place that a stop of Windows or a power loss cut before its end (update-plan.json, which the
+            installer writes, windows/setup.cpp): the programs may be of two versions, or the previous version may
+            come back with the journal its migration kept, so that nothing runs until an installer, or a restart of
+            the service from the menu of the icon, settles it, which the window tells.
+        */
+        const std::string interrupted = interrupted_update();
         const std::string workspace = workspace_folder();
-        const bool workspace_ok = prepare_workspace(workspace, parent_path(workspace) == folder_, error);
-        if (!workspace_ok)
+        const bool workspace_ok = interrupted.empty() &&
+            prepare_workspace(workspace, parent_path(workspace) == folder_, error);
+        if (!interrupted.empty())
+        {
+            log_error("update: the update to version " + interrupted + " was cut before its end; nothing runs until "
+                "its installer runs again or the service restarts from the menu of the icon");
+            confined = false;
+            std::lock_guard<std::mutex> lock(m_);
+            update_interrupted_ = interrupted;
+            workspace_problem_ = "the update to version " + interrupted + " was cut before its end";
+        }
+        else if (!workspace_ok)
         {
             log_error("workspace: " + error + "; nothing is computed");
             confined = false;
@@ -5473,6 +5650,11 @@ namespace
             readings["other_gpu_recent"] = r.other_gpu_recent;
             readings["gpu_celsius"] = r.gpu_celsius;
             readings["cpu_celsius"] = r.cpu_celsius;
+            // The loads of the processors over the last 5 s, which the page Resources shows (0.9.0).
+            readings["cpu_load"] = r.cpu_load;
+            readings["nvidia_load"] = r.nvidia_load;
+            readings["intel_gpu_load"] = r.intel_gpu_load;
+            readings["npu_load"] = r.npu_load;
             readings["battery"] = r.battery_percent;
             readings["on_battery"] = r.on_battery;
             readings["disk_free"] = r.disk_free_bytes;
@@ -5482,6 +5664,9 @@ namespace
             s["reserve"] = static_cast<unsigned long long>(budget.reserve);
             s["resources"] = applied.to_json();
             s["inventory_running"] = corpus_running_.load();
+            // The subscription of this computer writes the dialogues of its master with Albireo: no generation of
+            // the master starts meanwhile (0.9.0, the buttons of the window).
+            s["student_teacher"] = student_teacher_.load();
             {
                 std::lock_guard<std::mutex> lock(distillation_m_);
                 s["distillation"] = distillation_;
@@ -5495,6 +5680,13 @@ namespace
                 s["accelerator"] = engines_status();
                 s["computer"] = profile_.to_json();
                 s["resource_defaults"] = defaults_.to_json();
+                // The policy of a new installation, which "Restore the default values" of the window takes (0.9.0).
+                s["policy_defaults"] = local_policy().to_json();
+                // Why the roles stay off from the start: an update cut short, or a workspace that did not open (0.9.0).
+                if (!update_interrupted_.empty())
+                    s["update_interrupted"] = update_interrupted_;
+                if (!workspace_problem_.empty())
+                    s["workspace_problem"] = workspace_problem_;
                 status_ = s;
             }
             WaitForSingleObject(stop_event, 500);
@@ -5785,6 +5977,52 @@ namespace
         FlushFileBuffers(pipe);
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
+    }
+
+    /*
+        Whether a plan that the administrators alone could write names an update that may still put the former journal
+        back: from the migration of the journal on ("migrate", "start", "restore"), never before it nor once its new
+        service answered ("done").
+    */
+    bool training_service::update_may_go_back()
+    {
+        std::string text;
+        if (!folder_admin_only(folder_) || !read_file(join_path(folder_, "update-plan.json"), text, 16 << 20))
+            return false;
+        const json plan = json::parse_or_null(text);
+        const std::string step = plan["step"].as_string();
+        // A copy named, or a journal before the migration under the version the new programs write.
+        const bool migrated = plan["journal_before"].is_number() && (!plan["journal_target"].is_number() ||
+            plan["journal_before"].as_int(0) < plan["journal_target"].as_int(0));
+        return (step == "migrate" || step == "start" || step == "restore") &&
+            (plan.contains("journal_backup") || migrated);
+    }
+
+    /*
+        The plan an installer writes before it replaces the programs of an update in place (update-plan.json in the
+        data folder, which SYSTEM and the administrators alone write, windows/setup.cpp): its step says that the
+        programs are being replaced ("copy") or put back ("restore"), the programs then possibly of two versions, or
+        that they are all in place and their service did not answer yet ("migrate", "start"), the way back then
+        possibly putting the former journal back. A stop of Windows or a power loss cut it there unless an installer
+        runs now. Its version, empty when no update was cut there.
+    */
+    std::string training_service::interrupted_update()
+    {
+        std::string text;
+        if (!folder_admin_only(folder_) || !read_file(join_path(folder_, "update-plan.json"), text, 16 << 20))
+            return std::string();
+        const json plan = json::parse_or_null(text);
+        const std::string step = plan["step"].as_string(), version = plan["version"].as_string();
+        /*
+            Once the programs are all in place, the service that an installer starts answers it; started otherwise, a
+            service would write a journal that the way back of a failed start would replace with the former one.
+        */
+        const bool held = step == "copy" || step == "restore" || ((step == "migrate" || step == "start") &&
+            !installer_runs());
+        if (!held)
+            return std::string();
+        return version.empty() || version.size() > 32 || version.find_first_not_of("0123456789.") != std::string::npos ?
+            std::string("?") : version;
     }
 
     bool training_service::installer_runs()
@@ -6112,6 +6350,24 @@ namespace
             (master_data()): only that account stages a change that names one (D21).
         */
         const std::string console = type == "stage" ? console_sid() : std::string();
+        /*
+            A new session or a version needs the grant of the operator (0.9.0): one that cannot serve refuses the change
+            before the prompt of Windows. The host is asked outside the lock of the changes, which it takes under its
+            own lock (staged_actor()).
+        */
+        if (type == "stage" && (asked == "create" || asked == "new_version"))
+        {
+            const std::shared_ptr<training_host> h = host();
+            relay_settings relay;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                relay = settings_.relay;
+            }
+            const std::string refused = h ? grant_refusal(relay, h->installation_id("master"), now_unix()) :
+                std::string();
+            if (!refused.empty())
+                throw std::runtime_error(refused);
+        }
         std::lock_guard<std::mutex> lock(staged_m_);
         // The changes whose time passed go: untaken, taken and not begun, begun and not ended, or ended and not read.
         for (auto it = staged_.begin(); it != staged_.end();)
@@ -6281,10 +6537,10 @@ namespace
         // the window reads.
         const bool declined = o.boolean("declined");
         const json& replies = o.array("replies", 64);
-        // Why the elevated program declined a change: its settings changed, it is no change of the pages, or the
-        // service did not give its state.
-        const std::string reason = o.has("reason") ? o.choice("reason", {"changed", "malformed", "no_service"}) :
-            std::string();
+        // Why the elevated program declined a change: its settings changed, it is no change of the pages, the
+        // service did not give its state, or the administrator answered No to its short confirmation (0.9.0).
+        const std::string reason = o.has("reason") ? o.choice("reason", {"changed", "malformed", "no_service",
+            "refused_by_user"}) : std::string();
         o.done();
         for (size_t i = 0; i < replies.size(); ++i)
             if (!replies[i].is_string())
@@ -6517,8 +6773,8 @@ namespace
             static const std::set<std::string> known = {"master_create", "master_accept", "master_decline",
                 "master_exclude", "master_readmit", "master_pause", "master_resume", "master_dissolve",
                 "master_export", "master_purge", "master_version", "master_assign", "master_destroy", "master_key",
-                "master_teacher", "master_become", "master_pin", "student_join", "student_leave", "student_computer",
-                "student_datasets_purge", "inventory"};
+                "master_teacher", "master_become", "master_relinquish", "master_pin", "student_join", "student_leave",
+                "student_computer", "student_datasets_purge", "inventory"};
             if (!known.count(type))
                 throw schema_error("unknown request " + type);
             reply = role_request(type, request, rights, pipe);

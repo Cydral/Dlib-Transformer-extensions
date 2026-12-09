@@ -170,6 +170,17 @@ namespace
             "an update that installs blinks off and at rest, and the menu offers nothing to install");
         s["update"]["installing"] = "0.2.0; del";
         check(view_of_icon(s, json(), now, false).state == "computing", "a version installing out of its form is none");
+        // An update cut before its end, which a start of the service through the installer settles (0.9.0).
+        json cut = service(true, false);
+        const std::string none = view_of_icon(cut, json(), now, false).update_cut;
+        cut["update_interrupted"] = "0.9.0";
+        const std::string named = view_of_icon(cut, json(), now, false).update_cut;
+        cut["update_interrupted"] = "?";
+        const std::string unnamed = view_of_icon(cut, json(), now, false).update_cut;
+        cut["update_interrupted"] = "0.9.0; del";
+        check(none.empty() && named == "0.9.0" && unnamed == "?" &&
+              view_of_icon(cut, json(), now, false).update_cut.empty(),
+            "the icon knows an update cut before its end, its version out of its form told as unknown");
     }
 
     void checks_of_the_updates()
@@ -419,7 +430,7 @@ namespace
                 ++silent;
             told += away.refusal == "no_service" && away.requests.size() == 0 ? 1 : 0;
         }
-        check(silent == 0 && local == 3 && requests_of("no such action", f, json::object()).refusal.empty() &&
+        check(silent == 0 && local == 8 && requests_of("no such action", f, json::object()).refusal.empty() &&
             requests_of("no such action", f, json::object()).requests.size() == 0,
             "every action of the pages gives requests or a reason, the actions of the window and an unknown action "
             "neither");
@@ -960,6 +971,109 @@ namespace
             "a rule out of its bounds is refused, its row named");
     }
 
+    // The refusals said in plain words, and the sentences that the elevated program asks to confirm (0.9.0).
+    void refusals_and_confirmations()
+    {
+        const language en = language::english, fr = language::french;
+        const std::string missing = plain_refusal("relay: 403 the creation of a session needs a grant of the operator "
+            "of the relay");
+        const std::string infrastructure = plain_refusal("relay: 403 this relay serves the infrastructures of its "
+            "masters alone");
+        const std::string not_master = plain_refusal("this computer holds no identity of a master");
+        check(missing == "refusal_grant_missing" && infrastructure == "refusal_infrastructure" &&
+              not_master == "refusal_not_master" && plain_refusal("the disk is full").empty() &&
+              translated(missing, en) && translated(missing, fr) && translated(infrastructure, fr) &&
+              translated(not_master, fr),
+            "a refusal of the first steps of an infrastructure is said in plain words, any other error as it comes");
+        json status = json::object();
+        status["policy"]["pseudonymize"] = true;
+        status["policy"]["local_documents"] = true;
+        status["relay"]["url"] = "https://cydral-technology.eu/api/training/v1/";
+        json fictive_off = json::array(), same = json::array(), import_off = json::array();
+        json relay_moved = json::array(), relay_kept = json::array(), relay_hidden = json::array();
+        // The policy as the window stages it: the whole policy over the one the service holds (merged_policy()).
+        json q = json::object();
+        q["type"] = "policy";
+        q["policy"] = status["policy"];
+        q["base"] = "0123";
+        q["policy"]["pseudonymize"] = false;
+        fictive_off.push_back(q);
+        q["policy"]["pseudonymize"] = true;
+        same.push_back(q);
+        status["policy"]["import_pseudonymize"] = true;
+        q["policy"]["import_pseudonymize"] = false;
+        import_off.push_back(q);
+        json r = json::object();
+        r["type"] = "relay";
+        r["settings"]["url"] = "https://relay.example.org/api/training/v1/";
+        relay_moved.push_back(r);
+        r["settings"]["url"] = "https://cydral-technology.eu/api/training/v1/";
+        relay_kept.push_back(r);
+        r["settings"]["url"] = "https://evil.example?.cydral-technology.eu/api/training/v1/";
+        relay_hidden.push_back(r);
+        const std::string off = sensitive_sentence("save_policy", fictive_off, status, en);
+        const std::string moved = sensitive_sentence("save", relay_moved, status, fr);
+        const std::string hidden = sensitive_sentence("save", relay_hidden, status, en);
+        check(!sensitive_sentence("join", json::array(), status, en).empty() &&
+              !sensitive_sentence("relinquish", json::array(), status, en).empty() &&
+              off.find(text("short_more_fictive", en)) != std::string::npos &&
+              sensitive_sentence("save_policy", import_off, status, en).find(text("short_more_fictive", en)) !=
+                  std::string::npos &&
+              sensitive_sentence("save_policy", same, status, en).empty() &&
+              moved.find("relay.example.org") != std::string::npos &&
+              hidden.find("evil.example") != std::string::npos && hidden.find("cydral") == std::string::npos &&
+              sensitive_sentence("save", relay_kept, status, en).empty() &&
+              sensitive_sentence("enable", json::array(), status, en).empty(),
+            "the elevated program asks to confirm a change that moves data or trust off the computer, as the window "
+            "stages it, naming the host the service takes, and no other change");
+        json export_to = json::array();
+        json e = json::object();
+        e["type"] = "master_export";
+        e["folder"] = "C:\\Users\\a\\\xE2\x80\xAEtxt.exe\\models";
+        export_to.push_back(e);
+        const std::string shown = sensitive_sentence("export", export_to, status, en);
+        check(shown.find("\xE2\x80\xAE") == std::string::npos && shown.find("txt.exe") != std::string::npos,
+            "a path in a confirmation shows its names in the order Windows reads them");
+        // The requests as the window stages them (requests_of()): a master to follow named by its whole fingerprint,
+        // the lead, an import folder, and a policy that weakens the protection, raises the quota or opens the
+        // documents to the teachers.
+        const std::string fingerprint(64, 'a');
+        form to_follow;
+        to_follow.fields = {{"master_fingerprint", fingerprint}};
+        const std::string follow = sensitive_sentence("follow", requests_of("follow", to_follow, status).requests,
+            status, en);
+        const std::string lead = sensitive_sentence("lead", requests_of("lead", form(), status).requests, status, en);
+        json folders = json::array(), no_import = json::array();
+        json account = json::object();
+        account["type"] = "account_folders";
+        account["folders"]["import_folder"] = "D:\\Import";
+        folders.push_back(account);
+        account["folders"]["import_folder"] = std::string();
+        no_import.push_back(account);
+        json held = status;
+        held["policy"]["noise_floor"] = 0.5;
+        held["policy"]["max_epsilon"] = 8.0;
+        held["policy"]["daily_transfer_mb"] = 256;
+        held["policy"]["teacher_documents"] = false;
+        json weaker = json::array();
+        json w = json::object();
+        w["type"] = "policy";
+        w["policy"] = held["policy"];
+        w["policy"]["noise_floor"] = 0.25;
+        w["policy"]["daily_transfer_mb"] = 0;
+        w["policy"]["teacher_documents"] = true;
+        weaker.push_back(w);
+        const std::string loosened = sensitive_sentence("save_policy", weaker, held, en);
+        check(follow.find(fingerprint) != std::string::npos && lead == text("short_lead", en) &&
+              sensitive_sentence("save_folders", folders, status, en).find("D:\\Import") != std::string::npos &&
+              sensitive_sentence("save_folders", no_import, status, en).empty() &&
+              loosened.find(text("short_more_protection", en)) != std::string::npos &&
+              loosened.find(text("short_more_quota", en)) != std::string::npos &&
+              loosened.find(text("short_more_teachers", en)) != std::string::npos,
+            "the confirmation names the whole fingerprint of the master to follow, the lead, a new import folder, and "
+            "a policy that weakens the protection, lifts the quota or gives the documents to the teachers");
+    }
+
     void layout_of_the_view()
     {
         const language en = language::english;
@@ -975,6 +1089,39 @@ namespace
             current["key"].as_string() == "card_current_session" && current["kind"].as_string() == "facts" &&
             current["actions"].size() == 5,
             "the layout gives the sections of the rail with their pages, each page its cards and their actions");
+        // The settings save themselves (0.9.0): their actions show no button, and the bar of their pages restores the
+        // default values.
+        bool buttons = false;
+        for (const auto& page : layout["pages"].items())
+        {
+            for (const json& name : page.second["bar"].elements())
+                buttons = buttons || layout["actions"][name.as_string()]["automatic"].as_bool(false);
+            for (const json& card : page.second["cards"].elements())
+                for (const json& name : card["actions"].elements())
+                    buttons = buttons || layout["actions"][name.as_string()]["automatic"].as_bool(false);
+        }
+        const json& documents_bar = layout["pages"]["documents"]["bar"];
+        // The five pages of the settings that save themselves restore their defaults from their bar.
+        bool restores = true;
+        for (const char* page : {"documents", "privacy", "sharing", "activity", "connection"})
+        {
+            bool has = false;
+            for (const json& name : layout["pages"][page]["bar"].elements())
+                has = has || name.as_string() == "reset_defaults";
+            restores = restores && has;
+        }
+        check(!buttons && restores && layout["actions"]["save_policy"]["automatic"].as_bool(false) &&
+            layout["actions"]["save_folders"]["automatic"].as_bool(false) &&
+            layout["actions"]["save_resources"]["automatic"].as_bool(false) &&
+            layout["actions"]["save"]["automatic"].as_bool(false) &&
+            layout["actions"]["save_computer"]["automatic"].as_bool(false) &&
+            !layout["actions"]["create"]["automatic"].as_bool(false) && documents_bar.size() == 1 &&
+            c(documents_bar)[size_t(0)].as_string() == "reset_defaults" &&
+            layout["actions"]["reset_defaults"]["reach"].as_string() == "window" &&
+            layout["rows"]["max_file_mb"]["initial"].as_string() == "25" &&
+            layout["rows"]["cpu_cap_percent"]["initial"].as_string() == "90" &&
+            layout["rows"]["gpu_cap_percent"]["initial"].as_string() == "80",
+            "the settings save themselves without a button, their pages restore the defaults, those of 0.9.0");
         const json& wait = layout["rows"]["wait_idle"];
         const json& objective = layout["rows"]["objective"];
         check(wait["kind"].as_string() == "toggle" && wait["initial"].as_string() == "yes" &&
@@ -1131,6 +1278,18 @@ namespace
             lists(g["refused"], say("refused_reason", en, {{"{r}", "unknown_reason"}, {"{n}", "1"}})),
             "a generation gives its step, its download, its teacher, its share and the dialogues refused with their "
             "reasons");
+        // The engine of Albireo and the speed of its teacher, told while the generation runs (0.9.0).
+        json running = sample_status();
+        running["distillation"]["step"] = "generating";
+        running["distillation"]["computing"] = json::parse_or_null(R"({"variant": "cuda", "devices": "GeForce GTX",
+            "tokens_per_second": 12.5})");
+        const json at_work = state_json(running, view_choices(), en);
+        running["distillation"]["step"] = "done";
+        const json finished = state_json(running, view_choices(), en);
+        check(at_work["generation"]["computing"].as_string() == say("generation_computing", en, {{"{e}", "cuda"},
+            {"{d}", "GeForce GTX"}}) + " " + say("generation_speed", en, {{"{s}", "12.5"}}) &&
+            !finished["generation"].contains("computing"),
+            "a generation names its engine, its devices and its speed while it runs, and none once it ended");
         const json& values = st["values"];
         check(values["wait_idle"].as_string() == "yes" && values["idle_minutes"].as_string() == "5" &&
             values["memory_floor"].as_string() == "20" && values["upload_bytes_per_second"].as_string() == "4000" &&
@@ -1413,20 +1572,26 @@ namespace
                 {{"{e}", text("accel_cpu", en)}});
         check(fallback_said, "an engine that replaces the one chosen is not named as chosen");
 
-        form f;
-        action_requests a = requests_of("resources_defaults", f, s);
-        check(a.requests.size() == 0 && a.refusal == "no_service", "no defaults from the service, nothing to restore");
+        // The values "Restore the default values" puts back (0.9.0): those the service gives, in the units of the rows.
+        st = state_json(s, view_choices(), en);
+        check(!st["defaults"].contains("cpu_cap_percent") && !st["defaults"].contains("max_file_mb") &&
+            st["defaults"]["relay_url"].as_string() == "https://cydral-technology.eu/api/training/v1/",
+            "no defaults from the service, the address of the relay alone to restore");
         s["resource_defaults"] = json::parse_or_null(R"({"cpu_cap_percent": 50, "memory_floor": 0.3,
-            "cpu_max_celsius": 85, "gpu_cap_percent": 50, "idle_minutes": 5, "schedule": []})");
-        s["resources"] = json::parse_or_null(R"({"cpu_cap_percent": 80, "memory_floor": 0.1, "cpu_max_celsius": 95,
-            "gpu_cap_percent": 90, "idle_minutes": 12, "schedule": [{"weekdays": 31, "begin": 480, "end": 1080}]})");
-        a = requests_of("resources_defaults", f, s);
-        const json& sent = a.requests.size() == 1 ? a.requests.elements()[0] : json();
-        const json& r = sent["settings"];
-        check(sent["type"].as_string() == "resources" && r["cpu_cap_percent"].as_int(0) == 50 &&
-            r["memory_floor"].as_double(0) == 0.3 && r["cpu_max_celsius"].as_double(0) == 85 &&
-            r["gpu_cap_percent"].as_int(0) == 50 && r["idle_minutes"].as_double(0) == 12 && r["schedule"].size() == 1,
-            "the rules drawn from this computer go back to the service over the others, the schedule kept");
+            "cpu_max_celsius": 85, "gpu_cap_percent": 50, "idle_minutes": 5, "wait_idle": true, "schedule": []})");
+        s["policy_defaults"] = json::parse_or_null(R"({"families": ["word", "pdf"], "max_file_mb": 25,
+            "pseudonymize": false, "import_pseudonymize": false, "local_documents": true, "noise_floor": 0,
+            "max_epsilon": 0, "teacher_generation": true, "refused_licenses": [], "teacher_documents": true,
+            "daily_transfer_mb": 0})");
+        st = state_json(s, view_choices(), en);
+        const json& d = st["defaults"];
+        check(d["cpu_cap_percent"].as_string() == "50" && d["memory_floor"].as_string() == "30" &&
+            d["cpu_max_celsius"].as_string() == "85" && d["idle_minutes"].as_string() == "5" &&
+            d["wait_idle"].as_string() == "yes" && d["max_file_mb"].as_string() == "25" &&
+            d["families"].as_string() == "word;pdf" && d["pseudonymize"].as_string() == "no" &&
+            d["protection"].as_string() == "0" && d["daily_transfer_mb"].as_string() == "0",
+            "the rules drawn from this computer and the policy of a new installation are the defaults, in the units of "
+            "the rows");
     }
 
     // The computers waiting in several schemas, and those that the master accepted alone.
@@ -1595,6 +1760,7 @@ int main()
         other_requests();
         window_requests();
         layout_of_the_view();
+        refusals_and_confirmations();
         state_of_the_view();
         rules_of_the_activity();
         engines_and_defaults();

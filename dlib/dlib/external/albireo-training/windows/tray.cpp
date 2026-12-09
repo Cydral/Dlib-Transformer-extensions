@@ -182,6 +182,8 @@ namespace
         std::string relaunched;       // the version whose program this icon started
         std::string updated_from;     // the version an update replaced, told once the service answers
         std::string ready;            // the version of an update ready to install
+        bool ready_automatic = false; // whether it installs at the next start of the service, from the menu alone else
+        std::string update_cut;       // an update cut before its end, which the installer settles (0.9.0)
         std::string check, check_error;   // what the last check of the updates says (window_model::icon_view)
         std::string download;         // the version whose download waits for a connection that is not metered
         // The menu Accelerator (window_model::icon_view): the choice of the settings, the engine, whether it runs,
@@ -191,7 +193,15 @@ namespace
         std::map<std::string, long long> retry_minutes;
         bool engine_running = false;
         ULONGLONG fast_until = 0;     // after a check asked from the menu, the service read every second until then
+        /*
+            A check asked from the menu, whose outcome a notification tells once it ends (0.9.0), as the icon of Albireo
+            does: when it was asked, and whether the service was seen checking since.
+        */
+        ULONGLONG check_asked = 0;
+        bool check_seen_running = false;
     } icon;
+
+    void announce_check();
 
     HICON frame_icon(int f)
     {
@@ -417,8 +427,21 @@ namespace
         const albireo::training::window_model::icon_view view = albireo::training::window_model::view_of_icon(
             answered ? s : json(), progress, static_cast<long long>(std::time(nullptr)), runs);
         icon.ready = view.ready;
+        icon.ready_automatic = view.ready_automatic;
+        // An update cut is kept while the service is away, so that its start goes to the installer, which settles it.
+        if (answered)
+            icon.update_cut = view.update_cut;
         icon.check = view.check;
         icon.check_error = view.check_error;
+        // A check asked from the menu is told once the service has run it, or two minutes after it was asked.
+        if (icon.check_asked != 0)
+        {
+            if (view.check == "checking")
+                icon.check_seen_running = true;
+            const ULONGLONG waited = GetTickCount64() - icon.check_asked;
+            if ((view.check != "checking" && (icon.check_seen_running || waited > 5000)) || waited > 120000)
+                announce_check();
+        }
         icon.download = view.download;
         icon.accelerator = view.accelerator;
         icon.engine = view.engine;
@@ -487,11 +510,31 @@ namespace
     }
 
     /*
+        The outcome of a check asked from the menu, told once in a notification (0.9.0): up to date, with the version of
+        this program, an update ready to install, or why the check failed, in the words of the menu.
+    */
+    void announce_check()
+    {
+        icon.check_asked = 0;
+        icon.check_seen_running = false;
+        if (!icon.ready.empty())
+            notify(L"Albireo-Training", say(icon.ready_automatic ? "notify_update_ready" : "notify_update_ready_menu",
+                {{"{v}", icon.ready}}));
+        else if (icon.check == "up_to_date")
+            notify(L"Albireo-Training", say("notify_up_to_date", {{"{v}", ALBIREO_TRAINING_VERSION}}));
+        else if (icon.check == "off")
+            notify(L"Albireo-Training", tr("notify_check_off"));
+        else if (!icon.check.empty() && icon.check != "checking")
+            notify(L"Albireo-Training", tr("check_" + icon.check));
+    }
+
+    /*
         The window of the component, a process of this program (--window), on the page named, without elevation: a
         change that needs the rights of an administrator asks for them when it is confirmed (D20). An installation under
         way replaces the program: the window waits for its end, which the tooltip of the icon follows.
     */
-    void open_window(const std::string& page = "overview")
+    // The window on a page, or on the page it showed last for none (0.9.0).
+    void open_window(const std::string& page = std::string())
     {
         if (installation_under_way())
         {
@@ -503,7 +546,7 @@ namespace
 
     /*
         The installer of the folder of the service runs a command of the service (/service start, stop or
-        restart) with the consent of an administrator, and the icon waits for it, three minutes at most; false when
+        restart) with the consent of an administrator, and the icon waits for it, half an hour at most; false when
         that installer is not there. The installer tells by itself what it could not do.
     */
     bool installer_command(const std::string& action)
@@ -526,9 +569,14 @@ namespace
         info.lpParameters = params.c_str();
         // The installer opens no window of its own here, and the boxes of its messages must show.
         info.nShow = SW_SHOWNORMAL;
+        /*
+            The command ends within minutes: the settling of an update cut (ten minutes at most for its service to
+            answer, three for the stop of the way back), the stop of the service (three minutes), its start (one
+            minute); the menu waits for its end, half an hour at most.
+        */
         if (ShellExecuteExW(&info) && info.hProcess)
         {
-            WaitForSingleObject(info.hProcess, 3 * 60 * 1000);
+            WaitForSingleObject(info.hProcess, 30 * 60 * 1000);
             CloseHandle(info.hProcess);
         }
         if (SUCCEEDED(com))
@@ -610,17 +658,19 @@ namespace
         Starts, stops or restarts the service through its manager, which the installer lets the interactive users
         do. Without that right, as with a registration made before the installer gave it, or when the service does
         not stop within half a minute, the installer of the folder of the service does it with the consent of an
-        administrator, ending a service that does not stop. On a thread of its own, so that the icon answers
-        meanwhile; the icon is told the outcome: 0 done or handed to the installer, 1 no installer to hand it to,
-        2 a service an administrator disabled.
+        administrator, ending a service that does not stop. A start or a restart while an update cut before its end
+        holds the service goes to that installer at once, which settles the update first (0.9.0). On a thread of its
+        own, so that the icon answers meanwhile; the icon is told the outcome: 0 done or handed to the installer, 1
+        no installer to hand it to, 2 a service an administrator disabled.
     */
-    void control_service(const std::string& action, HWND h)
+    void control_service(const std::string& action, HWND h, bool settle)
     {
         if (service_command_running.exchange(true))
             return;
-        std::thread([action, h]() {
+        std::thread([action, h, settle]() {
             bool done = false, disabled = false;
-            const SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+            const SC_HANDLE scm = settle && action != "stop" ? nullptr : OpenSCManagerW(nullptr, nullptr,
+                SC_MANAGER_CONNECT);
             const SC_HANDLE s = scm ? OpenServiceW(scm, L"AlbireoTraining", SERVICE_START | SERVICE_STOP |
                 SERVICE_QUERY_STATUS) : nullptr;
             if (s)
@@ -671,8 +721,9 @@ namespace
         */
         if (msg == window_host::tray_open_window)
         {
-            if (wp < static_cast<WPARAM>(window_model::page_count))
-                open_window(window_model::page_name(static_cast<window_model::page>(wp)));
+            // A rank out of the pages opens the window on the page it showed last (0.9.0).
+            open_window(wp < static_cast<WPARAM>(window_model::page_count) ?
+                std::string(window_model::page_name(static_cast<window_model::page>(wp))) : std::string());
             return 0;
         }
         if (msg == accelerator_message)
@@ -792,9 +843,9 @@ namespace
             DestroyMenu(menu);
             if (cmd == id_open) open_window();
             else if (cmd == id_quit) PostQuitMessage(0);
-            else if (cmd == id_service_start) control_service("start", h);
-            else if (cmd == id_service_stop) control_service("stop", h);
-            else if (cmd == id_service_restart) control_service("restart", h);
+            else if (cmd == id_service_start) control_service("start", h, !icon.update_cut.empty());
+            else if (cmd == id_service_stop) control_service("stop", h, false);
+            else if (cmd == id_service_restart) control_service("restart", h, !icon.update_cut.empty());
             else if (cmd == id_about) open_window("about");
             else if (cmd == id_accel_auto || cmd == id_accel_cpu || cmd == id_accel_avx2 || cmd == id_accel_cuda ||
                 cmd == id_accel_openvino)
@@ -813,8 +864,16 @@ namespace
                 {
                     notify(L"Albireo-Training", tr("hero_no_service"));
                 }
+                else if (!answer["ok"].as_bool(true) && icon.check != "checking")
+                {
+                    // A check asked within the minute: the service ran it already, and its outcome is told now.
+                    announce_check();
+                }
                 else
                 {
+                    // A check asked, or the one the service runs still: its outcome is told once it ends.
+                    icon.check_asked = GetTickCount64();
+                    icon.check_seen_running = false;
                     icon.fast_until = GetTickCount64() + 30000;
                     SetTimer(h, state_timer, 1000, nullptr);
                 }

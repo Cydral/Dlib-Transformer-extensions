@@ -118,7 +118,22 @@ namespace
 
     void test_protection()
     {
+        /*
+            The scenarios play the rules of the engine on the thresholds of the specification before 0.9.0, which
+            their checks name; the defaults of 0.9.0 are checked with those a computer draws (host_defaults()).
+        */
         resource_settings s;
+        s.cpu_cap_percent = 60;
+        s.gpu_cap_percent = 70;
+        s.other_cpu_limit = 0.25;
+        s.other_cpu_pause = 0.80;
+        s.other_gpu_active = 0.25;
+        s.headroom_margin = 0.10;
+        s.min_intensity = 0.10;
+        s.memory_floor = 0.20;
+        s.cpu_max_celsius = 90;
+        s.work_minutes = 50;
+        s.rest_minutes = 10;
         protection_engine e(s, 100ull << 30);
 
         // Inactivity: no start before five minutes without input, then the hold of a minute.
@@ -289,6 +304,14 @@ namespace
             busiest_gpu_engine(instances, {100, 200, 300}) == 0 && busiest_gpu_engine({}, {}) == 0,
             "the busiest engine sums the processes outside the component, each clamped, and a name out of its form "
             "counts for nothing");
+        // The busiest engine of each card by every process, for the page Resources (0.9.0).
+        const std::map<std::string, double> cards = busiest_engine_by_card(instances);
+        check(cards.size() == 2 && cards.count("luid_0x00000000_0x0000d1b2") &&
+              std::abs(cards.at("luid_0x00000000_0x0000d1b2") - 0.95) < 1e-9 &&
+              cards.count("luid_0x00000000_0x0000e5a1") && cards.at("luid_0x00000000_0x0000e5a1") == 1.0 &&
+              busiest_engine_by_card({}).empty(),
+            "the busiest engine of each card sums its processes, each clamped, under the name of the card in small "
+            "letters, and a name out of its form counts for nothing");
         resource_settings loose = s;
         loose.other_gpu_active = 0.7;
         protection_engine played(loose);
@@ -489,35 +512,59 @@ namespace
         check(db.budget == 100ull << 30 && db.reserve == 150ull << 30, "budget of 10 % and reserve of 15 %");
         const disk_budget small = automatic_disk_budget(100ull << 30, 40ull << 30, 5ull << 30);
         check(small.budget == 5ull << 30 && small.reserve == 20ull << 30, "budget capped, reserve of 20 GiB at least");
-        // The settings of the activity drawn from a computer (D16).
+        // The settings of the activity drawn from a computer (D16), on the thresholds of 0.9.0.
+        const resource_settings plain;
+        check(plain.cpu_cap_percent == 90 && plain.gpu_cap_percent == 80 && std::fabs(plain.other_cpu_limit - 0.30) <
+              1e-12 && std::fabs(plain.other_cpu_pause - 0.85) < 1e-12 && std::fabs(plain.other_gpu_active - 0.30) <
+              1e-12 && std::fabs(plain.headroom_margin - 0.08) < 1e-12 && std::fabs(plain.min_intensity - 0.15) <
+              1e-12 && std::fabs(plain.memory_floor - 0.15) < 1e-12 && plain.cpu_max_celsius == 92 &&
+              plain.work_minutes == 55 && plain.rest_minutes == 5,
+            "the defaults of 0.9.0 let a computer of heavy computation work more");
         host_profile desktop;
         desktop.logical_processors = 16;
         desktop.memory_gib = 31.8;
         desktop.card_memory_gib = 7.9;
         const resource_settings big = host_defaults(desktop);
-        check(big.cpu_cap_percent == 60 && std::fabs(big.memory_floor - 0.15) < 1e-12 && big.gpu_cap_percent == 70 &&
-            big.cpu_max_celsius == 90 && big.work_minutes == resource_settings().work_minutes,
-            "a computer of 16 processors, 32 GiB and a card of its own keeps the defaults of the specification, its "
-            "memory floor at 15 %");
+        check(big.cpu_cap_percent == 90 && std::fabs(big.memory_floor - 0.12) < 1e-12 && big.gpu_cap_percent == 80 &&
+            big.cpu_max_celsius == 92 && big.work_minutes == resource_settings().work_minutes,
+            "a computer of 16 processors, 32 GiB and a card of its own works up to 90 %, its memory floor at 12 %");
         host_profile laptop;
         laptop.logical_processors = 4;
         laptop.memory_gib = 7.7;
         laptop.battery = true;
         laptop.card_memory_gib = 0.1;
         const resource_settings small_one = host_defaults(laptop);
-        check(small_one.cpu_cap_percent == 40 && std::fabs(small_one.memory_floor - 0.30) < 1e-12 &&
-            small_one.gpu_cap_percent == 50 && small_one.cpu_max_celsius == 85,
-            "a laptop of 4 processors and 8 GiB, its card sharing its memory: a cap of 40 %, a floor of 30 %, the "
-            "card at 50 % and the processor at 85 degrees at most");
+        check(small_one.cpu_cap_percent == 75 && std::fabs(small_one.memory_floor - 0.25) < 1e-12 &&
+            small_one.gpu_cap_percent == 60 && small_one.cpu_max_celsius == 87,
+            "a laptop of 4 processors and 8 GiB, its card sharing its memory: a cap of 75 %, a floor of 25 %, the "
+            "card at 60 % and the processor at 87 degrees at most");
         host_profile two;
         two.logical_processors = 2;
         two.memory_gib = 16;
         const resource_settings tiny = host_defaults(two);
-        check(tiny.cpu_cap_percent == 25 && std::fabs(tiny.memory_floor - 0.20) < 1e-12 &&
+        check(tiny.cpu_cap_percent == 50 && std::fabs(tiny.memory_floor - 0.15) < 1e-12 &&
             tiny.gpu_cap_percent == resource_settings().gpu_cap_percent,
-            "two processors keep a cap of 25 %, and a card unknown its default");
+            "two processors keep a cap of 50 %, and a card unknown its default");
         two.battery = true;
-        check(host_defaults(two).cpu_cap_percent == 25, "a laptop of two processors keeps 25 % at least");
+        check(host_defaults(two).cpu_cap_percent == 50, "a laptop of two processors keeps 50 % at least");
+        // Settings saved with the defaults before 0.9.0 take those of 0.9.0 once; a value chosen stays.
+        resource_settings former = s;
+        check(raise_former_defaults(former, desktop).to_json().dump() == host_defaults(desktop).to_json().dump(),
+            "settings that held the defaults before 0.9.0 take those of 0.9.0");
+        former.cpu_cap_percent = 40;
+        former.memory_floor = 0.30;
+        former.gpu_cap_percent = 50;
+        former.cpu_max_celsius = 85;
+        check(raise_former_defaults(former, laptop).to_json().dump() == host_defaults(laptop).to_json().dump(),
+            "and so do the values a laptop drew before 0.9.0");
+        resource_settings chosen = s;
+        chosen.cpu_cap_percent = 45;
+        chosen.other_cpu_pause = 0.6;
+        chosen.idle_minutes = 12;
+        const resource_settings kept_chosen = raise_former_defaults(chosen, desktop);
+        check(kept_chosen.cpu_cap_percent == 45 && std::fabs(kept_chosen.other_cpu_pause - 0.6) < 1e-12 &&
+              kept_chosen.idle_minutes == 12 && kept_chosen.gpu_cap_percent == 80 && kept_chosen.work_minutes == 55,
+            "a threshold its administrator chose keeps its value, the others taking those of 0.9.0");
         check(host_defaults(host_profile()).to_json().dump() == resource_settings().to_json().dump(),
             "a computer of which nothing is known keeps the defaults of the specification");
         bool taken = true;

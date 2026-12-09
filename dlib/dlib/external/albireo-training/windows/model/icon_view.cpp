@@ -139,6 +139,9 @@ namespace window_model
         const json& update = status["update"];
         view.ready = version_of(update["staged"]);
         view.ready_automatic = !view.ready.empty() && update["automatic"].as_bool(false);
+        // A version the plan did not give in its form is "?", which still names an update cut.
+        const std::string cut = status["update_interrupted"].as_string();
+        view.update_cut = cut == "?" ? cut : version_of(status["update_interrupted"]);
         const std::string installing = version_of(update["installing"]);
         read_check(update, view);
         if (!installing.empty())

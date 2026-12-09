@@ -28,9 +28,11 @@
 #include "../common/version.h"
 #include "../core/keys.h"
 #include "../core/staged.h"
+#include "leftovers.h"
 #include "model/layout.h"
 #include "model/lists.h"
 #include "model/requests.h"
+#include "model/sentences.h"
 #include "model/texts.h"
 #include "model/view.h"
 #include "resource.h"
@@ -357,11 +359,14 @@ namespace window_host
             ULONGLONG reload_from = 0;
             bool ready = false;             // the page asked for its layout
             std::string sent;               // the last state sent to the page
+            json prefs = json::object();    // what the window keeps of itself from one opening to the next
             std::mutex m;                   // the status, which the thread of the readings writes
             json status;
             std::atomic<bool> ending{false};
             std::atomic<bool> refresh{false};   // an action ended: the status is read again at once
             bool replaced = false;          // an update replaced the program: the window gives its place
+            bool sizing = false;            // the user moves or sizes the window: its place is kept at the end
+            bool placing = false;           // the window takes the place it kept, in the pixels of its screen
             HANDLE single = nullptr;        // the mutex of the window in the session
             bool owns_single = false;       // whether this window owns it, which it gives back at its end
             std::thread reader;
@@ -581,7 +586,9 @@ namespace window_host
             json answer;
             if (!ok)
             {
-                answer = result(id, false, t("action_failed"));
+                // A refusal of the first steps said in plain words, the words of the service as the detail (0.9.0).
+                const std::string plain = wm::plain_refusal(detail);
+                answer = result(id, false, t(plain.empty() ? "action_failed" : plain));
                 answer["detail"] = detail;
             }
             else
@@ -738,17 +745,21 @@ namespace window_host
             const consent c = through_administrator(id, action, requests, replies, detail);
             if (c == consent::declined)
             {
+                // The administrator answered No to the short confirmation of the elevated program (0.9.0).
                 post_to_page(result(id, false, t(detail == "changed" ? "confirm_changed" : detail == "malformed" ?
-                    "confirm_malformed" : detail == "no_service" ? "no_service" : "admin_declined")).dump());
+                    "confirm_malformed" : detail == "no_service" ? "no_service" : detail == "refused_by_user" ?
+                    "elevation_cancelled" : "admin_declined")).dump());
                 state->refresh = true;
                 return;
             }
             if (c != consent::done)
             {
+                // A change the service refused before the prompt of Windows, in plain words when it can be (0.9.0).
+                const std::string plain = c == consent::refused ? wm::plain_refusal(detail) : std::string();
                 json answer = result(id, false, t(c == consent::cancelled ? "elevation_cancelled" :
                     c == consent::unavailable ? "admin_unavailable" :
-                    c == consent::no_service ? "no_service" : c == consent::refused ? "action_failed" :
-                    c == consent::unfinished ? "confirm_unfinished" : "confirm_missing"));
+                    c == consent::no_service ? "no_service" : c == consent::refused ? (plain.empty() ? "action_failed" :
+                    plain) : c == consent::unfinished ? "confirm_unfinished" : "confirm_missing"));
                 if (!detail.empty())
                     answer["detail"] = detail;
                 post_to_page(answer.dump());
@@ -1102,9 +1113,11 @@ namespace window_host
         }
 
         /*
-            The layout of the window kept from one opening to the next, whatever restarts the program or the computer:
-            the cards the user folded, by page and key (window.json in the folder of the account), 256 at most, each a
-            name of 96 bytes at most of small letters, digits, "_" and "/". A file that cannot be read gives none.
+            What the window keeps of itself from one opening to the next, whatever restarts the program or the computer
+            (window.json in the folder of the account): the cards the user folded, by page and key, 256 at most, each a
+            name of 96 bytes at most of small letters, digits, "_" and "/"; the page shown last and the schema chosen
+            (0.9.0); and the place of the window, its size and whether it was maximized (0.9.0). A file that cannot be
+            read gives none of them, and a value out of its form is left out.
         */
         json folded_cards(const json& given)
         {
@@ -1124,24 +1137,80 @@ namespace window_host
             return kept;
         }
 
-        json read_folded()
+        // A place of the window as GetWindowPlacement() gives it: four whole numbers and whether it was maximized.
+        json placement_of(const json& given)
         {
-            const std::wstring folder = account_folder();
-            std::string text;
-            if (folder.empty() || !read_file(narrow(folder + L"\\window.json"), text, 64 << 10))
-                return json::array();
-            return folded_cards(json::parse_or_null(text)["folded"]);
+            if (!given.is_object())
+                return json();
+            const char* const sides[] = {"left", "top", "right", "bottom"};
+            long long v[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 4; ++k)
+            {
+                const json& n = given[sides[k]];
+                if (!n.is_integer() || n.as_int() < -100000 || n.as_int() > 100000)
+                    return json();
+                v[k] = n.as_int();
+            }
+            if (v[2] - v[0] < 200 || v[3] - v[1] < 150 || v[2] - v[0] > 32768 || v[3] - v[1] > 32768)
+                return json();
+            json kept = json::object();
+            for (int k = 0; k < 4; ++k)
+                kept[sides[k]] = v[k];
+            kept["maximized"] = given["maximized"].as_bool(false);
+            return kept;
         }
 
-        // The layout the page gives, written whole or not at all (write_file_atomic()).
-        void write_folded(const json& cards)
+        json read_prefs()
+        {
+            json prefs = json::object();
+            const std::wstring folder = account_folder();
+            // The copies of a writing that a stop cut (write_prefs()).
+            if (!folder.empty())
+                win::sweep_temporaries(narrow(folder));
+            std::string text;
+            if (folder.empty() || !read_file(narrow(folder + L"\\window.json"), text, 64 << 10))
+                return prefs;
+            const json given = json::parse_or_null(text);
+            prefs["folded"] = folded_cards(given["folded"]);
+            const std::string page = given["page"].as_string();
+            if (page_index(page) >= 0)
+                prefs["page"] = page;
+            const std::string schema = given["schema"].as_string();
+            if (!schema.empty() && schema.size() <= 64 &&
+                    schema.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos)
+                prefs["schema"] = schema;
+            const json place = placement_of(given["placement"]);
+            if (place.is_object())
+                prefs["placement"] = place;
+            return prefs;
+        }
+
+        // What the window keeps of itself, written whole or not at all (write_file_atomic()).
+        void write_prefs()
         {
             const std::wstring folder = account_folder();
-            if (folder.empty())
+            if (folder.empty() || !state)
                 return;
-            json layout = json::object();
-            layout["folded"] = folded_cards(cards);
-            write_file_atomic(narrow(folder + L"\\window.json"), layout.dump());
+            write_file_atomic(narrow(folder + L"\\window.json"), state->prefs.dump());
+        }
+
+        // The place of the window now: its place as a window that is not maximized, and whether it is maximized.
+        void keep_placement(HWND h)
+        {
+            WINDOWPLACEMENT wp = {};
+            wp.length = sizeof(wp);
+            if (!state || IsIconic(h) || !GetWindowPlacement(h, &wp))
+                return;
+            json place = json::object();
+            place["left"] = static_cast<long long>(wp.rcNormalPosition.left);
+            place["top"] = static_cast<long long>(wp.rcNormalPosition.top);
+            place["right"] = static_cast<long long>(wp.rcNormalPosition.right);
+            place["bottom"] = static_cast<long long>(wp.rcNormalPosition.bottom);
+            place["maximized"] = wp.showCmd == SW_SHOWMAXIMIZED || IsZoomed(h) != FALSE;
+            if (place.dump() == state->prefs["placement"].dump())
+                return;
+            state->prefs["placement"] = place;
+            write_prefs();
         }
 
         // A message of the page, on the thread of the window.
@@ -1151,10 +1220,12 @@ namespace window_host
             if (type == "ready")
             {
                 state->ready = true;
-                // The cards folded at the last opening, before the page draws its first one.
+                // The cards folded at the last opening and the schema chosen then, before the page draws its first one.
                 json ui = json::object();
                 ui["type"] = "ui";
-                ui["folded"] = read_folded();
+                ui["folded"] = state->prefs["folded"].is_array() ? state->prefs["folded"] : json::array();
+                if (!state->prefs["schema"].as_string().empty())
+                    ui["schema"] = state->prefs["schema"].as_string();
                 send_to_page(ui);
                 json layout = json::object();
                 layout["type"] = "layout";
@@ -1170,12 +1241,28 @@ namespace window_host
             {
                 const std::string page = field_text(m["page"], 32);
                 if (page_index(page) >= 0)
+                {
                     state->page = page;
+                    // The page shown opens the next window (0.9.0).
+                    if (state->prefs["page"].as_string() != page)
+                    {
+                        state->prefs["page"] = page;
+                        write_prefs();
+                    }
+                }
             }
             else if (type == "select")
             {
                 state->schema = field_text(m["schema"], 128);
                 send_state(false);
+                // The schema chosen, kept for the next window when it has the form of a schema (0.9.0).
+                const std::string& schema = state->schema;
+                if (!schema.empty() && schema.size() <= 64 && state->prefs["schema"].as_string() != schema &&
+                        schema.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos)
+                {
+                    state->prefs["schema"] = schema;
+                    write_prefs();
+                }
             }
             else if (type == "action")
             {
@@ -1183,7 +1270,8 @@ namespace window_host
             }
             else if (type == "folded")
             {
-                write_folded(m["cards"]);
+                state->prefs["folded"] = folded_cards(m["cards"]);
+                write_prefs();
             }
             else if (type == "pick")
             {
@@ -1682,6 +1770,21 @@ namespace window_host
                     if (state && state->controller)
                         state->controller->put_IsVisible(wp == SIZE_MINIMIZED || state->failed ? FALSE : TRUE);
                     resize_view();
+                    // A window maximized or given back its size keeps that place for the next opening (0.9.0), once a
+                    // move or a resize by the user ends.
+                    if (state && !state->sizing && (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED) &&
+                            IsWindowVisible(h))
+                        keep_placement(h);
+                    return 0;
+                case WM_ENTERSIZEMOVE:
+                    if (state)
+                        state->sizing = true;
+                    return 0;
+                case WM_EXITSIZEMOVE:
+                    // The place and the size the user gave the window, kept for the next opening (0.9.0).
+                    if (state)
+                        state->sizing = false;
+                    keep_placement(h);
                     return 0;
                 case WM_GETMINMAXINFO:
                 {
@@ -1714,6 +1817,9 @@ namespace window_host
                     return 0;
                 case WM_DPICHANGED:
                 {
+                    // The place kept, given in the pixels of the screen it lies on, keeps its size there.
+                    if (state && state->placing)
+                        return 0;
                     const RECT* r = reinterpret_cast<const RECT*>(lp);
                     SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                         SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1729,6 +1835,7 @@ namespace window_host
                 case WM_ERASEBKGND:
                     return 1;
                 case WM_CLOSE:
+                    keep_placement(h);
                     if (state)
                         close_view();
                     DestroyWindow(h);
@@ -1988,8 +2095,9 @@ namespace window_host
                 named.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz_") != std::wstring::npos)
             return 2;
         /*
-            The change the window staged, applied once the administrator accepted the prompt of Windows (D21): no
-            dialog of its own and no message, the window saying what came of it (through_administrator()).
+            The change the window staged, applied once the administrator accepted the prompt of Windows (D21), the
+            window saying what came of it (through_administrator()): no dialog of its own, but the short confirmation of
+            a change that moves data or trust off this computer (0.9.0).
         */
         json ask = json::object(), taken;
         ask["type"] = "staged_take";
@@ -2064,6 +2172,19 @@ namespace window_host
             return 1;
         }
         /*
+            A change that moves data or trust off this computer asks the administrator for a short confirmation, in
+            plain words (0.9.0): joining, following, leading or no longer leading, another relay, a policy that gives
+            more of the documents, another import folder, an export. No is the button the keyboard takes first. The
+            window of this elevated program takes no input from a program of lower integrity.
+        */
+        const std::string sentence = wm::sensitive_sentence(action, requests, current, windows_language());
+        if (!sentence.empty() && MessageBoxW(nullptr, widen(sentence).c_str(), L"Albireo-Training",
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) != IDYES)
+        {
+            end(true, json::array(), "refused_by_user");
+            return 1;
+        }
+        /*
             The service begins the change, which it refuses once its time passed: it ends declined then. A beginning
             whose reply did not come back ends declined too, nothing being sent, so that the window does not read it as
             sent; a service gone lets it expire.
@@ -2116,7 +2237,8 @@ namespace window_host
 
     int run(HINSTANCE instance, const std::wstring& arguments)
     {
-        std::string page = "overview";
+        // The page asked for, none for the page shown last (0.9.0).
+        std::string page;
         const size_t at = arguments.find(L"--page ");
         if (at != std::wstring::npos)
         {
@@ -2185,7 +2307,10 @@ namespace window_host
         window_state ws;
         state = &ws;
         ws.language = windows_language();
-        ws.page = page;
+        // What the window kept of itself: the page shown last opens it when none is asked for (0.9.0).
+        ws.prefs = read_prefs();
+        ws.page = !page.empty() ? page : !ws.prefs["page"].as_string().empty() ? ws.prefs["page"].as_string() :
+            std::string("overview");
         ws.single = single;
         ws.owns_single = owned;
         WNDCLASSW wc = {};
@@ -2196,8 +2321,12 @@ namespace window_host
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = user_class;
         RegisterClassW(&wc);
-        // Made on the screen of the pointer, whose scale it takes, then set to three quarters of its work area,
-        // centered on it, the least size of the window kept.
+        /*
+            Made on the screen of the pointer, whose scale it takes, then set to 80 % of the width and 70 % of the
+            height of that screen (0.9.0), centered on its work area, the least size of the window kept; the place and
+            the size the window had at its last close come back instead, Windows bringing onto a screen a place out of
+            them.
+        */
         POINT cursor = {};
         GetCursorPos(&cursor);
         MONITORINFO monitor = {};
@@ -2214,11 +2343,31 @@ namespace window_host
             let_go();
             return 1;
         }
+        bool maximized = false;
+        const json& place = ws.prefs["placement"];
+        if (place.is_object())
+        {
+            WINDOWPLACEMENT wp = {};
+            wp.length = sizeof(wp);
+            wp.showCmd = SW_HIDE;
+            wp.rcNormalPosition.left = static_cast<LONG>(place["left"].as_int());
+            wp.rcNormalPosition.top = static_cast<LONG>(place["top"].as_int());
+            wp.rcNormalPosition.right = static_cast<LONG>(place["right"].as_int());
+            wp.rcNormalPosition.bottom = static_cast<LONG>(place["bottom"].as_int());
+            maximized = place["maximized"].as_bool(false);
+            ws.placing = true;
+            SetWindowPlacement(ws.hwnd, &wp);
+            ws.placing = false;
+        }
+        else
         {
             const int dpi = static_cast<int>(GetDpiForWindow(ws.hwnd));
+            const RECT screen = monitor.rcMonitor;
             const int work_width = work.right - work.left, work_height = work.bottom - work.top;
-            const int width = std::min(work_width, std::max(work_width * 3 / 4, MulDiv(940, dpi, 96)));
-            const int height = std::min(work_height, std::max(work_height * 3 / 4, MulDiv(620, dpi, 96)));
+            const int screen_width = static_cast<int>(screen.right - screen.left);
+            const int screen_height = static_cast<int>(screen.bottom - screen.top);
+            const int width = std::min(work_width, std::max(screen_width * 8 / 10, MulDiv(940, dpi, 96)));
+            const int height = std::min(work_height, std::max(screen_height * 7 / 10, MulDiv(620, dpi, 96)));
             SetWindowPos(ws.hwnd, nullptr, work.left + (work_width - width) / 2, work.top + (work_height - height) / 2,
                 width, height, SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -2235,7 +2384,7 @@ namespace window_host
             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
         if (big) SendMessageW(ws.hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
         if (small_icon) SendMessageW(ws.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
-        ShowWindow(ws.hwnd, SW_SHOWNORMAL);
+        ShowWindow(ws.hwnd, maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
         SetForegroundWindow(ws.hwnd);
         start_view();
         ws.reader = std::thread(reader_loop);

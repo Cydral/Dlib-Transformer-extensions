@@ -4,6 +4,7 @@
 #define ALBIREO_TRAINING_CORE_PROTECTION_H_
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,6 +61,16 @@ namespace training
         double gpu_slowdown_celsius = -1;    // slowdown threshold of the card
         bool gpu_thermal_throttle = false;   // a thermal cause of slowdown is active
         double cpu_celsius = -1;             // hottest ACPI thermal zone
+        /*
+            The load of each processor of the computer over the last 5 s, 0 to 1, which the page Resources shows and
+            no rule reads (0.9.0): every logical processor (GetSystemTimes), the graphics card of NVIDIA (NVML, or its
+            busiest engine), the graphics processor of Intel and the NPU, a device of computation that DXGI does not
+            list (their busiest engine, busiest_engine_by_card()).
+        */
+        double cpu_load = -1;
+        double nvidia_load = -1;
+        double intel_gpu_load = -1;
+        double npu_load = -1;
         double cpu_performance_share = -1;   // effective frequency over nominal frequency, under load
         double disk_free_bytes = -1;         // free space of the volume of the workspace
         double disk_total_bytes = -1;
@@ -78,7 +89,7 @@ namespace training
         /*!
             WHAT THIS OBJECT REPRESENTS
                 The settings of the activity (the page Settings, Activity of the window), with the defaults of the
-                specification.
+                specification, those of a computer of heavy computation since 0.9.0.
         !*/
         bool enabled = true;
         // Whether the computation waits until the computer is idle; off, an input of the user pauses nothing and a
@@ -90,23 +101,23 @@ namespace training
         bool pause_on_busy_display = true;
         bool battery_above_80 = false;       // computes on battery above 80 % when set
         double albireo_quiet_seconds = 60;
-        double other_cpu_limit = 0.25;       // load of others and of the master the student keeps its cap under
-        double other_cpu_pause = 0.80;       // load of other programs over a minute that pauses the student
-        double other_gpu_active = 0.25;      // use of a card by other programs over 5 s that is an activity
-        double headroom_margin = 0.10;       // share of the processor kept free beyond that load
-        double min_intensity = 0.10;
-        double memory_floor = 0.20;
+        double other_cpu_limit = 0.30;       // load of others and of the master the student keeps its cap under
+        double other_cpu_pause = 0.85;       // load of other programs over a minute that pauses the student
+        double other_gpu_active = 0.30;      // use of a card by other programs over 5 s that is an activity
+        double headroom_margin = 0.08;       // share of the processor kept free beyond that load
+        double min_intensity = 0.15;
+        double memory_floor = 0.15;
         double memory_margin = 0.10;         // above the floor, where the intensity lowers
-        int cpu_cap_percent = 60;            // hard cap of the job object
-        int gpu_cap_percent = 70;
+        int cpu_cap_percent = 90;            // hard cap of the job object
+        int gpu_cap_percent = 80;
         double gpu_pause_margin = 5;
         double gpu_resume_margin = 15;
-        double cpu_max_celsius = 90;
+        double cpu_max_celsius = 92;
         double cpu_warm_margin = 8;          // below the maximum, where the intensity lowers
         double cpu_min_performance = 0.70;
         double cpu_heat_pause_minutes = 10;
-        double work_minutes = 50;
-        double rest_minutes = 10;
+        double work_minutes = 55;
+        double rest_minutes = 5;
         double resume_hold_seconds = 60;
         double keep_worker_seconds = 30;
         double upload_bytes_per_second = 4e6;
@@ -141,18 +152,31 @@ namespace training
     /*!
         ensures
             - Returns the settings of the activity of a computer of this profile, those of resource_settings() but:
-                - cpu_cap_percent: the share of its logical processors past the two the user keeps, between 25 and
-                  60 percent (2 processors 25, 4 processors 50, 5 and more 60), 10 points less, 25 at least, on a
-                  computer with a battery, whose cooling is smaller;
-                - memory_floor: 30 % of its memory under 12 GiB, 20 % under 24 GiB, 15 % from there;
-                - cpu_max_celsius: 85 on a computer with a battery, 90 otherwise;
-                - gpu_cap_percent: 70 with a card of 1 GiB or more of its own memory, 50 otherwise, such a card
+                - cpu_cap_percent: the share of its logical processors past the one the user keeps, between 50 and
+                  90 percent (2 processors 50, 4 processors 75, 10 and more 90);
+                - memory_floor: 25 % of its memory under 12 GiB, 15 % under 24 GiB, 12 % from there;
+                - cpu_max_celsius: 87 on a computer with a battery, whose cooling is smaller, 92 otherwise;
+                - gpu_cap_percent: 80 with a card of 1 GiB or more of its own memory, 60 otherwise, such a card
                   sharing the memory and the heat of the processor;
               an unknown value leaving its setting at the value of resource_settings().
             - The workspace takes its budget of the size and of the free space of its volume
               (automatic_disk_budget()), whatever these settings.
     !*/
     resource_settings host_defaults(const host_profile& h);
+
+    /*!
+        ensures
+            - Returns stored, settings of the activity written before 0.9.0 on a computer of profile h, where each
+              threshold that still holds a default of that time takes the default of now (host_defaults(h)): a
+              default of that time is the value of the former resource_settings() or the one the former
+              host_defaults() drew from h. The thresholds raised in 0.9.0 for a computer of heavy computation are
+              other_cpu_limit (0.25), other_cpu_pause (0.80), other_gpu_active (0.25), headroom_margin (0.10),
+              min_intensity (0.10), memory_floor (0.20; 0.30, 0.20 or 0.15 drawn), cpu_cap_percent (60; 25 to 60
+              drawn), gpu_cap_percent (70; 50 drawn), cpu_max_celsius (90; 85 drawn), work_minutes (50) and
+              rest_minutes (10); a threshold its administrator changed keeps its value, and so does every other
+              setting.
+    !*/
+    resource_settings raise_former_defaults(const resource_settings& stored, const host_profile& h);
 
     struct disk_budget
     {
@@ -188,6 +212,15 @@ namespace training
     !*/
     double busiest_gpu_engine(const std::vector<std::pair<std::wstring, double>>& instances,
         const std::vector<unsigned long>& own);
+
+    /*!
+        ensures
+            - Returns the use of the busiest engine of each card by every process, from 0 to 1, as
+              busiest_gpu_engine() reads the counters with no process left out, by the name of the card in them,
+              luid_<high>_<low> in small letters (luid_0x00000000_0x0000d1b5); a name out of that form counts for
+              nothing.
+    !*/
+    std::map<std::string, double> busiest_engine_by_card(const std::vector<std::pair<std::wstring, double>>& instances);
 
     struct protection_decision
     {

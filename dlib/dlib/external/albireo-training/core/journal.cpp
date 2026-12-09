@@ -930,8 +930,8 @@ namespace training
         if (!file_exists(path))
             return report;
         const migration_lock lock(path);
-        // A migration whose program ended before its report (stopped, killed) leaves its copies of the rows: they go,
-        // the former journal being whole.
+        // A migration whose program ended before its report (stopped, killed) never replaced the journal, its report
+        // being written before the rename: its copies of the rows go, the former journal being whole.
         const std::string root = join_path(parent_path(path), "migration");
         for (const std::string& name : list_dir(root))
             if (migration_folder_name(name) && dir_exists(join_path(root, name)) &&
@@ -1075,9 +1075,6 @@ namespace training
                 throw std::runtime_error("the journal " + path + " was opened during its migration");
             remove_file(path + "-wal");
             remove_file(path + "-shm");
-            // The new file takes the place of the former one in one rename, once whole.
-            if (!rename_with_patience(fresh, path))
-                throw std::runtime_error("the journal made by the migration cannot take the place of " + path);
             json said = json::array();
             for (const std::string& n : notes)
                 said.push_back(n);
@@ -1087,6 +1084,16 @@ namespace training
             report["notes"] = said;
             // Rows of the tables of this version that could not be read: what remained readable is kept, and said.
             report["partial"] = partial;
+            /*
+                The report reaches the disk before the new file takes the place of the former one: a folder without
+                report is a migration that never replaced the journal, which the next one removes, and the folder of
+                a migration that replaced it keeps the copy of the former journal, whenever its program ends.
+            */
+            if (!write_file_restricted(join_path(folder, "report.json"), report.dump()))
+                throw std::runtime_error("the report of the migration of the journal cannot be written in " + folder);
+            // The new file takes the place of the former one in one rename, once whole.
+            if (!rename_with_patience(fresh, path))
+                throw std::runtime_error("the journal made by the migration cannot take the place of " + path);
         }
         catch (...)
         {
@@ -1096,7 +1103,6 @@ namespace training
                 remove_file(fresh + suffix);
             throw;
         }
-        write_file_restricted(join_path(folder, "report.json"), report.dump());
         write_file_restricted(join_path(root, "last.json"), report.dump());
         // The last migrations stay.
         std::vector<std::string> kept;

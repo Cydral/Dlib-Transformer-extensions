@@ -230,7 +230,26 @@ namespace window_model
                 return h;
             }
             const bool enabled = s["enabled"].as_bool(false), compute = s["compute"].as_bool(false);
-            if (!s["confined"].as_bool(true) && s["switched_on"].as_bool(true))
+            const std::string interrupted = s["update_interrupted"].as_string();
+            const std::string closed = s["workspace_problem"].as_string();
+            if (!interrupted.empty())
+            {
+                // An update cut before its end: nothing runs until an installer, or a restart of the service from
+                // the menu of the icon, settles it (0.9.0).
+                h["tone"] = "critical";
+                h["icon"] = "download";
+                h["title"] = text("hero_update_cut", l);
+                h["detail"] = say("hero_update_cut_detail", l, {{"{v}", interrupted}});
+            }
+            else if (!closed.empty())
+            {
+                // A workspace that did not open at the start of the service: the roles stay off (0.9.0).
+                h["tone"] = "critical";
+                h["icon"] = "folder";
+                h["title"] = text("hero_workspace_closed", l);
+                h["detail"] = say("hero_workspace_closed_detail", l, {{"{e}", closed}});
+            }
+            else if (!s["confined"].as_bool(true) && s["switched_on"].as_bool(true))
             {
                 // Switched on, the component computes nothing while the service cannot confine its worker.
                 h["tone"] = "critical";
@@ -851,7 +870,19 @@ namespace window_model
                     g["note"] = note;
                 out.push_back(g);
             };
-            const double cpu = r["cpu_celsius"].as_double(-1), cpu_max = res["cpu_max_celsius"].as_double(90);
+            /*
+                The load of each processor over the last 5 s (0.9.0): every logical processor, then the graphics card of
+                NVIDIA, the graphics processor of Intel and the NPU when the computer holds them, each beside its
+                temperature when the sensors read it.
+            */
+            const auto load = [&](const char* key, double value) {
+                gauge(text(key, l), percent(value, l), value, value >= 0.9 ? "accent" : "neutral",
+                    text("gauge_load_note", l));
+            };
+            const double cpu_load = r["cpu_load"].as_double(-1);
+            if (cpu_load >= 0)
+                load("gauge_cpu_load", cpu_load);
+            const double cpu = r["cpu_celsius"].as_double(-1), cpu_max = res["cpu_max_celsius"].as_double(92);
             const double warm = res["cpu_warm_margin"].as_double(8);
             if (cpu > 0)
                 gauge(text("gauge_cpu", l), decimal(cpu, 1, l) + " \xC2\xB0" "C", cpu / cpu_max,
@@ -859,15 +890,23 @@ namespace window_model
                     say("gauge_cpu_note", l, {{"{m}", plain(cpu_max, l)}}));
             else
                 gauge(text("gauge_cpu", l), "-", 0, "neutral", text("sensor_cpu_temperature", l));
+            const double nvidia = r["nvidia_load"].as_double(-1);
+            if (nvidia >= 0)
+                load("gauge_nvidia_load", nvidia);
             const double gpu = r["gpu_celsius"].as_double(-1);
             if (gpu > 0)
                 gauge(text("gauge_gpu", l), decimal(gpu, 1, l) + " \xC2\xB0" "C", gpu / 100,
                     gpu >= 90 ? "critical" : gpu >= 80 ? "caution" : "good", std::string());
+            const double intel = r["intel_gpu_load"].as_double(-1), npu = r["npu_load"].as_double(-1);
+            if (intel >= 0)
+                load("gauge_intel_load", intel);
+            if (npu >= 0)
+                load("gauge_npu_load", npu);
             /*
                 The memory as the protection weighs it, with its floor and its margin as the protection applies them
                 (core/protection.cpp): a pause under the floor, a lower intensity under the floor and the margin.
             */
-            const double memory = r["memory_available"].as_double(-1), floor = res["memory_floor"].as_double(0.2),
+            const double memory = r["memory_available"].as_double(-1), floor = res["memory_floor"].as_double(0.15),
                 slower = floor + res["memory_margin"].as_double(0.1);
             if (memory >= 0)
                 gauge(text("gauge_memory", l), percent(memory, l), memory,
@@ -879,11 +918,11 @@ namespace window_model
             const double other = r["other_cpu"].as_double(-1);
             if (other >= 0)
                 gauge(text("gauge_other_cpu", l), percent(other, l), other,
-                    other > res["other_cpu_pause"].as_double(0.8) ? "caution" : "neutral", std::string());
+                    other > res["other_cpu_pause"].as_double(0.85) ? "caution" : "neutral", std::string());
             const double other_gpu = r["other_gpu"].as_double(-1);
             if (other_gpu >= 0)
                 gauge(text("gauge_other_gpu", l), percent(other_gpu, l), other_gpu,
-                    other_gpu > res["other_gpu_active"].as_double(0.25) ? "caution" : "neutral", std::string());
+                    other_gpu > res["other_gpu_active"].as_double(0.3) ? "caution" : "neutral", std::string());
             const double battery = r["battery"].as_double(-1);
             if (battery >= 0 && r["on_battery"].as_bool(false))
                 gauge(text("gauge_battery", l), decimal(battery, 0, l) + " %", battery / 100,
@@ -1189,6 +1228,24 @@ namespace window_model
             out["part"] = std::min(1.0, static_cast<double>(kept) / target);
             out["counts"] = say("generation_counts", l, {{"{k}", count(kept)}, {"{t}", count(d["target"].as_int(0))},
                 {"{q}", count(d["counts"]["questions"].as_int(0))}, {"{h}", count(d["held"].as_int(0))}});
+            /*
+                What Albireo computes the answers on (0.9.0): the variant of its engine and the devices it uses beside
+                the processor, or the processor alone, with the speed of the teacher once it answered; told while
+                the generation runs.
+            */
+            const json& c = d["computing"];
+            const bool ended = step == "done" || step == "stopped" || step == "failed";
+            if (!ended && c.is_object() && !c["variant"].as_string().empty())
+            {
+                const std::string devices = c["devices"].as_string();
+                std::string words = devices.empty() ? say("generation_computing_cpu", l,
+                    {{"{e}", c["variant"].as_string()}}) : say("generation_computing", l,
+                    {{"{e}", c["variant"].as_string()}, {"{d}", devices}});
+                const double speed = c["tokens_per_second"].as_double(0);
+                if (speed > 0)
+                    words += " " + say("generation_speed", l, {{"{s}", decimal(speed, 1, l)}});
+                out["computing"] = words;
+            }
             json refused = json::array();
             for (const auto& kv : d["counts"]["rejected"].items())
             {
@@ -1323,6 +1380,42 @@ namespace window_model
             return v;
         }
 
+        /*
+            The values the rows take again from "Restore the default values" (0.9.0), in the units the rows show: the
+            policy of a new installation and the rules of the activity this computer draws (host_defaults()), as the
+            service gives them, and the address of the relay of the component.
+        */
+        json defaults_of(const json& s)
+        {
+            json v = json::object();
+            if (!service_answers(s))
+                return v;
+            const json& p = s["policy_defaults"];
+            for (const auto& kv : policy_values(p))
+                v[kv.first] = kv.second;
+            if (p.is_object() && p.contains("noise_floor"))
+            {
+                const int level = protection_level_of(p["noise_floor"].as_double(0), p["max_epsilon"].as_double(0));
+                if (level >= 0)
+                    v["protection"] = std::to_string(level);
+            }
+            const json& res = s["resource_defaults"];
+            if (res.is_object())
+                for (const resource_row& r : resource_rows())
+                {
+                    if (!res.contains(r.label))
+                        continue;
+                    if (r.toggle)
+                        v[r.label] = res[r.label].as_bool(false) ? "yes" : "no";
+                    else
+                        v[r.label] = shown_rule(res[r.label].as_double(0), r);
+                }
+            for (const row_spec& r : rows())
+                if (std::string(r.label) == "relay_url")
+                    v["relay_url"] = r.initial;
+            return v;
+        }
+
         json list_json(const choice_list& c)
         {
             json out = json::object();
@@ -1361,9 +1454,24 @@ namespace window_model
             a["accept"] = session && m["pending_count"].as_int(static_cast<long long>(m["pending"].size())) > 0;
             a["destroy_schema"] = session && !refused;
             const json& st = roles["student"];
-            a["join"] = answers && roles.is_object() && !st.is_object();
+            // A computer that leads its infrastructure, or follows a master, joins its sessions (0.9.0).
+            const json& role = roles["role"];
+            const bool infrastructure = role.is_object() && !role["fingerprint"].as_string().empty();
+            a["join"] = answers && roles.is_object() && !st.is_object() && infrastructure;
             a["leave"] = st.is_object() && !st["leaving"].as_bool(false);
-            a["inventory"] = st.is_object();
+            a["inventory"] = st.is_object() && !s["inventory_running"].as_bool(false);
+            /*
+                A generation of dialogues runs alone (0.9.0): it starts while none runs and while the subscription of
+                this computer does not write the dialogues of its master, stops while it runs, and its dialogues are
+                cleared while it does not.
+            */
+            static const std::set<std::string> running = {"preparing", "reading", "downloading", "loading",
+                "generating"};
+            const json& d = s["distillation"];
+            const bool generating = d.is_object() && running.count(d["step"].as_string()) > 0;
+            a["generate"] = answers && !generating && !s["student_teacher"].as_bool(false);
+            a["stop_generation"] = generating;
+            a["clear_generation"] = answers && !generating && d["held"].as_int(0) > 0;
             a["purge_datasets"] = roles["datasets"]["kept"].as_int(0) > 0;
             // The folders of an account whose SID the service read (D20).
             a["save_folders"] = answers && s["account"]["known"].as_bool(false);
@@ -1371,12 +1479,15 @@ namespace window_model
             const icon_view v = view_of_icon(s, json(), 0, false);
             a["apply_update"] = !v.ready.empty() && v.state != "update_installing";
             a["download_update"] = v.check == "metered" && !v.download.empty();
-            a["check_updates"] = answers && v.check != "off";
+            a["check_updates"] = answers && v.check != "off" && v.check != "checking";
             a["show_key"] = leads(s);
             // A computer that leads its infrastructure neither follows another master nor takes the lead again.
             a["follow"] = answers && roles.is_object() && !leads(s);
-            a["lead"] = answers && roles.is_object() && !leads(s);
+            a["lead"] = answers && roles.is_object() && !leads(s) && !infrastructure;
+            // A master stops leading once none of its sessions is left (0.9.0).
+            a["relinquish"] = leads(s) && roles["schemas"].size() == 0;
             a["copy_installation"] = !roles["installations"]["master"].as_string().empty();
+            a["reset_defaults"] = answers;
             return a;
         }
     }
@@ -1434,7 +1545,7 @@ namespace window_model
                     if (r.where == pg && std::string(r.card) == c.key)
                         card_rows.push_back(r.label);
                 for (const action_spec& a : actions())
-                    if (a.where == pg && std::string(a.card) == c.key)
+                    if (a.where == pg && std::string(a.card) == c.key && !a.automatic)
                         card_actions.push_back(a.label);
                 card["rows"] = card_rows;
                 card["actions"] = card_actions;
@@ -1443,7 +1554,7 @@ namespace window_model
             one["cards"] = page_cards;
             json bar = json::array();
             for (const action_spec& a : actions())
-                if (a.where == pg && !*a.card)
+                if (a.where == pg && !*a.card && !a.automatic)
                     bar.push_back(a.label);
             one["bar"] = bar;
             pages[page_name(pg)] = one;
@@ -1523,6 +1634,8 @@ namespace window_model
             one["reach"] = reach_name(a.reach);
             if (*a.confirm)
                 one["confirm"] = text(a.confirm, l);
+            if (a.automatic)
+                one["automatic"] = true;
             json reads = json::array();
             for (const std::string& row : rows_read(a.label))
                 reads.push_back(row);
@@ -1569,6 +1682,7 @@ namespace window_model
         out["loss"] = loss_of(s, l);
         out["generation"] = generation_of(s, l);
         out["values"] = values_of(s, l);
+        out["defaults"] = defaults_of(s);
         json lists = json::object();
         if (answers)
         {

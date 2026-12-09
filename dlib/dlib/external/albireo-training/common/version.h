@@ -8,9 +8,9 @@
 // ninth delivery of the MVP to the nineteenth, then one minor number per delivery from 0.7.0 for
 // the twentieth, which the manifests of the programs in windows/ carry too (CMakeLists.txt checks).
 #define ALBIREO_TRAINING_VERSION_MAJOR 0
-#define ALBIREO_TRAINING_VERSION_MINOR 8
+#define ALBIREO_TRAINING_VERSION_MINOR 9
 #define ALBIREO_TRAINING_VERSION_PATCH 0
-#define ALBIREO_TRAINING_VERSION "0.8.0"
+#define ALBIREO_TRAINING_VERSION "0.9.0"
 
 #define ALBIREO_TRAINING_PRODUCT_NAME "Albireo-Training"
 #define ALBIREO_TRAINING_COPYRIGHT "Copyright (C) 2026 Cydral Technology, France"

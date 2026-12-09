@@ -145,8 +145,10 @@ namespace training
         */
         static long long dialogue_bytes(const distillation_settings& settings)
         {
-            const long long answer = settings.texts ? std::max(settings.max_answer_tokens, settings.passage_chars / 2) :
+            const long long bound = settings.texts ? std::max(settings.max_answer_tokens, settings.passage_chars / 2) :
                 settings.max_answer_tokens;
+            // The room a teacher writes an answer in (0.9.0): twice its bound, but in a session of adapters.
+            const long long answer = settings.bounded_answers ? bound : std::min<long long>(8192, 2 * bound);
             const long long one = 4 * answer + 4096 + (settings.documents ? settings.passage_chars : 0);
             return settings.preferences ? 2 * one + 4 * answer : one;
         }

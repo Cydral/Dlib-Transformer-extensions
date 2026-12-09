@@ -1333,6 +1333,83 @@ namespace
               j.get("politique.ete.c", kept), "a prefix beyond ASCII erases its names and no other");
     }
 
+    /*
+        What a crash leaves in a workspace (0.9.0): a marker cut short, temporary copies of it, and entries never
+        completed, which the opening of the service settles.
+    */
+    void test_workspace_settling(const std::string& work)
+    {
+        const std::string install = to_hex(random_bytes(16));
+        const std::string marker_text = install + "\n";
+        const std::string fresh = join_path(work, "settle-fresh");
+        workspace::create(fresh, install);
+        check(read_text(join_path(fresh, ".albireo-training")) == marker_text && list_dir(fresh).size() == 1,
+            "the marker is written whole, without a temporary copy beside it");
+        const std::string missing = join_path(work, "settle-missing");
+        workspace::settle_marker(missing, install);
+        check(read_text(join_path(missing, ".albireo-training")) == marker_text,
+            "a missing folder is made with its marker");
+        // An empty marker, one cut within the identifier, one without its end of line, and one of zeros that a crash
+        // of an earlier version left, are written again.
+        for (const std::string& cut : { std::string(), install.substr(0, 10), install, std::string(33, '\0') })
+        {
+            const std::string root = join_path(work, "settle-cut-" + std::to_string(cut.size()));
+            make_dirs(root);
+            write_text(join_path(root, ".albireo-training"), cut);
+            write_text(join_path(root, ".albireo-training.tmp-0a1b2c3d"), install.substr(0, 5));
+            workspace::settle_marker(root, install);
+            check(read_text(join_path(root, ".albireo-training")) == marker_text && list_dir(root).size() == 1,
+                "a marker of " + std::to_string(cut.size()) + " bytes out of its form is written again, its copy "
+                "removed");
+        }
+        const std::string copies = join_path(work, "settle-copies");
+        make_dirs(copies);
+        write_text(join_path(copies, ".albireo-training.tmp-01234567"), install);
+        workspace::settle_marker(copies, install);
+        check(read_text(join_path(copies, ".albireo-training")) == marker_text && list_dir(copies).size() == 1,
+            "a folder that holds only a temporary copy takes its marker");
+        // A marker of another installation stays, and so does a marker cut short in a folder that holds anything else.
+        const std::string other = join_path(work, "settle-other");
+        make_dirs(other);
+        const std::string foreign_marker = to_hex(random_bytes(16)) + "\n";
+        write_text(join_path(other, ".albireo-training"), foreign_marker);
+        workspace::settle_marker(other, install);
+        check(read_text(join_path(other, ".albireo-training")) == foreign_marker,
+            "the marker of another installation stays");
+        const std::string busy = join_path(work, "settle-busy");
+        make_dirs(join_path(busy, "models"));
+        write_text(join_path(busy, ".albireo-training"), "");
+        workspace::settle_marker(busy, install);
+        check(read_text(join_path(busy, ".albireo-training")).empty() &&
+              throws([&] { journal jb(join_path(work, "settle-busy-state/training.db"));
+                           workspace wb(busy, install, jb, 1 << 20); }),
+            "an empty marker in a folder that holds anything else stays, and the workspace is refused");
+
+        // The entries never completed go at the opening, with what they wrote; complete ones stay.
+        journal j(join_path(work, "settle-state/training.db"));
+        workspace w(fresh, install, j, 1 << 20);
+        const std::string s = new_identifier();
+        w.write_file(s, "models/" + s + "/kept.bin", "kept");
+        const std::string renamed = "models/" + s + "/renamed.bin", cut = "corpus/" + s + "/cut.bin";
+        // The rename done, the completion not.
+        j.enter_file(s, renamed, renamed + ".part-1", 4, sha256_hex("ours"));
+        write_text(join_path(fresh, renamed), "ours");
+        // The writing cut short under its temporary name.
+        j.enter_file(s, cut, cut + ".part-2", 7, sha256_hex("partial"));
+        make_dirs(join_path(fresh, "corpus/" + s));
+        write_text(join_path(fresh, cut + ".part-2"), "par");
+        const long long before = w.used();
+        const settle_report r = w.settle();
+        file_entry e;
+        check(r.removed == 2 && r.kept.empty() && !j.find_file(renamed, e) && !j.find_file(cut, e) &&
+              !file_exists(join_path(fresh, renamed)) && !file_exists(join_path(fresh, cut + ".part-2")),
+            "the opening removes the entries never completed, with their files");
+        check(w.read_file("models/" + s + "/kept.bin", 64) == "kept" && w.used() == 4 && before == 15,
+            "a complete file stays, and the budget counts it alone");
+        check(!throws([&] { w.write_file(s, renamed, "again"); }) && w.read_file(renamed, 64) == "again",
+            "the path of a removed entry is free again");
+    }
+
     void test_feed(const std::string& work)
     {
         const key_pair publisher = key_pair::generate(), other = key_pair::generate();
@@ -1721,6 +1798,7 @@ int main(int argc, char** argv)
         test_journal_migration(work);
         test_datasets();
         test_workspace(work);
+        test_workspace_settling(work);
         test_feed(work);
         test_identity();
         test_grant();

@@ -425,6 +425,16 @@ namespace training
                     distillation_plan plan(settings_, documents, forbidden_names(names),
                         (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()),
                         corpus_->known_examples());
+                    if (!documents.empty())
+                    {
+                        // What the documents gave as passages and what they left out, by reason (0.9.0).
+                        std::string aside;
+                        for (const auto& kv : plan.set_aside())
+                            aside += ", " + kv.first + " " + std::to_string(kv.second);
+                        event_("student: " + std::to_string(plan.passages()) + " passages from " +
+                            std::to_string(documents.size()) + " documents for the teacher" + (aside.empty() ?
+                            std::string() : "; set aside" + aside.substr(1)));
+                    }
                     for (std::string& t : documents)
                         wipe_secret(t);
                     documents.clear();

@@ -1046,6 +1046,7 @@ namespace
     {
         long long mode = 0;
         std::string choice = "B";
+        std::string judge_finish = "stop";     // how a reply of the judge ends: "length" when cut at its bound
         long long judged = 0, asked = 0;
         std::string last_judge;     // the last request of a judge
 
@@ -1064,6 +1065,7 @@ namespace
                 last_judge = question;
                 a.text = mode == 3 ? "The first answer seems the most complete and accurate to me, so I choose it." :
                     choice;
+                a.finish = judge_finish;
                 return a;
             }
             const bool french = has("in French") || has("into French") ||
@@ -1388,6 +1390,57 @@ namespace
             "a choice of the judge that cannot be read keeps no answer (" + unread_counts.to_json().dump() + ")");
 
         /*
+            A judge that names answers while it explains its choice ends on the letters it chose (0.9.0): the last
+            one, or the last two when the pairs ask for the best and the worst; the form the request shows names no
+            answer.
+        */
+        const auto answer_of = [](const std::string& request, char letter) {
+            const std::string head = std::string("Answer ") + letter + ":\n";
+            const size_t at = request.find(head);
+            if (at == std::string::npos)
+                return std::string();
+            const size_t from = at + head.size(), to = request.find("\n\n", from);
+            return request.substr(from, to == std::string::npos ? std::string::npos : to - from);
+        };
+        synthetic_teacher explaining;
+        explaining.choice = "Answer [A] reads well, yet [B] is more complete. My choice: [B]";
+        distillation_plan explained(s, documents, forbidden, 44);
+        distillation_counts explained_counts;
+        std::string one_kept;
+        explained.generate(1, std::ref(explaining), [] { return false; }, [&](const std::string& d) {
+            std::vector<dialogue_turn> turns;
+            if (decode_dialogue(d, turns))
+                one_kept = turns.back().text;
+        }, explained_counts);
+        distillation_settings three = s;
+        three.preferences = true;
+        three.samples = 3;
+        synthetic_teacher ranking;
+        ranking.choice = "[A] is short and [B] reads well. [C] [A]";
+        distillation_plan ranked(three, documents, forbidden, 45);
+        distillation_counts ranked_counts;
+        std::string pair_question, pair_best, pair_worst;
+        ranked.generate(1, std::ref(ranking), [] { return false; }, [](const std::string&) {}, ranked_counts,
+            [&](const std::string& pair) { decode_preference(pair, pair_question, pair_best, pair_worst); });
+        check(!one_kept.empty() && one_kept == answer_of(explaining.last_judge, 'B') &&
+              explaining.last_judge.find("in the form [X], and nothing else") != std::string::npos &&
+              !pair_best.empty() && pair_best == answer_of(ranking.last_judge, 'C') &&
+              pair_worst == answer_of(ranking.last_judge, 'A') &&
+              ranking.last_judge.find("in the form [X] [Y], and nothing else") != std::string::npos,
+            "a judge that explains its choice ends on the letters it chose, the best and then the worst for the "
+            "pairs (" + explained_counts.to_json().dump() + ", " + ranked_counts.to_json().dump() + ")");
+        // A reply of the judge cut at its bound ends on no verdict: no answer is kept on it.
+        synthetic_teacher cut;
+        cut.choice = "Answer [A] reads well, yet [B] is more complete, and";
+        cut.judge_finish = "length";
+        distillation_plan cut_plan(s, documents, forbidden, 46);
+        distillation_counts cut_counts;
+        long long cut_kept = 0;
+        cut_plan.generate(3, std::ref(cut), [] { return false; }, [&](const std::string&) { ++cut_kept; }, cut_counts);
+        check(cut_kept == 0 && cut.judged > 0 && cut_counts.rejected["judge"] == cut.judged,
+            "a reply of the judge cut at its bound chooses nothing (" + cut_counts.to_json().dump() + ")");
+
+        /*
             Four long answers to questions on topics: the judge reads the first two, a third leaving its request beyond
             the bytes of two answers at the bound of a text (8 x 100 + 1024).
         */
@@ -1589,6 +1642,99 @@ namespace
         albireo::remove_tree(root);
     }
 
+    /*
+        The passages of the documents (0.9.0): their numbers of pages, running heads and tables of contents left out, a
+        word cut at the end of a line joined again, the lines of a sentence wrapped joined, a paragraph met twice kept
+        once, a passage that names an assistant left out before any question, and the copies a quoting task may hold.
+    */
+    void passages_of_documents()
+    {
+        const std::string head = "Rapport annuel du syndicat des eaux - document interne\n";
+        const std::string body =
+            "Les zones humides jouent un r\xC3\xB4le important dans la r\xC3\xA9" "gu-\n"
+            "lation de l'eau du bassin versant. Elles stockent l'eau pendant les p\xC3\xA9riodes de pluie\n"
+            "et la restituent lentement pendant la saison s\xC3\xA8" "che, ce qui soutient les rivi\xC3\xA8res.\n";
+        const std::vector<std::string> documents = {
+            head + "Sommaire\nIntroduction .......... 3\nLe bassin .......... 7\n\n" + body + "\nPage 1 sur 3\n" +
+            head + "\nLes marais du bassin abritent de nombreux oiseaux migrateurs qui s'y arr\xC3\xAAtent chaque "
+            "printemps et chaque automne, et les communes y limitent le drainage agricole.\n- 2 -\n" + head +
+            "\n12 450 | 13 980 | 15 120 | 16 800\n\nLe service compare chaque mois ses r\xC3\xA9ponses \xC3\xA0 "
+            "celles de " + rot13("PungTCG") + " pour juger de la qualit\xC3\xA9 des avis rendus aux usagers du bassin "
+            "et des d\xC3\xA9lais de r\xC3\xA9ponse.\n",
+            body,
+        };
+        distillation_settings s;
+        s.languages = {"fr"};
+        s.passage_chars = 400;
+        s.tasks = {"summary"};
+        std::vector<std::string> forbidden;
+        distillation_plan plan(s, documents, forbidden, 31);
+        std::set<std::string> passages;
+        distillation_counts counts;
+        task_teacher teacher;
+        plan.generate(6, [&](const std::string& instructions, const std::string& question, long long tokens,
+                              double temperature, unsigned long seed) {
+            const size_t cut = question.find("\n\n");
+            if (cut != std::string::npos)
+                passages.insert(question.substr(cut + 2));
+            return teacher(instructions, question, tokens, temperature, seed);
+        }, [] { return false; }, [](const std::string&) {}, counts);
+        bool joined = false, furniture = false, named = false;
+        for (const std::string& p : passages)
+        {
+            joined = joined || p.find("r\xC3\xA9gulation de l'eau du bassin versant. Elles stockent l'eau pendant les "
+                "p\xC3\xA9riodes de pluie et la restituent") != std::string::npos;
+            furniture = furniture || p.find("document interne") != std::string::npos ||
+                p.find("Page 1 sur 3") != std::string::npos || p.find("..........") != std::string::npos ||
+                p.find("- 2 -") != std::string::npos || p.find("12 450") != std::string::npos;
+            named = named || p.find("qualit\xC3\xA9 des avis") != std::string::npos;
+        }
+        const std::map<std::string, long long>& aside = plan.set_aside();
+        const auto count = [&](const char* why) {
+            const auto at = aside.find(why);
+            return at == aside.end() ? 0LL : at->second;
+        };
+        check(plan.passages() == 1 && joined && !furniture && !named && count("furniture") >= 7 &&
+            count("duplicate") == 1 && count("name") == 1,
+            "the passages are whole paragraphs, a word cut at the end of a line and a wrapped sentence joined, without "
+            "the numbers of pages, the running heads, the table of contents and the rows of numbers, a paragraph met "
+            "twice kept once and a passage that names an assistant left out (" + std::to_string(plan.passages()) +
+            " passages, " + std::to_string(count("furniture")) + " lines around the text)");
+
+        // An explanation may quote a run of its passage within its own words; a summary may not.
+        const std::string passage = "Les zones humides jouent un r\xC3\xB4le important dans la r\xC3\xA9gulation de "
+            "l'eau. Elles stockent l'eau pendant les p\xC3\xA9riodes de pluie et la restituent lentement pendant la "
+            "saison s\xC3\xA8" "che, ce qui soutient le d\xC3\xA9" "bit des rivi\xC3\xA8res en \xC3\xA9t\xC3\xA9.";
+        const std::string quoting = "Le texte explique que les zones humides servent de r\xC3\xA9serve : comme il "
+            "le dit, elles stockent l'eau pendant les p\xC3\xA9riodes de pluie et la restituent lentement pendant la "
+            "saison s\xC3\xA8" "che. Cette fonction r\xC3\xA9gulatrice limite les crues en hiver, soutient le "
+            "d\xC3\xA9" "bit des cours d'eau en \xC3\xA9t\xC3\xA9 et rend les communes du bassin moins "
+            "vuln\xC3\xA9rables aux s\xC3\xA9" "cheresses qui reviennent plus souvent depuis quelques "
+            "ann\xC3\xA9" "es, ce que les agriculteurs observent aussi.";
+        for (const char* task : {"explanation", "summary"})
+        {
+            distillation_settings one;
+            one.languages = {"fr"};
+            one.passage_chars = 400;
+            one.tasks = {task};
+            distillation_plan quoted(one, {passage}, forbidden, 32);
+            distillation_counts quote_counts;
+            long long kept = 0;
+            quoted.generate(4, [&](const std::string&, const std::string&, long long, double, unsigned long) {
+                teacher_answer a;
+                a.ok = true;
+                a.finish = "stop";
+                a.text = quoting;
+                return a;
+            }, [] { return false; }, [&](const std::string&) { kept += quoted.last_mark().task == task; },
+                quote_counts);
+            check(std::string(task) == "explanation" ? kept >= 1 : kept == 0 && quote_counts.rejected["copy"] > 0,
+                std::string("an answer quoting thirteen words of its passage among its own words is ") +
+                (std::string(task) == "explanation" ? "kept for an explanation" : "refused for a summary") + " (" +
+                quote_counts.to_json().dump() + ")");
+        }
+    }
+
 int main()
 {
     try
@@ -1604,6 +1750,7 @@ int main()
         judged_answers();
         foundation_texts();
         store_marks();
+        passages_of_documents();
     }
     catch (const std::exception& e)
     {

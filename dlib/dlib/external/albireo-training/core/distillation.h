@@ -153,6 +153,12 @@ namespace training
         bool texts = false;
         double share = 0.25;
         /*
+            Whether an answer keeps within max_answer_tokens, for a session of adapters, whose examples take 1024
+            tokens at most (D30); a teacher writes otherwise within twice that bound (0.9.0). The student sets it from
+            its session; it travels in no description.
+        */
+        bool bounded_answers = false;
+        /*
             Throws schema_error on a value out of its bounds, a language out of distillation_languages(), a task
             out of distillation_tasks() or given twice, and tasks that a translation alone makes with a single
             language, which would write nothing on a passage; on texts without documents, or with a task out of
@@ -208,9 +214,11 @@ namespace training
             WHAT THIS OBJECT REPRESENTS
                 The questions of one generation: the passages of the documents of the master, or of a
                 student that writes on its own (D30), in the languages of the settings, the topics, the
-                questions of identity, drawn from a seed. The texts of the passages are wiped with the
-                object, and so are the copies the plan keeps of them while it cuts them and writes each
-                dialogue; the checks of an answer make copies of their own, freed without it.
+                questions of identity, drawn from a seed. The passages are whole paragraphs or sentences of
+                the documents, their furniture, their repeats and the text worth no question left out
+                (0.9.0). The texts of the passages are wiped with the object, and so are the copies the
+                plan keeps of them while it cuts them and writes each dialogue; the checks of an answer
+                make copies of their own, freed without it.
         !*/
     public:
         // known: the fingerprints (text_fingerprint()) of the dialogues or texts a store holds already, which the plan
@@ -223,6 +231,12 @@ namespace training
         distillation_plan& operator=(const distillation_plan&) = delete;
 
         size_t passages() const { return passages_.size(); }
+        /*
+            What the plan left out of the documents (0.9.0), by reason: "furniture" (lines around the text, as numbers
+            of pages, running heads and tables of contents), "short", "quality" (text not worth a question), "language",
+            "duplicate", "name" (a model or a maker of one) and "beyond" (past 20 000 passages).
+        */
+        const std::map<std::string, long long>& set_aside() const { return set_aside_; }
         // The rank, among the documents of the plan, of the passage of the dialogue emit received last; -1 for a
         // dialogue on no passage.
         long last_origin() const { return last_origin_; }
@@ -276,6 +290,7 @@ namespace training
         std::map<std::string, std::vector<size_t>> by_language_;   // indexes of passages_
         std::set<std::string> seen_;            // fingerprints of the dialogues emitted, and of those known
         size_t turn_ = 0;                       // round robin over the languages
+        std::map<std::string, long long> set_aside_;
         long last_origin_ = -1;
         example_mark last_mark_;
     };

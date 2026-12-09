@@ -145,10 +145,8 @@ namespace window_model
               of the window, D20), "create", "new_version", "accept", "assign", "exclude", "readmit", "assign_teacher",
               "pause", "resume", "destroy_schema", "save_computer", "generate", "stop_generation",
               "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "inventory", "save"
-              (the relay, whose grant is sent only when one is typed), "remove_grant", "lead", "follow", "enable",
-              "disable", "selftest", "save_resources", "resources_defaults" (the rules the service draws from the
-              computer, D16, over the settings it holds: the cap of the processor, the floor of the memory, the
-              highest temperature of the processor and the cap of the card), "check_updates", "apply_update" and
+              (the relay, whose grant is sent only when one is typed), "remove_grant", "lead", "relinquish",
+              "follow", "enable", "disable", "selftest", "save_resources", "check_updates", "apply_update" and
               "download_update";
               status is the last answer of the service, null while the service does not answer.
             - An action that does not apply to what the page holds returns no request and the key of the reason;
@@ -156,6 +154,19 @@ namespace window_model
             - While the service does not answer, every action of the pages returns "no_service" alone.
     !*/
     action_requests requests_of(const std::string& action, const form& f, const json& status);
+
+    /*!
+        ensures
+            - Returns the sentence that the elevated program of the component asks an administrator to confirm, in the
+              language l, before a change that moves data or trust off this computer (0.9.0): joining the session of
+              its master, following a master, leading the infrastructure or no longer leading it, another address of
+              the relay, a policy that gives more of the documents of this computer (its documents given to the
+              sessions, the fictive values of Pseudalis turned off, a weaker protection, a larger daily quota, its
+              passages read by the teachers of its Albireo), another import folder, and an export. Returns "" for any
+              other change, which the prompt of Windows alone confirms. action is the action of the window, requests
+              the requests its change sends, status the state of the service before the change.
+    !*/
+    std::string sensitive_sentence(const std::string& action, const json& requests, const json& status, language l);
 }
 }
 }

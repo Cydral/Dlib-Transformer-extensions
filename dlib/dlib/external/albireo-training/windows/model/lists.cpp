@@ -123,7 +123,7 @@ namespace window_model
         for (const json& f : p["families"].elements())
             families += (families.empty() ? "" : ";") + f.as_string();
         v["families"] = families;
-        v["max_file_mb"] = std::to_string(p["max_file_mb"].as_int(64));
+        v["max_file_mb"] = std::to_string(p["max_file_mb"].as_int(25));
         v["pseudonymize"] = yes_no(p["pseudonymize"].as_bool(false));
         v["import_pseudonymize"] = yes_no(p["import_pseudonymize"].as_bool(false));
         v["local_documents"] = yes_no(p["local_documents"].as_bool(true));

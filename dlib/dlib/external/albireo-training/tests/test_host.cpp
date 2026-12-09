@@ -1161,6 +1161,43 @@ int main(int argc, char** argv)
               leads_without_identity,
             "the master of the infrastructure draws its identity once, and a computer without one leads no "
             "session");
+        // A master without sessions stops leading, its identity kept aside, and takes the same one back (0.9.0).
+        master.host->relinquish_master();
+        const bool left_lead = !master.host->is_master();
+        bool relinquished_twice = false;
+        try { master.host->relinquish_master(); }
+        catch (const std::runtime_error&) { relinquished_twice = true; }
+        const std::string taken_back = master.host->become_master();
+        check(left_lead && relinquished_twice && taken_back == identity && master.host->is_master(),
+            "a master without sessions stops leading and takes back the identity its students pinned");
+        /*
+            A relay that creates a session with a grant alone refuses one asked without it before it writes anything:
+            the session goes whole, with nothing to purge (0.9.0). The scratch folder of the relay of the tests
+            (relay/tests/serve.sh), which TEST_RELAY_WORK names, takes the setting for this check alone.
+        */
+        if (const char* work = std::getenv("TEST_RELAY_WORK"))
+        {
+            const std::string overrides = join_path(work, "overrides.json");
+            write_file_atomic(overrides, "{\"require_grant\": true}");
+            master_request ungranted = r;
+            ungranted.title = "Session asked without a grant";
+            std::string refusal;
+            try { master.host->create_session(ungranted); }
+            catch (const std::runtime_error& e) { refusal = e.what(); }
+            remove_file(overrides);
+            const json st = master.host->status();
+            bool kept = false;
+            for (const json& one : st["schemas"].elements())
+                kept = kept || one["title"].as_string() == ungranted.title;
+            check(refusal.find("the relay refused the session") != std::string::npos &&
+                  refusal.find("needs a grant of the operator") != std::string::npos && !kept &&
+                  st["schemas"].size() == 0,
+                "a session the relay refuses for want of a grant goes whole, with nothing to purge (" + refusal + ")");
+        }
+        else
+        {
+            std::printf("note TEST_RELAY_WORK unset: the refusal of a session without a grant is not checked\n");
+        }
         // The students of the first sessions join when the test asks them to; a later block lets them take part on
         // their own.
         for (computer* c : {&first, &second, &third})
@@ -2634,6 +2671,51 @@ int main(int argc, char** argv)
               third.j->files().empty() && !file_exists(join_path(third.folder, "state/host.record")) &&
               !file_exists(join_path(third.folder, "state/installation-student.token")),
             "the uninstallation of a student tells the relay and purges its subscription");
+        /*
+            A checkpoint of a session of the master that went while its host was down (0.9.0): the start of the roles
+            marks the session to purge, closed on the relay first, in place of a restore tried again every minute. The
+            record and the checkpoint written back as they were, the session resumes.
+        */
+        {
+            const std::string record_path = join_path(master.folder, "state/host.record");
+            master.host.reset();
+            std::string sealed_record;
+            read_file(record_path, sealed_record, 1 << 26);
+            const json before = json::parse_or_null(sealed_record.size() > 7 ? sealed_record.substr(7) : std::string());
+            std::vector<std::pair<std::string, std::string>> gone;
+            for (const auto& m : before["masters"].items())
+                if (m.second["created"].as_bool(false) && !m.second["purging"].as_bool(false))
+                {
+                    const std::string file = join_path(master.folder, "state/" +
+                        m.second["checkpoint"].str("master-" + m.first + ".checkpoint"));
+                    std::string bytes;
+                    if (read_file(file, bytes, 1 << 28))
+                    {
+                        gone.push_back(std::make_pair(file, bytes));
+                        remove_file(file);
+                    }
+                }
+            master.start(relay);
+            std::string after_text;
+            read_file(record_path, after_text, 1 << 26);
+            const json after = json::parse_or_null(after_text.size() > 7 ? after_text.substr(7) : std::string());
+            bool marked = !gone.empty();
+            for (const auto& m : before["masters"].items())
+                if (m.second["created"].as_bool(false) && !m.second["purging"].as_bool(false))
+                    marked = marked && after["masters"][m.first]["purging"].as_bool(false) &&
+                        !after["masters"][m.first]["purge_alone"].as_bool(true);
+            bool kept_lead = false;
+            try { master.host->relinquish_master(); }
+            catch (const std::runtime_error&) { kept_lead = true; }
+            check(marked && !master.host->status()["master"].contains("running") && kept_lead,
+                "a session of a master whose checkpoint went is marked to purge at the start of its roles, closed on "
+                "the relay first, never restored, and a master with sessions does not stop leading");
+            master.host.reset();
+            write_file_atomic(record_path, sealed_record);
+            for (const auto& g : gone)
+                write_file_atomic(g.first, g.second);
+            master.start(relay);
+        }
         // The master uninstalls: its dissolution reaches the relay, the session closes, and everything goes.
         const json removed = master.host->uninstall(60);
         master.host->status();
@@ -2642,6 +2724,22 @@ int main(int argc, char** argv)
               !file_exists(join_path(master.folder, "state/installation-master.token")) &&
               !file_exists(join_path(master.folder, "state/master.checkpoint")),
             "the uninstallation tells the relay, closes the session and purges the master");
+        // A removal that a stop cut once its mark reached the disk (0.9.0): the next start goes to its end, no role
+        // starts.
+        {
+            const std::string record_path = join_path(first.folder, "state/host.record");
+            first.host.reset();
+            std::string sealed_record;
+            const bool had = read_file(record_path, sealed_record, 1 << 26) && sealed_record.size() > 7;
+            json marked = json::parse_or_null(had ? sealed_record.substr(7) : std::string());
+            marked["uninstalling"] = true;
+            write_file_atomic(record_path, "sealed:" + marked.dump());
+            first.start(relay);
+            check(had && marked.is_object() && !file_exists(record_path) &&
+                  !file_exists(join_path(first.folder, "state/installation-student.token")) &&
+                  first.j->files().empty() && !first.host->status().contains("student"),
+                "a removal that a stop cut short goes to its end at the next start, and no role starts");
+        }
     }
     catch (const std::exception& e)
     {

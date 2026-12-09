@@ -8,6 +8,10 @@
 #include <pdhmsg.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace albireo
@@ -85,6 +89,44 @@ namespace win
         const CLSID clsid_network_list = {0xDCB00C01, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
         const IID iid_network_cost = {0xDCB00008, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
 
+        /*
+            The cards DXGI lists, the adapter of the software renderer of Windows aside, by their name in the counters
+            GPU Engine (luid_<high>_<low>, in small letters), with the identifier of their maker: 0x10DE for NVIDIA,
+            0x8086 for Intel. A device of computation alone, as an NPU, is a card of the counters that DXGI does not
+            list.
+        */
+        std::vector<std::pair<std::string, unsigned int>> card_makers()
+        {
+            std::vector<std::pair<std::string, unsigned int>> out;
+            typedef HRESULT (WINAPI* create_factory)(REFIID, void**);
+            // Loaded once for the life of the process, which reads the list again now and then.
+            static const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            const create_factory create = dxgi ? reinterpret_cast<create_factory>(
+                reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1"))) : nullptr;
+            IDXGIFactory1* factory = nullptr;
+            if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory)
+                return out;
+            IDXGIAdapter1* adapter = nullptr;
+            for (UINT i = 0; i < 16 && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i)
+            {
+                if (!adapter)
+                    break;
+                DXGI_ADAPTER_DESC1 d = {};
+                if (SUCCEEDED(adapter->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                {
+                    char name[48];
+                    std::snprintf(name, sizeof(name), "luid_0x%08lx_0x%08lx",
+                        static_cast<unsigned long>(d.AdapterLuid.HighPart),
+                        static_cast<unsigned long>(d.AdapterLuid.LowPart));
+                    out.push_back(std::make_pair(std::string(name), static_cast<unsigned int>(d.VendorId)));
+                }
+                adapter->Release();
+                adapter = nullptr;
+            }
+            factory->Release();
+            return out;
+        }
+
         bool metered_connection()
         {
             INetworkCostManager* manager = nullptr;
@@ -114,6 +156,7 @@ namespace win
         // them again while the component is on.
         if (open_card_counters())
             close_card_counters();
+        card_makers_ = card_makers();
         cards_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         cards_ = std::thread([this] { sample_cards(); });
     }
@@ -233,6 +276,13 @@ namespace win
         // A rate needs a second between two collections: the one that opens the query is the reference of the
         // next one, which a wake of the thread may not hasten.
         clock::time_point opened, collected, next_open = clock::now();
+        /*
+            A card that the list of DXGI does not name, a driver installed again or a card plugged in since, has the
+            list read again, once a minute at most (0.9.0); a card it still does not name is a device of computation
+            alone, as an NPU, which has it read again once an hour.
+        */
+        clock::time_point next_makers = clock::now(), unlisted_at = clock::now();
+        std::set<std::string> unlisted;
         while (!stop_slow_)
         {
             bool on = false;
@@ -254,20 +304,72 @@ namespace win
                     opened = collected = t;
             }
             double use = -1;
+            device_loads loads = {0, -1, -1, -1};
             if (on && gpu_query_ && t - collected >= std::chrono::milliseconds(900))
             {
-                use = other_gpu(own);
+                std::vector<std::pair<std::wstring, double>> instances;
+                if (engine_instances(instances))
+                {
+                    use = busiest_gpu_engine(instances, own);
+                    const std::map<std::string, double> cards = busiest_engine_by_card(instances);
+                    const auto listed = [this](const std::string& luid) {
+                        for (const auto& m : card_makers_)
+                            if (m.first == luid)
+                                return true;
+                        return false;
+                    };
+                    if (t - unlisted_at > std::chrono::hours(1))
+                    {
+                        unlisted.clear();
+                        unlisted_at = t;
+                    }
+                    bool unknown = false;
+                    for (const auto& card : cards)
+                        unknown = unknown || (!listed(card.first) && unlisted.count(card.first) == 0);
+                    if (unknown && t >= next_makers)
+                    {
+                        next_makers = t + std::chrono::minutes(1);
+                        // A list DXGI cannot give keeps the former one.
+                        std::vector<std::pair<std::string, unsigned int>> fresh = card_makers();
+                        if (!fresh.empty())
+                            card_makers_.swap(fresh);
+                        for (const auto& card : cards)
+                            if (!listed(card.first))
+                                unlisted.insert(card.first);
+                    }
+                    // Each card by its maker, and a card DXGI does not list as the NPU.
+                    for (const auto& card : cards)
+                    {
+                        unsigned int maker = 0;
+                        for (const auto& m : card_makers_)
+                            if (m.first == card.first)
+                                maker = m.second;
+                        double* load = maker == 0x10DE ? &loads.nvidia : maker == 0x8086 ? &loads.intel :
+                            maker == 0 ? &loads.npu : nullptr;
+                        if (load)
+                            *load = std::max(*load, card.second);
+                    }
+                }
                 collected = t;
             }
             {
                 std::lock_guard<std::mutex> lock(cards_m_);
                 const double now = std::chrono::duration<double>(t.time_since_epoch()).count();
                 if (!on)
+                {
                     other_gpu_window_.clear();
+                    loads_window_.clear();
+                }
                 else if (use >= 0)
+                {
                     other_gpu_window_.push_back(std::make_pair(now, use));
+                    loads.time = now;
+                    loads_window_.push_back(loads);
+                }
                 while (!other_gpu_window_.empty() && now - other_gpu_window_.front().first > 60)
                     other_gpu_window_.pop_front();
+                while (!loads_window_.empty() && now - loads_window_.front().time > 5)
+                    loads_window_.pop_front();
             }
             if (cards_wake_) WaitForSingleObject(cards_wake_, 1000);
             else Sleep(1000);
@@ -288,25 +390,26 @@ namespace win
             SetEvent(cards_wake_);
     }
 
-    double host_sensors::other_gpu(const std::vector<unsigned long>& own)
+    bool host_sensors::engine_instances(std::vector<std::pair<std::wstring, double>>& instances)
     {
+        instances.clear();
         if (PdhCollectQueryData(static_cast<PDH_HQUERY>(gpu_query_)) != ERROR_SUCCESS)
-            return -1;
+            return false;
         const PDH_HCOUNTER c = static_cast<PDH_HCOUNTER>(gpu_engines_);
         const DWORD format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
         DWORD size = 0, count = 0;
         const PDH_STATUS first = PdhGetFormattedCounterArrayW(c, format, &size, &count, nullptr);
+        // No instance at all: no engine works, which is a reading of nothing used.
         if (first == ERROR_SUCCESS && count == 0)
-            return 0;
+            return true;
         if (static_cast<DWORD>(first) != PDH_MORE_DATA)
-            return -1;
+            return false;
         std::vector<unsigned char> buffer(size);
         auto items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
         if (PdhGetFormattedCounterArrayW(c, format, &size, &count, items) != ERROR_SUCCESS)
-            return -1;
+            return false;
         // An instance new since the last collection has no value yet; the others sum by engine (busiest_gpu_engine()),
         // and a collection without any valid value is no reading.
-        std::vector<std::pair<std::wstring, double>> instances;
         instances.reserve(count);
         for (DWORD k = 0; k < count; ++k)
         {
@@ -314,9 +417,7 @@ namespace win
             if ((v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA) && items[k].szName)
                 instances.push_back(std::make_pair(std::wstring(items[k].szName), v.doubleValue));
         }
-        if (instances.empty())
-            return -1;
-        return busiest_gpu_engine(instances, own);
+        return !instances.empty();
     }
 
     std::string host_sensors::description() const
@@ -359,6 +460,7 @@ namespace win
                 sample.time = now;
                 sample.total = static_cast<double>((k - last_kernel_) + (u - last_user_));
                 const double busy = sample.total - static_cast<double>(i - last_idle_);
+                sample.busy = std::max(0.0, busy);
                 const double job = static_cast<double>(job_cpu >= last_job_ ? job_cpu - last_job_ : 0);
                 sample.other = std::max(0.0, busy - job);
                 sample.service = std::min(sample.other,
@@ -373,7 +475,8 @@ namespace win
             have_times_ = true;
             while (!cpu_window_.empty() && now - cpu_window_.front().time > 60)
                 cpu_window_.pop_front();
-            double other = 0, service_time = 0, total = 0, other_recent = 0, service_recent = 0, total_recent = 0;
+            double other = 0, service_time = 0, total = 0, other_recent = 0, service_recent = 0, total_recent = 0,
+                busy_recent = 0;
             for (const auto& s : cpu_window_)
             {
                 other += s.other;
@@ -384,6 +487,7 @@ namespace win
                     other_recent += s.other;
                     service_recent += s.service;
                     total_recent += s.total;
+                    busy_recent += s.busy;
                 }
             }
             if (total > 0)
@@ -395,6 +499,7 @@ namespace win
             {
                 r.other_cpu_recent = other_recent / total_recent;
                 r.host_work_share = service_recent / total_recent;
+                r.cpu_load = std::min(1.0, busy_recent / total_recent);
             }
         }
 
@@ -409,13 +514,24 @@ namespace win
             nvml_utilization u = {};
             if (get_utilization_ && reinterpret_cast<nvml_utilization_fn>(get_utilization_)(device_, &u) == 0)
             {
+                // The load of the card as its driver measures it, computations of CUDA included: the mean of the
+                // last 5 seconds for the page Resources, of the last minute for the rules.
                 gpu_window_.push_back(std::make_pair(now, u.gpu / 100.0));
                 while (!gpu_window_.empty() && now - gpu_window_.front().first > 60)
                     gpu_window_.pop_front();
-                double sum = 0;
+                double sum = 0, recent = 0;
+                size_t recent_count = 0;
                 for (const auto& g : gpu_window_)
+                {
                     sum += g.second;
+                    if (now - g.first <= 5)
+                    {
+                        recent += g.second;
+                        ++recent_count;
+                    }
+                }
                 r.gpu_utilization = sum / gpu_window_.size();
+                r.nvidia_load = std::min(1.0, recent_count ? recent / recent_count : u.gpu / 100.0);
             }
             nvml_margin margin = {};
             margin.version = static_cast<unsigned int>(sizeof(nvml_margin) | (1u << 24));
@@ -484,6 +600,27 @@ namespace win
             }
             r.other_gpu_share = minute_count ? minute / minute_count : -1;
             r.other_gpu_recent = recent_count ? recent / recent_count : -1;
+            // The loads of the devices over the last 5 s, averaged on the samples that hold each; NVML first.
+            double sums[3] = {0, 0, 0};
+            size_t counts[3] = {0, 0, 0};
+            for (const device_loads& d : loads_window_)
+            {
+                if (t - d.time > 5)
+                    continue;
+                const double values[3] = {d.nvidia, d.intel, d.npu};
+                for (int k = 0; k < 3; ++k)
+                    if (values[k] >= 0)
+                    {
+                        sums[k] += values[k];
+                        ++counts[k];
+                    }
+            }
+            if (r.nvidia_load < 0 && counts[0])
+                r.nvidia_load = sums[0] / counts[0];
+            if (counts[1])
+                r.intel_gpu_load = sums[1] / counts[1];
+            if (counts[2])
+                r.npu_load = sums[2] / counts[2];
         }
 
         r.network_metered = metered_;

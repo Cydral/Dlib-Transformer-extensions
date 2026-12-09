@@ -28,7 +28,9 @@
     process (the counters GPU Engine, which Windows gives from its version 1709 for the cards of a
     WDDM 2 driver, read once a second by a thread of their own while the component is on, so that
     a slow provider never holds the loop of the protection, their query opened again every hour),
-    and the cost of the connection. A sensor that
+    and the cost of the connection. The same counters give the load of each card by every process, which the page
+    Resources shows beside that of the processors (0.9.0): the cards DXGI lists by their maker, and the NPU as a device
+    of computation that DXGI does not list. A sensor that
     gives nothing leaves its reading unavailable, which the protection engine reports.
     The input of the users, the full screen and Albireo come from elsewhere: the agents of the
     sessions and the local interface of Albireo.
@@ -77,9 +79,9 @@ namespace win
         // The query of the engines of the cards, which the thread of the cards alone opens, reads and closes.
         bool open_card_counters();
         void close_card_counters();
-        // The busiest engine of the cards by what the processes outside own take of it, 0 to 1; below 0 unread,
-        // as when no instance gives a valid value.
-        double other_gpu(const std::vector<unsigned long>& own);
+        // The instances of the engines of the cards and their use in percent, false when the counters give no valid
+        // value.
+        bool engine_instances(std::vector<std::pair<std::wstring, double>>& instances);
         void sample_cards();
         void measure_slow();
 
@@ -93,7 +95,7 @@ namespace win
         bool have_times_ = false;
         struct cpu_sample
         {
-            double time, other, service, total;
+            double time, other, service, total, busy;
         };
         std::deque<cpu_sample> cpu_window_;
         std::deque<std::pair<double, double>> gpu_window_;                      // time, utilization
@@ -105,6 +107,16 @@ namespace win
         std::vector<unsigned long> own_;
         bool cards_on_ = false;
         std::deque<std::pair<double, double>> other_gpu_window_;                // steady seconds, use by others
+        // The loads of the graphics card of NVIDIA, of the graphics processor of Intel and of the NPU by every process
+        // (0.9.0), below 0 for a device without engines in the sample, by steady seconds.
+        struct device_loads
+        {
+            double time, nvidia, intel, npu;
+        };
+        std::deque<device_loads> loads_window_;
+        // The cards DXGI lists, by their name in the counters (busiest_engine_by_card()), with the identifier of
+        // their maker; written before the thread of the cards starts, then read and read again by it alone.
+        std::vector<std::pair<std::string, unsigned int>> card_makers_;
         HMODULE nvml_ = nullptr;
         void* device_ = nullptr;
         void* get_utilization_ = nullptr;
