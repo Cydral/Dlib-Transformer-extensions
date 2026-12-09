@@ -32,7 +32,13 @@
     double precision with the rows of the matrices its picks name; tt::squared_relu() and
     tt::mix_rows() against their definitions; tt::mamba3_step() and tt::geodesic_update()
     against the processor code of dlib, with the geometry of the layers of Olala 1.0 mini,
-    token by token and several tokens in one call.
+    token by token and several tokens in one call.  The operations of the layers of the qwen4
+    family come next, against the processor code of dlib: tt::gated_delta_rule() with the
+    geometry of the gated delta networks of Qwen 4 35B (16 key heads and 32 value heads of
+    128 values), token by token from a state and over a prompt with its checkpoints, then its
+    gradient, tt::causal_conv1d() with and without dilation and its gradient,
+    tt::delta_rule_gates(), tt::hyper_mix() and tt::hyper_inject() with their gradients; the
+    time of the recurrence of one generated token and of a prompt of 512 tokens follows.
     The program ends with the time of the products of one and of eight tokens with the
     matrices of a model of 2 billion parameters, and the rate at which they read the
     weights, with the time of the attention of a generated token over 4,096 positions, and
@@ -1257,6 +1263,189 @@ namespace
             worst_state, worst_turn);
     }
 
+    // The largest difference between two tensors, against the largest value of the first, at least 1.
+    double relative_gap(const dlib::tensor& a, const dlib::tensor& b)
+    {
+        double scale = 1, worst = 0;
+        for (size_t i = 0; i < a.size(); ++i) scale = std::max<double>(scale, std::fabs(a.host()[i]));
+        for (size_t i = 0; i < a.size(); ++i) worst = std::max<double>(worst, std::fabs(a.host()[i] - b.host()[i]));
+        return worst / scale;
+    }
+
+    void fill_normal(dlib::tensor& t, std::mt19937& rng, float scale)
+    {
+        std::normal_distribution<float> g(0.0f, scale);
+        for (float& v : t) v = g(rng);
+    }
+
+    // Decays between exp(-0.6) and exp(-0.05), strengths between 0.1 and 0.9.
+    void fill_delta_gates(dlib::tensor& gates, long heads, std::mt19937& rng)
+    {
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        const size_t rows = gates.size() / static_cast<size_t>(2 * heads);
+        float* p = gates.host();
+        for (size_t r = 0; r < rows; ++r)
+            for (long h = 0; h < heads; ++h)
+            {
+                p[r * 2 * heads + h] = -0.05f - 0.55f * u(rng);
+                p[r * 2 * heads + heads + h] = 0.1f + 0.8f * u(rng);
+            }
+    }
+
+    /*
+        The operations of the gated delta networks and of the hyper-connections of the qwen4
+        family against the processor code of dlib, then the time of the recurrence.
+    */
+    void check_delta_networks(std::mt19937& rng)
+    {
+        double worst = 0;
+        auto note = [&](double gap, double bound, const std::string& what) {
+            expect(gap <= bound, what + " against the processor (" + std::to_string(gap) + ")");
+            worst = std::max(worst, gap);
+        };
+        // The geometry of Qwen 4 35B: token by token from a state, then a prompt with its checkpoints.
+        const long Hk = 16, Dk = 128, Hv = 32, Dv = 128, W = 2 * Hk * Dk + Hv * Dv;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(Dk));
+        dlib::resizable_tensor s1(1, Hv, Dk, Dv), s2, o1, o2, c1, c2;
+        fill_normal(s1, rng, 0.05f);
+        s2 = s1;
+        for (int t = 0; t < 3; ++t)
+        {
+            dlib::resizable_tensor qkv(1, 1, 1, W), gates(1, 1, 1, 2 * Hv);
+            fill_normal(qkv, rng, 1.0f);
+            fill_delta_gates(gates, Hv, rng);
+            dlib::cpu::gated_delta_rule(o1, s1, c1, qkv, gates, Hk, Dk, Hv, scale, true, 0);
+            dlib::tt::gated_delta_rule(o2, s2, c2, qkv, gates, Hk, Dk, Hv, scale, true, 0);
+            note(relative_gap(o1, o2), 1e-4, "gated_delta_rule of one token");
+            note(relative_gap(s1, s2), 1e-4, "the state of gated_delta_rule");
+        }
+        {
+            const long T = 40, chunk = 16;
+            dlib::resizable_tensor qkv(1, 1, T, W), gates(1, 1, T, 2 * Hv), none;
+            fill_normal(qkv, rng, 1.0f);
+            fill_delta_gates(gates, Hv, rng);
+            dlib::cpu::gated_delta_rule(o1, none, c1, qkv, gates, Hk, Dk, Hv, scale, true, chunk);
+            dlib::tt::gated_delta_rule(o2, none, c2, qkv, gates, Hk, Dk, Hv, scale, true, chunk);
+            note(relative_gap(o1, o2), 1e-4, "gated_delta_rule of a prompt");
+            note(relative_gap(c1, c2), 1e-4, "the checkpoints of gated_delta_rule");
+        }
+        // The gradient, with a smaller geometry and columns that do not fill the warps.
+        {
+            const long gHk = 2, gDk = 40, gHv = 4, gDv = 37, gW = 2 * gHk * gDk + gHv * gDv, T = 21, chunk = 8;
+            dlib::resizable_tensor qkv(2, 1, T, gW), gates(2, 1, T, 2 * gHv), none, out, ckpt, gi, q1, q2, g1, g2;
+            fill_normal(qkv, rng, 1.0f);
+            fill_delta_gates(gates, gHv, rng);
+            dlib::cpu::gated_delta_rule(out, none, ckpt, qkv, gates, gHk, gDk, gHv, 0.3f, true, chunk);
+            gi.copy_size(out);
+            fill_normal(gi, rng, 1.0f);
+            q1.copy_size(qkv);
+            q2.copy_size(qkv);
+            g1.copy_size(gates);
+            g2.copy_size(gates);
+            dlib::cpu::gated_delta_rule_gradient(q1, g1, gi, qkv, gates, ckpt, gHk, gDk, gHv, 0.3f, true, chunk);
+            dlib::tt::gated_delta_rule_gradient(q2, g2, gi, qkv, gates, ckpt, gHk, gDk, gHv, 0.3f, true, chunk);
+            note(relative_gap(q1, q2), 1e-3, "gated_delta_rule_gradient of qkv");
+            note(relative_gap(g1, g2), 1e-3, "gated_delta_rule_gradient of the gates");
+        }
+        // The short convolutions, with the dilation of the per-layer embeddings too.
+        for (long dilation : { 1L, 3L })
+        {
+            const long C = 1027, T = 9, K = 4;
+            dlib::resizable_tensor x(2, 1, T, C), w(1, 1, C, K), hist(2, 1, (K - 1) * dilation, C), y1, y2;
+            dlib::resizable_tensor gi(2, 1, T, C);
+            dlib::resizable_tensor xg1(2, 1, T, C), xg2(2, 1, T, C), wg1(1, 1, C, K), wg2(1, 1, C, K);
+            fill_normal(x, rng, 1.0f);
+            fill_normal(w, rng, 0.5f);
+            fill_normal(hist, rng, 1.0f);
+            fill_normal(gi, rng, 1.0f);
+            dlib::cpu::causal_conv1d(y1, x, w, dilation, true, hist);
+            dlib::tt::causal_conv1d(y2, x, w, dilation, true, hist);
+            note(relative_gap(y1, y2), 1e-5, "causal_conv1d");
+            xg1 = 0;
+            xg2 = 0;
+            dlib::cpu::causal_conv1d_gradient(xg1, wg1, gi, x, w, dilation, true, hist);
+            dlib::tt::causal_conv1d_gradient(xg2, wg2, gi, x, w, dilation, true, hist);
+            note(relative_gap(xg1, xg2), 1e-4, "causal_conv1d_gradient of the input");
+            note(relative_gap(wg1, wg2), 1e-4, "causal_conv1d_gradient of the taps");
+        }
+        // The gates of the recurrence, the mix and the injection of the streams.
+        {
+            const long H = 32, S = 4, D = 2048;
+            dlib::resizable_tensor raw(3, 1, 5, 2 * H), A(H), dt(H), r1, r2, gi, rg1, rg2;
+            dlib::resizable_tensor ag1(H), ag2(H), bg1(H), bg2(H);
+            fill_normal(raw, rng, 2.0f);
+            fill_normal(A, rng, 1.0f);
+            fill_normal(dt, rng, 1.0f);
+            r1.copy_size(raw);
+            r2.copy_size(raw);
+            dlib::cpu::delta_rule_gates(r1, raw, A, dt);
+            dlib::tt::delta_rule_gates(r2, raw, A, dt);
+            note(relative_gap(r1, r2), 1e-5, "delta_rule_gates");
+            gi.copy_size(raw);
+            fill_normal(gi, rng, 1.0f);
+            rg1.copy_size(raw);
+            rg2.copy_size(raw);
+            dlib::cpu::delta_rule_gates_gradient(rg1, ag1, bg1, gi, raw, A, dt);
+            dlib::tt::delta_rule_gates_gradient(rg2, ag2, bg2, gi, raw, A, dt);
+            note(std::max({ relative_gap(rg1, rg2), relative_gap(ag1, ag2), relative_gap(bg1, bg2) }), 1e-4,
+                "delta_rule_gates_gradient");
+            dlib::resizable_tensor x(1, 1, 7, S * D), w(1, 1, 7, S * D), m1(1, 1, 7, D), m2(1, 1, 7, D), mg(1, 1, 7, D);
+            dlib::resizable_tensor xg1, xg2, wg1, wg2, inj(1, 1, 7, S), i1, i2, ig(1, 1, 7, S * D), yg1(1, 1, 7, D),
+                yg2(1, 1, 7, D), jg1, jg2;
+            fill_normal(x, rng, 1.0f);
+            fill_normal(w, rng, 1.0f);
+            fill_normal(mg, rng, 1.0f);
+            fill_normal(inj, rng, 1.0f);
+            fill_normal(ig, rng, 1.0f);
+            dlib::cpu::hyper_mix(m1, x, w, S);
+            dlib::tt::hyper_mix(m2, x, w, S);
+            note(relative_gap(m1, m2), 1e-5, "hyper_mix");
+            xg1.copy_size(x);
+            xg2.copy_size(x);
+            wg1.copy_size(x);
+            wg2.copy_size(x);
+            dlib::cpu::hyper_mix_gradient(xg1, wg1, mg, x, w, S);
+            dlib::tt::hyper_mix_gradient(xg2, wg2, mg, x, w, S);
+            note(std::max(relative_gap(xg1, xg2), relative_gap(wg1, wg2)), 1e-5, "hyper_mix_gradient");
+            i1.copy_size(x);
+            i2.copy_size(x);
+            dlib::cpu::hyper_inject(i1, x, mg, inj);
+            dlib::tt::hyper_inject(i2, x, mg, inj);
+            note(relative_gap(i1, i2), 1e-5, "hyper_inject");
+            yg1 = 0;
+            yg2 = 0;
+            jg1.copy_size(inj);
+            jg2.copy_size(inj);
+            dlib::cpu::hyper_inject_gradient(yg1, jg1, ig, mg, inj);
+            dlib::tt::hyper_inject_gradient(yg2, jg2, ig, mg, inj);
+            note(std::max(relative_gap(yg1, yg2), relative_gap(jg1, jg2)), 1e-4, "hyper_inject_gradient");
+        }
+        std::printf("  the operations of the qwen4 layers within %.2g of the processor\n", worst);
+
+        // The recurrence of one generated token over the 32 heads, then of a prompt of 512 tokens.
+        dlib::resizable_tensor qkv1(1, 1, 1, W), gates1(1, 1, 1, 2 * Hv), qkv512(1, 1, 512, W),
+            gates512(1, 1, 512, 2 * Hv), out, none, kept;
+        fill_normal(qkv1, rng, 1.0f);
+        fill_delta_gates(gates1, Hv, rng);
+        fill_normal(qkv512, rng, 1.0f);
+        fill_delta_gates(gates512, Hv, rng);
+        auto time_of = [&](const std::function<void()>& run, int repeats) {
+            run();
+            wait_device();
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < repeats; ++i) run();
+            wait_device();
+            const auto spent = std::chrono::steady_clock::now() - start;
+            return std::chrono::duration<double, std::milli>(spent).count() / repeats;
+        };
+        const double one = time_of([&]() {
+            dlib::tt::gated_delta_rule(out, s2, kept, qkv1, gates1, Hk, Dk, Hv, scale, true, 0); }, 50);
+        const double prompt = time_of([&]() {
+            dlib::tt::gated_delta_rule(out, none, kept, qkv512, gates512, Hk, Dk, Hv, scale, true, 0); }, 3);
+        std::printf("  gated_delta_rule of Qwen 4 35B: %.3f ms for a generated token, %.2f ms for 512 tokens\n", one,
+            prompt);
+    }
+
     /*
         The products of one generated token, and of the eight tokens of a pass that checks a
         draft, with the matrices of a layer of a model of 2 billion parameters in Q4_K and Q6_K,
@@ -2085,6 +2274,7 @@ static int run_checks(int argc, char** argv)
     check_long_attention(rng);
     check_experts(rng);
     check_mamba(rng);
+    check_delta_networks(rng);
     measure(rng);
     measure_attention(rng);
     measure_hybrid(rng);

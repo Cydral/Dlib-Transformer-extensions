@@ -421,6 +421,85 @@ int main()
             "CyberSecQwen-4B: the system message in the turn of the user: " + render(*c, m, render_options()));
     }
 
+    /*
+        Qwen4: the effort in a first system turn with the tools, the system message in a turn of its
+        own, the reasoning of every earlier answer kept, the results of the calls in turns of the
+        tool role, as the encoder of the authors of Qwen4 writes them.
+    */
+    {
+        const std::unique_ptr<chat_format> q = chat_format::detect(tok,
+            "{%- set reasoning_effort = 'high' %}{{- '<|im_start|>system\\nReasoning effort is set to ' }}"
+            "{{- '<tool_call>\\n<function={function-name}>\\n' }}");
+        expect(std::string(q->name()) == "qwen4" && q->supports_tools() && q->supports_reasoning()
+            && !q->always_reasons(), "Qwen4 detected");
+        render_options qopt;
+        qopt.reasoning = true;
+        qopt.tools = json::parse_or_null("[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", "
+            "\"description\": \"Weather of a city.\", \"parameters\": {\"type\": \"object\", \"properties\": "
+            "{\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": "
+            "\"boolean\"}}, \"required\": [\"city\"]}}}]");
+        std::vector<chat_message> m(6);
+        m[0].role = "system";
+        m[0].content = "You are a helpful assistant.";
+        m[1].role = "user";
+        m[1].content = "What is the weather in Paris?";
+        m[2].role = "assistant";
+        m[2].reasoning = "\nThe user wants the weather.\n";
+        tool_call_data c;
+        c.id = "call_1";
+        c.name = "get_weather";
+        c.arguments = "{\"city\": \"Paris\", \"days\": 2, \"metric\": true}";
+        m[2].tool_calls.push_back(c);
+        m[3].role = "tool";
+        m[3].content = "{\"temperature\": 12}";
+        m[4].role = "assistant";
+        m[4].content = "It is 12 degrees in Paris.\n";
+        m[5].role = "user";
+        m[5].content = "And in Rome?";
+        const std::string expected = "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call "
+            "one or more functions to assist with the user query.\n\nYou are provided with function signatures "
+            "within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": "
+            "\"get_weather\", \"description\": \"Weather of a city.\", \"parameters\": {\"type\": \"object\", "
+            "\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": "
+            "{\"type\": \"boolean\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, "
+            "use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+            "{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are a "
+            "helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n"
+            "<|im_start|>assistant\n<think>The user wants the weather.</think><tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=metric>\ntrue\n"
+            "</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temperature\": 12}\n"
+            "<|im_end|>\n<|im_start|>assistant\n<think></think>It is 12 degrees in Paris.<|im_end|>\n"
+            "<|im_start|>user\nAnd in Rome?<|im_end|>\n<|im_start|>assistant\n<think>";
+        const std::string got = render(*q, m, qopt);
+        expect(got == expected, "Qwen4 prompt:\n" + got);
+
+        // The efforts of a request, and a request without reasoning.
+        std::vector<chat_message> one(1);
+        one[0].role = "user";
+        one[0].content = "Hi";
+        render_options plain;
+        expect(render(*q, one, plain) == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>", "Qwen4 without reasoning: "
+            + render(*q, one, plain));
+        render_options deep;
+        deep.reasoning = true;
+        deep.effort = "high";
+        expect(render(*q, one, deep).find("Reasoning effort is set to xhigh.") != std::string::npos,
+            "the high effort of a request is the xhigh effort of Qwen4");
+        deep.effort = "low";
+        expect(render(*q, one, deep).find("Reasoning effort is set to low.") != std::string::npos,
+            "the low effort of a request");
+
+        const parsed p = read_all_ways(*q, qopt, "The user asks for Rome.</think>Let me check.<tool_call>\n"
+            "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n3\n</parameter>\n"
+            "</function>\n</tool_call>", "a Qwen4 answer with a call");
+        expect(p.reasoning == "The user asks for Rome." && p.content == "Let me check." && p.calls.size() == 1,
+            "the reasoning, the text and the call of a Qwen4 answer: " + p.reasoning + " / " + p.content);
+        if (p.calls.size() == 1)
+            expect(p.calls[0].name == "get_weather" && p.calls[0].arguments == "{\"city\": \"Rome\", \"days\": 3}",
+                "the arguments of a Qwen4 call: " + p.calls[0].arguments);
+    }
+
     // Granite 4.2: ChatML with the XML form of the calls.
     {
         const std::unique_ptr<chat_format> g = chat_format::detect(tok,

@@ -238,6 +238,18 @@ const texts = {
     pdfReader: '{name} cannot be read because this browser cannot run the PDF reader of Albireo. Use a recent ' +
       'version of Microsoft Edge or Google Chrome, then reload the page.',
     searchedDocument: 'searched', removeAttachment: 'Remove this document',
+    documentTextShow: 'Show the text read from this document',
+    documentTextHelp: 'The text that Albireo extracted from the file and gives to the model, as it was read: the ' +
+      'layout of the original is not shown.',
+    documentTextParts: 'The lines that start with ## mark its pages, its slides or its sheets.',
+    documentTextWhole: 'The model reads it whole.',
+    documentTextSearched: 'The model receives the passages closest to each question.',
+    documentTextEmpty: 'No text was extracted from this document.',
+    documentTextMore_one: '… {n} more word', documentTextMore_other: '… {n} more words',
+    documentWords_one: '{n} word', documentWords_other: '{n} words',
+    documentPages_one: '{n} page', documentPages_other: '{n} pages',
+    documentPagesWithoutText_one: '{n} without readable text',
+    documentPagesWithoutText_other: '{n} without readable text',
     indexingDocument: 'Indexing {name} for the search…',
     notAddedImages_one: 'Not added: {names}.', notAddedImages_other: 'Not added: {names}.',
     imagesNotAdded: '{notAdded} The context of a discussion holds at most {max} images; places left in this one: ' +
@@ -586,6 +598,17 @@ const texts = {
     pdfReader: '{name} ne peut pas être lu, car ce navigateur ne peut pas exécuter le lecteur PDF d\'Albireo. ' +
       'Utilisez une version récente de Microsoft Edge ou de Google Chrome, puis rechargez la page.',
     searchedDocument: 'consulté par recherche', removeAttachment: 'Retirer ce document',
+    documentTextShow: 'Afficher le texte lu dans ce document',
+    documentTextHelp: 'Le texte qu\'Albireo a extrait du fichier et qu\'il donne au modèle, tel qu\'il a été lu : ' +
+      'la mise en page de l\'original n\'apparaît pas.',
+    documentTextParts: 'Les lignes qui commencent par ## marquent ses pages, ses diapositives ou ses feuilles.',
+    documentTextWhole: 'Le modèle le lit en entier.',
+    documentTextSearched: 'Le modèle reçoit les passages les plus proches de chaque question.',
+    documentTextEmpty: 'Aucun texte n\'a été extrait de ce document.',
+    documentTextMore_one: '… {n} mot de plus', documentTextMore_other: '… {n} mots de plus',
+    documentWords_one: '{n} mot', documentWords_other: '{n} mots',
+    documentPages_one: '{n} page', documentPages_other: '{n} pages',
+    documentPagesWithoutText_one: '{n} sans texte lisible', documentPagesWithoutText_other: '{n} sans texte lisible',
     indexingDocument: 'Indexation de {name} pour la recherche…',
     notAddedImages_one: 'Non ajoutée : {names}.', notAddedImages_other: 'Non ajoutées : {names}.',
     imagesNotAdded: '{notAdded} Le contexte d\'une discussion contient au plus {max} images ; places restantes dans ' +
@@ -939,6 +962,17 @@ const texts = {
     pdfReader: '{name} kann nicht gelesen werden, da dieser Browser den PDF-Leser von Albireo nicht ausführen kann. ' +
       'Verwenden Sie eine aktuelle Version von Microsoft Edge oder Google Chrome und laden Sie die Seite neu.',
     searchedDocument: 'durchsucht', removeAttachment: 'Dieses Dokument entfernen',
+    documentTextShow: 'Den aus diesem Dokument gelesenen Text anzeigen',
+    documentTextHelp: 'Der Text, den Albireo aus der Datei extrahiert hat und dem Modell gibt, so wie er gelesen ' +
+      'wurde: Das Layout des Originals wird nicht angezeigt.',
+    documentTextParts: 'Die Zeilen, die mit ## beginnen, markieren seine Seiten, Folien oder Tabellenblätter.',
+    documentTextWhole: 'Das Modell liest es vollständig.',
+    documentTextSearched: 'Das Modell erhält die Passagen, die jeder Frage am nächsten sind.',
+    documentTextEmpty: 'Aus diesem Dokument wurde kein Text extrahiert.',
+    documentTextMore_one: '… {n} weiteres Wort', documentTextMore_other: '… {n} weitere Wörter',
+    documentWords_one: '{n} Wort', documentWords_other: '{n} Wörter',
+    documentPages_one: '{n} Seite', documentPages_other: '{n} Seiten',
+    documentPagesWithoutText_one: '{n} ohne lesbaren Text', documentPagesWithoutText_other: '{n} ohne lesbaren Text',
     indexingDocument: '{name} wird für die Suche indexiert…',
     notAddedImages_one: 'Nicht hinzugefügt: {names}.', notAddedImages_other: 'Nicht hinzugefügt: {names}.',
     imagesNotAdded: '{notAdded} Der Kontext einer Unterhaltung enthält höchstens {max} Bilder; freie Plätze in ' +
@@ -1285,6 +1319,18 @@ const texts = {
     pdfReader: '{name} non può essere letto perché questo browser non può eseguire il lettore PDF di Albireo. Usa ' +
       'una versione recente di Microsoft Edge o di Google Chrome, poi ricarica la pagina.',
     searchedDocument: 'consultato tramite ricerca', removeAttachment: 'Rimuovi questo documento',
+    documentTextShow: 'Mostra il testo letto da questo documento',
+    documentTextHelp: 'Il testo che Albireo ha estratto dal file e che fornisce al modello, così come è stato ' +
+      'letto: l\'impaginazione dell\'originale non viene mostrata.',
+    documentTextParts: 'Le righe che iniziano con ## segnano le sue pagine, le sue diapositive o i suoi fogli.',
+    documentTextWhole: 'Il modello lo legge per intero.',
+    documentTextSearched: 'Il modello riceve i passaggi più vicini a ogni domanda.',
+    documentTextEmpty: 'Da questo documento non è stato estratto alcun testo.',
+    documentTextMore_one: '… {n} altra parola', documentTextMore_other: '… altre {n} parole',
+    documentWords_one: '{n} parola', documentWords_other: '{n} parole',
+    documentPages_one: '{n} pagina', documentPages_other: '{n} pagine',
+    documentPagesWithoutText_one: '{n} senza testo leggibile',
+    documentPagesWithoutText_other: '{n} senza testo leggibile',
     indexingDocument: 'Indicizzazione di {name} per la ricerca…',
     notAddedImages_one: 'Non aggiunta: {names}.', notAddedImages_other: 'Non aggiunte: {names}.',
     imagesNotAdded: '{notAdded} Il contesto di una conversazione contiene al massimo {max} immagini; posti liberi in ' +
@@ -1632,6 +1678,17 @@ const texts = {
     pdfReader: 'No se puede leer {name} porque este navegador no puede ejecutar el lector de PDF de Albireo. Use una ' +
       'versión reciente de Microsoft Edge o de Google Chrome y vuelva a cargar la página.',
     searchedDocument: 'consultado por búsqueda', removeAttachment: 'Quitar este documento',
+    documentTextShow: 'Mostrar el texto leído de este documento',
+    documentTextHelp: 'El texto que Albireo extrajo del archivo y que da al modelo, tal como se leyó: no se ' +
+      'muestra el diseño del original.',
+    documentTextParts: 'Las líneas que empiezan por ## marcan sus páginas, sus diapositivas o sus hojas.',
+    documentTextWhole: 'El modelo lo lee entero.',
+    documentTextSearched: 'El modelo recibe los pasajes más cercanos a cada pregunta.',
+    documentTextEmpty: 'No se extrajo ningún texto de este documento.',
+    documentTextMore_one: '… {n} palabra más', documentTextMore_other: '… {n} palabras más',
+    documentWords_one: '{n} palabra', documentWords_other: '{n} palabras',
+    documentPages_one: '{n} página', documentPages_other: '{n} páginas',
+    documentPagesWithoutText_one: '{n} sin texto legible', documentPagesWithoutText_other: '{n} sin texto legible',
     indexingDocument: 'Indexando {name} para la búsqueda…',
     notAddedImages_one: 'No añadida: {names}.', notAddedImages_other: 'No añadidas: {names}.',
     imagesNotAdded: '{notAdded} El contexto de una conversación contiene como máximo {max} imágenes; plazas libres en ' +

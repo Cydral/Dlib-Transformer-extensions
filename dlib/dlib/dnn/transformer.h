@@ -106,7 +106,7 @@ namespace dlib
     // ------------------------------------------------------------------------------------
 
     template <long EMBEDDING_DIM_, long NUM_HEADS_, long NUM_KV_HEADS_, long HEAD_DIM_,
-        bool USE_QK_NORM_ = false, bool CAUSAL_ = true>
+        bool USE_QK_NORM_ = false, bool CAUSAL_ = true, bool OUTPUT_GATE_ = false, long ROTARY_DIM_ = 0>
     class gqa_attention_
     {
     public:
@@ -125,6 +125,13 @@ namespace dlib
         // EMBEDDING_DIM. When head_dim == EMBEDDING_DIM / NUM_HEADS it equals EMBEDDING_DIM, so
         // existing models are unaffected.
         static constexpr long Q_PROJ_DIM = NUM_HEADS * HEAD_DIM;
+        /* When true, the context of the heads is multiplied, value by value, by sigmoid(x*W_G)
+           before the output projection, W_G being a projection of the input to Q_PROJ_DIM
+           values (the gated attention of the qwen3-next and qwen4 families). */
+        static constexpr bool OUTPUT_GATE = OUTPUT_GATE_;
+        /* The values of each head the rotary embedding turns, the first ones; 0 turns them
+           all. The qwen3-next and qwen4 families turn a quarter of their heads. */
+        static constexpr long ROTARY_DIM = ROTARY_DIM_ == 0 ? HEAD_DIM_ : ROTARY_DIM_;
 
         static_assert(EMBEDDING_DIM > 0, "EMBEDDING_DIM must be positive");
         static_assert(NUM_HEADS > 0, "NUM_HEADS must be positive");
@@ -132,11 +139,14 @@ namespace dlib
             "NUM_HEADS must be a multiple of NUM_KV_HEADS");
         static_assert(HEAD_DIM > 0, "HEAD_DIM must be positive");
         static_assert(HEAD_DIM % 2 == 0, "HEAD_DIM must be even (RoPE constraint)");
+        static_assert(ROTARY_DIM_ >= 0 && ROTARY_DIM_ <= HEAD_DIM_ && ROTARY_DIM_ % 2 == 0,
+            "ROTARY_DIM must be even and at most HEAD_DIM");
 
         gqa_attention_()
             : learning_rate_multiplier_(1),
             weight_decay_multiplier_(1)
         {
+            set_rotary_dims_of_helpers();
         }
 
         double get_learning_rate_multiplier() const { return learning_rate_multiplier_; }
@@ -297,6 +307,8 @@ namespace dlib
             saved_scores.clear();
             saved_attn.clear();
             saved_ctx_flat.clear();
+            saved_gate.clear();
+            saved_ctx_gated.clear();
             qk_scale_q.clear();
             qk_scale_k.clear();
             bias_ones_.clear();
@@ -381,9 +393,12 @@ namespace dlib
             wk_offset = EMBEDDING_DIM * Q_PROJ_DIM;
             wv_offset = wk_offset + EMBEDDING_DIM * KV_PROJ_DIM;
             wo_offset = wv_offset + EMBEDDING_DIM * KV_PROJ_DIM;
+            setup_gate_alias();
             setup_bias_offsets();
             q_adapter_offset = base_param_count();
             v_adapter_offset = q_adapter_offset + q_adapter_.parameter_count();
+            if (OUTPUT_GATE)
+                randomize_block(rnd, EMBEDDING_DIM, Q_PROJ_DIM, params, wg_offset);
             if (has_qkv_bias_)
             {
                 alias_tensor ball(1, bias_param_count());
@@ -479,8 +494,29 @@ namespace dlib
                 tt::gemm(0.0f, dctx_view, 1.0f, go_view, false, wo, true);
 
                 alias_tensor cf_2d(B * N, Q_PROJ_DIM);
-                auto cf_view = cf_2d(saved_ctx_flat, 0);
+                auto cf_view = cf_2d(OUTPUT_GATE ? saved_ctx_gated : saved_ctx_flat, 0);
                 tt::gemm(0.0f, dwo, 1.0f, cf_view, true, go_view, false);
+            }
+
+            // Step 9.5 backward: the gate takes its share before the context receives the rest
+            if (OUTPUT_GATE)
+            {
+                resizable_tensor dgate;
+                dgate.copy_size(dctx_flat);
+                tt::multiply(false, dgate, dctx_flat, saved_ctx_flat);
+                tt::sigmoid_gradient(dgate, saved_gate, dgate);
+                tt::multiply(false, dctx_flat, dctx_flat, saved_gate);
+                alias_tensor x_2d(B * N, EMBEDDING_DIM);
+                auto x_view = x_2d(const_cast<tensor&>(x), 0);
+                alias_tensor dx_2d(B * N, EMBEDDING_DIM);
+                auto dx_view = dx_2d(dx, 0);
+                alias_tensor g_2d(B * N, Q_PROJ_DIM);
+                auto dg_view = g_2d(dgate, 0);
+                auto wg = wg_alias(params, wg_offset);
+                auto dwg = wg_alias(params_grad, wg_offset);
+                tt::gemm(1.0f, dx_view, 1.0f, dg_view, false, wg, true);
+                if (adapters_active()) dwg = 0;
+                else tt::gemm(0.0f, dwg, 1.0f, x_view, true, dg_view, false);
             }
 
             // Step 9 backward
@@ -782,6 +818,7 @@ namespace dlib
             deserialize(item.rope_k_helper_, in);
             deserialize(item.tril_helper_, in);
             deserialize(item.qk_norm_eps_, in);
+            item.set_rotary_dims_of_helpers();
 
             // A layer never set up holds no parameters, and reads back as such.
             const size_t expected_params = item.base_param_count()
@@ -809,7 +846,10 @@ namespace dlib
                 << ", heads=" << NUM_HEADS
                 << ", kv_heads=" << NUM_KV_HEADS
                 << ", head_dim=" << HEAD_DIM
-                << ", qk_norm=" << (USE_QK_NORM ? "on" : "off") << ")"
+                << ", qk_norm=" << (USE_QK_NORM ? "on" : "off");
+            if (OUTPUT_GATE) out << ", output_gate=on";
+            if (ROTARY_DIM != HEAD_DIM) out << ", rotary_dim=" << static_cast<long>(ROTARY_DIM);
+            out << ")"
                 << " adapters=" << adapter_method_name(item.q_adapter_.geometry().method)
                 << "(rank " << item.q_adapter_.geometry().rank << ")"
                 << " learning_rate_mult=" << item.learning_rate_multiplier_
@@ -837,6 +877,9 @@ namespace dlib
         size_t wq_offset = 0, wk_offset = 0, wv_offset = 0, wo_offset = 0;
         alias_tensor gamma_q_alias, gamma_k_alias;
         size_t gamma_q_offset = 0, gamma_k_offset = 0;
+        // The projection of the output gate, present when OUTPUT_GATE is true.
+        alias_tensor wg_alias;
+        size_t wg_offset = 0;
         size_t bq_offset = 0, bk_offset = 0, bv_offset = 0;
         /* Low-rank adapters of the query and value projections. Their blocks close the
            packed blob, so a layer without adapters lays out exactly as before. */
@@ -858,6 +901,9 @@ namespace dlib
         resizable_tensor saved_scores;
         resizable_tensor saved_attn;
         resizable_tensor saved_ctx_flat;
+        // With the output gate: the gate, and the context it multiplied, which W_O reads.
+        resizable_tensor saved_gate;
+        resizable_tensor saved_ctx_gated;
         // QK-Norm forward state (training): normed Q/K fed to RoPE, and the per-row inverse RMS.
         resizable_tensor saved_q_normed;
         resizable_tensor saved_k_normed;
@@ -962,6 +1008,7 @@ namespace dlib
             wk_offset = EMBEDDING_DIM * Q_PROJ_DIM;
             wv_offset = wk_offset + EMBEDDING_DIM * KV_PROJ_DIM;
             wo_offset = wv_offset + EMBEDDING_DIM * KV_PROJ_DIM;
+            setup_gate_alias();
             setup_bias_offsets();
             if (USE_QK_NORM)
                 setup_qk_norm_aliases();
@@ -969,13 +1016,15 @@ namespace dlib
             v_adapter_offset = q_adapter_offset + q_adapter_.parameter_count();
         }
 
-        /* The four projections and the QK-Norm gammas, which open the blob. */
+        /* The four projections, the QK-Norm gammas and the projection of the output gate,
+           which open the blob. */
         static size_t weight_param_count()
         {
             return static_cast<size_t>(EMBEDDING_DIM) * Q_PROJ_DIM
                 + 2 * static_cast<size_t>(EMBEDDING_DIM) * KV_PROJ_DIM
                 + static_cast<size_t>(Q_PROJ_DIM) * EMBEDDING_DIM
-                + (USE_QK_NORM ? 2 * static_cast<size_t>(HEAD_DIM) : 0);
+                + (USE_QK_NORM ? 2 * static_cast<size_t>(HEAD_DIM) : 0)
+                + (OUTPUT_GATE ? static_cast<size_t>(EMBEDDING_DIM) * Q_PROJ_DIM : 0);
         }
 
         static size_t bias_param_count()
@@ -994,9 +1043,25 @@ namespace dlib
         void setup_bias_offsets()
         {
             bq_offset = wo_offset + static_cast<size_t>(Q_PROJ_DIM) * EMBEDDING_DIM
-                + (USE_QK_NORM ? 2 * static_cast<size_t>(HEAD_DIM) : 0);
+                + (USE_QK_NORM ? 2 * static_cast<size_t>(HEAD_DIM) : 0)
+                + (OUTPUT_GATE ? static_cast<size_t>(EMBEDDING_DIM) * Q_PROJ_DIM : 0);
             bk_offset = bq_offset + static_cast<size_t>(Q_PROJ_DIM);
             bv_offset = bk_offset + static_cast<size_t>(KV_PROJ_DIM);
+        }
+
+        // The projection of the output gate follows the QK-Norm gammas, when the layer has one.
+        void setup_gate_alias()
+        {
+            wg_alias = alias_tensor(EMBEDDING_DIM, Q_PROJ_DIM);
+            wg_offset = wo_offset + static_cast<size_t>(Q_PROJ_DIM) * EMBEDDING_DIM
+                + (USE_QK_NORM ? 2 * static_cast<size_t>(HEAD_DIM) : 0);
+        }
+
+        // The rotary embedding of the helpers turns the first ROTARY_DIM values of each head.
+        void set_rotary_dims_of_helpers()
+        {
+            rope_q_helper_.get().set_rotary_dims(ROTARY_DIM == HEAD_DIM ? 0 : ROTARY_DIM);
+            rope_k_helper_.get().set_rotary_dims(ROTARY_DIM == HEAD_DIM ? 0 : ROTARY_DIM);
         }
 
         void ensure_bias_ones(long n)
@@ -1287,11 +1352,26 @@ namespace dlib
             saved_ctx_flat.set_size(B, 1, N, Q_PROJ_DIM);
             tt::merge_heads(false, saved_ctx_flat, ctx_4d);
 
+            // Step 9.5: the output gate, sigmoid(x*W_G), multiplies the context
+            if (OUTPUT_GATE)
+            {
+                saved_gate.set_size(B, 1, N, Q_PROJ_DIM);
+                alias_tensor x_2d(B * N, EMBEDDING_DIM);
+                auto x_view = x_2d(const_cast<tensor&>(x), 0);
+                alias_tensor g_2d(B * N, Q_PROJ_DIM);
+                auto g_view = g_2d(saved_gate, 0);
+                auto wg = wg_alias(P, wg_offset);
+                tt::gemm(0.0f, g_view, 1.0f, x_view, false, wg, false);
+                tt::sigmoid(saved_gate, saved_gate);
+                saved_ctx_gated.copy_size(saved_ctx_flat);
+                tt::multiply(false, saved_ctx_gated, saved_ctx_flat, saved_gate);
+            }
+
             // Step 10: W_O projection
             output.set_size(B, 1, N, EMBEDDING_DIM);
             {
                 alias_tensor ctx_2d(B * N, Q_PROJ_DIM);
-                auto ctx_view = ctx_2d(saved_ctx_flat, 0);
+                auto ctx_view = ctx_2d(OUTPUT_GATE ? saved_ctx_gated : saved_ctx_flat, 0);
 
                 alias_tensor o_2d(B * N, EMBEDDING_DIM);
                 auto o_view = o_2d(output, 0);
@@ -1487,9 +1567,21 @@ namespace dlib
             tt::gemm(0.0f, inc_ctx, 1.0f, inc_attn, false, inc_v_window_rep, false,
                 operation_mode::PLANE_WISE);
 
-            // Step 10: merge heads + W_O projection
+            // Step 10: merge heads, the output gate, then the W_O projection
             resizable_tensor ctx_flat(1, 1, 1, Q_PROJ_DIM);
             tt::merge_heads(false, ctx_flat, inc_ctx);
+            if (OUTPUT_GATE)
+            {
+                resizable_tensor gate(1, 1, 1, Q_PROJ_DIM);
+                alias_tensor x_2d(1, EMBEDDING_DIM);
+                auto x_view = x_2d(const_cast<tensor&>(x), 0);
+                alias_tensor g_2d(1, Q_PROJ_DIM);
+                auto g_view = g_2d(gate, 0);
+                auto wg = wg_alias(P, wg_offset);
+                tt::gemm(0.0f, g_view, 1.0f, x_view, false, wg, false);
+                tt::sigmoid(gate, gate);
+                tt::multiply(false, ctx_flat, ctx_flat, gate);
+            }
 
             output.set_size(1, 1, 1, EMBEDDING_DIM);
             {
@@ -1511,6 +1603,12 @@ namespace dlib
         bool USE_QK_NORM = false, bool CAUSAL = true>
     using gqa_attention = add_layer<
         gqa_attention_<EMBEDDING_DIM, NUM_HEADS, NUM_KV_HEADS, HEAD_DIM, USE_QK_NORM, CAUSAL>, SUBNET>;
+
+    // The gated attention of the qwen3-next and qwen4 families: output gate, QK-Norm, partial rotary.
+    template <long EMBEDDING_DIM, long NUM_HEADS, long NUM_KV_HEADS, long HEAD_DIM, long ROTARY_DIM,
+        typename SUBNET, bool USE_QK_NORM = true, bool CAUSAL = true>
+    using gated_gqa_attention = add_layer<gqa_attention_<EMBEDDING_DIM, NUM_HEADS, NUM_KV_HEADS, HEAD_DIM,
+        USE_QK_NORM, CAUSAL, true, ROTARY_DIM>, SUBNET>;
 
     // ----------------------------------------------------------------------------------------
 

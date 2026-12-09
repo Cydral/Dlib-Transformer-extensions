@@ -84,6 +84,22 @@ namespace albireo
                 returns to the processor with the states its sequences had before it; a
                 sequence whose states were lost with the device goes back to its saved states.
 
+                Qwen4 (model_config::qwen4()) takes a path of its own as well.  The residual
+                stream of a token holds several copies of its hidden state, which each block
+                reads through the mix of its hyper-connection and to which it adds its output
+                with a weight per copy.  A gated delta net keeps, for each sequence, the inputs of
+                its convolution for the tokens before the next one and the state of each of its
+                value heads, in single precision; an attention layer keeps its keys and values in
+                the kv_pool, which holds the attention layers only, and, for its indexer, the
+                compressed keys of the groups of positions the sequence completed and the keys of
+                the group it has not completed.  A query reads every position up to its own until
+                the sequence holds more positions than the budget of the indexer, and the best
+                groups the indexer scores beyond.  The layer of the per-layer embeddings keeps the
+                tokens before the next one and the inputs of its dilated convolution.  These states
+                are saved and restored as those of a hybrid decoder (restorable_length()); the
+                compressed keys of a sequence follow its length.  The products go through the
+                offload when there is one, the layers staying on the processor.
+
                 A batch that gives the rotary positions of its tokens (forward_batch::
                 positions) rotates each pair of a head by the position component its
                 section names (model_config::rope_sections), and the rows it gives as
@@ -169,6 +185,26 @@ namespace albireo
             weight_matrix latent_down, latent_up, shared_up, shared_down;
             std::vector<float> expert_bias;
             float mixer_scale = 1.0f, mixer_bias = 0.0f, ffn_scale = 1.0f, ffn_bias = 0.0f;
+
+            /*
+                The layers of Qwen4, which use wq, wk, wv, wo, q_norm, k_norm, router, e_gate,
+                e_up, e_down, shared_up and shared_down above with their own tensors: the norms,
+                projections and weights of the reads of the hyper-connections of the mixer (0)
+                and of the experts (1), the projections, convolution and constants of a gated
+                delta net, the projections and norms of the indexer of an attention, the gate
+                projection of the shared expert and the weights of its sigmoid, and the
+                projections, norms and convolution of the per-layer embeddings.
+            */
+            std::vector<float> hc_norm[2];
+            weight_matrix hc_down[2], hc_up[2];
+            weight_matrix gdn_in, gdn_ba;
+            std::vector<float> gdn_conv, gdn_a, gdn_dt_bias, gdn_norm;
+            weight_matrix index_q, index_k;
+            std::vector<float> index_q_norm, index_k_norm;
+            weight_matrix shared_gate;
+            std::vector<float> shared_router;
+            weight_matrix ple_key, ple_value;
+            std::vector<float> ple_conv, ple_norm_key, ple_norm_query, ple_norm_conv;
         };
 
         // The states of the layers of a hybrid decoder for a sequence of length tokens.
@@ -194,6 +230,12 @@ namespace albireo
             bool on_host = true;
             // Whether these states were lost with the device: the sequence goes back to a saved state.
             bool lost = false;
+            /*
+                Qwen4: the compressed keys of the indexer of each attention layer, index_dim values
+                for each group of index_group positions the sequence completed, which follow its
+                length rather than its saved states.
+            */
+            std::vector<std::vector<float>> groups;
         };
 
         // The states a sequence of a hybrid decoder keeps saved, at most.
@@ -316,6 +358,27 @@ namespace albireo
         void drop_hybrid_pass(const std::string& why);
         void latent_experts(const layer& L, long n_tokens);
         void geodesic_update(const float* g, float scale, float bias, long layer, long n_tokens);
+        /*
+            Qwen4 (cpu_qwen4.cpp): the loading of a layer and the forward pass.  hyper_read() reads
+            the n rows of stream_width() values at rows through a hyper-connection into mixed, n
+            rows of d_model values, and the weights of the writes into inject_ when inject is true;
+            hyper_write() adds the rows of y to the copies of the residual stream with these
+            weights.  The mixers read u_ and write tmp_, the experts read xn_ and write tmp_.
+        */
+        void load_qwen4_layer(const model_file& f, long layer);
+        void run_qwen4(const forward_batch& batch, std::vector<float>& logits);
+        void hyper_read(const float* rows, long n, const std::vector<float>& norm, const weight_matrix& down,
+            const weight_matrix& up, bool inject, float* mixed);
+        void hyper_write(const float* y, long T);
+        void ngram_embedding(const forward_batch& batch);
+        void gated_delta_net(long layer, const forward_batch& batch);
+        void indexed_attention(long layer, const forward_batch& batch);
+        // The attention of the tokens of the pass whose positions lie beyond what a query reads whole.
+        void sparse_attention(long layer, const forward_batch& batch);
+        void shared_expert(const layer& L, long T);
+        // The positions of the rows of a batch, rotated over the rope_dims first values of heads of head_dim values.
+        void rotate_heads(float* rows, long n_rows, long n_heads, long head_dim);
+
         // The state of a sequence of a hybrid decoder at one of the lengths it holds, or null.
         const recurrent_state* state_at(int seq, long length) const;
         /*
@@ -431,6 +494,23 @@ namespace albireo
         std::vector<double> turns_;
         weight_matrix token_embd_, output_;
         std::vector<float> output_norm_;
+
+        /*
+            Qwen4: the mix of the last read of the hyper-connections, the table of the per-layer
+            embeddings and where their states lie in a recurrent_state, the copies of the residual
+            stream of the tokens of a pass and the buffers of their reads and writes, of the gated
+            delta nets, of the indexers and of the shared experts, the tokens a query reads whole,
+            and the groups each token beyond them selects.
+        */
+        std::vector<float> out_hc_norm_;
+        weight_matrix out_hc_down_, out_hc_up_, ple_table_;
+        size_t ple_state_offset_ = 0;
+        aligned_floats hx_, hn_, hlo_, hmix_, inject_, u_, window_, conv_, index_q_, index_k_, shared_y_;
+        forward_batch dense_batch_;
+        std::vector<long> sparse_tokens_;
+        std::vector<std::vector<long>> selected_groups_;
+        // The values a value head of a gated delta net reads from its state and the update it writes, per thread.
+        std::vector<aligned_floats> gdn_work_;
 
         // Rotary tables: cos and sin for every position computed so far.
         std::vector<float> rope_cos_, rope_sin_;

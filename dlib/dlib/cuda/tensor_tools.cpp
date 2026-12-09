@@ -2088,6 +2088,169 @@ namespace dlib { namespace tt
 
 // ----------------------------------------------------------------------------------------
 
+    void causal_conv1d(
+        resizable_tensor& out,
+        const tensor& x,
+        const tensor& w,
+        long dilation,
+        bool apply_silu,
+        const tensor& history)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::causal_conv1d(out, x, w, dilation, apply_silu, history);
+#else
+        cpu::causal_conv1d(out, x, w, dilation, apply_silu, history);
+#endif
+    }
+
+    void causal_conv1d_gradient(
+        tensor& x_grad,
+        tensor& w_grad,
+        const tensor& gradient_input,
+        const tensor& x,
+        const tensor& w,
+        long dilation,
+        bool apply_silu,
+        const tensor& history)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::causal_conv1d_gradient(x_grad, w_grad, gradient_input, x, w, dilation, apply_silu, history);
+#else
+        cpu::causal_conv1d_gradient(x_grad, w_grad, gradient_input, x, w, dilation, apply_silu, history);
+#endif
+    }
+
+    void gated_delta_rule(
+        resizable_tensor& out,
+        tensor& state,
+        resizable_tensor& checkpoints,
+        const tensor& qkv,
+        const tensor& gates,
+        long key_heads,
+        long key_dim,
+        long value_heads,
+        float query_scale,
+        bool normalize_qk,
+        long chunk)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::gated_delta_rule(out, state, checkpoints, qkv, gates, key_heads, key_dim, value_heads, query_scale,
+            normalize_qk, chunk);
+#else
+        cpu::gated_delta_rule(out, state, checkpoints, qkv, gates, key_heads, key_dim, value_heads, query_scale,
+            normalize_qk, chunk);
+#endif
+    }
+
+    void gated_delta_rule_gradient(
+        tensor& qkv_grad,
+        tensor& gates_grad,
+        const tensor& gradient_input,
+        const tensor& qkv,
+        const tensor& gates,
+        const tensor& checkpoints,
+        long key_heads,
+        long key_dim,
+        long value_heads,
+        float query_scale,
+        bool normalize_qk,
+        long chunk)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::gated_delta_rule_gradient(qkv_grad, gates_grad, gradient_input, qkv, gates, checkpoints, key_heads,
+            key_dim, value_heads, query_scale, normalize_qk, chunk);
+#else
+        cpu::gated_delta_rule_gradient(qkv_grad, gates_grad, gradient_input, qkv, gates, checkpoints, key_heads,
+            key_dim, value_heads, query_scale, normalize_qk, chunk);
+#endif
+    }
+
+    void delta_rule_gates(
+        tensor& gates,
+        const tensor& raw,
+        const tensor& decay,
+        const tensor& bias)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::delta_rule_gates(gates, raw, decay, bias);
+#else
+        cpu::delta_rule_gates(gates, raw, decay, bias);
+#endif
+    }
+
+    void delta_rule_gates_gradient(
+        tensor& raw_grad,
+        tensor& decay_grad,
+        tensor& bias_grad,
+        const tensor& gradient_input,
+        const tensor& raw,
+        const tensor& decay,
+        const tensor& bias)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::delta_rule_gates_gradient(raw_grad, decay_grad, bias_grad, gradient_input, raw, decay, bias);
+#else
+        cpu::delta_rule_gates_gradient(raw_grad, decay_grad, bias_grad, gradient_input, raw, decay, bias);
+#endif
+    }
+
+    void hyper_mix(
+        tensor& out,
+        const tensor& x,
+        const tensor& weights,
+        long streams)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::hyper_mix(out, x, weights, streams);
+#else
+        cpu::hyper_mix(out, x, weights, streams);
+#endif
+    }
+
+    void hyper_mix_gradient(
+        tensor& x_grad,
+        tensor& weights_grad,
+        const tensor& gradient_input,
+        const tensor& x,
+        const tensor& weights,
+        long streams)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::hyper_mix_gradient(x_grad, weights_grad, gradient_input, x, weights, streams);
+#else
+        cpu::hyper_mix_gradient(x_grad, weights_grad, gradient_input, x, weights, streams);
+#endif
+    }
+
+    void hyper_inject(
+        tensor& out,
+        const tensor& x,
+        const tensor& y,
+        const tensor& inject)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::hyper_inject(out, x, y, inject);
+#else
+        cpu::hyper_inject(out, x, y, inject);
+#endif
+    }
+
+    void hyper_inject_gradient(
+        tensor& y_grad,
+        tensor& inject_grad,
+        const tensor& gradient_input,
+        const tensor& y,
+        const tensor& inject)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::hyper_inject_gradient(y_grad, inject_grad, gradient_input, y, inject);
+#else
+        cpu::hyper_inject_gradient(y_grad, inject_grad, gradient_input, y, inject);
+#endif
+    }
+
+// ----------------------------------------------------------------------------------------
+
     void gguf_matvec (
         tensor& dest,
         const tensor& src,

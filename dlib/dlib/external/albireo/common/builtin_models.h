@@ -39,15 +39,31 @@ namespace albireo
         Windows runs no program of 4 GiB or more (max_installer_size): when the program and
         its models would reach that size, the overlay lies in a file of its own beside the
         installer, named after it with the extension builtin_overlay_extension
-        (albireo-setup.exe, albireo-setup.models), the overlay alone from its first byte, and
-        the installer is the program without models.  Its manifest names the version of the
-        installer it goes with; the installer reads it when it carries no overlay, and both
-        files travel together.
+        (albireo-setup.exe, albireo-setup.models), the overlay alone from its first byte.  The
+        installer is then the program without models followed by its reference to that file:
+        an overlay of the same form without files, whose manifest holds "models": [] and
+        "beside": {"size", "sha256", "manifest"}, the size of the file, its SHA-256 and the exact
+        text of its manifest.  The installer takes the file beside it, under its own name or
+        under the name of the website (builtin_overlay_published_name()), when its size and the
+        text of its manifest are those of the reference, each model then checked against its
+        hash as it is copied; when the file is missing, the installer downloads it from the
+        folder of the versions of the website and checks it against the SHA-256 of the
+        reference (windows/setup_actions.h).
     !*/
 
     const char* const builtin_models_folder = "models";
     const char* const builtin_manifest_name = "builtin.json";
     const char* const builtin_overlay_extension = ".models";
+
+    /*
+        The name of the file of the models of the complete installer of version in the folder of
+        the versions of the website, as tools/publish_release.py names it there:
+        albireo-setup-complete-<version>.models.
+    */
+    inline std::string builtin_overlay_published_name(const std::string& version)
+    {
+        return "albireo-setup-complete-" + version + builtin_overlay_extension;
+    }
     // The largest program Windows runs: 4 GiB less one byte.
     const uint64_t max_installer_size = 0xFFFFFFFFull;
 

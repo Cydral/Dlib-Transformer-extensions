@@ -744,6 +744,105 @@ namespace dlib
 
     // -----------------------------------------------------------------------------------
 
+        void causal_conv1d(
+            resizable_tensor& out,
+            const tensor& x,
+            const tensor& w,
+            long dilation,
+            bool apply_silu,
+            const tensor& history
+        );
+
+        void causal_conv1d_gradient(
+            tensor& x_grad,
+            tensor& w_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& w,
+            long dilation,
+            bool apply_silu,
+            const tensor& history
+        );
+
+        void gated_delta_rule(
+            resizable_tensor& out,
+            tensor& state,
+            resizable_tensor& checkpoints,
+            const tensor& qkv,
+            const tensor& gates,
+            long key_heads,
+            long key_dim,
+            long value_heads,
+            float query_scale,
+            bool normalize_qk,
+            long chunk
+        );
+
+        void gated_delta_rule_gradient(
+            tensor& qkv_grad,
+            tensor& gates_grad,
+            const tensor& gradient_input,
+            const tensor& qkv,
+            const tensor& gates,
+            const tensor& checkpoints,
+            long key_heads,
+            long key_dim,
+            long value_heads,
+            float query_scale,
+            bool normalize_qk,
+            long chunk
+        );
+
+        void delta_rule_gates(
+            tensor& gates,
+            const tensor& raw,
+            const tensor& decay,
+            const tensor& bias
+        );
+
+        void delta_rule_gates_gradient(
+            tensor& raw_grad,
+            tensor& decay_grad,
+            tensor& bias_grad,
+            const tensor& gradient_input,
+            const tensor& raw,
+            const tensor& decay,
+            const tensor& bias
+        );
+
+        void hyper_mix(
+            tensor& out,
+            const tensor& x,
+            const tensor& weights,
+            long streams
+        );
+
+        void hyper_mix_gradient(
+            tensor& x_grad,
+            tensor& weights_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& weights,
+            long streams
+        );
+
+        void hyper_inject(
+            tensor& out,
+            const tensor& x,
+            const tensor& y,
+            const tensor& inject
+        );
+
+        void hyper_inject_gradient(
+            tensor& y_grad,
+            tensor& inject_grad,
+            const tensor& gradient_input,
+            const tensor& y,
+            const tensor& inject
+        );
+
+    // -----------------------------------------------------------------------------------
+
         class pooling
         {
         public:

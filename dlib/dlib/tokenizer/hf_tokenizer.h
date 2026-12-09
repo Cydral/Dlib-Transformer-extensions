@@ -89,7 +89,7 @@ namespace dlib
             gpt2_digits,  // \p{N} isolated first, then gpt2 (StarCoder, SmolLM, Granite 3)
             llama3,       // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
             qwen2,        // the same with \p{N} one digit at a time (Qwen 2 and 3)
-            qwen35,       // qwen2 with the marks \p{M} taken as letters (Qwen 3.5)
+            qwen35,       // qwen2 with the marks \p{M} taken as letters (Qwen 3.5 and Qwen4)
             tekken,       // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|
                           // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|
                           // \p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+  (Mistral)
@@ -107,7 +107,7 @@ namespace dlib
             if (pre == "qwen2" || pre == "stablelm2" || pre == "hunyuan" || pre == "solar-open" ||
                 pre == "grok-2" || pre == "laguna")
                 return pre_family::qwen2;
-            if (pre == "qwen35")
+            if (pre == "qwen35" || pre == "qwen4")
                 return pre_family::qwen35;
             if (pre == "llama3" || pre == "llama-v3" || pre == "llama-bpe" || pre == "falcon3" ||
                 pre == "falcon-h1" || pre == "midm-2.0" || pre == "lfm2" || pre == "dbrx" ||
@@ -133,7 +133,8 @@ namespace dlib
         }
 
         /*  Whether the reference tokenizer of a byte-level vocabulary normalizes its
-            input to the canonical composition (NFC): the Qwen family.  */
+            input to the canonical composition (NFC): the Qwen family up to Qwen 3.5, the
+            tokenizer of Qwen4 reading its text as it comes.  */
         inline bool pre_normalizes_nfc(const std::string& pre)
         {
             return pre == "qwen2" || pre == "qwen35";

@@ -3,7 +3,9 @@
 
 #include "model_file.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -127,23 +129,107 @@ namespace albireo
     }
 #endif
 
+    uint64_t gguf_part_end(const dlib::gguf_reader& g)
+    {
+        uint64_t end = 0;
+        for (const auto& t : g.tensors()) end = std::max<uint64_t>(end, t.offset + t.nbytes);
+        if (g.tensors().empty()) return g.data_offset();
+        const uint64_t a = g.alignment();
+        return g.data_offset() + (end + a - 1) / a * a;
+    }
+
+    std::string gguf_part_path(const std::string& first_part, long number, long count)
+    {
+        // llama.cpp names the parts <prefix>-%05d-of-%05d.gguf.
+        char first[32], wanted[32];
+        std::snprintf(first, sizeof(first), "-%05ld-of-%05ld.gguf", 1L, count);
+        std::snprintf(wanted, sizeof(wanted), "-%05ld-of-%05ld.gguf", number, count);
+        const size_t n = std::strlen(first);
+        if (first_part.size() <= n || first_part.compare(first_part.size() - n, n, first) != 0) return std::string();
+        return first_part.substr(0, first_part.size() - n) + wanted;
+    }
+
     model_file::model_file(const std::string& utf8_path) : path_(utf8_path)
     {
-        file_.reset(new mapped_file(utf8_path));
-        reader_.reset(new dlib::gguf_reader(file_->data(), file_->size()));
-        const uint64_t base = reader_->data_offset();
-        tensors_.reserve(reader_->tensors().size());
-        for (const auto& t : reader_->tensors())
+        files_.emplace_back(new mapped_file(utf8_path));
+        const mapped_file& first = *files_.front();
+        const uint64_t end = add_part(first, 0, 1, 1);
+        const dlib::gguf_reader& g = *readers_.front();
+        const int64_t count = g.get_int("split.count", 1);
+        if (count < 1 || count > 999) throw std::runtime_error("the model metadata holds an invalid split.count");
+        // A model in one file: the reader checked that each tensor lies within it.
+        if (count == 1) return;
+        if (g.get_int("split.no", 0) != 0)
+            throw std::runtime_error(utf8_path + " is not the first part of the model it belongs to");
+        const long parts = static_cast<long>(count);
+        if (end < first.size())
+        {
+            // The parts follow one another in the file.
+            uint64_t offset = end;
+            for (long k = 2; k <= parts; ++k)
+            {
+                if (offset >= first.size())
+                    throw std::runtime_error(utf8_path + " holds " + std::to_string(k - 1) + " of the "
+                        + std::to_string(parts) + " parts of its model");
+                offset += add_part(first, offset, k, parts);
+            }
+            if (offset != first.size())
+                throw std::runtime_error(utf8_path + " holds other data after the parts of its model");
+        }
+        else
+        {
+            // Each part lies in a file of its own beside the first one.
+            for (long k = 2; k <= parts; ++k)
+            {
+                const std::string part = gguf_part_path(utf8_path, k, parts);
+                if (part.empty())
+                    throw std::runtime_error(utf8_path + " holds the first of the " + std::to_string(parts)
+                        + " parts of a model, whose other parts are named after another file name");
+                files_.emplace_back(new mapped_file(part));
+                const mapped_file& f = *files_.back();
+                if (add_part(f, 0, k, parts) != f.size())
+                    throw std::runtime_error(part + " does not end where the data of its tensors end");
+            }
+        }
+        const int64_t declared = g.get_int("split.tensors.count", static_cast<int64_t>(tensors_.size()));
+        if (declared != static_cast<int64_t>(tensors_.size()))
+            throw std::runtime_error("the parts of the model hold " + std::to_string(tensors_.size())
+                + " tensors instead of the " + std::to_string(declared) + " its metadata declares");
+    }
+
+    uint64_t model_file::add_part(const mapped_file& file, uint64_t offset, long number, long count)
+    {
+        std::unique_ptr<dlib::gguf_reader> r(new dlib::gguf_reader(file.data() + offset, file.size() - offset));
+        if (count > 1)
+        {
+            if (r->get_int("split.no", -1) != number - 1 || r->get_int("split.count", 0) != count)
+                throw std::runtime_error("part " + std::to_string(number) + " of the model in " + path_
+                    + " is not the part its place expects");
+        }
+        const uint64_t base = offset + r->data_offset();
+        for (const auto& t : r->tensors())
         {
             tensor_view v;
             v.name = t.name;
             v.type = t.type;
             v.dims = t.dims;
-            v.data = file_->data() + base + t.offset;
+            v.data = file.data() + base + t.offset;
             v.nbytes = t.nbytes;
-            index_[v.name] = tensors_.size();
+            if (!index_.emplace(v.name, tensors_.size()).second)
+                throw std::runtime_error("the model holds the tensor " + v.name + " twice");
             tensors_.push_back(std::move(v));
         }
+        const uint64_t end = gguf_part_end(*r);
+        data_.push_back({ &file, base, end - r->data_offset() });
+        readers_.push_back(std::move(r));
+        return end;
+    }
+
+    uint64_t model_file::size() const
+    {
+        uint64_t n = 0;
+        for (const auto& f : files_) n += f->size();
+        return n;
     }
 
     const tensor_view* model_file::find(const std::string& name) const
@@ -233,7 +319,7 @@ namespace albireo
 
     void model_file::warm_up(bool) const
     {
-        file_->prefetch(reader_->data_offset(), file_->size() - reader_->data_offset());
+        for (const data_range& r : data_) r.file->prefetch(r.offset, r.length);
     }
 
 }

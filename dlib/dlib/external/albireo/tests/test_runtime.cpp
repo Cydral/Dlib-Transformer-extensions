@@ -536,6 +536,131 @@ namespace
         return 0;
     }
 
+    /*
+        The tokens of the checks of the tiny Qwen4: 48 bytes drawn from a fixed sequence, with
+        ends of text at positions 20 and 33, which the per-layer embeddings read as the starts of
+        new n-grams.  The positions from 19 on read the groups their indexers select.
+    */
+    std::vector<int> qwen4_tokens()
+    {
+        std::vector<int> tokens(48);
+        uint32_t state = 7;
+        for (auto& t : tokens)
+        {
+            state = state * 1664525u + 1013904223u;
+            t = static_cast<int>((state >> 8) % 256);
+        }
+        tokens[20] = 256;
+        tokens[33] = 256;
+        return tokens;
+    }
+
+    // The path of part k of a model in parts, named as llama.cpp names them.
+    std::string part_path(const std::string& folder, int k)
+    {
+        return folder + "test_runtime_qwen4-0000" + std::to_string(k) + "-of-00003.gguf";
+    }
+
+    int synthetic_qwen4(const std::string& folder, const std::string& golden)
+    {
+        const std::string path = folder + "test_runtime_qwen4.gguf";
+        const std::string joined = folder + "test_runtime_qwen4_joined.gguf";
+        const std::string cut = folder + "test_runtime_qwen4_cut.gguf";
+        albireo_test::tiny_gguf_writer writer;
+        const albireo_test::tiny_gguf model = writer.build_qwen4();
+        const std::vector<albireo_test::tiny_gguf> parts = writer.build_qwen4_parts();
+        std::vector<unsigned char> all;
+        for (const auto& part : parts) all.insert(all.end(), part.bytes.begin(), part.bytes.end());
+        const std::vector<unsigned char> short_of_one(all.begin(), all.end() - parts.back().bytes.size());
+        bool saved = model.save(path, model.bytes) && model.save(joined, all) && model.save(cut, short_of_one);
+        for (int k = 0; k < 3; ++k)
+            saved = saved && model.save(part_path(folder, k + 1), parts[static_cast<size_t>(k)].bytes);
+        if (!saved)
+        {
+            std::printf("cannot write the tiny Qwen4 in %s\n", folder.empty() ? "." : folder.c_str());
+            return 2;
+        }
+        {
+            auto file = std::make_shared<model_file>(path);
+            const model_config cfg = read_model_config(*file);
+            std::printf("%s\n", describe(cfg).c_str());
+            const std::vector<int> tokens = qwen4_tokens();
+            const long T = static_cast<long>(tokens.size()), V = cfg.vocab;
+            expect(cfg.qwen4() && cfg.hybrid() && cfg.attention_layers() == 2 && cfg.layer_types == "GAGA",
+                "layers of the tiny Qwen4");
+
+            // The products on floats, so that the comparisons bear on the layers themselves.
+            qk_set_exact_products(true);
+            thread_pool narrow(2), wide(12);
+            cpu_runtime rt(file, cfg, narrow, size_t(64) << 20, 16);
+            expect(rt.kv_bytes_per_token() == 2 * 2 * 2 * 32 * 2, "bytes of the keys and values of a token");
+            const std::vector<float> whole = run_whole(rt, tokens);
+            if (!golden.empty())
+            {
+                std::vector<float> ref(static_cast<size_t>(T * V));
+                std::ifstream in(golden.c_str(), std::ios::binary);
+                in.read(reinterpret_cast<char*>(ref.data()), static_cast<std::streamsize>(ref.size() * sizeof(float)));
+                if (!in)
+                {
+                    std::printf("cannot read %ld x %ld logits from %s\n", T, V, golden.c_str());
+                    return 2;
+                }
+                const stats s = compare(ref.data(), whole.data(), T, V);
+                report("Qwen4, reference", s);
+                expect(s.max_abs <= 1e-3 * std::max(1.0, s.scale) && s.mean_kl < 1e-6, "Qwen4 against its reference");
+                // The positions that read every position before them, and those that read the selected groups.
+                const stats dense = compare(ref.data(), whole.data(), 19, V);
+                report("Qwen4, positions read whole", dense);
+            }
+            consistency(rt, cfg, tokens, whole, true);
+
+            // The heads of the delta nets, the tiles of the attention and the selections on twelve threads.
+            cpu_runtime many(file, cfg, wide, size_t(64) << 20, 16);
+            const stats w = compare(whole.data(), run_whole(many, tokens).data(), T, V);
+            report("Qwen4, twelve threads", w);
+            expect(w.max_abs <= 1e-4 * std::max(1.0, w.scale), "twelve threads against two");
+
+            // Blocks of keys and values of another size, whose runs of selected positions cross them otherwise.
+            cpu_runtime wide_blocks(file, cfg, narrow, size_t(64) << 20, 64);
+            const stats b = compare(whole.data(), run_whole(wide_blocks, tokens).data(), T, V);
+            report("Qwen4, blocks of 64 positions", b);
+            expect(b.max_abs <= 1e-4 * std::max(1.0, b.scale), "blocks of 64 positions against blocks of 16");
+
+            cpu_runtime rt8(file, cfg, narrow, size_t(64) << 20, 16, kv_format::q8);
+            const stats q = compare(whole.data(), run_whole(rt8, tokens).data(), T, V);
+            report("Qwen4, 8-bit keys", q);
+            expect(q.mean_kl < 1e-3, "8-bit keys and values of Qwen4");
+
+            // The model in three parts, in three files and in one, computes what the whole file computes.
+            for (const std::string& first : { part_path(folder, 1), joined })
+            {
+                auto split = std::make_shared<model_file>(first);
+                expect(split->parts() == 3 && split->tensors().size() == file->tensors().size(),
+                    "the tensors of the parts of a model");
+                expect(split->size() == all.size(), "the bytes of the parts of a model");
+                const model_config split_cfg = read_model_config(*split);
+                cpu_runtime parted(split, split_cfg, narrow, size_t(64) << 20, 16);
+                const stats e = compare(whole.data(), run_whole(parted, tokens).data(), T, V);
+                report(first == joined ? "Qwen4 in parts of one file" : "Qwen4 in parts of three files", e);
+                expect(e.max_abs == 0.0, "a model in parts against the whole file");
+            }
+            bool refused = false;
+            try { model_file lacking(cut); }
+            catch (const std::exception&) { refused = true; }
+            expect(refused, "a file that lacks the last part of its model");
+            std::remove(part_path(folder, 3).c_str());
+            refused = false;
+            try { model_file lacking(part_path(folder, 1)); }
+            catch (const std::exception&) { refused = true; }
+            expect(refused, "a first part whose other parts are missing");
+            qk_set_exact_products(false);
+            grouped_products(many, tokens);
+        }
+        for (const std::string& f : { path, joined, cut, part_path(folder, 1), part_path(folder, 2) })
+            std::remove(f.c_str());
+        return 0;
+    }
+
     // The tiny mixture of experts: 8 experts per layer, of which 3 answer a token.
     int synthetic_moe(const std::string& folder)
     {
@@ -573,6 +698,18 @@ namespace
 
 int main(int argc, char** argv)
 {
+    if (argc >= 3 && std::string(argv[1]) == "qwen4-model")
+    {
+        const albireo_test::tiny_gguf model = albireo_test::tiny_gguf_writer().build_qwen4();
+        if (!model.save(argv[2], model.bytes))
+        {
+            std::printf("cannot write %s\n", argv[2]);
+            return 2;
+        }
+        for (int t : qwen4_tokens()) std::printf("%d ", t);
+        std::printf("\n");
+        return 0;
+    }
     if (argc >= 3 && std::string(argv[1]) == "hybrid-model")
     {
         const albireo_test::tiny_gguf model = albireo_test::tiny_gguf_writer().build_hybrid();
@@ -584,7 +721,13 @@ int main(int argc, char** argv)
     {
         const std::string folder = argc > 2 ? std::string(argv[2]) + "/" : std::string();
         int status = synthetic(folder);
-        if (status == 0) status = synthetic_hybrid(folder, argc > 3 ? argv[3] : "");
+        const std::string hybrid_golden = argc > 3 ? argv[3] : "";
+        if (status == 0) status = synthetic_hybrid(folder, hybrid_golden);
+        // The logits of the reference of the tiny Qwen4 lie beside those of the hybrid decoder.
+        const size_t slash = hybrid_golden.find_last_of("/\\");
+        const std::string qwen4_golden = hybrid_golden.empty() ? std::string()
+            : hybrid_golden.substr(0, slash == std::string::npos ? 0 : slash + 1) + "qwen4.golden";
+        if (status == 0) status = synthetic_qwen4(folder, qwen4_golden);
         if (status == 0) status = synthetic_moe(folder);
         if (status != 0) return status;
         if (failures)

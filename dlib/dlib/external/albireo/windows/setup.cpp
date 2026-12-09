@@ -24,10 +24,19 @@
                                             turned on, or stopped with it turned off, as the
                                             menu of the icon asks
         albireo-setup /lang <code>          language of the wizard: en, fr, de, it, es
+        albireo-setup /models-url <address> the complete installer whose file of models is
+                                            missing beside it downloads that file from address,
+                                            a copy on the local network for instance, in place
+                                            of the folder of the versions of the website; the
+                                            SHA-256 the installer gives checks it either way
 
     The programs travel inside this program as a ZIP payload (a resource); the copy left
     in the installation folder, the uninstaller, has no payload: it uninstalls, started
-    with /uninstall or without options, and does nothing else.
+    with /uninstall or without options, and does nothing else.  The complete installer
+    carries the models that come with Albireo, or lies beside the file that holds them
+    (common/builtin_models.h); when that file is missing, the installer downloads it before
+    anything else, in a window that shows the progress, the speed and the time left, whose
+    Stop ends the installer and keeps the part downloaded for its next start.
 
     Over an installation, the programs are replaced in their folder and everything else
     stays: the settings, the models, the certificates and their trust, the token of the
@@ -49,13 +58,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cwchar>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "../common/builtin_models.h"
 #include "../common/platform.h"
 #include "../common/version.h"
 #include "../host/certificates.h"
@@ -440,8 +452,7 @@ namespace albireo
             if (!prepare_folders(o, update, error)) return false;
             // The new files stay beside those they replace until the end of the copy.
             const setup::builtin_overlay overlay = setup::read_builtin_overlay(executable_path());
-            const uint64_t program = overlay.present() && !overlay.beside ? overlay.start
-                : file_size(executable_path());
+            const uint64_t program = overlay.program ? overlay.program : file_size(executable_path());
             const uint64_t needed = payload_size() + setup::builtin_bytes_to_copy(o.program_dir) + program
                 + (64ull << 20);
             const uint64_t available = free_disk_space(o.program_dir);
@@ -1345,6 +1356,390 @@ namespace albireo
             return !version.empty() && !dir.empty() && file_exists(join_path(dir, "albireo-service.exe"));
         }
 
+        /*
+            The window of the download of the file of the models that the complete installer refers to
+            when it is missing beside it (setup::download_builtin_models()): the progress, the speed and
+            the time left, in the language of the installer, and Stop, which ends the installer and
+            leaves the part downloaded for its next start.
+        */
+        const UINT WM_MODELS_DONE = WM_APP + 4;
+        const UINT_PTR TIMER_MODELS = 2;
+        // A download that does not answer its cancellation is left behind once this time is over.
+        const UINT_PTR TIMER_MODELS_STOP = 3;
+        const int IDC_MODELS_STOP = 3001;
+
+        struct models_window
+        {
+            HWND hwnd = nullptr;
+            HWND title = nullptr, text = nullptr, bar = nullptr, status = nullptr, note = nullptr, stop = nullptr;
+            std::map<HWND, ui::font_kind> fonts;
+            setup::builtin_overlay overlay;
+            std::string address;
+            std::string target;
+            // The address is the one of the website, not one that /models-url gives.
+            bool website = true;
+            std::shared_ptr<setup::models_download> job;
+            // The bytes done at the last instants, for the speed: GetTickCount64() and done.
+            std::deque<std::pair<ULONGLONG, uint64_t>> samples;
+            bool was_checking = false;
+            bool stopping = false;
+            bool succeeded = false;
+            std::string error;
+        } mw;
+
+        int models_px(int v) { return ui::px(mw.hwnd, v); }
+
+        HWND add_models_control(HWND h, ui::font_kind f)
+        {
+            mw.fonts[h] = f;
+            SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(ui::font(mw.hwnd, f)), TRUE);
+            return h;
+        }
+
+        // Places the controls for a client area width pixels wide; returns the height it needs.
+        int layout_models_window(int width)
+        {
+            const int m = models_px(24), cw = width - 2 * m;
+            int y = models_px(18);
+            ui::place(mw.title, m, y, cw, models_px(34));
+            y += models_px(42);
+            const int th = ui::text_height(mw.text, cw);
+            ui::place(mw.text, m, y, cw, th);
+            y += th + models_px(16);
+            ui::place(mw.bar, m, y, cw, models_px(18));
+            y += models_px(26);
+            ui::place(mw.status, m, y, cw, models_px(22));
+            y += models_px(32);
+            const int nh = ui::text_height(mw.note, cw);
+            ui::place(mw.note, m, y, cw, nh);
+            y += nh + models_px(16);
+            const int bw = ui::button_width(mw.stop, models_px(100));
+            ui::place(mw.stop, width - m - bw, y, bw, models_px(30));
+            return y + models_px(30) + models_px(16);
+        }
+
+        // Gives the window the height its controls need, centered on its work area when center is true.
+        void fit_models_window(bool center)
+        {
+            RECT rc;
+            GetClientRect(mw.hwnd, &rc);
+            const int need = layout_models_window(rc.right);
+            RECT outer = { 0, 0, rc.right, need };
+            const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(mw.hwnd, GWL_STYLE));
+            AdjustWindowRectEx(&outer, style, FALSE, WS_EX_CONTROLPARENT);
+            RECT now;
+            GetWindowRect(mw.hwnd, &now);
+            int x = now.left, y = now.top;
+            const int ww = outer.right - outer.left, wh = outer.bottom - outer.top;
+            if (center)
+            {
+                RECT work;
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+                x = work.left + (work.right - work.left - ww) / 2;
+                y = work.top + (work.bottom - work.top - wh) / 2;
+            }
+            SetWindowPos(mw.hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        // The time left for bytes at rate bytes per second, in the language of the installer.
+        std::wstring time_left(uint64_t bytes, double rate)
+        {
+            const double seconds = static_cast<double>(bytes) / rate;
+            if (seconds < 60) return tr("download_left_seconds");
+            const long long minutes = static_cast<long long>(std::ceil(seconds / 60));
+            if (minutes < 60) return tr("download_left_minutes", { { "m", std::to_string(minutes) } });
+            return tr("download_left_hours", { { "h", std::to_string(minutes / 60) },
+                { "m", std::to_string(minutes % 60) } });
+        }
+
+        // Follows the download: the bar, the bytes, the speed over the last ten seconds and the time left.
+        void update_models_window()
+        {
+            if (!mw.job || mw.stopping) return;
+            const uint64_t done = mw.job->done, total = mw.job->total;
+            const bool checking = mw.job->checking;
+            const ULONGLONG now = GetTickCount64();
+            // A new phase, or a file started again, measures its speed afresh.
+            if (checking != mw.was_checking || (!mw.samples.empty() && done < mw.samples.back().second))
+                mw.samples.clear();
+            mw.was_checking = checking;
+            mw.samples.emplace_back(now, done);
+            while (mw.samples.size() > 2 && now - mw.samples.front().first > 10000) mw.samples.pop_front();
+            SendMessageW(mw.bar, PBM_SETPOS, total ? static_cast<WPARAM>(1000.0 * static_cast<double>(done)
+                / static_cast<double>(total)) : 0, 0);
+            std::wstring line;
+            if (checking)
+            {
+                line = tr("download_checking", { { "d", ui::format_size(done) }, { "t", ui::format_size(total) } });
+            }
+            else if (total == 0 || done == 0)
+            {
+                // No byte yet: the server is being reached.
+                line = tr("download_starting");
+            }
+            else
+            {
+                const ULONGLONG span = now - mw.samples.front().first;
+                const uint64_t moved = done - mw.samples.front().second;
+                if (span >= 2000 && moved > 0)
+                {
+                    const double rate = static_cast<double>(moved) * 1000.0 / static_cast<double>(span);
+                    line = tr("download_progress", { { "d", ui::format_size(done) }, { "t", ui::format_size(total) },
+                        { "s", ui::format_size(static_cast<unsigned long long>(rate)) } });
+                    line += L" · " + time_left(total - done, rate);
+                }
+                else
+                {
+                    line = tr("download_progress_plain", { { "d", ui::format_size(done) },
+                        { "t", ui::format_size(total) } }) + L" · " + tr("download_left_estimating");
+                }
+            }
+            ui::set_text(mw.status, line);
+        }
+
+        void start_models_download()
+        {
+            mw.job = std::make_shared<setup::models_download>();
+            mw.samples.clear();
+            mw.was_checking = false;
+            const std::shared_ptr<setup::models_download> job = mw.job;
+            const setup::builtin_overlay o = mw.overlay;
+            const std::string address = mw.address, target = mw.target;
+            HWND w = mw.hwnd;
+            ui::set_text(mw.status, tr("download_starting"));
+            SendMessageW(mw.bar, PBM_SETPOS, 0, 0);
+            std::thread([job, o, address, target, w]() {
+                std::string* error = new std::string();
+                const bool ok = setup::download_builtin_models(o, address, target, *job, *error);
+                if (!PostMessageW(w, WM_MODELS_DONE, ok ? 1 : 0, reinterpret_cast<LPARAM>(error))) delete error;
+            }).detach();
+            SetTimer(w, TIMER_MODELS, 250, nullptr);
+        }
+
+        // Stop: the download ends, then the installer.
+        void stop_models_download()
+        {
+            if (mw.stopping) return;
+            mw.stopping = true;
+            mw.error = "stopped";
+            ui::enable(mw.stop, false);
+            ui::set_text(mw.status, tr("download_stopping"));
+            if (mw.job) mw.job->cancel();
+            SetTimer(mw.hwnd, TIMER_MODELS_STOP, 15000, nullptr);
+        }
+
+        LRESULT CALLBACK models_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+        {
+            switch (msg)
+            {
+            case WM_CREATE:
+            {
+                mw.hwnd = w;
+                SetWindowTextW(w, tr("setup_title").c_str());
+                mw.title = add_models_control(ui::label(w, tr("download_title")), ui::font_kind::title);
+                const std::string file = file_name(mw.target);
+                const std::vector<std::pair<std::string, std::string>> marks = { { "f", file },
+                    { "s", ui::format_size(mw.overlay.beside_size) }, { "a", mw.address } };
+                mw.text = add_models_control(ui::label(w, tr(mw.website ? "download_text" : "download_text_from",
+                    marks)), ui::font_kind::normal);
+                mw.bar = add_models_control(ui::progress(w, 0), ui::font_kind::normal);
+                mw.status = add_models_control(ui::label(w, L"", 0, SS_ENDELLIPSIS), ui::font_kind::normal);
+                mw.note = add_models_control(ui::label(w, tr("download_note")), ui::font_kind::note);
+                mw.stop = add_models_control(ui::button(w, tr("download_stop"), IDC_MODELS_STOP, BS_DEFPUSHBUTTON),
+                    ui::font_kind::normal);
+                fit_models_window(true);
+                start_models_download();
+                return 0;
+            }
+            case WM_SIZE:
+                layout_models_window(LOWORD(lp));
+                return 0;
+            case WM_DPICHANGED:
+            {
+                for (const auto& kv : mw.fonts)
+                    SendMessageW(kv.first, WM_SETFONT, reinterpret_cast<WPARAM>(ui::font(w, kv.second)), TRUE);
+                const RECT* r = reinterpret_cast<RECT*>(lp);
+                SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+                fit_models_window(false);
+                return 0;
+            }
+            case WM_ERASEBKGND:
+            {
+                RECT rc;
+                GetClientRect(w, &rc);
+                FillRect(reinterpret_cast<HDC>(wp), &rc, ui::background_brush());
+                return 1;
+            }
+            case WM_CTLCOLORSTATIC:
+            case WM_CTLCOLORBTN:
+            {
+                HDC dc = reinterpret_cast<HDC>(wp);
+                SetBkColor(dc, ui::color_background());
+                SetTextColor(dc, reinterpret_cast<HWND>(lp) == mw.title ? RGB(28, 36, 82) : ui::color_text());
+                return reinterpret_cast<LRESULT>(ui::background_brush());
+            }
+            case WM_COMMAND:
+                if (LOWORD(wp) == IDC_MODELS_STOP) stop_models_download();
+                return 0;
+            case WM_TIMER:
+                if (wp == TIMER_MODELS) update_models_window();
+                else if (wp == TIMER_MODELS_STOP) DestroyWindow(w);
+                return 0;
+            case WM_MODELS_DONE:
+            {
+                std::unique_ptr<std::string> error(reinterpret_cast<std::string*>(lp));
+                KillTimer(w, TIMER_MODELS);
+                if (wp & 1)
+                {
+                    mw.succeeded = true;
+                    DestroyWindow(w);
+                    return 0;
+                }
+                if (mw.stopping || (mw.job && mw.job->cancelled()))
+                {
+                    mw.error = "stopped";
+                    DestroyWindow(w);
+                    return 0;
+                }
+                mw.error = error ? *error : std::string();
+                setup::log("the download of the models fails: " + mw.error);
+                // A file the website no longer serves leaves no attempt to make.
+                const bool unpublished = mw.website && mw.job && mw.job->unpublished;
+                const std::wstring text = unpublished ? tr("download_unpublished",
+                    { { "f", builtin_overlay_published_name(ALBIREO_VERSION) }, { "w", ALBIREO_WEBSITE_URL } })
+                    : tr("download_failed", { { "e", mw.error } });
+                if (ui::message(w, text, unpublished ? MB_OK | MB_ICONWARNING : MB_RETRYCANCEL | MB_ICONWARNING)
+                    == IDRETRY)
+                    start_models_download();
+                else
+                    DestroyWindow(w);
+                return 0;
+            }
+            case WM_CLOSE:
+                stop_models_download();
+                return 0;
+            case WM_DESTROY:
+                KillTimer(w, TIMER_MODELS);
+                KillTimer(w, TIMER_MODELS_STOP);
+                PostQuitMessage(0);
+                return 0;
+            default:
+                return DefWindowProcW(w, msg, wp, lp);
+            }
+        }
+
+        // The download in its window; true once the file of the models is in place.
+        bool run_models_window(HINSTANCE instance, const setup::builtin_overlay& o, const std::string& address,
+            const std::string& target, bool website, std::string& error)
+        {
+            mw.overlay = o;
+            mw.address = address;
+            mw.target = target;
+            mw.website = website;
+            WNDCLASSEXW wc = { sizeof(wc) };
+            wc.lpfnWndProc = models_proc;
+            wc.hInstance = instance;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
+            wc.lpszClassName = L"AlbireoSetupModels";
+            RegisterClassExW(&wc);
+            const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            const int dpi = static_cast<int>(ui::dpi_of(nullptr));
+            RECT r = { 0, 0, MulDiv(560, dpi, 96), MulDiv(260, dpi, 96) };
+            AdjustWindowRectEx(&r, style, FALSE, WS_EX_CONTROLPARENT);
+            HWND w = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"Albireo", style, CW_USEDEFAULT,
+                CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
+            if (!w)
+            {
+                error = "the window of the download cannot open";
+                return false;
+            }
+            ShowWindow(w, SW_SHOWNORMAL);
+            SetForegroundWindow(w);
+            MSG msg;
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+            {
+                if (IsWindow(w) && IsDialogMessageW(w, &msg)) continue;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            error = mw.error;
+            return mw.succeeded;
+        }
+
+        // The download without a window, for /silent: the log follows it by tenths.
+        bool download_models_silently(const setup::builtin_overlay& o, const std::string& address,
+            const std::string& target, std::string& error)
+        {
+            setup::models_download job;
+            std::atomic<bool> finished{false};
+            bool ok = false;
+            std::string failure;
+            std::thread worker([&]() {
+                ok = setup::download_builtin_models(o, address, target, job, failure);
+                finished = true;
+            });
+            int tenths = 0;
+            while (!finished)
+            {
+                Sleep(500);
+                const uint64_t done = job.done, total = job.total;
+                const int now = total && !job.checking ? static_cast<int>(10 * done / total) : 0;
+                if (now > tenths)
+                {
+                    tenths = now;
+                    setup::log("download of the models: " + std::to_string(10 * now) + " %");
+                }
+            }
+            worker.join();
+            error = failure;
+            return ok;
+        }
+
+        /*
+            The complete installer whose file of models is missing beside it downloads that file
+            before anything else, beside itself under its own name with the extension .models,
+            unless the models it brings are all in the folder of the programs in place.  /models-url
+            gives another address than the folder of the versions of the website, a copy on the
+            local network for instance: the SHA-256 the installer refers to checks the file wherever
+            it comes from.  Returns false when the file is not in place: stopped, or failed.
+        */
+        bool fetch_missing_models(HINSTANCE instance, bool silent, const std::wstring& from)
+        {
+            const setup::builtin_overlay o = setup::read_builtin_overlay(executable_path());
+            if (!o.missing()) return true;
+            std::string version, installed;
+            // A newer version in place stays as it is, and models in place need no download.
+            if (installed_in_place(version, installed)
+                && (compare_versions(version, ALBIREO_VERSION) > 0 || setup::builtin_bytes_to_copy(installed) == 0))
+                return true;
+            const bool website = from.empty();
+            const std::string address = website ? setup::builtin_models_address() : narrow(from);
+            const std::string target = setup::builtin_overlay_beside(executable_path());
+            setup::log("the file of the models is not beside the installer: download of " + address + " into "
+                + target);
+            std::string error;
+            const bool ok = silent ? download_models_silently(o, address, target, error)
+                : run_models_window(instance, o, address, target, website, error);
+            if (!ok)
+            {
+                // The window logs each failure; the installer ends after the last one.
+                setup::log(error == "stopped" ? std::string("the download of the models is stopped")
+                    : silent ? "the download of the models fails: " + error
+                    : std::string("the installer ends without the file of the models"));
+                return false;
+            }
+            if (setup::read_builtin_overlay(executable_path()).missing())
+            {
+                setup::log("the file downloaded is not read as the models of the installer: " + target);
+                if (!silent)
+                    ui::message(nullptr, tr("download_failed_read", { { "f", target } }), MB_OK | MB_ICONWARNING);
+                return false;
+            }
+            setup::log("the file of the models is in place: " + target);
+            return true;
+        }
+
         int run_wizard(HINSTANCE instance, bool uninstall)
         {
             // The uninstaller removes the installation the registry names, and nothing else.
@@ -1600,6 +1995,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (!silent) ui::message(nullptr, tr("no_payload"), MB_OK | MB_ICONINFORMATION);
         return 1;
     }
+
+    // The complete installer whose file of models is missing beside it downloads that file first.
+    if (!fetch_missing_models(instance, silent, arg_after(args, L"/models-url"))) return 1;
 
     if (silent)
     {

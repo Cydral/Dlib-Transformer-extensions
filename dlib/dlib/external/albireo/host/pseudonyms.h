@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -96,7 +97,8 @@ namespace albireo
         static std::string pseudalis_data_dir();
 
         /*!
-            Reserved for the tests (tests/test_host.cpp).  No setting and no route reaches it.
+            Reserved for the tests (tests/test_host.cpp, tests/test_relay_answers.cpp).  No
+            setting and no route reaches it.
             ensures
                 - Sends the requests to origin ("http://127.0.0.1:port"), where a test server
                   answers as Pseudalis; an empty origin gives them back to Pseudalis.
@@ -205,6 +207,17 @@ namespace albireo
         int64_t time_for_tests_ = 0;
     };
 
+    /*!
+        ensures
+            - Adds to tags each text of text in the form of a tag of Pseudalis:
+              [[TYPE:body#CHECK]], TYPE holding 2 to 24 capitals, digits or '_' from a
+              capital, the body 1 to 512 bytes without bracket nor end of line, CHECK 1 to 8
+              letters or digits, or [[TYPE:body]] when TYPE is a type of Pseudalis (PERSON,
+              ORG, LOCATION, ADDRESS, EMAIL, PHONE, IBAN, CARD, NIR, SIRET, ID, IPV4, IPV6, MAC,
+              URL, DATE, PLATE, GEO, TITLE, GENDER, NATIONALITY or SECRET).
+    !*/
+    void add_tag_forms(const std::string& text, std::set<std::string>& tags);
+
     class stream_restorer
     {
         /*!
@@ -221,15 +234,35 @@ namespace albireo
                 value only: an answer that names a person by the surname alone gets the surname
                 back.  A whole substitute keeps its value when it is also a word of another
                 one.  The text of a tag (its body, between ':' and '#') is found as the tag is.
+
+                With the tags of the request, only those come back as tags or as their values:
+                a text of the answer in the form of a tag (add_tag_forms()) that the request did
+                not carry was written by the external engine, which changed a tag of the
+                request or made one up.  The body of that text takes its place and is read as
+                any text of the answer, the body of a tag of the request giving its value.
         !*/
     public:
-        explicit stream_restorer(const std::map<std::string, std::string>& values);
+        /*!
+            ensures
+                - values holds the tags or the substitutes of the request, each with its value.
+                - keep leaves them as they are in the answer, a check of what left the computer:
+                  no value comes back.
+                - tags, when given, holds the texts in the form of a tag that the request
+                  carried: they stay as they are, unless values gives them a value, and the other
+                  texts of that form give their body.  Without tags, the texts of that form are
+                  read as any text.
+        !*/
+        explicit stream_restorer(const std::map<std::string, std::string>& values, bool keep = false,
+            const std::set<std::string>* tags = nullptr);
         ~stream_restorer();
         stream_restorer(const stream_restorer&) = delete;
         stream_restorer& operator=(const stream_restorer&) = delete;
 
         std::string feed(const std::string& chunk);
         std::string finish();
+
+        // The texts in the form of a tag that the request did not carry, given as their body so far.
+        size_t unwrapped() const { return unwrapped_; }
 
     private:
         std::string run(bool end);
@@ -242,6 +275,8 @@ namespace albireo
         std::vector<bool> ambiguous_, whole_;
         std::string pending_;
         std::string tail_;                          // the last bytes of the source given back
+        bool tags_ = false;                         // the texts in the form of a tag give their body
+        size_t unwrapped_ = 0;
     };
 
 }

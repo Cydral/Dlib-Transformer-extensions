@@ -135,6 +135,158 @@ namespace albireo
             c.qk_norm = true;
             c.tied_embeddings = false;
         }
+
+        /*
+            The fields of Qwen4 (model_config::hc_streams), after the dimensions every
+            architecture declares.  The engine computes the layout of Qwen4-35B-A3B: hyper-
+            connections, gated delta nets, attentions with an indexer, per-layer embeddings of
+            the n-grams, experts routed by a softmax beside a shared expert.
+        */
+        void read_qwen4_config(const model_file& f, model_config& c)
+        {
+            const dlib::gguf_reader& g = f.reader();
+            const std::string a = c.arch;
+            auto refuse = [&](const std::string& what) {
+                throw std::runtime_error("this " + a + " model " + what + ", which this engine does not compute");
+            };
+            // An array of integers of the metadata, of count values when count is positive.
+            auto integers = [&](const std::string& key, size_t count) -> const std::vector<int64_t>& {
+                const std::string k = a + "." + key;
+                if (!g.has(k) || !g.at(k).is_array() || (count > 0 && g.at(k).arr_int.size() != count))
+                    throw std::runtime_error("the model metadata lacks or holds an invalid " + k);
+                return g.at(k).arr_int;
+            };
+
+            c.hc_streams = bounded_int(g, a + ".hyper_connection.count", 0, 1, 64);
+            c.hc_rank = bounded_int(g, a + ".hyper_connection.low_rank", 0, 1, max_width);
+            if (c.hc_streams * c.d_model > max_width)
+                throw std::runtime_error("the model metadata gives its residual stream more values than this engine "
+                    "keeps for a token");
+
+            // The mixers of the layers.
+            const size_t layers = static_cast<size_t>(c.n_layers);
+            const std::vector<int64_t>& recurrent = integers("attention.recurrent_layers", layers);
+            const std::vector<int64_t>& ratios = integers("attention.compress_ratios", layers);
+            c.layer_types.clear();
+            for (long i = 0; i < c.n_layers; ++i)
+            {
+                const bool gdn = recurrent[static_cast<size_t>(i)] != 0;
+                c.layer_types += gdn ? 'G' : 'A';
+                const int64_t r = ratios[static_cast<size_t>(i)];
+                if (gdn ? r != 0 : r < 1 || r > 1024 || (c.index_group != 0 && r != c.index_group))
+                    refuse("compresses the keys of its indexers in groups of several sizes");
+                if (!gdn) c.index_group = static_cast<long>(r);
+            }
+            if (c.layer_types.find('A') == std::string::npos) refuse("holds no attention layer");
+
+            // The gated delta nets.
+            c.gdn_conv = bounded_int(g, a + ".ssm.conv_kernel", 0, 2, 64);
+            c.gdn_head_dim = bounded_int(g, a + ".ssm.state_size", 0, 1, max_head_dim);
+            c.gdn_key_heads = bounded_int(g, a + ".ssm.group_count", 0, 1, max_heads);
+            c.gdn_value_heads = bounded_int(g, a + ".ssm.time_step_rank", 0, 1, max_heads);
+            const long inner = bounded_int(g, a + ".ssm.inner_size", 0, 1, max_ssm_inner);
+            if (c.gdn_value_heads % c.gdn_key_heads != 0)
+                throw std::runtime_error("the model metadata gives its gated delta nets value heads that its key heads "
+                    "do not divide");
+            if (inner != c.gdn_value_heads * c.gdn_head_dim) refuse("gives its keys and values heads of two widths");
+            /*
+                What a sequence keeps for a layer (cpu_runtime::recurrent_state), counted on 64 bits:
+                the inputs of its convolution and the states of its value heads.
+            */
+            const int64_t channels = 2 * static_cast<int64_t>(c.gdn_key_dim()) + c.gdn_value_dim();
+            const int64_t layer_state = (c.gdn_conv - 1) * channels
+                + static_cast<int64_t>(c.gdn_value_heads) * c.gdn_head_dim * c.gdn_head_dim;
+            if (layer_state > max_layer_state || layer_state * c.n_layers > max_sequence_state)
+                throw std::runtime_error("the model metadata gives its layers states beyond what this engine keeps "
+                    "for a sequence");
+
+            // The attentions and their indexers.
+            c.index_heads = bounded_int(g, a + ".attention.indexer.head_count", 0, 1, max_heads);
+            c.index_dim = bounded_int(g, a + ".attention.indexer.key_length", 0, 2, max_head_dim);
+            c.index_budget = bounded_int(g, a + ".attention.indexer.top_k", 0, 1, max_context);
+            if (c.index_budget % c.index_group != 0)
+                throw std::runtime_error("the model metadata gives its indexers a budget its groups do not divide");
+            c.qk_norm = true;
+            c.rope = rope_style::neox;
+            c.rope_dims = bounded_int(g, a + ".rope.dimension_count", c.head_dim, 2, c.head_dim);
+            if (c.rope_dims % 2 != 0 || c.rope_dims > c.index_dim)
+                throw std::runtime_error("unsupported rotary dimension count");
+            c.rope_base = finite_double(g, a + ".rope.freq_base", 10000.0);
+            if (c.rope_base <= 0) throw std::runtime_error("the model metadata holds an invalid rotary base");
+            if (g.has(a + ".rope.scaling.type") || g.has(a + ".rope.scaling.factor"))
+                refuse("scales its rotary positions");
+            /*
+                The sections of the multimodal rotary positions, checked: a token of text has the same
+                value in its three components, which gives the rotation of one position per token, and
+                the engine reads no image with this architecture, so that the runtime rotates by the
+                slots of the tokens (model_config::rope_sections stays empty).
+            */
+            const std::string sections = a + ".rope.dimension_sections";
+            if (g.has(sections))
+            {
+                const std::vector<int64_t>& s = g.at(sections).arr_int;
+                if (!g.at(sections).is_array() || s.size() < 3 || s.size() > 4)
+                    throw std::runtime_error("the model metadata holds an invalid " + sections);
+                int64_t sum = 0;
+                for (size_t k = 0; k < 3; ++k)
+                {
+                    if (s[k] < 0 || s[k] > c.rope_dims / 2)
+                        throw std::runtime_error("the model metadata holds an invalid " + sections);
+                    sum += s[k];
+                }
+                if (sum != c.rope_dims / 2 || (s.size() == 4 && s[3] != 0))
+                    throw std::runtime_error("the sections of the multimodal rotary positions do not cover the rotary "
+                        "pairs of a head");
+            }
+
+            // The per-layer embeddings of the n-grams.
+            const std::string ple = a + ".ple.layers";
+            if (g.has(ple) && g.at(ple).is_array() && !g.at(ple).arr_int.empty())
+            {
+                const std::vector<int64_t>& l = g.at(ple).arr_int;
+                if (l.size() != 1) refuse("adds per-layer embeddings to several layers");
+                if (l[0] < 0 || l[0] >= c.n_layers)
+                    throw std::runtime_error("the model metadata holds an invalid " + ple);
+                c.ple_layer = static_cast<long>(l[0]);
+                c.ple_ngram = bounded_int(g, a + ".ple.ngram_size", 0, 2, 8);
+                c.ple_heads_per_ngram = bounded_int(g, a + ".ple.heads_per_ngram", 0, 1, max_heads);
+                c.ple_conv = bounded_int(g, a + ".ple.conv_kernel", 0, 1, 64);
+                c.ple_dim = bounded_int(g, a + ".embedding_length_per_layer_input", 0, 1, max_head_dim);
+                c.ple_eos = bounded_int(g, a + ".ple.eos_token_id", 0, 0, c.vocab - 1);
+                c.ple_image_token = bounded_int(g, a + ".ple.image_token_id", -1, -1, c.vocab - 1);
+                const size_t heads = static_cast<size_t>(c.ple_heads());
+                for (int64_t v : integers("ple.layer_multipliers", static_cast<size_t>(c.ple_ngram)))
+                    c.ple_multipliers.push_back(static_cast<uint64_t>(v));
+                for (int64_t v : integers("ple.head_offsets", heads))
+                    c.ple_head_offsets.push_back(static_cast<uint64_t>(v));
+                for (int64_t v : integers("ple.head_vocab_sizes", heads))
+                    c.ple_head_sizes.push_back(static_cast<uint64_t>(v));
+                /*
+                    A multiplier times a token stays below 2^63, as the reference draws them: the
+                    hash of an n-gram then never wraps.
+                */
+                for (uint64_t m : c.ple_multipliers)
+                    if (m == 0 || m > (uint64_t(1) << 63) / static_cast<uint64_t>(c.vocab))
+                        throw std::runtime_error("the model metadata holds an invalid ple.layer_multipliers");
+                for (size_t h = 0; h < heads; ++h)
+                    if (c.ple_head_sizes[h] == 0 || c.ple_head_offsets[h] > (uint64_t(1) << 40)
+                        || c.ple_head_sizes[h] > (uint64_t(1) << 40))
+                        throw std::runtime_error("the model metadata holds invalid sizes of its n-gram heads");
+                const int64_t ple_state = static_cast<int64_t>(c.ple_conv - 1) * c.ple_ngram * c.hc_streams * c.d_model;
+                if (ple_state > max_layer_state) throw std::runtime_error("the model metadata gives its per-layer "
+                    "embeddings states beyond what this engine keeps for a sequence");
+            }
+
+            // The experts.
+            c.n_experts = bounded_int(g, a + ".expert_count", 0, 1, max_experts);
+            c.n_experts_used = bounded_int(g, a + ".expert_used_count", 0, 1, c.n_experts);
+            c.d_ffn_expert = bounded_int(g, a + ".expert_feed_forward_length", 0, 1, max_ffn);
+            c.d_ffn_shared = bounded_int(g, a + ".expert_shared_feed_forward_length", 0, 1, max_ffn);
+            c.expert_weights_norm = g.get_int(a + ".expert_weights_norm", 1) != 0;
+            if (bounded_int(g, a + ".expert_gating_func", 1, 0, 16) != 1)
+                refuse("routes its experts without a softmax");
+            c.tied_embeddings = !f.has("output.weight");
+        }
     }
 
     model_config read_model_config(const model_file& f)
@@ -150,14 +302,15 @@ namespace albireo
         const bool moe_arch = a == "mixtral" || a == "granitemoe" || a == "qwen3moe" || a == "qwen3vlmoe";
         const bool phi = a == "phi3";
         const bool hybrid = a == "olala";
-        if (!llama_like && !qwen_like && !moe_arch && !phi && !hybrid)
+        const bool qwen4 = a == "qwen4exp";
+        if (!llama_like && !qwen_like && !moe_arch && !phi && !hybrid && !qwen4)
             throw std::runtime_error("the architecture '" + a + "' is not supported by this engine");
 
         if (!g.has(a + ".block_count") || !g.has(a + ".attention.head_count") || !g.has(a + ".embedding_length"))
             throw std::runtime_error("the model metadata is incomplete (missing dimensions)");
         c.n_layers = bounded_int(g, a + ".block_count", 0, 1, max_layers);
         // Every layer holds tensors of its own.
-        if (static_cast<size_t>(c.n_layers) > g.tensors().size())
+        if (static_cast<size_t>(c.n_layers) > f.tensors().size())
             throw std::runtime_error("the model declares more layers than it holds tensors");
         c.n_heads = bounded_int(g, a + ".attention.head_count", 0, 1, max_heads);
         c.n_kv_heads = bounded_int(g, a + ".attention.head_count_kv", c.n_heads, 1, c.n_heads);
@@ -186,9 +339,10 @@ namespace albireo
         if (c.head_dim <= 0 || c.head_dim % 2 != 0 || c.head_dim_v != c.head_dim)
             throw std::runtime_error("unsupported head geometry");
         if (c.rms_eps < 0) throw std::runtime_error("the model metadata holds a negative normalization epsilon");
-        if (hybrid)
+        if (hybrid || qwen4)
         {
-            read_hybrid_config(f, c);
+            if (hybrid) read_hybrid_config(f, c);
+            else read_qwen4_config(f, c);
             c.chat_template = g.get_str("tokenizer.chat_template", "");
             c.tokenizer_pre = g.get_str("tokenizer.ggml.pre", "");
             return c;
@@ -394,6 +548,19 @@ namespace albireo
     std::string describe(const model_config& c)
     {
         std::ostringstream o;
+        if (c.qwen4())
+        {
+            o << c.name << " (" << c.arch << ", " << c.n_layers << " layers " << c.layer_types << ", width "
+              << c.d_model << " in " << c.hc_streams << " hyper-connections, gated delta nets of " << c.gdn_key_heads
+              << "/" << c.gdn_value_heads << " heads of " << c.gdn_head_dim << ", attention heads " << c.n_heads << "/"
+              << c.n_kv_heads << " of " << c.head_dim << " with rope on " << c.rope_dims << " dimensions base "
+              << c.rope_base << " and an indexer of " << c.index_heads << " heads over groups of " << c.index_group
+              << " beyond " << c.index_budget << " positions, " << c.n_experts << " experts top-" << c.n_experts_used
+              << " of " << c.d_ffn_expert << " beside a shared expert of " << c.d_ffn_shared;
+            if (c.ple_layer >= 0) o << ", n-gram embeddings in layer " << c.ple_layer;
+            o << ", vocabulary " << c.vocab << ", context " << c.ctx_train << ")";
+            return o.str();
+        }
         if (c.hybrid())
         {
             o << c.name << " (" << c.arch << ", " << c.n_layers << " layers " << c.layer_types << ", width "

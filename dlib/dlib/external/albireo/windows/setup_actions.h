@@ -3,8 +3,10 @@
 #ifndef ALBIREO_WINDOWS_SETUP_ACTIONS_H_
 #define ALBIREO_WINDOWS_SETUP_ACTIONS_H_
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -336,22 +338,91 @@ namespace setup
     */
     struct builtin_overlay
     {
-        std::string file;       // the installer, or the file of its models beside it
+        std::string file;       // the installer, or the file of its models beside it; empty when that file is missing
         bool beside = false;    // the models lie in a file of their own beside the installer
         uint64_t start = 0;     // position of the overlay in file: in the installer, the size of its program
         uint64_t total = 0;     // bytes of the files of the models
         json manifest;
+        // The bytes of the program of the installer, before the models or the reference that follow it.
+        uint64_t program = 0;
+        // The file of the models beside the installer as the reference of the installer gives it.
+        uint64_t beside_size = 0;
+        std::string beside_sha256;
         bool present() const { return manifest["models"].size() > 0; }
+        // The installer refers to a file of models beside it that is not there, or not the one it describes.
+        bool missing() const { return present() && file.empty(); }
     };
     /*!
         ensures
-            - Returns the models the installer carries, else those of the file beside it
-              (builtin_overlay_beside()) when its manifest names the version of this program,
-              else none.
+            - Returns the models the installer carries.
+            - For an installer followed by its reference to the file of its models
+              (common/builtin_models.h), returns those of that file beside it, under the name of
+              the installer with the extension .models (builtin_overlay_beside()) or under the name
+              of the website (builtin_overlay_published_name()), when its size and the text of its
+              manifest are those of the reference; otherwise the models the reference describes,
+              without a file (missing()).
+            - Returns none for the installer without models.
     !*/
     builtin_overlay read_builtin_overlay(const std::string& installer);
     // The file of the models beside an installer: its name with the extension .models.
     std::string builtin_overlay_beside(const std::string& installer);
+
+    // The address of the file of the models of this version in the folder of the versions of the website.
+    std::string builtin_models_address();
+
+    class models_download
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The progress of download_builtin_models(), which a window reads from its own
+                thread, and its cancellation.
+        !*/
+    public:
+        // The bytes checked or received so far, and their total.
+        std::atomic<uint64_t> done{0};
+        std::atomic<uint64_t> total{0};
+        // True while the part downloaded earlier is read again into the hash of the file.
+        std::atomic<bool> checking{false};
+        // Set when the website does not serve the file: an address that answers 404 or 410.
+        std::atomic<bool> unpublished{false};
+
+        // Ends the download at once, from any thread: the request in progress is closed, the part
+        // downloaded stays for the next download.
+        void cancel();
+        bool cancelled() const { return cancelled_; }
+
+        // For download_builtin_models(): holds the request in progress, which cancel() closes; false
+        // once cancelled.  release() closes the request held.
+        bool hold(void* request);
+        void release();
+
+    private:
+        std::mutex m_;
+        std::atomic<bool> cancelled_{false};
+        void* request_ = nullptr;
+    };
+
+    /*!
+        requires
+            - o.missing(): o describes the file of the models with beside_size and beside_sha256.
+        ensures
+            - Downloads that file from address, http or https, into target, through
+              target.partial in the same folder: the folder is reached through no link and the
+              file opened in it, as link_free_output does, since the installer runs with the
+              rights of the administrators in a folder its user changes.
+            - A partial file left by an earlier download is read again into the hash of the
+              file, then completed from where it stops, with a request of the bytes that follow
+              (Range); a server that answers the whole file starts it again.
+            - The request goes through the proxy of the user, its automatic configuration
+              included, and is bounded in time; a transfer that breaks starts again from where
+              it stopped, up to five times without progress.
+            - The file takes the name target once its size and its SHA-256 are those of o; a file
+              whose hash differs is emptied, for a download from its start.
+            - state receives the progress, and its cancellation stops the download.  Returns false
+              with the reason in error otherwise ("stopped" once cancelled).
+    !*/
+    bool download_builtin_models(const builtin_overlay& o, const std::string& address, const std::string& target,
+        models_download& state, std::string& error);
 
     /*
         Writes the models that come with this installer into the set, for the "models"

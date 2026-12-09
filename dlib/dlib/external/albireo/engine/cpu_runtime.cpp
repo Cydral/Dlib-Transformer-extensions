@@ -66,6 +66,11 @@ namespace albireo
         layers_.resize(static_cast<size_t>(cfg_.n_layers));
         for (long i = 0; i < cfg_.n_layers; ++i)
         {
+            if (cfg_.qwen4())
+            {
+                load_qwen4_layer(f, i);
+                continue;
+            }
             if (cfg_.hybrid())
             {
                 load_hybrid_layer(f, i);
@@ -145,7 +150,12 @@ namespace albireo
             w.sum.resize(rows);
             w.scratch.resize(static_cast<size_t>(qk_attention_scratch(hd)));
         }
-        if (cfg_.hybrid())
+        if (cfg_.qwen4())
+        {
+            gdn_work_.resize(static_cast<size_t>(pool_.size()));
+            for (auto& w : gdn_work_) w.resize(2 * static_cast<size_t>(cfg_.gdn_head_dim));
+        }
+        else if (cfg_.hybrid())
         {
             const size_t R = static_cast<size_t>(cfg_.ssm_rank), N = static_cast<size_t>(cfg_.ssm_state);
             const size_t P = static_cast<size_t>(cfg_.ssm_head_dim);
@@ -284,6 +294,8 @@ namespace albireo
         device_few_ = true;
         device_many_ = true;
         if (!offload_) return;
+        // The layers of Qwen4 stay on the processor, which hands its products to the offload.
+        if (cfg_.qwen4()) return;
         if (cfg_.hybrid())
         {
             hybrid_model h;
@@ -443,6 +455,7 @@ namespace albireo
         // The states of a hybrid decoder first, which may lack memory: no slot is then taken.
         recurrent_sequence states;
         if (cfg_.hybrid()) states.live.values.assign(state_floats_, 0.0f);
+        if (cfg_.qwen4()) states.groups.resize(static_cast<size_t>(cfg_.attention_layers()));
         if (!free_sequences_.empty())
         {
             const int s = free_sequences_.back();
@@ -497,6 +510,10 @@ namespace albireo
             else if (kept != &r.live) r.live.values = kept->values;
             r.live.length = std::max<long>(0, length);
             while (!r.saved.empty() && r.saved.back().length > length) r.saved.pop_back();
+            // The compressed keys of the groups the sequence keeps.
+            for (std::vector<float>& g : r.groups)
+                g.resize(static_cast<size_t>(std::max<long>(0, length) / std::max<long>(1, cfg_.index_group)
+                    * cfg_.index_dim));
             r.reading = -1;
             r.own = false;
             // The host holds the states again: those of the device, further in the sequence, go.
@@ -535,6 +552,12 @@ namespace albireo
             copy.live.length = std::max<long>(0, length);
             // The copy may go back to the prefix it shares.
             if (length > 0) copy.saved.push_back(copy.live);
+            // The compressed keys of the groups of the prefix.
+            const std::vector<std::vector<float>>& groups = recurrent_[static_cast<size_t>(src)].groups;
+            const size_t kept = static_cast<size_t>(std::max<long>(0, length) / std::max<long>(1, cfg_.index_group)
+                * cfg_.index_dim);
+            for (const std::vector<float>& g : groups)
+                copy.groups.emplace_back(g.begin(), g.begin() + static_cast<std::ptrdiff_t>(std::min(kept, g.size())));
             if (!d.share_prefix(pool_of(dst), s, length)) return false;
             recurrent_[static_cast<size_t>(dst)] = std::move(copy);
             if (hybrid_pass_) hybrid_pass_->forget(dst);
@@ -1735,6 +1758,11 @@ namespace albireo
 
     void cpu_runtime::forward(const forward_batch& batch, std::vector<float>& logits)
     {
+        if (cfg_.qwen4())
+        {
+            run_qwen4(batch, logits);
+            return;
+        }
         if (cfg_.hybrid())
         {
             if (hybrid_pass_ && !batch.tokens.empty())

@@ -178,6 +178,59 @@ namespace albireo
     bool read_file_link_free(const std::string& path, const std::string& folder, std::string& data,
         uint64_t max_bytes);
 
+#if defined(_WIN32)
+    class link_free_output
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                A file that a program with the rights of the administrators writes in a folder
+                its user can change, a folder of downloads for instance.  The folder is opened
+                from the root of its drive through no link, as link_free_file opens the folders
+                on its way, and the file within that open folder: a link in place of the file, or
+                a file with more than one name (a hard link), fails the opening, so that the
+                writing reaches no other file.  Other programs may read the file while it is
+                open, never write it.
+        !*/
+    public:
+        link_free_output() {}
+        ~link_free_output() { close(); }
+        link_free_output(const link_free_output&) = delete;
+        link_free_output& operator=(const link_free_output&) = delete;
+
+        /*!
+            ensures
+                - Opens the file name of the folder dir, a path on a drive letter, for reading and
+                  writing, created empty when it is missing.
+                - Returns false otherwise, with why: "link" (a link on the way, a link or a hard
+                  link in place of the file), "missing" (no folder dir), "invalid" (a name with a
+                  separator, a path out of a drive letter) or the status of the system.
+        !*/
+        bool open(const std::string& dir, const std::string& name, std::string& why);
+        bool is_open() const { return file_ != nullptr; }
+        // The size of the file, -1 when it cannot be read.
+        long long size() const;
+        // Cuts the file at size bytes and places the position there.
+        bool truncate(uint64_t size);
+        bool seek(uint64_t offset);
+        // Reads up to n bytes; returns the bytes read, 0 at the end of the file, -1 on an error.
+        long long read(char* data, size_t n);
+        bool write(const char* data, size_t n);
+        // Writes what the system keeps in its cache for the file to the drive.
+        bool flush();
+        /*!
+            ensures
+                - Gives the file the name name in its folder, replacing an entry of that name; the
+                  file stays open.  Returns false with the status of the system in why otherwise.
+        !*/
+        bool rename(const std::string& name, std::string& why);
+        void close();
+
+    private:
+        void* dir_ = nullptr;
+        void* file_ = nullptr;
+    };
+#endif
+
     // Whether the folder path, under folder, is reached through no link, as link_free_file opens a file.
     bool link_free_folder(const std::string& path, const std::string& folder);
 
@@ -197,13 +250,18 @@ namespace albireo
             - Deletes path, a file or a folder with everything it holds, reached from folder through no
               link, as link_free_folder() reaches a folder.  path first moves into aside, under its name
               followed by ".removed-" and a random suffix, which Windows refuses while a program holds an
-              entry of path open: path then stays as it was (busy).  Its entries are then deleted through
-              handles opened within their folders: a symbolic link, a junction or a mount point goes alone,
-              what it leads to staying, and a link swapped in meanwhile is never followed.
+              entry of path open: path then stays as it was (busy).  The move names its target relative
+              to the open folder aside, through NtSetInformationFile() on Windows.  The entries are then
+              deleted through handles opened within their folders, with the POSIX semantics of Windows
+              where it offers them: a symbolic link, a junction or a mount point goes alone, what it leads
+              to staying, and a link swapped in meanwhile is never followed.
             - What cannot be deleted stays in aside under the name it moved to (failed); nothing waits for
               a restart of the system.
+            - detail, when given, receives the first reason of a failure or of a refusal: the entry, and
+              the status or the error of the system.
     !*/
-    tree_removal remove_tree_link_free(const std::string& path, const std::string& folder, const std::string& aside);
+    tree_removal remove_tree_link_free(const std::string& path, const std::string& folder, const std::string& aside,
+        std::string* detail = nullptr);
 
     // The identity of the file p itself, a link not followed, as link_free_file::identity() gives it, or
     // an empty string for a link, a folder or a missing entry.

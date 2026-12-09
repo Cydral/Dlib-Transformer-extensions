@@ -1616,7 +1616,7 @@ namespace albireo
         m->stops.erase(std::unique(m->stops.begin(), m->stops.end()), m->stops.end());
 
         // Size of the weights and the format the file is known by.
-        for (const auto& t : m->file->reader().tensors()) m->parameters += t.n_elements();
+        for (const auto& t : m->file->tensors()) m->parameters += t.elements();
         m->bytes = m->file->size();
         m->quantization = dlib::gguf_quantization_name(m->file->reader());
 

@@ -3167,12 +3167,16 @@ function renderProject(p) {
     fileInput.value = '';
     return addFiles(files);
   });
-  // Each document with its format, the estimate of its tokens and the state of its indexing on one line.
+  /*
+      Each document with its format, the estimate of its tokens and the state of its indexing on one line, its name
+      showing the text read from it.
+  */
   const fileList = h('div', { class: 'list' });
+  const readMode = (p.files || []).length ? knowledgeMode(p, roleCapabilities('general')) : '';
   for (const f of p.files || []) {
     const tokens = estimateTokens(f.text);
     const indexState = h('span', { class: 'faint index-state', 'data-index-doc': f.id, 'data-index-owner': p.id });
-    fileList.append(h('div', { class: 'row' }, formatBadge(f), h('span', { class: 'label' }, f.name),
+    fileList.append(h('div', { class: 'row' }, formatBadge(f), documentName(f, readMode, 'label'),
       h('span', { class: 'faint' }, f.format + ' · ' + tn('tokensEstimate', tokens, { n: formatNumber(tokens) }),
         indexState),
       iconButton('trash', t('delete'), async () => {
@@ -3331,7 +3335,10 @@ async function readFiles(files, role, room, most) {
     }
     try {
       const r = await extractText(f);
-      out.push({ id: store.uid(), name: f.name, size: f.size, format: r.format, text: r.text, added: Date.now() });
+      const doc = { id: store.uid(), name: f.name, size: f.size, format: r.format, text: r.text, added: Date.now() };
+      // The pages of a PDF, and those without readable text, which the view of its text gives.
+      if (r.pages) Object.assign(doc, { pages: r.pages, unreadablePages: r.unreadablePages || 0 });
+      out.push(doc);
       if (r.unreadablePages) {
         toast(tn('pdfPagesWithoutText', r.unreadablePages, { total: r.pages, name: f.name }), false, 9000);
       }
@@ -4230,13 +4237,90 @@ function formatBadge(a) {
   return h('span', { class: 'format-badge ' + family, 'aria-hidden': 'true' }, label);
 }
 
+/*
+    A document attached to a question: its badge, its name, which opens the text read from it (showDocumentText), its
+    format and its size, and the button that removes it while it waits.
+*/
 function attachmentChip(a, removable, onremove) {
+  const mode = a.mode === 'search' || a.searchable ? 'search' : a.mode === 'whole' ? 'whole' : '';
   return h('span', { class: 'attachment', title: a.name },
-    formatBadge(a), h('span', { class: 'name' }, a.name),
+    formatBadge(a), documentName(a, mode, 'name'),
     h('span', { class: 'size' }, (a.format || '') + (a.size ? ' · ' + formatSize(a.size) : '')
       + (a.mode === 'search' ? ' · ' + t('searchedDocument') : '')),
     removable ? h('button', { type: 'button', title: t('removeAttachment'), 'aria-label': t('removeAttachment'),
       html: icon('close'), onclick: onremove }) : null);
+}
+
+// The name of a document, a button that shows the text read from it.
+function documentName(a, mode, cls) {
+  return h('button', {
+    type: 'button', class: cls + ' document-name', title: t('documentTextShow'),
+    onclick: (e) => {
+      e.stopPropagation();
+      showDocumentText(a, mode);
+    }
+  }, a.name);
+}
+
+// The words of a document that the view of its text shows at most, and their characters at most.
+const documentTextWords = 300;
+const documentTextChars = 3000;
+
+/*
+    The beginning of the text of a document for the view of its text: its first words, documentTextWords at most
+    within documentTextChars characters, cut after a word, with the count of the words of the whole text and of
+    those left out.
+*/
+function textBeginning(text) {
+  const re = /\S+/g;
+  let words = 0, shown = 0, end = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (shown === words && shown < documentTextWords && m.index + m[0].length <= documentTextChars) {
+      ++shown;
+      end = m.index + m[0].length;
+    }
+    ++words;
+  }
+  // A first word longer than the view shows its beginning.
+  if (!shown && words) end = Math.min(text.length, documentTextChars);
+  return { text: text.slice(0, end), words, more: words - shown };
+}
+
+/*
+    The text that the reading of a document gave, which the model receives: its beginning in a dialog, the words left
+    out counted rather than shown, with its format, its size, its words and the pages of a PDF.  mode tells, when
+    known, whether the model reads it whole ('whole') or the passages of each question ('search').  The images keep
+    their own viewer.
+*/
+function showDocumentText(a, mode) {
+  const text = typeof a.text === 'string' ? a.text : '';
+  const start = textBeginning(text);
+  const ext = extension(a.name || '') || String(a.format || '').toLowerCase();
+  const facts = [String(a.format || ext.toUpperCase() || 'TXT')];
+  if (Number.isFinite(a.size) && a.size > 0) facts.push(formatSize(a.size));
+  facts.push(tn('documentWords', start.words, { n: formatNumber(start.words) }));
+  if (Number.isFinite(a.pages) && a.pages > 0) {
+    let pages = tn('documentPages', a.pages, { n: formatNumber(a.pages) });
+    if (Number.isFinite(a.unreadablePages) && a.unreadablePages > 0) {
+      pages += ', ' + tn('documentPagesWithoutText', a.unreadablePages, { n: formatNumber(a.unreadablePages) });
+    }
+    facts.push(pages);
+  }
+  // The lines "## " that the reading writes for the pages, the slides and the sheets of a document.
+  const parts = /^(docx|docm|dotx|odt|pptx|pptm|ppsx|potx|odp|xlsx|xlsm|xltx|ods|pdf)$/.test(ext) && /^## /m.test(text);
+  const help = t('documentTextHelp') + (parts ? ' ' + t('documentTextParts') : '')
+    + (mode ? ' ' + t(mode === 'search' ? 'documentTextSearched' : 'documentTextWhole') : '');
+  dialog((box, close) => {
+    box.classList.add('document-text');
+    box.append(h('h2', null, formatBadge(a), h('span', { class: 'title' }, a.name || '')),
+      h('p', { class: 'facts' }, facts.join(' · ')),
+      h('p', { class: 'help' }, help),
+      start.text ? h('pre', null, start.text) : h('div', { class: 'empty-note' }, t('documentTextEmpty')),
+      start.more > 0 ? h('p', { class: 'more' }, tn('documentTextMore', start.more, { n: formatNumber(start.more) }))
+        : null,
+      h('div', { class: 'actions' },
+        h('button', { class: 'button primary', type: 'button', onclick: () => close(null) }, t('close'))));
+  });
 }
 
 function userElement(c, m, index, last) {

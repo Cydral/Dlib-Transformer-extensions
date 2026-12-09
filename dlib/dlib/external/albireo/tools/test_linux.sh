@@ -8,8 +8,9 @@
 #
 # Defaults: build-albireo at the root of the repository, ~/models/Qwen3-0.6B-Q4_K_M.gguf and
 # ~/models/Qwen3-Embedding-0.6B-Q8_0.gguf.  The steps whose model is missing are skipped.
-# The service runs offline in a data folder of its own, on port 18443 (ALBIREO_TEST_PORT, and
-# the eight ports after it for the local servers of test_host), receives the model as the tray sends it,
+# The service runs offline in a data folder of its own, on port 18443 (ALBIREO_TEST_PORT, the
+# eight ports after it for the local servers of test_host and the ninth for the one of
+# test_relay_answers), receives the model as the tray sends it,
 # refuses it by its path, answers a question through the OpenAI interface and stops.  The
 # first step checks the tools of the build with tools/prerequisites_linux.sh, which installs those
 # that are missing.  The exit code is the number of failed steps.
@@ -130,6 +131,11 @@ fi
 if [ -x "$BUILD/tests/test_host" ]; then
   step "models folder and imports" "all checks passed" "$BUILD/tests/test_host" "$WORK" $((PORT + 1))
 else skip "models folder and imports" "no $BUILD/tests/test_host"
+fi
+# What the answers of the relay give back when its texts leave pseudonymized: the tags of the request alone.
+if [ -x "$BUILD/tests/test_relay_answers" ]; then
+  step "answers of the relay" "all checks passed" "$BUILD/tests/test_relay_answers" $((PORT + 9))
+else skip "answers of the relay" "no $BUILD/tests/test_relay_answers"
 fi
 # The publication of a version: the feed signed, the installers handed to a chain of the website that a
 # script plays, and the check of what a local hosting serves.

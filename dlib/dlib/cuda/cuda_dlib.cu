@@ -4568,6 +4568,885 @@ namespace dlib
 
     // ----------------------------------------------------------------------------------------
 
+        /* The value of channel c at step s of sequence b, before the sequence from history when it is
+           given; 0 before both.  H steps of history, T steps of x, C channels. */
+        __device__ inline float cuda_conv1d_input(const float* x, const float* history, size_t b, long s, size_t c,
+            long T, long H, size_t C)
+        {
+            if (s >= 0) return x[(b * T + static_cast<size_t>(s)) * C + c];
+            if (history && s >= -H) return history[(b * H + static_cast<size_t>(H + s)) * C + c];
+            return 0.0f;
+        }
+
+        // The sum of the taps of channel c at step t of sequence b.
+        __device__ inline float cuda_conv1d_sum(const float* x, const float* w, const float* history, size_t b, long t,
+            size_t c, long T, long C, long K, long D, long H)
+        {
+            float v = 0;
+            for (long j = 0; j < K; ++j)
+                v += w[c * K + j] * cuda_conv1d_input(x, history, b, t - (K - 1 - j) * D, c, T, H, C);
+            return v;
+        }
+
+        __global__ void _cuda_causal_conv1d(float* out, const float* x, const float* w, const float* history,
+            long B, long T, long C, long K, long D, long H, bool apply_silu)
+        {
+            for (auto i : grid_stride_range(0, static_cast<size_t>(B) * T * C))
+            {
+                const size_t c = i % static_cast<size_t>(C);
+                const size_t bt = i / static_cast<size_t>(C);
+                const long t = static_cast<long>(bt % static_cast<size_t>(T));
+                const size_t b = bt / static_cast<size_t>(T);
+                float v = cuda_conv1d_sum(x, w, history, b, t, c, T, C, K, D, H);
+                if (apply_silu) v = v / (1.0f + ::expf(-v));
+                out[i] = v;
+            }
+        }
+
+        // The gradient at the sums of the convolution, behind the activation.
+        __global__ void _cuda_causal_conv1d_sums_gradient(float* dv, const float* gi, const float* x, const float* w,
+            const float* history, long B, long T, long C, long K, long D, long H, bool apply_silu)
+        {
+            for (auto i : grid_stride_range(0, static_cast<size_t>(B) * T * C))
+            {
+                if (!apply_silu)
+                {
+                    dv[i] = gi[i];
+                    continue;
+                }
+                const size_t c = i % static_cast<size_t>(C);
+                const size_t bt = i / static_cast<size_t>(C);
+                const long t = static_cast<long>(bt % static_cast<size_t>(T));
+                const size_t b = bt / static_cast<size_t>(T);
+                const float v = cuda_conv1d_sum(x, w, history, b, t, c, T, C, K, D, H);
+                const float sig = 1.0f / (1.0f + ::expf(-v));
+                dv[i] = gi[i] * sig * (1.0f + v * (1.0f - sig));
+            }
+        }
+
+        // Each step receives the gradients of the later steps its taps reach.
+        __global__ void _cuda_causal_conv1d_input_gradient(float* x_grad, const float* dv, const float* w, long B,
+            long T, long C, long K, long D)
+        {
+            for (auto i : grid_stride_range(0, static_cast<size_t>(B) * T * C))
+            {
+                const size_t c = i % static_cast<size_t>(C);
+                const size_t bt = i / static_cast<size_t>(C);
+                const long s = static_cast<long>(bt % static_cast<size_t>(T));
+                const size_t b = bt / static_cast<size_t>(T);
+                float sum = 0;
+                for (long j = 0; j < K; ++j)
+                {
+                    const long t = s + (K - 1 - j) * D;
+                    if (t < T) sum += w[c * K + j] * dv[(b * T + static_cast<size_t>(t)) * C + c];
+                }
+                x_grad[i] += sum;
+            }
+        }
+
+        // One thread per tap, its channel next to the channels of the threads beside it.
+        __global__ void _cuda_causal_conv1d_taps_gradient(float* w_grad, const float* dv, const float* x,
+            const float* history, long B, long T, long C, long K, long D, long H)
+        {
+            for (auto i : grid_stride_range(0, static_cast<size_t>(C) * K))
+            {
+                const size_t c = i % static_cast<size_t>(C);
+                const long j = static_cast<long>(i / static_cast<size_t>(C));
+                double sum = 0;
+                for (size_t b = 0; b < static_cast<size_t>(B); ++b)
+                    for (long t = 0; t < T; ++t)
+                        sum += static_cast<double>(dv[(b * T + static_cast<size_t>(t)) * C + c])
+                            * cuda_conv1d_input(x, history, b, t - (K - 1 - j) * D, c, T, H, C);
+                w_grad[c * K + j] = static_cast<float>(sum);
+            }
+        }
+
+        namespace
+        {
+            // The sizes of a short convolution, checked against the requirements of causal_conv1d().
+            struct conv1d_sizes
+            {
+                long B, T, C, K, D, H;
+            };
+
+            conv1d_sizes check_conv1d(const tensor& x, const tensor& w, long dilation, const tensor& history)
+            {
+                DLIB_CASSERT(x.k() == 1 && x.nr() > 0 && x.nc() > 0);
+                DLIB_CASSERT(dilation >= 1);
+                DLIB_CASSERT(w.size() > 0 && w.size() % static_cast<size_t>(x.nc()) == 0);
+                conv1d_sizes s;
+                s.B = x.num_samples();
+                s.T = x.nr();
+                s.C = x.nc();
+                s.K = static_cast<long>(w.size() / static_cast<size_t>(s.C));
+                s.D = dilation;
+                s.H = (s.K - 1) * dilation;
+                DLIB_CASSERT(history.size() == 0 || (history.num_samples() == s.B && history.k() == 1
+                    && history.nr() == s.H && history.nc() == s.C));
+                return s;
+            }
+        }
+
+        void causal_conv1d(
+            resizable_tensor& out,
+            const tensor& x,
+            const tensor& w,
+            long dilation,
+            bool apply_silu,
+            const tensor& history
+        )
+        {
+            const conv1d_sizes s = check_conv1d(x, w, dilation, history);
+            DLIB_CASSERT(!is_same_object(out, x) && !is_same_object(out, w) && !is_same_object(out, history));
+            out.copy_size(x);
+            const float* hp = history.size() != 0 ? history.device() : nullptr;
+            launch_kernel(_cuda_causal_conv1d, max_jobs(static_cast<int>(std::min<size_t>(x.size(), 1u << 30))),
+                out.device(), x.device(), w.device(), hp, s.B, s.T, s.C, s.K, s.D, s.H, apply_silu);
+        }
+
+        void causal_conv1d_gradient(
+            tensor& x_grad,
+            tensor& w_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& w,
+            long dilation,
+            bool apply_silu,
+            const tensor& history
+        )
+        {
+            const conv1d_sizes s = check_conv1d(x, w, dilation, history);
+            DLIB_CASSERT(have_same_dimensions(gradient_input, x) && have_same_dimensions(x_grad, x));
+            DLIB_CASSERT(w_grad.size() == w.size());
+            const float* hp = history.size() != 0 ? history.device() : nullptr;
+            const int jobs = static_cast<int>(std::min<size_t>(x.size(), 1u << 30));
+            resizable_tensor dv;
+            dv.copy_size(x);
+            launch_kernel(_cuda_causal_conv1d_sums_gradient, max_jobs(jobs), dv.device(), gradient_input.device(),
+                x.device(), w.device(), hp, s.B, s.T, s.C, s.K, s.D, s.H, apply_silu);
+            launch_kernel(_cuda_causal_conv1d_input_gradient, max_jobs(jobs), x_grad.device(), dv.device(),
+                w.device(), s.B, s.T, s.C, s.K, s.D);
+            launch_kernel(_cuda_causal_conv1d_taps_gradient, max_jobs(static_cast<int>(w.size())), w_grad.device(),
+                dv.device(), x.device(), hp, s.B, s.T, s.C, s.K, s.D, s.H);
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        /* The kernels of the gated delta networks: one block per value head of a sequence and run of 32
+           columns of its state, the 8 warps of the block sharing the rows of the state, each thread the
+           rows y, y + 8, y + 16... of its column, y being its warp, in its registers.  The key dimension
+           is at most 8 times delta_rows_per_thread. */
+        const int delta_rows_per_thread = 32;
+        const int delta_warps = 8;
+
+        // What the threads of a block share for a token: its normalized query and key, and the sums of the warps.
+        struct delta_shared
+        {
+            float q[delta_warps * delta_rows_per_thread];
+            float k[delta_warps * delta_rows_per_thread];
+            float norms[2][delta_warps];
+            float sums[2][delta_warps][32];
+        };
+
+        /* The query and the key of the token whose row is row, for key head hk, normalized and scaled
+           in shared memory; every thread of the block takes part, and they are ready when it returns. */
+        __device__ __forceinline__ void cuda_delta_query_key(delta_shared& sh, const float* row, long Hk, long Dk,
+            long hk, float query_scale, bool normalize_qk)
+        {
+            const int tid = threadIdx.y * 32 + threadIdx.x;
+            float qv = 0, kv = 0;
+            if (tid < Dk)
+            {
+                qv = row[hk * Dk + tid];
+                kv = row[Hk * Dk + hk * Dk + tid];
+            }
+            float qs = query_scale, ks = 1;
+            if (normalize_qk)
+            {
+                const float qq = warp_reduce_sum(qv * qv);
+                const float kk = warp_reduce_sum(kv * kv);
+                if (threadIdx.x == 0)
+                {
+                    sh.norms[0][threadIdx.y] = qq;
+                    sh.norms[1][threadIdx.y] = kk;
+                }
+                __syncthreads();
+                float tq = 0, tk = 0;
+                for (int y = 0; y < delta_warps; ++y)
+                {
+                    tq += sh.norms[0][y];
+                    tk += sh.norms[1][y];
+                }
+                qs = query_scale / ::sqrtf(tq + 1e-6f);
+                ks = 1.0f / ::sqrtf(tk + 1e-6f);
+            }
+            if (tid < Dk)
+            {
+                sh.q[tid] = qv * qs;
+                sh.k[tid] = kv * ks;
+            }
+            __syncthreads();
+        }
+
+        /* u = a*trans(S)*k for the column of the thread, from the rows its warp holds: the warps add their
+           shares through sums[0]. */
+        __device__ __forceinline__ float cuda_delta_project(delta_shared& sh, const float (&S)[delta_rows_per_thread],
+            long Dk, float a)
+        {
+            float part = 0;
+#pragma unroll
+            for (int r = 0; r < delta_rows_per_thread; ++r)
+            {
+                const long i = threadIdx.y + delta_warps * r;
+                if (i < Dk) part += S[r] * sh.k[i];
+            }
+            sh.sums[0][threadIdx.y][threadIdx.x] = part;
+            __syncthreads();
+            float u = 0;
+            for (int y = 0; y < delta_warps; ++y) u += sh.sums[0][y][threadIdx.x];
+            return a * u;
+        }
+
+        __global__ void _cuda_gated_delta_rule(
+            float* out, float* state, float* checkpoints, const float* qkv, const float* gates,
+            long T, long Hk, long Dk, long Hv, long Dv, long W, float query_scale, bool normalize_qk,
+            long chunk, long chunks)
+        {
+            __shared__ delta_shared sh;
+            const size_t bh = blockIdx.x;
+            const size_t b = bh / static_cast<size_t>(Hv);
+            const long h = static_cast<long>(bh % static_cast<size_t>(Hv));
+            const long hk = h / (Hv / Hk);
+            const long j = static_cast<long>(blockIdx.y) * 32 + threadIdx.x;
+            const bool column = j < Dv;
+            const size_t cells = static_cast<size_t>(Dk) * Dv;
+            float S[delta_rows_per_thread];
+#pragma unroll
+            for (int r = 0; r < delta_rows_per_thread; ++r)
+            {
+                const long i = threadIdx.y + delta_warps * r;
+                S[r] = state && column && i < Dk ? state[bh * cells + i * Dv + j] : 0.0f;
+            }
+            for (long t = 0; t < T; ++t)
+            {
+                if (checkpoints && t % chunk == 0 && column)
+                {
+                    float* kept = checkpoints + (bh * chunks + static_cast<size_t>(t / chunk)) * cells;
+#pragma unroll
+                    for (int r = 0; r < delta_rows_per_thread; ++r)
+                    {
+                        const long i = threadIdx.y + delta_warps * r;
+                        if (i < Dk) kept[i * Dv + j] = S[r];
+                    }
+                }
+                const float* row = qkv + (b * T + t) * W;
+                const float* g = gates + (b * T + t) * 2 * Hv;
+                __syncthreads();
+                cuda_delta_query_key(sh, row, Hk, Dk, hk, query_scale, normalize_qk);
+                const float a = ::expf(g[h]);
+                const float beta = g[Hv + h];
+                const float v = column ? row[2 * Hk * Dk + h * Dv + j] : 0.0f;
+                const float delta = beta * (v - cuda_delta_project(sh, S, Dk, a));
+                float part = 0;
+#pragma unroll
+                for (int r = 0; r < delta_rows_per_thread; ++r)
+                {
+                    const long i = threadIdx.y + delta_warps * r;
+                    if (i < Dk)
+                    {
+                        S[r] = a * S[r] + sh.k[i] * delta;
+                        part += S[r] * sh.q[i];
+                    }
+                }
+                sh.sums[1][threadIdx.y][threadIdx.x] = part;
+                __syncthreads();
+                if (threadIdx.y == 0 && column)
+                {
+                    float o = 0;
+                    for (int y = 0; y < delta_warps; ++y) o += sh.sums[1][y][threadIdx.x];
+                    out[(b * T + t) * Hv * Dv + h * Dv + j] = o;
+                }
+            }
+            if (state && column)
+            {
+#pragma unroll
+                for (int r = 0; r < delta_rows_per_thread; ++r)
+                {
+                    const long i = threadIdx.y + delta_warps * r;
+                    if (i < Dk) state[bh * cells + i * Dv + j] = S[r];
+                }
+            }
+        }
+
+        /* The gradient: the same blocks walk the runs of tokens from the last, each run computed again from
+           its checkpoint with its states kept in before, then backward.  The gradients of the queries and
+           keys of each token, normalized, and those of the gates go to their sums through atomicAdd, the
+           blocks of the columns of a head and the value heads of a key head adding to the same values. */
+        __global__ void _cuda_gated_delta_rule_gradient(
+            float* dqkv, float* dgates, float* dqn, float* dkn, float* before, const float* gradient_input,
+            const float* qkv, const float* gates, const float* checkpoints,
+            long T, long Hk, long Dk, long Hv, long Dv, long W, float query_scale, bool normalize_qk,
+            long chunk, long chunks)
+        {
+            __shared__ delta_shared sh;
+            const size_t bh = blockIdx.x;
+            const size_t b = bh / static_cast<size_t>(Hv);
+            const long h = static_cast<long>(bh % static_cast<size_t>(Hv));
+            const long hk = h / (Hv / Hk);
+            const long j = static_cast<long>(blockIdx.y) * 32 + threadIdx.x;
+            const bool column = j < Dv;
+            const size_t cells = static_cast<size_t>(Dk) * Dv;
+            // The states of a run, which is shorter than chunk when the sequence is.
+            const long run = chunk < T ? chunk : T;
+            float* kept = before + bh * static_cast<size_t>(run) * cells;
+            float S[delta_rows_per_thread], dS[delta_rows_per_thread];
+#pragma unroll
+            for (int r = 0; r < delta_rows_per_thread; ++r) dS[r] = 0;
+            for (long c = chunks - 1; c >= 0; --c)
+            {
+                const long t0 = c * chunk;
+                const long t1 = t0 + chunk < T ? t0 + chunk : T;
+                const float* start = checkpoints + (bh * chunks + static_cast<size_t>(c)) * cells;
+#pragma unroll
+                for (int r = 0; r < delta_rows_per_thread; ++r)
+                {
+                    const long i = threadIdx.y + delta_warps * r;
+                    S[r] = column && i < Dk ? start[i * Dv + j] : 0.0f;
+                }
+                // The run forward, the state before each token kept.
+                for (long t = t0; t < t1; ++t)
+                {
+                    float* at = kept + static_cast<size_t>(t - t0) * cells;
+                    if (column)
+                    {
+#pragma unroll
+                        for (int r = 0; r < delta_rows_per_thread; ++r)
+                        {
+                            const long i = threadIdx.y + delta_warps * r;
+                            if (i < Dk) at[i * Dv + j] = S[r];
+                        }
+                    }
+                    const float* row = qkv + (b * T + t) * W;
+                    const float* g = gates + (b * T + t) * 2 * Hv;
+                    __syncthreads();
+                    cuda_delta_query_key(sh, row, Hk, Dk, hk, query_scale, normalize_qk);
+                    const float a = ::expf(g[h]);
+                    const float beta = g[Hv + h];
+                    const float v = column ? row[2 * Hk * Dk + h * Dv + j] : 0.0f;
+                    const float delta = beta * (v - cuda_delta_project(sh, S, Dk, a));
+#pragma unroll
+                    for (int r = 0; r < delta_rows_per_thread; ++r)
+                    {
+                        const long i = threadIdx.y + delta_warps * r;
+                        if (i < Dk) S[r] = a * S[r] + sh.k[i] * delta;
+                    }
+                }
+                // Then backward, S holding the state before the token.
+                for (long t = t1 - 1; t >= t0; --t)
+                {
+                    const float* at = kept + static_cast<size_t>(t - t0) * cells;
+#pragma unroll
+                    for (int r = 0; r < delta_rows_per_thread; ++r)
+                    {
+                        const long i = threadIdx.y + delta_warps * r;
+                        S[r] = column && i < Dk ? at[i * Dv + j] : 0.0f;
+                    }
+                    const size_t token = b * T + t;
+                    const float* row = qkv + token * W;
+                    const float* g = gates + token * 2 * Hv;
+                    __syncthreads();
+                    cuda_delta_query_key(sh, row, Hk, Dk, hk, query_scale, normalize_qk);
+                    const float a = ::expf(g[h]);
+                    const float beta = g[Hv + h];
+                    const float v = column ? row[2 * Hk * Dk + h * Dv + j] : 0.0f;
+                    const float go = column ? gradient_input[token * Hv * Dv + h * Dv + j] : 0.0f;
+                    const float u = cuda_delta_project(sh, S, Dk, a);
+                    const float delta = beta * (v - u);
+                    float* dq = dqn + (token * Hk + hk) * Dk;
+                    float* dk = dkn + (token * Hk + hk) * Dk;
+                    // The outputs trans(S')*q with S' = a*S + k*trans(delta), and the gradient of delta.
+                    float part = 0;
+#pragma unroll
+                    for (int r = 0; r < delta_rows_per_thread; ++r)
+                    {
+                        const long i = threadIdx.y + delta_warps * r;
+                        if (i < Dk)
+                        {
+                            const float sum = warp_reduce_sum((a * S[r] + sh.k[i] * delta) * go);
+                            if (threadIdx.x == 0) atomicAdd(dq + i, sum);
+                            dS[r] += sh.q[i] * go;
+                            part += dS[r] * sh.k[i];
+                        }
+                    }
+                    sh.sums[1][threadIdx.y][threadIdx.x] = part;
+                    __syncthreads();
+                    float ddelta = 0;
+                    for (int y = 0; y < delta_warps; ++y) ddelta += sh.sums[1][y][threadIdx.x];
+                    const float du = -beta * ddelta;
+                    if (threadIdx.y == 0)
+                    {
+                        if (column) dqkv[token * W + 2 * Hk * Dk + h * Dv + j] = beta * ddelta;
+                        const float dbeta = warp_reduce_sum(column ? ddelta * (v - u) : 0.0f);
+                        if (threadIdx.x == 0) atomicAdd(dgates + token * 2 * Hv + Hv + h, dbeta);
+                    }
+                    // u = trans(a*S)*k, then the decay a*S.
+                    float dg = 0;
+#pragma unroll
+                    for (int r = 0; r < delta_rows_per_thread; ++r)
+                    {
+                        const long i = threadIdx.y + delta_warps * r;
+                        if (i < Dk)
+                        {
+                            const float decayed = a * S[r];
+                            const float sum = warp_reduce_sum(dS[r] * delta + decayed * du);
+                            if (threadIdx.x == 0) atomicAdd(dk + i, sum);
+                            const float d = dS[r] + sh.k[i] * du;
+                            dg += d * decayed;
+                            dS[r] = a * d;
+                        }
+                    }
+                    dg = warp_reduce_sum(dg);
+                    if (threadIdx.x == 0) atomicAdd(dgates + token * 2 * Hv + h, dg);
+                }
+            }
+        }
+
+        /* The gradients of the queries and keys before their normalization and scale: one block per key head of
+           a token. */
+        __global__ void _cuda_delta_rule_query_key_gradient(float* dqkv, const float* qkv, const float* dqn,
+            const float* dkn, long Hk, long Dk, long W, float query_scale, bool normalize_qk)
+        {
+            __shared__ float sums[4][delta_warps];
+            const size_t token = blockIdx.x / static_cast<size_t>(Hk);
+            const long hk = static_cast<long>(blockIdx.x % static_cast<size_t>(Hk));
+            const int tid = threadIdx.x;
+            const float* row = qkv + token * W;
+            const float* dq = dqn + (token * Hk + hk) * Dk;
+            const float* dk = dkn + (token * Hk + hk) * Dk;
+            float* out_q = dqkv + token * W + hk * Dk;
+            float* out_k = dqkv + token * W + Hk * Dk + hk * Dk;
+            float qv = 0, kv = 0, dqv = 0, dkv = 0;
+            if (tid < Dk)
+            {
+                qv = row[hk * Dk + tid];
+                kv = row[Hk * Dk + hk * Dk + tid];
+                dqv = dq[tid];
+                dkv = dk[tid];
+            }
+            if (!normalize_qk)
+            {
+                if (tid < Dk)
+                {
+                    out_q[tid] = query_scale * dqv;
+                    out_k[tid] = dkv;
+                }
+                return;
+            }
+            const float qq = warp_reduce_sum(qv * qv), kk = warp_reduce_sum(kv * kv);
+            const float qd = warp_reduce_sum(qv * dqv), kd = warp_reduce_sum(kv * dkv);
+            const int warp = tid / 32;
+            if (tid % 32 == 0)
+            {
+                sums[0][warp] = qq;
+                sums[1][warp] = kk;
+                sums[2][warp] = qd;
+                sums[3][warp] = kd;
+            }
+            __syncthreads();
+            float tq = 0, tk = 0, tqd = 0, tkd = 0;
+            for (int y = 0; y < delta_warps; ++y)
+            {
+                tq += sums[0][y];
+                tk += sums[1][y];
+                tqd += sums[2][y];
+                tkd += sums[3][y];
+            }
+            const float qi = 1.0f / ::sqrtf(tq + 1e-6f), ki = 1.0f / ::sqrtf(tk + 1e-6f);
+            if (tid < Dk)
+            {
+                out_q[tid] = qi * (query_scale * dqv - qv * qi * (qi * query_scale * tqd));
+                out_k[tid] = ki * (dkv - kv * ki * (ki * tkd));
+            }
+        }
+
+        namespace
+        {
+            // The sizes of a gated delta network, checked against the requirements of gated_delta_rule().
+            struct delta_sizes
+            {
+                long B, T, Hk, Dk, Hv, Dv, W;
+            };
+
+            delta_sizes check_delta(const tensor& qkv, const tensor& gates, long key_heads, long key_dim,
+                long value_heads)
+            {
+                DLIB_CASSERT(qkv.k() == 1 && qkv.nr() > 0);
+                DLIB_CASSERT(key_heads > 0 && key_dim > 0 && value_heads > 0 && value_heads % key_heads == 0);
+                DLIB_CASSERT(key_dim <= delta_warps * delta_rows_per_thread,
+                    "With CUDA, the key heads of a gated delta network hold at most 256 values");
+                delta_sizes s;
+                s.B = qkv.num_samples();
+                s.T = qkv.nr();
+                s.Hk = key_heads;
+                s.Dk = key_dim;
+                s.Hv = value_heads;
+                s.W = qkv.nc();
+                const long values = s.W - 2 * key_heads * key_dim;
+                DLIB_CASSERT(values > 0 && values % value_heads == 0,
+                    "qkv.nc() must hold the queries and keys of the key heads and the values of the value heads");
+                s.Dv = values / value_heads;
+                DLIB_CASSERT(s.Dv <= 1024,
+                    "With CUDA, the value heads of a gated delta network hold at most 1024 values");
+                DLIB_CASSERT(gates.num_samples() == s.B && gates.k() == 1 && gates.nr() == s.T
+                    && gates.nc() == 2 * value_heads);
+                return s;
+            }
+        }
+
+        void gated_delta_rule(
+            resizable_tensor& out,
+            tensor& state,
+            resizable_tensor& checkpoints,
+            const tensor& qkv,
+            const tensor& gates,
+            long key_heads,
+            long key_dim,
+            long value_heads,
+            float query_scale,
+            bool normalize_qk,
+            long chunk
+        )
+        {
+            const delta_sizes s = check_delta(qkv, gates, key_heads, key_dim, value_heads);
+            DLIB_CASSERT(state.size() == 0 || (state.num_samples() == s.B && state.k() == s.Hv
+                && state.nr() == s.Dk && state.nc() == s.Dv));
+            DLIB_CASSERT(chunk >= 0);
+            DLIB_CASSERT(!is_same_object(out, qkv) && !is_same_object(out, gates) && !is_same_object(out, state));
+            out.set_size(s.B, 1, s.T, s.Hv * s.Dv);
+            const long chunks = chunk > 0 ? (s.T + chunk - 1) / chunk : 0;
+            if (chunk > 0) checkpoints.set_size(s.B, s.Hv, chunks, s.Dk * s.Dv);
+            const dim3 blocks(static_cast<unsigned int>(s.B * s.Hv), static_cast<unsigned int>((s.Dv + 31) / 32));
+            const dim3 threads(32, delta_warps);
+            _cuda_gated_delta_rule<<<blocks, threads>>>(out.device(), state.size() != 0 ? state.device() : nullptr,
+                chunk > 0 ? checkpoints.device() : nullptr, qkv.device(), gates.device(), s.T, s.Hk, s.Dk, s.Hv, s.Dv,
+                s.W, query_scale, normalize_qk, chunk, chunks);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void gated_delta_rule_gradient(
+            tensor& qkv_grad,
+            tensor& gates_grad,
+            const tensor& gradient_input,
+            const tensor& qkv,
+            const tensor& gates,
+            const tensor& checkpoints,
+            long key_heads,
+            long key_dim,
+            long value_heads,
+            float query_scale,
+            bool normalize_qk,
+            long chunk
+        )
+        {
+            const delta_sizes s = check_delta(qkv, gates, key_heads, key_dim, value_heads);
+            DLIB_CASSERT(chunk > 0);
+            const long chunks = (s.T + chunk - 1) / chunk;
+            DLIB_CASSERT(checkpoints.num_samples() == s.B && checkpoints.k() == s.Hv && checkpoints.nr() == chunks
+                && checkpoints.nc() == s.Dk * s.Dv);
+            DLIB_CASSERT(gradient_input.num_samples() == s.B && gradient_input.k() == 1 && gradient_input.nr() == s.T
+                && gradient_input.nc() == s.Hv * s.Dv);
+            DLIB_CASSERT(have_same_dimensions(qkv_grad, qkv) && have_same_dimensions(gates_grad, gates));
+            // The states of a run of each head, and the sums of the gradients of the queries and keys normalized.
+            resizable_tensor before, dqn, dkn;
+            before.set_size(s.B * s.Hv, std::min(chunk, s.T), s.Dk, s.Dv);
+            dqn.set_size(s.B * s.T, s.Hk, 1, s.Dk);
+            dkn.copy_size(dqn);
+            dqn = 0;
+            dkn = 0;
+            gates_grad = 0;
+            const dim3 blocks(static_cast<unsigned int>(s.B * s.Hv), static_cast<unsigned int>((s.Dv + 31) / 32));
+            const dim3 threads(32, delta_warps);
+            _cuda_gated_delta_rule_gradient<<<blocks, threads>>>(qkv_grad.device(), gates_grad.device(), dqn.device(),
+                dkn.device(), before.device(), gradient_input.device(), qkv.device(), gates.device(),
+                checkpoints.device(), s.T, s.Hk, s.Dk, s.Hv, s.Dv, s.W, query_scale, normalize_qk, chunk, chunks);
+            CHECK_CUDA(cudaGetLastError());
+            _cuda_delta_rule_query_key_gradient<<<static_cast<unsigned int>(s.B * s.T * s.Hk),
+                delta_warps * 32>>>(qkv_grad.device(), qkv.device(), dqn.device(), dkn.device(), s.Hk, s.Dk, s.W,
+                query_scale, normalize_qk);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        __device__ inline float cuda_delta_softplus(float x)
+        {
+            return x > 20.0f ? x : ::log1pf(::expf(x));
+        }
+
+        __global__ void _cuda_delta_rule_gates(float* gates, const float* raw, const float* decay, const float* bias,
+            size_t rows, long H)
+        {
+            for (auto i : grid_stride_range(0, rows * static_cast<size_t>(H)))
+            {
+                const size_t r = i / static_cast<size_t>(H);
+                const long h = static_cast<long>(i % static_cast<size_t>(H));
+                const float a = raw[r * 2 * H + h], b = raw[r * 2 * H + H + h];
+                gates[r * 2 * H + h] = -::expf(decay[h]) * cuda_delta_softplus(a + bias[h]);
+                gates[r * 2 * H + H + h] = 1.0f / (1.0f + ::expf(-b));
+            }
+        }
+
+        __global__ void _cuda_delta_rule_gates_rows_gradient(float* raw_grad, const float* gi, const float* raw,
+            const float* decay, const float* bias, size_t rows, long H)
+        {
+            for (auto i : grid_stride_range(0, rows * static_cast<size_t>(H)))
+            {
+                const size_t r = i / static_cast<size_t>(H);
+                const long h = static_cast<long>(i % static_cast<size_t>(H));
+                const float z = raw[r * 2 * H + h] + bias[h];
+                raw_grad[r * 2 * H + h] = -gi[r * 2 * H + h] * ::expf(decay[h]) / (1.0f + ::expf(-z));
+                const float beta = 1.0f / (1.0f + ::expf(-raw[r * 2 * H + H + h]));
+                raw_grad[r * 2 * H + H + h] = gi[r * 2 * H + H + h] * beta * (1.0f - beta);
+            }
+        }
+
+        // The constants of each head: one block per head, the threads sharing the rows.
+        __global__ void _cuda_delta_rule_gates_heads_gradient(float* decay_grad, float* bias_grad, const float* gi,
+            const float* raw, const float* decay, const float* bias, size_t rows, long H)
+        {
+            __shared__ double sums[2][256];
+            const long h = blockIdx.x;
+            const float e = ::expf(decay[h]);
+            double da = 0, db = 0;
+            for (size_t r = threadIdx.x; r < rows; r += blockDim.x)
+            {
+                const float d = gi[r * 2 * H + h];
+                const float z = raw[r * 2 * H + h] + bias[h];
+                da += -static_cast<double>(d) * e * cuda_delta_softplus(z);
+                db += -static_cast<double>(d) * e / (1.0f + ::expf(-z));
+            }
+            sums[0][threadIdx.x] = da;
+            sums[1][threadIdx.x] = db;
+            __syncthreads();
+            for (unsigned int width = blockDim.x / 2; width > 0; width /= 2)
+            {
+                if (threadIdx.x < width)
+                {
+                    sums[0][threadIdx.x] += sums[0][threadIdx.x + width];
+                    sums[1][threadIdx.x] += sums[1][threadIdx.x + width];
+                }
+                __syncthreads();
+            }
+            if (threadIdx.x == 0)
+            {
+                decay_grad[h] = static_cast<float>(sums[0][0]);
+                bias_grad[h] = static_cast<float>(sums[1][0]);
+            }
+        }
+
+        void delta_rule_gates(
+            tensor& gates,
+            const tensor& raw,
+            const tensor& decay,
+            const tensor& bias
+        )
+        {
+            const long H = static_cast<long>(decay.size());
+            DLIB_CASSERT(H > 0 && static_cast<long>(bias.size()) == H && raw.nc() == 2 * H);
+            DLIB_CASSERT(have_same_dimensions(gates, raw));
+            const size_t rows = raw.size() / static_cast<size_t>(raw.nc());
+            if (rows == 0) return;
+            launch_kernel(_cuda_delta_rule_gates, max_jobs(static_cast<int>(std::min<size_t>(rows * H, 1u << 30))),
+                gates.device(), raw.device(), decay.device(), bias.device(), rows, H);
+        }
+
+        void delta_rule_gates_gradient(
+            tensor& raw_grad,
+            tensor& decay_grad,
+            tensor& bias_grad,
+            const tensor& gradient_input,
+            const tensor& raw,
+            const tensor& decay,
+            const tensor& bias
+        )
+        {
+            const long H = static_cast<long>(decay.size());
+            DLIB_CASSERT(H > 0 && static_cast<long>(bias.size()) == H && raw.nc() == 2 * H);
+            DLIB_CASSERT(have_same_dimensions(gradient_input, raw) && have_same_dimensions(raw_grad, raw));
+            DLIB_CASSERT(decay_grad.size() == decay.size() && bias_grad.size() == bias.size());
+            const size_t rows = raw.size() / static_cast<size_t>(raw.nc());
+            if (rows == 0)
+            {
+                decay_grad = 0;
+                bias_grad = 0;
+                return;
+            }
+            launch_kernel(_cuda_delta_rule_gates_rows_gradient,
+                max_jobs(static_cast<int>(std::min<size_t>(rows * H, 1u << 30))), raw_grad.device(),
+                gradient_input.device(), raw.device(), decay.device(), bias.device(), rows, H);
+            _cuda_delta_rule_gates_heads_gradient<<<static_cast<unsigned int>(H), 256>>>(decay_grad.device(),
+                bias_grad.device(), gradient_input.device(), raw.device(), decay.device(), bias.device(), rows, H);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        __global__ void _cuda_hyper_mix(float* out, const float* x, const float* w, size_t rows, long D, long S)
+        {
+            const float scale = 1.0f / static_cast<float>(S);
+            for (auto i : grid_stride_range(0, rows * static_cast<size_t>(D)))
+            {
+                const size_t r = i / static_cast<size_t>(D);
+                const size_t d = i % static_cast<size_t>(D);
+                float sum = 0;
+                for (long s = 0; s < S; ++s)
+                {
+                    const size_t at = (r * S + s) * D + d;
+                    sum += w[at] * x[at];
+                }
+                out[i] = sum * scale;
+            }
+        }
+
+        __global__ void _cuda_hyper_mix_gradient(float* x_grad, float* w_grad, const float* gi, const float* x,
+            const float* w, size_t rows, long D, long S)
+        {
+            const float scale = 1.0f / static_cast<float>(S);
+            for (auto i : grid_stride_range(0, rows * static_cast<size_t>(S) * D))
+            {
+                const size_t r = i / (static_cast<size_t>(S) * D);
+                const size_t d = i % static_cast<size_t>(D);
+                const float g = gi[r * D + d] * scale;
+                x_grad[i] = w[i] * g;
+                w_grad[i] = x[i] * g;
+            }
+        }
+
+        __global__ void _cuda_hyper_inject(float* out, const float* x, const float* y, const float* inject,
+            size_t rows, long D, long S)
+        {
+            for (auto i : grid_stride_range(0, rows * static_cast<size_t>(S) * D))
+            {
+                const size_t rs = i / static_cast<size_t>(D);
+                const size_t r = rs / static_cast<size_t>(S);
+                const size_t d = i % static_cast<size_t>(D);
+                out[i] = x[i] + inject[rs] * y[r * D + d];
+            }
+        }
+
+        __global__ void _cuda_hyper_inject_y_gradient(float* y_grad, const float* gi, const float* inject, size_t rows,
+            long D, long S)
+        {
+            for (auto i : grid_stride_range(0, rows * static_cast<size_t>(D)))
+            {
+                const size_t r = i / static_cast<size_t>(D);
+                const size_t d = i % static_cast<size_t>(D);
+                float sum = 0;
+                for (long s = 0; s < S; ++s) sum += inject[r * S + s] * gi[(r * S + s) * D + d];
+                y_grad[i] += sum;
+            }
+        }
+
+        // One block per stream of a row: the threads read the values of the stream one after the other.
+        __global__ void _cuda_hyper_inject_weights_gradient(float* inject_grad, const float* gi, const float* y,
+            long D, long S)
+        {
+            __shared__ float sums[256];
+            const size_t rs = blockIdx.x;
+            const size_t r = rs / static_cast<size_t>(S);
+            const float* g = gi + rs * D;
+            const float* yr = y + r * D;
+            float part = 0;
+            for (long d = threadIdx.x; d < D; d += blockDim.x) part += g[d] * yr[d];
+            sums[threadIdx.x] = part;
+            __syncthreads();
+            for (unsigned int width = blockDim.x / 2; width > 0; width /= 2)
+            {
+                if (threadIdx.x < width) sums[threadIdx.x] += sums[threadIdx.x + width];
+                __syncthreads();
+            }
+            if (threadIdx.x == 0) inject_grad[rs] = sums[0];
+        }
+
+        void hyper_mix(
+            tensor& out,
+            const tensor& x,
+            const tensor& weights,
+            long streams
+        )
+        {
+            DLIB_CASSERT(streams > 0 && have_same_dimensions(x, weights));
+            DLIB_CASSERT(x.nc() == streams * out.nc() && x.size() == static_cast<size_t>(streams) * out.size());
+            const size_t rows = out.size() / static_cast<size_t>(out.nc());
+            if (rows == 0) return;
+            launch_kernel(_cuda_hyper_mix, max_jobs(static_cast<int>(std::min<size_t>(out.size(), 1u << 30))),
+                out.device(), x.device(), weights.device(), rows, out.nc(), streams);
+        }
+
+        void hyper_mix_gradient(
+            tensor& x_grad,
+            tensor& weights_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& weights,
+            long streams
+        )
+        {
+            DLIB_CASSERT(streams > 0 && have_same_dimensions(x, weights));
+            DLIB_CASSERT(x.nc() == streams * gradient_input.nc()
+                && x.size() == static_cast<size_t>(streams) * gradient_input.size());
+            DLIB_CASSERT(have_same_dimensions(x_grad, x) && have_same_dimensions(weights_grad, x));
+            const size_t rows = gradient_input.size() / static_cast<size_t>(gradient_input.nc());
+            if (rows == 0) return;
+            launch_kernel(_cuda_hyper_mix_gradient, max_jobs(static_cast<int>(std::min<size_t>(x.size(), 1u << 30))),
+                x_grad.device(), weights_grad.device(), gradient_input.device(), x.device(), weights.device(), rows,
+                gradient_input.nc(), streams);
+        }
+
+        void hyper_inject(
+            tensor& out,
+            const tensor& x,
+            const tensor& y,
+            const tensor& inject
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(out, x));
+            const long S = inject.nc();
+            const long D = y.nc();
+            DLIB_CASSERT(S > 0 && x.nc() == S * D && x.size() == static_cast<size_t>(S) * y.size());
+            const size_t rows = y.size() / static_cast<size_t>(D);
+            DLIB_CASSERT(inject.size() == static_cast<size_t>(S) * rows);
+            if (rows == 0) return;
+            launch_kernel(_cuda_hyper_inject, max_jobs(static_cast<int>(std::min<size_t>(x.size(), 1u << 30))),
+                out.device(), x.device(), y.device(), inject.device(), rows, D, S);
+        }
+
+        void hyper_inject_gradient(
+            tensor& y_grad,
+            tensor& inject_grad,
+            const tensor& gradient_input,
+            const tensor& y,
+            const tensor& inject
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(y_grad, y) && have_same_dimensions(inject_grad, inject));
+            const long S = inject.nc();
+            const long D = y.nc();
+            DLIB_CASSERT(S > 0 && gradient_input.nc() == S * D
+                && gradient_input.size() == static_cast<size_t>(S) * y.size());
+            const size_t rows = y.size() / static_cast<size_t>(D);
+            DLIB_CASSERT(inject.size() == static_cast<size_t>(S) * rows);
+            if (rows == 0) return;
+            launch_kernel(_cuda_hyper_inject_y_gradient,
+                max_jobs(static_cast<int>(std::min<size_t>(y.size(), 1u << 30))), y_grad.device(),
+                gradient_input.device(), inject.device(), rows, D, S);
+            _cuda_hyper_inject_weights_gradient<<<static_cast<unsigned int>(rows * S), 256>>>(inject_grad.device(),
+                gradient_input.device(), y.device(), D, S);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
         __global__ void _cuda_cross_entropy_compute_max(
             float* max_vals,
             const float* out_data,

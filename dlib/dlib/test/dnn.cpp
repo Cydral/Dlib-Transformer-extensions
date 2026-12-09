@@ -9,6 +9,7 @@
 #include <vector>
 #include <random>
 #include <numeric>
+#include <functional>
 #include "../dnn.h"
 
 #include "tester.h"
@@ -6719,6 +6720,974 @@ void test_multm_prev()
 
 // ----------------------------------------------------------------------------------------
 
+    /* The layers of the hybrid decoders of the qwen4 family: the short causal convolution,
+       the gated delta network, the hyper-connections and the gated attention. The operations
+       are checked against references in double precision and central differences of them,
+       the layers against those references and against central differences of their own
+       outputs, and the states of the prefill and incremental modes against whole sequences. */
+
+    void linear_attention_fill(tensor& t, dlib::rand& rnd, double scale = 1.0)
+    {
+        float* p = t.host();
+        for (size_t i = 0; i < t.size(); ++i) p[i] = static_cast<float>(rnd.get_random_gaussian() * scale);
+    }
+
+    // The causal convolution in double precision, history first, zeros before it.
+    std::vector<double> causal_conv1d_reference(const std::vector<double>& x, const std::vector<double>& w,
+        const std::vector<double>& hist, long B, long T, long C, long K, long D, bool silu)
+    {
+        const long H = (K - 1) * D;
+        std::vector<double> out(static_cast<size_t>(B * T * C));
+        for (long b = 0; b < B; ++b)
+            for (long t = 0; t < T; ++t)
+                for (long c = 0; c < C; ++c)
+                {
+                    double v = 0;
+                    for (long j = 0; j < K; ++j)
+                    {
+                        const long s = t - (K - 1 - j) * D;
+                        double in = 0;
+                        if (s >= 0) in = x[(b * T + s) * C + c];
+                        else if (!hist.empty() && s >= -H) in = hist[(b * H + H + s) * C + c];
+                        v += w[c * K + j] * in;
+                    }
+                    out[(b * T + t) * C + c] = silu ? v / (1 + std::exp(-v)) : v;
+                }
+        return out;
+    }
+
+    struct delta_rule_shape
+    {
+        long B, T, Hk, Dk, Hv, Dv;
+        double scale;
+        bool normalize;
+    };
+
+    // The recurrence of tt::gated_delta_rule() in double precision, from zeros.
+    std::vector<double> gated_delta_rule_reference(const delta_rule_shape& p, const std::vector<double>& qkv,
+        const std::vector<double>& gates)
+    {
+        const long W = 2 * p.Hk * p.Dk + p.Hv * p.Dv, G = p.Hv / p.Hk;
+        std::vector<double> out(static_cast<size_t>(p.B * p.T * p.Hv * p.Dv));
+        for (long b = 0; b < p.B; ++b)
+            for (long h = 0; h < p.Hv; ++h)
+            {
+                const long hk = h / G;
+                std::vector<double> S(static_cast<size_t>(p.Dk * p.Dv), 0.0), q(p.Dk), k(p.Dk);
+                for (long t = 0; t < p.T; ++t)
+                {
+                    const double* row = qkv.data() + (b * p.T + t) * W;
+                    double qq = 0, kk = 0;
+                    for (long i = 0; i < p.Dk; ++i)
+                    {
+                        q[i] = row[hk * p.Dk + i];
+                        k[i] = row[p.Hk * p.Dk + hk * p.Dk + i];
+                        qq += q[i] * q[i];
+                        kk += k[i] * k[i];
+                    }
+                    for (long i = 0; i < p.Dk; ++i)
+                    {
+                        q[i] *= p.normalize ? p.scale / std::sqrt(qq + 1e-6) : p.scale;
+                        k[i] *= p.normalize ? 1 / std::sqrt(kk + 1e-6) : 1;
+                    }
+                    const double a = std::exp(gates[(b * p.T + t) * 2 * p.Hv + h]);
+                    const double beta = gates[(b * p.T + t) * 2 * p.Hv + p.Hv + h];
+                    for (auto& s : S) s *= a;
+                    for (long j = 0; j < p.Dv; ++j)
+                    {
+                        double u = 0;
+                        for (long i = 0; i < p.Dk; ++i) u += S[i * p.Dv + j] * k[i];
+                        const double delta = beta * (row[2 * p.Hk * p.Dk + h * p.Dv + j] - u);
+                        for (long i = 0; i < p.Dk; ++i) S[i * p.Dv + j] += k[i] * delta;
+                    }
+                    for (long j = 0; j < p.Dv; ++j)
+                    {
+                        double o = 0;
+                        for (long i = 0; i < p.Dk; ++i) o += S[i * p.Dv + j] * q[i];
+                        out[((b * p.T + t) * p.Hv + h) * p.Dv + j] = o;
+                    }
+                }
+            }
+        return out;
+    }
+
+    // The largest difference between the central differences of f along v and the gradient g.
+    double linear_attention_gradient_error(std::vector<double>& v, const float* g, const std::function<double()>& f,
+        double h, size_t stride = 1)
+    {
+        double worst = 0;
+        for (size_t i = 0; i < v.size(); i += stride)
+        {
+            const double keep = v[i];
+            v[i] = keep + h;
+            const double fp = f();
+            v[i] = keep - h;
+            const double fm = f();
+            v[i] = keep;
+            const double num = (fp - fm) / (2 * h);
+            worst = std::max(worst, std::abs(num - g[i]) / std::max(1.0, std::abs(num)));
+        }
+        return worst;
+    }
+
+    void test_linear_attention_operations()
+    {
+        print_spinner();
+        dlib::rand rnd(21);
+        // The causal convolution, its gradients, and a sequence cut in two pieces.
+        for (long D : { 1L, 3L })
+            for (bool silu : { false, true })
+            {
+                const long B = 2, T = 7, C = 5, K = 4, H = (K - 1) * D;
+                resizable_tensor x(B, 1, T, C), w(1, 1, C, K), hist(B, 1, H, C), out, none;
+                linear_attention_fill(x, rnd);
+                linear_attention_fill(w, rnd, 0.5);
+                linear_attention_fill(hist, rnd);
+                tt::causal_conv1d(out, x, w, D, silu, hist);
+                std::vector<double> xd(x.host(), x.host() + x.size()), wd(w.host(), w.host() + w.size()),
+                    hd(hist.host(), hist.host() + hist.size());
+                const auto ref = causal_conv1d_reference(xd, wd, hd, B, T, C, K, D, silu);
+                double err = 0;
+                for (size_t i = 0; i < out.size(); ++i) err = std::max<double>(err, std::abs(out.host()[i] - ref[i]));
+                DLIB_TEST_MSG(err < 1e-5, err);
+
+                resizable_tensor whole, first(B, 1, 3, C), second(B, 1, T - 3, C), kept(B, 1, H, C), o1, o2;
+                tt::causal_conv1d(whole, x, w, D, silu, none);
+                tt::copy_tensor(false, first, 0, 0, 0, x, 0, 0, 0, 1, 3, C);
+                tt::copy_tensor(false, second, 0, 0, 0, x, 0, 3, 0, 1, T - 3, C);
+                kept = 0;
+                tt::copy_tensor(false, kept, 0, H - 3, 0, x, 0, 0, 0, 1, 3, C);
+                tt::causal_conv1d(o1, first, w, D, silu, none);
+                tt::causal_conv1d(o2, second, w, D, silu, kept);
+                double cut = 0;
+                for (long b = 0; b < B; ++b)
+                    for (long t = 0; t < T; ++t)
+                        for (long c = 0; c < C; ++c)
+                        {
+                            const float v = t < 3 ? o1.host()[(b * 3 + t) * C + c]
+                                : o2.host()[(b * (T - 3) + t - 3) * C + c];
+                            cut = std::max<double>(cut, std::abs(v - whole.host()[(b * T + t) * C + c]));
+                        }
+                DLIB_TEST_MSG(cut < 1e-6, cut);
+
+                resizable_tensor gi(B, 1, T, C), xg(B, 1, T, C), wg(1, 1, C, K);
+                linear_attention_fill(gi, rnd);
+                xg = 0;
+                tt::causal_conv1d_gradient(xg, wg, gi, x, w, D, silu, hist);
+                const std::vector<double> gd(gi.host(), gi.host() + gi.size());
+                auto f = [&]() {
+                    const auto o = causal_conv1d_reference(xd, wd, hd, B, T, C, K, D, silu);
+                    double s = 0;
+                    for (size_t i = 0; i < o.size(); ++i) s += o[i] * gd[i];
+                    return s;
+                };
+                const double ex = linear_attention_gradient_error(xd, xg.host(), f, 1e-5);
+                const double ew = linear_attention_gradient_error(wd, wg.host(), f, 1e-5);
+                DLIB_TEST_MSG(ex < 1e-3 && ew < 1e-3, ex << " " << ew);
+            }
+
+        // The recurrence of the gated delta networks, its state, its checkpoints and its gradients.
+        const delta_rule_shape shapes[] = {
+            { 2, 9, 2, 4, 4, 3, 0.5, true }, { 1, 7, 1, 3, 2, 5, 1.0, false }, { 2, 12, 1, 5, 3, 4, 0.45, true }
+        };
+        const long chunks[] = { 4, 3, 1 };
+        for (int n = 0; n < 3; ++n)
+        {
+            const delta_rule_shape& p = shapes[n];
+            const long W = 2 * p.Hk * p.Dk + p.Hv * p.Dv;
+            resizable_tensor qkv(p.B, 1, p.T, W), gates(p.B, 1, p.T, 2 * p.Hv), out, ckpt, none;
+            linear_attention_fill(qkv, rnd);
+            for (long r = 0; r < p.B * p.T; ++r)
+                for (long h = 0; h < p.Hv; ++h)
+                {
+                    gates.host()[r * 2 * p.Hv + h] = static_cast<float>(-0.05 - 0.5 * rnd.get_random_double());
+                    gates.host()[r * 2 * p.Hv + p.Hv + h] = static_cast<float>(0.1 + 0.8 * rnd.get_random_double());
+                }
+            tt::gated_delta_rule(out, none, ckpt, qkv, gates, p.Hk, p.Dk, p.Hv, static_cast<float>(p.scale),
+                p.normalize, chunks[n]);
+            std::vector<double> qd(qkv.host(), qkv.host() + qkv.size()), gd(gates.host(), gates.host() + gates.size());
+            const auto ref = gated_delta_rule_reference(p, qd, gd);
+            double err = 0;
+            for (size_t i = 0; i < out.size(); ++i) err = std::max<double>(err, std::abs(out.host()[i] - ref[i]));
+            DLIB_TEST_MSG(err < 1e-4, err);
+
+            // A state carries a sequence over two calls.
+            const long T1 = p.T / 2 + 1, T2 = p.T - T1;
+            resizable_tensor state(p.B, p.Hv, p.Dk, p.Dv), q1(p.B, 1, T1, W), q2(p.B, 1, T2, W),
+                g1(p.B, 1, T1, 2 * p.Hv), g2(p.B, 1, T2, 2 * p.Hv), o1, o2, unused;
+            state = 0;
+            tt::copy_tensor(false, q1, 0, 0, 0, qkv, 0, 0, 0, 1, T1, W);
+            tt::copy_tensor(false, q2, 0, 0, 0, qkv, 0, T1, 0, 1, T2, W);
+            tt::copy_tensor(false, g1, 0, 0, 0, gates, 0, 0, 0, 1, T1, 2 * p.Hv);
+            tt::copy_tensor(false, g2, 0, 0, 0, gates, 0, T1, 0, 1, T2, 2 * p.Hv);
+            tt::gated_delta_rule(o1, state, unused, q1, g1, p.Hk, p.Dk, p.Hv, static_cast<float>(p.scale),
+                p.normalize, 0);
+            tt::gated_delta_rule(o2, state, unused, q2, g2, p.Hk, p.Dk, p.Hv, static_cast<float>(p.scale),
+                p.normalize, 0);
+            double cut = 0;
+            const long V = p.Hv * p.Dv;
+            for (long b = 0; b < p.B; ++b)
+                for (long t = 0; t < p.T; ++t)
+                    for (long c = 0; c < V; ++c)
+                    {
+                        const float v = t < T1 ? o1.host()[(b * T1 + t) * V + c] : o2.host()[(b * T2 + t - T1) * V + c];
+                        cut = std::max<double>(cut, std::abs(v - out.host()[(b * p.T + t) * V + c]));
+                    }
+            DLIB_TEST_MSG(cut < 1e-5, cut);
+
+            resizable_tensor gi, dqkv, dgates;
+            gi.copy_size(out);
+            linear_attention_fill(gi, rnd);
+            dqkv.copy_size(qkv);
+            dgates.copy_size(gates);
+            tt::gated_delta_rule_gradient(dqkv, dgates, gi, qkv, gates, ckpt, p.Hk, p.Dk, p.Hv,
+                static_cast<float>(p.scale), p.normalize, chunks[n]);
+            const std::vector<double> god(gi.host(), gi.host() + gi.size());
+            auto f = [&]() {
+                const auto o = gated_delta_rule_reference(p, qd, gd);
+                double s = 0;
+                for (size_t i = 0; i < o.size(); ++i) s += o[i] * god[i];
+                return s;
+            };
+            const double eq = linear_attention_gradient_error(qd, dqkv.host(), f, 1e-5);
+            const double eg = linear_attention_gradient_error(gd, dgates.host(), f, 1e-5);
+            DLIB_TEST_MSG(eq < 2e-3 && eg < 2e-3, eq << " " << eg);
+        }
+
+        // The gates of the recurrence and their gradients.
+        {
+            const long H = 3, rows = 6;
+            resizable_tensor raw(rows, 1, 1, 2 * H), A(H), dt(H), gates, gi, rg, ag(H), bg(H);
+            linear_attention_fill(raw, rnd, 2.0);
+            linear_attention_fill(A, rnd);
+            linear_attention_fill(dt, rnd);
+            gates.copy_size(raw);
+            tt::delta_rule_gates(gates, raw, A, dt);
+            std::vector<double> rd(raw.host(), raw.host() + raw.size()), ad(A.host(), A.host() + A.size()),
+                dd(dt.host(), dt.host() + dt.size());
+            auto reference = [&]() {
+                std::vector<double> g(rd.size());
+                for (long r = 0; r < rows; ++r)
+                    for (long h = 0; h < H; ++h)
+                    {
+                        g[r * 2 * H + h] = -std::exp(ad[h]) * std::log1p(std::exp(rd[r * 2 * H + h] + dd[h]));
+                        g[r * 2 * H + H + h] = 1 / (1 + std::exp(-rd[r * 2 * H + H + h]));
+                    }
+                return g;
+            };
+            const auto expected = reference();
+            double err = 0;
+            for (size_t i = 0; i < gates.size(); ++i)
+                err = std::max<double>(err, std::abs(gates.host()[i] - expected[i]));
+            DLIB_TEST_MSG(err < 1e-5, err);
+            gi.copy_size(raw);
+            rg.copy_size(raw);
+            linear_attention_fill(gi, rnd);
+            tt::delta_rule_gates_gradient(rg, ag, bg, gi, raw, A, dt);
+            const std::vector<double> gid(gi.host(), gi.host() + gi.size());
+            auto f = [&]() {
+                const auto g = reference();
+                double s = 0;
+                for (size_t i = 0; i < g.size(); ++i) s += g[i] * gid[i];
+                return s;
+            };
+            const double e = std::max({ linear_attention_gradient_error(rd, rg.host(), f, 1e-6),
+                linear_attention_gradient_error(ad, ag.host(), f, 1e-6),
+                linear_attention_gradient_error(dd, bg.host(), f, 1e-6) });
+            DLIB_TEST_MSG(e < 1e-3, e);
+        }
+
+        // The mix and the injection of the streams of hyper-connections.
+        {
+            const long B = 2, T = 3, S = 4, D = 5;
+            resizable_tensor x(B, 1, T, S * D), w(B, 1, T, S * D), out(B, 1, T, D), gi(B, 1, T, D), xg, wg;
+            linear_attention_fill(x, rnd);
+            linear_attention_fill(w, rnd);
+            linear_attention_fill(gi, rnd);
+            tt::hyper_mix(out, x, w, S);
+            xg.copy_size(x);
+            wg.copy_size(x);
+            tt::hyper_mix_gradient(xg, wg, gi, x, w, S);
+            double err = 0;
+            for (long r = 0; r < B * T; ++r)
+                for (long d = 0; d < D; ++d)
+                {
+                    double s = 0;
+                    for (long st = 0; st < S; ++st)
+                    {
+                        const size_t at = (r * S + st) * D + d;
+                        s += w.host()[at] * x.host()[at];
+                        err = std::max<double>(err, std::abs(xg.host()[at] - w.host()[at] * gi.host()[r * D + d] / S));
+                        err = std::max<double>(err, std::abs(wg.host()[at] - x.host()[at] * gi.host()[r * D + d] / S));
+                    }
+                    err = std::max<double>(err, std::abs(out.host()[r * D + d] - s / S));
+                }
+            DLIB_TEST_MSG(err < 1e-5, err);
+
+            resizable_tensor y(B, 1, T, D), inject(B, 1, T, S), o, g2(B, 1, T, S * D), yg(B, 1, T, D), ig(B, 1, T, S);
+            linear_attention_fill(y, rnd);
+            linear_attention_fill(inject, rnd);
+            linear_attention_fill(g2, rnd);
+            o.copy_size(x);
+            tt::hyper_inject(o, x, y, inject);
+            yg = 0;
+            tt::hyper_inject_gradient(yg, ig, g2, y, inject);
+            err = 0;
+            for (long r = 0; r < B * T; ++r)
+            {
+                for (long st = 0; st < S; ++st)
+                {
+                    double s = 0;
+                    for (long d = 0; d < D; ++d)
+                    {
+                        const size_t at = (r * S + st) * D + d;
+                        err = std::max<double>(err, std::abs(o.host()[at] - x.host()[at]
+                            - inject.host()[r * S + st] * y.host()[r * D + d]));
+                        s += g2.host()[at] * y.host()[r * D + d];
+                    }
+                    err = std::max<double>(err, std::abs(ig.host()[r * S + st] - s));
+                }
+                for (long d = 0; d < D; ++d)
+                {
+                    double s = 0;
+                    for (long st = 0; st < S; ++st) s += inject.host()[r * S + st] * g2.host()[(r * S + st) * D + d];
+                    err = std::max<double>(err, std::abs(yg.host()[r * D + d] - s));
+                }
+            }
+            DLIB_TEST_MSG(err < 1e-5, err);
+        }
+    }
+
+    template <long E, long Hk, long Dk, long Hv, long Dv, delta_output_gate GATE>
+    void check_gated_deltanet_against_reference(long B, long T, unsigned long seed)
+    {
+        using net_type = add_layer<gated_deltanet_<E, Hk, Dk, Hv, Dv, 4, GATE>, input_tensor>;
+        net_type net;
+        resizable_tensor x(B, 1, T, E), staged, R;
+        tt::tensor_rand rnd(seed);
+        rnd.fill_gaussian(x);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.forward(x);
+        R.copy_size(net.get_output());
+        rnd.fill_gaussian(R);
+        net.back_propagate_error(x, R);
+        const tensor& P = net.layer_details().get_layer_params();
+        const resizable_tensor G = net.get_parameter_gradient();
+        const resizable_tensor DX = net.get_final_data_gradient();
+        const long C = 2 * Hk * Dk + Hv * Dv, V = Hv * Dv, K = 4, N = B * T;
+        std::vector<double> p(P.host(), P.host() + P.size()), xd(x.host(), x.host() + x.size());
+        const std::vector<double> rd(R.host(), R.host() + R.size());
+        auto f = [&]() {
+            size_t o = 0;
+            const double* Wqkv = p.data() + o; o += E * C;
+            const double* Wz = p.data() + o; o += E * V;
+            const double* Wab = p.data() + o; o += E * 2 * Hv;
+            const std::vector<double> taps(p.begin() + o, p.begin() + o + C * K); o += C * K;
+            const double* A = p.data() + o; o += Hv;
+            const double* dt = p.data() + o; o += Hv;
+            const double* nw = p.data() + o; o += Dv;
+            const double* Wo = p.data() + o;
+            std::vector<double> pre(N * C), z(N * V), ab(N * 2 * Hv), gates(N * 2 * Hv), y(N * V);
+            auto project = [&](const double* Wm, long cols, std::vector<double>& out) {
+                for (long r = 0; r < N; ++r)
+                    for (long c = 0; c < cols; ++c)
+                    {
+                        double s = 0;
+                        for (long e = 0; e < E; ++e) s += xd[r * E + e] * Wm[e * cols + c];
+                        out[r * cols + c] = s;
+                    }
+            };
+            project(Wqkv, C, pre);
+            project(Wz, V, z);
+            project(Wab, 2 * Hv, ab);
+            const auto qkv = causal_conv1d_reference(pre, taps, std::vector<double>(), B, T, C, K, 1, true);
+            for (long r = 0; r < N; ++r)
+                for (long h = 0; h < Hv; ++h)
+                {
+                    gates[r * 2 * Hv + h] = -std::exp(A[h]) * std::log1p(std::exp(ab[r * 2 * Hv + h] + dt[h]));
+                    gates[r * 2 * Hv + Hv + h] = 1 / (1 + std::exp(-ab[r * 2 * Hv + Hv + h]));
+                }
+            const delta_rule_shape shape = { B, T, Hk, Dk, Hv, Dv,
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(Dk))), true };
+            const auto core = gated_delta_rule_reference(shape, qkv, gates);
+            for (long r = 0; r < N; ++r)
+                for (long h = 0; h < Hv; ++h)
+                {
+                    double ms = 0;
+                    for (long d = 0; d < Dv; ++d) ms += core[r * V + h * Dv + d] * core[r * V + h * Dv + d];
+                    ms = 1 / std::sqrt(ms / Dv + 1e-6);
+                    for (long d = 0; d < Dv; ++d)
+                    {
+                        const double zz = z[r * V + h * Dv + d];
+                        const double gate = GATE == delta_output_gate::sigmoid ? 1 / (1 + std::exp(-zz))
+                            : zz / (1 + std::exp(-zz));
+                        y[r * V + h * Dv + d] = core[r * V + h * Dv + d] * ms * (1 + nw[d]) * gate;
+                    }
+                }
+            double s = 0;
+            for (long r = 0; r < N; ++r)
+                for (long e = 0; e < E; ++e)
+                {
+                    double v = 0;
+                    for (long c = 0; c < V; ++c) v += y[r * V + c] * Wo[c * E + e];
+                    s += v * rd[r * E + e];
+                }
+            return s;
+        };
+        double forward = 0;
+        for (size_t i = 0; i < R.size(); ++i) forward += static_cast<double>(net.get_output().host()[i]) * R.host()[i];
+        DLIB_TEST_MSG(std::abs(forward - f()) < 1e-4 * std::max(1.0, std::abs(forward)), forward << " " << f());
+        const double ep = linear_attention_gradient_error(p, G.host(), f, 1e-6);
+        const double ex = linear_attention_gradient_error(xd, DX.host(), f, 1e-6);
+        DLIB_TEST_MSG(ep < 1e-3 && ex < 1e-3, ep << " " << ex);
+    }
+
+    void test_gated_deltanet()
+    {
+        print_spinner();
+        check_gated_deltanet_against_reference<8, 2, 4, 4, 3, delta_output_gate::sigmoid>(2, 6, 1);
+        check_gated_deltanet_against_reference<6, 1, 5, 1, 4, delta_output_gate::silu>(1, 5, 2);
+        // More tokens than the checkpoint interval.
+        check_gated_deltanet_against_reference<8, 2, 4, 4, 3, delta_output_gate::sigmoid>(1, 70, 3);
+
+        // The prefill of a part of a sequence then the incremental steps give the whole sequence.
+        using net_type = gated_deltanet<6, 1, 4, 2, 3, causal_conv1d<4, 2, true, input_tensor>>;
+        net_type net;
+        resizable_tensor x(2, 1, 7, 6), staged;
+        tt::tensor_rand rnd(4);
+        rnd.fill_gaussian(x);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.forward(x);
+        const resizable_tensor whole = net.get_output();
+        network_context::set_inference_mode(network_context::inference_mode::prefill);
+        resizable_tensor part(2, 1, 4, 6);
+        tt::copy_tensor(false, part, 0, 0, 0, x, 0, 0, 0, 1, 4, 6);
+        net.forward(part);
+        double err = 0;
+        for (long b = 0; b < 2; ++b)
+            for (long t = 0; t < 4; ++t)
+                for (long c = 0; c < 6; ++c)
+                    err = std::max<double>(err, std::abs(net.get_output().host()[(b * 4 + t) * 6 + c]
+                        - whole.host()[(b * 7 + t) * 6 + c]));
+        network_context::set_inference_mode(network_context::inference_mode::incremental);
+        for (long t = 4; t < 7; ++t)
+        {
+            resizable_tensor step(2, 1, 1, 6);
+            tt::copy_tensor(false, step, 0, 0, 0, x, 0, t, 0, 1, 1, 6);
+            net.forward(step);
+            for (long b = 0; b < 2; ++b)
+                for (long c = 0; c < 6; ++c)
+                    err = std::max<double>(err, std::abs(net.get_output().host()[b * 6 + c]
+                        - whole.host()[(b * 7 + t) * 6 + c]));
+        }
+        network_context::set_inference_mode(network_context::inference_mode::training);
+        DLIB_TEST_MSG(err < 1e-5, err);
+
+        // A layer reads back what it wrote, and refuses another geometry.
+        std::ostringstream out;
+        serialize(net, out);
+        net_type back;
+        std::istringstream in(out.str());
+        deserialize(back, in);
+        back.to_tensor(one.begin(), one.end(), staged);
+        back.forward(x);
+        DLIB_TEST(max(abs(mat(back.get_output()) - mat(whole))) == 0);
+        gated_deltanet_<6, 1, 4, 2, 3> written;
+        gated_deltanet_<6, 1, 4, 1, 3> other;
+        std::ostringstream o2;
+        serialize(written, o2);
+        std::istringstream i2(o2.str());
+        bool refused = false;
+        try { deserialize(other, i2); } catch (serialization_error&) { refused = true; }
+        DLIB_TEST(refused);
+    }
+
+    template <typename SUBNET> using hyper_test_block = linear_no_bias<6, silu<linear_no_bias<6, SUBNET>>>;
+
+    void test_hyper_connections()
+    {
+        print_spinner();
+        using net_type = hyper_merge<3, 4, hyper_block<3, 4, hyper_test_block, hyper_block<3, 4, hyper_test_block,
+            hyper_expand<3, input_tensor>>>>;
+        net_type net;
+        resizable_tensor x(2, 1, 5, 6), staged, R;
+        tt::tensor_rand rnd(3);
+        rnd.fill_gaussian(x);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.forward(x);
+        R.copy_size(net.get_output());
+        rnd.fill_gaussian(R);
+        net.back_propagate_error(x, R);
+        const resizable_tensor dx = net.get_final_data_gradient();
+        std::vector<resizable_tensor> grads;
+        visit_layer_parameter_gradients(net, [&](size_t, tensor& g) { grads.emplace_back(); grads.back() = g; });
+        auto f = [&](const resizable_tensor& in) {
+            net.forward(in);
+            return static_cast<double>(dot(net.get_output(), R));
+        };
+        // Central differences in single precision, with steps the outputs of the layers resolve.
+        const float h = 1e-2f;
+        double worst = 0, scale = 0;
+        resizable_tensor xp = x;
+        for (size_t i = 0; i < x.size(); i += 3)
+        {
+            const float keep = xp.host()[i];
+            xp.host()[i] = keep + h;
+            const double fp = f(xp);
+            xp.host()[i] = keep - h;
+            const double fm = f(xp);
+            xp.host()[i] = keep;
+            const double num = (fp - fm) / (2 * h);
+            worst = std::max(worst, std::abs(num - dx.host()[i]));
+            scale = std::max(scale, std::abs(num));
+        }
+        size_t which = 0;
+        visit_layer_parameters(net, [&](size_t, tensor& p) {
+            const resizable_tensor& g = grads[which++];
+            if (p.size() == 0 || g.size() != p.size()) return;
+            for (size_t i = 0; i < p.size(); i += 5)
+            {
+                const float keep = p.host()[i];
+                p.host()[i] = keep + h;
+                const double fp = f(x);
+                p.host()[i] = keep - h;
+                const double fm = f(x);
+                p.host()[i] = keep;
+                const double num = (fp - fm) / (2 * h);
+                worst = std::max(worst, std::abs(num - g.host()[i]));
+                scale = std::max(scale, std::abs(num));
+            }
+        });
+        DLIB_TEST_MSG(worst < 2e-2 * std::max(1.0, scale), worst << " " << scale);
+
+        net.forward(x);
+        const resizable_tensor first = net.get_output();
+        std::ostringstream out;
+        serialize(net, out);
+        net_type back;
+        std::istringstream in(out.str());
+        deserialize(back, in);
+        back.to_tensor(one.begin(), one.end(), staged);
+        back.forward(x);
+        DLIB_TEST(max(abs(mat(back.get_output()) - mat(first))) == 0);
+    }
+
+    template <typename SUBNET> using ple_tokens = add_tag_layer<4411, SUBNET>;
+    template <typename SUBNET> using gate_input = add_tag_layer<4412, SUBNET>;
+
+    // The largest difference between the gradients of a network and the central differences of the dot product
+    // of its output with R, over its parameters, one in every step, with steps of h.
+    template <typename NET, typename INPUT>
+    double central_difference_error(NET& net, const INPUT& in, const resizable_tensor& R, size_t step, float h,
+        double& scale)
+    {
+        net.back_propagate_error(in, R);
+        std::vector<resizable_tensor> grads;
+        visit_layer_parameter_gradients(net, [&](size_t, tensor& g) { grads.emplace_back(); grads.back() = g; });
+        auto f = [&]() {
+            net.forward(in);
+            return static_cast<double>(dot(net.get_output(), R));
+        };
+        double worst = 0;
+        size_t which = 0;
+        visit_layer_parameters(net, [&](size_t, tensor& p) {
+            const resizable_tensor& g = grads[which++];
+            if (p.size() == 0 || g.size() != p.size()) return;
+            for (size_t i = 0; i < p.size(); i += step)
+            {
+                const float keep = p.host()[i];
+                double num[2];
+                for (int k = 0; k < 2; ++k)
+                {
+                    const float d = k == 0 ? h : h / 2;
+                    p.host()[i] = keep + d;
+                    const double fp = f();
+                    p.host()[i] = keep - d;
+                    const double fm = f();
+                    num[k] = (fp - fm) / (2 * d);
+                }
+                p.host()[i] = keep;
+                // A step that crosses a kink, such as that of a signed square root at 0, gives two slopes apart.
+                if (std::abs(num[0] - num[1]) > 1e-2 * std::max(1.0, std::abs(num[1]))) continue;
+                worst = std::max(worst, std::abs(num[1] - g.host()[i]));
+                scale = std::max(scale, std::abs(num[1]));
+            }
+        });
+        return worst;
+    }
+
+    void test_ngram_embeddings()
+    {
+        print_spinner();
+        // The hash of Qwen4-35B-A3B, as its GGUF files give it.
+        {
+            std::vector<uint64_t> m, sizes, offsets;
+            impl::ngram_hash_tables(248320, 3, 8, 10000000, 0, 1234, m, sizes, offsets);
+            DLIB_TEST(m.size() == 3 && m[0] == 23703573157769ull && m[1] == 20109073645365ull
+                && m[2] == 8052911324071ull);
+            const uint64_t expected[16] = { 10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169,
+                10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339 };
+            DLIB_TEST(sizes.size() == 16 && offsets.size() == 16);
+            uint64_t total = 0;
+            for (size_t h = 0; h < 16; ++h)
+            {
+                DLIB_TEST(sizes[h] == expected[h] && offsets[h] == total);
+                total += sizes[h];
+            }
+        }
+
+        // The tokens projected into two streams, then the per-layer embeddings, the end of text being token 5.
+        using ple_layer = ngram_embeddings_<2, 3, 2, 4, 4, ple_tokens>;
+        using net_type = ngram_embeddings<2, 3, 2, 4, 4, ple_tokens, hyper_expand<2, linear_no_bias<8,
+            ple_tokens<input<matrix<int, 0, 1>>>>>>;
+        net_type net(ple_layer(16, 5, 11));
+        DLIB_TEST(net.layer_details().table_rows() == 11 + 13 + 17 + 19);
+        std::vector<matrix<int, 0, 1>> samples(2);
+        samples[0] = { 1, 2, 3, 5, 4, 4, 2, 7, 8, 1 };
+        samples[1] = { 9, 9, 5, 5, 1, 0, 3, 6, 2, 2 };
+        resizable_tensor x;
+        net.to_tensor(samples.begin(), samples.end(), x);
+        net.forward(x);
+        resizable_tensor R;
+        R.copy_size(net.get_output());
+        tt::tensor_rand rnd(5);
+        rnd.fill_gaussian(R);
+        double scale = 0;
+        // Steps of 1e-3: the norms of the keys make the output steep along the small values of the table.
+        const double worst = central_difference_error(net, x, R, 3, 1e-3f, scale);
+        DLIB_TEST_MSG(worst < 1e-2 * std::max(1.0, scale), worst << " " << scale);
+
+        /*
+            An end of text cuts the n-grams: the third step of 3 5 4 and of 7 5 4 reads the n-grams 4 5 and 4 5 5
+            in both, and its convolution no earlier step, so that both give the same output, which 3 6 4 does not.
+        */
+        {
+            auto third = [&](const matrix<int, 0, 1>& tokens) {
+                std::vector<matrix<int, 0, 1>> one_sample(1, tokens);
+                net.to_tensor(one_sample.begin(), one_sample.end(), x);
+                net.forward(x);
+                matrix<float> step(16, 1);
+                for (long c = 0; c < 16; ++c) step(c) = net.get_output().host()[2 * 16 + c];
+                return step;
+            };
+            const matrix<float> a = third({ 3, 5, 4 }), b = third({ 7, 5, 4 }), c = third({ 3, 6, 4 });
+            DLIB_TEST(max(abs(a - b)) == 0);
+            DLIB_TEST(max(abs(a - c)) > 1e-6);
+        }
+
+        // The prefill then the incremental steps give the whole sequence.
+        {
+            std::vector<matrix<int, 0, 1>> whole_seq(1, samples[0]);
+            net.to_tensor(whole_seq.begin(), whole_seq.end(), x);
+            network_context::set_inference_mode(network_context::inference_mode::full);
+            net.forward(x);
+            const resizable_tensor whole = net.get_output();
+            network_context::set_inference_mode(network_context::inference_mode::prefill);
+            // The first six tokens, then the four others one by one.
+            std::vector<matrix<int, 0, 1>> part(1, rowm(samples[0], range(0, 5)));
+            net.to_tensor(part.begin(), part.end(), x);
+            net.forward(x);
+            double err = 0;
+            for (long i = 0; i < 6 * 16; ++i)
+                err = std::max<double>(err, std::abs(net.get_output().host()[i] - whole.host()[i]));
+            network_context::set_inference_mode(network_context::inference_mode::incremental);
+            for (long t = 6; t < 10; ++t)
+            {
+                std::vector<matrix<int, 0, 1>> step(1, rowm(samples[0], range(t, t)));
+                net.to_tensor(step.begin(), step.end(), x);
+                net.forward(x);
+                for (long c = 0; c < 16; ++c)
+                    err = std::max<double>(err, std::abs(net.get_output().host()[c] - whole.host()[t * 16 + c]));
+            }
+            network_context::set_inference_mode(network_context::inference_mode::training);
+            DLIB_TEST_MSG(err < 1e-5, err);
+        }
+
+        // A copy through serialization gives the same outputs; another geometry is refused.
+        {
+            net.to_tensor(samples.begin(), samples.end(), x);
+            net.forward(x);
+            const resizable_tensor first = net.get_output();
+            std::ostringstream out;
+            serialize(net, out);
+            net_type back;
+            std::istringstream in(out.str());
+            deserialize(back, in);
+            back.forward(x);
+            DLIB_TEST(max(abs(mat(back.get_output()) - mat(first))) == 0);
+            DLIB_TEST(back.layer_details().get_eos_id() == 5 && back.layer_details().table_rows() == 60);
+            ngram_embeddings<2, 3, 1, 4, 4, ple_tokens, hyper_expand<2, linear_no_bias<8,
+                ple_tokens<input<matrix<int, 0, 1>>>>>> other;
+            std::istringstream again(out.str());
+            bool refused = false;
+            try { deserialize(other, again); } catch (serialization_error&) { refused = true; }
+            DLIB_TEST(refused);
+        }
+    }
+
+    void test_sigmoid_gate()
+    {
+        print_spinner();
+        // A gated branch beside the input: out = x + sigmoid(x*w) * silu(x*W).
+        using net_type = add_prev<gate_input, sigmoid_gate<gate_input, silu<linear_no_bias<6, gate_input<
+            linear_no_bias<6, input_tensor>>>>>>;
+        net_type net;
+        resizable_tensor x(2, 1, 5, 4), staged;
+        tt::tensor_rand rnd(11);
+        rnd.fill_gaussian(x);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.forward(x);
+        resizable_tensor R;
+        R.copy_size(net.get_output());
+        rnd.fill_gaussian(R);
+        double scale = 0;
+        const double worst = central_difference_error(net, x, R, 1, 1e-2f, scale);
+        DLIB_TEST_MSG(worst < 1e-2 * std::max(1.0, scale), worst << " " << scale);
+        // Each row is the branch weighed by the sigmoid of the product of the tagged row with the weights.
+        net.forward(x);
+        const tensor& w = layer<1>(net).layer_details().get_layer_params();
+        const tensor& in = layer<gate_input>(net).get_output();
+        const tensor& branch = layer<2>(net).get_output();
+        const tensor& out = layer<1>(net).get_output();
+        double gap = 0;
+        for (long r = 0; r < 10; ++r)
+        {
+            double z = 0;
+            for (long c = 0; c < 6; ++c) z += in.host()[r * 6 + c] * w.host()[c];
+            const double g = 1 / (1 + std::exp(-z));
+            for (long c = 0; c < 6; ++c)
+                gap = std::max(gap, std::abs(g * branch.host()[r * 6 + c] - out.host()[r * 6 + c]));
+        }
+        DLIB_TEST_MSG(gap < 1e-5, gap);
+        std::ostringstream o;
+        serialize(net, o);
+        net_type back;
+        std::istringstream i(o.str());
+        deserialize(back, i);
+        back.forward(x);
+        DLIB_TEST(max(abs(mat(back.get_output()) - mat(net.get_output()))) == 0);
+    }
+
+    void test_gated_attention()
+    {
+        print_spinner();
+        {
+            gqa_attention_<16, 2, 1, 8, true, true, true, 4> l;
+            auto res = test_layer(l, dlib::timpl::test_layer_params({ 0, 1, 0, 16 }));
+            DLIB_TEST_MSG(res, res);
+        }
+        {
+            gqa_attention_<16, 4, 2, 4, false, true, true> l;
+            auto res = test_layer(l, dlib::timpl::test_layer_params({ 0, 1, 0, 16 }));
+            DLIB_TEST_MSG(res, res);
+        }
+        // The rotary embedding of a head turns its first values only, the others keep theirs.
+        {
+            gqa_attention_<16, 2, 1, 8, false, true, false, 4> partial;
+            gqa_attention_<16, 2, 1, 8, false, true, false, 0> whole;
+            DLIB_TEST(std::abs(partial.get_rope_cos_probe(3, 1) - std::cos(3.0 * std::pow(10000.0, -2.0 / 4))) < 1e-5);
+            DLIB_TEST(partial.get_rope_cos_probe(3, 2) == 1.0f && partial.get_rope_cos_probe(3, 3) == 1.0f);
+            DLIB_TEST(std::abs(whole.get_rope_cos_probe(3, 1) - std::cos(3.0 * std::pow(10000.0, -2.0 / 8))) < 1e-5);
+        }
+        // The prefill then the incremental steps of the gated attention give the whole sequence.
+        {
+            using net_type = gated_gqa_attention<16, 2, 1, 8, 4, input_tensor>;
+            net_type net;
+            resizable_tensor x(1, 1, 6, 16), staged;
+            tt::tensor_rand rnd(8);
+            rnd.fill_gaussian(x);
+            const std::vector<resizable_tensor> one(1, x);
+            net.to_tensor(one.begin(), one.end(), staged);
+            network_context::set_inference_mode(network_context::inference_mode::full);
+            net.forward(x);
+            const resizable_tensor whole = net.get_output();
+            // A cache that holds the whole sequence, which a shorter one would slide.
+            network_context::set_kv_cache_capacity(16);
+            network_context::set_inference_mode(network_context::inference_mode::prefill);
+            resizable_tensor part(1, 1, 4, 16);
+            tt::copy_tensor(false, part, 0, 0, 0, x, 0, 0, 0, 1, 4, 16);
+            net.forward(part);
+            double err = 0;
+            for (long i = 0; i < 4 * 16; ++i)
+                err = std::max<double>(err, std::abs(net.get_output().host()[i] - whole.host()[i]));
+            network_context::set_inference_mode(network_context::inference_mode::incremental);
+            for (long t = 4; t < 6; ++t)
+            {
+                resizable_tensor step(1, 1, 1, 16);
+                tt::copy_tensor(false, step, 0, 0, 0, x, 0, t, 0, 1, 1, 16);
+                net.forward(step);
+                for (long c = 0; c < 16; ++c)
+                    err = std::max<double>(err, std::abs(net.get_output().host()[c] - whole.host()[t * 16 + c]));
+            }
+            network_context::set_inference_mode(network_context::inference_mode::training);
+            network_context::set_kv_cache_capacity(0);
+            DLIB_TEST_MSG(err < 1e-4, err);
+
+            std::ostringstream out;
+            serialize(net, out);
+            net_type back;
+            std::istringstream in(out.str());
+            deserialize(back, in);
+            DLIB_TEST(back.layer_details().get_layer_params().size() == net.layer_details().get_layer_params().size());
+            // A layer without the gate refuses the parameters of one with it.
+            gqa_attention<16, 2, 1, 8, input_tensor, true> plain;
+            std::istringstream again(out.str());
+            bool refused = false;
+            try { deserialize(plain, again); } catch (serialization_error&) { refused = true; }
+            DLIB_TEST(refused);
+        }
+    }
+
+    void test_hybrid_layers()
+    {
+        test_linear_attention_operations();
+        test_gated_deltanet();
+        test_hyper_connections();
+        test_ngram_embeddings();
+        test_sigmoid_gate();
+        test_gated_attention();
+        {
+            print_spinner();
+            causal_conv1d_<4, 1, true> l;
+            auto res = test_layer(l, dlib::timpl::test_layer_params({ 0, 1, 0, 0 }));
+            DLIB_TEST_MSG(res, res);
+        }
+        {
+            print_spinner();
+            causal_conv1d_<3, 2, false> l;
+            auto res = test_layer(l, dlib::timpl::test_layer_params({ 0, 1, 0, 0 }));
+            DLIB_TEST_MSG(res, res);
+        }
+        {
+            print_spinner();
+            hyper_expand_<3> l;
+            auto res = test_layer(l, dlib::timpl::test_layer_params({ 0, 1, 0, 0 }));
+            DLIB_TEST_MSG(res, res);
+        }
+        {
+            print_spinner();
+            hyper_norm_<2> l;
+            auto res = test_layer(l, dlib::timpl::test_layer_params({ 0, 1, 0, 8 }));
+            DLIB_TEST_MSG(res, res);
+        }
+        {
+            print_spinner();
+            hyper_mix_<2, 3> l;
+            auto res = test_layer(l, dlib::timpl::test_layer_params({ 0, 1, 0, 8 }));
+            DLIB_TEST_MSG(res, res);
+        }
+    }
+
+#ifdef DLIB_USE_CUDA
+    // The operations of the hybrid layers on the device against the processor code.
+    void compare_hybrid_operations_cpu_vs_cuda()
+    {
+        print_spinner();
+        dlib::rand rnd(31);
+        const long B = 2, T = 37, Hk = 2, Dk = 40, Hv = 4, Dv = 37, W = 2 * Hk * Dk + Hv * Dv, chunk = 8;
+        resizable_tensor qkv(B, 1, T, W), gates(B, 1, T, 2 * Hv), s1(B, Hv, Dk, Dv), s2, o1, o2, c1, c2;
+        linear_attention_fill(qkv, rnd);
+        linear_attention_fill(s1, rnd, 0.2);
+        s2 = s1;
+        for (long r = 0; r < B * T; ++r)
+            for (long h = 0; h < Hv; ++h)
+            {
+                gates.host()[r * 2 * Hv + h] = static_cast<float>(-0.05 - 0.5 * rnd.get_random_double());
+                gates.host()[r * 2 * Hv + Hv + h] = static_cast<float>(0.1 + 0.8 * rnd.get_random_double());
+            }
+        cpu::gated_delta_rule(o1, s1, c1, qkv, gates, Hk, Dk, Hv, 0.3f, true, chunk);
+        cuda::gated_delta_rule(o2, s2, c2, qkv, gates, Hk, Dk, Hv, 0.3f, true, chunk);
+        DLIB_TEST(max(abs(mat(o1) - mat(o2))) < 1e-3);
+        DLIB_TEST(max(abs(mat(s1) - mat(s2))) < 1e-3);
+        DLIB_TEST(max(abs(mat(c1) - mat(c2))) < 1e-3);
+        resizable_tensor gi, q1, q2, g1, g2;
+        gi.copy_size(o1);
+        linear_attention_fill(gi, rnd);
+        q1.copy_size(qkv);
+        q2.copy_size(qkv);
+        g1.copy_size(gates);
+        g2.copy_size(gates);
+        cpu::gated_delta_rule_gradient(q1, g1, gi, qkv, gates, c1, Hk, Dk, Hv, 0.3f, true, chunk);
+        cuda::gated_delta_rule_gradient(q2, g2, gi, qkv, gates, c1, Hk, Dk, Hv, 0.3f, true, chunk);
+        DLIB_TEST(max(abs(mat(q1) - mat(q2))) < 1e-2);
+        DLIB_TEST(max(abs(mat(g1) - mat(g2))) < 1e-2);
+
+        const long C = 37, K = 4, D = 3;
+        resizable_tensor x(B, 1, T, C), w(1, 1, C, K), hist(B, 1, (K - 1) * D, C), y1, y2, xg1(B, 1, T, C),
+            xg2(B, 1, T, C), wg1(1, 1, C, K), wg2(1, 1, C, K), cg(B, 1, T, C);
+        linear_attention_fill(x, rnd);
+        linear_attention_fill(w, rnd, 0.5);
+        linear_attention_fill(hist, rnd);
+        linear_attention_fill(cg, rnd);
+        cpu::causal_conv1d(y1, x, w, D, true, hist);
+        cuda::causal_conv1d(y2, x, w, D, true, hist);
+        DLIB_TEST(max(abs(mat(y1) - mat(y2))) < 1e-5);
+        xg1 = 0.5f;
+        xg2 = 0.5f;
+        cpu::causal_conv1d_gradient(xg1, wg1, cg, x, w, D, true, hist);
+        cuda::causal_conv1d_gradient(xg2, wg2, cg, x, w, D, true, hist);
+        DLIB_TEST(max(abs(mat(xg1) - mat(xg2))) < 1e-4);
+        DLIB_TEST(max(abs(mat(wg1) - mat(wg2))) < 1e-3);
+
+        const long H = 5;
+        resizable_tensor raw(B, 1, T, 2 * H), A(H), dt(H), r1, r2, gq, rg1, rg2, ag1(H), ag2(H), bg1(H), bg2(H);
+        linear_attention_fill(raw, rnd, 2);
+        linear_attention_fill(A, rnd);
+        linear_attention_fill(dt, rnd);
+        r1.copy_size(raw);
+        r2.copy_size(raw);
+        cpu::delta_rule_gates(r1, raw, A, dt);
+        cuda::delta_rule_gates(r2, raw, A, dt);
+        DLIB_TEST(max(abs(mat(r1) - mat(r2))) < 1e-5);
+        gq.copy_size(raw);
+        linear_attention_fill(gq, rnd);
+        rg1.copy_size(raw);
+        rg2.copy_size(raw);
+        cpu::delta_rule_gates_gradient(rg1, ag1, bg1, gq, raw, A, dt);
+        cuda::delta_rule_gates_gradient(rg2, ag2, bg2, gq, raw, A, dt);
+        DLIB_TEST(max(abs(mat(rg1) - mat(rg2))) < 1e-4);
+        DLIB_TEST(max(abs(mat(ag1) - mat(ag2))) < 1e-3 && max(abs(mat(bg1) - mat(bg2))) < 1e-3);
+
+        const long S = 4, E = 37;
+        resizable_tensor hx(B, 1, T, S * E), hw(B, 1, T, S * E), m1(B, 1, T, E), m2(B, 1, T, E), hg(B, 1, T, E),
+            hx1, hx2, hw1, hw2;
+        linear_attention_fill(hx, rnd);
+        linear_attention_fill(hw, rnd);
+        linear_attention_fill(hg, rnd);
+        cpu::hyper_mix(m1, hx, hw, S);
+        cuda::hyper_mix(m2, hx, hw, S);
+        DLIB_TEST(max(abs(mat(m1) - mat(m2))) < 1e-5);
+        hx1.copy_size(hx);
+        hx2.copy_size(hx);
+        hw1.copy_size(hx);
+        hw2.copy_size(hx);
+        cpu::hyper_mix_gradient(hx1, hw1, hg, hx, hw, S);
+        cuda::hyper_mix_gradient(hx2, hw2, hg, hx, hw, S);
+        DLIB_TEST(max(abs(mat(hx1) - mat(hx2))) < 1e-5 && max(abs(mat(hw1) - mat(hw2))) < 1e-5);
+        resizable_tensor inj(B, 1, T, S), i1, i2, ig(B, 1, T, S * E), yg1(B, 1, T, E), yg2(B, 1, T, E), ig1, ig2;
+        linear_attention_fill(inj, rnd);
+        linear_attention_fill(ig, rnd);
+        i1.copy_size(hx);
+        i2.copy_size(hx);
+        cpu::hyper_inject(i1, hx, hg, inj);
+        cuda::hyper_inject(i2, hx, hg, inj);
+        DLIB_TEST(max(abs(mat(i1) - mat(i2))) < 1e-5);
+        yg1 = 0.25f;
+        yg2 = 0.25f;
+        ig1.copy_size(inj);
+        ig2.copy_size(inj);
+        cpu::hyper_inject_gradient(yg1, ig1, ig, hg, inj);
+        cuda::hyper_inject_gradient(yg2, ig2, ig, hg, inj);
+        DLIB_TEST(max(abs(mat(yg1) - mat(yg2))) < 1e-4 && max(abs(mat(ig1) - mat(ig2))) < 1e-3);
+    }
+#endif
+
+// ----------------------------------------------------------------------------------------
+
     class dnn_tester : public tester
     {
     public:
@@ -6860,11 +7829,13 @@ void test_multm_prev()
             test_puzzle_embeddings();
             test_hrm_reference_structure();
             test_gqa_attention_bias_slots();
+            test_hybrid_layers();
 #ifdef DLIB_USE_CUDA
             compare_adam_atan2();
             compare_token_losses_cpu_vs_cuda();
             compare_plane_wise_cpu_vs_cuda();
             compare_puzzle_embeddings_cpu_vs_cuda();
+            compare_hybrid_operations_cpu_vs_cuda();
 #endif
         }
 

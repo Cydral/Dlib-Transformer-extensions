@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "updated": "2026-12-02T22:28:49Z",
+  "updated": "2026-12-09T17:01:37Z",
   "models": [
     {
       "id": "qwen3-vl-4b-instruct",
@@ -622,7 +622,7 @@
       "sha256": "16a9369d0805f80b7377d25d87f937a90c05dc04ad79173a52001e42c9aab311",
       "files": [
         {
-          "url": "https://huggingface.co/ibm-granite/granite-4.2-8b-GGUF/resolve/93f3f6a8938ee922b784cf4e5b4203cd3428df8f/granite-4.2-8b-Q4_K_M.gguf",
+          "url": "https://huggingface.co/ibm-granite/granite-4.2-8b-GGUF/resolve/40810e10af3567962da08f06a982d795f4238bd5/granite-4.2-8b-Q4_K_M.gguf",
           "size": 5347917952,
           "sha256": "16a9369d0805f80b7377d25d87f937a90c05dc04ad79173a52001e42c9aab311"
         }
@@ -697,7 +697,7 @@
       "sha256": "58a2b658158290687a431705c3c256c1331580ad4e8e99db55d03a8131d223c8",
       "files": [
         {
-          "url": "https://huggingface.co/OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF/resolve/b9f5d20adf2ac0aec05e9fa00b057cf26df263fc/Olala-v1.0-mini-7A1B-q6_k.gguf",
+          "url": "https://huggingface.co/OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF/resolve/dc293de5b62d3233f74501ee79e112983cfb8af6/Olala-v1.0-mini-7A1B-q6_k.gguf",
           "size": 6306979040,
           "sha256": "58a2b658158290687a431705c3c256c1331580ad4e8e99db55d03a8131d223c8"
         }
@@ -754,6 +754,56 @@
           }
         ]
       }
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4 35B A3B",
+      "publisher": "Alibaba",
+      "sha256": "657edd8063b228437664d65d0b00cb7d91fa83d9b0fb3a962239a85ee6174d9e",
+      "quantization": "Q4_K_M",
+      "active_parameters": 3831985280,
+      "roles": [
+        "general",
+        "code",
+        "security"
+      ],
+      "inputs": [
+        "text"
+      ],
+      "tools": true,
+      "reasoning": true,
+      "reasoning_always": false,
+      "license": "Apache-2.0",
+      "since": "1.1.5",
+      "description": {
+        "en": "Mixture of experts from Alibaba with 35 billion parameters, 3 billion of which compute each token, with linear attention layers, attention layers that select the passages they read in long texts, and embeddings of the groups of words. It reasons at the level of effort a request asks for, calls tools and reads text alone. Its file of 33 GB suits computers with 48 GB of memory.",
+        "fr": "Mélange d'experts d'Alibaba de 35 milliards de paramètres, dont 3 milliards calculent chaque jeton, avec des couches d'attention linéaire, des couches d'attention qui choisissent les passages qu'elles lisent dans les textes longs et des plongements des groupes de mots. Il raisonne au niveau d'effort que demande une requête, appelle des outils et lit le texte seul. Son fichier de 33 Go convient aux ordinateurs dotés de 48 Go de mémoire.",
+        "de": "Mixture of Experts von Alibaba mit 35 Milliarden Parametern, von denen 3 Milliarden jedes Token berechnen, mit linearen Attention-Schichten, Attention-Schichten, die in langen Texten die Passagen auswählen, die sie lesen, und Einbettungen der Wortgruppen. Es denkt mit dem Aufwand nach, den eine Anfrage verlangt, ruft Werkzeuge auf und liest nur Text. Seine Datei von 33 GB eignet sich für Computer mit 48 GB Arbeitsspeicher.",
+        "it": "Mixture of experts di Alibaba con 35 miliardi di parametri, di cui 3 miliardi calcolano ogni token, con strati di attenzione lineare, strati di attenzione che scelgono i passaggi che leggono nei testi lunghi e incorporamenti dei gruppi di parole. Ragiona con il livello di impegno che una richiesta chiede, chiama strumenti e legge solo testo. Il suo file di 33 GB è adatto ai computer con 48 GB di memoria.",
+        "es": "Mezcla de expertos de Alibaba con 35 000 millones de parámetros, de los que 3000 millones calculan cada token, con capas de atención lineal, capas de atención que eligen los pasajes que leen en los textos largos e incrustaciones de los grupos de palabras. Razona con el nivel de esfuerzo que pide una solicitud, llama herramientas y lee solo texto. Su archivo de 33 GB conviene a los ordenadores con 48 GB de memoria."
+      },
+      "arch": "qwen4exp",
+      "parameters": 55518065792,
+      "context": 1048576,
+      "source": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF",
+      "size": 32897838496,
+      "files": [
+        {
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+          "size": 10948032,
+          "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+        },
+        {
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+          "size": 27989660224,
+          "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+        },
+        {
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+          "size": 4897230240,
+          "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+        }
+      ]
     },
     {
       "id": "mistral-small-3.2-24b",

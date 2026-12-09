@@ -226,6 +226,24 @@ a { color: var(--blue); }
 .attachment.file-out { cursor: pointer; }
 .attachment.file-out:hover { border-color: var(--blue); }
 .attachment button:hover { color: var(--text); }
+/* The name of a document, which shows the text read from it. */
+button.document-name {
+  border: none; background: none; padding: 0; margin: 0; font: inherit; color: inherit; text-align: left;
+  cursor: pointer; min-width: 0;
+}
+.attachment button.document-name { color: inherit; padding: 0; }
+button.document-name:hover, button.document-name:focus-visible { text-decoration: underline; color: var(--blue); }
+/* The text read from a document: its beginning, the rest counted. */
+.dialog.document-text h2 { min-width: 0; }
+.dialog.document-text h2 .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.dialog.document-text .facts { margin: -6px 0 8px; color: var(--text-soft); font-size: 13px; }
+.dialog.document-text .help { margin: 0 0 10px; color: var(--text-faint); font-size: 12.5px; }
+.dialog.document-text pre {
+  margin: 0; max-height: 46vh; overflow: auto; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-code); font-family: var(--mono); font-size: 12px;
+  line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.dialog.document-text .more { margin: 8px 2px 0; color: var(--text-faint); font-size: 12.5px; }
 /* The badge of a document: its format on the color of its family. */
 .format-badge {
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; min-width: 34px; height: 22px;

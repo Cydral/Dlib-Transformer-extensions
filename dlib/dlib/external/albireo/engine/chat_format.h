@@ -131,6 +131,13 @@ namespace albireo
                   calls in the XML form (<function=name> and <parameter=key> elements in
                   <tool_call>) and a reasoning closed at once by "<think></think>" when the
                   request asks for none.
+                - qwen4: Qwen4, ChatML with a first system turn that names the reasoning
+                  effort and holds the tools, the system message in a turn of its own, every
+                  answer of the history with its reasoning between <think> and </think>, the
+                  tool calls in the XML form (<function=name> and <parameter=key> elements in
+                  <tool_call>) and their results in turns of the tool role.  The efforts low,
+                  medium and high of a request become low, high and xhigh, and a request
+                  without reasoning sets the effort to off and closes the reasoning at once.
                 - phi: Phi-4-mini, each message between <|role|> and <|end|>.
                 - foundation-sec: Foundation-Sec-8B-Reasoning, turns opened by <|system|>,
                   <|user|> and <|assistant|>, answers ended by the end of text token, and a

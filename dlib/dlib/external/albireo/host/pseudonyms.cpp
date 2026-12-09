@@ -131,6 +131,79 @@ namespace albireo
             return token.substr(colon + 1, hash - colon - 1);
         }
 
+        // The bounds of the texts in the form of a tag (add_tag_forms()).
+        const size_t max_tag_type = 24;
+        const size_t max_tag_body = 512;
+        const size_t max_tag_check = 8;
+
+        bool capital(char c)
+        {
+            return c >= 'A' && c <= 'Z';
+        }
+
+        bool letter_or_digit(char c)
+        {
+            return capital(c) || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        }
+
+        // The types of the tags of Pseudalis, the keywords of dlib/privacy/pii_types.h.
+        bool pseudalis_type(const std::string& type)
+        {
+            static const char* const types[] = { "PERSON", "ORG", "LOCATION", "ADDRESS", "EMAIL", "PHONE", "IBAN",
+                "CARD", "NIR", "SIRET", "ID", "IPV4", "IPV6", "MAC", "URL", "DATE", "PLATE", "GEO", "TITLE", "GENDER",
+                "NATIONALITY", "SECRET" };
+            for (const char* t : types)
+                if (type == t) return true;
+            return false;
+        }
+
+        enum class tag_state
+        {
+            none,       // no text in the form of a tag begins there
+            partial,    // the end of the text may still complete one
+            whole
+        };
+
+        /*
+            The text in the form of a tag that begins at s[i]: whole, with its length and the
+            place and the length of its body, partial when the end of s may still complete one,
+            none otherwise.
+        */
+        tag_state tag_at(const std::string& s, size_t i, size_t& length, size_t& body, size_t& body_length)
+        {
+            const size_t n = s.size();
+            if (s[i] != '[') return tag_state::none;
+            if (i + 1 == n) return tag_state::partial;
+            if (s[i + 1] != '[') return tag_state::none;
+            const size_t type = i + 2;
+            size_t k = type;
+            while (k < n && k - type < max_tag_type
+                && (capital(s[k]) || (k > type && ((s[k] >= '0' && s[k] <= '9') || s[k] == '_'))))
+                ++k;
+            if (k == n) return tag_state::partial;
+            if (s[k] != ':' || k - type < 2) return tag_state::none;
+            const size_t colon = k;
+            body = colon + 1;
+            for (k = body; k < n && s[k] != ']'; ++k)
+                if (s[k] == '[' || s[k] == '\n' || s[k] == '\r' || k - body >= max_tag_body) return tag_state::none;
+            if (k + 1 >= n) return tag_state::partial;
+            if (s[k + 1] != ']' || k == body) return tag_state::none;
+            // The check: the letters or the digits after the last '#' of the body.
+            size_t end = k;
+            for (size_t c = k; c > body + 1; --c)
+            {
+                if (s[c - 1] != '#') continue;
+                bool check = k - c >= 1 && k - c <= max_tag_check;
+                for (size_t d = c; check && d < k; ++d) check = letter_or_digit(s[d]);
+                if (check) end = c - 1;
+                break;
+            }
+            if (end == k && !pseudalis_type(s.substr(type, colon - type))) return tag_state::none;
+            length = k + 2 - i;
+            body_length = end - body;
+            return tag_state::whole;
+        }
+
         std::string error_of(const httplib::Result& r, const json& answer)
         {
             if (!r) return "Pseudalis does not answer";
@@ -653,25 +726,50 @@ namespace albireo
 
     // ----------------------------------------------------------------------------------------
 
-    stream_restorer::stream_restorer(const std::map<std::string, std::string>& values) : by_byte_(256)
+    void add_tag_forms(const std::string& text, std::set<std::string>& tags)
     {
-        for (const auto& kv : values)
+        size_t i = text.find("[[");
+        while (i != std::string::npos)
         {
-            // A substitute of one byte would replace letters: its value stays out.
-            if (kv.first.size() >= 2 && kv.first != kv.second) add(kv.first, kv.second, true);
-            const std::string body = tag_body(kv.first);
-            if (body.size() >= 4 && body != kv.second) add(body, kv.second, true);
+            size_t length = 0, body = 0, body_length = 0;
+            if (tag_at(text, i, length, body, body_length) == tag_state::whole)
+            {
+                tags.insert(text.substr(i, length));
+                i = text.find("[[", i + length);
+            }
+            else
+            {
+                i = text.find("[[", i + 1);
+            }
         }
+    }
+
+    stream_restorer::stream_restorer(const std::map<std::string, std::string>& values, bool keep,
+        const std::set<std::string>* tags) : by_byte_(256), tags_(tags != nullptr)
+    {
+        if (!keep)
+            for (const auto& kv : values)
+            {
+                // A substitute of one byte would replace letters: its value stays out.
+                if (kv.first.size() >= 2 && kv.first != kv.second) add(kv.first, kv.second, true);
+                const std::string body = tag_body(kv.first);
+                if (body.size() >= 4 && body != kv.second) add(body, kv.second, true);
+            }
+        // The tags of the request that stay as they are: all of them for a check, those without value otherwise.
+        if (tags)
+            for (const std::string& tag : *tags)
+                if (keep || values.find(tag) == values.end()) add(tag, tag, true);
         // The words of the substitutes of several words, each with the word of its value.
-        for (const auto& kv : values)
-        {
-            const std::string body = tag_body(kv.first);
-            const std::vector<std::string> from = words_of(body.empty() ? kv.first : body);
-            const std::vector<std::string> to = words_of(kv.second);
-            if (from.size() < 2 || from.size() != to.size()) continue;
-            for (size_t i = 0; i < from.size(); ++i)
-                if (from[i].size() >= 4 && from[i] != to[i]) add(from[i], to[i], false);
-        }
+        if (!keep)
+            for (const auto& kv : values)
+            {
+                const std::string body = tag_body(kv.first);
+                const std::vector<std::string> from = words_of(body.empty() ? kv.first : body);
+                const std::vector<std::string> to = words_of(kv.second);
+                if (from.size() < 2 || from.size() != to.size()) continue;
+                for (size_t i = 0; i < from.size(); ++i)
+                    if (from[i].size() >= 4 && from[i] != to[i]) add(from[i], to[i], false);
+            }
         for (size_t i = 0; i < tokens_.size(); ++i)
             if (!ambiguous_[i]) by_byte_[static_cast<unsigned char>(tokens_[i].first[0])].push_back(i);
         for (auto& list : by_byte_)
@@ -720,9 +818,9 @@ namespace albireo
     {
         std::string out;
         size_t i = 0;
-        const size_t n = pending_.size();
-        while (i < n)
+        while (i < pending_.size())
         {
+            const size_t n = pending_.size();
             const auto& candidates = by_byte_[static_cast<unsigned char>(pending_[i])];
             bool matched = false, wait = false;
             if (!candidates.empty())
@@ -765,6 +863,23 @@ namespace albireo
             }
             if (wait) break;
             if (matched) continue;
+            /*
+                A text in the form of a tag that none of the tokens is, which the external engine
+                wrote: its body takes its place and is read from i as the rest of the answer.
+            */
+            if (tags_ && pending_[i] == '[')
+            {
+                size_t length = 0, body = 0, body_length = 0;
+                const tag_state state = tag_at(pending_, i, length, body, body_length);
+                if (state == tag_state::partial && !end) break;
+                if (state == tag_state::whole)
+                {
+                    const std::string inner = pending_.substr(body, body_length);
+                    pending_.replace(i, length, inner);
+                    ++unwrapped_;
+                    continue;
+                }
+            }
             out += pending_[i];
             tail_ += pending_[i];
             if (tail_.size() > 8) tail_.erase(0, tail_.size() - 4);

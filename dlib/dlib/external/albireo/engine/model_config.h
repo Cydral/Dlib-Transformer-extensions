@@ -3,6 +3,7 @@
 #ifndef ALBIREO_ENGINE_MODEL_CONFIG_H_
 #define ALBIREO_ENGINE_MODEL_CONFIG_H_
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -38,7 +39,7 @@ namespace albireo
                 and values, one for the gate and up projections, rotary positions on the
                 leading dimensions of the heads, LongRoPE; the sliding window the files
                 declare is not applied, as in llama.cpp), olala (the hybrid decoders of
-                OVHai LLM, see layer_types).
+                OVHai LLM, see layer_types), qwen4exp (Qwen4, see hc_streams).
 
             EMBEDDING MODELS
                 A decoder that declares <arch>.pooling_type computes vectors instead of
@@ -167,15 +168,70 @@ namespace albireo
         long d_ffn_shared = 0;
         double expert_weights_scale = 1.0;
 
+        /*
+            Qwen4 (qwen4exp).  The residual stream of a token holds hc_streams copies of its
+            d_model values (hyper-connections): each block reads them normalized, through a mix
+            whose weights come from a projection of hc_rank values, and adds its output to each
+            copy with a weight of its own; the last mix gives the hidden state the logits read.
+            layer_types names 'G' a layer whose mixer is a gated delta net and 'A' a layer
+            whose mixer is an attention with partial rotary positions (rope_dims of the
+            head_dim values of a head, one position per token of text) and an output gated by
+            sigmoids.  The feed-forward blocks are mixtures of experts beside a shared expert
+            of d_ffn_shared hidden values, weighted by a sigmoid.
+
+            A gated delta net reads the keys and queries of gdn_key_heads heads and the values
+            of gdn_value_heads heads, gdn_head_dim values each, after a causal convolution of
+            gdn_conv taps; each value head keeps a state of gdn_head_dim x gdn_head_dim values.
+
+            An attention layer reads every position before its query up to index_budget +
+            index_group - 1 positions; beyond, its indexer (index_heads heads of index_dim
+            values) scores the groups of index_group positions the keys of the sequence form,
+            and the query reads the index_budget positions of the best groups and those of the
+            group not complete yet.
+
+            The layer ple_layer adds the per-layer embedding of the n-grams of the tokens (-1
+            for none): the tokens before each one up to ple_ngram tokens, hashed with
+            ple_multipliers into ple_heads_per_ngram heads per size of n-gram, each of
+            ple_head_sizes[h] rows from row ple_head_offsets[h] of a table of ple_dim values;
+            an end of text (ple_eos) ends the n-grams, and the convolution that follows reads
+            ple_conv positions ple_ngram apart.
+        */
+        long hc_streams = 0;
+        long hc_rank = 0;
+        long gdn_key_heads = 0;
+        long gdn_value_heads = 0;
+        long gdn_head_dim = 0;
+        long gdn_conv = 0;
+        long index_heads = 0;
+        long index_dim = 0;
+        long index_budget = 0;
+        long index_group = 0;
+        long ple_layer = -1;
+        long ple_ngram = 0;
+        long ple_heads_per_ngram = 0;
+        long ple_dim = 0;
+        long ple_conv = 0;
+        long ple_eos = -1;
+        long ple_image_token = -1;
+        std::vector<uint64_t> ple_multipliers;
+        std::vector<uint64_t> ple_head_offsets;
+        std::vector<uint64_t> ple_head_sizes;
+
         bool hybrid() const { return !layer_types.empty(); }
+        bool qwen4() const { return hc_streams > 0; }
         // The layers that keep keys and values.
         long attention_layers() const
         {
             if (!hybrid()) return n_layers;
             long n = 0;
-            for (char t : layer_types) n += t == 'V' ? 1 : 0;
+            for (char t : layer_types) n += t == 'V' || t == 'A' ? 1 : 0;
             return n;
         }
+        // The width of the residual stream of a token.
+        long stream_width() const { return qwen4() ? hc_streams * d_model : d_model; }
+        long gdn_key_dim() const { return gdn_key_heads * gdn_head_dim; }
+        long gdn_value_dim() const { return gdn_value_heads * gdn_head_dim; }
+        long ple_heads() const { return (ple_ngram - 1) * ple_heads_per_ngram; }
         long ssm_inner() const { return ssm_heads * ssm_head_dim; }
         // The heads of a differential attention that are not the noise head of their group.
         long signal_heads() const { return n_heads - n_kv_heads; }

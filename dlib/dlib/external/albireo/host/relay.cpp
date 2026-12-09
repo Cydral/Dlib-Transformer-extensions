@@ -22,6 +22,7 @@
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <set>
 #include <thread>
 #include <utility>
 
@@ -1513,6 +1514,38 @@ namespace albireo
             return out;
         }
 
+        /*
+            What the external engine reads about the tags of a request that leaves with the tags of
+            Pseudalis: it copies them, and writes none of its own, which the answer would give back
+            as their text (stream_restorer).  The instruction names no value and holds no text in
+            the form of a tag.
+        */
+        const char* const tags_instruction = "Some values of this discussion were replaced by tags, each written "
+            "between double square brackets with a type, a text and a code after '#'. The computer of the user "
+            "turns each tag back into its value in your answer: to name one of these values, copy its tag exactly, "
+            "without changing a character. Never write a tag for any other text, and never make one up.";
+
+        // Adds the instruction on the tags to the first system message, or as a system message of its own.
+        void instruct_tags(std::vector<message>& msgs)
+        {
+            for (message& msg : msgs)
+            {
+                if (msg.role != "system") continue;
+                for (auto p = msg.parts.rbegin(); p != msg.parts.rend(); ++p)
+                    if (!p->image)
+                    {
+                        p->text += std::string(p->text.empty() ? "" : "\n\n") + tags_instruction;
+                        return;
+                    }
+            }
+            message msg;
+            msg.role = "system";
+            part p;
+            p.text = tags_instruction;
+            msg.parts.push_back(p);
+            msgs.insert(msgs.begin(), msg);
+        }
+
         // The media type and the base64 data of a data URL of an image.
         bool split_data_url(const std::string& url, std::string& media_type, std::string& data)
         {
@@ -2774,8 +2807,13 @@ namespace albireo
                     + description + "]";
             }
 
-        // The texts leave pseudonymized, the values of their substitutes kept here for the answer.
+        /*
+            The texts leave pseudonymized, the values of their substitutes kept here for the answer,
+            with the texts in the form of a tag that leave, the only ones the answer may give back
+            as tags.
+        */
         std::map<std::string, std::string> values;
+        std::set<std::string> tags_left;
         if (r.pseudonymize)
         {
             for (message& msg : msgs)
@@ -2792,15 +2830,17 @@ namespace albireo
                         return;
                     }
                     p.text = std::move(out);
+                    add_tag_forms(p.text, tags_left);
                 }
+            if (r.tags && !tags_left.empty()) instruct_tags(msgs);
         }
-        // The check of what left keeps the substitutes in the answer: no value comes back.
-        if (r.keep_substitutes)
-        {
-            for (auto& v : values) wipe_secret(v.second);
-            values.clear();
-        }
-        stream_restorer content_restorer(values), reasoning_restorer(values);
+        /*
+            The check of what left keeps the substitutes in the answer: no value comes back.  With
+            the pseudonymization, a text in the form of a tag that did not leave gives its text.
+        */
+        const bool keep = r.pseudonymize && r.keep_substitutes;
+        const std::set<std::string>* tagged = r.pseudonymize ? &tags_left : nullptr;
+        stream_restorer content_restorer(values, keep, tagged), reasoning_restorer(values, keep, tagged);
         for (auto& v : values) wipe_secret(v.second);
         values.clear();
 
@@ -3282,11 +3322,17 @@ namespace albireo
         done["usage"] = usage;
         done["timings"] = timings;
         done["relay"] = true;
-        // One line per answer, its provider, its model and its tokens, never its texts.
+        /*
+            One line per answer, its provider, its model and its tokens, never its texts, with the
+            texts in the form of a tag that the request did not carry, given as their text.
+        */
+        const size_t unwrapped = content_restorer.unwrapped() + reasoning_restorer.unwrapped();
         log_info("relay: " + r.provider + " " + m.id + ", " + std::to_string(prompt_tokens) + " tokens read, "
             + std::to_string(completion_tokens) + " written"
             + (web_searches > 0 ? ", " + std::to_string(web_searches) + (web_searches == 1 ? " search" : " searches")
-                + " of the web" : std::string()));
+                + " of the web" : std::string())
+            + (unwrapped > 0 ? ", " + std::to_string(unwrapped) + (unwrapped == 1 ? " tag" : " tags")
+                + " that the request did not carry given as text" : std::string()));
         j->sink(ALBIREO_EVENT_DONE, done.dump());
         j->done = true;
     }

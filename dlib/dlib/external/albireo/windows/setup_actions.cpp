@@ -29,6 +29,7 @@
 #include <tlhelp32.h>
 #include <wincrypt.h>
 #include <iphlpapi.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <cctype>
@@ -37,6 +38,7 @@
 #include <cstring>
 #include <ctime>
 #include <cwchar>
+#include <cwctype>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -1414,27 +1416,33 @@ namespace setup
 
     namespace
     {
-        // The overlay of the file f that ends at end, from lower on: its manifest checked against its size.
-        bool overlay_of(std::FILE* f, uint64_t lower, uint64_t end, builtin_overlay& o)
+        // The sizes of the files a manifest of the models lists.
+        uint64_t builtin_total(const json& manifest)
+        {
+            uint64_t total = 0;
+            for (const builtin_file& b : builtin_files(manifest)) total += b.size;
+            return total;
+        }
+
+        /*
+            The overlay of the file f that ends at end, from lower on: its manifest checked against
+            its size, the text of the manifest in text.
+        */
+        bool overlay_of(std::FILE* f, uint64_t lower, uint64_t end, builtin_overlay& o, std::string& text)
         {
             uint64_t start = 0;
             builtin_trailer t;
-            std::string text;
             auto read = [&](uint64_t pos, void* data, size_t n) { return read_at(f, pos, data, n); };
             if (!find_builtin_overlay(read, lower, end, start, t, text)) return false;
             const json manifest = json::parse_or_null(text);
-            uint64_t total = 0;
             bool valid = manifest["models"].is_array();
             // The files lie before the manifest.
             for (const builtin_file& b : builtin_files(manifest))
-            {
                 valid = valid && b.offset >= 0 && b.size > 0
                     && static_cast<uint64_t>(b.offset) + b.size <= t.manifest_offset;
-                total += b.size;
-            }
             if (!valid) return false;
             o.start = start;
-            o.total = total;
+            o.total = builtin_total(manifest);
             o.manifest = manifest;
             return true;
         }
@@ -1451,6 +1459,7 @@ namespace setup
     builtin_overlay read_builtin_overlay(const std::string& installer)
     {
         builtin_overlay o;
+        std::string text;
         {
             file_ptr f = open_file(installer, L"rb");
             if (!f) return o;
@@ -1459,22 +1468,445 @@ namespace setup
             if (!pe_layout(f.get(), size, sections_end, security_entry, certificates)) return o;
             // The overlay ends before the certificate table, which a signing tool may precede
             // with up to 7 bytes of zeros.
-            if (overlay_of(f.get(), sections_end, certificates ? certificates : size, o))
+            if (!overlay_of(f.get(), sections_end, certificates ? certificates : size, o, text))
+                return builtin_overlay();
+            o.program = o.start;
+            if (o.present())
             {
                 o.file = installer;
                 return o;
             }
         }
-        // The models of an installer beyond the size Windows runs lie beside it, for this version alone.
-        const std::string beside = builtin_overlay_beside(installer);
-        file_ptr f = open_file(beside, L"rb");
-        if (!f) return builtin_overlay();
-        builtin_overlay b;
-        if (!overlay_of(f.get(), 0, file_size(beside), b) || b.manifest["version"].as_string() != ALBIREO_VERSION)
+        // The reference to the file of the models beside the installer, when the program and its models would
+        // reach the size Windows runs; an installer without models has none.
+        const json reference = o.manifest["beside"];
+        const std::string expected = reference["manifest"].as_string();
+        builtin_overlay described;
+        described.program = o.program;
+        described.beside = true;
+        described.beside_size = static_cast<uint64_t>(reference["size"].as_int(0));
+        described.beside_sha256 = reference["sha256"].as_string();
+        described.manifest = json::parse_or_null(expected);
+        if (o.manifest["version"].as_string() != ALBIREO_VERSION || described.beside_size == 0
+            || described.beside_sha256.size() != 64 || !described.manifest["models"].is_array()
+            || described.manifest["version"].as_string() != ALBIREO_VERSION)
             return builtin_overlay();
-        b.file = beside;
-        b.beside = true;
-        return b;
+        described.total = builtin_total(described.manifest);
+        // The file under the name of the installer, then under the name of the website.
+        std::vector<std::string> candidates = { builtin_overlay_beside(installer) };
+        const std::string published = join_path(parent_path(installer),
+            builtin_overlay_published_name(ALBIREO_VERSION));
+        if (!same_text(widen(published), widen(candidates[0]))) candidates.push_back(published);
+        for (const std::string& candidate : candidates)
+        {
+            if (!file_exists(candidate) || file_size(candidate) != described.beside_size) continue;
+            file_ptr f = open_file(candidate, L"rb");
+            builtin_overlay b;
+            std::string found;
+            if (!f || !overlay_of(f.get(), 0, described.beside_size, b, found) || found != expected) continue;
+            b.file = candidate;
+            b.beside = true;
+            b.program = described.program;
+            b.beside_size = described.beside_size;
+            b.beside_sha256 = described.beside_sha256;
+            return b;
+        }
+        return described;
+    }
+
+    std::string builtin_models_address()
+    {
+        return std::string(ALBIREO_DISTRIBUTION_URL) + "/" + builtin_overlay_published_name(ALBIREO_VERSION);
+    }
+
+    void models_download::cancel()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        cancelled_ = true;
+        if (request_) WinHttpCloseHandle(static_cast<HINTERNET>(request_));
+        request_ = nullptr;
+    }
+
+    bool models_download::hold(void* request)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (cancelled_) return false;
+        request_ = request;
+        return true;
+    }
+
+    void models_download::release()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (request_) WinHttpCloseHandle(static_cast<HINTERNET>(request_));
+        request_ = nullptr;
+    }
+
+    namespace
+    {
+        // A handle of WinHTTP, closed at the end of its scope.
+        class internet_handle
+        {
+        public:
+            explicit internet_handle(HINTERNET h = nullptr) : h_(h) {}
+            ~internet_handle() { reset(nullptr); }
+            internet_handle(const internet_handle&) = delete;
+            internet_handle& operator=(const internet_handle&) = delete;
+            HINTERNET get() const { return h_; }
+            void reset(HINTERNET h)
+            {
+                if (h_) WinHttpCloseHandle(h_);
+                h_ = h;
+            }
+
+        private:
+            HINTERNET h_;
+        };
+
+        // What went wrong with a request of WinHTTP, without its address.
+        std::string winhttp_text(DWORD e)
+        {
+            switch (e)
+            {
+            case ERROR_WINHTTP_TIMEOUT: return "no data arrives within 60 s";
+            case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+                return "the name of the server is not resolved: this computer may have no Internet access";
+            case ERROR_WINHTTP_CANNOT_CONNECT: return "the server cannot be reached";
+            case ERROR_WINHTTP_CONNECTION_ERROR: return "the connection breaks";
+            case ERROR_WINHTTP_SECURE_FAILURE:
+                return "the secure connection (TLS) fails, as when a filter of the network inspects the secure "
+                    "connections";
+            case ERROR_WINHTTP_REDIRECT_FAILED: return "a redirection leads to an address that is not secure";
+            case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: return "the server answers in a way that cannot be read";
+            case ERROR_WINHTTP_OPERATION_CANCELLED: return "stopped";
+            default: return "the transfer fails (error " + std::to_string(e) + ")";
+            }
+        }
+
+        // A header of the answer to the request, or an empty text.
+        std::wstring answer_header(HINTERNET request, DWORD header)
+        {
+            DWORD bytes = 0;
+            WinHttpQueryHeaders(request, header, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER, &bytes,
+                WINHTTP_NO_HEADER_INDEX);
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0) return std::wstring();
+            std::wstring text(bytes / sizeof(wchar_t) + 1, L'\0');
+            if (!WinHttpQueryHeaders(request, header, WINHTTP_HEADER_NAME_BY_INDEX, &text[0], &bytes,
+                    WINHTTP_NO_HEADER_INDEX))
+                return std::wstring();
+            text.resize(bytes / sizeof(wchar_t));
+            return text;
+        }
+
+        // How a request for the file of the models ends.
+        enum class fetch_end { complete, retry, failed, stopped };
+
+        // The partial file emptied, for a download from its start.
+        bool restart_file(link_free_output& out, uint64_t& have, std::unique_ptr<sha256_stream>& hash,
+            models_download& state)
+        {
+            have = 0;
+            hash.reset(new sha256_stream());
+            state.done = 0;
+            return out.truncate(0);
+        }
+
+        /*
+            One request of the bytes of the file of the models from have on: what comes is written to
+            out and given to hash, and have follows the bytes written.  An answer with the whole file
+            to a request from have > 0 starts the file again.
+        */
+        fetch_end fetch_models(HINTERNET connection, const std::wstring& object, bool secure, uint64_t size,
+            link_free_output& out, uint64_t& have, std::unique_ptr<sha256_stream>& hash, models_download& state,
+            std::string& error)
+        {
+            const HINTERNET request = WinHttpOpenRequest(connection, L"GET", object.c_str(), nullptr,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
+            if (!request)
+            {
+                error = winhttp_text(GetLastError());
+                return fetch_end::retry;
+            }
+            if (!state.hold(request))
+            {
+                WinHttpCloseHandle(request);
+                error = "stopped";
+                return fetch_end::stopped;
+            }
+            // The request belongs to state from here on: cancel() or the end of this request closes it.
+            struct releaser
+            {
+                models_download& s;
+                ~releaser() { s.release(); }
+            } release_at_end = { state };
+            std::wstring headers = L"Accept-Encoding: identity\r\n";
+            if (have > 0) headers += L"Range: bytes=" + std::to_wstring(have) + L"-\r\n";
+            if (!WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0,
+                    0, 0) || !WinHttpReceiveResponse(request, nullptr))
+            {
+                const DWORD e = GetLastError();
+                error = state.cancelled() ? std::string("stopped") : winhttp_text(e);
+                return state.cancelled() ? fetch_end::stopped : fetch_end::retry;
+            }
+            DWORD status = 0, length = sizeof(status);
+            WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX);
+            std::wstring type = answer_header(request, WINHTTP_QUERY_CONTENT_TYPE);
+            type = type.substr(0, type.find(L';'));
+            for (auto& c : type) c = static_cast<wchar_t>(towlower(c));
+            if (type == L"text/html" || type == L"application/xhtml+xml")
+            {
+                error = "a web page comes in place of the file, as a proxy or a filter of the network sends one";
+                return fetch_end::failed;
+            }
+            if (status == 404 || status == 410)
+            {
+                state.unpublished = true;
+                error = "the website does not serve the file (status " + std::to_string(status) + ")";
+                return fetch_end::failed;
+            }
+            if (status == 416)
+            {
+                // The range asked starts beyond the file of the website: the part downloaded goes.
+                error = "the website refuses the range asked (status 416)";
+                return restart_file(out, have, hash, state) ? fetch_end::retry : fetch_end::failed;
+            }
+            if (status != 200 && status != 206)
+            {
+                error = status == 407 ? std::string("the proxy asks for an authentication (status 407)")
+                    : "the request is answered with the status " + std::to_string(status);
+                return status >= 500 || status == 408 || status == 429 ? fetch_end::retry : fetch_end::failed;
+            }
+            if (status == 200)
+            {
+                // The whole file from its first byte, also when a range was asked.
+                const std::wstring whole = answer_header(request, WINHTTP_QUERY_CONTENT_LENGTH);
+                if (!whole.empty() && std::wcstoull(whole.c_str(), nullptr, 10) != size)
+                {
+                    error = "the website serves a file of " + narrow(whole) + " bytes, the installer refers to one of "
+                        + std::to_string(size) + " bytes";
+                    return fetch_end::failed;
+                }
+                if (have > 0 && !restart_file(out, have, hash, state))
+                {
+                    error = "the partial file cannot be emptied";
+                    return fetch_end::failed;
+                }
+            }
+            else
+            {
+                // "bytes <first>-<last>/<size>": the range starts where the file stops, in a file of that size.
+                const std::wstring range = answer_header(request, WINHTTP_QUERY_CONTENT_RANGE);
+                const size_t slash = range.find(L'/');
+                const bool starts = range.compare(0, 6, L"bytes ") == 0
+                    && std::wcstoull(range.c_str() + 6, nullptr, 10) == have;
+                const bool sized = slash != std::wstring::npos && (range.compare(slash + 1, std::wstring::npos, L"*")
+                    == 0 || std::wcstoull(range.c_str() + slash + 1, nullptr, 10) == size);
+                if (!starts || !sized)
+                {
+                    error = "the website answers another range than the one asked (" + narrow(range) + ")";
+                    return fetch_end::failed;
+                }
+            }
+            std::vector<char> buffer(1u << 20);
+            for (;;)
+            {
+                // What has come is read at once, so that the progress and Stop follow the transfer closely.
+                DWORD available = 0, got = 0;
+                const bool read = WinHttpQueryDataAvailable(request, &available) && (available == 0
+                    || WinHttpReadData(request, buffer.data(), std::min<DWORD>(available,
+                    static_cast<DWORD>(buffer.size())), &got));
+                if (!read)
+                {
+                    const DWORD e = GetLastError();
+                    error = state.cancelled() ? std::string("stopped") : winhttp_text(e);
+                    return state.cancelled() ? fetch_end::stopped : fetch_end::retry;
+                }
+                if (got == 0) break;
+                if (got > size - have)
+                {
+                    error = "the website sends more than the " + std::to_string(size)
+                        + " bytes the installer refers to";
+                    return fetch_end::failed;
+                }
+                if (!out.write(buffer.data(), got))
+                {
+                    error = "the file cannot be written (error " + std::to_string(GetLastError())
+                        + "): its drive may be full";
+                    return fetch_end::failed;
+                }
+                hash->update(buffer.data(), got);
+                have += got;
+                state.done = have;
+                if (state.cancelled())
+                {
+                    error = "stopped";
+                    return fetch_end::stopped;
+                }
+            }
+            if (have < size)
+            {
+                error = "the connection ends before the end of the file";
+                return fetch_end::retry;
+            }
+            return fetch_end::complete;
+        }
+    }
+
+    bool download_builtin_models(const builtin_overlay& o, const std::string& address, const std::string& target,
+        models_download& state, std::string& error)
+    {
+        const uint64_t size = o.beside_size;
+        if (size == 0 || o.beside_sha256.size() != 64)
+        {
+            error = "the installer refers to no file of models";
+            return false;
+        }
+        const std::wstring url = widen(address);
+        URL_COMPONENTS parts;
+        std::memset(&parts, 0, sizeof(parts));
+        parts.dwStructSize = sizeof(parts);
+        parts.dwSchemeLength = static_cast<DWORD>(-1);
+        parts.dwHostNameLength = static_cast<DWORD>(-1);
+        parts.dwUrlPathLength = static_cast<DWORD>(-1);
+        parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+        if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || !parts.lpszHostName || parts.dwHostNameLength == 0
+            || (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS))
+        {
+            error = address + " is no address http or https";
+            return false;
+        }
+        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring object = parts.lpszUrlPath ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) : L"";
+        if (parts.lpszExtraInfo) object += std::wstring(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+        if (object.empty()) object = L"/";
+
+        // The part an earlier download left beside target, opened through no link.
+        const std::string dir = parent_path(target);
+        const std::string partial = file_name(target) + ".partial";
+        link_free_output out;
+        std::string why;
+        if (!out.open(dir, partial, why))
+        {
+            error = "the file " + join_path(dir, partial) + " cannot be written: "
+                + (why == "link" ? std::string("a link lies on its way")
+                : why == "invalid" ? std::string("its folder is not on a drive of this computer") : why);
+            return false;
+        }
+        const long long had = out.size();
+        uint64_t have = had > 0 ? static_cast<uint64_t>(had) : 0;
+        std::unique_ptr<sha256_stream> hash(new sha256_stream());
+        if (have > size && !restart_file(out, have, hash, state))
+        {
+            error = "the partial file " + join_path(dir, partial) + " cannot be emptied";
+            return false;
+        }
+        if (have > 0)
+        {
+            // The part downloaded earlier, read again into the hash of the whole file.
+            state.checking = true;
+            state.total = have;
+            state.done = 0;
+            std::vector<char> b(1u << 20);
+            uint64_t read = 0;
+            bool readable = out.seek(0);
+            while (readable && read < have)
+            {
+                if (state.cancelled())
+                {
+                    error = "stopped";
+                    return false;
+                }
+                const long long n = out.read(b.data(), static_cast<size_t>(std::min<uint64_t>(b.size(), have - read)));
+                readable = n > 0;
+                if (!readable) break;
+                hash->update(b.data(), static_cast<size_t>(n));
+                read += static_cast<uint64_t>(n);
+                state.done = read;
+            }
+            state.checking = false;
+            // A part that cannot be read again is downloaded again.
+            if (!readable && !restart_file(out, have, hash, state))
+            {
+                error = "the partial file " + join_path(dir, partial) + " cannot be emptied";
+                return false;
+            }
+        }
+        if (!out.seek(have))
+        {
+            error = "the partial file " + join_path(dir, partial) + " cannot be completed";
+            return false;
+        }
+        const uint64_t room = free_disk_space(dir);
+        if (have < size && room < size - have + (64ull << 20))
+        {
+            error = "not enough free space in " + dir + ": " + std::to_string((size - have) >> 20) + " MB needed, "
+                + std::to_string(room >> 20) + " MB available";
+            return false;
+        }
+        state.total = size;
+        state.done = have;
+        if (have < size)
+        {
+            const std::wstring agent = widen(std::string("Albireo-Setup/") + ALBIREO_VERSION);
+            // The proxy of the user, its automatic configuration included (Windows 8.1 and later), else the one of
+            // WinHTTP.
+            internet_handle session(WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+            if (!session.get())
+                session.reset(WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                    WINHTTP_NO_PROXY_BYPASS, 0));
+            if (!session.get())
+            {
+                error = winhttp_text(GetLastError());
+                return false;
+            }
+            // The resolution, the connection and the request within 30 s, each wait for data within 60 s.
+            WinHttpSetTimeouts(session.get(), 30000, 30000, 30000, 60000);
+            internet_handle connection(WinHttpConnect(session.get(), host.c_str(), parts.nPort, 0));
+            if (!connection.get())
+            {
+                error = winhttp_text(GetLastError());
+                return false;
+            }
+            const bool secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
+            // A transfer that breaks starts again from where it stopped, up to five times in a row without progress.
+            int idle = 0;
+            while (have < size)
+            {
+                const uint64_t before = have;
+                const fetch_end end = fetch_models(connection.get(), object, secure, size, out, have, hash, state,
+                    error);
+                if (end == fetch_end::complete) break;
+                if (end != fetch_end::retry) return false;
+                idle = have > before ? 0 : idle + 1;
+                if (idle >= 5) return false;
+                for (int t = 0; t < 30 && !state.cancelled(); ++t) Sleep(100);
+                if (state.cancelled())
+                {
+                    error = "stopped";
+                    return false;
+                }
+            }
+        }
+        if (hash->hex() != o.beside_sha256)
+        {
+            out.truncate(0);
+            error = "the file downloaded is not the one the installer refers to: the next attempt downloads it "
+                "from its start";
+            return false;
+        }
+        if (!out.flush())
+        {
+            error = "the file " + join_path(dir, partial) + " cannot be written to its drive";
+            return false;
+        }
+        if (!out.rename(file_name(target), why))
+        {
+            error = "the file " + join_path(dir, partial) + " cannot take the name " + file_name(target) + ": " + why;
+            return false;
+        }
+        return true;
     }
 
     namespace
@@ -1517,12 +1949,12 @@ namespace setup
     {
         const builtin_overlay o = read_builtin_overlay(executable_path());
         if (!o.present()) return true;
-        // The installer, or the file of its models beside it.
+        // The installer, or the file of its models beside it; a missing file serves when the models are in place.
         const std::string installer = o.file;
         const std::string dir = join_path(program_dir, builtin_models_folder);
         const std::map<std::string, std::string> had = installed_builtin_models(dir);
-        file_ptr in = open_file(installer, L"rb");
-        if (!in)
+        file_ptr in = o.missing() ? file_ptr() : open_file(installer, L"rb");
+        if (!o.missing() && !in)
         {
             error = "cannot read " + installer;
             return false;
@@ -1554,6 +1986,12 @@ namespace setup
                 done += size;
                 if (progress) progress(done, o.total, name);
                 continue;
+            }
+            if (!in)
+            {
+                error = "the models of the installer lie in " + builtin_overlay_published_name(ALBIREO_VERSION)
+                    + ", which is not beside it";
+                return false;
             }
             sha256_stream hash;
             auto copy = [&](const chunk_writer& write) {
@@ -1599,9 +2037,9 @@ namespace setup
         const std::string target = join_path(program_dir, "albireo-setup.exe");
         if (_wcsicmp(widen(self).c_str(), widen(target).c_str()) == 0) return true;
         const std::wstring tmp = widen(files.add(target));
-        // The program alone: the models that follow it stay in the installer.
+        // The program alone: the models or the reference to their file that follow it stay in the installer.
         const builtin_overlay overlay = read_builtin_overlay(self);
-        if (overlay.present() && !overlay.beside ? !copy_program(self, tmp, overlay.start, error)
+        if (overlay.program ? !copy_program(self, tmp, overlay.program, error)
                 : !CopyFileW(widen(self).c_str(), tmp.c_str(), FALSE))
         {
             if (error.empty()) error = last_error("cannot copy the uninstaller");
@@ -2574,7 +3012,8 @@ namespace setup
             std::vector<target> busy;
             for (const auto& t : targets)
             {
-                switch (remove_tree_link_free(t.path, t.base, t.aside))
+                std::string detail;
+                switch (remove_tree_link_free(t.path, t.base, t.aside, &detail))
                 {
                 case tree_removal::removed:
                     ++result.removed;
@@ -2587,7 +3026,8 @@ namespace setup
                     break;
                 case tree_removal::failed:
                     add_once(result.kept, t.who);
-                    log("the folder " + t.path + " stays: a link leads to it, or an entry of it cannot be deleted");
+                    log("the folder " + t.path + " stays: " + (detail.empty()
+                        ? std::string("a link leads to it, or an entry of it cannot be deleted") : detail));
                     break;
                 }
             }

@@ -11,6 +11,8 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <stdexcept>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -418,22 +420,182 @@ namespace albireo
 
     namespace
     {
+        // The name and the number of values of each tensor of a model.
+        typedef std::vector<std::pair<std::string, uint64_t>> tensor_sizes;
+
+        // Where the part read by g ends, from its start: the data of its last tensor, aligned, or its header.
+        uint64_t part_end(const dlib::gguf_reader& g)
+        {
+            if (g.tensors().empty()) return g.data_offset();
+            uint64_t end = 0;
+            for (const auto& t : g.tensors()) end = std::max<uint64_t>(end, t.offset + t.nbytes);
+            return g.data_offset() + (end + g.alignment() - 1) / g.alignment() * g.alignment();
+        }
+
+        /*
+            The header of a part of a model that llama.cpp split, which follows the part before it
+            in the file at offset: the tensors it holds are added to sizes, and the offset where it
+            ends is returned.  Only the header is read; its metadata are checked as far as the
+            tensors need.
+        */
+        uint64_t read_part(std::ifstream& in, uint64_t offset, uint64_t file_size, int64_t number, tensor_sizes& sizes)
+        {
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(offset));
+            uint64_t at = 0;
+            auto take = [&](void* p, size_t n) {
+                if (!in.read(static_cast<char*>(p), static_cast<std::streamsize>(n)))
+                    throw std::runtime_error("the file ends within the header of part " + std::to_string(number));
+                at += n;
+            };
+            auto u32 = [&]() { uint32_t v = 0; take(&v, 4); return v; };
+            auto u64 = [&]() { uint64_t v = 0; take(&v, 8); return v; };
+            auto text = [&]() {
+                const uint64_t n = u64();
+                if (n > (1u << 20)) throw std::runtime_error("a string of the header of part " + std::to_string(number)
+                    + " is too long");
+                std::string s(static_cast<size_t>(n), '\0');
+                if (n > 0) take(&s[0], static_cast<size_t>(n));
+                return s;
+            };
+            auto scalar = [](uint32_t type) -> uint64_t {
+                switch (type)
+                {
+                case 0: case 1: case 7: return 1;
+                case 2: case 3: return 2;
+                case 4: case 5: case 6: return 4;
+                case 10: case 11: case 12: return 8;
+                default: return 0;
+                }
+            };
+            if (u32() != 0x46554747u) throw std::runtime_error("part " + std::to_string(number) + " is no GGUF header");
+            const uint32_t version = u32();
+            const uint64_t tensors = u64(), keys = u64();
+            if (version < 2 || version > 3 || tensors > (1u << 20) || keys > (1u << 20))
+                throw std::runtime_error("the header of part " + std::to_string(number) + " is damaged");
+            uint64_t alignment = 32;
+            int64_t no = -1;
+            for (uint64_t k = 0; k < keys; ++k)
+            {
+                const std::string key = text();
+                const uint32_t type = u32();
+                if (type == 8)
+                {
+                    text();
+                    continue;
+                }
+                if (type == 9)
+                {
+                    const uint32_t element = u32();
+                    const uint64_t n = u64();
+                    if (n > (1u << 24)) throw std::runtime_error("an array of part " + std::to_string(number)
+                        + " is too long");
+                    for (uint64_t i = 0; i < n; ++i)
+                    {
+                        if (element == 8) text();
+                        else if (scalar(element) == 0)
+                            throw std::runtime_error("the header of part " + std::to_string(number) + " is damaged");
+                        else
+                        {
+                            uint64_t v = 0;
+                            take(&v, static_cast<size_t>(scalar(element)));
+                        }
+                    }
+                    continue;
+                }
+                if (scalar(type) == 0) throw std::runtime_error("the header of part " + std::to_string(number)
+                    + " is damaged");
+                uint64_t v = 0;
+                take(&v, static_cast<size_t>(scalar(type)));
+                if (key == "general.alignment") alignment = v;
+                if (key == "split.no") no = static_cast<int64_t>(v);
+            }
+            if (no != number - 1) throw std::runtime_error("the file holds another part in place of part "
+                + std::to_string(number));
+            if (alignment == 0 || alignment > 65536 || (alignment & (alignment - 1)) != 0)
+                throw std::runtime_error("the alignment of part " + std::to_string(number) + " is damaged");
+            uint64_t end = 0;
+            for (uint64_t t = 0; t < tensors; ++t)
+            {
+                const std::string name = text();
+                const uint32_t dims = u32();
+                if (dims == 0 || dims > 8) throw std::runtime_error("tensor " + name + " has a damaged shape");
+                uint64_t n = 1;
+                for (uint32_t i = 0; i < dims; ++i)
+                {
+                    const uint64_t d = u64();
+                    if (d != 0 && n > (uint64_t(1) << 60) / d)
+                        throw std::runtime_error("tensor " + name + " is too large");
+                    n *= d;
+                }
+                const dlib::ggml_type_traits tr = dlib::get_ggml_type_traits(static_cast<dlib::ggml_type>(u32()));
+                const uint64_t data = u64();
+                if (tr.block_size == 0 || n % tr.block_size != 0)
+                    throw std::runtime_error("tensor " + name + " holds no whole blocks");
+                end = std::max<uint64_t>(end, data + n / tr.block_size * tr.type_size);
+                sizes.push_back(std::make_pair(name, n));
+            }
+            const uint64_t header = (at + alignment - 1) / alignment * alignment;
+            const uint64_t length = tensors == 0 ? header : header + (end + alignment - 1) / alignment * alignment;
+            if (offset + length > file_size) throw std::runtime_error("the file ends within part "
+                + std::to_string(number));
+            return offset + length;
+        }
+
+        /*
+            The tensors of a model, read from the GGUF file at path whose first part g has parsed.
+            A model that llama.cpp split holds its other parts after the first one in the same file,
+            as the model manager joins them; a file that holds a part alone throws, with what to do
+            to import the model.
+        */
+        tensor_sizes tensors_of(const std::string& path, const dlib::gguf_reader& g)
+        {
+            tensor_sizes sizes;
+            for (const auto& t : g.tensors()) sizes.push_back(std::make_pair(t.name, t.n_elements()));
+            const int64_t count = g.get_int("split.count", 1);
+            if (count <= 1) return sizes;
+            const int64_t no = g.get_int("split.no", 0);
+            const std::string join = "Albireo reads a model split into parts from one file that holds them in "
+                "their order, as copy /b first+second+third joined.gguf writes it on Windows";
+            if (no != 0)
+                throw std::runtime_error("this file is part " + std::to_string(no + 1) + " of the "
+                    + std::to_string(count) + " parts of a model: " + join);
+            std::ifstream in(path.c_str(), std::ios::binary);
+            in.seekg(0, std::ios::end);
+            const uint64_t size = static_cast<uint64_t>(in.tellg());
+            uint64_t offset = part_end(g);
+            if (offset >= size)
+                throw std::runtime_error("this file holds the first of the " + std::to_string(count)
+                    + " parts of a model: " + join);
+            for (int64_t k = 2; k <= count; ++k)
+            {
+                if (offset >= size)
+                    throw std::runtime_error("this file holds " + std::to_string(k - 1) + " of the "
+                        + std::to_string(count) + " parts of its model");
+                offset = read_part(in, offset, size, k, sizes);
+            }
+            if (offset != size) throw std::runtime_error("this file holds other data after the parts of its model");
+            return sizes;
+        }
+
         /*
             The parameters that compute a token in a mixture of experts: those of every tensor
-            but the experts, and of the tensors of the experts (names ending in _exps) the share
-            of the experts of a token, expert_used_count of expert_count.  0 for a decoder
-            without experts.
+            but the experts and the table of the per-layer embeddings, and of the tensors of the
+            experts (names ending in _exps) the share of the experts of a token, expert_used_count
+            of expert_count.  0 for a decoder without experts.
         */
-        uint64_t active_parameters_of(const dlib::gguf_reader& g, const std::string& arch)
+        uint64_t active_parameters_of(const dlib::gguf_reader& g, const std::string& arch, const tensor_sizes& sizes)
         {
             const int64_t count = g.get_int(arch + ".expert_count", 0);
             const int64_t used = g.get_int(arch + ".expert_used_count", 0);
             if (count <= 0 || used <= 0 || used > count) return 0;
             uint64_t shared = 0, experts = 0;
-            for (const auto& t : g.tensors())
+            for (const auto& t : sizes)
             {
-                if (t.name.find("_exps.") != std::string::npos) experts += t.n_elements();
-                else shared += t.n_elements();
+                // The table of the per-layer embeddings of Qwen4, of which a token reads a few rows.
+                if (t.first.compare(0, 21, "per_layer_token_embd.") == 0) continue;
+                if (t.first.find("_exps.") != std::string::npos) experts += t.second;
+                else shared += t.second;
             }
             if (experts == 0) return 0;
             return shared + static_cast<uint64_t>(static_cast<double>(experts) * static_cast<double>(used)
@@ -446,7 +608,7 @@ namespace albireo
         try
         {
             dlib::gguf_reader g(path);
-            return active_parameters_of(g, g.get_str("general.architecture", ""));
+            return active_parameters_of(g, g.get_str("general.architecture", ""), tensors_of(path, g));
         }
         catch (const std::exception&)
         {
@@ -468,8 +630,10 @@ namespace albireo
             const std::string publisher = !g.get_str("general.organization", "").empty()
                 ? g.get_str("general.organization") : g.get_str("general.author", "");
             if (!publisher.empty()) d["publisher"] = publisher;
+            // The tensors of every part of a model split into parts.
+            const tensor_sizes sizes = tensors_of(path, g);
             uint64_t params = 0;
-            for (const auto& t : g.tensors()) params += t.n_elements();
+            for (const auto& t : sizes) params += t.second;
             d["parameters"] = static_cast<unsigned long long>(params);
             // The file type the header declares, else the format of most of the bytes.
             d["quantization"] = dlib::gguf_quantization_name(g);
@@ -513,7 +677,7 @@ namespace albireo
             d["context"] = context;
             d["experts"] = static_cast<long long>(g.get_int(arch + ".expert_count", 0));
             // The parameters that compute a token, for a mixture of experts (host/model_fit.h).
-            const uint64_t active = active_parameters_of(g, arch);
+            const uint64_t active = active_parameters_of(g, arch, sizes);
             if (active > 0) d["active_parameters"] = static_cast<unsigned long long>(active);
             /*
                 A decoder that reads images: Qwen3-VL, a LLaVA decoder, whose vocabulary holds

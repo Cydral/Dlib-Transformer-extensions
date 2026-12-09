@@ -204,6 +204,7 @@ set_target_properties(albireo_zlib albireo_image PROPERTIES POSITION_INDEPENDENT
 set(ALBIREO_ENGINE_SOURCES
    engine/chat_format.cpp
    engine/cpu_runtime.cpp
+   engine/cpu_qwen4.cpp
    engine/engine.cpp
    engine/engine_api.cpp
    engine/image_input.cpp
@@ -759,7 +760,7 @@ if (ALBIREO_TESTS AND (ALBIREO_ENGINE_CUDA OR ALBIREO_ENGINE_OPENVINO OR ALBIREO
       else()
          set(source tests/${t}.cpp)
       endif()
-      add_executable(${t} ${source} engine/cpu_runtime.cpp engine/model_config.cpp
+      add_executable(${t} ${source} engine/cpu_runtime.cpp engine/cpu_qwen4.cpp engine/model_config.cpp
          engine/model_file.cpp engine/qkernels.cpp engine/tensor_backend.cpp common/system_info.cpp)
       target_include_directories(${t} PRIVATE ${ALBIREO_INCLUDE_DIR})
       target_compile_definitions(${t} PRIVATE ALBIREO_TENSOR_BACKEND)
@@ -797,8 +798,9 @@ if (ALBIREO_TESTS AND (ALBIREO_ENGINE_CUDA OR ALBIREO_ENGINE_OPENVINO OR ALBIREO
 
    if (TARGET albireo-ov-graph)
       # The graph of the whole decoder against the processor runtime, on a real model.
-      add_executable(test_ov_graph tests/test_ov_graph.cpp engine/cpu_runtime.cpp engine/model_config.cpp
-         engine/model_file.cpp engine/qkernels.cpp common/system_info.cpp $<TARGET_OBJECTS:albireo-ov-graph>)
+      add_executable(test_ov_graph tests/test_ov_graph.cpp engine/cpu_runtime.cpp engine/cpu_qwen4.cpp
+         engine/model_config.cpp engine/model_file.cpp engine/qkernels.cpp common/system_info.cpp
+         $<TARGET_OBJECTS:albireo-ov-graph>)
       target_include_directories(test_ov_graph PRIVATE ${ALBIREO_INCLUDE_DIR})
       target_link_libraries(test_ov_graph PRIVATE $<TARGET_LINKER_FILE:openvino::runtime>)
       target_compile_options(test_ov_graph PRIVATE ${ALBIREO_WARNINGS} ${ALBIREO_ISA_avx2})
@@ -832,8 +834,8 @@ if (ALBIREO_TESTS AND ALBIREO_PROGRAMS)
          target_link_libraries(${t} PRIVATE albireo_common)
       else()
          albireo_kernels(avx2)
-         add_executable(${t} tests/${t}.cpp engine/cpu_runtime.cpp engine/model_config.cpp engine/model_file.cpp
-            $<TARGET_OBJECTS:albireo-kernels-avx2> common/system_info.cpp)
+         add_executable(${t} tests/${t}.cpp engine/cpu_runtime.cpp engine/cpu_qwen4.cpp engine/model_config.cpp
+            engine/model_file.cpp $<TARGET_OBJECTS:albireo-kernels-avx2> common/system_info.cpp)
          target_include_directories(${t} PRIVATE ${ALBIREO_INCLUDE_DIR})
          target_compile_options(${t} PRIVATE ${ALBIREO_ISA_avx2})
          if (NOT WIN32)
@@ -850,11 +852,22 @@ if (ALBIREO_TESTS AND ALBIREO_PROGRAMS)
    add_executable(test_sampler tests/test_sampler.cpp engine/sampler.cpp)
    target_compile_options(test_sampler PRIVATE ${ALBIREO_WARNINGS})
    albireo_output_dir(test_sampler ${CMAKE_BINARY_DIR}/tests)
+   # What the answers of the relay give back when its texts leave pseudonymized: the values of the tags of the
+   # request, and the texts in the form of a tag that the external engine wrote, with a local server.
+   add_executable(test_relay_answers tests/test_relay_answers.cpp host/relay.cpp host/pseudonyms.cpp
+      host/settings.cpp host/http_fetch.cpp host/certificates.cpp host/crypto.cpp)
+   target_link_libraries(test_relay_answers PRIVATE albireo_common dlib::httplib)
+   if (WIN32)
+      target_link_libraries(test_relay_answers PRIVATE winhttp crypt32)
+   endif()
+   target_compile_options(test_relay_answers PRIVATE ${ALBIREO_WARNINGS})
+   albireo_output_dir(test_relay_answers ${CMAKE_BINARY_DIR}/tests)
    # The processor runtime with the kernels of the portable family, as the engine of the
    # processors without AVX2 computes: the checks of test_runtime on its tiny models.
    albireo_kernels(portable)
-   add_executable(test_runtime_portable tests/test_runtime.cpp engine/cpu_runtime.cpp engine/model_config.cpp
-      engine/model_file.cpp $<TARGET_OBJECTS:albireo-kernels-portable> common/system_info.cpp)
+   add_executable(test_runtime_portable tests/test_runtime.cpp engine/cpu_runtime.cpp engine/cpu_qwen4.cpp
+      engine/model_config.cpp engine/model_file.cpp $<TARGET_OBJECTS:albireo-kernels-portable>
+      common/system_info.cpp)
    target_include_directories(test_runtime_portable PRIVATE ${ALBIREO_INCLUDE_DIR})
    if (NOT WIN32)
       target_link_libraries(test_runtime_portable PRIVATE Threads::Threads)
@@ -865,7 +878,7 @@ if (ALBIREO_TESTS AND ALBIREO_PROGRAMS)
    if (ALBIREO_HAS_avxvnni)
       albireo_kernels(avxvnni)
       foreach (t test_qkernels bench_runtime)
-         add_executable(${t}_avxvnni tests/${t}.cpp engine/cpu_runtime.cpp engine/model_config.cpp
+         add_executable(${t}_avxvnni tests/${t}.cpp engine/cpu_runtime.cpp engine/cpu_qwen4.cpp engine/model_config.cpp
             engine/model_file.cpp $<TARGET_OBJECTS:albireo-kernels-avxvnni> common/system_info.cpp)
          target_include_directories(${t}_avxvnni PRIVATE ${ALBIREO_INCLUDE_DIR})
          target_compile_options(${t}_avxvnni PRIVATE ${ALBIREO_ISA_avx2})

@@ -7152,7 +7152,8 @@ namespace dlib
         explicit rotary_positional_embedding_() :
             seq_len(0),
             d_head(0),
-            theta_base(10000.0f)
+            theta_base(10000.0f),
+            rotary_dims(0)
         {
         }
 
@@ -7162,7 +7163,8 @@ namespace dlib
             theta_base(other.theta_base),
             cos_cache(other.cos_cache),
             sin_cache(other.sin_cache),
-            yarn(other.yarn)
+            yarn(other.yarn),
+            rotary_dims(other.rotary_dims)
         {
         }
 
@@ -7175,9 +7177,26 @@ namespace dlib
                 cos_cache = other.cos_cache;
                 sin_cache = other.sin_cache;
                 yarn = other.yarn;
+                rotary_dims = other.rotary_dims;
             }
             return *this;
         }
+
+        /* The values of each head the rotation turns, the first ones, in pairs (i, i+1); the
+           others pass unchanged. 0, the default, turns them all. The setting is not serialized:
+           the layer that owns this one sets it again after deserialize(), as gqa_attention_
+           does from its type. A change empties the trigonometric caches, which the next pass
+           computes again. */
+        void set_rotary_dims(long dims)
+        {
+            DLIB_CASSERT(dims >= 0 && dims % 2 == 0, "The rotated values of a head come in pairs");
+            if (dims == rotary_dims) return;
+            rotary_dims = dims;
+            seq_len = 0;
+            cos_cache.clear();
+            sin_cache.clear();
+        }
+        long get_rotary_dims() const { return rotary_dims; }
 
         // Set base used to compute inverse frequencies (theta base > 0)
         void set_theta_base(float base)
@@ -7431,6 +7450,9 @@ namespace dlib
 
             // Half the head dimension (RoPE rotates pairs)
             const long half_dim = d_head / 2;
+            // The pairs that turn, the first ones; the others keep a cosine of 1 and a sine of 0.
+            const long turned = rotary_dims > 0 && rotary_dims < d_head ? rotary_dims : d_head;
+            const long turned_pairs = turned / 2;
 
             cos_cache.set_size(1, 1, seq_len, half_dim);
             sin_cache.set_size(1, 1, seq_len, half_dim);
@@ -7438,10 +7460,10 @@ namespace dlib
             float* cos_ptr = cos_cache.host();
             float* sin_ptr = sin_cache.host();
 
-            // inv_freq_i = theta_base^(-2i/d_head)
-            std::vector<float> inv_freq(half_dim);
-            for (long i = 0; i < half_dim; ++i)
-                inv_freq[i] = std::pow(theta_base, -2.0f * i / static_cast<float>(d_head));
+            // inv_freq_i = theta_base^(-2i/turned), turned == d_head unless only a part turns
+            std::vector<float> inv_freq(half_dim, 0.0f);
+            for (long i = 0; i < turned_pairs; ++i)
+                inv_freq[i] = std::pow(theta_base, -2.0f * i / static_cast<float>(turned));
 
             // YaRN reference length must be fixed and explicit. If the user did not
             // set it, default it to the current seq_len at first call (legacy behaviour),
@@ -7455,12 +7477,19 @@ namespace dlib
             {
                 for (long i = 0; i < half_dim; ++i)
                 {
+                    if (i >= turned_pairs)
+                    {
+                        const long idx = tensor_index(cos_cache, 0, 0, pos, i);
+                        cos_ptr[idx] = 1.0f;
+                        sin_ptr[idx] = 0.0f;
+                        continue;
+                    }
                     float pos_scaled = static_cast<float>(pos);
 
                     if (yarn.enabled)
                     {
-                        const float dim_norm = (half_dim > 1)
-                            ? static_cast<float>(i) / static_cast<float>(half_dim - 1)
+                        const float dim_norm = (turned_pairs > 1)
+                            ? static_cast<float>(i) / static_cast<float>(turned_pairs - 1)
                             : 0.0f;
                         const float exponent = yarn.alpha * std::pow(dim_norm, yarn.beta);
 
@@ -7494,6 +7523,9 @@ namespace dlib
 
         // YaRN configuration
         yarn_config yarn;
+
+        // The values of each head that turn, 0 for all of them (set_rotary_dims()).
+        long rotary_dims;
 
         // No trainable parameters
         resizable_tensor params;
@@ -7573,6 +7605,129 @@ namespace dlib
 
     template <long rep_fact, typename SUBNET>
     using repeat_heads = add_layer<repeat_heads_<rep_fact>, SUBNET>;
+
+// ----------------------------------------------------------------------------------------
+
+    template <template <typename> class TAG_>
+    class sigmoid_gate_
+    {
+    public:
+        sigmoid_gate_() : learning_rate_multiplier(1), weight_decay_multiplier(1) {}
+
+        double get_learning_rate_multiplier() const { return learning_rate_multiplier; }
+        double get_weight_decay_multiplier() const { return weight_decay_multiplier; }
+        void set_learning_rate_multiplier(double val) { learning_rate_multiplier = val; }
+        void set_weight_decay_multiplier(double val) { weight_decay_multiplier = val; }
+
+        inline dpoint map_input_to_output(const dpoint& p) const { return p; }
+        inline dpoint map_output_to_input(const dpoint& p) const { return p; }
+
+        template <typename SUBNET>
+        void setup(const SUBNET& sub)
+        {
+            const tensor& x = layer<TAG_>(sub).get_output();
+            const tensor& y = sub.get_output();
+            DLIB_CASSERT(x.num_samples() * x.k() * x.nr() == y.num_samples() * y.k() * y.nr(),
+                "sigmoid_gate expects one row of the tagged layer per row of its input");
+            params.set_size(x.nc(), 1);
+            dlib::rand rnd(std::rand());
+            randomize_parameters(params, x.nc() + 1, rnd);
+        }
+
+        template <typename SUBNET>
+        void forward(const SUBNET& sub, resizable_tensor& output)
+        {
+            const tensor& x = layer<TAG_>(sub).get_output();
+            const tensor& y = sub.get_output();
+            const long rows = x.num_samples() * x.k() * x.nr();
+            DLIB_CASSERT(x.nc() == params.num_samples() && rows == y.num_samples() * y.k() * y.nr());
+            logits.set_size(rows, 1);
+            tt::gemm(0, logits, 1, alias_tensor(rows, x.nc())(x).get(), false, params, false);
+            gate.copy_size(logits);
+            tt::sigmoid(gate, logits);
+            output.copy_size(y);
+            auto out = alias_tensor(rows, 1, 1, y.nc())(output);
+            tt::scale_channels(false, out, alias_tensor(rows, 1, 1, y.nc())(y).get(),
+                alias_tensor(rows, 1, 1, 1)(gate));
+        }
+
+        template <typename SUBNET>
+        void backward(const tensor& gradient_input, SUBNET& sub, tensor& params_grad)
+        {
+            const tensor& x = layer<TAG_>(sub).get_output();
+            const tensor& y = sub.get_output();
+            const long rows = x.num_samples() * x.k() * x.nr();
+            auto gi = alias_tensor(rows, 1, 1, y.nc())(gradient_input);
+            auto y_grad = alias_tensor(rows, 1, 1, y.nc())(sub.get_gradient_input());
+            tt::scale_channels(true, y_grad, gi.get(), alias_tensor(rows, 1, 1, 1)(gate));
+            // The gradient of the gate, then of its logit.
+            gate_grad.set_size(rows);
+            tt::dot_prods(false, gate_grad, gi.get(), alias_tensor(rows, 1, 1, y.nc())(y).get());
+            logits_grad.copy_size(gate);
+            logits_grad = 0;
+            tt::sigmoid_gradient(logits_grad, gate, alias_tensor(rows, 1)(gate_grad));
+            tt::gemm(0, params_grad, 1, alias_tensor(rows, x.nc())(x).get(), true, logits_grad, false);
+            auto x_grad = alias_tensor(rows, x.nc())(layer<TAG_>(sub).get_gradient_input());
+            tt::gemm(1, x_grad, 1, logits_grad, false, params, true);
+        }
+
+        void clean()
+        {
+            logits.clear();
+            gate.clear();
+            gate_grad.clear();
+            logits_grad.clear();
+        }
+
+        const tensor& get_layer_params() const { return params; }
+        tensor& get_layer_params() { return params; }
+
+        friend void serialize(const sigmoid_gate_& item, std::ostream& out)
+        {
+            serialize("sigmoid_gate_", out);
+            serialize(item.params, out);
+            serialize(item.learning_rate_multiplier, out);
+            serialize(item.weight_decay_multiplier, out);
+        }
+
+        friend void deserialize(sigmoid_gate_& item, std::istream& in)
+        {
+            std::string version;
+            deserialize(version, in);
+            if (version != "sigmoid_gate_")
+                throw serialization_error("Unexpected version '" + version
+                    + "' found while deserializing dlib::sigmoid_gate_.");
+            deserialize(item.params, in);
+            deserialize(item.learning_rate_multiplier, in);
+            deserialize(item.weight_decay_multiplier, in);
+            item.clean();
+        }
+
+        friend std::ostream& operator<<(std::ostream& out, const sigmoid_gate_& item)
+        {
+            out << "sigmoid_gate (inputs=" << item.params.num_samples() << ")"
+                << " learning_rate_mult=" << item.learning_rate_multiplier
+                << " weight_decay_mult=" << item.weight_decay_multiplier;
+            return out;
+        }
+
+        friend void to_xml(const sigmoid_gate_& item, std::ostream& out)
+        {
+            out << "<sigmoid_gate inputs='" << item.params.num_samples() << "' learning_rate_mult='"
+                << item.learning_rate_multiplier << "' weight_decay_mult='" << item.weight_decay_multiplier << "'>\n";
+            out << mat(item.params);
+            out << "</sigmoid_gate>\n";
+        }
+
+    private:
+        double learning_rate_multiplier;
+        double weight_decay_multiplier;
+        resizable_tensor params;
+        resizable_tensor logits, gate, gate_grad, logits_grad;
+    };
+
+    template <template <typename> class TAG, typename SUBNET>
+    using sigmoid_gate = add_layer<sigmoid_gate_<TAG>, SUBNET>;
 
 // ----------------------------------------------------------------------------------------
 

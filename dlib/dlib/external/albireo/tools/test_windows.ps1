@@ -16,7 +16,9 @@
     chat formats; the interface of an engine under concurrent requests, with the portable
     engine; the files of the service, its downloads from local servers, its settings and its
     relay, and the storage of the browsers that the uninstaller deletes, in a folder of its own
-    (test_host); a question to each processor engine; with the
+    (test_host, from a session of an administrator only: the service gives its folders to SYSTEM
+    and the administrators, which leaves the other accounts unable to write in them); a question
+    to each processor engine; with the
     OpenVINO tree, test_offload on the device of -Device (CPU by default, which every machine
     has), test_ov_graph on the processor, with the graph of the graphics processor on the
     processor too, and on the graphics processor when -Device names it, and a question to each
@@ -136,8 +138,11 @@ else { Add-Result "engine interface" "SKIP" "no $interfaceTest or no portable en
 # access and its relay, then the storage the browsers keep for the web application, found in the profiles of an
 # account of the test and deleted through handles opened within their folders, never through a link.
 $hostTest = Join-Path $main "tests\test_host.exe"
-if (Test-Path $hostTest) { Invoke-Check "service files" "all checks passed" $hostTest @($logs, "18521") | Out-Null }
-else { Add-Result "service files" "SKIP" "no $hostTest (build_windows.ps1 -Tests)" 0 }
+$elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not (Test-Path $hostTest)) { Add-Result "service files" "SKIP" "no $hostTest (build_windows.ps1 -Tests)" 0 }
+elseif (-not $elevated) { Add-Result "service files" "SKIP" "needs a PowerShell of an administrator" 0 }
+else { Invoke-Check "service files" "all checks passed" $hostTest @($logs, "18521") | Out-Null }
 
 # The engine steps run with the PATH of a service, System32 and the Windows folder only: the
 # libraries an engine loads by name must come from the folders of Albireo, not from the PATH of

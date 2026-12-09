@@ -37,9 +37,10 @@
     appends them to a copy of the installer without models, as the overlay of
     common/builtin_models.h, the complete installer.  When the installer and its models would
     reach the 4 GiB Windows runs (--installer-limit gives a smaller size, for the tests), the
-    complete installer is the installer without models and its models lie beside it, in a file
-    of the same name with the extension .models.  The overlay written is read back with the
-    reader of the installer before it takes its name.
+    models lie beside the complete installer, in a file of the same name with the extension
+    .models, and the complete installer is the installer without models followed by a reference
+    to that file: its size, its SHA-256 and the text of its manifest.  The overlay and the
+    reference written are read back as the installer reads them before they take their names.
 
     QUANTIZATION
         The Q4_K_M mix of the GGUF format: the matrices in Q4_K (blocks of 256 weights in 8
@@ -1090,13 +1091,15 @@ namespace
         return copy_file(from, to);
     }
 
-    bool copy_range(std::FILE* in, uint64_t size, std::FILE* out)
+    // Copies size bytes of in to out, given to hash as well when it is not null.
+    bool copy_range(std::FILE* in, uint64_t size, std::FILE* out, sha256_stream* hash = nullptr)
     {
         std::vector<char> b(1u << 20);
         while (size > 0)
         {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(size, b.size()));
             if (std::fread(b.data(), 1, n, in) != n || std::fwrite(b.data(), 1, n, out) != n) return false;
+            if (hash) hash->update(b.data(), n);
             size -= n;
         }
         return true;
@@ -1149,11 +1152,47 @@ namespace
     }
 
     /*
+        Reads back the reference that ends the installer file, a program of program bytes: an
+        overlay without models whose manifest describes the file of the models beside it, its
+        size, its SHA-256 and the text of its manifest, as the installer reads it
+        (setup::read_builtin_overlay()).
+    */
+    void check_reference(const std::string& file, uint64_t program, uint64_t size, const std::string& sha,
+        const std::string& text)
+    {
+        std::FILE* f = open_file(file, "rb");
+        if (!f) throw std::runtime_error("cannot read " + file);
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> closer(f, std::fclose);
+        auto read = [&](uint64_t pos, void* data, size_t n) {
+#if defined(_WIN32)
+            if (_fseeki64(f, static_cast<__int64>(pos), SEEK_SET) != 0) return false;
+#else
+            if (fseeko(f, static_cast<off_t>(pos), SEEK_SET) != 0) return false;
+#endif
+            return std::fread(data, 1, n, f) == n;
+        };
+        uint64_t start = 0;
+        builtin_trailer trailer;
+        std::string found;
+        const json manifest = find_builtin_overlay(read, program, file_size(file), start, trailer, found)
+            ? json::parse_or_null(found) : json();
+        const json& beside = manifest["beside"];
+        const bool valid = start == program && manifest["models"].is_array() && manifest["models"].size() == 0
+            && manifest["version"].as_string() == ALBIREO_VERSION
+            && static_cast<uint64_t>(beside["size"].as_int(-1)) == size && beside["sha256"].as_string() == sha
+            && beside["manifest"].as_string() == text;
+        if (!valid) throw std::runtime_error("the reference to the models written in " + file + " cannot be read back");
+    }
+
+    /*
         The complete installer: the installer without models setup, followed by the overlay of
         the models (common/builtin_models.h).  When both would exceed limit, the size Windows
-        runs, output is the installer without models and the overlay lies in a file of its own
-        beside it (beside_installer()), from its first byte; a file of models left beside output
-        by an earlier build goes otherwise.
+        runs, the overlay lies in a file of its own beside output (beside_installer()), from its
+        first byte, and output is the installer without models followed by the reference to that
+        file: an overlay without models whose manifest gives its size, its SHA-256 and the text
+        of its manifest, so that the installer checks the file it finds beside it, or downloads
+        it when it is missing.  A file of models left beside output by an earlier build goes
+        otherwise.
     */
     void pack_setup(const std::string& setup, const std::string& output, const std::vector<model_entry>& models,
         json manifest, uint64_t limit)
@@ -1181,13 +1220,21 @@ namespace
         std::FILE* out = open_file(tmp, "wb");
         if (!out) throw std::runtime_error("cannot create " + tmp);
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> closer(out, std::fclose);
+        // The SHA-256 of the file of the models beside the installer, which its reference gives.
+        sha256_stream hash;
+        sha256_stream* const hashed = beside ? &hash : nullptr;
         // Copies length bytes of file to out.
         auto append = [&](const std::string& file, uint64_t length) {
             std::FILE* m = open_file(file, "rb");
             if (!m) throw std::runtime_error("cannot read " + file);
-            const bool ok = copy_range(m, length, out);
+            const bool ok = copy_range(m, length, out, hashed);
             std::fclose(m);
             if (!ok) throw std::runtime_error("cannot append " + file);
+        };
+        // Writes n bytes of data to the file f, given to h as well when it is not null.
+        auto put = [](std::FILE* f, const void* data, size_t n, sha256_stream* h) {
+            if (h && n) h->update(data, n);
+            return n == 0 || std::fwrite(data, 1, n, f) == n;
         };
         if (!beside) append(setup, program);
         for (const auto& m : models)
@@ -1201,10 +1248,9 @@ namespace
         const uint64_t end = (beside ? 0 : program) + at + text.size() + sizeof(trailer);
         const uint64_t pad = (8 - end % 8) % 8;
         trailer.overlay_size = at + text.size() + pad + sizeof(trailer);
-        std::vector<char> zeros(static_cast<size_t>(pad), 0);
-        if (std::fwrite(text.data(), 1, text.size(), out) != text.size()
-            || (pad && std::fwrite(zeros.data(), 1, zeros.size(), out) != zeros.size())
-            || std::fwrite(&trailer, 1, sizeof(trailer), out) != sizeof(trailer) || std::fflush(out) != 0)
+        const std::vector<char> zeros(8, 0);
+        if (!put(out, text.data(), text.size(), hashed) || !put(out, zeros.data(), static_cast<size_t>(pad), hashed)
+            || !put(out, &trailer, sizeof(trailer), hashed) || std::fflush(out) != 0)
             throw std::runtime_error("cannot write " + tmp);
         closer.reset();
         check_overlay(tmp, beside ? 0 : program, models);
@@ -1213,21 +1259,44 @@ namespace
 
         if (beside)
         {
-            // The installer is the one without models, under the name of the complete one.
+            // The installer is the one without models, under the name of the complete one, followed by the
+            // reference to the file of its models.
+            const uint64_t models_size = file_size(overlay_file);
+            const std::string models_sha = hash.hex();
+            json reference = json::object();
+            reference["size"] = static_cast<unsigned long long>(models_size);
+            reference["sha256"] = models_sha;
+            reference["manifest"] = text;
+            json described = json::object();
+            described["format"] = 1;
+            described["version"] = ALBIREO_VERSION;
+            described["models"] = json::array();
+            described["beside"] = reference;
+            const std::string reference_text = described.dump();
+            builtin_trailer ending;
+            ending.manifest_offset = 0;
+            ending.manifest_size = reference_text.size();
+            const uint64_t reference_pad = (8 - (program + reference_text.size() + sizeof(ending)) % 8) % 8;
+            ending.overlay_size = reference_text.size() + reference_pad + sizeof(ending);
             const std::string copy = output + ".partial";
             std::FILE* o = open_file(copy, "wb");
             if (!o) throw std::runtime_error("cannot create " + copy);
             std::unique_ptr<std::FILE, int (*)(std::FILE*)> copy_closer(o, std::fclose);
             std::FILE* in = open_file(setup, "rb");
             if (!in) throw std::runtime_error("cannot read " + setup);
-            const bool copied = copy_range(in, program, o) && std::fflush(o) == 0;
+            const bool copied = copy_range(in, program, o);
             std::fclose(in);
-            if (!copied) throw std::runtime_error("cannot copy " + setup);
+            if (!copied || !put(o, reference_text.data(), reference_text.size(), nullptr)
+                || !put(o, zeros.data(), static_cast<size_t>(reference_pad), nullptr)
+                || !put(o, &ending, sizeof(ending), nullptr) || std::fflush(o) != 0)
+                throw std::runtime_error("cannot write " + copy);
             copy_closer.reset();
+            check_reference(copy, program, models_size, models_sha, text);
             remove_file(output);
             if (!rename_file(copy, output)) throw std::runtime_error("cannot rename " + copy);
             std::cout << "the program and its models would exceed " << limit << " bytes: the models lie in "
-                      << overlay_file << ", which travels with " << file_name(output) << "\n";
+                      << overlay_file << " (" << models_size << " bytes, SHA-256 " << models_sha
+                      << "), which travels with " << file_name(output) << " or is downloaded by it\n";
         }
         else
             remove_file(beside_installer(output));

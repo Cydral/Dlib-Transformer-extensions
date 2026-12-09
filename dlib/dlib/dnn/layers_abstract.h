@@ -5527,6 +5527,26 @@ namespace dlib
                 - returns #*this
         !*/
 
+        void set_rotary_dims(
+            long dims
+        );
+        /*!
+            requires
+                - dims >= 0 and dims is even
+            ensures
+                - #get_rotary_dims() == dims
+                - With 0 < dims < d_head, the rotation turns the pairs (i, i+1) of the first
+                  dims values of each head, with theta(pos, i) = pos * base^(-2i/dims), and the
+                  other values pass unchanged (the partial rotary embedding of the qwen3-next
+                  and qwen4 families). 0, the default, turns them all.
+                - A change empties the trigonometric caches, which the next pass computes again.
+                - The setting is not serialized: the layer that owns this one sets it again after
+                  deserialize(), as gqa_attention_ does from its type.
+        !*/
+
+        long get_rotary_dims(
+        ) const;
+
         void set_theta_base(
             float base
         );
@@ -5856,6 +5876,65 @@ namespace dlib
 
     template <long rep_fact, typename SUBNET>
     using repeat_heads = add_layer<repeat_heads_<rep_fact>, SUBNET>;
+
+// ----------------------------------------------------------------------------------------
+
+    template <
+        template <typename> class TAG_
+        >
+    class sigmoid_gate_
+    {
+        /*!
+            REQUIREMENTS ON TEMPLATE ARGUMENTS
+                - TAG_ is a tag layer whose output has one row (a sample, a channel and a row of the
+                  tensor, nc() values) for each row of the input of this layer.
+
+            WHAT THIS OBJECT REPRESENTS
+                A gate that weighs each row of its input by the sigmoid of a learned linear form of
+                the matching row of the tagged layer:
+                    out[r][c] == sigmoid(dot(x[r], w)) * in[r][c]
+                x being the output of the tagged layer.  It weighs the shared expert of the mixtures
+                of experts of the qwen3-next and qwen4 families, whose gate reads the input of the
+                experts, in a network such as:
+                    add_prev<tag_moe, sigmoid_gate<tag_in, shared_expert<skip<tag_in,
+                        tag_moe<moe<..., tag_in<SUBNET>>>>>>>
+                The parameters hold w, one value per column of x.  The gradient reaches the tagged
+                layer as well as the input.
+        !*/
+
+    public:
+        sigmoid_gate_ (
+        );
+        /*!
+            ensures
+                - #get_learning_rate_multiplier() == 1
+                - #get_weight_decay_multiplier() == 1
+        !*/
+
+        double get_learning_rate_multiplier() const;
+        double get_weight_decay_multiplier() const;
+        void set_learning_rate_multiplier(double val);
+        void set_weight_decay_multiplier(double val);
+
+        template <typename SUBNET> void setup (const SUBNET& sub);
+        template <typename SUBNET> void forward(const SUBNET& sub, resizable_tensor& output);
+        template <typename SUBNET> void backward(const tensor& gradient_input, SUBNET& sub, tensor& params_grad);
+        dpoint map_input_to_output(dpoint p) const;
+        dpoint map_output_to_input(dpoint p) const;
+        void clean();
+        const tensor& get_layer_params() const;
+        tensor& get_layer_params();
+        /*!
+            These functions are implemented as described in the EXAMPLE_COMPUTATIONAL_LAYER_
+            interface.
+        !*/
+    };
+
+    template <
+        template <typename> class TAG,
+        typename SUBNET
+        >
+    using sigmoid_gate = add_layer<sigmoid_gate_<TAG>, SUBNET>;
 
 // ----------------------------------------------------------------------------------------
 

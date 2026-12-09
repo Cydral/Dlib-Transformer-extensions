@@ -48,21 +48,24 @@ add_dependencies(albireo-payload albireo-web)
 configure_file(setup.rc.in ${CMAKE_BINARY_DIR}/rc/setup.rc @ONLY)
 set_source_files_properties(${CMAKE_BINARY_DIR}/rc/setup.rc PROPERTIES OBJECT_DEPENDS
    "${ALBIREO_PAYLOAD};${ALBIREO_SOURCE_DIR}/resources/setup-side.png;${ALBIREO_SOURCE_DIR}/resources/albireo.ico")
-# The installer reads the database of the service (host/store.cpp) to remove the model files it recorded.
+# The installer reads the database of the service (host/store.cpp) to remove the model files it recorded,
+# and downloads through WinHTTP, with the proxy of the user, the file of the models of the complete installer
+# that is missing beside it.
 add_executable(albireo-setup-online WIN32 setup.cpp setup_actions.cpp zip_reader.cpp ui.cpp strings.cpp
    ${ALBIREO_SOURCE_DIR}/host/certificates.cpp ${ALBIREO_SOURCE_DIR}/host/crypto.cpp
    ${ALBIREO_SOURCE_DIR}/host/store.cpp ${CMAKE_BINARY_DIR}/rc/setup.rc)
 add_dependencies(albireo-setup-online albireo-payload)
 target_link_libraries(albireo-setup-online PRIVATE albireo_common albireo_sqlite albireo_zlib dlib::httplib
-   ${ui_libraries} crypt32 ws2_32)
+   ${ui_libraries} crypt32 ws2_32 winhttp)
 target_compile_options(albireo-setup-online PRIVATE ${ALBIREO_WARNINGS})
 
 # The installer without models, which the updates take, and the complete installer: the
 # same program followed by the models that come with Albireo (common/builtin_models.h), or
 # its copy when the build prepares no models.  When the program and its models would reach
 # the 4 GiB Windows runs, the models lie beside it in albireo-setup.models, which albireo-builtin
-# removes otherwise, as the copy does.  No target bears the name of the complete installer,
-# which CMake would otherwise take for the file of that target.
+# removes otherwise, as the copy does, and the program is followed by its reference to that
+# file.  No target bears the name of the complete installer, which CMake would otherwise take
+# for the file of that target.
 set(complete_setup ${CMAKE_BINARY_DIR}/bin/albireo-setup.exe)
 if (ALBIREO_BUILTIN_MODELS)
    add_custom_command(OUTPUT ${complete_setup}
@@ -92,14 +95,14 @@ endforeach()
 
 # The installer runs elevated from any folder, a folder of downloads for instance.  MinGW has
 # no /DEPENDENTLOADFLAG: the system libraries it imports that Windows does not load from
-# System32 by itself (bcrypt, crypt32) are delay-loaded instead, at their first call, once
-# SetDefaultDllDirectories() limits the search to System32.  The delay-import libraries are
-# made from the import libraries of the toolchain and take their names, ahead of them.
+# System32 by itself (bcrypt, crypt32, winhttp) are delay-loaded instead, at their first call,
+# once SetDefaultDllDirectories() limits the search to System32.  The delay-import libraries
+# are made from the import libraries of the toolchain and take their names, ahead of them.
 if (MINGW)
    set(delay_dir ${CMAKE_BINARY_DIR}/delay-import)
    file(MAKE_DIRECTORY ${delay_dir})
    set(delay_libraries)
-   foreach (lib bcrypt crypt32)
+   foreach (lib bcrypt crypt32 winhttp)
       find_library(ALBIREO_IMPORT_${lib} ${lib})
       if (NOT ALBIREO_IMPORT_${lib} OR NOT CMAKE_DLLTOOL OR NOT CMAKE_NM)
          message(FATAL_ERROR "The delay-import library of ${lib} needs the import library, nm and dlltool of MinGW")

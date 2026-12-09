@@ -179,7 +179,7 @@ namespace dlib
     // ----------------------------------------------------------------------------------------
 
     template <long EMBEDDING_DIM_, long NUM_HEADS_, long NUM_KV_HEADS_, long HEAD_DIM_,
-        bool USE_QK_NORM_ = false>
+        bool USE_QK_NORM_ = false, bool CAUSAL_ = true, bool OUTPUT_GATE_ = false, long ROTARY_DIM_ = 0>
     class gqa_attention_
     {
         /*!
@@ -198,6 +198,19 @@ namespace dlib
                                   each scaled by its own learned gamma of size
                                   HEAD_DIM_. Default false adds no parameter and
                                   changes no computation.
+                - CAUSAL_         when false, each position attends to the whole
+                                  sequence.
+                - OUTPUT_GATE_    when true, the merged context of the heads is
+                                  multiplied, value by value, by sigmoid(x*W_G)
+                                  before W_O, W_G mapping EMBEDDING_DIM to
+                                  Q_PROJ_DIM (the gated attention of the qwen3-next
+                                  and qwen4 families). Default false adds no
+                                  parameter and changes no computation.
+                - ROTARY_DIM_     even and at most HEAD_DIM_: RoPE turns the first
+                                  ROTARY_DIM_ values of each head, in pairs (i, i+1),
+                                  with the frequencies of a head of ROTARY_DIM_
+                                  values, and the others pass unchanged. 0, the
+                                  default, turns them all.
 
             WHAT THIS OBJECT REPRESENTS
                 Fused Grouped-Query Attention layer with built-in RoPE, causal
@@ -220,7 +233,8 @@ namespace dlib
                   7. Causal mask via embedded tril_<0, neg_infinity_tag>.
                   8. Softmax over the last dimension.
                   9. ctx = attn @ V.
-                 10. Merge heads back to [B, 1, N, Q_PROJ_DIM].
+                 10. Merge heads back to [B, 1, N, Q_PROJ_DIM], multiplied by
+                     the output gate when OUTPUT_GATE_ is true.
                  11. Final linear projection W_O back to EMBEDDING_DIM.
 
                 Three inference modes are dispatched at runtime through
@@ -258,11 +272,13 @@ namespace dlib
 
                 The parameter tensor stores, contiguously in a single
                 resizable_tensor with alias_tensor views over each part:
-                    [ W_Q | W_K | W_V | W_O (| gamma_q | gamma_k) (| b_q | b_k | b_v) ]
+                    [ W_Q | W_K | W_V | W_O (| gamma_q | gamma_k) (| W_G) (| b_q | b_k | b_v) ]
                 W_Q maps EMBEDDING_DIM to Q_PROJ_DIM, W_K and W_V map
                 EMBEDDING_DIM to KV_PROJ_DIM, and W_O maps Q_PROJ_DIM back to
                 EMBEDDING_DIM. The gamma slots exist only when USE_QK_NORM is
-                true, the bias slots only when the QKV-bias mode is enabled, so
+                true, W_G only when OUTPUT_GATE_ is true (frozen with the other
+                base weights while adapters are configured), the bias slots
+                only when the QKV-bias mode is enabled, so
                 a bias-free layer stores, trains and serializes no bias. When host-resident inference is
                 selected via network_context::set_parameter_residency(), the
                 tensor is captured by an internal param_offload_store and
@@ -278,6 +294,8 @@ namespace dlib
                 - REPEAT_FACTOR   == NUM_HEADS / NUM_KV_HEADS
                 - Q_PROJ_DIM      == NUM_HEADS * HEAD_DIM
                 - KV_PROJ_DIM     == NUM_KV_HEADS * HEAD_DIM
+                - OUTPUT_GATE     == OUTPUT_GATE_
+                - ROTARY_DIM      == (ROTARY_DIM_ == 0 ? HEAD_DIM_ : ROTARY_DIM_)
         !*/
 
     public:
@@ -545,9 +563,18 @@ namespace dlib
     };
 
     template <long EMBEDDING_DIM, long NUM_HEADS, long NUM_KV_HEADS, long HEAD_DIM, typename SUBNET,
-        bool USE_QK_NORM = false>
+        bool USE_QK_NORM = false, bool CAUSAL = true>
     using gqa_attention = add_layer<
-        gqa_attention_<EMBEDDING_DIM, NUM_HEADS, NUM_KV_HEADS, HEAD_DIM, USE_QK_NORM>, SUBNET>;
+        gqa_attention_<EMBEDDING_DIM, NUM_HEADS, NUM_KV_HEADS, HEAD_DIM, USE_QK_NORM, CAUSAL>, SUBNET>;
+
+    template <long EMBEDDING_DIM, long NUM_HEADS, long NUM_KV_HEADS, long HEAD_DIM, long ROTARY_DIM,
+        typename SUBNET, bool USE_QK_NORM = true, bool CAUSAL = true>
+    using gated_gqa_attention = add_layer<gqa_attention_<EMBEDDING_DIM, NUM_HEADS, NUM_KV_HEADS, HEAD_DIM,
+        USE_QK_NORM, CAUSAL, true, ROTARY_DIM>, SUBNET>;
+    /*!
+        The gated attention of the hybrid decoders of the qwen3-next and qwen4 families: output
+        gate, QK-Norm and partial rotary embedding.
+    !*/
 
     // ----------------------------------------------------------------------------------------
 

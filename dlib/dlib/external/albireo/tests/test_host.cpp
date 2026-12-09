@@ -124,6 +124,21 @@ namespace
 
     int failures = 0;
 
+#if defined(_WIN32)
+    // Whether the process runs with the rights of an administrator, the token of its account elevated.
+    bool elevated()
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+        TOKEN_ELEVATION elevation = {};
+        DWORD size = 0;
+        const bool ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size)
+            && elevation.TokenIsElevated != 0;
+        CloseHandle(token);
+        return ok;
+    }
+#endif
+
     void check(bool ok, const std::string& what)
     {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -358,6 +373,19 @@ int main(int argc, char** argv)
         return 2;
     }
     const int port = argc >= 3 ? std::atoi(argv[2]) : 18487;
+#if defined(_WIN32)
+    /*
+        The model manager gives its folders to SYSTEM and the administrators, as in the service, and the
+        other accounts can only read them then: without elevation, the test could no longer write in the
+        folders it secured.
+    */
+    if (!elevated())
+    {
+        std::printf("test_host runs from the session of an administrator: the service gives its folders to SYSTEM "
+            "and the administrators\n");
+        return 2;
+    }
+#endif
     const std::string root = albireo::final_path(argv[1]).empty() ? argv[1] : albireo::final_path(argv[1]);
     const std::string work = albireo::join_path(root, "test_host-" + albireo::random_hex(8));
     const std::string models_dir = albireo::join_path(work, "models");
@@ -827,6 +855,49 @@ int main(int argc, char** argv)
                 std::to_string(expected) + " of " + std::to_string(h["parameters"].as_int(0)) + ")");
         }
         albireo::remove_file(hybrid_path);
+        /*
+            A model in three parts, as llama.cpp splits Qwen4: its parts joined in one file count the
+            tensors of every part, apart from the table of the per-layer embeddings in its active
+            parameters; a first part alone and a later part are refused, with what to do.
+        */
+        {
+            albireo_test::tiny_gguf_writer writer;
+            const albireo_test::tiny_gguf whole = writer.build_qwen4();
+            const std::vector<albireo_test::tiny_gguf> parts = writer.build_qwen4_parts();
+            std::vector<unsigned char> joined;
+            for (const auto& part : parts) joined.insert(joined.end(), part.bytes.begin(), part.bytes.end());
+            const std::string whole_path = albireo::join_path(work, "qwen4-whole.gguf");
+            const std::string joined_path = albireo::join_path(work, "qwen4-joined.gguf");
+            const std::string first_path = albireo::join_path(work, "qwen4-00001-of-00003.gguf");
+            const std::string second_path = albireo::join_path(work, "qwen4-00002-of-00003.gguf");
+            whole.save(whole_path, whole.bytes);
+            whole.save(joined_path, joined);
+            whole.save(first_path, parts[0].bytes);
+            whole.save(second_path, parts[1].bytes);
+            const json w = albireo::describe_gguf(whole_path);
+            const json j = albireo::describe_gguf(joined_path);
+            uint64_t shared = 0, experts = 0, table = 0;
+            {
+                dlib::gguf_reader g(whole_path);
+                for (const auto& t : g.tensors())
+                    (t.name.compare(0, 21, "per_layer_token_embd.") == 0 ? table
+                        : t.name.find("_exps.") != std::string::npos ? experts : shared) += t.n_elements();
+            }
+            const uint64_t active = shared + experts * 2 / 8;
+            check(j["arch"].as_string() == "qwen4exp" && !j.contains("error")
+                && j["parameters"].as_int(0) == static_cast<long long>(shared + experts + table)
+                && j["parameters"].as_int(0) == w["parameters"].as_int(-1)
+                && j["active_parameters"].as_int(0) == static_cast<long long>(active)
+                && albireo::gguf_active_parameters(joined_path) == active,
+                "a model in parts joined in one file counts the tensors of every part (" + j.dump() + ")");
+            const json f = albireo::describe_gguf(first_path);
+            const json s2 = albireo::describe_gguf(second_path);
+            check(f["error"].as_string().find("first of the 3 parts") != std::string::npos
+                && s2["error"].as_string().find("part 2 of the 3 parts") != std::string::npos,
+                "a part of a model alone is refused (" + f["error"].as_string() + "; " + s2["error"].as_string() + ")");
+            for (const std::string& path : { whole_path, joined_path, first_path, second_path })
+                albireo::remove_file(path);
+        }
         m.stop();
     }
 

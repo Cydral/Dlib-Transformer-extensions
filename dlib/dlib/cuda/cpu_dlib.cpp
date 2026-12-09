@@ -4307,6 +4307,688 @@ namespace dlib
 
     // ------------------------------------------------------------------------------------
 
+        namespace
+        {
+            // The sizes of a short convolution: B sequences of T steps of C channels, K taps D steps
+            // apart, the H steps of history before each sequence.
+            struct conv1d_sizes
+            {
+                long B, T, C, K, D, H;
+            };
+
+            conv1d_sizes check_conv1d(const tensor& x, const tensor& w, long dilation, const tensor& history)
+            {
+                DLIB_CASSERT(x.k() == 1 && x.nr() > 0 && x.nc() > 0);
+                DLIB_CASSERT(dilation >= 1);
+                DLIB_CASSERT(w.size() > 0 && w.size() % static_cast<size_t>(x.nc()) == 0);
+                conv1d_sizes s;
+                s.B = x.num_samples();
+                s.T = x.nr();
+                s.C = x.nc();
+                s.K = static_cast<long>(w.size()) / s.C;
+                s.D = dilation;
+                s.H = (s.K - 1) * dilation;
+                DLIB_CASSERT(history.size() == 0 || (history.num_samples() == s.B && history.k() == 1
+                    && history.nr() == s.H && history.nc() == s.C));
+                return s;
+            }
+
+            // The row of channels of step s of sequence b, from x or from the history; nullptr before both.
+            inline const float* conv1d_row(const conv1d_sizes& s, const float* x, const float* history, long b,
+                long step)
+            {
+                if (step >= 0) return x + (b * s.T + step) * s.C;
+                if (history && step >= -s.H) return history + (b * s.H + s.H + step) * s.C;
+                return nullptr;
+            }
+        }
+
+        void causal_conv1d(
+            resizable_tensor& out,
+            const tensor& x,
+            const tensor& w,
+            long dilation,
+            bool apply_silu,
+            const tensor& history
+        )
+        {
+            const conv1d_sizes s = check_conv1d(x, w, dilation, history);
+            DLIB_CASSERT(!is_same_object(out, x) && !is_same_object(out, w) && !is_same_object(out, history));
+            out.copy_size(x);
+            const float* xp = x.host();
+            const float* wp = w.host();
+            const float* hp = history.size() != 0 ? history.host() : nullptr;
+            float* op = out.host();
+            parallel_for(0, s.B * s.T, [&](long bt)
+            {
+                const long b = bt / s.T, t = bt % s.T;
+                float* row = op + bt * s.C;
+                for (long c = 0; c < s.C; ++c) row[c] = 0;
+                for (long j = 0; j < s.K; ++j)
+                {
+                    const float* in = conv1d_row(s, xp, hp, b, t - (s.K - 1 - j) * s.D);
+                    if (!in) continue;
+                    for (long c = 0; c < s.C; ++c) row[c] += wp[c * s.K + j] * in[c];
+                }
+                if (apply_silu)
+                    for (long c = 0; c < s.C; ++c) row[c] = row[c] / (1.0f + std::exp(-row[c]));
+            });
+        }
+
+        void causal_conv1d_gradient(
+            tensor& x_grad,
+            tensor& w_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& w,
+            long dilation,
+            bool apply_silu,
+            const tensor& history
+        )
+        {
+            const conv1d_sizes s = check_conv1d(x, w, dilation, history);
+            DLIB_CASSERT(have_same_dimensions(gradient_input, x) && have_same_dimensions(x_grad, x));
+            DLIB_CASSERT(w_grad.size() == w.size());
+            // The gradient at the sums of the convolution, behind the activation.
+            resizable_tensor dv;
+            if (apply_silu)
+            {
+                causal_conv1d(dv, x, w, dilation, false, history);
+                float* d = dv.host();
+                const float* gi = gradient_input.host();
+                for (size_t i = 0; i < dv.size(); ++i)
+                {
+                    const float sig = 1.0f / (1.0f + std::exp(-d[i]));
+                    d[i] = gi[i] * sig * (1.0f + d[i] * (1.0f - sig));
+                }
+            }
+            else
+            {
+                dv = gradient_input;
+            }
+            const float* dp = dv.host();
+            const float* xp = x.host();
+            const float* wp = w.host();
+            const float* hp = history.size() != 0 ? history.host() : nullptr;
+            float* xg = x_grad.host();
+            // Each step receives the gradients of the later steps its taps reach.
+            parallel_for(0, s.B * s.T, [&](long bt)
+            {
+                const long b = bt / s.T, step = bt % s.T;
+                float* row = xg + bt * s.C;
+                for (long j = 0; j < s.K; ++j)
+                {
+                    const long t = step + (s.K - 1 - j) * s.D;
+                    if (t >= s.T) continue;
+                    const float* d = dp + (b * s.T + t) * s.C;
+                    for (long c = 0; c < s.C; ++c) row[c] += wp[c * s.K + j] * d[c];
+                }
+            });
+            // The taps, by blocks of channels that read consecutive values of each row.
+            const long block = 64;
+            float* wg = w_grad.host();
+            parallel_for(0, (s.C + block - 1) / block, [&](long cb)
+            {
+                const long c0 = cb * block, c1 = std::min(s.C, c0 + block);
+                std::vector<double> sums(static_cast<size_t>((c1 - c0) * s.K), 0.0);
+                for (long b = 0; b < s.B; ++b)
+                {
+                    for (long t = 0; t < s.T; ++t)
+                    {
+                        const float* d = dp + (b * s.T + t) * s.C;
+                        for (long j = 0; j < s.K; ++j)
+                        {
+                            const float* in = conv1d_row(s, xp, hp, b, t - (s.K - 1 - j) * s.D);
+                            if (!in) continue;
+                            for (long c = c0; c < c1; ++c)
+                                sums[static_cast<size_t>((c - c0) * s.K + j)] += static_cast<double>(d[c]) * in[c];
+                        }
+                    }
+                }
+                for (long c = c0; c < c1; ++c)
+                    for (long j = 0; j < s.K; ++j)
+                        wg[c * s.K + j] = static_cast<float>(sums[static_cast<size_t>((c - c0) * s.K + j)]);
+            });
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        namespace
+        {
+            /* The sizes of a gated delta network: B sequences of T tokens, Hk key heads of Dk
+               values, Hv value heads of Dv values, G value heads for each key head, and the width
+               W of the rows of qkv. */
+            struct delta_sizes
+            {
+                long B, T, Hk, Dk, Hv, Dv, G, W;
+            };
+
+            delta_sizes check_delta(const tensor& qkv, const tensor& gates, long key_heads, long key_dim,
+                long value_heads)
+            {
+                DLIB_CASSERT(qkv.k() == 1 && qkv.nr() > 0);
+                DLIB_CASSERT(key_heads > 0 && key_dim > 0 && value_heads > 0 && value_heads % key_heads == 0);
+                delta_sizes s;
+                s.B = qkv.num_samples();
+                s.T = qkv.nr();
+                s.Hk = key_heads;
+                s.Dk = key_dim;
+                s.Hv = value_heads;
+                s.G = value_heads / key_heads;
+                s.W = qkv.nc();
+                const long values = s.W - 2 * key_heads * key_dim;
+                DLIB_CASSERT(values > 0 && values % value_heads == 0,
+                    "qkv.nc() must hold the queries and keys of the key heads and the values of the value heads");
+                s.Dv = values / value_heads;
+                DLIB_CASSERT(gates.num_samples() == s.B && gates.k() == 1 && gates.nr() == s.T
+                    && gates.nc() == 2 * value_heads);
+                return s;
+            }
+
+            // The query and the key of a key head for a token, normalized and scaled as gated_delta_rule() says.
+            inline void delta_query_key(const delta_sizes& s, const float* row, long hk, float query_scale,
+                bool normalize_qk, float* q, float* k)
+            {
+                const float* qr = row + hk * s.Dk;
+                const float* kr = row + s.Hk * s.Dk + hk * s.Dk;
+                float qs = query_scale, ks = 1;
+                if (normalize_qk)
+                {
+                    double qq = 0, kk = 0;
+                    for (long i = 0; i < s.Dk; ++i)
+                    {
+                        qq += static_cast<double>(qr[i]) * qr[i];
+                        kk += static_cast<double>(kr[i]) * kr[i];
+                    }
+                    qs = static_cast<float>(query_scale / std::sqrt(qq + 1e-6));
+                    ks = static_cast<float>(1.0 / std::sqrt(kk + 1e-6));
+                }
+                for (long i = 0; i < s.Dk; ++i)
+                {
+                    q[i] = qr[i] * qs;
+                    k[i] = kr[i] * ks;
+                }
+            }
+
+            /* One token through the state S of a head: S = a*S, u = trans(S)*k, delta = beta*(v - u),
+               S = S + k*trans(delta).  u and delta receive their Dv values. */
+            inline void delta_step(const delta_sizes& s, float* S, const float* k, const float* v, float a,
+                float beta, float* u, float* delta)
+            {
+                for (long j = 0; j < s.Dv; ++j) u[j] = 0;
+                for (long i = 0; i < s.Dk; ++i)
+                {
+                    const float* Si = S + i * s.Dv;
+                    const float ki = k[i];
+                    for (long j = 0; j < s.Dv; ++j) u[j] += Si[j] * ki;
+                }
+                for (long j = 0; j < s.Dv; ++j)
+                {
+                    u[j] *= a;
+                    delta[j] = beta * (v[j] - u[j]);
+                }
+                for (long i = 0; i < s.Dk; ++i)
+                {
+                    float* Si = S + i * s.Dv;
+                    const float ki = k[i];
+                    for (long j = 0; j < s.Dv; ++j) Si[j] = a * Si[j] + ki * delta[j];
+                }
+            }
+        }
+
+        void gated_delta_rule(
+            resizable_tensor& out,
+            tensor& state,
+            resizable_tensor& checkpoints,
+            const tensor& qkv,
+            const tensor& gates,
+            long key_heads,
+            long key_dim,
+            long value_heads,
+            float query_scale,
+            bool normalize_qk,
+            long chunk
+        )
+        {
+            const delta_sizes s = check_delta(qkv, gates, key_heads, key_dim, value_heads);
+            DLIB_CASSERT(state.size() == 0 || (state.num_samples() == s.B && state.k() == s.Hv
+                && state.nr() == s.Dk && state.nc() == s.Dv));
+            DLIB_CASSERT(chunk >= 0);
+            DLIB_CASSERT(!is_same_object(out, qkv) && !is_same_object(out, gates) && !is_same_object(out, state));
+            out.set_size(s.B, 1, s.T, s.Hv * s.Dv);
+            const long chunks = chunk > 0 ? (s.T + chunk - 1) / chunk : 0;
+            if (chunk > 0) checkpoints.set_size(s.B, s.Hv, chunks, s.Dk * s.Dv);
+            const float* in = qkv.host();
+            const float* gp = gates.host();
+            float* op = out.host();
+            float* sp = state.size() != 0 ? state.host() : nullptr;
+            float* cp = chunk > 0 ? checkpoints.host() : nullptr;
+            const long cells = s.Dk * s.Dv;
+            parallel_for(0, s.B * s.Hv, [&](long bh)
+            {
+                const long b = bh / s.Hv, h = bh % s.Hv, hk = h / s.G;
+                std::vector<float> S(static_cast<size_t>(cells), 0.0f), q(static_cast<size_t>(s.Dk)),
+                    k(static_cast<size_t>(s.Dk)), u(static_cast<size_t>(s.Dv)), delta(static_cast<size_t>(s.Dv));
+                if (sp) std::memcpy(S.data(), sp + bh * cells, sizeof(float) * static_cast<size_t>(cells));
+                for (long t = 0; t < s.T; ++t)
+                {
+                    if (cp && t % chunk == 0)
+                        std::memcpy(cp + (bh * chunks + t / chunk) * cells, S.data(),
+                            sizeof(float) * static_cast<size_t>(cells));
+                    const float* row = in + (b * s.T + t) * s.W;
+                    const float* g = gp + (b * s.T + t) * 2 * s.Hv;
+                    delta_query_key(s, row, hk, query_scale, normalize_qk, q.data(), k.data());
+                    delta_step(s, S.data(), k.data(), row + 2 * s.Hk * s.Dk + h * s.Dv, std::exp(g[h]),
+                        g[s.Hv + h], u.data(), delta.data());
+                    float* o = op + (b * s.T + t) * s.Hv * s.Dv + h * s.Dv;
+                    for (long j = 0; j < s.Dv; ++j) o[j] = 0;
+                    for (long i = 0; i < s.Dk; ++i)
+                    {
+                        const float* Si = S.data() + i * s.Dv;
+                        const float qi = q[static_cast<size_t>(i)];
+                        for (long j = 0; j < s.Dv; ++j) o[j] += Si[j] * qi;
+                    }
+                }
+                if (sp) std::memcpy(sp + bh * cells, S.data(), sizeof(float) * static_cast<size_t>(cells));
+            });
+        }
+
+        void gated_delta_rule_gradient(
+            tensor& qkv_grad,
+            tensor& gates_grad,
+            const tensor& gradient_input,
+            const tensor& qkv,
+            const tensor& gates,
+            const tensor& checkpoints,
+            long key_heads,
+            long key_dim,
+            long value_heads,
+            float query_scale,
+            bool normalize_qk,
+            long chunk
+        )
+        {
+            const delta_sizes s = check_delta(qkv, gates, key_heads, key_dim, value_heads);
+            DLIB_CASSERT(chunk > 0);
+            const long chunks = (s.T + chunk - 1) / chunk;
+            const long cells = s.Dk * s.Dv;
+            DLIB_CASSERT(checkpoints.num_samples() == s.B && checkpoints.k() == s.Hv && checkpoints.nr() == chunks
+                && checkpoints.nc() == cells);
+            DLIB_CASSERT(gradient_input.num_samples() == s.B && gradient_input.k() == 1 && gradient_input.nr() == s.T
+                && gradient_input.nc() == s.Hv * s.Dv);
+            DLIB_CASSERT(have_same_dimensions(qkv_grad, qkv) && have_same_dimensions(gates_grad, gates));
+            const float* in = qkv.host();
+            const float* gp = gates.host();
+            const float* cp = checkpoints.host();
+            const float* gi = gradient_input.host();
+            float* dqkv = qkv_grad.host();
+            float* dgates = gates_grad.host();
+            /* One task per key head of a sequence: its value heads run one after the other and add
+               the gradients of their queries and keys, which then cross the normalization. */
+            parallel_for(0, s.B * s.Hk, [&](long bk)
+            {
+                const long b = bk / s.Hk, hk = bk % s.Hk;
+                const size_t dk = static_cast<size_t>(s.Dk), dv = static_cast<size_t>(s.Dv);
+                std::vector<float> dqn(static_cast<size_t>(s.T) * dk, 0.0f), dkn(static_cast<size_t>(s.T) * dk, 0.0f);
+                std::vector<float> before(static_cast<size_t>(chunk * cells)), S(static_cast<size_t>(cells)),
+                    dS(static_cast<size_t>(cells)), q(dk), k(dk), u(dv), delta(dv), ddelta(dv), du(dv);
+                for (long h = hk * s.G; h < (hk + 1) * s.G; ++h)
+                {
+                    std::fill(dS.begin(), dS.end(), 0.0f);
+                    for (long c = chunks - 1; c >= 0; --c)
+                    {
+                        const long t0 = c * chunk, t1 = std::min(s.T, t0 + chunk);
+                        // The states before each token of the run, from its checkpoint.
+                        std::memcpy(S.data(), cp + ((b * s.Hv + h) * chunks + c) * cells,
+                            sizeof(float) * static_cast<size_t>(cells));
+                        for (long t = t0; t < t1; ++t)
+                        {
+                            std::memcpy(before.data() + (t - t0) * cells, S.data(),
+                                sizeof(float) * static_cast<size_t>(cells));
+                            const float* row = in + (b * s.T + t) * s.W;
+                            const float* g = gp + (b * s.T + t) * 2 * s.Hv;
+                            delta_query_key(s, row, hk, query_scale, normalize_qk, q.data(), k.data());
+                            delta_step(s, S.data(), k.data(), row + 2 * s.Hk * s.Dk + h * s.Dv, std::exp(g[h]),
+                                g[s.Hv + h], u.data(), delta.data());
+                        }
+                        // Then the tokens of the run backward.
+                        for (long t = t1 - 1; t >= t0; --t)
+                        {
+                            const float* row = in + (b * s.T + t) * s.W;
+                            const float* v = row + 2 * s.Hk * s.Dk + h * s.Dv;
+                            const float* g = gp + (b * s.T + t) * 2 * s.Hv;
+                            const float a = std::exp(g[h]), beta = g[s.Hv + h];
+                            delta_query_key(s, row, hk, query_scale, normalize_qk, q.data(), k.data());
+                            const float* prev = before.data() + (t - t0) * cells;
+                            // u = a*trans(prev)*k and delta = beta*(v - u)
+                            std::fill(u.begin(), u.end(), 0.0f);
+                            for (long i = 0; i < s.Dk; ++i)
+                                for (long j = 0; j < s.Dv; ++j) u[j] += prev[i * s.Dv + j] * k[i];
+                            for (long j = 0; j < s.Dv; ++j)
+                            {
+                                u[j] *= a;
+                                delta[j] = beta * (v[j] - u[j]);
+                            }
+                            const float* go = gi + (b * s.T + t) * s.Hv * s.Dv + h * s.Dv;
+                            float* dqt = dqn.data() + t * s.Dk;
+                            float* dkt = dkn.data() + t * s.Dk;
+                            // The outputs trans(S)*q with S = a*prev + k*trans(delta).
+                            for (long i = 0; i < s.Dk; ++i)
+                            {
+                                double sum = 0;
+                                for (long j = 0; j < s.Dv; ++j)
+                                {
+                                    const float st = a * prev[i * s.Dv + j] + k[i] * delta[j];
+                                    sum += static_cast<double>(st) * go[j];
+                                    dS[i * s.Dv + j] += q[i] * go[j];
+                                }
+                                dqt[i] += static_cast<float>(sum);
+                            }
+                            // S = S' + k*trans(delta)
+                            std::fill(ddelta.begin(), ddelta.end(), 0.0f);
+                            for (long i = 0; i < s.Dk; ++i)
+                            {
+                                double sum = 0;
+                                for (long j = 0; j < s.Dv; ++j)
+                                {
+                                    sum += static_cast<double>(dS[i * s.Dv + j]) * delta[j];
+                                    ddelta[j] += dS[i * s.Dv + j] * k[i];
+                                }
+                                dkt[i] += static_cast<float>(sum);
+                            }
+                            // delta = beta*(v - u)
+                            float* dvt = dqkv + (b * s.T + t) * s.W + 2 * s.Hk * s.Dk + h * s.Dv;
+                            double dbeta = 0;
+                            for (long j = 0; j < s.Dv; ++j)
+                            {
+                                dvt[j] = beta * ddelta[j];
+                                du[j] = -beta * ddelta[j];
+                                dbeta += static_cast<double>(ddelta[j]) * (v[j] - u[j]);
+                            }
+                            // u = trans(S')*k with S' = a*prev, then S' = a*prev.
+                            double dg = 0;
+                            for (long i = 0; i < s.Dk; ++i)
+                            {
+                                double sum = 0;
+                                for (long j = 0; j < s.Dv; ++j)
+                                {
+                                    const float sp = a * prev[i * s.Dv + j];
+                                    const float d = dS[i * s.Dv + j] + k[i] * du[j];
+                                    sum += static_cast<double>(sp) * du[j];
+                                    dg += static_cast<double>(d) * sp;
+                                    dS[i * s.Dv + j] = a * d;
+                                }
+                                dkt[i] += static_cast<float>(sum);
+                            }
+                            float* dgt = dgates + (b * s.T + t) * 2 * s.Hv;
+                            dgt[h] = static_cast<float>(dg);
+                            dgt[s.Hv + h] = static_cast<float>(dbeta);
+                        }
+                    }
+                }
+                // The queries and keys before their normalization and their scale.
+                for (long t = 0; t < s.T; ++t)
+                {
+                    const float* row = in + (b * s.T + t) * s.W;
+                    const float* qr = row + hk * s.Dk;
+                    const float* kr = row + s.Hk * s.Dk + hk * s.Dk;
+                    float* dq = dqkv + (b * s.T + t) * s.W + hk * s.Dk;
+                    float* dkk = dqkv + (b * s.T + t) * s.W + s.Hk * s.Dk + hk * s.Dk;
+                    const float* dqt = dqn.data() + t * s.Dk;
+                    const float* dkt = dkn.data() + t * s.Dk;
+                    if (!normalize_qk)
+                    {
+                        for (long i = 0; i < s.Dk; ++i)
+                        {
+                            dq[i] = query_scale * dqt[i];
+                            dkk[i] = dkt[i];
+                        }
+                        continue;
+                    }
+                    double qq = 0, kk = 0, qd = 0, kd = 0;
+                    for (long i = 0; i < s.Dk; ++i)
+                    {
+                        qq += static_cast<double>(qr[i]) * qr[i];
+                        kk += static_cast<double>(kr[i]) * kr[i];
+                    }
+                    const double qi = 1.0 / std::sqrt(qq + 1e-6), ki = 1.0 / std::sqrt(kk + 1e-6);
+                    for (long i = 0; i < s.Dk; ++i)
+                    {
+                        qd += qr[i] * qi * query_scale * dqt[i];
+                        kd += kr[i] * ki * dkt[i];
+                    }
+                    for (long i = 0; i < s.Dk; ++i)
+                    {
+                        dq[i] = static_cast<float>(qi * (query_scale * dqt[i] - qr[i] * qi * qd));
+                        dkk[i] = static_cast<float>(ki * (dkt[i] - kr[i] * ki * kd));
+                    }
+                }
+            });
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        namespace
+        {
+            inline float delta_softplus(float x)
+            {
+                return x > 20.0f ? x : std::log1p(std::exp(x));
+            }
+        }
+
+        void delta_rule_gates(
+            tensor& gates,
+            const tensor& raw,
+            const tensor& decay,
+            const tensor& bias
+        )
+        {
+            const long H = static_cast<long>(decay.size());
+            DLIB_CASSERT(H > 0 && static_cast<long>(bias.size()) == H && raw.nc() == 2 * H);
+            DLIB_CASSERT(have_same_dimensions(gates, raw));
+            const long rows = static_cast<long>(raw.size()) / raw.nc();
+            const float* rp = raw.host();
+            const float* A = decay.host();
+            const float* dt = bias.host();
+            float* gp = gates.host();
+            for (long r = 0; r < rows; ++r)
+            {
+                const float* in = rp + r * 2 * H;
+                float* g = gp + r * 2 * H;
+                for (long h = 0; h < H; ++h)
+                {
+                    const float a = in[h], b = in[H + h];
+                    g[h] = -std::exp(A[h]) * delta_softplus(a + dt[h]);
+                    g[H + h] = 1.0f / (1.0f + std::exp(-b));
+                }
+            }
+        }
+
+        void delta_rule_gates_gradient(
+            tensor& raw_grad,
+            tensor& decay_grad,
+            tensor& bias_grad,
+            const tensor& gradient_input,
+            const tensor& raw,
+            const tensor& decay,
+            const tensor& bias
+        )
+        {
+            const long H = static_cast<long>(decay.size());
+            DLIB_CASSERT(H > 0 && static_cast<long>(bias.size()) == H && raw.nc() == 2 * H);
+            DLIB_CASSERT(have_same_dimensions(gradient_input, raw) && have_same_dimensions(raw_grad, raw));
+            DLIB_CASSERT(decay_grad.size() == decay.size() && bias_grad.size() == bias.size());
+            const long rows = static_cast<long>(raw.size()) / raw.nc();
+            const float* rp = raw.host();
+            const float* gi = gradient_input.host();
+            const float* A = decay.host();
+            const float* dt = bias.host();
+            float* rg = raw_grad.host();
+            std::vector<double> dA(static_cast<size_t>(H), 0.0), dB(static_cast<size_t>(H), 0.0);
+            for (long r = 0; r < rows; ++r)
+            {
+                const float* in = rp + r * 2 * H;
+                const float* d = gi + r * 2 * H;
+                float* out = rg + r * 2 * H;
+                for (long h = 0; h < H; ++h)
+                {
+                    const float z = in[h] + dt[h];
+                    const float e = std::exp(A[h]);
+                    // d softplus(z)/dz == sigmoid(z)
+                    const float dz = -d[h] * e / (1.0f + std::exp(-z));
+                    out[h] = dz;
+                    dB[static_cast<size_t>(h)] += dz;
+                    dA[static_cast<size_t>(h)] += -static_cast<double>(d[h]) * e * delta_softplus(z);
+                    const float beta = 1.0f / (1.0f + std::exp(-in[H + h]));
+                    out[H + h] = d[H + h] * beta * (1.0f - beta);
+                }
+            }
+            float* ag = decay_grad.host();
+            float* bg = bias_grad.host();
+            for (long h = 0; h < H; ++h)
+            {
+                ag[h] = static_cast<float>(dA[static_cast<size_t>(h)]);
+                bg[h] = static_cast<float>(dB[static_cast<size_t>(h)]);
+            }
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        void hyper_mix(
+            tensor& out,
+            const tensor& x,
+            const tensor& weights,
+            long streams
+        )
+        {
+            DLIB_CASSERT(streams > 0 && have_same_dimensions(x, weights));
+            DLIB_CASSERT(x.nc() == streams * out.nc() && x.size() == static_cast<size_t>(streams) * out.size());
+            const long D = out.nc();
+            const long rows = static_cast<long>(out.size()) / D;
+            const float* xp = x.host();
+            const float* wp = weights.host();
+            float* op = out.host();
+            const float scale = 1.0f / static_cast<float>(streams);
+            parallel_for(0, rows, [&](long r)
+            {
+                float* o = op + r * D;
+                for (long d = 0; d < D; ++d) o[d] = 0;
+                for (long st = 0; st < streams; ++st)
+                {
+                    const float* xs = xp + (r * streams + st) * D;
+                    const float* ws = wp + (r * streams + st) * D;
+                    for (long d = 0; d < D; ++d) o[d] += ws[d] * xs[d];
+                }
+                for (long d = 0; d < D; ++d) o[d] *= scale;
+            });
+        }
+
+        void hyper_mix_gradient(
+            tensor& x_grad,
+            tensor& weights_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& weights,
+            long streams
+        )
+        {
+            DLIB_CASSERT(streams > 0 && have_same_dimensions(x, weights));
+            DLIB_CASSERT(x.nc() == streams * gradient_input.nc()
+                && x.size() == static_cast<size_t>(streams) * gradient_input.size());
+            DLIB_CASSERT(have_same_dimensions(x_grad, x) && have_same_dimensions(weights_grad, x));
+            const long D = gradient_input.nc();
+            const long rows = static_cast<long>(gradient_input.size()) / D;
+            const float* xp = x.host();
+            const float* wp = weights.host();
+            const float* gp = gradient_input.host();
+            float* xg = x_grad.host();
+            float* wg = weights_grad.host();
+            const float scale = 1.0f / static_cast<float>(streams);
+            parallel_for(0, rows, [&](long r)
+            {
+                const float* g = gp + r * D;
+                for (long st = 0; st < streams; ++st)
+                {
+                    const size_t at = static_cast<size_t>((r * streams + st) * D);
+                    for (long d = 0; d < D; ++d)
+                    {
+                        xg[at + d] = scale * wp[at + d] * g[d];
+                        wg[at + d] = scale * xp[at + d] * g[d];
+                    }
+                }
+            });
+        }
+
+        void hyper_inject(
+            tensor& out,
+            const tensor& x,
+            const tensor& y,
+            const tensor& inject
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(out, x));
+            const long S = inject.nc();
+            const long D = y.nc();
+            DLIB_CASSERT(S > 0 && x.nc() == S * D && x.size() == static_cast<size_t>(S) * y.size());
+            const long rows = static_cast<long>(y.size()) / D;
+            DLIB_CASSERT(inject.size() == static_cast<size_t>(S * rows));
+            const float* xp = x.host();
+            const float* yp = y.host();
+            const float* ip = inject.host();
+            float* op = out.host();
+            parallel_for(0, rows, [&](long r)
+            {
+                const float* yr = yp + r * D;
+                for (long st = 0; st < S; ++st)
+                {
+                    const float w = ip[r * S + st];
+                    const size_t at = static_cast<size_t>((r * S + st) * D);
+                    for (long d = 0; d < D; ++d) op[at + d] = xp[at + d] + w * yr[d];
+                }
+            });
+        }
+
+        void hyper_inject_gradient(
+            tensor& y_grad,
+            tensor& inject_grad,
+            const tensor& gradient_input,
+            const tensor& y,
+            const tensor& inject
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(y_grad, y) && have_same_dimensions(inject_grad, inject));
+            const long S = inject.nc();
+            const long D = y.nc();
+            DLIB_CASSERT(S > 0 && gradient_input.nc() == S * D
+                && gradient_input.size() == static_cast<size_t>(S) * y.size());
+            const long rows = static_cast<long>(y.size()) / D;
+            DLIB_CASSERT(inject.size() == static_cast<size_t>(S * rows));
+            const float* gp = gradient_input.host();
+            const float* yp = y.host();
+            const float* ip = inject.host();
+            float* yg = y_grad.host();
+            float* ig = inject_grad.host();
+            parallel_for(0, rows, [&](long r)
+            {
+                const float* yr = yp + r * D;
+                float* ygr = yg + r * D;
+                for (long st = 0; st < S; ++st)
+                {
+                    const float w = ip[r * S + st];
+                    const float* g = gp + (r * S + st) * D;
+                    double sum = 0;
+                    for (long d = 0; d < D; ++d)
+                    {
+                        ygr[d] += w * g[d];
+                        sum += static_cast<double>(g[d]) * yr[d];
+                    }
+                    ig[r * S + st] = static_cast<float>(sum);
+                }
+            });
+        }
+
+    // ------------------------------------------------------------------------------------
+
     } 
 }
 

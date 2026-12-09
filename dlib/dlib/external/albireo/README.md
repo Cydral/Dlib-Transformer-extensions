@@ -72,6 +72,9 @@ version on its [downloads page](https://cydral-technology.eu/en/downloads/).
   of a document, of every sheet of a workbook in the order of its tabs, and of every slide of a
   presentation in the order of the show. Each file appears as a thumbnail with its format, which
   can be removed before sending, and the edition of a question keeps, removes or adds its files.
+  The name of a document, attached to a question or in the knowledge of a project, opens the text
+  read from it, as the model receives it: its first 300 words, the count of the others, its format,
+  its size, its words, and the pages of a PDF with those that hold no readable text.
 - **Images** given to the models that read them: a question carries PNG or JPEG images (the
   browser converts the other formats it shows), attached, pasted or dropped, shown as thumbnails
   that open whole in a viewer, ten at most in the context of a discussion, the images of the
@@ -972,6 +975,51 @@ output. Asked to summarize a text in five points, a prompt of 1,762 tokens, it r
 wrote them at 8.5 tokens per second on the two cores above; the engines give the same tokens with
 a file that reads the five projections as zeros.
 
+### Qwen4
+
+The engines serve the architecture `qwen4exp` of the GGUF files of llama.cpp, that of Qwen4-35B-A3B,
+on a path of the processor runtime of its own ([`engine/cpu_qwen4.cpp`](engine/cpu_qwen4.cpp),
+`run_qwen4()`), written after the module `modeling_qwen4_moe.py` of its authors:
+
+| Part of the model | Computation |
+|-------------------|-------------|
+| Residual stream | four copies of the hidden state of a token (hyper-connections); each block reads them normalized one by one, through a mix whose weights come from a projection of 256 values, and adds its output to each copy with a weight of its own; the last read gives the hidden state of the logits (`hyper_read()`, `hyper_write()`) |
+| Gated delta net (30 of the 40 layers) | the queries and keys of 16 heads and the values of 32 heads after a causal convolution of 4 taps, the queries and keys on the unit sphere; each value head keeps a matrix of 128 by 128 values that decays, then takes the value of the token for its key at a rate the token gives, and that the query reads; the output is normalized and gated by sigmoids (`gated_delta_net()`) |
+| Attention (10 layers) | 16 query heads and 2 key and value heads of 256 values, normalized, rotary positions on the first 64 values in the interleaved sections of the multimodal positions, an output gated by sigmoids; a query reads every position up to 2,050; beyond, an indexer of 4 heads scores the groups of 4 positions of the sequence from their compressed keys, and the query reads the 512 best groups and the positions of the group not complete yet (`indexed_attention()`, `sparse_attention()`) |
+| Per-layer embeddings (layer 1) | the n-grams of 2 and 3 tokens, cut by an end of text, hashed into 16 heads of a table of 160 million rows of 128 values; their projections give a value and a key for each copy of the stream, which a gate of the copy weighs, then a convolution of 4 taps 3 positions apart (`ngram_embedding()`) |
+| Experts | a softmax router takes 8 of 256 experts beside a shared expert that a sigmoid weighs (`moe_ffn()`, `shared_expert()`) |
+
+[`tests/reference_qwen4.py`](tests/reference_qwen4.py) computes the same model with numpy and a GGUF
+reader of its own, the value heads of the gated delta nets taken back to the order of the authors.
+On the tiny model of [`tests/tiny_gguf.h`](tests/tiny_gguf.h) (`build_qwen4()`, four layers, a
+budget of 16 positions for its indexers) and 48 tokens, two of which end a text, the logits of the
+runtime, the largest of which is 7.86, stay within 0.0041 of that reference with the products on
+floats (mean divergence 5.5e-8), the positions beyond the budget included
+(`tests/data/qwen4.golden`).
+
+A sequence keeps for each gated delta net the inputs of the convolution of the last 3 tokens and the
+matrices of its value heads, 2.1 MB per layer, 63 MB for the 30 layers; the layer of the per-layer
+embeddings keeps the last 9 inputs of its convolution and the last 2 tokens. These states are saved
+and restored as those of the hybrid decoders above: the engine reads the last token of a prompt in a
+pass of its own, writes the answers without drafts and keeps 4 idle sequences at most. The
+attention layers keep their keys and values in the pool of the engine, 20 KB per token in half
+precision, and their indexers the compressed keys of the groups of positions, 1.3 KB per token,
+which follow the length of the sequence.
+
+The files of llama.cpp split this model into three parts. The catalog lists them in their order,
+with the SHA-256 of the file they make, and the service writes them one after the other into one
+file; the engine reads the parts of such a file, and the parts that lie in files of their own beside
+the first one (`name-00001-of-00003.gguf`, `name-00002-of-00003.gguf`...), whose first part the
+runtime library opens. An import reads a model in parts from one file that holds them in their
+order (`copy /b` on Windows), and refuses a part alone with the reason. The table of the per-layer
+embeddings holds 20.5 billion of the 55.5 billion parameters of the file; the active parameters of
+the catalog count of it the few rows a token reads. The projector of the images and the multi-token
+prediction layer that the authors publish in files of their own are not read.
+
+The chat format of the model (`qwen4`, below) names the reasoning effort in a first system turn:
+the efforts low, medium and high of a request become `low`, `high` and `xhigh`, and a request
+without reasoning sets it to `off` and closes the reasoning at once.
+
 ### Measures of the engines
 
 "Measure the engines", in the Accelerator menu (`POST /albireo/v1/engines/benchmark`), measures each
@@ -999,7 +1047,10 @@ The conversation formats are written natively ([`engine/chat_format.cpp`](engine
 the chat template of a model naming its format: ChatML (Qwen2.5, Qwen3, Qwen3-VL, EuroLLM, with the
 reasoning between `<think>` and `</think>`), Mistral (Ministral 3, Devstral Small 2, Mistral Small
 3.2), Llama 3, Granite 3, Granite 4.2 (ChatML with the tool calls in the XML form `<function=...>`),
-the channels of Olala (see below), Phi-4-mini, the format of DeepSeek-R1 Distill Llama 8B, whose
+Qwen4 (ChatML with a first system turn that names the reasoning effort and holds the tools, the
+reasoning of every earlier answer kept, the tool calls in the XML form and their results in turns of
+the tool role, as the encoder of its authors writes them), the channels of Olala (see below),
+Phi-4-mini, the format of DeepSeek-R1 Distill Llama 8B, whose
 control tokens `<｜User｜>` and `<｜Assistant｜>` open the turns in the vocabulary of Llama 3.1, the
 system message at the head of the prompt and the earlier answers without their reasoning, the
 format of Foundation-Sec-8B-Reasoning
@@ -1013,7 +1064,8 @@ by Jinja, byte for byte, as the libraries that apply chat templates render them,
 after each tag and the spaces before it removed: the template of Foundation-Sec-8B-Reasoning,
 written over several lines, gives its turns one after the other, the answer right after
 `<|assistant|>`. The tokenizer of dlib reads the byte-level BPE vocabularies, with the
-pre-tokenizers of GPT-2, Llama 3, Qwen2, tekken and GPT-4o (Phi-4-mini) among others, and the
+pre-tokenizers of GPT-2, Llama 3, Qwen2, Qwen 3.5 and Qwen4, tekken and GPT-4o (Phi-4-mini)
+among others, and the
 SentencePiece ones (EuroLLM), whose leading space it puts after each control token as the reference
 tokenizers do; the token identifiers of the tests are those of llama.cpp.
 
@@ -1328,6 +1380,14 @@ browser within 256 MiB of extracted XML per document (an entry that expands more
 is refused), and PDF goes through pdf.js. The text marks each page, slide and sheet with a line that
 starts with `## `, which names the passages of the search and lets the tools of the agent read a
 document part by part. Nothing leaves the browser but the text placed in the messages.
+
+A click on the name of a document, in a question, in the composer or in the knowledge of a
+project, shows the text its reading gave, which the model receives: the first 300 words, within
+3000 characters, in a dialog that names the words left out ("… 12 345 more words") rather than
+showing them, with the format, the size, the count of the words, the pages of a PDF and those
+without readable text, and whether the model reads the document whole or receives the passages
+closest to each question. The dialog shows the text as text, never as HTML; the images keep their
+viewer.
 
 PDF files are read by the legacy build of pdf.js, which runs in Edge and Chrome 125 and later,
 with the character maps of Adobe for the fonts of Chinese, Japanese and Korean that the files do
@@ -1779,15 +1839,16 @@ cmake --build build-albireo-win -j
 | Program          | Checks                                                                               |
 |------------------|--------------------------------------------------------------------------------------|
 | `test_qkernels`  | every quantized kernel against its portable version and a reference in floats, the products of the prompts on 8-bit panels against a reference in double precision over the activations rounded to 8 bits, each token as computed in another pass, the attention by tiles against a reference in double precision, the bound of the scores of an attention (`qk_softcap()`) and the step of the state of a Mamba-3 layer (`qk_state_step()`) against their definitions in double precision, the expansion of Q6_K bit for bit with dlib, and the products of a group (`qk_matmul_group()`) against the same products computed one by one, bit for bit, for every format, 1 to 7 tokens and 1 to 12 threads, the products whatever the number of threads that share them, bit for bit, and the thread pool: every task of a section run once for 2 to 5,000 tasks, the exception of a task, two threads that open sections at once, and pools of 3, 8 and 16 threads; `test_qkernels_avxvnni` checks the kernels of AVX-VNNI, and skips the processors without its instructions |
-| `test_runtime`   | the logits of a model against `tests/reference_forward.py`, and the same results whatever the cut of the batches; `synthetic` checks the attention on a tiny model, then a tiny hybrid decoder (Mamba-3 layers, differential attentions, experts in a latent space) against the logits of the reference for 24 tokens, which `tests/data/hybrid.golden` holds, on two threads and on twelve, with 8-bit keys, by passes and by steps, its sequences cut and copied at the lengths of their saved states, and the states saved along the prompts (a lone token of a prompt, the prompt after generated tokens), then a tiny mixture of experts (8 experts of which 3 answer a token) cut the same ways; both models give the same logits, bit for bit, in their passes of a few tokens whether the products of a layer share their parallel sections or take one each, as a model given on the command line does; also as `test_runtime_portable`, without the instructions of AVX2 in the kernels. `test_runtime hybrid-model file.gguf` writes that tiny decoder, from which `python3 tests/reference_forward.py file.gguf hybrid.golden 1 2 ... 24` computes the logits again |
+| `test_runtime`   | the logits of a model against `tests/reference_forward.py`, and the same results whatever the cut of the batches; `synthetic` checks the attention on a tiny model, then a tiny hybrid decoder (Mamba-3 layers, differential attentions, experts in a latent space) against the logits of the reference for 24 tokens, which `tests/data/hybrid.golden` holds, on two threads and on twelve, with 8-bit keys, by passes and by steps, its sequences cut and copied at the lengths of their saved states, and the states saved along the prompts (a lone token of a prompt, the prompt after generated tokens), then a tiny Qwen4 (`build_qwen4()`: gated delta nets, attentions with an indexer whose queries read beyond a budget of 16 positions the groups it selects, per-layer embeddings of the n-grams, experts beside a shared expert) against the logits of `tests/reference_qwen4.py` for 48 tokens, two of which end a text, which `tests/data/qwen4.golden` holds, cut and copied the same ways, on twelve threads, with blocks of keys of another size and with 8-bit keys, and in three parts, in three files and in one, bit for bit, a file without its last part and a first part without the others refused, then a tiny mixture of experts (8 experts of which 3 answer a token) cut the same ways; both models give the same logits, bit for bit, in their passes of a few tokens whether the products of a layer share their parallel sections or take one each, as a model given on the command line does; also as `test_runtime_portable`, without the instructions of AVX2 in the kernels. `test_runtime hybrid-model file.gguf` writes that tiny decoder, from which `python3 tests/reference_forward.py file.gguf hybrid.golden 1 2 ... 24` computes the logits again, and `test_runtime qwen4-model file.gguf` the tiny Qwen4, with the tokens from which `python3 tests/reference_qwen4.py file.gguf qwen4.golden <tokens>` computes its logits |
 | `test_tokenizer` | the tokenizer of a GGUF file against reference token sequences                     |
 | `test_offload`   | the products and the layers of a device against the processor kernels, in floats then with the products of the single tokens in whole numbers over activations rounded to 8 bits, compared by their distributions, the small budget path and the measured routing; `synthetic` runs a script of passes through the attention of the device on the tiny model, against the processor, then on a card that runs out of memory and has room again (`ALBIREO_TEST_CARD_FREE_MB` gives the device a card of that many megabytes less its copies), whose copies leave it, wait for the ceiling the release left to rise (`ALBIREO_TEST_CARD_RAISE_MS` gives the period of the rise), come back, then leave it again within the period of that rise, which bounds the next rises and doubles their period; then the tiny mixture of experts and the tiny hybrid decoder, whose steps hand their products over by groups, with a device that routes to the processor (the logits of the runtime alone, bit for bit), with the measured routing and with every product on the device; then the layers of the tiny hybrid decoder on the device, its experts in single precision then in Q8_0 with a latent exit in BF16, through a script of prompts, steps of two sequences, copies and cuts, against the processor, with a pass the device fails (`ALBIREO_TEST_HYBRID_FAILURE` gives the operation that fails), a pass that lacks memory, and states the device loses, which send the sequence back to its saved state; then the passes timed against the processor, for the dense and the hybrid decoder, the device keeping the passes of a few tokens, the longer ones, both or none (`ALBIREO_TEST_TIMED_PASSES` names them), with the logits of the processor and the count of the passes of the device in each case; with a model, the measured routing follows the usual kernels or, through the layers of the device, the exact products |
 | `test_device_ops` | on the processor, the lanes of the kernel of the card for Q4_K and Q6_K (`gguf_blocks::lane_products()`) against the processor kernels; the products in whole numbers of each format that has them (`tt::gguf_quantize_rows()`, `tt::gguf_matvec()` with the 8-bit form of its row, alone, in a group with biases and gated) against the same whole numbers multiplied by the processor and against the products of floats, then a dense block in whole numbers: each of its products against the processor on the same numbers, its queries and its feed-forward block from the same state against the floats, and its two graphs; then the operations of dlib on the weights in their GGUF formats (`tt::gguf_matvec`, `tt::gguf_dequantize`, `tt::rms_norm_rows`, `tt::silu_multiply`, and `tt::add` of the biases of the attention without cuDNN) against the processor kernels, for every format, with activations on 16 bytes and off them; the operations of the attention (`tt::rope_rows`, `tt::paged_kv_store` and `tt::paged_kv_gather` against the rows the processor writes, in half precision and in 8 bits, `tt::paged_attention` against a reference in double precision over heads of 32 to 256 values); the operations of the experts (`tt::expert_routes`, with scores that tie, `tt::gguf_matvec_picked`, `tt::squared_relu`, `tt::mix_rows`) and the step of a Mamba-3 layer (`tt::mamba3_step`, with the sizes of Olala mini among others, token by token then several tokens in one call) against the processor code of dlib; then the time of the products of one and of eight tokens on the matrices of a 2B model, of the attention of a generated token over 4,096 positions, of the 18 operations of a token in a block of Olala mini, one by one and chained, of the step of its Mamba-3 layer over 64 tokens, and of the 16 operations of a token in a block of a dense 4B model; the operations of the longer passes: `tt::gguf_gemm` for 64 and 130 tokens in every arithmetic the device computes with, through tiles of one row to the whole matrix, against products in double precision, with the float the halves set for a value beyond them, `tt::add_rms_norm_rows` against its definition, `tt::rope_rows` of two sets of rows against a call each, and `tt::paged_attention_rows` against `tt::paged_attention` for 40 consecutive tokens, from the start of a sequence and from position 300, in one run and in runs of seven; then their measures: the time of a launch of a kernel, chained and with the device waited for, the expansion of a tile, the products of 64 and of 512 tokens with a matrix of 9,728 by 2,560 in each arithmetic, and the attention of 512 tokens token by token and together |
 | `test_model_file` | a small Qwen3 model built in memory and 144 damaged forms of it (names given twice and tensors off the alignment among them), which the loader must all refuse without allocating more than 256 MB, then a sparse file of more than 2 GiB whose last tensor lies beyond 2 GiB, read mapped and streamed, each value of that tensor checked and the logits compared with those of the same model in a small file |
 | `test_engine_api` | the refusals of the C interface, three threads of requests with cancellations under the pressure of the keys and values, the unloading and the destruction during requests, one final event per request, the history of an answer read ahead of the next question, and the drafts of the answers that repeat, kept, the answers being those of the model without drafts |
 | `test_sampler`   | the draws with a draft against the distribution of the draws without one, a draft the filters leave out never returned, the most likely token at temperature 0, and the pending tokens of a verification counted by the penalties as the tokens accepted |
-| `test_chat_format` | the prompts of the agent mode and of each chat format against those of its template rendered by Jinja, the marker tokens and the parsing of the tool calls, whole or cut in pieces, the calls of Mistral with and without their identifier, the prompts of Mistral Small 3.2 (default system prompt joined with the dates, tools before the last question, identifiers of 9 characters for the calls and their results), the calls whose code leaves its quotes unescaped, the calls of Mistral and Granite 3 read to their end with a `"}"` in such code, followed by a space or not, or a marker in a string, a call followed by text or by JSON, two calls with a text between them, the calls a call cut short writes as examples, two Granite 3 calls without a marker between them, the XML parameters without their closing marker, on their lines or on one, an XML value that writes a parameter, given or not, or names one within a line, and an XML call cut inside a value, the Llama 3 answers that are no call and an earlier answer holding `</think>`; the prompts of the format of Olala (the instructions of its template for each reasoning effort, with and without tools, the effort of a request among those the model learned, the tools of a developer turn, the analyses kept along a loop of tool calls and dropped by a new question, a call and its result) and its answers read channel by channel, whole or cut in pieces, with the tools channel of a request without tools dropped, a marker inside a channel, a channel without content, a name longer than those of the channels and what a model writes after a complete answer dropped |
+| `test_chat_format` | the prompts of the agent mode and of each chat format against those of its template rendered by Jinja, the marker tokens and the parsing of the tool calls, whole or cut in pieces, the calls of Mistral with and without their identifier, the prompts of Mistral Small 3.2 (default system prompt joined with the dates, tools before the last question, identifiers of 9 characters for the calls and their results), the calls whose code leaves its quotes unescaped, the calls of Mistral and Granite 3 read to their end with a `"}"` in such code, followed by a space or not, or a marker in a string, a call followed by text or by JSON, two calls with a text between them, the calls a call cut short writes as examples, two Granite 3 calls without a marker between them, the XML parameters without their closing marker, on their lines or on one, an XML value that writes a parameter, given or not, or names one within a line, and an XML call cut inside a value, the Llama 3 answers that are no call and an earlier answer holding `</think>`; the prompts of the format of Olala (the instructions of its template for each reasoning effort, with and without tools, the effort of a request among those the model learned, the tools of a developer turn, the analyses kept along a loop of tool calls and dropped by a new question, a call and its result) and its answers read channel by channel, whole or cut in pieces, with the tools channel of a request without tools dropped, a marker inside a channel, a channel without content, a name longer than those of the channels and what a model writes after a complete answer dropped; the prompts of Qwen4 (the effort and the tools in a first system turn, the system message in a turn of its own, the reasoning of an earlier answer kept, a call and its result in a turn of the tool role, the efforts of a request and a request without reasoning) and its answers with their reasoning and an XML call |
 | `test_host`      | in a data folder of its own: the files of the downloads and of the imports through no link, the refusals of the import route, the copies of models already installed, the identifiers of the imports, the replacement of a model file, the ranges of the downloads, a damaged database, the downloads of the models from a local server of official addresses, and from nowhere else (the address of a message without its query; a file of another size or of other bytes, a web page in place of a file and a server that fails, each failing the download with the address and its failure, the progress kept; a model of eight parts, one compressed, resumed with the part it lacked; a download cancelled at once; an address that answers twice 404, 410 or 451, or 401 or 403 with the error headers of the hub, by itself or through another address of its own server and without a web page, ending the download with the code `download_unavailable`, its progress and its partial files dropped and its address kept seven days, the same statuses from a web page or from another server a redirection led to, and 401 or 403 without these headers, staying failures of the transfer), the catalog and the feed of the updates from a local folder of the versions alone (the signed catalog of the repository and the signed feed of `tests/data` read from it; a file it lacks, answered with a line of text or with the page of a website, another signature, with no request to an official address), the installer of an update written through a new partial file and named once it has the size and the hash the feed names, each failure of the folder of the versions with the bounds of the tests shortened (web pages with 200 and 403, a proxy that asks for its authentication, connections reset or refused, a server that stalls or answers byte by byte) failing with the address and the failure, without exception, the local server still answering, the settings of an earlier version written again without the link of that version and the search providers, the graph of OpenVINO `auto` of a document before version 2 read `off` unless its accelerator is `cpu`, the rating of the models against the hardware (a card that holds a model, the memory that holds it and reads it fast enough at the throughput measured or at 20 GB/s, the active parameters of a mixture of experts counted from its file), the 8192 tokens of an answer of the relay of a document before version 3 read 16384, and the web access through a local server (the public addresses on both sides of each range, the addresses refused before any connection, a page, a text cut at 2 MB, a type refused, the PDF files above 20 MB, a redirection to a private address, the search of Wikipedia, the refusals offline, with the web access turned off and without provider), and the relay (its secret kept out of `settings.json` for its provider, address and user, the model and the key of the other providers kept beside it, the profiles typed for the other providers kept by one change, the account of GitHub Copilot kept from its sign-in, read again at the next start and found again at the return to their provider, the relay turned off in between, the mask of a key refused for another provider or another address, the substitutes of an answer cut anywhere restored at the boundaries of words, the memory of the pseudonymization served again, bounded and forgetting, the requests of an engine of OpenAI, of OpenAI itself through its Responses interface (its roles, its image, its effort, the summary of its reasoning and its commentary, its search of the web with its sources, an answer cut at its bound, the summary then the stream refused to an account and left out from then on, a key quoted in part masked), of Ollama and of Claude to a local server that answers as each and as Pseudalis, the texts and the descriptions of the images sent pseudonymized, a refused key, an account without credit, the sign-in to GitHub Copilot through a local server that answers as GitHub (an application unknown or whose device flow is off, the code to type, the token that goes to the settings with its account and its base and never to the state of the sign-in, a sign-in refused), the models of chat of its account with their traits, the default one given to the profile of the sign-in, and `auto` of the earlier versions answered by the default one through the chat completions and replaced by it in the settings, a model of the responses alone, a token refused, which leaves the relay waiting for a new sign-in until another token, and an answer whose token GitHub Copilot refuses naming the refusal, the endpoints of a resource of Microsoft Foundry on its hosts of Azure and through a gateway, the deployments of its models of chat with the traits of the models known, a model fine-tuned with those of its base and without the models of the responses alone, a model of another publisher that reasons keeping the sampling of its request, a key it refuses named without the key nor the resource, its chat completions with the level of effort and without the sampling of a model that reasons, a deployment of another model with the traits of the settings, its messages for a model of Anthropic, and its key kept to its endpoint, the substitutes left in the answer for a check, an address without `/v1` or with the path of an operation reaching the interface at `/v1`, the codes, statuses and messages of the failures of the test, the refusals of the tools, of the offline mode and of a missing key, offline an engine of this computer answering with Pseudalis while the downloads are cancelled and the providers of the Internet and the public addresses refused before any connection, and a log that names no key and no value), and the storage of the browsers that the uninstaller deletes (the names Chromium and Firefox give to the origins of the application, the profiles of an account, those of Firefox through its folder and its `profiles.ini`, the ports that the copy or the database of the application mark, profile by profile, the folders of the origins deleted and those of the other sites kept, a link inside a folder taken away alone, and a link on the way from the folder of the account refusing the deletion, the links on systems other than Windows) |
+| `test_relay_answers` | the texts in the form of a tag found with their bounds, the check left out by the types of Pseudalis alone; the values of the tags of a request restored in an answer cut anywhere, a tag made up or changed by the external engine giving its body, which gives the value of a tag of the request, the check of what left keeping the tags of the request, and a tag of the request without its value staying as it is; through a local server that answers as Pseudalis and as an engine of the interface of OpenAI, a value of the system message alone coming back as its value or as its tag for the check, the instruction on the tags at the end of the system message with the tags and never with the substitutes alone, an answer without pseudonymization as the engine wrote it, and the log that counts the tags given as their body and names no value |
 | `engine_chat`    | drives an engine library through its C interface: chat, images with their projector (`--image`, `--detail`), tools, the results of the tool calls given back to the model as the agent mode gives them (`--tools --tool-result`), reasoning and its budget (`--budget`), the sampling the authors of the model advise (`--temperature auto`) and a presence penalty (`--presence`), the drafts of the answers (`--draft N`, 0 for none) and the products of the prompts on floats (`--floats`), the threads (`--threads`) and the time they wait for the next parallel section before they sleep (`--spin`, in microseconds), the device of the OpenVINO engine over `DLIB_NPU_DEVICE` (`--device`, written to the environment block of the process, which dlib reads on Windows whatever the runtime of C of the program), its graph (`--graph off\|auto\|on`) and the cache of the engine where the graph writes its weights (`--cache-dir`), parallel requests, turns with pauses (`--turns --pause`), embeddings compared with a reference; it ends without unloading the engine of a device, as the service does |
 | `bench_runtime`  | the tokens per second of the runtime as `llama-bench` of llama.cpp measures its own: a prompt of 512 tokens drawn at random, read in passes of the size of the engine with the logits of the last token of each (`pp512`), and 128 tokens written one pass each from an empty sequence (`tg128`), each test run once unmeasured then 5 times, with the mean and the standard deviation of its repetitions; neither a tokenization nor a sampling counts. `--threads 8,24` runs the tests for each number of threads, `--prompt`, `--generate`, `--repetitions`, `--batch` and `--depth` (positions the sequence holds before each test) set them, `--parallel` adds the steps of several sequences in one pass, each after the first tokens of a prompt, 64 at most, `--kv` gives the format of the keys and values, those of the engine by default, and `--floats` computes the prompts on floats; also as `bench_runtime_avxvnni`. A tree with a device engine builds it as `bench_offload`, which hands the layers to the device as the engine does (`--routing`, `--device`, `--offload-mb`, `--precision` for the arithmetic of the products of the longer passes): its unmeasured runs hold the probes and the measures of the first passes, and it prints the log and the statistics of the device |
 | `test_ov_graph`  | the graph of OpenVINO of a model against the processor runtime (OpenVINO tree): the logits of a prompt read by passes and of single steps, compared as distributions, with the hidden states; a sequence cut inside its positions and read further, against the processor runtime and against a new sequence of the same runtime that reads the same tokens, which the cut sequence of the graph has to match within a divergence of 0.01, a second sequence that copies the start of the first, both stepping in one batch, then again after `trim_memory()`; with Qwen3-VL, an image of 4 x 4 tokens with multimodal positions and DeepStack slices; the speeds of both runtimes and the memory the graph takes; `-mask` gives the processor the graph of the other devices, whose attention takes the causal mask as an input, `-f32` has the other devices compute in single precision rather than in half precision, and `-dq` leaves their plugin its default, which rounds the inputs of the products of the long passes of a prompt to 8 bits; a comparison whose largest divergence exceeds 0.1 names its pass or step and the most probable tokens of both runtimes with their probabilities. `test_ov_graph model.gguf [device] [threads] [f16\|u8][-mask][-f32][-dq] [prompt] [chunk] [steps]` |
@@ -1820,9 +1881,10 @@ keeps); a tree without it skips these two steps and says so. The service ignores
 serves the tests alone. The Linux script runs a service offline in
 a data folder of its own, on the port `ALBIREO_TEST_PORT` (18443 by default), sends it the model
 through the upload route, checks that the route of the paths refuses a plain file, runs the tests of
-the service (`test_host`), asks a question through the OpenAI interface, gives the code function to
-the model and takes it back, the model keeping its general function, checks the refusal of a
-function the model does not serve, of an unknown function and of a function that is no text, asks
+the service (`test_host`) and of the answers of the relay (`test_relay_answers`), asks a question
+through the OpenAI interface, gives the code function to the model and takes it back, the model
+keeping its general function, checks the refusal of a function the model does not serve, of an
+unknown function and of a function that is no text, asks
 the question again, gives the relay a key, which `settings.json` never holds and the settings mask,
 gives another provider a key of its own, goes back to the first one with the mask of its key, both
 kept, has that mask refused for a provider without key and the relay refused offline, then has a
@@ -1842,11 +1904,22 @@ the same program without them: the updates take it, and on a new computer the se
 default models of the catalog, the language one standing for the model that comes with Albireo.
 Windows runs no program of 4 GiB or more: when the program and its models would reach that size, as
 the complete installer does with the libraries of CUDA and of OpenVINO, its models lie beside it in
-`albireo-setup.models`, which the installer reads when it carries none; the two files travel
-together and are renamed together (`albireo-setup-complete-<version>.exe` and
-`albireo-setup-complete-<version>.models`). The website publishes the installers of each version
-under these names, `albireo-setup-online-<version>.exe` for the one without models, and offers
-them on its downloads page, https://cydral-technology.eu/en/downloads/.
+`albireo-setup.models`, and the installer carries a reference to that file, its size, its SHA-256
+and the text of its manifest. The two files travel together and are renamed together
+(`albireo-setup-complete-<version>.exe` and `albireo-setup-complete-<version>.models`); an
+installer that a browser renamed also finds the file under the second name. The website publishes
+the installers of each version under these names, `albireo-setup-online-<version>.exe` for the one
+without models, and offers them on its downloads page, https://cydral-technology.eu/en/downloads/.
+
+When the file of the models is missing beside the complete installer, the installer downloads it
+from the folder of the versions of the website before anything else, through the proxy of the
+user, in a window that shows the progress, the speed and the time left in the language of the
+installer. Its Stop button ends the installer and keeps the part downloaded, which the next start
+completes with a request of the bytes that follow. The file takes its name beside the installer
+once its SHA-256 is the one of the reference, and a file whose hash differs is downloaded again
+from its start. `/models-url <address>` takes the file from another address, a copy on the local
+network for instance, checked the same way, and `/silent` downloads it without a window. An update
+over an installation whose models are all in place downloads nothing.
 
 The wizard asks for the language, the license, the folders of the programs, of the data and of the
 models, the options (start with Windows, desktop shortcut, trust of the local certificate, the
@@ -1860,6 +1933,7 @@ albireo-setup /uninstall [/silent] [/keep-data]
 albireo-setup /models-dir <folder>
 albireo-setup /service start|stop|restart
 albireo-setup /lang en|fr|de|it|es
+albireo-setup /models-url <address> [/silent ...]
 ```
 
 `/service stop` turns the start of the service with Windows to manual, unless an administrator
@@ -2665,19 +2739,33 @@ answer restores the substitutes of its own request only. A cancelled answer stop
 Pseudalis. Turning the relay or its pseudonymization off empties the table and the descriptions of
 the images.
 
+Only the tags that left with the request come back as tags or as their values. A text of the
+answer in the form of a tag, `[[TYPE:body#CHECK]]` (a type of capitals, a body of 512 bytes at most
+without bracket nor end of line, a check of letters or digits), or `[[TYPE:body]]` for a type of
+Pseudalis, that the request did not carry was written by the external engine, which changed a tag
+it read or made one up around a word of its own: its body takes its place, and the body of a tag of
+the request then gives its value. This holds with the substitutes alone too, whose requests carry
+no tag. With the tags, the system message ends with an instruction to the external engine, which
+names no value: copy each tag exactly, and write none for any other text. The line of the log of
+each answer counts the tags given as their body, without naming them. A value that the question
+does not name may still come back from a tag of the request: the system message carries the
+instructions and the documents of a project and what the memory keeps of the earlier discussions,
+which leave pseudonymized as the rest.
+
 `keep_substitutes`, which the tray offers as a check, leaves the substitutes in the answers: the
 external engine then shows in its own words what it received, a name, an address or a number of the
 discussion appearing only as its substitute. The padlock of the web application says so. The next
-turns send these answers as they came, substitutes included.
+turns send these answers as they came, substitutes included. The tags that did not leave give
+their body in this check as well.
 
 ## Models
 
 The catalog ([`dist/albireo/catalog.json`](../../../../dist/albireo/catalog.json)) lists models of
 the architectures the engine supports (llama, mistral, mistral3, granite, granitemoe, phi3, qwen2,
-qwen3, qwen3moe, qwen3vl, qwen3vlmoe, mixtral, olala), with their functions, the company or the
-consortium that made them, what they read, their descriptions in the five languages, their license,
-and the
-address, size and SHA-256 of each file, the projector of a model that reads images included.
+qwen3, qwen3moe, qwen3vl, qwen3vlmoe, mixtral, olala, qwen4exp), with their functions, the company
+or the consortium that made them, what they read, their descriptions in the five languages, their
+license, and the address, size and SHA-256 of each file, the projector of a model that reads
+images included.
 [`tools/make_catalog.py`](tools/make_catalog.py) writes it from the Hugging Face hub, the addresses
 pinned to a commit so that a file never changes under its hash. An entry may name in `since` the
 first version of Albireo whose engines serve its model, as that of Olala 1.0 mini does (1.0.26, for
@@ -2731,6 +2819,7 @@ could not be checked. The sizes below count the decoder and its projector.
 | DeepSeek-R1 Distill Llama 8B   | DeepSeek           | general, code           | text          | no             | yes            | 4.92 GB  | Llama 3.1 Community License |
 | Olala 1.0 mini 7A1B            | OVHai LLM          | general                 | text          | with reasoning | yes            | 6.31 GB  | Apache-2.0 |
 | Qwen3-VL 30B A3B Thinking      | Alibaba            | general, code, security | text, image   | with reasoning | yes            | 19.27 GB | Apache-2.0 |
+| Qwen4 35B A3B                  | Alibaba            | general, code, security | text          | with reasoning | yes            | 32.90 GB | Apache-2.0 |
 | Mistral Small 3.2 24B          | Mistral AI         | general                 | text, image   | yes            | no             | 15.21 GB | Apache-2.0 |
 | Qwen2.5 Coder 1.5B             | Alibaba            | code                    | text          | no             | no             | 1.12 GB  | Apache-2.0 |
 | Qwen2.5 Coder 7B               | Alibaba            | code                    | text          | no             | no             | 4.68 GB  | Apache-2.0 |
@@ -2936,8 +3025,9 @@ of the engine:
    conversion, so that the next builds reuse it; it reaches `bin/models` of the build tree by a
    hard link, with its manifest `builtin.json`, and the complete installer as the overlay that
    follows its program ([`common/builtin_models.h`](common/builtin_models.h)), or in
-   `albireo-setup.models` beside it when both would reach the 4 GiB Windows runs; the overlay is
-   read back before it takes its name.
+   `albireo-setup.models` beside it when both would reach the 4 GiB Windows runs, the program then
+   followed by its reference to that file; the overlay and the reference are read back before they
+   take their names.
 
 The conversion takes a few minutes and the cache holds about 6.8 GB, the downloaded files and the
 converted ones; the models of the complete installer weigh about 3.6 GB. `-DALBIREO_BUILTIN_MODELS=OFF`, or

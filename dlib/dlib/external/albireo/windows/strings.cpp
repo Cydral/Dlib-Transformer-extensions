@@ -1641,6 +1641,97 @@ namespace albireo
                 "scaricato.", "Esta copia del programa de instalación, guardada en la carpeta de Albireo, solo sirve "
                 "para desinstalarlo. Para instalar o actualizar Albireo, inicie el programa de instalación que "
                 "descargó." } },
+            // The download of the file of the models of the complete installer, missing beside it.
+            { "download_title", { "Downloading the models", "Téléchargement des modèles",
+                "Modelle werden heruntergeladen", "Download dei modelli", "Descargando los modelos" } },
+            // {f} the file, {s} its size.
+            { "download_text", { "The models that come with Albireo travel in the file {f} ({s}), which is not "
+                "beside this installer. It is downloaded from the website of Cydral Technology and placed beside the "
+                "installer; the installation follows.", "Les modèles livrés avec Albireo se trouvent dans le fichier "
+                "{f} ({s}), absent du dossier de ce programme d'installation. Il est téléchargé depuis le site de "
+                "Cydral Technology et placé à côté du programme d'installation ; l'installation suit.", "Die mit "
+                "Albireo gelieferten Modelle befinden sich in der Datei {f} ({s}), die nicht neben diesem "
+                "Installationsprogramm liegt. Sie wird von der Website von Cydral Technology heruntergeladen und "
+                "neben das Installationsprogramm gelegt; danach folgt die Installation.", "I modelli forniti con "
+                "Albireo si trovano nel file {f} ({s}), assente dalla cartella di questo programma di installazione. "
+                "Viene scaricato dal sito di Cydral Technology e posto accanto al programma di installazione; segue "
+                "l'installazione.", "Los modelos incluidos con Albireo están en el archivo {f} ({s}), que no está "
+                "junto a este programa de instalación. Se descarga desde el sitio de Cydral Technology y se coloca "
+                "junto al programa de instalación; después sigue la instalación." } },
+            // {f} the file, {s} its size, {a} the address /models-url gives.
+            { "download_text_from", { "The models that come with Albireo travel in the file {f} ({s}), which is "
+                "not beside this installer. It is downloaded from {a} and placed beside the installer; the "
+                "installation follows.", "Les modèles livrés avec Albireo se trouvent dans le fichier {f} ({s}), "
+                "absent du dossier de ce programme d'installation. Il est téléchargé depuis {a} et placé à côté du "
+                "programme d'installation ; l'installation suit.", "Die mit Albireo gelieferten Modelle befinden sich "
+                "in der Datei {f} ({s}), die nicht neben diesem Installationsprogramm liegt. Sie wird von {a} "
+                "heruntergeladen und neben das Installationsprogramm gelegt; danach folgt die Installation.",
+                "I modelli forniti con Albireo si trovano nel file {f} ({s}), assente dalla cartella di questo "
+                "programma di installazione. Viene scaricato da {a} e posto accanto al programma di installazione; "
+                "segue l'installazione.", "Los modelos incluidos con Albireo están en el archivo {f} ({s}), que no "
+                "está junto a este programa de instalación. Se descarga desde {a} y se coloca junto al programa de "
+                "instalación; después sigue la instalación." } },
+            { "download_starting", { "Connecting to the server", "Connexion au serveur", "Verbindung mit dem Server",
+                "Connessione al server", "Conectando con el servidor" } },
+            // {d} the bytes checked, {t} the bytes of the part downloaded earlier.
+            { "download_checking", { "Checking the part downloaded earlier: {d} of {t}",
+                "Vérification de la partie déjà téléchargée : {d} sur {t}",
+                "Prüfung des bereits heruntergeladenen Teils: {d} von {t}",
+                "Verifica della parte già scaricata: {d} di {t}", "Comprobando la parte ya descargada: {d} de {t}" } },
+            // {d} the bytes received, {t} the size of the file, {s} the bytes per second.
+            { "download_progress", { "{d} of {t} · {s}/s", "{d} sur {t} · {s}/s", "{d} von {t} · {s}/s",
+                "{d} di {t} · {s}/s", "{d} de {t} · {s}/s" } },
+            { "download_progress_plain", { "{d} of {t}", "{d} sur {t}", "{d} von {t}", "{d} di {t}", "{d} de {t}" } },
+            { "download_left_estimating", { "estimating the time left", "estimation du temps restant",
+                "Restzeit wird geschätzt", "stima del tempo rimanente", "calculando el tiempo restante" } },
+            { "download_left_seconds", { "less than a minute left", "moins d'une minute restante",
+                "noch weniger als eine Minute", "meno di un minuto rimanente", "menos de un minuto restante" } },
+            { "download_left_minutes", { "about {m} min left", "environ {m} min restantes", "noch etwa {m} Min.",
+                "circa {m} min rimanenti", "unos {m} min restantes" } },
+            { "download_left_hours", { "about {h} h {m} min left", "environ {h} h {m} min restantes",
+                "noch etwa {h} Std. {m} Min.", "circa {h} h {m} min rimanenti", "unas {h} h {m} min restantes" } },
+            { "download_note", { "Stop closes the installer. The part downloaded stays beside it, and the next start "
+                "of the installer resumes the download.", "Arrêter ferme le programme d'installation. La partie "
+                "téléchargée reste à côté de lui, et le prochain lancement du programme d'installation reprend le "
+                "téléchargement.", "Anhalten schließt das Installationsprogramm. Der heruntergeladene Teil bleibt "
+                "daneben liegen, und der nächste Start des Installationsprogramms setzt den Download fort.",
+                "Interrompi chiude il programma di installazione. La parte scaricata resta accanto ad esso, e il "
+                "prossimo avvio del programma di installazione riprende il download.", "Detener cierra el programa "
+                "de instalación. La parte descargada se queda junto a él, y el próximo inicio del programa de "
+                "instalación reanuda la descarga." } },
+            { "download_stop", { "Stop", "Arrêter", "Anhalten", "Interrompi", "Detener" } },
+            { "download_stopping", { "Stopping…", "Arrêt en cours…", "Wird angehalten…", "Interruzione in corso…",
+                "Deteniendo…" } },
+            // {e} the reason, in English.
+            { "download_failed", { "The file of the models could not be downloaded: {e}.\n\nTry again?",
+                "Le fichier des modèles n'a pas pu être téléchargé : {e}.\n\nRéessayer ?",
+                "Die Datei der Modelle konnte nicht heruntergeladen werden: {e}.\n\nErneut versuchen?",
+                "Non è stato possibile scaricare il file dei modelli: {e}.\n\nRiprovare?",
+                "No se pudo descargar el archivo de los modelos: {e}.\n\n¿Reintentar?" } },
+            // {f} the file, {w} the address of the website.
+            { "download_unpublished", { "The website of Cydral Technology does not offer {f}, as happens once a "
+                "newer version of Albireo replaces this one. The complete installer of the current version and its "
+                "file of models are on {w}.", "Le site de Cydral Technology ne propose pas {f}, comme c'est le cas dès "
+                "qu'une version plus récente d'Albireo remplace celle-ci. Le programme d'installation complet de la "
+                "version actuelle et son fichier de modèles se trouvent sur {w}.", "Die Website von Cydral Technology "
+                "bietet {f} nicht an, wie es der Fall ist, sobald eine neuere Version von Albireo diese ersetzt. Das "
+                "vollständige Installationsprogramm der aktuellen Version und seine Modelldatei finden Sie auf {w}.",
+                "Il sito di Cydral Technology non offre {f}, come avviene quando una versione più recente di Albireo "
+                "sostituisce questa. Il programma di installazione completo della versione attuale e il suo file dei "
+                "modelli si trovano su {w}.", "El sitio de Cydral Technology no ofrece {f}, como ocurre en cuanto una "
+                "versión más reciente de Albireo sustituye a esta. El programa de instalación completo de la versión "
+                "actual y su archivo de modelos están en {w}." } },
+            // {f} the file downloaded.
+            { "download_failed_read", { "The file {f} is downloaded, but the installer cannot read it as its models. "
+                "Download the complete installer again from the website.", "Le fichier {f} est téléchargé, mais le "
+                "programme d'installation ne peut pas le lire comme ses modèles. Téléchargez à nouveau le programme "
+                "d'installation complet depuis le site.", "Die Datei {f} ist heruntergeladen, aber das "
+                "Installationsprogramm kann sie nicht als seine Modelle lesen. Laden Sie das vollständige "
+                "Installationsprogramm erneut von der Website herunter.", "Il file {f} è scaricato, ma il programma "
+                "di installazione non può leggerlo come i propri modelli. Scaricate di nuovo il programma di "
+                "installazione completo dal sito.", "El archivo {f} se ha descargado, pero el programa de instalación "
+                "no puede leerlo como sus modelos. Descargue de nuevo el programa de instalación completo desde el "
+                "sitio." } },
         };
 
         int lang_index = 0;

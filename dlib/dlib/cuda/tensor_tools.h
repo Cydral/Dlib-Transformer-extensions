@@ -3222,6 +3222,268 @@ namespace dlib { namespace tt
 
 // ----------------------------------------------------------------------------------------
 
+    void causal_conv1d (
+        resizable_tensor& out,
+        const tensor& x,
+        const tensor& w,
+        long dilation,
+        bool apply_silu,
+        const tensor& history
+    );
+    /*!
+        requires
+            - x.k() == 1, x.nr() > 0 and x.nc() > 0: x.num_samples() sequences of x.nr() steps of
+              C == x.nc() channels.
+            - w.size() == C*K for some K >= 1: the K taps of each channel, channel after channel.
+            - dilation >= 1
+            - history.size() == 0, or history.num_samples() == x.num_samples(), history.k() == 1,
+              history.nr() == (K-1)*dilation and history.nc() == C.
+            - out is neither x, w nor history.
+        ensures
+            - The depthwise causal convolution of the short convolutions of the linear attention
+              layers (the gated delta networks, the per-layer embeddings of the qwen4 family).
+              With H == (K-1)*dilation and, for each sample n, step s and channel c,
+              in(n,s,c) == x(n,0,s,c) when s >= 0, history(n,0,H+s,c) when -H <= s < 0 and history
+              is given, and 0 otherwise:
+                v(n,t,c) = sum over j in [0, K) of w[c*K + j] * in(n, t - (K-1-j)*dilation, c)
+                #out(n,0,t,c) == silu(v(n,t,c)) when apply_silu, v(n,t,c) otherwise.
+            - have_same_dimensions(#out, x) == true
+            - history holds the last H steps of the sequence before x: a sequence cut into pieces
+              gives what it gives whole when each piece receives the steps that precede it.
+    !*/
+
+    void causal_conv1d_gradient (
+        tensor& x_grad,
+        tensor& w_grad,
+        const tensor& gradient_input,
+        const tensor& x,
+        const tensor& w,
+        long dilation,
+        bool apply_silu,
+        const tensor& history
+    );
+    /*!
+        requires
+            - x, w, dilation and history meet the requirements of causal_conv1d().
+            - have_same_dimensions(gradient_input, x) == true
+            - have_same_dimensions(x_grad, x) == true
+            - w_grad.size() == w.size()
+            - x_grad and w_grad are distinct from the other tensors.
+        ensures
+            - Let f(x,w) == dot(gradient_input, out), out being what causal_conv1d(out, x, w,
+              dilation, apply_silu, history) gives.  This function adds the gradient of f with
+              respect to x to x_grad and assigns the gradient of f with respect to w to w_grad.
+            - history is a constant: no gradient reaches it.
+    !*/
+
+    void gated_delta_rule (
+        resizable_tensor& out,
+        tensor& state,
+        resizable_tensor& checkpoints,
+        const tensor& qkv,
+        const tensor& gates,
+        long key_heads,
+        long key_dim,
+        long value_heads,
+        float query_scale,
+        bool normalize_qk,
+        long chunk
+    );
+    /*!
+        requires
+            - qkv.k() == 1 and qkv.nr() > 0: qkv.num_samples() sequences of T == qkv.nr() tokens.
+            - key_heads > 0, key_dim > 0, value_heads > 0 and value_heads % key_heads == 0.
+            - qkv.nc() == 2*key_heads*key_dim + value_heads*V for some V > 0: each token holds the
+              queries of the key_heads heads, then their keys, then the values of the value_heads
+              heads, each head as key_dim (V for the values) consecutive values.
+            - gates.num_samples() == qkv.num_samples(), gates.k() == 1, gates.nr() == T and
+              gates.nc() == 2*value_heads: each token holds the logarithm g of the decay of each
+              value head, then the strength beta of its write.
+            - state.size() == 0, or state.num_samples() == qkv.num_samples(),
+              state.k() == value_heads, state.nr() == key_dim and state.nc() == V.
+            - chunk >= 0
+            - With CUDA, key_dim <= 256 and V <= 1024.
+        ensures
+            - The recurrence of the gated delta networks (Yang, Kautz and Hatamizadeh, "Gated Delta
+              Networks", 2024), as the qwen3-next and qwen4 families compute it.  Value head h
+              reads the queries and keys of the key head h/(value_heads/key_heads), and keeps a
+              state S of key_dim rows and V columns.  For each token, in their order, with q, k
+              and v the query, key and value of the head:
+                - q' = query_scale*q/sqrt(sum(q*q) + 1e-6) and k' = k/sqrt(sum(k*k) + 1e-6) when
+                  normalize_qk, q' = query_scale*q and k' = k otherwise;
+                - S = exp(g)*S, u = trans(S)*k', S = S + k'*trans(beta*(v - u));
+                - the outputs of the head for the token are trans(S)*q'.
+            - #out.num_samples() == qkv.num_samples(), #out.k() == 1, #out.nr() == T and
+              #out.nc() == value_heads*V, the V outputs of each head after those of the head
+              before.
+            - With a state, the recurrence starts from it and #state is the state after the last
+              token: a sequence cut into pieces gives what it gives whole.  Without one, it starts
+              from zeros and its end is not kept.
+            - With chunk > 0, #checkpoints holds the states at the start of every run of chunk
+              tokens, the first being the state the recurrence started from:
+              #checkpoints.num_samples() == qkv.num_samples(), #checkpoints.k() == value_heads,
+              #checkpoints.nr() == (T + chunk - 1)/chunk and #checkpoints.nc() == key_dim*V.
+              gated_delta_rule_gradient() needs them.  With chunk == 0, checkpoints is unchanged.
+    !*/
+
+    void gated_delta_rule_gradient (
+        tensor& qkv_grad,
+        tensor& gates_grad,
+        const tensor& gradient_input,
+        const tensor& qkv,
+        const tensor& gates,
+        const tensor& checkpoints,
+        long key_heads,
+        long key_dim,
+        long value_heads,
+        float query_scale,
+        bool normalize_qk,
+        long chunk
+    );
+    /*!
+        requires
+            - qkv, gates, key_heads, key_dim, value_heads, query_scale and normalize_qk meet the
+              requirements of gated_delta_rule(), chunk > 0, and checkpoints is what
+              gated_delta_rule() gave with these arguments and this chunk.
+            - gradient_input has the dimensions of the out of gated_delta_rule().
+            - have_same_dimensions(qkv_grad, qkv) == true
+            - have_same_dimensions(gates_grad, gates) == true
+            - qkv_grad and gates_grad are distinct from the other tensors.
+        ensures
+            - Let f(qkv,gates) == dot(gradient_input, out), out being what gated_delta_rule()
+              gives from the first checkpoint.  This function assigns the gradient of f with
+              respect to qkv to qkv_grad, and with respect to gates to gates_grad.
+            - The state the recurrence started from is a constant: no gradient reaches it.
+            - Each run of chunk tokens is computed again from its checkpoint, its states kept
+              meanwhile: the memory this takes grows with chunk, the memory of the checkpoints
+              with T/chunk.
+    !*/
+
+    void delta_rule_gates (
+        tensor& gates,
+        const tensor& raw,
+        const tensor& decay,
+        const tensor& bias
+    );
+    /*!
+        requires
+            - raw.nc() == 2*H with H == decay.size() == bias.size(), H > 0.
+            - have_same_dimensions(gates, raw) == true
+        ensures
+            - The gates of a gated delta network from the projections of its input.  Each row of
+              raw holds the inputs a of the decays of the H heads, then the logits b of the
+              strengths of their writes; decay holds the logarithm of the decay rate of each head
+              (A_log) and bias the bias of its step (dt_bias).  Each row of #gates receives, for
+              each head h,
+                g = -exp(decay[h])*softplus(a[h] + bias[h])
+                beta = sigmoid(b[h])
+              the H values of g first, the H values of beta then, as gated_delta_rule() reads
+              them.
+            - gates may be raw.
+    !*/
+
+    void delta_rule_gates_gradient (
+        tensor& raw_grad,
+        tensor& decay_grad,
+        tensor& bias_grad,
+        const tensor& gradient_input,
+        const tensor& raw,
+        const tensor& decay,
+        const tensor& bias
+    );
+    /*!
+        requires
+            - raw, decay and bias meet the requirements of delta_rule_gates().
+            - have_same_dimensions(gradient_input, raw) == true
+            - have_same_dimensions(raw_grad, raw) == true
+            - decay_grad.size() == decay.size() and bias_grad.size() == bias.size()
+            - raw_grad, decay_grad and bias_grad are distinct from the other tensors.
+        ensures
+            - Let f(raw,decay,bias) == dot(gradient_input, gates), gates being what
+              delta_rule_gates() gives.  This function assigns the gradients of f with respect
+              to raw, decay and bias to raw_grad, decay_grad and bias_grad.
+    !*/
+
+    void hyper_mix (
+        tensor& out,
+        const tensor& x,
+        const tensor& weights,
+        long streams
+    );
+    /*!
+        requires
+            - streams > 0
+            - have_same_dimensions(x, weights) == true
+            - x.nc() == streams*out.nc() and x.size() == streams*out.size()
+        ensures
+            - The input of a block behind hyper-connections (Zhu et al., "Hyper-Connections",
+              2024): each row of x holds the streams of a token, D == out.nc() values each, and
+              the row of #out the mean over the streams of the streams weighted value by value:
+                #out(r,d) == (1/streams) * sum over s of weights(r, s*D + d) * x(r, s*D + d)
+              r naming the rows, x.size()/x.nc() of them.
+    !*/
+
+    void hyper_mix_gradient (
+        tensor& x_grad,
+        tensor& weights_grad,
+        const tensor& gradient_input,
+        const tensor& x,
+        const tensor& weights,
+        long streams
+    );
+    /*!
+        requires
+            - x, weights and streams meet the requirements of hyper_mix() with an out of the
+              dimensions of gradient_input.
+            - have_same_dimensions(x_grad, x) == true
+            - have_same_dimensions(weights_grad, x) == true
+            - x_grad and weights_grad are distinct from the other tensors and from each other.
+        ensures
+            - Let f(x,weights) == dot(gradient_input, out), out being what hyper_mix() gives.
+              This function assigns the gradient of f with respect to x to x_grad and with
+              respect to weights to weights_grad.
+    !*/
+
+    void hyper_inject (
+        tensor& out,
+        const tensor& x,
+        const tensor& y,
+        const tensor& inject
+    );
+    /*!
+        requires
+            - have_same_dimensions(out, x) == true
+            - x.nc() == S*y.nc() and x.size() == S*y.size(), S == inject.nc(), S > 0
+            - inject.size() == S*(y.size()/y.nc()): one value of inject per stream of each row.
+        ensures
+            - The output of a block behind hyper-connections added to each stream of its token:
+                #out(r, s*D + d) == x(r, s*D + d) + inject(r,s)*y(r,d)
+              with D == y.nc() and r naming the rows.
+            - out may be x.
+    !*/
+
+    void hyper_inject_gradient (
+        tensor& y_grad,
+        tensor& inject_grad,
+        const tensor& gradient_input,
+        const tensor& y,
+        const tensor& inject
+    );
+    /*!
+        requires
+            - have_same_dimensions(y_grad, y) == true
+            - have_same_dimensions(inject_grad, inject) == true
+            - gradient_input has the dimensions of the out of hyper_inject().
+            - y_grad and inject_grad are distinct from the other tensors.
+        ensures
+            - Let f(y,inject) == dot(gradient_input, out), out being what hyper_inject() gives.
+              This function adds the gradient of f with respect to y to y_grad and assigns the
+              gradient of f with respect to inject to inject_grad.  The gradient with respect
+              to x is gradient_input itself.
+    !*/
+
+// ----------------------------------------------------------------------------------------
+
     void gguf_matvec (
         tensor& dest,
         const tensor& src,

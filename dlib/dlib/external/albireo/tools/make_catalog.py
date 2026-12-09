@@ -10,8 +10,11 @@ checks that the hub still publishes the files of a catalog.
 For each model, the hub gives the commit the files are pinned to, the size and the SHA-256
 of the file, the number of parameters and the trained context.  The download addresses
 name the commit, so that the file behind an address never changes after the catalog is
-signed.  A model published elsewhere, such as the parts made by publish_model.py on a
-GitHub release, is listed with its "files" given in full instead of "hub".
+signed.  A model that llama.cpp split into parts names them in their order in "hub", with
+"sha256" the SHA-256 of the file they make one after the other, which the service writes and
+checks; the hub gives the size and the SHA-256 of each part.  A model published elsewhere,
+such as the parts made by publish_model.py on a GitHub release, is listed with its "files"
+given in full instead of "hub".
 
 The hub is the only place the services download the files of the models from: a model whose
 repository, revision or file leaves it can no longer be downloaded, until a catalog names
@@ -629,6 +632,54 @@ MODELS = [
         },
     },
     {
+        "id": "qwen4-35b-a3b",
+        "name": "Qwen4 35B A3B",
+        "publisher": "Alibaba",
+        # The three parts of the file, which the service writes one after the other into one file of this SHA-256.
+        "hub": ("ggml-org/Qwen4-35B-A3B-GGUF", ("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+                                                 "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                                                 "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf")),
+        "sha256": "657edd8063b228437664d65d0b00cb7d91fa83d9b0fb3a962239a85ee6174d9e",
+        "quantization": "Q4_K_M",
+        # Counted from the tensors of its parts: 8 of its 256 experts compute each token, which reads a few rows of
+        # the table of its per-layer embeddings.
+        "active_parameters": 3831985280,
+        "roles": ["general", "code", "security"],
+        "inputs": ["text"],
+        "tools": True,
+        "reasoning": True,
+        "reasoning_always": False,
+        "license": "Apache-2.0",
+        # The architecture of Qwen4 is served from this version on.
+        "since": "1.1.5",
+        "description": {
+            "en": "Mixture of experts from Alibaba with 35 billion parameters, 3 billion of which compute each token, "
+                  "with linear attention layers, attention layers that select the passages they read in long "
+                  "texts, and embeddings of the groups of words. It reasons at the level of effort a request asks "
+                  "for, calls tools and reads text alone. Its file of 33 GB suits computers with 48 GB of memory.",
+            "fr": "Mélange d'experts d'Alibaba de 35 milliards de paramètres, dont 3 milliards calculent chaque "
+                  "jeton, avec des couches d'attention linéaire, des couches d'attention qui choisissent les passages "
+                  "qu'elles lisent dans les textes longs et des plongements des groupes de mots. Il raisonne au "
+                  "niveau d'effort que demande une requête, appelle des outils et lit le texte seul. Son fichier de "
+                  "33 Go convient aux ordinateurs dotés de 48 Go de mémoire.",
+            "de": "Mixture of Experts von Alibaba mit 35 Milliarden Parametern, von denen 3 Milliarden jedes Token "
+                  "berechnen, mit linearen Attention-Schichten, Attention-Schichten, die in langen Texten die "
+                  "Passagen auswählen, die sie lesen, und Einbettungen der Wortgruppen. Es denkt mit dem Aufwand "
+                  "nach, den eine Anfrage verlangt, ruft Werkzeuge auf und liest nur Text. Seine Datei von 33 GB "
+                  "eignet sich für Computer mit 48 GB Arbeitsspeicher.",
+            "it": "Mixture of experts di Alibaba con 35 miliardi di parametri, di cui 3 miliardi calcolano ogni "
+                  "token, con strati di attenzione lineare, strati di attenzione che scelgono i passaggi che leggono "
+                  "nei testi lunghi e incorporamenti dei gruppi di parole. Ragiona con il livello di impegno che una "
+                  "richiesta chiede, chiama strumenti e legge solo testo. Il suo file di 33 GB è adatto ai computer "
+                  "con 48 GB di memoria.",
+            "es": "Mezcla de expertos de Alibaba con 35 000 millones de parámetros, de los que 3000 millones "
+                  "calculan cada token, con capas de atención lineal, capas de atención que eligen los pasajes que "
+                  "leen en los textos largos e incrustaciones de los grupos de palabras. Razona con el nivel de "
+                  "esfuerzo que pide una solicitud, llama herramientas y lee solo texto. Su archivo de 33 GB conviene "
+                  "a los ordenadores con 48 GB de memoria.",
+        },
+    },
+    {
         "id": "mistral-small-3.2-24b",
         "name": "Mistral Small 3.2 24B",
         "publisher": "Mistral AI",
@@ -888,8 +939,16 @@ def hub_file(repo, name, cache):
 
 
 def from_hub(model, cache):
-    repo, name = model["hub"]
-    info, size, sha = hub_file(repo, name, cache)
+    repo, names = model["hub"]
+    # The parts of a model that llama.cpp split, or its file.
+    files = []
+    for name in (names if isinstance(names, (list, tuple)) else (names,)):
+        info, size, sha = hub_file(repo, name, cache)
+        files.append({
+            "url": "https://huggingface.co/%s/resolve/%s/%s" % (repo, info["sha"], name),
+            "size": size,
+            "sha256": sha,
+        })
     gguf = info.get("gguf") or {}
     out = {k: v for k, v in model.items() if k not in ("hub", "projector")}
     out["arch"] = gguf.get("architecture", "")
@@ -899,13 +958,10 @@ def from_hub(model, cache):
     # The context its entry gives, when the model reads less than its file declares.
     out["context"] = model.get("context") or gguf.get("context_length", 0)
     out["source"] = "https://huggingface.co/" + repo
-    out["size"] = size
-    out["sha256"] = sha
-    out["files"] = [{
-        "url": "https://huggingface.co/%s/resolve/%s/%s" % (repo, info["sha"], name),
-        "size": size,
-        "sha256": sha,
-    }]
+    out["size"] = sum(f["size"] for f in files)
+    # The SHA-256 of the file the parts make, which the list gives, or that of the file.
+    out["sha256"] = model["sha256"] if len(files) > 1 else files[0]["sha256"]
+    out["files"] = files
     if "projector" in model:
         p_repo, p_name, p_quantization = model["projector"]
         p_info, p_size, p_sha = hub_file(p_repo, p_name, cache)
@@ -947,6 +1003,11 @@ def check_models(models):
               "%s: \"since\" names a version x.y.z, and a default model names none" % m["id"])
         check("active_parameters" not in m or (isinstance(m["active_parameters"], int) and m["active_parameters"] > 0),
               "%s: \"active_parameters\" is a positive integer" % m["id"])
+        parts = "hub" in m and isinstance(m["hub"][1], (list, tuple))
+        check(parts == ("sha256" in m and "hub" in m) and (not parts or (len(m["hub"][1]) > 1
+              and re.fullmatch(r"[0-9a-f]{64}", m["sha256"]))),
+              "%s: a model in parts on the hub gives the SHA-256 of the file they make, and a model in one file "
+              "gives none" % m["id"])
     ids = [m["id"] for m in models]
     check(len(ids) == len(set(ids)), "identifiers listed twice: %s"
           % ", ".join(sorted({i for i in ids if ids.count(i) > 1})))

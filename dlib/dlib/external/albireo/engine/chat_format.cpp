@@ -2683,6 +2683,153 @@ namespace albireo
         };
 
         /*
+            The format of Qwen4, as the encoder of its authors lays it out: ChatML turns, a first
+            system turn that names the reasoning effort ("Reasoning effort is set to high.") and
+            holds the tools, the system message of the request in a turn of its own, every answer
+            of the history with its reasoning between <think> and </think>, empty when it had none,
+            before its text and its calls, the calls in the XML form of Qwen3-Coder
+            (<function=name> and <parameter=key> elements between <tool_call> and </tool_call>),
+            the results of the calls in turns of the tool role, and a generation prompt that opens
+            the reasoning, closed at once when the request asks for none.
+        */
+        class qwen4_format : public chat_format
+        {
+        public:
+            explicit qwen4_format(const dlib::hf_tokenizer& tok)
+            {
+                for (const char* t : { "<|im_end|>", "<|endoftext|>" })
+                {
+                    const int id = tok.token_id(t);
+                    if (id >= 0) stop_tokens_.push_back(id);
+                }
+                add_markers(tok, { "<think>", "</think>", "<tool_call>", "</tool_call>" });
+            }
+
+            const char* name() const override { return "qwen4"; }
+            bool supports_tools() const override { return true; }
+            bool supports_reasoning() const override { return true; }
+            // The answer follows </think> at once.
+            std::vector<prompt_piece> reasoning_close() const override { return closing("</think>", ""); }
+
+            /*
+                The effort the instructions of the model name: off without reasoning, then low, high and
+                xhigh for the efforts low, medium and high of a request, which takes medium without one.
+            */
+            static std::string effort(const render_options& opt)
+            {
+                if (!opt.reasoning) return "off";
+                if (opt.effort == "low") return "low";
+                if (opt.effort == "high") return "xhigh";
+                return "high";
+            }
+
+            void render(const std::vector<chat_message>& messages, const render_options& opt,
+                std::vector<prompt_piece>& out) const override
+            {
+                piece_writer w{ out };
+                w.markup("<|im_start|>system\n");
+                w.text("Reasoning effort is set to " + effort(opt) + ".");
+                if (opt.tools.is_array() && !opt.tools.empty())
+                {
+                    w.markup("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+                    for (const auto& t : opt.tools.elements())
+                    {
+                        // Each definition whole, as an object of the function type.
+                        json tool = t;
+                        if (t["type"].as_string() != "function" || !t.contains("function"))
+                        {
+                            tool = json::object();
+                            tool["type"] = "function";
+                            tool["function"] = t.contains("function") ? t["function"] : t;
+                        }
+                        w.text(tool.dump_formatted());
+                        w.markup("\n");
+                    }
+                    w.markup("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n");
+                    w.text("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n"
+                        "</function>\n");
+                    w.markup("</tool_call>");
+                }
+                w.markup("<|im_end|>\n");
+
+                for (const chat_message& m : messages)
+                {
+                    if (m.role == "assistant")
+                    {
+                        // The reasoning given apart, or what the content holds before </think>.
+                        std::string reasoning = m.reasoning;
+                        std::string content = m.content;
+                        const size_t close = content.find("</think>");
+                        if (strip_spaces(reasoning).empty() && close != std::string::npos)
+                        {
+                            reasoning = content.substr(0, close);
+                            const size_t open = reasoning.find("<think>");
+                            if (open != std::string::npos) reasoning = reasoning.substr(open + 7);
+                            content = content.substr(close + 8);
+                        }
+                        w.markup("<|im_start|>assistant\n<think>");
+                        w.text(strip_spaces(reasoning));
+                        w.markup("</think>");
+                        w.text(strip_spaces(content));
+                        for (const auto& call : m.tool_calls)
+                        {
+                            w.markup("<tool_call>\n");
+                            std::string body = "<function=" + call.name + ">\n";
+                            const json args = json::parse_or_null(call.arguments);
+                            if (args.is_object())
+                            {
+                                for (const auto& kv : args.items())
+                                    body += "<parameter=" + kv.first + ">\n"
+                                        + (kv.second.is_string() ? kv.second.as_string() : kv.second.dump_formatted())
+                                        + "\n</parameter>\n";
+                            }
+                            else if (!strip_spaces(call.arguments).empty())
+                            {
+                                // Arguments that are no JSON object, as the encoder keeps them.
+                                body += "<parameter=>\n" + call.arguments + "\n</parameter>\n";
+                            }
+                            w.text(body + "</function>\n");
+                            w.markup("</tool_call>");
+                        }
+                        w.markup("<|im_end|>\n");
+                    }
+                    else if (m.role == "tool")
+                    {
+                        w.markup("<|im_start|>tool\n");
+                        w.text(m.content);
+                        w.markup("\n<|im_end|>\n");
+                    }
+                    else
+                    {
+                        w.markup("<|im_start|>" + std::string(m.role == "developer" ? "system" : m.role) + "\n");
+                        w.text(m.content);
+                        w.markup("<|im_end|>\n");
+                    }
+                }
+                if (opt.add_generation_prompt)
+                    w.markup(opt.reasoning ? "<|im_start|>assistant\n<think>"
+                        : "<|im_start|>assistant\n<think></think>");
+            }
+
+            std::unique_ptr<output_parser> make_parser(const render_options& opt) const override
+            {
+                parser_config c;
+                c.think_open = "<think>";
+                c.think_close = "</think>";
+                c.starts_in_reasoning = opt.add_generation_prompt && opt.reasoning;
+                if (opt.tools.is_array() && !opt.tools.empty())
+                {
+                    c.calls = call_style::xml_function;
+                    c.call_open = "<tool_call>";
+                    c.call_close = "</tool_call>";
+                    c.tools = opt.tools;
+                }
+                return std::unique_ptr<output_parser>(new tag_parser(c));
+            }
+        };
+
+        /*
             The format of Foundation-Sec-8B-Reasoning, as its template lays it out once rendered
             with the line breaks after the tags and the spaces before them removed, as the
             libraries that apply chat templates render it: <|system|> and <|user|> followed by a
@@ -3400,6 +3547,9 @@ namespace albireo
         if (chatml && has("<|channel_start|>") && tok.token_id("<|channel_start|>") >= 0
             && tok.token_id("<|channel_end|>") >= 0 && tok.token_id("<|content|>") >= 0)
             return std::unique_ptr<chat_format>(new channels_format(tok, tmpl));
+        // Qwen4, whose first system turn names the reasoning effort.
+        if (chatml && has("Reasoning effort is set to"))
+            return std::unique_ptr<chat_format>(new qwen4_format(tok));
         if (chatml && has("<function=") && has("<think></think>"))
             return std::unique_ptr<chat_format>(new granite4_format(tok));
         if (chatml)
