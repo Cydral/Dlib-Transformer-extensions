@@ -588,6 +588,17 @@ namespace
               storage_state(100, 100, 500e9, 150e9) == "full" && storage_state(10, 100, 170e9, 150e9) == "low" &&
               storage_state(10, 100, 140e9, 150e9) == "full" && storage_state(10, 0, -1, 150e9) == "ok",
             "the storage of a role is ok, low or full, against its budget and the reserve of its volume");
+        check(storage_state(88, 100, 500e9, 150e9, "low") == "low" &&
+              storage_state(84, 100, 500e9, 150e9, "low") == "ok" &&
+              storage_state(10, 100, 190e9, 150e9, "low") == "low" &&
+              storage_state(10, 100, 200e9, 150e9, "low") == "ok" &&
+              storage_state(97, 100, 500e9, 150e9, "full") == "full" &&
+              storage_state(94, 100, 500e9, 150e9, "full") == "low" &&
+              storage_state(10, 100, 155e9, 150e9, "full") == "full" &&
+              storage_state(10, 100, 160e9, 150e9, "full") == "low" &&
+              storage_state(84, 100, 500e9, 150e9, "full") == "ok" &&
+              storage_state(95, 100, 500e9, 150e9, "ok") == "low",
+            "a better state needs a margin of 5 % beyond its threshold, a worse one comes at once");
         rate_limiter up(4e6);
         check(up.delay_for(4000000, 0) == 0, "a second of rate passes at once");
         check(std::abs(up.delay_for(4000000, 0) - 1.0) < 1e-9, "the next second waits");

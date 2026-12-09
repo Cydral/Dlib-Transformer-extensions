@@ -79,7 +79,7 @@ namespace training
     }
 
     bool send_stoppable(const albireo_link& albireo, const std::string& path, const json& body, json& out,
-        std::string& error, int timeout_seconds, const std::function<bool()>& stopped)
+        std::string& error, int timeout_seconds, const std::function<bool()>& stopped, const char* method)
     {
         out = json();
         if (stopped && stopped())
@@ -154,7 +154,7 @@ namespace training
         std::string answer;
         bool too_large = false;
         httplib::Request req;
-        req.method = "POST";
+        req.method = method ? method : "POST";
         req.path = path;
         req.headers = {{"X-Albireo-Admin", token}, {"Content-Type", "application/json"}};
         req.body = body.dump();

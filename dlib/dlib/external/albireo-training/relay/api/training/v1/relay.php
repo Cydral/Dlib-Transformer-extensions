@@ -46,8 +46,14 @@
 //   GET    sessions/<s>/objects/<o>/chunks/<n>         read a chunk
 //   DELETE sessions/<s>/objects/<o>                    drop an object (its uploader or the owner)
 //   POST   sessions/<s>/objects                        drop several objects {drop: [ids]}
-// A refusal for lack of room (507), for the rate (429) or for a busy database (503) carries Retry-After;
-// a limit that waiting does not lift (open sessions, keys of an installation) answers 403 or 409.
+//   GET    sessions/<s>/poll?key=<k>&own=<n>&all=<n>      the boxes a member reads at a poll, in one request
+//   GET    sessions/<s>/poll?master=<n>&space=1           the box of the master and its room, for the owner
+//   POST   sessions/<s>/bans                           remove several keys, the owner {keys: [ids]}
+// A refusal for lack of room (507), for the rate (429) or for a busy database (503) carries Retry-After,
+// and the limit that refused in X-Training-Limit and in its member limit (address, form, registration,
+// installation, owner, transfer, joins, database); a limit that waiting does not lift (open sessions, keys of
+// an installation) answers 403 or 409. Every answer names the routes a relay of an earlier version lacks in
+// X-Training-Relay (poll, bans), which the programs ask only once named.
 
 declare(strict_types=1);
 
@@ -56,13 +62,16 @@ final class relay_error extends Exception
     public $status;
     public $code_name;
     public $retry_after;   // seconds before a new attempt may succeed, 0 when none is given
+    public $limit;         // the limit that refused a request for the rate or for a busy relay, '' for none
 
-    public function __construct(int $status, string $code, string $message, int $retry_after = 0)
+    public function __construct(int $status, string $code, string $message, int $retry_after = 0,
+        string $limit = '')
     {
         parent::__construct($message);
         $this->status = $status;
         $this->code_name = $code;
         $this->retry_after = $retry_after;
+        $this->limit = $limit;
     }
 }
 
@@ -99,6 +108,7 @@ final class training_relay
             'member_grace_seconds' => 3600,
             'sessions_per_installation' => 8,
             'members_per_session' => 10000,
+            'bans_per_session' => 20000,       // bans of keys no member held that a session keeps (0.10.0)
             'max_chunks' => 512,
             'directory_bytes' => 1 << 20,      // descriptions given in one answer of the directory
             'max_batch' => 4 << 20,            // body of a deposit of several messages
@@ -179,35 +189,87 @@ final class training_relay
         } catch (PDOException $e) {
             // The connections of a shared base are counted (30 at OVHcloud): a client waits a while.
             error_log('training relay: the database refuses a connection: ' . $e->getMessage());
-            throw new relay_error(503, 'busy', 'the database of the relay is busy', random_int(5, 30));
+            throw new relay_error(503, 'busy', 'the database of the relay is busy', random_int(5, 30), 'database');
         }
+        /*
+            What the server logs is read again every ten minutes at most (0.10.0), kept meanwhile in a file of the
+            storage folder, so that a request does not pay for it each time.
+        */
+        $known = PHP_SAPI === 'cli' ? null : $this->server_known();
         // A locking read takes no gap under READ COMMITTED, which spares the transactions of distinct
         // sessions from waiting for each other; a server that logs statements keeps its level.
-        $log = $this->db->query('SELECT @@log_bin, @@binlog_format')->fetch(PDO::FETCH_NUM);
-        if (!$log || (int)$log[0] === 0 || strtoupper((string)$log[1]) !== 'STATEMENT') {
+        if ($known === null) {
+            $log = $this->db->query('SELECT @@log_bin, @@binlog_format')->fetch(PDO::FETCH_NUM);
+            $statements = $log && (int)$log[0] !== 0 && strtoupper((string)$log[1]) === 'STATEMENT';
+        } else {
+            $statements = $known['statements'];
+        }
+        if (!$statements) {
             $this->db->exec('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
         }
-        // A value out of its column is refused instead of cut: no row is written other than it was given.
-        $this->db->exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
-            . "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'");
-        // A transaction waits for a lock lock_wait_seconds at most, so that its four runs end before
-        // PHP ends the request (165 s on the shared offers).
+        // A value out of its column is refused instead of cut: no row is written other than it was given. A
+        // transaction waits for a lock lock_wait_seconds at most, so that its four runs end before PHP ends the
+        // request (165 s on the shared offers). Both in one statement, apart on a server that refuses the second.
+        $mode = "sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,"
+            . "NO_ENGINE_SUBSTITUTION'";
+        $wait = 'innodb_lock_wait_timeout = ' . max(1, (int)$this->cfg['lock_wait_seconds']);
         try {
-            $this->db->exec('SET SESSION innodb_lock_wait_timeout = ' . max(1, (int)$this->cfg['lock_wait_seconds']));
+            $this->db->exec('SET SESSION ' . $mode . ', ' . $wait);
         } catch (PDOException $e) {
-            error_log('training relay: the wait for a lock keeps the setting of the server');
+            $this->db->exec('SET SESSION ' . $mode);
+            try {
+                $this->db->exec('SET SESSION ' . $wait);
+            } catch (PDOException $e) {
+                error_log('training relay: the wait for a lock keeps the setting of the server');
+            }
+        }
+        if ($known === null && PHP_SAPI !== 'cli') {
+            $this->server_noted($statements);
         }
         if ($this->cfg['migrate'] || PHP_SAPI === 'cli') {
             $this->migrate();
         } elseif ($this->schema_version() !== '8') {
             // An account of the database without the right to change its tables: the operator migrates.
-            throw new relay_error(503, 'schema', 'the tables of the relay wait for their update', 600);
+            throw new relay_error(503, 'schema', 'the tables of the relay wait for their update', 600, 'database');
         }
         // The totals of the relay and of the database are kept in sixteen rows each, whose sum they are,
         // one drawn for each request, so that the writes of unrelated sessions do not wait for one another.
         $k = random_int(0, 15);
         $this->shard = $k === 0 ? 'bytes' : 'bytes.' . $k;
         $this->db_shard = $k === 0 ? 'db' : 'db.' . $k;
+    }
+
+    // The file of the storage folder that keeps what the server logs (0.10.0).
+    private function server_file(): string
+    {
+        return rtrim((string)$this->cfg['storage'], '/') . '/.server.json';
+    }
+
+    // What the file keeps, when it was written within ten minutes, null otherwise.
+    private function server_known(): ?array
+    {
+        $text = @file_get_contents($this->server_file());
+        $known = is_string($text) && strlen($text) < 256 ? json_decode($text, true) : null;
+        if (!is_array($known) || !is_int($known['at'] ?? null) || !is_bool($known['statements'] ?? null)
+            || $known['at'] > time() || time() - $known['at'] >= 600) {
+            return null;
+        }
+        return $known;
+    }
+
+    // Notes what the server logs, written whole through a file of its own.
+    private function server_noted(bool $statements): void
+    {
+        $file = $this->server_file();
+        $temp = $file . '.' . bin2hex(random_bytes(4));
+        $text = json_encode(['at' => time(), 'statements' => $statements]);
+        if (@file_put_contents($temp, $text) === strlen($text)) {
+            if (!@rename($temp, $file)) {
+                @unlink($temp);
+            }
+        } else {
+            @unlink($temp);
+        }
     }
 
     private function schema_version(): string
@@ -259,7 +321,7 @@ final class training_relay
         }
         $lock = $this->db->query("SELECT GET_LOCK('albireo_training_migration', 60)");
         if ((int)$lock->fetchColumn() !== 1) {
-            throw new relay_error(503, 'migration', 'the relay is bringing its tables up to date');
+            throw new relay_error(503, 'migration', 'the relay is bringing its tables up to date', 60, 'database');
         }
         try {
             $version = $this->schema_version();
@@ -434,7 +496,7 @@ final class training_relay
     private function authenticate(?string $session): string
     {
         $hash = $this->token_hash();
-        $q = $this->db->prepare('SELECT id, last_seen FROM tr_installations WHERE token_hash = ?');
+        $q = $this->db->prepare('SELECT id, last_seen, created FROM tr_installations WHERE token_hash = ?');
         $q->execute([$hash]);
         $row = $q->fetch();
         if (!$row) {
@@ -444,7 +506,14 @@ final class training_relay
             throw new relay_error(403, 'banned', 'this installation is refused by the operator of the relay');
         }
         $this->installation = $row['id'];
-        if (time() - (int)$row['last_seen'] > 60) {
+        // The last request of an installation is written to ten minutes at most (0.10.0), a quarter of the time
+        // after which an installation unseen makes room when that time is shorter, a minute at least; its first use
+        // two minutes after its registration is written at once, which tells a registration used from one never
+        // used again.
+        $seen = (int)$row['last_seen'];
+        $created = (int)$row['created'];
+        $every = max(60, min(600, intdiv(max(1, (int)$this->cfg['evictable_after_seconds']), 4)));
+        if (time() - $seen > $every || ($seen - $created < 120 && time() - $created >= 120)) {
             $this->db->prepare('UPDATE tr_installations SET last_seen = ? WHERE id = ?')->execute([time(), $row['id']]);
         }
         // The master of an open session reads and drops the objects of its whole cohort: its requests on
@@ -456,7 +525,7 @@ final class training_relay
             $owner = $o->fetchColumn() !== false;
         }
         $this->rate($owner ? 'o' . substr($row['id'], 1) : $row['id'],
-            (int)$this->cfg[$owner ? 'owner_rate_per_minute' : 'rate_per_minute']);
+            (int)$this->cfg[$owner ? 'owner_rate_per_minute' : 'rate_per_minute'], $owner ? 'owner' : 'installation');
         return $row['id'];
     }
 
@@ -480,7 +549,7 @@ final class training_relay
         $u->execute([$bytes, $who, $day, $bytes, $limit]);
         if ($u->rowCount() === 0) {
             throw new relay_error(429, 'daily_transfer', 'this installation transferred the bytes of its day: '
-                . 'try again the next day', 86400 - time() % 86400 + random_int(0, 600));
+                . 'try again the next day', 86400 - time() % 86400 + random_int(0, 600), 'transfer');
         }
         return $day;
     }
@@ -494,20 +563,25 @@ final class training_relay
             . 'AND day = ?')->execute([$bytes, $bytes, $who, $day]);
     }
 
-    private function rate(string $who, int $limit): void
+    private function rate(string $who, int $limit, string $named = 'installation', int $units = 1): void
     {
         // A request refused for the rate is not counted, so that a client waiting gets through again; the
         // pause it receives ends after the minute, at a moment drawn for it, so that the clients refused
         // in one minute do not all come back at its end.
+        // One statement counts the request (0.10.0): it inserts the row of the minute, or adds its units to it within
+        // the bound, and changes no row past the bound, which the count of the rows it changed tells (0, the
+        // connection counting the rows changed, not those found).
         $minute = intdiv(time(), 60);
-        $this->db->prepare('INSERT IGNORE INTO tr_rate (installation, minute, count) VALUES (?, ?, 0)')
-            ->execute([$who, $minute]);
-        $u = $this->db->prepare('UPDATE tr_rate SET count = count + 1 WHERE installation = ? AND minute = ? '
-            . 'AND count < ?');
-        $u->execute([$who, $minute, $limit]);
-        if ($u->rowCount() === 0) {
+        $counted = 0;
+        if ($limit > 0 && $units <= $limit) {
+            $u = $this->db->prepare('INSERT INTO tr_rate (installation, minute, count) VALUES (?, ?, ?) '
+                . 'ON DUPLICATE KEY UPDATE count = IF(count + ? <= ?, count + ?, count)');
+            $u->execute([$who, $minute, $units, $units, $limit, $units]);
+            $counted = $u->rowCount();
+        }
+        if ($counted === 0) {
             throw new relay_error(429, 'rate', 'too many requests: try again in a minute',
-                60 - time() % 60 + random_int(0, 20));
+                60 - time() % 60 + random_int(0, 20), $named);
         }
     }
 
@@ -516,12 +590,17 @@ final class training_relay
         session whose grant the operator revoked, or whose owner it banned, closes at the first request
         that names it, outside a transaction, and reads as closed within one, whatever the route.
     */
-    private function session(string $id, bool $lock = false, bool $raw = false): array
+    // The columns of a session that the routes read, its description apart (up to 64 KiB, 0.10.0).
+    private const SESSION_COLUMNS = 'id, owner, kind, lookup, join_hash, state, created, closed, bytes, '
+        . 'next_position, grant_id';
+
+    private function session(string $id, bool $lock = false, bool $raw = false, bool $described = false): array
     {
         if (!self::hex($id, 32)) {
             throw new relay_error(400, 'session', 'a session is named by 32 hexadecimal digits');
         }
-        $q = $this->db->prepare('SELECT * FROM tr_sessions WHERE id = ?' . ($lock ? ' FOR UPDATE' : ''));
+        $q = $this->db->prepare('SELECT ' . ($described ? '*' : self::SESSION_COLUMNS) . ' FROM tr_sessions '
+            . 'WHERE id = ?' . ($lock ? ' FOR UPDATE' : ''));
         $q->execute([$id]);
         $s = $q->fetch();
         if (!$s) {
@@ -532,7 +611,7 @@ final class training_relay
                 $s['state'] = 'closed';
             } else {
                 $this->close_now($id);
-                return $this->session($id, false, true);
+                return $this->session($id, false, true, $described);
             }
         }
         return $s;
@@ -850,14 +929,15 @@ final class training_relay
     {
         $parts = array_values(array_filter(explode('/', $path), 'strlen'));
         $route = implode('/', array_map(function ($p, $i) {
-            return $i === 0 || in_array($p, ['members', 'boxes', 'objects', 'chunks', 'space'], true) ? $p : '*';
+            return $i === 0 || in_array($p, ['members', 'boxes', 'objects', 'chunks', 'space', 'poll', 'bans'], true)
+                ? $p : '*';
         }, $parts, array_keys($parts)));
         // A body comes in the type of its route: sealed bytes for the messages and the chunks, JSON for
         // the others; an empty body may come without a type.
         $binary = in_array($method . ' ' . $route,
             ['POST sessions/*/boxes/*', 'POST sessions/*/boxes', 'PUT sessions/*/objects/*/chunks/*'], true);
-        $textual = in_array($method . ' ' . $route,
-            ['POST installations', 'POST sessions', 'POST sessions/*/members', 'POST sessions/*/objects'], true);
+        $textual = in_array($method . ' ' . $route, ['POST installations', 'POST sessions', 'POST sessions/*/members',
+            'POST sessions/*/objects', 'POST sessions/*/bans'], true);
         if ($binary || $textual) {
             $type = strtolower(trim(explode(';', (string)($_SERVER['CONTENT_TYPE'] ?? ''))[0]));
             $empty = (int)($_SERVER['CONTENT_LENGTH'] ?? 0) === 0;
@@ -905,6 +985,10 @@ final class training_relay
                 return $this->drop_object($me, $parts[1], $parts[3]);
             case 'POST sessions/*/objects':
                 return $this->drop_objects($me, $parts[1]);
+            case 'GET sessions/*/poll':
+                return $this->poll($me, $parts[1]);
+            case 'POST sessions/*/bans':
+                return $this->bans($me, $parts[1]);
         }
         throw new relay_error(404, 'route', 'no such route');
     }
@@ -914,6 +998,13 @@ final class training_relay
     // with the rows of the rate and of the joins.
     private function address_bucket(): string
     {
+        return 'a' . substr(hash('sha256', $this->salt() . '|' . intdiv(time(), 86400) . '|'
+            . self::address_prefix((string)($_SERVER['REMOTE_ADDR'] ?? ''))), 0, 31);
+    }
+
+    // The secret of this relay, drawn at its first use, which keys what it derives for itself alone.
+    private function salt(): string
+    {
         $q = $this->db->query("SELECT value FROM tr_meta WHERE name = 'salt'");
         $salt = $q->fetchColumn();
         if ($salt === false) {
@@ -922,8 +1013,7 @@ final class training_relay
             $q = $this->db->query("SELECT value FROM tr_meta WHERE name = 'salt'");
             $salt = $q->fetchColumn();
         }
-        return 'a' . substr(hash('sha256', $salt . '|' . intdiv(time(), 86400) . '|'
-            . self::address_prefix((string)($_SERVER['REMOTE_ADDR'] ?? ''))), 0, 31);
+        return (string)$salt;
     }
 
     // An address of IPv4 whole, one of IPv6 by its first 48 bits: a site of IPv6 is given a /48, every
@@ -981,8 +1071,8 @@ final class training_relay
     {
         $hash = $this->token_hash();
         // One client cannot take the registrations of the others.
-        $this->rate($this->address_bucket(), (int)$this->cfg['registrations_per_address']);
-        $this->rate('registrations', (int)$this->cfg['registrations_per_minute']);
+        $this->rate($this->address_bucket(), (int)$this->cfg['registrations_per_address'], 'registration');
+        $this->rate('registrations', (int)$this->cfg['registrations_per_minute'], 'registration');
         $q = $this->db->prepare('SELECT id FROM tr_installations WHERE token_hash = ?');
         $q->execute([$hash]);
         $id = $q->fetchColumn();
@@ -1265,14 +1355,29 @@ final class training_relay
         if (!is_string($lookup) || !self::hex($lookup, 32)) {
             throw new relay_error(400, 'lookup', 'a lookup identifier holds 32 hexadecimal digits');
         }
+        /*
+            The revision of the directory of an infrastructure (0.10.0), which a program that holds the answer of that
+            revision names (If-None-Match), receiving 304 without the descriptions: the rows its answer depends on are
+            read first, without the descriptions, and an answer given whole carries the revision of its own rows.
+        */
+        $r = $this->db->prepare('SELECT id, created, grant_id, owner, LENGTH(description) AS size FROM tr_sessions '
+            . "WHERE lookup = ? AND state = 'open' ORDER BY created DESC, id LIMIT 100");
+        $r->execute([$lookup]);
+        $tag = $this->directory_tag($lookup, $r->fetchAll());
+        if (($_SERVER['HTTP_IF_NONE_MATCH'] ?? '') === $tag) {
+            header('ETag: ' . $tag);
+            return ['__not_modified' => true];
+        }
         $q = $this->db->prepare('SELECT * FROM tr_sessions WHERE lookup = ? '
-            . "AND state = 'open' ORDER BY created DESC LIMIT 100");
+            . "AND state = 'open' ORDER BY created DESC, id LIMIT 100");
         $q->execute([$lookup]);
+        $rows = $q->fetchAll();
+        header('ETag: ' . $this->directory_tag($lookup, $rows));
         // Beyond the bound of an answer, a session comes with the size of its description, which
         // GET sessions/<s> gives: thousands of students browsing the directory stay within it.
         $out = [];
         $bytes = 0;
-        foreach ($q->fetchAll() as $row) {
+        foreach ($rows as $row) {
             if ($this->withdrawn($row)) {
                 continue;
             }
@@ -1287,9 +1392,27 @@ final class training_relay
         return ['sessions' => $out];
     }
 
+    /*
+        The revision of the directory of an infrastructure (0.10.0): what its answer depends on, the sessions it lists
+        in their order with the size of their descriptions, which never change, and the bound of the answer, keyed by
+        the secret of the relay, so that the revision tells nothing beyond the answer. rows hold id, created, grant_id,
+        owner, and size or description.
+    */
+    private function directory_tag(string $lookup, array $rows): string
+    {
+        $basis = ['directory 1', $lookup, (string)(int)$this->cfg['directory_bytes']];
+        foreach ($rows as $row) {
+            if (!$this->withdrawn($row)) {
+                $size = isset($row['size']) ? (int)$row['size'] : strlen((string)$row['description']);
+                $basis[] = $row['id'] . ' ' . (int)$row['created'] . ' ' . $size;
+            }
+        }
+        return '"' . substr(hash_hmac('sha256', implode("\n", $basis), $this->salt()), 0, 32) . '"';
+    }
+
     private function describe(string $id): array
     {
-        return self::session_view($this->session($id));
+        return self::session_view($this->session($id, false, false, true));
     }
 
     private function close_session(string $me, string $id): array
@@ -1372,7 +1495,8 @@ final class training_relay
                     $u->execute([$id, $hour, $bound[0], $bound[1]]);
                     if ($u->rowCount() === 0) {
                         $give_back();
-                        throw new relay_error(429, 'joins', $bound[2], 3600 - time() % 3600 + random_int(0, 120));
+                        throw new relay_error(429, 'joins', $bound[2], 3600 - time() % 3600 + random_int(0, 120),
+                            'joins');
                     }
                     $counted[] = $bound[0];
                 }
@@ -1481,6 +1605,15 @@ final class training_relay
                     if (is_string($former) && $former !== '') {
                         $holder = $former;
                         $left = true;
+                    } elseif ($former === false && (int)$this->cfg['bans_per_session'] > 0) {
+                        // The bans of keys no member held are bounded by session (0.10.0): past the bound, the
+                        // removal of such a key writes nothing, the key joining afterwards as one the relay does
+                        // not know.
+                        $c = $this->db->prepare("SELECT COUNT(*) FROM tr_bans WHERE session = ? AND installation = ''");
+                        $c->execute([$id]);
+                        if ((int)$c->fetchColumn() >= (int)$this->cfg['bans_per_session']) {
+                            return ['removed' => $removed];
+                        }
                     }
                 }
                 $this->db->prepare('INSERT IGNORE INTO tr_bans (session, key_id, installation, created) '
@@ -1539,20 +1672,40 @@ final class training_relay
     // where its exclusion waits, and nothing else.
     private function box_rights(array $s, string $me, string $box, bool $write): void
     {
+        if ($box !== 'all' && $box !== 'master' && !preg_match('/^s\.[0-9a-f]{32}$/', $box)) {
+            throw new relay_error(400, 'box', 'a box is all, master or s.<key>');
+        }
         $owner = $s['owner'] === $me;
         $keys = $owner ? [] : $this->member_keys($s['id'], $me);
-        if ($box === 'all') {
-            $ok = $write ? $owner : ($owner || count($keys) > 0);
-        } elseif ($box === 'master') {
-            $ok = $write ? count($keys) > 0 : $owner;
-        } elseif (preg_match('/^s\.([0-9a-f]{32})$/', $box, $m)) {
-            $ok = $write ? $owner : (in_array($m[1], $keys, true) || (!$owner && $this->removed_holder($s['id'], $m[1], $me)));
+        if ($write) {
+            $ok = $box === 'master' ? count($keys) > 0 : $owner;
         } else {
-            throw new relay_error(400, 'box', 'a box is all, master or s.<key>');
+            $ok = $this->readable($s, $me, $box, $keys);
         }
         if (!$ok) {
             throw new relay_error(403, 'box', 'this installation has no right on this box');
         }
+    }
+
+    // Whether the installation me, which holds the keys keys in the session s, reads the box box.
+    private function readable(array $s, string $me, string $box, array $keys): bool
+    {
+        $owner = $s['owner'] === $me;
+        if ($box === 'all') {
+            return $owner || count($keys) > 0;
+        }
+        if ($box === 'master') {
+            return $owner;
+        }
+        if (preg_match('/^s\.([0-9a-f]{32})$/', $box, $m)) {
+            return in_array($m[1], $keys, true) || (!$owner && $this->removed_holder($s['id'], $m[1], $me));
+        }
+        return false;
+    }
+
+    private static function position($value): bool
+    {
+        return is_string($value) && ctype_digit($value) && strlen($value) <= 18;
     }
 
     private function deposit(string $me, string $id, string $box): array
@@ -1601,32 +1754,160 @@ final class training_relay
         $s = $this->session($id);
         $this->box_rights($s, $me, $box, false);
         $after = $_GET['after'] ?? '0';
-        if (!is_string($after) || !ctype_digit($after) || strlen($after) > 18) {
+        if (!self::position($after)) {
             throw new relay_error(400, 'after', 'after is a position');
         }
-        // The sizes first, then the bodies one by one within the bound: memory follows the bound.
+        $budget = (int)$this->cfg['collect_bytes'];
+        return ['messages' => $this->read_box($s, $box, (int)$after, $budget)[0]];
+    }
+
+    /*
+        The messages of a box of the session s after a position, collect_limit at most and their bodies within
+        budget, which they take from, a first message given while the answer holds none (first); and whether the box
+        holds more. A position at or past the last one the session gave reads nothing (0.10.0). The sizes first,
+        then the bodies one by one within the bound: memory follows the bound.
+    */
+    private function read_box(array $s, string $box, int $after, int &$budget, bool $first = true): array
+    {
+        if ($after >= (int)$s['next_position']) {
+            return [[], false];
+        }
+        $limit = (int)$this->cfg['collect_limit'];
         $q = $this->db->prepare('SELECT id, position, bytes FROM tr_messages '
             . 'WHERE session = ? AND box = ? AND position > ? '
-            . 'ORDER BY position LIMIT ' . (int)$this->cfg['collect_limit']);
-        $q->execute([$id, $box, (int)$after]);
+            . 'ORDER BY position LIMIT ' . ($limit + 1));
+        $q->execute([$s['id'], $box, $after]);
         $rows = $q->fetchAll();
+        $more = count($rows) > $limit;
+        if ($more) {
+            array_pop($rows);
+        }
         $out = [];
-        $bytes = 0;
         $body = $this->db->prepare('SELECT body FROM tr_messages WHERE id = ?');
         foreach ($rows as $row) {
-            $bytes += (int)$row['bytes'];
-            if ($bytes > (int)$this->cfg['collect_bytes'] && count($out) > 0) {
+            if ((int)$row['bytes'] > $budget && (count($out) > 0 || !$first)) {
+                $more = true;
                 break;
             }
             $body->execute([(int)$row['id']]);
             $data = $body->fetchColumn();
             $body->closeCursor();
             if ($data === false) {
+                $more = true;
                 break;
             }
+            $budget -= (int)$row['bytes'];
             $out[] = [(int)$row['position'], base64_encode((string)$data)];
         }
-        return ['messages' => $out];
+        return [$out, $more];
+    }
+
+    /*
+        GET sessions/<s>/poll (0.10.0): the boxes a participant reads at a poll, in one request, each after its
+        position and with the rights GET boxes takes, their bodies within the bound of one answer: a member its own
+        box (key, own) and the box of all (all), the owner the box of the master (master); and the room of the
+        caller (space=1), as GET space gives it. A box the caller may not read is told refused and the others are
+        given; a poll that reads nothing is refused as GET boxes is. The state of the session comes with them, a
+        closed session still read until the retention of its messages.
+    */
+    private function poll(string $me, string $id): array
+    {
+        $s = $this->session($id);
+        $owner = $s['owner'] === $me;
+        $keys = $owner ? [] : $this->member_keys($id, $me);
+        $asked = [];
+        $key = $_GET['key'] ?? null;
+        $own = $_GET['own'] ?? null;
+        if ($key !== null || $own !== null) {
+            if (!is_string($key) || !self::hex($key, 32) || !self::position($own)) {
+                throw new relay_error(400, 'poll', 'a poll names a key and the position after which it reads its box');
+            }
+            $asked[] = ['s.' . $key, (int)$own];
+        }
+        foreach (['all', 'master'] as $box) {
+            if (isset($_GET[$box])) {
+                if (!self::position($_GET[$box])) {
+                    throw new relay_error(400, 'poll', 'a poll reads a box after a position');
+                }
+                $asked[] = [$box, (int)$_GET[$box]];
+            }
+        }
+        $space = isset($_GET['space']);
+        if ($space && $_GET['space'] !== '1') {
+            throw new relay_error(400, 'poll', 'space asks the room with 1');
+        }
+        if (count($asked) === 0 && !$space) {
+            throw new relay_error(400, 'poll', 'a poll reads a box or the room');
+        }
+        // The boxes share the bound of one answer, which gives a first message beyond it to the first box alone that
+        // has one, as GET boxes gives it.
+        $budget = (int)$this->cfg['collect_bytes'];
+        $boxes = [];
+        $read = 0;
+        $given = 0;
+        foreach ($asked as $one) {
+            if (!$this->readable($s, $me, $one[0], $keys)) {
+                $boxes[] = ['box' => $one[0], 'refused' => 'box'];
+                continue;
+            }
+            ++$read;
+            $got = $this->read_box($s, $one[0], $one[1], $budget, $given === 0);
+            $given += count($got[0]);
+            $boxes[] = ['box' => $one[0], 'messages' => $got[0], 'more' => $got[1]];
+        }
+        $out = ['state' => $s['state'] === 'open' ? 'open' : 'closed', 'boxes' => $boxes];
+        if ($space) {
+            if ($owner || count($keys) > 0) {
+                $out['space'] = $this->room($s, $me);
+                ++$read;
+            } else {
+                $out['space'] = ['refused' => 'session'];
+            }
+        }
+        if ($read === 0) {
+            throw new relay_error(403, 'box', 'this installation has no right on these boxes');
+        }
+        return $out;
+    }
+
+    /*
+        POST sessions/<s>/bans {keys} (0.10.0): the owner removes up to 256 keys, each in a transaction of its own as
+        DELETE sessions/<s>/members/<key> removes it, so that no lock is held long.
+    */
+    private function bans(string $me, string $id): array
+    {
+        $s = $this->session($id);
+        if ($s['owner'] !== $me) {
+            throw new relay_error(403, 'owner', 'only the owner of the session removes several keys');
+        }
+        $list = $this->json_body()['keys'] ?? null;
+        if (!is_array($list) || count($list) === 0 || count($list) > 256
+            || array_keys($list) !== range(0, count($list) - 1)) {
+            throw new relay_error(400, 'keys', 'keys lists 1 to 256 keys');
+        }
+        foreach ($list as $key) {
+            if (!is_string($key) || !self::hex($key, 32)) {
+                throw new relay_error(400, 'key', 'a key identifier holds 32 hexadecimal digits');
+            }
+        }
+        // Each key past the first counts against the rate of the request as one request of its own (0.10.0): the
+        // batch spares requests, not the work of the database. A batch takes half a minute of rate at most, so that
+        // the largest one passes within a minute whatever the rate the operator set, the other requests of the owner
+        // keeping the other half.
+        $keys = array_values(array_unique($list));
+        if (count($keys) > 1) {
+            $open = $s['state'] === 'open';
+            $limit = (int)$this->cfg[$open ? 'owner_rate_per_minute' : 'rate_per_minute'];
+            $units = min(count($keys) - 1, max(0, intdiv($limit, 2) - 1));
+            if ($units > 0) {
+                $this->rate($open ? 'o' . substr($me, 1) : $me, $limit, $open ? 'owner' : 'installation', $units);
+            }
+        }
+        $removed = 0;
+        foreach ($keys as $key) {
+            $removed += (int)$this->leave($me, $id, $key)['removed'];
+        }
+        return ['removed' => $removed];
     }
 
     // What the rows of the database hold in messages and descriptions, exactly, summed over the rows
@@ -1724,6 +2005,13 @@ final class training_relay
         if (!$this->participant($s, $me)) {
             throw new relay_error(403, 'session', 'this installation takes no part in the session');
         }
+        return $this->room($s, $me);
+    }
+
+    // The room of the participant me in the session s, as GET space gives it.
+    private function room(array $s, string $me): array
+    {
+        $id = $s['id'];
         $owner = $s['owner'] === $me;
         $usage = $this->db->prepare('SELECT bytes FROM tr_usage WHERE session = ? AND installation = ?');
         $usage->execute([$id, $s['owner']]);
@@ -2217,7 +2505,7 @@ final class training_relay_gate
             ++$r['requests'];
             if ($limit > 0 && $r['requests'] > $limit) {
                 return new relay_error(429, 'rate', 'too many requests from this address: try again in a minute',
-                    60 - $now % 60 + random_int(0, 10));
+                    60 - $now % 60 + random_int(0, 10), 'address');
             }
             return null;
         });
@@ -2246,7 +2534,7 @@ final class training_relay_gate
             // An address past its requests out of form is told to wait, for those alone.
             if ($blocked > $now) {
                 throw new relay_error(429, 'refused', 'this address sent too many requests out of form: try again '
-                    . 'later', $blocked - $now);
+                    . 'later', $blocked - $now, 'form');
             }
             throw $e;
         }
@@ -2260,7 +2548,7 @@ final class training_relay_gate
                 }
                 if ($r['registrations'] >= $most) {
                     return new relay_error(429, 'registrations', 'too many registrations from this address: try '
-                        . 'again in an hour', 3600 - $now % 3600 + random_int(0, 60));
+                        . 'again in an hour', 3600 - $now % 3600 + random_int(0, 60), 'registration');
                 }
                 ++$r['registrations'];
                 return null;
@@ -2331,13 +2619,14 @@ final class training_relay_gate
         $parts = array_values(array_filter(explode('/', $path), 'strlen'));
         $count = count($parts);
         $route = $method . ' ' . implode('/', array_map(function ($p, $i) {
-            return $i === 0 || in_array($p, ['members', 'boxes', 'objects', 'chunks', 'space'], true) ? $p : '*';
+            return $i === 0 || in_array($p, ['members', 'boxes', 'objects', 'chunks', 'space', 'poll', 'bans'], true)
+                ? $p : '*';
         }, $parts, array_keys($parts)));
         $known = ['POST installations', 'GET status', 'POST sessions', 'GET sessions', 'GET sessions/*',
             'GET sessions/*/space', 'DELETE sessions/*', 'POST sessions/*/members', 'DELETE sessions/*/members/*',
             'POST sessions/*/boxes/*', 'POST sessions/*/boxes', 'GET sessions/*/boxes/*', 'DELETE sessions/*/boxes/*',
             'PUT sessions/*/objects/*/chunks/*', 'GET sessions/*/objects/*/chunks/*', 'DELETE sessions/*/objects/*',
-            'POST sessions/*/objects'];
+            'POST sessions/*/objects', 'GET sessions/*/poll', 'POST sessions/*/bans'];
         if (!in_array($route, $known, true)) {
             throw new relay_error(404, 'route', 'no such route');
         }
@@ -2379,6 +2668,8 @@ final class training_relay_gate
             case 'POST sessions/*/members':
             case 'POST sessions/*/objects':
                 return 1 << 20;
+            case 'POST sessions/*/bans':
+                return 64 << 10;
         }
         return 0;
     }
@@ -2415,7 +2706,7 @@ final class training_relay_gate
                 return;
             }
         }
-        throw new relay_error(503, 'busy', 'the relay is busy', random_int(2, 10));
+        throw new relay_error(503, 'busy', 'the relay is busy', random_int(2, 10), 'address');
     }
 
     /*
@@ -2516,6 +2807,8 @@ function training_relay_main(array $cfg): void
     header('Referrer-Policy: no-referrer');
     header('Cross-Origin-Resource-Policy: same-origin');
     header('X-Robots-Tag: noindex, nofollow');
+    // The routes a relay of an earlier version lacks, which the programs ask once a relay named them (0.10.0).
+    header('X-Training-Relay: poll, bans');
     $gate = null;
     try {
         $gate = new training_relay_gate($cfg);
@@ -2550,6 +2843,10 @@ function training_relay_main(array $cfg): void
         $gate->admit($method, (string)$path);
         $relay = new training_relay($cfg);
         $out = $relay->handle($method, $path);
+        if (isset($out['__not_modified'])) {
+            http_response_code(304);
+            return;
+        }
         if (isset($out['__binary'])) {
             header('Content-Type: application/octet-stream');
             header('Content-Disposition: attachment');
@@ -2567,8 +2864,14 @@ function training_relay_main(array $cfg): void
         if ($e->retry_after > 0) {
             header('Retry-After: ' . $e->retry_after);
         }
+        $answer = ['error' => $e->code_name, 'message' => $e->getMessage()];
+        // The limit that refused, so that a program holds back the requests it concerns alone (0.10.0).
+        if ($e->limit !== '') {
+            header('X-Training-Limit: ' . $e->limit);
+            $answer['limit'] = $e->limit;
+        }
         header('Content-Type: application/json');
-        echo json_encode(['error' => $e->code_name, 'message' => $e->getMessage()], JSON_UNESCAPED_SLASHES);
+        echo json_encode($answer, JSON_UNESCAPED_SLASHES);
     } catch (Throwable $e) {
         // The log of the server keeps the cause; the client learns only that the relay failed, or that
         // its database is busy and when to try again.
@@ -2577,10 +2880,11 @@ function training_relay_main(array $cfg): void
         http_response_code($busy ? 503 : 500);
         if ($busy) {
             header('Retry-After: ' . random_int(5, 30));
+            header('X-Training-Limit: database');
         }
         header('Content-Type: application/json');
-        echo json_encode($busy ? ['error' => 'busy', 'message' => 'the database of the relay is busy']
-            : ['error' => 'server', 'message' => 'the relay failed'], JSON_UNESCAPED_SLASHES);
+        echo json_encode($busy ? ['error' => 'busy', 'message' => 'the database of the relay is busy',
+            'limit' => 'database'] : ['error' => 'server', 'message' => 'the relay failed'], JSON_UNESCAPED_SLASHES);
     }
 }
 
@@ -2614,7 +2918,7 @@ if (PHP_SAPI === 'cli' && isset($argv) && realpath((string)$argv[0]) === __FILE_
     try {
         new training_relay(array_merge(is_array($settings) ? $settings : [], is_array($account) ? $account : [],
             ['migrate' => true]));
-        echo "the tables of the relay are at version 6\n";
+        echo "the tables of the relay are at version 8\n";
     } catch (Throwable $e) {
         fwrite(STDERR, 'the migration failed: ' . $e->getMessage() . "\n");
         exit(1);

@@ -4,7 +4,9 @@
 #define ALBIREO_TRAINING_CORE_TRAINING_HOST_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -62,9 +64,9 @@
 
     The secrets kept on disk (tokens, the identity of the master, records of the engines) go sealed by
     seal(), DPAPI for LocalSystem on Windows, in the folder of the state. No request to the relay is
-    made under the lock of the host: the window and the status never wait for the relay. The purge of
-    the area of a master runs under it, with the corpora of Pseudalis that it removes through the local
-    service of Pseudalis, and so does the uninstallation; the other purges run outside it.
+    made under the lock of the host: the window and the status never wait for the relay. The purges run
+    outside it too, with the corpora of Pseudalis that they remove through the local service of
+    Pseudalis, but those of the uninstallation, which runs once the roles stopped (0.10.0).
 */
 
 namespace albireo
@@ -79,6 +81,17 @@ namespace training
         http_relay& http() { return *inner_; }
         // Registers once now, and later whenever the relay forgot the installation.
         std::string ensure_registered();
+        // The registrations that ended, failed or not, which a request reads before it leaves (0.10.0); one that the
+        // stop of the scope of its own thread ended does not count.
+        unsigned long long registrations() const;
+        /*
+            Registers the installation unless a registration ended since seen, as registrations() gave it (0.10.0):
+            one at a time, no lock held across its request. A caller that finds one under way waits for it, by
+            slices that the stop of the scope of its thread (stop_scope) and the cancel of the installation end,
+            and takes its outcome, its failure included, rather than ask the relay again; a registration that the
+            stop of the scope of its own thread ended leaves a waiter whose scope runs to register itself.
+        */
+        void register_since(unsigned long long seen);
 
         long long deposit(const std::string& session, const std::string& box, const std::string& blob) override;
         std::vector<std::pair<long long, std::string>> collect(const std::string& session, const std::string& box,
@@ -95,11 +108,15 @@ namespace training
         void deposit_many(const std::string& session,
             const std::vector<std::pair<std::string, std::string>>& records) override;
         void drop_objects(const std::string& session, const std::vector<std::string>& object_ids) override;
+        relay_poll_answer poll(const std::string& session, const relay_poll_request& q) override;
+        void leave_many(const std::string& session, const std::vector<std::string>& key_ids) override;
 
         // Runs f, registering and running it once more when the relay forgot the installation.
         template <typename F>
         auto with_registration(F f) -> decltype(f())
         {
+            // The registrations ended before the request left: one ended since answers its refusal (0.10.0).
+            const unsigned long long seen = registrations();
             try
             {
                 return f();
@@ -109,18 +126,18 @@ namespace training
                 if (e.status() != 401 || e.code() != "unknown")
                     throw;
             }
-            {
-                std::lock_guard<std::mutex> lock(m_);
-                registered_ = false;
-            }
-            ensure_registered();
+            register_since(seen);
             return f();
         }
 
     private:
         std::unique_ptr<http_relay> inner_;
-        std::mutex m_;
+        mutable std::mutex m_;
+        std::condition_variable registered_cv_;
+        bool registering_ = false;
         bool registered_ = false;
+        unsigned long long ended_ = 0;
+        std::exception_ptr failure_;   // the failure of the last registration, null after a success
         std::string installation_;
     };
 
@@ -166,6 +183,9 @@ namespace training
             const std::vector<std::pair<std::string, std::string>>& records) override;
         void drop_objects(const std::string& session, const std::vector<std::string>& object_ids) override;
         void admit_object(const std::string& session, long long bytes) override;
+        // The messages of every box a poll read count, as those collect() reads (0.10.0).
+        relay_poll_answer poll(const std::string& session, const relay_poll_request& q) override;
+        void leave_many(const std::string& session, const std::vector<std::string>& key_ids) override;
 
     private:
         void count(long long bytes);
@@ -215,6 +235,12 @@ namespace training
         // Removes what an area of the workspace holds besides a checkpoint, and for the session of a student
         // the corpus of Pseudalis: its files of the workspace and its documents.
         std::function<void(const std::string& area)> purge;
+        /*
+            Ends at once the reading of a document an inventory has under way (the collector of the service), once
+            the corpus was cancelled at the end of a subscription or at its start again (0.10.0); empty when the
+            reading ends on its own.
+        */
+        std::function<void()> end_inventory;
         // The documents of a folder of the master computer, as texts read and pseudonymized as the local policy
         // asks, for a session that brings the data of its master; empty when
         // this computer offers none.
@@ -461,7 +487,12 @@ namespace training
         // Gives the member of that key the teacher of that rank of the list of its session, -1 for the draw again,
         // in a distillation whose teachers this master assigns (master_engine::assign_teacher()).
         void assign_teacher(const std::string& key_id, long long rank);
-        void set_computer(const std::string& name, bool available);
+        /*
+            Names this computer for its master and sets whether it takes part on its own in the sessions of its
+            master. may_widen false (a change made without the consent of an administrator, 0.10.0) leaves a computer
+            kept out as it is: false then, nothing changed, when available would let it take part again.
+        */
+        bool set_computer(const std::string& name, bool available, bool may_widen = true);
         void pause_master(const std::string& session = std::string());
         void resume_master(const std::string& session = std::string());
         // Ends the session before its last round: every member stops and purges.
@@ -495,15 +526,28 @@ namespace training
         // for the relay, throws waiting_for_relay. With force, the subscription purges at once, the master told
         // nothing (a relay gone for good).
         void leave(bool force = false);
-        // The local policy the next subscription applies: a subscription keeps the one it joined with. A policy
-        // that changes has the datasets kept between sessions purged (D15), the one of a subscription at its end.
+        // The local policy the next subscription applies. A policy that changes has the datasets kept between
+        // sessions purged (D15), the one of a subscription at its end.
         void set_policy(const local_policy& policy);
         /*
-            As set_policy(), unless a subscription holds the policy of the computer, which this one would not
-            reach: false then, nothing changed (0.2.0). The check and the change hold one lock, which the end of
-            a join holds too.
+            As set_policy(), and for the subscription under way as well (0.10.0): a subscription whose session the
+            policy no longer fits (policy_fit()) leaves it, its master told (policy_changed), and the reason comes
+            back; one whose documents or protection change starts again under the new policy at the next tick
+            (restart_student()), the budget it spent kept; a quota holds at once. Returns "" when the subscription
+            stays or none runs. Holds the lock that the end of a join holds too.
         */
-        bool set_policy_unless_subscribed(const local_policy& policy);
+        std::string apply_policy(const local_policy& policy);
+        // Why the subscription under way would leave its session under policy (policy_fit()), empty when it would
+        // stay or none runs: the window says it before the policy is saved (0.10.0).
+        std::string subscription_unfit(const local_policy& policy);
+        // A worker computes anew: the student runner steps at once instead of waiting for its backoff (0.10.0).
+        void worker_ready();
+        /*
+            How the storage of this computer stands (storage_state() of protection.h: ok, low or full), which the
+            service reads every ten seconds and gives here on a change (0.10.0): the subscription under way, and
+            each one that starts, tell it to their master, a worse state at once.
+        */
+        void set_storage(const std::string& state);
         /*
             The datasets a student keeps between the sessions of one schema of its master (D15): the documents of
             this computer, read under one policy, stay once a subscription ends, for the next subscription of that
@@ -522,22 +566,45 @@ namespace training
                 - folders, when given, are those of the account whose documents walk reads (D20): its
                   import folder decides the provenance of each document.
                 - The worker receives the corpus at its next start or at its first request.
+                - serial, when not 0, names the corpus that corpus_policy() gave the policy of (0.10.0): a corpus
+                  the subscription replaced since, its policy or its dataset changed, takes no inventory walked under
+                  the former policy, and false is returned.
         !*/
         bool update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
             const corpus_builder::pseudonymizer& pseudo, const std::string& writer = std::string(),
             const corpus_builder::readiness& ready = corpus_builder::readiness(),
-            corpus_builder::counts* counts = nullptr, const document_folders* folders = nullptr);
+            corpus_builder::counts* counts = nullptr, const document_folders* folders = nullptr,
+            unsigned long long serial = 0);
         // The policy the inventory of the subscription applies, and the area of its corpus (its dataset, or the
         // session for a subscription of an earlier release); false when there is no subscription, or one that
-        // reads no document of this computer (a session on the data of its master).
-        bool corpus_policy(effective_policy& policy, std::string& area);
-        // Seconds since the last inventory of the subscription, -1 when it has none or none was taken, 0 for a
-        // subscription that reads no document of this computer.
+        // reads no document of this computer (a session on the data of its master). serial, when given, receives
+        // the number of the corpus of the moment, for update_corpus().
+        bool corpus_policy(effective_policy& policy, std::string& area, unsigned long long* serial = nullptr);
+        // Seconds since the last inventory of the subscription, -1 when none was taken, -2 when no corpus is open
+        // (no subscription, or one that starts again: an inventory waits for it, 0.10.0), 0 for a subscription that
+        // reads no document of this computer.
         long long corpus_age();
 
         // Done by the service every few seconds: purges the subscriptions that ended, creates on the relay a
         // session whose creation it did not answer, closes on the relay the sessions that ended.
         void tick();
+        /*
+            The two halves of tick() (0.10.0), each made by one thread at a time, both at once on two threads of the
+            service: tick_student() purges the subscription that ended, the datasets and the leftovers, follows the
+            generation, counts the transfer, looks for the session of the master and starts a subscription again;
+            tick_master() follows the sessions of the pool and creates, closes and purges them on the relay. tick()
+            writes the events, then makes both.
+        */
+        void tick_student();
+        void tick_master();
+        /*
+            The events of the roles, kept in the journal (0.10.0), its last events_kept: flush_events() writes there
+            those told since its last call, in one transaction, which tick() and stop() do; clear_events() empties
+            the list, here and in the journal, and the event that tells who emptied it opens the new one. The status
+            carries the last fifty, and the count of the events told since the start ("events_told").
+        */
+        void flush_events();
+        void clear_events(const std::string& who);
         // The window shows the installations of both roles ("installations"), the one of the master to give to
         // the operator of the relay, which issues its grant for it: the identifier the relay derives from the
         // token, which the host draws here when it has none yet, without contacting the relay; and what the
@@ -659,7 +726,8 @@ namespace training
         /*
             Removes a session that the relay refused before writing anything of it, for its grant or for the line
             masters of its settings: its checkpoint, its orders, its record and its slot, a version giving its
-            schema back; the files a program holds go with the purge of the leftovers (0.9.0). The caller holds m_.
+            schema back; the files a program holds go with the purge of the leftovers (0.9.0). The caller holds no
+            lock and marked the slot publishing: the files go outside the lock (0.10.0).
         */
         void withdraw_master(const std::string& session);
         void start_student(bool resume);
@@ -679,6 +747,26 @@ namespace training
         */
         std::string schema_refusal(const json& description, const std::string& session, const local_policy& local,
             bool own_accord);
+        /*
+            Why the local policy keeps this computer out of the session of a description, empty when it fits (0.10.0):
+            the rules of its master it cannot meet, a schema whose budget it spent, dialogues it does not write, the
+            data of a master it does not take, documents it does not give, a noise beyond the secure aggregation.
+            Takes m_.
+        */
+        std::string policy_fit(const json& description, const std::string& session, const local_policy& local);
+        /*
+            The part of apply_policy() that reaches the subscription under way (0.10.0): it leaves a session the
+            policy no longer fits, or starts again under the policy when its documents or its protection change. start()
+            calls it too for a policy the service saved that the record of the subscription does not hold yet, a stop
+            or a power loss between the two. Takes m_.
+        */
+        std::string fit_subscription(const local_policy& policy);
+        /*
+            The subscription starts again under the local policy its administrator changed (apply_policy(), 0.10.0):
+            its runner, its generation and its corpus stop outside m_, its checkpoint kept, and tick() starts it again;
+            documents that change take a dataset of the new policy, read anew by the next inventory.
+        */
+        void restart_student();
         void close_master(const std::string& session);
 
         host_services services_;
@@ -692,12 +780,19 @@ namespace training
             at the stop of the service (whole).
         */
         std::unique_ptr<metered_relay> student_meter_;
+        /*
+            The installations a stop cancelled (0.10.0), kept as long as the host: a start that follows makes new ones
+            (start()), and a thread that still names an old one fails its request rather than read what is gone.
+        */
+        std::vector<std::unique_ptr<installation>> cancelled_roles_;
+        std::vector<std::unique_ptr<metered_relay>> cancelled_meters_;
         long long metered_saved_ = 0;
         metered_relay& student_meter();
         void meter_transfer(bool whole = false);
         json record_ = json::object();   // identity; masters: by session; student: session, keys...
         std::unique_ptr<workspace_checkpoint_store> student_store_;
         std::unique_ptr<student_runner> student_runner_;
+        std::string storage_ = "ok";   // set_storage(), under m_
         std::map<std::string, dlib::parameter_layout> layouts_;   // by architecture, under m_
         // The containers of models of Albireo checked whole at a join, by path: digest, bytes and time of writing,
         // under m_.
@@ -723,6 +818,19 @@ namespace training
         bool keep_contribution_bars(const std::string& session, const std::map<std::string, long long>& bars);
         // A computer that takes part on its own asks to join the open session of its master.
         void look_for_session();
+        /*
+            The caller holds m_. Whether this computer takes part on its own in the sessions of its master: its
+            administrator keeps it available, and a computer that leads its infrastructure does so once its
+            administrator joined one of its sessions from it, until that administrator leaves (0.10.0).
+        */
+        bool joins_on_its_own() const;
+        /*
+            Closes on the relay a session purged here alone ("to_close" of the record), one an hour for thirty days
+            (0.10.0): its members stop instead of polling it until their lease ends. Outside m_ for its request.
+        */
+        void close_forgotten();
+        long long forgotten_at_ = 0;   // under m_
+        std::atomic<bool> worker_ready_{false};   // a wake of the student left to the next tick (worker_ready())
         // Why a subscription of this computer ended, for its next looks.
         void note_end(const std::string& session, const std::string& reason, bool left);
         long long next_look_at_ = 0;
@@ -742,7 +850,21 @@ namespace training
         void release_dataset(const json& subscription);
         void purge_datasets_due();
         std::string secret();
+        // The number of the corpus of the subscription, one more each time a corpus opens (corpus_policy()).
+        unsigned long long corpus_serial_ = 0;
+        // The turn of the sessions left to close on the relay (close_forgotten()).
+        size_t forgotten_turn_ = 0;
         std::vector<std::string> events_;   // the last actions, for the window
+        // The events told and not written to the journal yet (flush_events()), with their time, and the count of the
+        // events told since the start of the host.
+        std::vector<std::pair<long long, std::string>> unsaved_events_;
+        long long events_told_ = 0;
+        // The last event this host told, which the next one is compared with, and whether its first stop wrote its
+        // last events to the journal, after which none goes there.
+        std::string last_told_;
+        bool events_closed_ = false;
+        // One writing of the events at a time, so that they reach the journal in their order; taken before m_.
+        std::mutex events_flush_m_;
         void event(const std::string& what);
     };
 }

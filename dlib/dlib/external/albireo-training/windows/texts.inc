@@ -12,39 +12,39 @@
     {"section_monitoring", {"Monitoring", "Suivi", "\xC3\x9C" "berwachung", "Monitoraggio", "Seguimiento"}},
     {"section_settings", {"Settings", "Param\xC3\xA8tres", "Einstellungen", "Impostazioni", "Configuraci\xC3\xB3n"}},
     {"section_note_overview", {"Current activity of this computer and the latest events.",
-                               "Activit\xC3\xA9 en cours de cet ordinateur et derniers \xC3\xA9v\xC3\xA9nements.",
+                               "Activit\xC3\xA9 en cours de ce poste et derniers \xC3\xA9v\xC3\xA9nements.",
                                "Aktuelle T\xC3\xA4tigkeit dieses Rechners und die letzten Ereignisse.",
                                "Attivit\xC3\xA0 in corso di questo computer e ultimi eventi.",
-                               "Actividad actual de este ordenador y \xC3\xBAltimos eventos."}},
+                               "Actividad actual de este equipo y \xC3\xBAltimos eventos."}},
     {"section_note_training", {"The sessions this computer leads as master, and its participation as a student.",
-                               "Les sessions que cet ordinateur dirige en tant que ma\xC3\xAEtre, et sa participation "
+                               "Les sessions que ce poste dirige en tant que ma\xC3\xAEtre, et sa participation "
                                "en tant qu'\xC3\xA9l\xC3\xA8ve.",
                                "Die Sitzungen, die dieser Rechner als Master leitet, und seine Teilnahme als "
                                "Sch\xC3\xBCler.",
                                "Le sessioni che questo computer dirige come maestro e la sua partecipazione come "
                                "allievo.",
-                               "Las sesiones que este ordenador dirige como maestro y su participaci\xC3\xB3n como "
+                               "Las sesiones que este equipo dirige como maestro y su participaci\xC3\xB3n como "
                                "alumno."}},
     {"section_note_data", {"What this computer reads in its documents and what it shares from them.",
-                           "Ce que cet ordinateur lit dans ses documents et ce qu'il en partage.",
+                           "Ce que ce poste lit dans ses documents et ce qu'il en partage.",
                            "Was dieser Rechner in seinen Dokumenten liest und was er davon weitergibt.",
                            "Che cosa questo computer legge nei suoi documenti e che cosa ne condivide.",
-                           "Lo que este ordenador lee en sus documentos y lo que comparte de ellos."}},
+                           "Lo que este equipo lee en sus documentos y lo que comparte de ellos."}},
     {"section_note_monitoring", {"The session in progress, the readings of this computer and the journal of the roles.",
-                                 "La session en cours, les mesures de cet ordinateur et le journal des r\xC3\xB4les.",
+                                 "La session en cours, les mesures de ce poste et le journal des r\xC3\xB4les.",
                                  "Die laufende Sitzung, die Messwerte dieses Rechners und das Journal der Rollen.",
                                  "La sessione in corso, le misure di questo computer e il registro dei ruoli.",
-                                 "La sesi\xC3\xB3n en curso, las mediciones de este ordenador y el registro de los "
+                                 "La sesi\xC3\xB3n en curso, las mediciones de este equipo y el registro de los "
                                  "roles."}},
     {"section_note_settings", {"When this computer computes, how it connects to the relay and where it saves its "
                                "files.",
-                               "Quand cet ordinateur calcule, comment il se connecte au relais et o\xC3\xB9 il "
+                               "Quand ce poste calcule, comment il se connecte au relais et o\xC3\xB9 il "
                                "enregistre ses fichiers.",
                                "Wann dieser Rechner rechnet, wie er sich mit dem Relay verbindet und wo er seine "
                                "Dateien speichert.",
                                "Quando questo computer calcola, come si connette al rel\xC3\xA8 e dove salva i suoi "
                                "file.",
-                               "Cu\xC3\xA1ndo calcula este ordenador, c\xC3\xB3mo se conecta al rel\xC3\xA9 y "
+                               "Cu\xC3\xA1ndo calcula este equipo, c\xC3\xB3mo se conecta al rel\xC3\xA9 y "
                                "d\xC3\xB3nde guarda sus archivos."}},
     {"page_overview", {"Overview", "Vue d'ensemble", "\xC3\x9C" "bersicht", "Panoramica", "Resumen"}},
     {"page_session", {"Session", "Session", "Sitzung", "Sessione", "Sesi\xC3\xB3n"}},
@@ -75,11 +75,12 @@
                      "Letzte Ereignisse",
                      "Ultimi eventi",
                      "\xC3\x9Altimos eventos"}},
-    {"card_current_session", {"Session of the schema",
-                              "Session du sch\xC3\xA9ma",
-                              "Sitzung des Schemas",
-                              "Sessione dello schema",
-                              "Sesi\xC3\xB3n del esquema"}},
+    {"card_current_session", {"Session of the class",
+                              "Session de la classe",
+                              "Sitzung der Klasse",
+                              "Sessione della classe",
+                              "Sesi\xC3\xB3n de la clase"}},
+
     {"card_new_session", {"New session", "Nouvelle session", "Neue Sitzung", "Nuova sessione", "Nueva sesi\xC3\xB3n"}},
     {"card_rounds", {"Iterations", "It\xC3\xA9rations", "Iterationen", "Iterazioni", "Iteraciones"}},
     {"card_pool", {"Infrastructure computers",
@@ -285,26 +286,29 @@
                 "Sitzung erstellen",
                 "Crea la sessione",
                 "Crear la sesi\xC3\xB3n"}},
-    {"new_version", {"New version of the schema",
-                     "Nouvelle version du sch\xC3\xA9ma",
-                     "Neue Version des Schemas",
-                     "Nuova versione dello schema",
-                     "Nueva versi\xC3\xB3n del esquema"}},
-    {"destroy_schema", {"Delete the schema",
-                        "Supprimer le sch\xC3\xA9ma",
-                        "Schema l\xC3\xB6schen",
-                        "Elimina lo schema",
-                        "Eliminar el esquema"}},
+    {"new_version", {"New version of the class",
+                     "Nouvelle version de la classe",
+                     "Neue Version der Klasse",
+                     "Nuova versione della classe",
+                     "Nueva versi\xC3\xB3n de la clase"}},
+
+    {"destroy_schema", {"Delete the class",
+                        "Supprimer la classe",
+                        "Klasse l\xC3\xB6schen",
+                        "Elimina la classe",
+                        "Eliminar la clase"}},
+
     {"accept", {"Accept all waiting computers",
                 "Accepter tous les postes en attente",
                 "Alle wartenden Rechner annehmen",
                 "Accetta tutti i computer in attesa",
                 "Aceptar todos los equipos en espera"}},
-    {"assign", {"Assign to the schema",
-                "Affecter au sch\xC3\xA9ma",
-                "Dem Schema zuweisen",
-                "Assegna allo schema",
-                "Asignar al esquema"}},
+    {"assign", {"Assign to the class",
+                "Affecter \xC3\xA0 la classe",
+                "Der Klasse zuweisen",
+                "Assegna alla classe",
+                "Asignar a la clase"}},
+
     {"readmit", {"Readmit", "R\xC3\xA9" "admettre", "Wieder zulassen", "Riammetti", "Readmitir"}},
     {"exclude", {"Exclude", "Exclure", "Ausschlie\xC3\x9F" "en", "Escludi", "Excluir"}},
     {"assign_teacher", {"Assign the teacher",
@@ -452,29 +456,29 @@
                           "conserva de ella."}},
     {"confirm_purge", {"The files of the session are deleted from this computer. Export its model first if you want "
                        "to keep it.",
-                       "Les fichiers de la session sont supprim\xC3\xA9s de cet ordinateur. Exportez d'abord son "
+                       "Les fichiers de la session sont supprim\xC3\xA9s de ce poste. Exportez d'abord son "
                        "mod\xC3\xA8le si vous souhaitez le conserver.",
                        "Die Dateien der Sitzung werden von diesem Rechner gel\xC3\xB6scht. Exportieren Sie zuerst ihr "
                        "Modell, wenn Sie es behalten m\xC3\xB6" "chten.",
                        "I file della sessione vengono eliminati da questo computer. Esportate prima il suo modello se "
                        "volete conservarlo.",
-                       "Los archivos de la sesi\xC3\xB3n se eliminan de este ordenador. Exporte primero su modelo "
+                       "Los archivos de la sesi\xC3\xB3n se eliminan de este equipo. Exporte primero su modelo "
                        "si desea conservarlo."}},
-    {"confirm_purge_datasets", {"The corpora this computer keeps for the next sessions of their schemas are "
-                                "deleted; the corpus of the session it takes part in goes at the end of that "
-                                "session.",
-                                "Les corpus que ce poste conserve pour les sessions suivantes de leurs "
-                                "sch\xC3\xA9mas sont supprim\xC3\xA9s ; celui de la session \xC3\xA0 laquelle il "
-                                "participe part \xC3\xA0 la fin de cette session.",
+    {"confirm_purge_datasets", {"The corpora this computer keeps for the next sessions of their classes are deleted; "
+                                "the corpus of the session it takes part in goes at the end of that session.",
+                                "Les corpus que ce poste conserve pour les sessions suivantes de leurs classes sont "
+                                "supprim\xC3\xA9s ; celui de la session \xC3\xA0 laquelle il participe part \xC3\xA0 "
+                                "la fin de cette session.",
                                 "Die Korpora, die dieser Rechner f\xC3\xBCr die n\xC3\xA4" "chsten Sitzungen ihrer "
-                                "Schemata aufbewahrt, werden gel\xC3\xB6scht; der Korpus der Sitzung, an der er "
+                                "Klassen aufbewahrt, werden gel\xC3\xB6scht; der Korpus der Sitzung, an der er "
                                 "teilnimmt, wird am Ende dieser Sitzung gel\xC3\xB6scht.",
-                                "I corpus che questo computer conserva per le sessioni successive dei loro schemi "
+                                "I corpus che questo computer conserva per le sessioni successive delle loro classi "
                                 "vengono eliminati; quello della sessione a cui partecipa viene eliminato alla fine "
                                 "di questa sessione.",
                                 "Se eliminan los corpus que este equipo conserva para las siguientes sesiones de "
-                                "sus esquemas; el de la sesi\xC3\xB3n en la que participa se elimina al final de "
-                                "esa sesi\xC3\xB3n."}},
+                                "sus clases; el de la sesi\xC3\xB3n en la que participa se elimina al final de esa "
+                                "sesi\xC3\xB3n."}},
+
     {"admin_declined", {"Action cancelled; try again.",
                         "Action annul\xC3\xA9" "e ; r\xC3\xA9" "essayez.",
                         "Aktion abgebrochen; versuchen Sie es erneut.",
@@ -513,20 +517,40 @@
                             "stato del computer mostra cosa \xC3\xA8 cambiato.",
                             "El cambio se envi\xC3\xB3, pero su resultado no volvi\xC3\xB3; el estado del equipo "
                             "muestra lo que cambi\xC3\xB3."}},
+    {"consent_period", {"Confirm the change in the dialog of Albireo-Training.",
+                        "Confirmez le changement dans la bo\xC3\xAEte de dialogue d'Albireo-Training.",
+                        "Best\xC3\xA4tigen Sie die \xC3\x84nderung im Dialog von Albireo-Training.",
+                        "Confermate la modifica nella finestra di dialogo di Albireo-Training.",
+                        "Confirme el cambio en el cuadro de di\xC3\xA1logo de Albireo-Training."}},
+    {"admin_period_open", {"Administration open, {m} min left: each change of an administrator is confirmed in a "
+                           "dialog of Albireo-Training.",
+                           "Administration ouverte, {m} min restantes : chaque changement d'administrateur se "
+                           "confirme dans une bo\xC3\xAEte de dialogue d'Albireo-Training.",
+                           "Verwaltung ge\xC3\xB6" "ffnet, noch {m} Min.: Jede \xC3\x84nderung eines Administrators "
+                           "wird in einem Dialog von Albireo-Training best\xC3\xA4tigt.",
+                           "Amministrazione aperta, {m} min rimanenti: ogni modifica di un amministratore si conferma "
+                           "in una finestra di dialogo di Albireo-Training.",
+                           "Administraci\xC3\xB3n abierta, quedan {m} min: cada cambio de un administrador se "
+                           "confirma en un cuadro de di\xC3\xA1logo de Albireo-Training."}},
+    {"end_administration", {"End the administration",
+                            "Terminer l'administration",
+                            "Verwaltung beenden",
+                            "Termina l'amministrazione",
+                            "Terminar la administraci\xC3\xB3n"}},
     {"consent_pending", {"Windows asks for the consent of an administrator.",
                          "Windows demande l'accord d'un administrateur.",
                          "Windows fragt nach der Zustimmung eines Administrators.",
                          "Windows chiede il consenso di un amministratore.",
                          "Windows pide el consentimiento de un administrador."}},
-    {"confirm_destroy_schema", {"The schema and its sessions end, and its computers return to the default schema.",
-                                "Le sch\xC3\xA9ma et ses sessions prennent fin, et ses postes reviennent au "
-                                "sch\xC3\xA9ma par d\xC3\xA9" "faut.",
-                                "Das Schema und seine Sitzungen werden beendet, und seine Rechner kehren zum "
-                                "Standardschema zur\xC3\xBC" "ck.",
-                                "Lo schema e le sue sessioni terminano e i suoi computer tornano allo schema "
-                                "predefinito.",
-                                "El esquema y sus sesiones terminan, y sus equipos vuelven al esquema "
-                                "predeterminado."}},
+    {"confirm_destroy_schema", {"The class and its sessions end, and its computers return to the default class.",
+                                "La classe et ses sessions prennent fin, et ses postes reviennent \xC3\xA0 la classe "
+                                "par d\xC3\xA9" "faut.",
+                                "Die Klasse und ihre Sitzungen werden beendet, und ihre Rechner kehren zur "
+                                "Standardklasse zur\xC3\xBC" "ck.",
+                                "La classe e le sue sessioni terminano e i suoi computer tornano alla classe "
+                                "predefinita.",
+                                "La clase y sus sesiones terminan, y sus equipos vuelven a la clase predeterminada."}},
+
     {"confirm_exclude", {"The selected computer leaves the session and returns only after being readmitted.",
                          "Le poste s\xC3\xA9lectionn\xC3\xA9 quitte la session et n'y revient qu'apr\xC3\xA8s avoir "
                          "\xC3\xA9t\xC3\xA9 r\xC3\xA9" "admis.",
@@ -535,38 +559,38 @@
                          "Il computer selezionato lascia la sessione e vi rientra solo dopo essere stato riammesso.",
                          "El equipo seleccionado sale de la sesi\xC3\xB3n y solo vuelve tras ser readmitido."}},
     {"confirm_clear_generation", {"The dialogues written for the distillation of this computer are erased.",
-                                  "Les dialogues \xC3\xA9" "crits pour la distillation de cet ordinateur sont "
+                                  "Les dialogues \xC3\xA9" "crits pour la distillation de ce poste sont "
                                   "effac\xC3\xA9s.",
                                   "Die f\xC3\xBCr die Destillation dieses Rechners geschriebenen Dialoge werden "
                                   "gel\xC3\xB6scht.",
                                   "I dialoghi scritti per la distillazione di questo computer vengono cancellati.",
                                   "Se borran los di\xC3\xA1logos escritos para la destilaci\xC3\xB3n de este "
-                                  "ordenador."}},
+                                  "equipo."}},
     {"confirm_leave", {"This computer leaves its session: the results of its computations are sent first, then the "
-                       "files of the session are deleted. The corpus of its documents stays for the next sessions "
-                       "of the schema, 30 days at most without use, until a reset of its master, a change of its "
-                       "policy or its purge from the Documents page.",
-                       "Ce poste quitte sa session : le r\xC3\xA9sultat de ses calculs est d'abord transmis, puis "
-                       "les fichiers de la session sont supprim\xC3\xA9s. Le corpus de ses documents reste pour les "
-                       "sessions suivantes du sch\xC3\xA9ma, 30 jours au plus sans usage, jusqu'\xC3\xA0 une "
+                       "files of the session are deleted. The corpus of its documents stays for the next sessions of "
+                       "the class, 30 days at most without use, until a reset of its master, a change of its policy "
+                       "or its purge from the Documents page.",
+                       "Ce poste quitte sa session : le r\xC3\xA9sultat de ses calculs est d'abord transmis, puis les "
+                       "fichiers de la session sont supprim\xC3\xA9s. Le corpus de ses documents reste pour les "
+                       "sessions suivantes de la classe, 30 jours au plus sans usage, jusqu'\xC3\xA0 une "
                        "r\xC3\xA9initialisation de son ma\xC3\xAEtre, un changement de sa politique ou sa purge "
                        "depuis la page Documents.",
                        "Dieser Rechner verl\xC3\xA4sst seine Sitzung: Zuerst wird das Ergebnis seiner Berechnungen "
                        "\xC3\xBC" "bertragen, dann werden die Dateien der Sitzung gel\xC3\xB6scht. Der Korpus seiner "
-                       "Dokumente bleibt f\xC3\xBCr die n\xC3\xA4" "chsten Sitzungen des Schemas erhalten, "
+                       "Dokumente bleibt f\xC3\xBCr die n\xC3\xA4" "chsten Sitzungen der Klasse erhalten, "
                        "h\xC3\xB6" "chstens 30 Tage ohne Nutzung, bis zu einem Zur\xC3\xBC" "cksetzen durch seinen "
                        "Master, einer \xC3\x84nderung seiner Richtlinie oder seiner L\xC3\xB6schung auf der Seite "
                        "Dokumente.",
                        "Questo computer lascia la sua sessione: prima viene inviato il risultato dei suoi calcoli, "
                        "poi i file della sessione vengono eliminati. Il corpus dei suoi documenti resta per le "
-                       "sessioni successive dello schema, al massimo 30 giorni senza uso, fino a un azzeramento del "
-                       "suo maestro, a una modifica della sua politica o alla sua eliminazione dalla pagina "
-                       "Documenti.",
+                       "sessioni successive della classe, al massimo 30 giorni senza uso, fino a un azzeramento del "
+                       "suo maestro, a una modifica della sua politica o alla sua eliminazione dalla pagina Documenti.",
                        "Este equipo sale de su sesi\xC3\xB3n: primero se env\xC3\xAD" "a el resultado de sus "
                        "c\xC3\xA1lculos y luego se borran los archivos de la sesi\xC3\xB3n. El corpus de sus "
-                       "documentos se conserva para las siguientes sesiones del esquema, 30 d\xC3\xAD" "as como "
+                       "documentos se conserva para las siguientes sesiones de la clase, 30 d\xC3\xAD" "as como "
                        "m\xC3\xA1ximo sin uso, hasta un restablecimiento de su maestro, un cambio de su "
                        "pol\xC3\xADtica o su purga desde la p\xC3\xA1gina Documentos."}},
+
     {"confirm_remove_grant", {"Without the grant of the operator, this master can no longer create sessions on the "
                               "relay.",
                               "Sans l'autorisation de l'op\xC3\xA9rateur, ce ma\xC3\xAEtre ne peut plus "
@@ -585,43 +609,57 @@
                         "Este equipo registra la huella de este maestro y solo se une a sus sesiones."}},
     {"confirm_lead", {"This computer becomes the master of the infrastructure. The identity it generates stays on "
                       "this computer, and every student pins its fingerprint: keep a backup of this computer.",
-                      "Cet ordinateur devient le ma\xC3\xAEtre de l'infrastructure. L'identit\xC3\xA9 qu'il "
-                      "g\xC3\xA9n\xC3\xA8re reste sur cet ordinateur, et chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9pingle "
-                      "son empreinte : conservez une sauvegarde de cet ordinateur.",
+                      "Ce poste devient le ma\xC3\xAEtre de l'infrastructure. L'identit\xC3\xA9 qu'il "
+                      "g\xC3\xA9n\xC3\xA8re reste sur ce poste, et chaque \xC3\xA9l\xC3\xA8ve \xC3\xA9pingle "
+                      "son empreinte : conservez une sauvegarde de ce poste.",
                       "Dieser Rechner wird zum Master der Infrastruktur. Die Identit\xC3\xA4t, die er erzeugt, bleibt "
                       "auf diesem Rechner, und jeder Sch\xC3\xBCler hinterlegt ihren Fingerabdruck: Bewahren Sie eine "
                       "Sicherung dieses Rechners auf.",
                       "Questo computer diventa il maestro dell'infrastruttura. L'identit\xC3\xA0 che genera resta su "
                       "questo computer e ogni allievo ne registra l'impronta: conservate un backup di questo computer.",
-                      "Este ordenador pasa a ser el maestro de la infraestructura. La identidad que genera "
-                      "permanece en este ordenador y cada alumno registra su huella: conserve una copia de "
-                      "seguridad de este ordenador."}},
-    {"schema", {"Schema", "Sch\xC3\xA9ma", "Schema", "Schema", "Esquema"}},
-    {"schema_hint", {"The schema that the pages of the master display and act on; the last entry creates a new one.",
-                     "Le sch\xC3\xA9ma affich\xC3\xA9 par les pages du ma\xC3\xAEtre et auquel s'appliquent leurs "
-                     "actions ; la derni\xC3\xA8re entr\xC3\xA9" "e permet d'en cr\xC3\xA9" "er un nouveau.",
-                     "Das Schema, das die Seiten des Masters anzeigen und auf das sich ihre Aktionen beziehen; mit "
-                     "dem letzten Eintrag erstellen Sie ein neues.",
-                     "Lo schema che le pagine del maestro mostrano e a cui si applicano le loro azioni; l'ultima voce "
-                     "ne crea uno nuovo.",
-                     "El esquema que muestran las p\xC3\xA1ginas del maestro y al que se aplican sus acciones; la "
-                     "\xC3\xBAltima entrada crea uno nuevo."}},
-    {"schema_name", {"Name of a new schema",
-                     "Nom d'un nouveau sch\xC3\xA9ma",
-                     "Name eines neuen Schemas",
-                     "Nome di un nuovo schema",
-                     "Nombre de un esquema nuevo"}},
-    {"schema_name_hint", {"Used when the entry New schema is selected above: the new schema is added beside the "
-                          "default schema of the pool.",
-                          "Utilis\xC3\xA9 lorsque l'entr\xC3\xA9" "e Nouveau sch\xC3\xA9ma est "
-                          "s\xC3\xA9lectionn\xC3\xA9" "e ci-dessus : le nouveau sch\xC3\xA9ma s'ajoute au "
-                          "sch\xC3\xA9ma par d\xC3\xA9" "faut du pool.",
-                          "Wird verwendet, wenn oben der Eintrag Neues Schema ausgew\xC3\xA4hlt ist: Das neue Schema "
-                          "kommt zum Standardschema des Pools hinzu.",
-                          "Usato quando in alto \xC3\xA8 selezionata la voce Nuovo schema: il nuovo schema si "
-                          "aggiunge allo schema predefinito del pool.",
-                          "Se usa cuando arriba est\xC3\xA1 seleccionada la entrada Nuevo esquema: el nuevo esquema "
-                          "se a\xC3\xB1" "ade al esquema predeterminado del grupo."}},
+                      "Este equipo pasa a ser el maestro de la infraestructura. La identidad que genera "
+                      "permanece en este equipo y cada alumno registra su huella: conserve una copia de "
+                      "seguridad de este equipo."}},
+    {"schema", {"Class",
+                "Classe",
+                "Klasse",
+                "Classe",
+                "Clase"}},
+
+    {"schema_hint", {"The class that the pages of the master display and act on: a class gathers the students that "
+                     "follow the same sessions of the master, version after version. The last entry creates a new one.",
+                     "La classe affich\xC3\xA9" "e par les pages du ma\xC3\xAEtre et \xC3\xA0 laquelle s'appliquent "
+                     "leurs actions : une classe r\xC3\xA9unit les \xC3\xA9l\xC3\xA8ves qui suivent les m\xC3\xAAmes "
+                     "sessions du ma\xC3\xAEtre, de version en version. La derni\xC3\xA8re entr\xC3\xA9" "e permet "
+                     "d'en cr\xC3\xA9" "er une nouvelle.",
+                     "Die Klasse, die die Seiten des Masters anzeigen und auf die sich ihre Aktionen beziehen: Eine "
+                     "Klasse vereint die Sch\xC3\xBCler, die dieselben Sitzungen des Masters verfolgen, von Version "
+                     "zu Version. Mit dem letzten Eintrag erstellen Sie eine neue.",
+                     "La classe che le pagine del maestro mostrano e a cui si applicano le loro azioni: una classe "
+                     "riunisce gli allievi che seguono le stesse sessioni del maestro, di versione in versione. "
+                     "L'ultima voce ne crea una nuova.",
+                     "La clase que muestran las p\xC3\xA1ginas del maestro y a la que se aplican sus acciones: una "
+                     "clase re\xC3\xBAne a los alumnos que siguen las mismas sesiones del maestro, de "
+                     "versi\xC3\xB3n en versi\xC3\xB3n. La \xC3\xBAltima entrada crea una nueva."}},
+
+    {"schema_name", {"Name of a new class",
+                     "Nom d'une nouvelle classe",
+                     "Name einer neuen Klasse",
+                     "Nome di una nuova classe",
+                     "Nombre de una clase nueva"}},
+
+    {"schema_name_hint", {"Used when the entry New class is selected above: the new class is added beside the default "
+                          "class of the pool.",
+                          "Utilis\xC3\xA9 lorsque l'entr\xC3\xA9" "e Nouvelle classe est "
+                          "s\xC3\xA9lectionn\xC3\xA9" "e ci-dessus : la nouvelle classe s'ajoute \xC3\xA0 la classe "
+                          "par d\xC3\xA9" "faut du pool.",
+                          "Wird verwendet, wenn oben der Eintrag Neue Klasse ausgew\xC3\xA4hlt ist: Die neue Klasse "
+                          "kommt zur Standardklasse des Pools hinzu.",
+                          "Usato quando in alto \xC3\xA8 selezionata la voce Nuova classe: la nuova classe si "
+                          "aggiunge alla classe predefinita del pool.",
+                          "Se usa cuando arriba est\xC3\xA1 seleccionada la entrada Nueva clase: la nueva clase se "
+                          "a\xC3\xB1" "ade a la clase predeterminada del grupo."}},
+
     {"title", {"Title", "Titre", "Titel", "Titolo", "T\xC3\xADtulo"}},
     {"title_hint", {"The name shown to the students.",
                     "Le nom affich\xC3\xA9 aux \xC3\xA9l\xC3\xA8ves.",
@@ -699,22 +737,22 @@
                     "Korpora der Sch\xC3\xBCler zur\xC3\xBC" "cksetzen",
                     "Reimposta i corpus degli allievi",
                     "Restablecer los corpus de los alumnos"}},
-    {"reset_data_hint", {"The new version asks its students to delete the corpora they keep for this schema and to "
+    {"reset_data_hint", {"The new version asks its students to delete the corpora they keep for this class and to "
                          "read their documents again; the students of an earlier release of the component join the "
-                         "schema no more.",
+                         "class no more.",
                          "La nouvelle version demande \xC3\xA0 ses \xC3\xA9l\xC3\xA8ves de supprimer les corpus "
-                         "qu'ils conservent pour ce sch\xC3\xA9ma et de relire leurs documents ; les "
-                         "\xC3\xA9l\xC3\xA8ves d'une version ant\xC3\xA9rieure du composant ne rejoignent plus ce "
-                         "sch\xC3\xA9ma.",
-                         "Die neue Version bittet ihre Sch\xC3\xBCler, die f\xC3\xBCr dieses Schema aufbewahrten "
+                         "qu'ils conservent pour cette classe et de relire leurs documents ; les \xC3\xA9l\xC3\xA8ves "
+                         "d'une version ant\xC3\xA9rieure du composant ne rejoignent plus cette classe.",
+                         "Die neue Version bittet ihre Sch\xC3\xBCler, die f\xC3\xBCr diese Klasse aufbewahrten "
                          "Korpora zu l\xC3\xB6schen und ihre Dokumente neu zu lesen; Sch\xC3\xBCler mit einer "
-                         "fr\xC3\xBCheren Version der Komponente treten dem Schema nicht mehr bei.",
-                         "La nuova versione chiede ai suoi allievi di eliminare i corpus che conservano per questo "
-                         "schema e di rileggere i loro documenti; gli allievi con una versione precedente del "
-                         "componente non partecipano pi\xC3\xB9 a questo schema.",
+                         "fr\xC3\xBCheren Version der Komponente treten der Klasse nicht mehr bei.",
+                         "La nuova versione chiede ai suoi allievi di eliminare i corpus che conservano per questa "
+                         "classe e di rileggere i loro documenti; gli allievi con una versione precedente del "
+                         "componente non partecipano pi\xC3\xB9 a questa classe.",
                          "La nueva versi\xC3\xB3n pide a sus alumnos que eliminen los corpus que conservan para "
-                         "este esquema y vuelvan a leer sus documentos; los alumnos con una versi\xC3\xB3n anterior "
-                         "del componente ya no se unen a este esquema."}},
+                         "esta clase y vuelvan a leer sus documentos; los alumnos con una versi\xC3\xB3n anterior "
+                         "del componente ya no se unen a esta clase."}},
+
     {"rounds", {"Iterations", "It\xC3\xA9rations", "Iterationen", "Iterazioni", "Iteraciones"}},
     {"rounds_hint", {"The session ends once these iterations are completed.",
                      "La session se termine une fois ces it\xC3\xA9rations effectu\xC3\xA9" "es.",
@@ -777,13 +815,14 @@
                                "Un alumno que se mantiene por debajo de este valor tras tres iteraciones sale de la "
                                "sesi\xC3\xB3n; 0 para ninguna, 90 como m\xC3\xA1ximo."}},
     {"teacher_assigned", {"Teacher", "Enseignant", "Lehrer", "Insegnante", "Profesor"}},
-    {"teacher_assigned_hint", {"For the computer selected in the list above, among the teachers of the schema.",
+    {"teacher_assigned_hint", {"For the computer selected in the list above, among the teachers of the class.",
                                "Pour le poste s\xC3\xA9lectionn\xC3\xA9 dans la liste ci-dessus, parmi les "
-                               "enseignants du sch\xC3\xA9ma.",
-                               "F\xC3\xBCr den oben in der Liste ausgew\xC3\xA4hlten Rechner, unter den Lehrern des "
-                               "Schemas.",
-                               "Per il computer selezionato nell'elenco qui sopra, tra gli insegnanti dello schema.",
-                               "Para el equipo seleccionado en la lista de arriba, entre los profesores del esquema."}},
+                               "enseignants de la classe.",
+                               "F\xC3\xBCr den oben in der Liste ausgew\xC3\xA4hlten Rechner, unter den Lehrern der "
+                               "Klasse.",
+                               "Per il computer selezionato nell'elenco qui sopra, tra gli insegnanti della classe.",
+                               "Para el equipo seleccionado en la lista de arriba, entre los profesores de la clase."}},
+
     {"teacher_pick", {"Add a teacher",
                       "Ajouter un enseignant",
                       "Lehrer hinzuf\xC3\xBCgen",
@@ -1127,11 +1166,11 @@
                          "Impara dai propri documenti",
                          "Aprender de sus documentos"}},
     {"local_documents_hint", {"When off, this computer learns only from the data provided by a master.",
-                              "Si cette option est d\xC3\xA9sactiv\xC3\xA9" "e, cet ordinateur n'apprend qu'\xC3\xA0 "
+                              "Si cette option est d\xC3\xA9sactiv\xC3\xA9" "e, ce poste n'apprend qu'\xC3\xA0 "
                               "partir des donn\xC3\xA9" "es fournies par un ma\xC3\xAEtre.",
                               "Wenn deaktiviert, lernt dieser Rechner nur mit den Daten, die ein Master bereitstellt.",
                               "Se disattivato, questo computer apprende solo dai dati forniti da un maestro.",
-                              "Si est\xC3\xA1 desactivado, este ordenador solo aprende de los datos que aporta un "
+                              "Si est\xC3\xA1 desactivado, este equipo solo aprende de los datos que aporta un "
                               "maestro."}},
     {"protection", {"Protection of its documents",
                     "Protection de ses documents",
@@ -1512,6 +1551,24 @@
                                   "Secondi senza motivi di pausa prima che il calcolo riprenda (da 0 a 3600).",
                                   "Segundos sin motivo de pausa antes de que el c\xC3\xA1lculo se reanude (de 0 a "
                                   "3600)."}},
+    {"inventory_minutes", {"Search for new documents every",
+                           "Recherche de nouveaux documents toutes les",
+                           "Suche nach neuen Dokumenten alle",
+                           "Ricerca di nuovi documenti ogni",
+                           "B\xC3\xBAsqueda de nuevos documentos cada"}},
+    {"inventory_minutes_hint", {"Minutes between two searches of the documents while the computer computes; a change "
+                                "of the folders or of the policy starts one at once (from 5 to 1440).",
+                                "Minutes entre deux recherches des documents pendant le calcul ; un changement des "
+                                "dossiers ou de la politique en d\xC3\xA9" "clenche une aussit\xC3\xB4t (de 5 "
+                                "\xC3\xA0 1440).",
+                                "Minuten zwischen zwei Suchen nach Dokumenten w\xC3\xA4hrend der Berechnung; eine "
+                                "\xC3\x84nderung der Ordner oder der Richtlinie l\xC3\xB6st sofort eine aus (von 5 "
+                                "bis 1440).",
+                                "Minuti tra due ricerche dei documenti durante il calcolo; una modifica delle "
+                                "cartelle o della politica ne avvia subito una (da 5 a 1440).",
+                                "Minutos entre dos b\xC3\xBAsquedas de documentos durante el c\xC3\xA1lculo; un "
+                                "cambio de las carpetas o de la pol\xC3\xADtica inicia una de inmediato (de 5 a "
+                                "1440)."}},
     {"keep_worker_seconds", {"Worker kept during a pause",
                              "Processus conserv\xC3\xA9 pendant une pause",
                              "Prozess w\xC3\xA4hrend einer Pause beibehalten",
@@ -1532,10 +1589,10 @@
                    "Indirizzo del rel\xC3\xA8",
                    "Direcci\xC3\xB3n del rel\xC3\xA9"}},
     {"relay_url_hint", {"HTTPS address of the relay used by the sessions of this computer.",
-                        "Adresse HTTPS du relais utilis\xC3\xA9 par les sessions de cet ordinateur.",
+                        "Adresse HTTPS du relais utilis\xC3\xA9 par les sessions de ce poste.",
                         "HTTPS-Adresse des Relays, das die Sitzungen dieses Rechners verwenden.",
                         "Indirizzo HTTPS del rel\xC3\xA8 usato dalle sessioni di questo computer.",
-                        "Direcci\xC3\xB3n HTTPS del rel\xC3\xA9 que usan las sesiones de este ordenador."}},
+                        "Direcci\xC3\xB3n HTTPS del rel\xC3\xA9 que usan las sesiones de este equipo."}},
     {"grant", {"Operator grant",
                "Autorisation de l'op\xC3\xA9rateur",
                "Berechtigung des Betreibers",
@@ -1564,14 +1621,14 @@
                                  "Le 64 cifre esadecimali comunicate dall'amministratore del maestro.",
                                  "Los 64 d\xC3\xADgitos hexadecimales que facilita el administrador del maestro."}},
     {"wait_idle", {"Wait until the computer is idle",
-                   "Attendre l'inactivit\xC3\xA9 de l'ordinateur",
+                   "Attendre l'inactivit\xC3\xA9 du poste",
                    "Auf den Leerlauf des Rechners warten",
                    "Attendere l'inattivit\xC3\xA0 del computer",
-                   "Esperar a que el ordenador est\xC3\xA9 inactivo"}},
+                   "Esperar a que el equipo est\xC3\xA9 inactivo"}},
     {"wait_idle_hint", {"When off, the computation runs while the computer is in use; the other rules still pause it, "
                         "including full screen and a graphics card used by other programs during the last minute.",
                         "Si cette option est d\xC3\xA9sactiv\xC3\xA9" "e, le calcul s'ex\xC3\xA9" "cute pendant "
-                        "l'utilisation de l'ordinateur ; les autres r\xC3\xA8gles continuent de le mettre en pause, "
+                        "l'utilisation du poste ; les autres r\xC3\xA8gles continuent de le mettre en pause, "
                         "notamment le plein \xC3\xA9" "cran et une carte graphique utilis\xC3\xA9" "e par d'autres "
                         "programmes au cours de la derni\xC3\xA8re minute.",
                         "Wenn deaktiviert, l\xC3\xA4uft die Berechnung w\xC3\xA4hrend der Nutzung des Rechners; die "
@@ -1580,7 +1637,7 @@
                         "Se disattivato, il calcolo viene eseguito mentre il computer \xC3\xA8 in uso; le altre "
                         "regole continuano a metterlo in pausa, tra cui lo schermo intero e una scheda grafica usata "
                         "da altri programmi nell'ultimo minuto.",
-                        "Si est\xC3\xA1 desactivado, el c\xC3\xA1lculo se ejecuta mientras se usa el ordenador; las "
+                        "Si est\xC3\xA1 desactivado, el c\xC3\xA1lculo se ejecuta mientras se usa el equipo; las "
                         "dem\xC3\xA1s reglas siguen paus\xC3\xA1ndolo, entre ellas la pantalla completa y una "
                         "tarjeta gr\xC3\xA1" "fica usada por otros programas durante el \xC3\xBAltimo minuto."}},
     {"hero_no_service", {"The service is not responding",
@@ -1600,15 +1657,15 @@
                                 "El servicio de Albireo-Training se est\xC3\xA1 iniciando o est\xC3\xA1 detenido: "
                                 "puede iniciarlo desde el men\xC3\xBA de su icono."}},
     {"hero_disabled_detail", {"Albireo-Training computes nothing on this computer until it is enabled.",
-                              "Albireo-Training ne calcule rien sur cet ordinateur tant qu'il n'est pas activ\xC3\xA9.",
+                              "Albireo-Training ne calcule rien sur ce poste tant qu'il n'est pas activ\xC3\xA9.",
                               "Albireo-Training berechnet auf diesem Rechner nichts, bis es aktiviert wird.",
                               "Albireo-Training non calcola nulla su questo computer finch\xC3\xA9 non viene attivato.",
-                              "Albireo-Training no calcula nada en este ordenador hasta que se active."}},
+                              "Albireo-Training no calcula nada en este equipo hasta que se active."}},
     {"hero_computing_detail", {"Training in progress on this computer, limited to {c} % of the processor.",
-                               "Apprentissage en cours sur cet ordinateur, limit\xC3\xA9 \xC3\xA0 {c} % du processeur.",
+                               "Apprentissage en cours sur ce poste, limit\xC3\xA9 \xC3\xA0 {c} % du processeur.",
                                "Training auf diesem Rechner l\xC3\xA4uft, begrenzt auf {c} % des Prozessors.",
                                "Addestramento in corso su questo computer, limitato al {c} % del processore.",
-                               "Entrenamiento en curso en este ordenador, limitado al {c} % del procesador."}},
+                               "Entrenamiento en curso en este equipo, limitado al {c} % del procesador."}},
     {"hero_paused_detail", {"The computation resumes once these conditions clear.",
                             "Le calcul reprend une fois ces conditions lev\xC3\xA9" "es.",
                             "Die Berechnung wird fortgesetzt, sobald diese Bedingungen entfallen.",
@@ -1620,6 +1677,161 @@
                         "Il calcolo pu\xC3\xB2 riprendere tra {m} min.",
                         "El c\xC3\xA1lculo puede reanudarse en {m} min."}},
     {"hero_waiting", {"Waiting", "En attente", "Wartet", "In attesa", "En espera"}},
+    {"hero_waiting_students", {"Waiting for its students",
+                               "En attente de ses \xC3\xA9l\xC3\xA8ves",
+                               "Wartet auf seine Sch\xC3\xBCler",
+                               "In attesa dei suoi allievi",
+                               "Esperando a sus alumnos"}},
+    {"hero_waiting_students_detail", {"The session {t} has no member yet: the computers of the infrastructure join it "
+                                      "on their own, those waiting once accepted in Training \xE2\x80\xBA Students.",
+                                      "La session {t} n'a encore aucun membre : les postes de l'infrastructure la "
+                                      "rejoignent seuls, ceux en attente une fois accept\xC3\xA9s dans Apprentissage "
+                                      "\xE2\x80\xBA \xC3\x89l\xC3\xA8ves.",
+                                      "Die Sitzung {t} hat noch kein Mitglied: Die Rechner der Infrastruktur treten "
+                                      "ihr von selbst bei, die wartenden nach ihrer Annahme unter Training "
+                                      "\xE2\x80\xBA Sch\xC3\xBCler.",
+                                      "La sessione {t} non ha ancora membri: i computer dell'infrastruttura vi "
+                                      "partecipano da soli, quelli in attesa una volta accettati in Addestramento "
+                                      "\xE2\x80\xBA Allievi.",
+                                      "La sesi\xC3\xB3n {t} a\xC3\xBAn no tiene miembros: los equipos de la "
+                                      "infraestructura se unen solos, los que esperan una vez aceptados en "
+                                      "Entrenamiento \xE2\x80\xBA Alumnos."}},
+    {"hero_ready", {"Ready",
+                    "Pr\xC3\xAAt",
+                    "Bereit",
+                    "Pronto",
+                    "Listo"}},
+    {"hero_ready_detail_own", {"The rules of the activity let this computer compute, and no session asks for it yet: "
+                               "it joins the sessions of its master on its own as they open.",
+                               "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et aucune session ne le "
+                               "demande encore : ce poste rejoint seul les sessions de son ma\xC3\xAEtre d\xC3\xA8s "
+                               "leur ouverture.",
+                               "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und noch keine Sitzung "
+                               "verlangt sie: Dieser Rechner tritt den Sitzungen seines Masters von selbst bei, "
+                               "sobald sie \xC3\xB6" "ffnen.",
+                               "Le regole dell'attivit\xC3\xA0 consentono il calcolo e nessuna sessione lo richiede "
+                               "ancora: questo computer partecipa da solo alle sessioni del suo maestro appena si "
+                               "aprono.",
+                               "Las reglas de la actividad permiten el c\xC3\xA1lculo y ninguna sesi\xC3\xB3n lo "
+                               "pide todav\xC3\xAD" "a: este equipo se une solo a las sesiones de su maestro en "
+                               "cuanto se abren."}},
+    {"hero_ready_detail_follow", {"The rules of the activity let this computer compute, and it follows no master yet: "
+                                  "enter the fingerprint of a master in Settings \xE2\x80\xBA Connection, card "
+                                  "Infrastructure, then choose Follow this master.",
+                                  "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et ce poste ne suit "
+                                  "encore aucun ma\xC3\xAEtre : saisissez l'empreinte d'un ma\xC3\xAEtre dans "
+                                  "Param\xC3\xA8tres \xE2\x80\xBA Connexion, carte Infrastructure, puis choisissez "
+                                  "Suivre ce ma\xC3\xAEtre.",
+                                  "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und dieser Rechner folgt "
+                                  "noch keinem Master: Geben Sie den Fingerabdruck eines Masters unter Einstellungen "
+                                  "\xE2\x80\xBA Verbindung, Karte Infrastruktur, ein und w\xC3\xA4hlen Sie dann "
+                                  "Diesem Master folgen.",
+                                  "Le regole dell'attivit\xC3\xA0 consentono il calcolo e questo computer non segue "
+                                  "ancora alcun maestro: inserite l'impronta di un maestro in Impostazioni "
+                                  "\xE2\x80\xBA Connessione, scheda Infrastruttura, poi scegliete Segui questo "
+                                  "maestro.",
+                                  "Las reglas de la actividad permiten el c\xC3\xA1lculo y este equipo no sigue "
+                                  "todav\xC3\xAD" "a a ning\xC3\xBAn maestro: introduzca la huella de un maestro en "
+                                  "Configuraci\xC3\xB3n \xE2\x80\xBA Conexi\xC3\xB3n, tarjeta Infraestructura, y "
+                                  "luego elija Seguir a este maestro."}},
+
+
+    {"hero_ready_detail_master", {"The rules of the activity let this computer compute, and its infrastructure has no "
+                                  "session yet: create one in Training \xE2\x80\xBA Session.",
+                                  "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et l'infrastructure "
+                                  "de ce poste n'a encore aucune session : cr\xC3\xA9" "ez-en une dans Apprentissage "
+                                  "\xE2\x80\xBA Session.",
+                                  "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und die Infrastruktur "
+                                  "dieses Rechners hat noch keine Sitzung: Erstellen Sie eine unter Training "
+                                  "\xE2\x80\xBA Sitzung.",
+                                  "Le regole dell'attivit\xC3\xA0 consentono il calcolo e l'infrastruttura di questo "
+                                  "computer non ha ancora sessioni: createne una in Addestramento \xE2\x80\xBA "
+                                  "Sessione.",
+                                  "Las reglas de la actividad permiten el c\xC3\xA1lculo y la infraestructura de este "
+                                  "equipo no tiene todav\xC3\xAD" "a ninguna sesi\xC3\xB3n: cree una en "
+                                  "Entrenamiento \xE2\x80\xBA Sesi\xC3\xB3n."}},
+    {"hero_ready_detail_paused", {"The rules of the activity let this computer compute, and a session of its "
+                                  "infrastructure is paused: resume it in Training \xE2\x80\xBA Session.",
+                                  "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et une session de "
+                                  "l'infrastructure de ce poste est en pause : reprenez-la dans Apprentissage "
+                                  "\xE2\x80\xBA Session.",
+                                  "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und eine Sitzung der "
+                                  "Infrastruktur dieses Rechners ist pausiert: Setzen Sie sie unter Training "
+                                  "\xE2\x80\xBA Sitzung fort.",
+                                  "Le regole dell'attivit\xC3\xA0 consentono il calcolo e una sessione "
+                                  "dell'infrastruttura di questo computer \xC3\xA8 in pausa: riprendetela in "
+                                  "Addestramento \xE2\x80\xBA Sessione.",
+                                  "Las reglas de la actividad permiten el c\xC3\xA1lculo y una sesi\xC3\xB3n de la "
+                                  "infraestructura de este equipo est\xC3\xA1 en pausa: rean\xC3\xBA" "dela en "
+                                  "Entrenamiento \xE2\x80\xBA Sesi\xC3\xB3n."}},
+    {"hero_ready_detail_none", {"The rules of the activity let this computer compute, and no session of its "
+                                "infrastructure runs: create one, or a new version of a class, in Training "
+                                "\xE2\x80\xBA Session.",
+                                "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et aucune session de "
+                                "l'infrastructure de ce poste n'est en cours : cr\xC3\xA9" "ez-en une, ou une "
+                                "nouvelle version d'une classe, dans Apprentissage \xE2\x80\xBA Session.",
+                                "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und keine Sitzung der "
+                                "Infrastruktur dieses Rechners l\xC3\xA4uft: Erstellen Sie eine oder eine neue "
+                                "Version einer Klasse unter Training \xE2\x80\xBA Sitzung.",
+                                "Le regole dell'attivit\xC3\xA0 consentono il calcolo e nessuna sessione "
+                                "dell'infrastruttura di questo computer \xC3\xA8 in corso: createne una, o una nuova "
+                                "versione di una classe, in Addestramento \xE2\x80\xBA Sessione.",
+                                "Las reglas de la actividad permiten el c\xC3\xA1lculo y ninguna sesi\xC3\xB3n de la "
+                                "infraestructura de este equipo est\xC3\xA1 en curso: cree una, o una nueva "
+                                "versi\xC3\xB3n de una clase, en Entrenamiento \xE2\x80\xBA Sesi\xC3\xB3n."}},
+    {"hero_ready_detail_creating", {"The rules of the activity let this computer compute, and a session of its "
+                                    "infrastructure is being created on the relay.",
+                                    "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et une session de "
+                                    "l'infrastructure de ce poste est en cours de cr\xC3\xA9" "ation sur le relais.",
+                                    "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und eine Sitzung der "
+                                    "Infrastruktur dieses Rechners wird auf dem Relay erstellt.",
+                                    "Le regole dell'attivit\xC3\xA0 consentono il calcolo e una sessione "
+                                    "dell'infrastruttura di questo computer \xC3\xA8 in corso di creazione sul "
+                                    "rel\xC3\xA8.",
+                                    "Las reglas de la actividad permiten el c\xC3\xA1lculo y una sesi\xC3\xB3n de la "
+                                    "infraestructura de este equipo se est\xC3\xA1 creando en el rel\xC3\xA9."}},
+    {"hero_ready_detail_refused", {"The rules of the activity let this computer compute, and the relay did not create "
+                                   "a session of its infrastructure: its card in Training \xE2\x80\xBA Session says "
+                                   "why.",
+                                   "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et le relais n'a pas "
+                                   "cr\xC3\xA9\xC3\xA9 une session de l'infrastructure de ce poste : sa carte, dans "
+                                   "Apprentissage \xE2\x80\xBA Session, en donne la raison.",
+                                   "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und das Relay hat eine "
+                                   "Sitzung der Infrastruktur dieses Rechners nicht erstellt: Die Karte der Sitzung "
+                                   "unter Training \xE2\x80\xBA Sitzung nennt den Grund.",
+                                   "Le regole dell'attivit\xC3\xA0 consentono il calcolo e il rel\xC3\xA8 non ha "
+                                   "creato una sessione dell'infrastruttura di questo computer: la sua scheda in "
+                                   "Addestramento \xE2\x80\xBA Sessione ne indica il motivo.",
+                                   "Las reglas de la actividad permiten el c\xC3\xA1lculo y el rel\xC3\xA9 no ha "
+                                   "creado una sesi\xC3\xB3n de la infraestructura de este equipo: su tarjeta en "
+                                   "Entrenamiento \xE2\x80\xBA Sesi\xC3\xB3n indica el motivo."}},
+    {"hero_starting", {"Starting",
+                       "D\xC3\xA9marrage",
+                       "Wird gestartet",
+                       "Avvio in corso",
+                       "Iniciando"}},
+    {"hero_ready_detail_starting", {"The service is starting the roles of this computer; the rules of the activity let "
+                                    "it compute.",
+                                    "Le service d\xC3\xA9marre les r\xC3\xB4les de ce poste ; les r\xC3\xA8gles de "
+                                    "l'activit\xC3\xA9 autorisent le calcul.",
+                                    "Der Dienst startet die Rollen dieses Rechners; die Regeln der Aktivit\xC3\xA4t "
+                                    "erlauben die Berechnung.",
+                                    "Il servizio sta avviando i ruoli di questo computer; le regole "
+                                    "dell'attivit\xC3\xA0 consentono il calcolo.",
+                                    "El servicio est\xC3\xA1 iniciando los roles de este equipo; las reglas de la "
+                                    "actividad permiten el c\xC3\xA1lculo."}},
+
+    {"hero_ready_detail_ask", {"The rules of the activity let this computer compute, and no session asks for it yet: "
+                               "join one from Training \xE2\x80\xBA This computer.",
+                               "Les r\xC3\xA8gles de l'activit\xC3\xA9 autorisent le calcul, et aucune session ne le "
+                               "demande encore : rejoignez-en une depuis Apprentissage \xE2\x80\xBA Ce poste.",
+                               "Die Regeln der Aktivit\xC3\xA4t erlauben die Berechnung, und noch keine Sitzung "
+                               "verlangt sie: Treten Sie einer unter Training \xE2\x80\xBA Dieser Rechner bei.",
+                               "Le regole dell'attivit\xC3\xA0 consentono il calcolo e nessuna sessione lo richiede "
+                               "ancora: partecipate a una da Addestramento \xE2\x80\xBA Questo computer.",
+                               "Las reglas de la actividad permiten el c\xC3\xA1lculo y ninguna sesi\xC3\xB3n lo "
+                               "pide todav\xC3\xAD" "a: \xC3\xBAnase a una desde Entrenamiento \xE2\x80\xBA Este "
+                               "equipo."}},
     {"hero_waiting_detail", {"All conditions are met: the computation starts as soon as a session needs it, after the "
                              "waiting time set in the rules of the activity.",
                              "Toutes les conditions sont r\xC3\xA9unies : le calcul d\xC3\xA9marre d\xC3\xA8s qu'une "
@@ -1755,6 +1967,17 @@
                    "Die Rollen starten, sobald die Komponente aktiviert ist.",
                    "I ruoli si avviano una volta attivato il componente.",
                    "Los roles se inician una vez activado el componente."}},
+    {"roles_starting_note", {"The roles of this computer are starting.",
+                             "Les r\xC3\xB4les de ce poste d\xC3\xA9marrent.",
+                             "Die Rollen dieses Rechners starten.",
+                             "I ruoli di questo computer si stanno avviando.",
+                             "Los roles de este equipo se est\xC3\xA1n iniciando."}},
+    {"roles_stopped_note", {"The roles of this computer do not start: the overview says why.",
+                            "Les r\xC3\xB4les de ce poste ne d\xC3\xA9marrent pas : la vue d'ensemble en donne la "
+                            "raison.",
+                            "Die Rollen dieses Rechners starten nicht: Die \xC3\x9C" "bersicht nennt den Grund.",
+                            "I ruoli di questo computer non si avviano: la panoramica ne indica il motivo.",
+                            "Los roles de este equipo no se inician: el resumen indica el motivo."}},
     {"participation_auto", {"Joins the sessions of its master automatically",
                             "Rejoint automatiquement les sessions de son ma\xC3\xAEtre",
                             "Tritt den Sitzungen seines Masters automatisch bei",
@@ -1807,7 +2030,12 @@
                             "Nombre mostrado al maestro"}},
     {"fact_participation", {"Participation", "Participation", "Teilnahme", "Partecipazione", "Participaci\xC3\xB3n"}},
     {"fact_session", {"Session", "Session", "Sitzung", "Sessione", "Sesi\xC3\xB3n"}},
-    {"fact_schema", {"Schema", "Sch\xC3\xA9ma", "Schema", "Schema", "Esquema"}},
+    {"fact_schema", {"Class",
+                     "Classe",
+                     "Klasse",
+                     "Classe",
+                     "Clase"}},
+
     {"fact_objective", {"Objective", "Objectif", "Ziel", "Obiettivo", "Objetivo"}},
     {"fact_architecture", {"Architecture", "Architecture", "Architektur", "Architettura", "Arquitectura"}},
     {"fact_model", {"Model", "Mod\xC3\xA8le", "Modell", "Modello", "Modelo"}},
@@ -1864,6 +2092,32 @@
     {"fact_end", {"End", "Fin", "Ende", "Fine", "Fin"}},
     {"fact_folder", {"Folder", "Dossier", "Ordner", "Cartella", "Carpeta"}},
     {"fact_budget", {"Budget", "Budget", "Budget", "Budget", "Presupuesto"}},
+    {"fact_storage", {"Storage", "Stockage", "Speicher", "Spazio", "Almacenamiento"}},
+    {"storage_words_ok", {"{u} held",
+                          "{u} occup\xC3\xA9" "s",
+                          "{u} belegt",
+                          "{u} occupati",
+                          "{u} ocupados"}},
+    {"storage_words_low", {"{u} held, nearly full",
+                           "{u} occup\xC3\xA9" "s, presque plein",
+                           "{u} belegt, fast voll",
+                           "{u} occupati, quasi pieno",
+                           "{u} ocupados, casi lleno"}},
+    {"storage_words_full", {"{u} held, full",
+                            "{u} occup\xC3\xA9" "s, plein",
+                            "{u} belegt, voll",
+                            "{u} occupati, pieno",
+                            "{u} ocupados, lleno"}},
+    {"pool_storage_low", {"storage nearly full",
+                          "stockage presque plein",
+                          "Speicher fast voll",
+                          "spazio quasi esaurito",
+                          "almacenamiento casi lleno"}},
+    {"pool_storage_full", {"storage full",
+                           "stockage plein",
+                           "Speicher voll",
+                           "spazio esaurito",
+                           "almacenamiento lleno"}},
     {"fact_engine", {"Engine of the computation",
                      "Moteur de calcul",
                      "Rechen-Engine",
@@ -2022,8 +2276,8 @@
     {"about_text", {"While idle, this computer trains small language models with the other computers of a session. "
                     "Its documents never leave it: only the updates of the model are transmitted, sealed for the "
                     "master of the session, through the relay of the website.",
-                    "Pendant ses p\xC3\xA9riodes d'inactivit\xC3\xA9, cet ordinateur entra\xC3\xAEne de petits "
-                    "mod\xC3\xA8les de langue avec les autres ordinateurs d'une session. Ses documents ne le quittent "
+                    "Pendant ses p\xC3\xA9riodes d'inactivit\xC3\xA9, ce poste entra\xC3\xAEne de petits "
+                    "mod\xC3\xA8les de langue avec les autres postes d'une session. Ses documents ne le quittent "
                     "jamais : seules les mises \xC3\xA0 jour du mod\xC3\xA8le sont transmises, scell\xC3\xA9" "es "
                     "pour le ma\xC3\xAEtre de la session, par le relais du site.",
                     "Im Leerlauf trainiert dieser Rechner kleine Sprachmodelle mit den anderen Rechnern einer "
@@ -2034,8 +2288,8 @@
                     "computer di una sessione. I suoi documenti non lo lasciano mai: vengono trasmessi solo gli "
                     "aggiornamenti del modello, sigillati per il maestro della sessione, tramite il rel\xC3\xA8 del "
                     "sito.",
-                    "Mientras est\xC3\xA1 inactivo, este ordenador entrena peque\xC3\xB1os modelos de lenguaje con "
-                    "los dem\xC3\xA1s ordenadores de una sesi\xC3\xB3n. Sus documentos nunca salen de \xC3\xA9l: "
+                    "Mientras est\xC3\xA1 inactivo, este equipo entrena peque\xC3\xB1os modelos de lenguaje con "
+                    "los dem\xC3\xA1s equipos de una sesi\xC3\xB3n. Sus documentos nunca salen de \xC3\xA9l: "
                     "solo se transmiten las actualizaciones del modelo, selladas para el maestro de la "
                     "sesi\xC3\xB3n, a trav\xC3\xA9s del rel\xC3\xA9 del sitio."}},
     {"no_session_yet", {"No session yet. Create one from Training \xE2\x80\xBA Session, or join one from Training "
@@ -2048,13 +2302,13 @@
                         "una da Addestramento \xE2\x80\xBA Questo computer.",
                         "A\xC3\xBAn no hay ninguna sesi\xC3\xB3n. Cree una desde Entrenamiento \xE2\x80\xBA "
                         "Sesi\xC3\xB3n o \xC3\xBAnase a una desde Entrenamiento \xE2\x80\xBA Este equipo."}},
-    {"no_master_session", {"No session for this schema: create one in the New session card.",
-                           "Aucune session pour ce sch\xC3\xA9ma : cr\xC3\xA9" "ez-en une dans la carte Nouvelle "
-                           "session.",
-                           "Keine Sitzung f\xC3\xBCr dieses Schema: Erstellen Sie eine auf der Karte Neue Sitzung.",
-                           "Nessuna sessione per questo schema: createne una nella scheda Nuova sessione.",
-                           "No hay ninguna sesi\xC3\xB3n para este esquema: cree una en la tarjeta Nueva "
+    {"no_master_session", {"No session for this class: create one in the New session card.",
+                           "Aucune session pour cette classe : cr\xC3\xA9" "ez-en une dans la carte Nouvelle session.",
+                           "Keine Sitzung f\xC3\xBCr diese Klasse: Erstellen Sie eine auf der Karte Neue Sitzung.",
+                           "Nessuna sessione per questa classe: createne una nella scheda Nuova sessione.",
+                           "No hay ninguna sesi\xC3\xB3n para esta clase: cree una en la tarjeta Nueva "
                            "sesi\xC3\xB3n."}},
+
     {"session_refused_note", {"The relay refused this session: purge it, then create another once the cause is "
                               "resolved.",
                               "Le relais a refus\xC3\xA9 cette session : purgez-la, puis cr\xC3\xA9" "ez-en une autre "
@@ -2258,16 +2512,33 @@
                          "essere salvate da questa finestra.",
                          "El servicio no pudo leer su cuenta de Windows; sus carpetas no se pueden guardar desde "
                          "esta ventana."}},
-    {"frozen", {"Until it ends, the subscription keeps the policy in force when the session was joined: leave the "
-                "session to change it.",
-                "Jusqu'\xC3\xA0 son terme, l'abonnement conserve la politique en vigueur lors de l'adh\xC3\xA9sion : "
-                "quittez la session pour la modifier.",
-                "Bis zu seinem Ende beh\xC3\xA4lt das Abonnement die beim Beitritt geltende Richtlinie: Verlassen Sie "
-                "die Sitzung, um sie zu \xC3\xA4ndern.",
-                "Fino al termine, l'iscrizione mantiene la politica in vigore al momento dell'adesione: lasciate la "
-                "sessione per modificarla.",
-                "Hasta su fin, la suscripci\xC3\xB3n conserva la pol\xC3\xADtica vigente en el momento de la "
-                "adhesi\xC3\xB3n: salga de la sesi\xC3\xB3n para cambiarla."}},
+    {"policy_leaves", {"The session under way refuses this policy: this computer leaves it once the policy is saved.",
+                       "La session en cours refuse cette politique : ce poste la quitte une fois la politique "
+                       "enregistr\xC3\xA9" "e.",
+                       "Die laufende Sitzung lehnt diese Richtlinie ab: Dieser Rechner verl\xC3\xA4sst sie, sobald "
+                       "die Richtlinie gespeichert ist.",
+                       "La sessione in corso rifiuta questa politica: questo computer la lascia una volta salvata la "
+                       "politica.",
+                       "La sesi\xC3\xB3n en curso rechaza esta pol\xC3\xADtica: este equipo la abandona una vez "
+                       "guardada la pol\xC3\xADtica."}},
+    {"policy_leave_save", {"Save and leave the session",
+                           "Enregistrer et quitter la session",
+                           "Speichern und Sitzung verlassen",
+                           "Salva e lascia la sessione",
+                           "Guardar y abandonar la sesi\xC3\xB3n"}},
+    {"policy_live", {"The policy holds at once for the subscription: the documents it no longer gives leave the "
+                     "corpus, and a policy the session refuses makes this computer leave it.",
+                     "La politique s'applique aussit\xC3\xB4t \xC3\xA0 l'abonnement : les documents qu'elle ne donne "
+                     "plus quittent le corpus, et une politique que la session refuse fait quitter la session "
+                     "\xC3\xA0 ce poste.",
+                     "Die Richtlinie gilt sofort f\xC3\xBCr das Abonnement: Die Dokumente, die sie nicht mehr "
+                     "freigibt, verlassen den Korpus, und eine Richtlinie, die die Sitzung ablehnt, l\xC3\xA4sst "
+                     "diesen Rechner die Sitzung verlassen.",
+                     "La politica vale subito per l'abbonamento: i documenti che non concede pi\xC3\xB9 lasciano il "
+                     "corpus, e una politica che la sessione rifiuta fa lasciare la sessione a questo computer.",
+                     "La pol\xC3\xADtica se aplica de inmediato a la suscripci\xC3\xB3n: los documentos que ya no "
+                     "cede salen del corpus, y una pol\xC3\xADtica que la sesi\xC3\xB3n rechaza hace que este "
+                     "equipo la abandone."}},
     {"workspace_note", {"The component writes nothing beyond its budget, and always leaves the reserve of the disk "
                         "free.",
                         "Le composant n'\xC3\xA9" "crit rien au-del\xC3\xA0 de son budget, et laisse toujours libre "
@@ -2340,7 +2611,12 @@
     {"column_computer", {"Computer", "Poste", "Rechner", "Computer", "Equipo"}},
     {"column_identity", {"Identity", "Identit\xC3\xA9", "Identit\xC3\xA4t", "Identit\xC3\xA0", "Identidad"}},
     {"column_state", {"Status", "\xC3\x89tat", "Status", "Stato", "Estado"}},
-    {"column_schema", {"Schema", "Sch\xC3\xA9ma", "Schema", "Schema", "Esquema"}},
+    {"column_schema", {"Class",
+                       "Classe",
+                       "Klasse",
+                       "Classe",
+                       "Clase"}},
+
     {"column_teacher", {"Teacher", "Enseignant", "Lehrer", "Insegnante", "Profesor"}},
     {"column_contribution", {"Contribution", "Contribution", "Beitrag", "Contributo", "Contribuci\xC3\xB3n"}},
     {"column_memory", {"Memory", "M\xC3\xA9moire", "Arbeitsspeicher", "Memoria", "Memoria"}},
@@ -2469,13 +2745,13 @@
     {"refusal_grant_not_yet", {"The grant of the operator is not valid yet: check the date and the time of this "
                                "computer.",
                                "L'autorisation de l'op\xC3\xA9rateur n'est pas encore valide : v\xC3\xA9rifiez la date "
-                               "et l'heure de cet ordinateur.",
+                               "et l'heure de ce poste.",
                                "Die Berechtigung des Betreibers ist noch nicht g\xC3\xBCltig: Pr\xC3\xBC" "fen Sie "
                                "Datum und Uhrzeit dieses Rechners.",
                                "L'autorizzazione dell'operatore non \xC3\xA8 ancora valida: verificate la data e l'ora "
                                "di questo computer.",
                                "La autorizaci\xC3\xB3n del operador a\xC3\xBAn no es v\xC3\xA1lida: compruebe la "
-                               "fecha y la hora de este ordenador."}},
+                               "fecha y la hora de este equipo."}},
     {"refusal_grant_relay", {"The grant entered is for another relay than the one of Settings, Connection.",
                              "L'autorisation saisie concerne un autre relais que celui de Param\xC3\xA8tres, "
                              "Connexion.",
@@ -2540,7 +2816,7 @@
                                  "sobald der Master sie erstellt hat.",
                                  "Il maestro non ha ancora aperto alcuna sessione: questo computer la "
                                  "raggiunger\xC3\xA0 una volta che il maestro l'avr\xC3\xA0 creata.",
-                                 "El maestro a\xC3\xBAn no ha abierto ninguna sesi\xC3\xB3n: este ordenador se "
+                                 "El maestro a\xC3\xBAn no ha abierto ninguna sesi\xC3\xB3n: este equipo se "
                                  "unir\xC3\xA1 a ella cuando el maestro la cree."}},
     {"refusal_not_master", {"This computer leads no infrastructure: choose Lead this infrastructure in Settings, "
                             "Connection.",
@@ -2550,19 +2826,19 @@
                             "Infrastruktur leiten\xE2\x80\x9C unter Einstellungen, Verbindung.",
                             "Questo computer non dirige alcuna infrastruttura: scegliete \xC2\xAB" "Dirigi questa "
                             "infrastruttura\xC2\xBB in Impostazioni, Connessione.",
-                            "Este ordenador no dirige ninguna infraestructura: elija \xC2\xAB" "Dirigir esta "
+                            "Este equipo no dirige ninguna infraestructura: elija \xC2\xAB" "Dirigir esta "
                             "infraestructura\xC2\xBB en Configuraci\xC3\xB3n, Conexi\xC3\xB3n."}},
     {"refusal_follows", {"This computer follows a master: it cannot lead an infrastructure as well.",
                          "Ce poste suit un ma\xC3\xAEtre : il ne peut pas diriger en plus une infrastructure.",
                          "Dieser Rechner folgt einem Master: Er kann nicht zus\xC3\xA4tzlich eine Infrastruktur "
                          "leiten.",
                          "Questo computer segue un maestro: non pu\xC3\xB2 dirigere anche un'infrastruttura.",
-                         "Este ordenador sigue a un maestro: no puede dirigir adem\xC3\xA1s una infraestructura."}},
+                         "Este equipo sigue a un maestro: no puede dirigir adem\xC3\xA1s una infraestructura."}},
     {"refusal_leads", {"This computer leads its infrastructure: it follows no other master.",
                        "Ce poste dirige son infrastructure : il ne suit aucun autre ma\xC3\xAEtre.",
                        "Dieser Rechner leitet seine Infrastruktur: Er folgt keinem anderen Master.",
                        "Questo computer dirige la sua infrastruttura: non segue nessun altro maestro.",
-                       "Este ordenador dirige su infraestructura: no sigue a ning\xC3\xBAn otro maestro."}},
+                       "Este equipo dirige su infraestructura: no sigue a ning\xC3\xBAn otro maestro."}},
     {"refusal_generation_running", {"A generation of dialogues is under way: wait for its end, or stop it.",
                                     "Une g\xC3\xA9n\xC3\xA9ration de dialogues est en cours : attendez sa fin, ou "
                                     "arr\xC3\xAAtez-la.",
@@ -2590,7 +2866,7 @@
                                 "instant.",
                                 "Die Rollen dieses Rechners starten neu: Versuchen Sie es gleich noch einmal.",
                                 "I ruoli di questo computer stanno ripartendo: riprovate tra un momento.",
-                                "Los roles de este ordenador se est\xC3\xA1n reiniciando: vuelva a intentarlo en un "
+                                "Los roles de este equipo se est\xC3\xA1n reiniciando: vuelva a intentarlo en un "
                                 "momento."}},
     {"refusal_relay_silent", {"The relay does not answer: the component tries again on its own once it answers.",
                               "Le relais ne r\xC3\xA9pond pas : le composant r\xC3\xA9" "essaie de lui-m\xC3\xAAme "
@@ -2608,7 +2884,7 @@
                     "lernt. Fortfahren?",
                     "Questo computer si unisce alla sessione del suo maestro e le invia ci\xC3\xB2 che impara dai suoi "
                     "documenti. Continuare?",
-                    "Este ordenador se une a la sesi\xC3\xB3n de su maestro y le env\xC3\xAD" "a lo que aprende de "
+                    "Este equipo se une a la sesi\xC3\xB3n de su maestro y le env\xC3\xAD" "a lo que aprende de "
                     "sus documentos. \xC2\xBF" "Continuar?"}},
     {"short_follow", {"This computer follows the master {f}: it takes part in its sessions and sends them what it "
                       "learns. Continue?",
@@ -2618,7 +2894,7 @@
                       "lernt. Fortfahren?",
                       "Questo computer segue il maestro {f}: partecipa alle sue sessioni e invia loro ci\xC3\xB2 che "
                       "impara. Continuare?",
-                      "Este ordenador sigue al maestro {f}: participa en sus sesiones y les env\xC3\xAD" "a lo que "
+                      "Este equipo sigue al maestro {f}: participa en sus sesiones y les env\xC3\xAD" "a lo que "
                       "aprende. \xC2\xBF" "Continuar?"}},
     {"short_lead", {"This computer leads its infrastructure: it holds the identity its students pin, which never "
                     "leaves it. Continue?",
@@ -2628,7 +2904,7 @@
                     "Sch\xC3\xBCler festlegen und die ihn nie verl\xC3\xA4sst. Fortfahren?",
                     "Questo computer dirige la sua infrastruttura: detiene l'identit\xC3\xA0 che i suoi allievi "
                     "fissano, che non lo lascia mai. Continuare?",
-                    "Este ordenador dirige su infraestructura: guarda la identidad que fijan sus alumnos, que nunca "
+                    "Este equipo dirige su infraestructura: guarda la identidad que fijan sus alumnos, que nunca "
                     "sale de \xC3\xA9l. \xC2\xBF" "Continuar?"}},
     {"short_relinquish", {"This computer stops leading its infrastructure. Its identity stays on it, and Lead this "
                           "infrastructure takes it back. Continue?",
@@ -2640,7 +2916,7 @@
                           "wieder. Fortfahren?",
                           "Questo computer non dirige pi\xC3\xB9 la sua infrastruttura. La sua identit\xC3\xA0 resta "
                           "su di esso, e \xC2\xAB" "Dirigi questa infrastruttura\xC2\xBB la riprende. Continuare?",
-                          "Este ordenador deja de dirigir su infraestructura. Su identidad se queda en \xC3\xA9l, y "
+                          "Este equipo deja de dirigir su infraestructura. Su identidad se queda en \xC3\xA9l, y "
                           "\xC2\xAB" "Dirigir esta infraestructura\xC2\xBB la recupera. \xC2\xBF" "Continuar?"}},
     {"short_export", {"The model of the session is written to {p}. Continue?",
                       "Le mod\xC3\xA8le de la session est \xC3\xA9" "crit dans {p}. Continuer\xC2\xA0?",
@@ -2652,7 +2928,7 @@
                      "Continuer\xC2\xA0?",
                      "Der Austausch dieses Rechners l\xC3\xA4uft von nun an \xC3\xBC" "ber das Relay {h}. Fortfahren?",
                      "Gli scambi di questo computer passano d'ora in poi per il rel\xC3\xA8 {h}. Continuare?",
-                     "Los intercambios de este ordenador pasan desde ahora por el rel\xC3\xA9 {h}. \xC2\xBF"
+                     "Los intercambios de este equipo pasan desde ahora por el rel\xC3\xA9 {h}. \xC2\xBF"
                      "Continuar?"}},
     {"short_import", {"The component reads and imports the documents placed in {p}. Continue?",
                       "Le composant lit et importe les documents d\xC3\xA9pos\xC3\xA9s dans {p}. Continuer\xC2\xA0?",
@@ -2663,7 +2939,7 @@
                       "Cette politique donne davantage des documents de ce poste\xC2\xA0: {w}. Continuer\xC2\xA0?",
                       "Diese Richtlinie gibt mehr von den Dokumenten dieses Rechners preis: {w}. Fortfahren?",
                       "Questa politica cede di pi\xC3\xB9 dei documenti di questo computer: {w}. Continuare?",
-                      "Esta pol\xC3\xADtica cede m\xC3\xA1s de los documentos de este ordenador: {w}. \xC2\xBF"
+                      "Esta pol\xC3\xADtica cede m\xC3\xA1s de los documentos de este equipo: {w}. \xC2\xBF"
                       "Continuar?"}},
     {"short_more_documents", {"its documents given to the sessions",
                               "ses documents donn\xC3\xA9s aux sessions",
@@ -2690,6 +2966,155 @@
                              "seine Passagen von den Lehrern seines Albireo gelesen",
                              "i suoi passaggi letti dagli insegnanti del suo Albireo",
                              "sus pasajes le\xC3\xAD" "dos por los profesores de su Albireo"}},
+    {"short_more_families", {"more families of documents",
+                             "davantage de familles de documents",
+                             "mehr Dokumentfamilien",
+                             "pi\xC3\xB9 famiglie di documenti",
+                             "m\xC3\xA1s familias de documentos"}},
+    {"short_more_extensions", {"extensions no longer left out",
+                               "des extensions qui ne sont plus \xC3\xA9" "cart\xC3\xA9" "es",
+                               "nicht mehr ausgeschlossene Dateiendungen",
+                               "estensioni non pi\xC3\xB9 escluse",
+                               "extensiones que ya no se excluyen"}},
+
+    {"short_more_size", {"larger files",
+                         "des fichiers plus volumineux",
+                         "gr\xC3\xB6\xC3\x9F" "ere Dateien",
+                         "file pi\xC3\xB9 grandi",
+                         "archivos m\xC3\xA1s grandes"}},
+    {"short_more_cities", {"the cities kept",
+                           "les villes conserv\xC3\xA9" "es",
+                           "die St\xC3\xA4" "dte beibehalten",
+                           "le citt\xC3\xA0 conservate",
+                           "las ciudades conservadas"}},
+    {"short_more_dates", {"a shorter shift of the dates",
+                          "un d\xC3\xA9" "calage des dates plus court",
+                          "eine k\xC3\xBCrzere Verschiebung der Datumsangaben",
+                          "uno spostamento delle date pi\xC3\xB9 breve",
+                          "un desplazamiento de las fechas m\xC3\xA1s corto"}},
+
+    {"short_more_generation", {"the dialogues of its master written by its Albireo",
+                               "les dialogues de son ma\xC3\xAEtre r\xC3\xA9" "dig\xC3\xA9s par son Albireo",
+                               "die Dialoge seines Masters von seinem Albireo geschrieben",
+                               "i dialoghi del suo maestro scritti dal suo Albireo",
+                               "los di\xC3\xA1logos de su maestro escritos por su Albireo"}},
+    {"short_more_licenses", {"licenses no longer refused",
+                             "des licences qui ne sont plus refus\xC3\xA9" "es",
+                             "nicht mehr abgelehnte Lizenzen",
+                             "licenze non pi\xC3\xB9 rifiutate",
+                             "licencias que ya no se rechazan"}},
+    {"short_available", {"This computer takes part on its own again in the sessions of its master, and sends them "
+                         "what it learns. Continue?",
+                         "Ce poste prend de nouveau part seul aux sessions de son ma\xC3\xAEtre et leur envoie ce "
+                         "qu'il apprend. Continuer\xC2\xA0?",
+                         "Dieser Rechner nimmt wieder von selbst an den Sitzungen seines Masters teil und sendet "
+                         "ihnen, was er lernt. Fortfahren?",
+                         "Questo computer partecipa di nuovo da solo alle sessioni del suo maestro e invia loro "
+                         "ci\xC3\xB2 che impara. Continuare?",
+                         "Este equipo vuelve a participar por s\xC3\xAD solo en las sesiones de su maestro y les "
+                         "env\xC3\xAD" "a lo que aprende. \xC2\xBF" "Continuar?"}},
+
+    {"short_accept", {"The computers waiting join the infrastructure of this master and take part in its sessions. "
+                      "Continue?",
+                      "Les postes en attente rejoignent l'infrastructure de ce ma\xC3\xAEtre et prennent part "
+                      "\xC3\xA0 ses sessions. Continuer\xC2\xA0?",
+                      "Die wartenden Rechner treten der Infrastruktur dieses Masters bei und nehmen an seinen "
+                      "Sitzungen teil. Fortfahren?",
+                      "I computer in attesa entrano nell'infrastruttura di questo maestro e partecipano alle sue "
+                      "sessioni. Continuare?",
+                      "Los equipos en espera se unen a la infraestructura de este maestro y participan en sus "
+                      "sesiones. \xC2\xBF" "Continuar?"}},
+
+    {"short_assign", {"The selected computers move to the chosen class and join its session. Continue?",
+                      "Les postes choisis passent dans la classe choisie et rejoignent sa session. Continuer\xC2\xA0?",
+                      "Die gew\xC3\xA4hlten Rechner wechseln in die gew\xC3\xA4hlte Klasse und treten ihrer Sitzung "
+                      "bei. Fortfahren?",
+                      "I computer scelti passano alla classe scelta e partecipano alla sua sessione. Continuare?",
+                      "Los equipos elegidos pasan a la clase elegida y se unen a su sesi\xC3\xB3n. "
+                      "\xC2\xBF" "Continuar?"}},
+
+
+    {"short_readmit", {"The selected computers may take part in the sessions of this master again. Continue?",
+                       "Les postes choisis peuvent de nouveau prendre part aux sessions de ce ma\xC3\xAEtre. "
+                       "Continuer\xC2\xA0?",
+                       "Die gew\xC3\xA4hlten Rechner d\xC3\xBCrfen wieder an den Sitzungen dieses Masters teilnehmen. "
+                       "Fortfahren?",
+                       "I computer scelti possono di nuovo partecipare alle sessioni di questo maestro. Continuare?",
+                       "Los equipos elegidos pueden volver a participar en las sesiones de este maestro. "
+                       "\xC2\xBF" "Continuar?"}},
+
+    {"short_assign_teacher", {"The selected computer writes its dialogues with the chosen teacher. Continue?",
+                              "Le poste choisi r\xC3\xA9" "dige ses dialogues avec l'enseignant choisi. "
+                              "Continuer\xC2\xA0?",
+                              "Der gew\xC3\xA4hlte Rechner schreibt seine Dialoge mit dem gew\xC3\xA4hlten Lehrer. "
+                              "Fortfahren?",
+                              "Il computer scelto scrive i suoi dialoghi con l'insegnante scelto. Continuare?",
+                              "El equipo elegido escribe sus di\xC3\xA1logos con el profesor elegido. "
+                              "\xC2\xBF" "Continuar?"}},
+
+    {"short_create", {"This master creates the session on the relay under its identity, for the computers of its "
+                      "infrastructure. Continue?",
+                      "Ce ma\xC3\xAEtre cr\xC3\xA9" "e la session sur le relais sous son identit\xC3\xA9, pour les "
+                      "postes de son infrastructure. Continuer\xC2\xA0?",
+                      "Dieser Master erstellt die Sitzung auf dem Relay unter seiner Identit\xC3\xA4t, f\xC3\xBCr die "
+                      "Rechner seiner Infrastruktur. Fortfahren?",
+                      "Questo maestro crea la sessione sul rel\xC3\xA8 con la sua identit\xC3\xA0, per i computer "
+                      "della sua infrastruttura. Continuare?",
+                      "Este maestro crea la sesi\xC3\xB3n en el rel\xC3\xA9 con su identidad, para los equipos de "
+                      "su infraestructura. \xC2\xBF" "Continuar?"}},
+
+    {"short_new_version", {"This master opens a new version of the class, which takes the place of its session for "
+                           "its computers. Continue?",
+                           "Ce ma\xC3\xAEtre ouvre une nouvelle version de la classe, qui prend la place de sa "
+                           "session pour ses postes. Continuer\xC2\xA0?",
+                           "Dieser Master \xC3\xB6" "ffnet eine neue Version der Klasse, die f\xC3\xBCr ihre Rechner "
+                           "an die Stelle ihrer Sitzung tritt. Fortfahren?",
+                           "Questo maestro apre una nuova versione della classe, che prende il posto della sua "
+                           "sessione per i suoi computer. Continuare?",
+                           "Este maestro abre una nueva versi\xC3\xB3n de la clase, que ocupa el lugar de su "
+                           "sesi\xC3\xB3n para sus equipos. \xC2\xBF" "Continuar?"}},
+
+
+    {"short_apply_update", {"The update installs now, and the component stops during the installation. Continue?",
+                            "La mise \xC3\xA0 jour s'installe maintenant, et le composant s'arr\xC3\xAAte pendant "
+                            "l'installation. Continuer\xC2\xA0?",
+                            "Das Update wird jetzt installiert, und die Komponente h\xC3\xA4lt w\xC3\xA4hrend der "
+                            "Installation an. Fortfahren?",
+                            "L'aggiornamento si installa ora, e il componente si ferma durante l'installazione. "
+                            "Continuare?",
+                            "La actualizaci\xC3\xB3n se instala ahora, y el componente se detiene durante la "
+                            "instalaci\xC3\xB3n. \xC2\xBF" "Continuar?"}},
+    {"short_grant", {"This master saves the grant of the operator entered for the relay, with which it creates "
+                     "sessions there. Continue?",
+                     "Ce ma\xC3\xAEtre enregistre l'autorisation de l'op\xC3\xA9rateur saisie pour le relais, avec "
+                     "laquelle il y cr\xC3\xA9" "e des sessions. Continuer\xC2\xA0?",
+                     "Dieser Master speichert die f\xC3\xBCr das Relay eingegebene Berechtigung des Betreibers, mit "
+                     "der er dort Sitzungen erstellt. Fortfahren?",
+                     "Questo maestro registra l'autorizzazione dell'operatore inserita per il rel\xC3\xA8, con cui vi "
+                     "crea sessioni. Continuare?",
+                     "Este maestro guarda la autorizaci\xC3\xB3n del operador introducida para el rel\xC3\xA9, con "
+                     "la que crea sesiones en \xC3\xA9l. \xC2\xBF" "Continuar?"}},
+    {"short_confirm", {"{w} Continue?",
+                       "{w} Continuer\xC2\xA0?",
+                       "{w} Fortfahren?",
+                       "{w} Continuare?",
+                       "{w} \xC2\xBF" "Continuar?"}},
+    {"short_change", {"Apply this change: {a}?",
+                      "Appliquer ce changement\xC2\xA0: {a}\xC2\xA0?",
+                      "Diese \xC3\x84nderung anwenden: {a}?",
+                      "Applicare questa modifica: {a}?",
+                      "\xC2\xBF" "Aplicar este cambio: {a}?"}},
+    {"dialog_yes", {"Yes", "Oui", "Ja", "S\xC3\xAC", "S\xC3\xAD"}},
+    {"dialog_no", {"No", "Non", "Nein", "No", "No"}},
+    {"dialog_click", {"To confirm, click Yes, or move to Yes and hold the space bar down for two seconds.",
+                      "Pour confirmer, cliquez sur Oui, ou placez-vous sur Oui et maintenez la barre d'espace "
+                      "enfonc\xC3\xA9" "e deux secondes.",
+                      "Zum Best\xC3\xA4tigen klicken Sie auf Ja, oder wechseln Sie zu Ja und halten Sie die "
+                      "Leertaste zwei Sekunden lang gedr\xC3\xBC" "ckt.",
+                      "Per confermare, fate clic su S\xC3\xAC, oppure spostatevi su S\xC3\xAC e tenete premuta la "
+                      "barra spaziatrice per due secondi.",
+                      "Para confirmar, haga clic en S\xC3\xAD, o sit\xC3\xBA" "ese en S\xC3\xAD y mantenga pulsada "
+                      "la barra espaciadora durante dos segundos."}},
     {"notify_up_to_date", {"Albireo-Training {v} is up to date.",
                            "Albireo-Training {v} est \xC3\xA0 jour.",
                            "Albireo-Training {v} ist auf dem neuesten Stand.",
@@ -2713,10 +3138,10 @@
                                   "La versi\xC3\xB3n {v} est\xC3\xA1 lista: inst\xC3\xA1lela desde el men\xC3\xBA "
                                   "del icono."}},
     {"notify_check_off", {"The updates are not checked on this computer.",
-                          "Les mises \xC3\xA0 jour ne sont pas recherch\xC3\xA9" "es sur cet ordinateur.",
+                          "Les mises \xC3\xA0 jour ne sont pas recherch\xC3\xA9" "es sur ce poste.",
                           "Auf diesem Rechner wird nicht nach Updates gesucht.",
                           "Su questo computer gli aggiornamenti non vengono cercati.",
-                          "En este ordenador no se buscan actualizaciones."}},
+                          "En este equipo no se buscan actualizaciones."}},
     {"rejected_question", {"question, {r}", "question, {r}", "Frage, {r}", "domanda, {r}", "pregunta, {r}"}},
     {"rejected_identity", {"identity", "identit\xC3\xA9", "Identit\xC3\xA4t", "identit\xC3\xA0", "identidad"}},
     {"rejected_language", {"language", "langue", "Sprache", "lingua", "idioma"}},
@@ -2865,7 +3290,7 @@
     {"webview_missing", {"The Albireo-Training window requires the Microsoft WebView2 runtime, which is not installed "
                          "on this computer. Install it from the Microsoft website, then open the window again.",
                          "La fen\xC3\xAAtre d'Albireo-Training n\xC3\xA9" "cessite le runtime Microsoft WebView2, qui "
-                         "n'est pas install\xC3\xA9 sur cet ordinateur. Installez-le depuis le site de Microsoft, "
+                         "n'est pas install\xC3\xA9 sur ce poste. Installez-le depuis le site de Microsoft, "
                          "puis rouvrez la fen\xC3\xAAtre.",
                          "Das Fenster von Albireo-Training ben\xC3\xB6tigt die Microsoft WebView2-Laufzeit, die auf "
                          "diesem Rechner nicht installiert ist. Installieren Sie sie von der Microsoft-Website und "
@@ -2873,7 +3298,7 @@
                          "La finestra di Albireo-Training richiede il runtime Microsoft WebView2, che non \xC3\xA8 "
                          "installato su questo computer. Installatelo dal sito di Microsoft, poi riaprite la finestra.",
                          "La ventana de Albireo-Training requiere el entorno de ejecuci\xC3\xB3n Microsoft "
-                         "WebView2, que no est\xC3\xA1 instalado en este ordenador. Inst\xC3\xA1lelo desde el sitio "
+                         "WebView2, que no est\xC3\xA1 instalado en este equipo. Inst\xC3\xA1lelo desde el sitio "
                          "web de Microsoft y vuelva a abrir la ventana."}},
     {"tip_installing_wait", {"An installation is in progress: open the window again once it is finished.",
                              "Une installation est en cours : ouvrez de nouveau la fen\xC3\xAAtre une fois celle-ci "
@@ -2944,10 +3369,10 @@
                         "Fuori dalle fasce orarie",
                         "Fuera del horario"}},
     {"pause_user_active", {"Someone is using the computer",
-                           "L'ordinateur est en cours d'utilisation",
+                           "Le poste est en cours d'utilisation",
                            "Der Rechner wird benutzt",
                            "Il computer \xC3\xA8 in uso",
-                           "El ordenador est\xC3\xA1 en uso"}},
+                           "El equipo est\xC3\xA1 en uso"}},
     {"documents_not_counted", {"Not counted yet",
                                "Pas encore compt\xC3\xA9s",
                                "Noch nicht gez\xC3\xA4hlt",
@@ -2984,7 +3409,7 @@
                     "Il servizio non risponde",
                     "El servicio no responde"}},
     {"tip_waiting", {"Waiting for the computer to be idle",
-                     "En attente de l'inactivit\xC3\xA9 de l'ordinateur",
+                     "En attente de l'inactivit\xC3\xA9 du poste",
                      "Wartet auf den Leerlauf des Rechners",
                      "In attesa che il computer sia inattivo",
                      "Esperando a que el equipo est\xC3\xA9 inactivo"}},
@@ -3159,11 +3584,12 @@
                           "von diesem Rechner verlassen",
                           "per uscita di questo computer",
                           "por salida de este equipo"}},
-    {"end_moved", {"moved by its master to another schema",
-                   "d\xC3\xA9plac\xC3\xA9 par son ma\xC3\xAEtre vers un autre sch\xC3\xA9ma",
-                   "von seinem Master in ein anderes Schema verschoben",
-                   "spostato dal suo maestro in un altro schema",
-                   "trasladado por su maestro a otro esquema"}},
+    {"end_moved", {"moved by its master to another class",
+                   "d\xC3\xA9plac\xC3\xA9 par son ma\xC3\xAEtre vers une autre classe",
+                   "von seinem Master in eine andere Klasse verschoben",
+                   "spostato dal suo maestro in un'altra classe",
+                   "trasladado por su maestro a otra clase"}},
+
     {"end_inactive", {"removed by its master because of its absences, may join again a day later",
                       "retir\xC3\xA9 par son ma\xC3\xAEtre en raison de ses absences, peut revenir un jour plus tard",
                       "von seinem Master wegen seiner Abwesenheiten entfernt, kann nach einem Tag wieder beitreten",
@@ -3194,25 +3620,40 @@
                         "Dauer abgelaufen",
                         "tempo limite raggiunto",
                         "tiempo l\xC3\xADmite alcanzado"}},
+    {"end_session_closed", {"closed on the relay",
+                            "ferm\xC3\xA9" "e sur le relais",
+                            "auf dem Relay geschlossen",
+                            "chiusa sul rel\xC3\xA8",
+                            "cerrada en el rel\xC3\xA9"}},
+
+
     {"on_battery", {"On battery", "Sur batterie", "Akkubetrieb", "A batteria", "Con bater\xC3\xAD" "a"}},
-    {"schema_new", {"New schema", "Nouveau sch\xC3\xA9ma", "Neues Schema", "Nuovo schema", "Nuevo esquema"}},
+    {"schema_new", {"New class",
+                    "Nouvelle classe",
+                    "Neue Klasse",
+                    "Nuova classe",
+                    "Nueva clase"}},
+
     {"schema_default", {"default", "par d\xC3\xA9" "faut", "Standard", "predefinito", "predeterminado"}},
     {"schema_version", {"version {n}", "version {n}", "Version {n}", "versione {n}", "versi\xC3\xB3n {n}"}},
-    {"schema_pick", {"In the list of schemas, choose the one this action applies to.",
-                     "Choisissez dans la liste des sch\xC3\xA9mas celui auquel s'applique cette action.",
-                     "W\xC3\xA4hlen Sie in der Liste der Schemas das Schema, f\xC3\xBCr das diese Aktion gilt.",
-                     "Scegliete nell'elenco degli schemi quello a cui si applica questa azione.",
-                     "Elija en la lista de esquemas aquel al que se aplica esta acci\xC3\xB3n."}},
-    {"schema_pick_new", {"The pool has its default schema: to create another schema, choose New schema and give it a "
+    {"schema_pick", {"In the list of classes, choose the one this action applies to.",
+                     "Choisissez dans la liste des classes celle \xC3\xA0 laquelle s'applique cette action.",
+                     "W\xC3\xA4hlen Sie in der Liste der Klassen die Klasse, f\xC3\xBCr die diese Aktion gilt.",
+                     "Scegliete nell'elenco delle classi quella a cui si applica questa azione.",
+                     "Elija en la lista de clases aquella a la que se aplica esta acci\xC3\xB3n."}},
+
+
+    {"schema_pick_new", {"The pool has its default class: to create another class, choose New class and give it a "
                          "name.",
-                         "Le pool poss\xC3\xA8" "de un sch\xC3\xA9ma par d\xC3\xA9" "faut : pour en cr\xC3\xA9" "er "
-                         "un autre, choisissez Nouveau sch\xC3\xA9ma et donnez-lui un nom.",
-                         "Der Pool hat sein Standardschema: Um ein weiteres Schema zu erstellen, w\xC3\xA4hlen Sie "
-                         "Neues Schema und geben Sie ihm einen Namen.",
-                         "Il pool ha il suo schema predefinito: per crearne un altro, scegliete Nuovo schema e "
-                         "dategli un nome.",
-                         "El grupo tiene su esquema predeterminado: para crear otro, elija Nuevo esquema y "
+                         "Le pool poss\xC3\xA8" "de une classe par d\xC3\xA9" "faut : pour en cr\xC3\xA9" "er une "
+                         "autre, choisissez Nouvelle classe et donnez-lui un nom.",
+                         "Der Pool hat seine Standardklasse: Um eine weitere Klasse zu erstellen, w\xC3\xA4hlen Sie "
+                         "Neue Klasse und geben Sie ihr einen Namen.",
+                         "Il pool ha la sua classe predefinita: per crearne un'altra, scegliete Nuova classe e datele "
+                         "un nome.",
+                         "El grupo tiene su clase predeterminada: para crear otra, elija Nueva clase y "
                          "as\xC3\xADgnele un nombre."}},
+
     {"state_waiting", {"new, waiting for its master",
                        "nouveau, en attente du ma\xC3\xAEtre",
                        "neu, wartet auf den Master",
@@ -3240,11 +3681,59 @@
                      "W\xC3\xA4hlen Sie den Zielordner f\xC3\xBCr den Export.",
                      "Scegliete la cartella di destinazione dell'esportazione.",
                      "Elija la carpeta de destino de la exportaci\xC3\xB3n."}},
-    {"no_pending", {"No computer is waiting for its master in the displayed schema.",
-                    "Aucun poste n'attend son ma\xC3\xAEtre dans le sch\xC3\xA9ma affich\xC3\xA9.",
-                    "Im angezeigten Schema wartet kein Rechner auf seinen Master.",
-                    "Nessun computer attende il suo maestro nello schema mostrato.",
-                    "Ning\xC3\xBAn equipo espera a su maestro en el esquema mostrado."}},
+    {"no_pending", {"No computer is waiting for its master in the displayed class.",
+                    "Aucun poste n'attend son ma\xC3\xAEtre dans la classe affich\xC3\xA9" "e.",
+                    "In der angezeigten Klasse wartet kein Rechner auf seinen Master.",
+                    "Nessun computer attende il suo maestro nella classe mostrata.",
+                    "Ning\xC3\xBAn equipo espera a su maestro en la clase mostrada."}},
+
+    {"confirm_exclude_many", {"The {n} selected computers leave the session and return only after being readmitted.",
+                              "Les {n} postes s\xC3\xA9lectionn\xC3\xA9s quittent la session et n'y reviennent "
+                              "qu'apr\xC3\xA8s avoir \xC3\xA9t\xC3\xA9 r\xC3\xA9" "admis.",
+                              "Die {n} ausgew\xC3\xA4hlten Rechner verlassen die Sitzung und kehren erst nach einer "
+                              "erneuten Zulassung zur\xC3\xBC" "ck.",
+                              "I {n} computer selezionati lasciano la sessione e vi rientrano solo dopo essere stati "
+                              "riammessi.",
+                              "Los {n} equipos seleccionados salen de la sesi\xC3\xB3n y solo vuelven tras ser "
+                              "readmitidos."}},
+
+    {"pool_most", {"64 computers at most are chosen at once.",
+                   "64 postes au plus se choisissent \xC3\xA0 la fois.",
+                   "H\xC3\xB6" "chstens 64 Rechner werden auf einmal gew\xC3\xA4hlt.",
+                   "Si scelgono al massimo 64 computer alla volta.",
+                   "Se eligen como m\xC3\xA1ximo 64 equipos a la vez."}},
+
+    {"pool_filter_all", {"All states",
+                         "Tous les \xC3\xA9tats",
+                         "Alle Zust\xC3\xA4nde",
+                         "Tutti gli stati",
+                         "Todos los estados"}},
+
+    {"pool_search", {"Search a computer",
+                     "Rechercher un poste",
+                     "Rechner suchen",
+                     "Cerca un computer",
+                     "Buscar un equipo"}},
+
+    {"pool_chosen", {"Selected: {n}",
+                     "S\xC3\xA9lection : {n}",
+                     "Ausgew\xC3\xA4hlt: {n}",
+                     "Selezionati: {n}",
+                     "Seleccionados: {n}"}},
+
+    {"pool_none_match", {"No computer matches.",
+                         "Aucun poste ne correspond.",
+                         "Kein Rechner entspricht der Auswahl.",
+                         "Nessun computer corrisponde.",
+                         "Ning\xC3\xBAn equipo coincide."}},
+
+    {"pool_hint", {"Ctrl+click or Shift+click chooses several computers; a click on a heading sorts the list.",
+                   "Ctrl+clic ou Maj+clic choisit plusieurs postes ; un clic sur un titre de colonne trie la liste.",
+                   "Strg+Klick oder Umschalt+Klick w\xC3\xA4hlt mehrere Rechner; ein Klick auf eine "
+                   "\xC3\x9C" "berschrift sortiert die Liste.",
+                   "Ctrl+clic o Maiusc+clic sceglie pi\xC3\xB9 computer; un clic su un'intestazione ordina l'elenco.",
+                   "Ctrl+clic o May\xC3\xBAs+clic elige varios equipos; un clic en un encabezado ordena la lista."}},
+
     {"pick_student", {"Choose from the list a student this action applies to.",
                       "Choisissez dans la liste un \xC3\xA9l\xC3\xA8ve auquel cette action s'applique.",
                       "W\xC3\xA4hlen Sie in der Liste einen Sch\xC3\xBCler, f\xC3\xBCr den diese Aktion gilt.",
@@ -3472,17 +3961,18 @@
                              "Die Rechner, die auf ihren Master warten, werden auf dem Rechner des Masters angezeigt.",
                              "I computer in attesa del loro maestro sono elencati sul computer del maestro.",
                              "Los equipos que esperan a su maestro se muestran en el equipo del maestro."}},
-    {"waiting_note", {"Accept them, or assign them to a schema, on the Training \xE2\x80\xBA Students page.",
-                      "Acceptez-les, ou affectez-les \xC3\xA0 un sch\xC3\xA9ma, depuis la page Apprentissage "
-                      "\xE2\x80\xBA \xC3\x89l\xC3\xA8ves.",
-                      "Nehmen Sie sie auf der Seite Training \xE2\x80\xBA Sch\xC3\xBCler an oder weisen Sie sie einem "
-                      "Schema zu.",
-                      "Accettateli, o assegnateli a uno schema, dalla pagina Addestramento \xE2\x80\xBA Allievi.",
-                      "Ac\xC3\xA9ptelos, o as\xC3\xADgnelos a un esquema, desde la p\xC3\xA1gina Entrenamiento "
+    {"waiting_note", {"Accept them, or assign them to a class, on the Training \xE2\x80\xBA Students page.",
+                      "Acceptez-les, ou affectez-les \xC3\xA0 une classe, depuis la page Apprentissage \xE2\x80\xBA "
+                      "\xC3\x89l\xC3\xA8ves.",
+                      "Nehmen Sie sie auf der Seite Training \xE2\x80\xBA Sch\xC3\xBCler an oder weisen Sie sie einer "
+                      "Klasse zu.",
+                      "Accettateli, o assegnateli a una classe, dalla pagina Addestramento \xE2\x80\xBA Allievi.",
+                      "Ac\xC3\xA9ptelos, o as\xC3\xADgnelos a una clase, desde la p\xC3\xA1gina Entrenamiento "
                       "\xE2\x80\xBA Alumnos."}},
+
     {"label_their_master", {"their master", "leur ma\xC3\xAEtre", "ihr Master", "il loro maestro", "su maestro"}},
     {"label_master", {"master", "ma\xC3\xAEtre", "Master", "maestro", "maestro"}},
-    {"label_here", {"this computer", "cet ordinateur", "dieser Rechner", "questo computer", "este ordenador"}},
+    {"label_here", {"this computer", "ce poste", "dieser Rechner", "questo computer", "este equipo"}},
     {"no_loss_yet", {"No iteration has been validated yet.",
                      "Aucune it\xC3\xA9ration n'a encore \xC3\xA9t\xC3\xA9 valid\xC3\xA9" "e.",
                      "Es wurde noch keine Iteration validiert.",
@@ -3493,6 +3983,86 @@
                        "Es l\xC3\xA4uft keine Dialogerzeugung.",
                        "Nessuna generazione di dialoghi \xC3\xA8 in corso.",
                        "No hay ninguna generaci\xC3\xB3n de di\xC3\xA1logos en curso."}},
+    {"purge_journal", {"Empty the journal",
+                       "Vider le journal",
+                       "Journal leeren",
+                       "Svuota il registro",
+                       "Vaciar el registro"}},
+
+    {"confirm_purge_journal", {"Every event of the journal is erased; the journal then tells who emptied it.",
+                               "Tous les \xC3\xA9v\xC3\xA9nements du journal sont effac\xC3\xA9s ; le journal indique "
+                               "ensuite qui l'a vid\xC3\xA9.",
+                               "Alle Ereignisse des Journals werden gel\xC3\xB6scht; das Journal nennt danach, wer es "
+                               "geleert hat.",
+                               "Tutti gli eventi del registro vengono cancellati; il registro indica poi chi lo ha "
+                               "svuotato.",
+                               "Se borran todos los eventos del registro; el registro indica despu\xC3\xA9s "
+                               "qui\xC3\xA9n lo vaci\xC3\xB3."}},
+
+    {"journal_role", {"Role",
+                      "R\xC3\xB4le",
+                      "Rolle",
+                      "Ruolo",
+                      "Rol"}},
+
+    {"journal_all", {"All roles",
+                     "Tous les r\xC3\xB4les",
+                     "Alle Rollen",
+                     "Tutti i ruoli",
+                     "Todos los roles"}},
+
+    {"journal_search", {"Search the events",
+                        "Rechercher dans les \xC3\xA9v\xC3\xA9nements",
+                        "Ereignisse durchsuchen",
+                        "Cerca negli eventi",
+                        "Buscar en los eventos"}},
+
+    {"journal_newer", {"Newer",
+                       "Plus r\xC3\xA9" "cents",
+                       "Neuere",
+                       "Pi\xC3\xB9 recenti",
+                       "M\xC3\xA1s recientes"}},
+
+    {"journal_older", {"Older",
+                       "Plus anciens",
+                       "\xC3\x84ltere",
+                       "Pi\xC3\xB9 vecchi",
+                       "M\xC3\xA1s antiguos"}},
+
+    {"journal_range", {"{from}\xE2\x80\x93{to} of {total}",
+                       "{from}\xE2\x80\x93{to} sur {total}",
+                       "{from}\xE2\x80\x93{to} von {total}",
+                       "{from}\xE2\x80\x93{to} di {total}",
+                       "{from}\xE2\x80\x93{to} de {total}"}},
+
+    {"journal_no_older", {"No older events.",
+                          "Aucun \xC3\xA9v\xC3\xA9nement plus ancien.",
+                          "Keine \xC3\xA4lteren Ereignisse.",
+                          "Nessun evento pi\xC3\xB9 vecchio.",
+                          "No hay eventos m\xC3\xA1s antiguos."}},
+    {"journal_none", {"No event matches.",
+                      "Aucun \xC3\xA9v\xC3\xA9nement ne correspond.",
+                      "Kein Ereignis entspricht der Auswahl.",
+                      "Nessun evento corrisponde.",
+                      "Ning\xC3\xBAn evento coincide."}},
+
+    {"journal_unavailable", {"The whole journal cannot be read now: the last events are shown.",
+                             "Le journal complet ne peut \xC3\xAAtre lu maintenant : les derniers "
+                             "\xC3\xA9v\xC3\xA9nements sont affich\xC3\xA9s.",
+                             "Das vollst\xC3\xA4ndige Journal kann jetzt nicht gelesen werden: Die letzten Ereignisse "
+                             "werden angezeigt.",
+                             "Il registro completo non pu\xC3\xB2 essere letto ora: sono mostrati gli ultimi eventi.",
+                             "El registro completo no puede leerse ahora: se muestran los \xC3\xBAltimos eventos."}},
+
+    {"journal_admin", {"The whole journal is read by an administrator: the last events are shown.",
+                       "Le journal complet est r\xC3\xA9serv\xC3\xA9 aux administrateurs : les derniers "
+                       "\xC3\xA9v\xC3\xA9nements sont affich\xC3\xA9s.",
+                       "Das vollst\xC3\xA4ndige Journal ist Administratoren vorbehalten: Die letzten Ereignisse "
+                       "werden angezeigt.",
+                       "Il registro completo \xC3\xA8 riservato agli amministratori: sono mostrati gli ultimi eventi.",
+                       "El registro completo est\xC3\xA1 reservado a los administradores: se muestran los "
+                       "\xC3\xBAltimos eventos."}},
+
     {"no_events", {"Nothing has happened yet.",
                    "Il ne s'est encore rien pass\xC3\xA9.",
                    "Es ist noch nichts geschehen.",
@@ -3672,6 +4242,29 @@
                                       "lavoro che pu\xC3\xB2 aprire. Motivo indicato dal servizio: {e}",
                                       "Los roles siguen detenidos hasta que el servicio vuelva a iniciarse con un "
                                       "espacio de trabajo que pueda abrir. Motivo indicado por el servicio: {e}"}},
+    {"hero_roles_failed", {"The roles do not start",
+                           "Les r\xC3\xB4les ne d\xC3\xA9marrent pas",
+                           "Die Rollen starten nicht",
+                           "I ruoli non si avviano",
+                           "Los roles no se inician"}},
+    {"hero_roles_failed_detail", {"The service cannot start the roles of this computer and tries again every two "
+                                  "seconds; restarting the service from the menu of the icon, Service \xE2\x80\xBA "
+                                  "Restart the service, may settle it. Reason given by the service: {e}",
+                                  "Le service ne peut pas d\xC3\xA9marrer les r\xC3\xB4les de ce poste et "
+                                  "r\xC3\xA9" "essaie toutes les deux secondes ; un red\xC3\xA9marrage du service "
+                                  "depuis le menu de l'ic\xC3\xB4ne, Service \xE2\x80\xBA Red\xC3\xA9marrer le "
+                                  "service, peut le r\xC3\xA9gler. Raison donn\xC3\xA9" "e par le service : {e}",
+                                  "Der Dienst kann die Rollen dieses Rechners nicht starten und versucht es alle zwei "
+                                  "Sekunden erneut; ein Neustart des Dienstes \xC3\xBC" "ber das Men\xC3\xBC des "
+                                  "Symbols, Dienst \xE2\x80\xBA Dienst neu starten, kann das beheben. Vom Dienst "
+                                  "genannter Grund: {e}",
+                                  "Il servizio non riesce ad avviare i ruoli di questo computer e riprova ogni due "
+                                  "secondi; riavviare il servizio dal menu dell'icona, Servizio \xE2\x80\xBA Riavvia "
+                                  "il servizio, pu\xC3\xB2 risolverlo. Motivo indicato dal servizio: {e}",
+                                  "El servicio no puede iniciar los roles de este equipo y lo intenta de nuevo cada "
+                                  "dos segundos; reiniciar el servicio desde el men\xC3\xBA del icono, Servicio "
+                                  "\xE2\x80\xBA Reiniciar el servicio, puede resolverlo. Motivo indicado por el "
+                                  "servicio: {e}"}},
     {"hero_unconfined", {"The confinement is not ensured",
                          "Le confinement n'est pas assur\xC3\xA9",
                          "Die Abschottung ist nicht gew\xC3\xA4hrleistet",
@@ -3690,16 +4283,17 @@
                                 "funziona.",
                                 "No se calcula nada mientras el servicio no pueda aislar su proceso de "
                                 "c\xC3\xA1lculo; el bot\xC3\xB3n Comprobar el aislamiento indica qu\xC3\xA9 falla."}},
-    {"teacher_schema", {"First choose the schema of this computer in the bar above: the list contains the teachers of "
-                        "the displayed schema.",
-                        "Choisissez d'abord le sch\xC3\xA9ma de ce poste dans la barre du haut : la liste contient "
-                        "les enseignants du sch\xC3\xA9ma affich\xC3\xA9.",
-                        "W\xC3\xA4hlen Sie zuerst oben in der Leiste das Schema dieses Rechners: Die Liste "
-                        "enth\xC3\xA4lt die Lehrer des angezeigten Schemas.",
-                        "Scegliete prima lo schema di questo computer nella barra in alto: l'elenco contiene gli "
-                        "insegnanti dello schema visualizzato.",
-                        "Elija primero el esquema de este equipo en la barra superior: la lista contiene los "
-                        "profesores del esquema mostrado."}},
+    {"teacher_schema", {"First choose the class of this computer in the bar above: the list contains the teachers of "
+                        "the displayed class.",
+                        "Choisissez d'abord la classe de ce poste dans la barre du haut : la liste contient les "
+                        "enseignants de la classe affich\xC3\xA9" "e.",
+                        "W\xC3\xA4hlen Sie zuerst oben in der Leiste die Klasse dieses Rechners: Die Liste "
+                        "enth\xC3\xA4lt die Lehrer der angezeigten Klasse.",
+                        "Scegliete prima la classe di questo computer nella barra in alto: l'elenco contiene gli "
+                        "insegnanti della classe visualizzata.",
+                        "Elija primero la clase de este equipo en la barra superior: la lista contiene los "
+                        "profesores de la clase mostrada."}},
+
     {"rejected_encoding", {"invalid encoding",
                            "encodage invalide",
                            "ung\xC3\xBCltige Kodierung",

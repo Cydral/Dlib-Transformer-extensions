@@ -158,7 +158,7 @@ namespace training
         if (thread_.joinable())
             return;
         stop_ = false;
-        stopping_ = false;
+        stopping_.reset();
         status_.running = true;
         thread_ = std::thread([this] { run(); });
     }
@@ -169,15 +169,21 @@ namespace training
             std::lock_guard<std::mutex> lock(m_);
             stop_ = true;
         }
-        stopping_ = true;
+        stopping_.stop();
         cv_.notify_all();
         if (!thread_.joinable())
             return;
-        // A request the worker computes is abandoned at its next step, and so is one the thread sends just after
-        // a cancellation: the thread is cancelled until it ends.
+        /*
+            A request the worker computes is abandoned at its next step, and so is one the thread sends just after a
+            cancellation: the thread is cancelled until it ends. A computation that does not end within ten seconds
+            is released, its answer no longer waited for (0.10.0).
+        */
+        const auto released_after = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (true)
         {
             client_.cancel();
+            if (std::chrono::steady_clock::now() >= released_after)
+                client_.release("the session stops");
             std::unique_lock<std::mutex> lock(m_);
             if (cv_.wait_for(lock, std::chrono::milliseconds(100), [this] { return !status_.running; }))
                 break;
@@ -196,8 +202,22 @@ namespace training
 
     void student_runner::set_storage(const std::string& state)
     {
-        std::lock_guard<std::mutex> lock(m_);
-        storage_ = state;
+        /*
+            A state worse than the one the last report carried wakes the thread once the member is accepted (0.10.0):
+            the engine reports it at once. A better one waits for the next step, which reports it ten minutes after
+            the last such report at the soonest (at once for a member restored, until its first such report), so that
+            a state that comes and goes costs no request.
+        */
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (state == storage_)
+                return;
+            storage_ = state;
+            if (!status_.accepted || storage_rank(state) <= storage_rank(storage_told_))
+                return;
+            woken_ = true;
+        }
+        cv_.notify_all();
     }
 
     void student_runner::set_teacher_state(const std::string& state, const std::string& reason, long long dialogues)
@@ -221,6 +241,8 @@ namespace training
             leave_reason_ = reason.empty() ? std::string("student_left") : reason;
         }
         wake();
+        // The computation under way stops at its next step, so that the unsubscription leaves at once (0.10.0).
+        client_.cancel();
     }
 
     student_runner::status student_runner::snapshot() const
@@ -259,6 +281,7 @@ namespace training
         status_.local_loss = engine_->local_loss();
         status_.local_round = engine_->local_round();
         status_.subscribed = engine_->subscribed();
+        storage_told_ = engine_->storage_told();
         const json& teachers = engine_->teacher_body();
         status_.teacher = engine_->teacher();
         status_.teacher_revision = teachers["revision"].as_int(0);
@@ -268,6 +291,8 @@ namespace training
 
     void student_runner::run()
     {
+        // The requests of this thread to the relay end once the runner is told to stop (0.10.0).
+        set_thread_scope(&stopping_);
         std::random_device device;
         retry_pacing pacing(session_.retry_seconds, session_.retry_ceiling_seconds,
             (static_cast<uint64_t>(device()) << 32) ^ device() ^ session_.seed);
@@ -275,6 +300,16 @@ namespace training
         // published, the end of a round this member does not take part in, or the pause the relay gave to an
         // update waiting for room. The thread wakes at least every poll_seconds to look at the clock.
         long long next_step_at = 0;
+        /*
+            A subscription that starts, or a member just accepted, reads its boxes every minute for an hour (0.10.0):
+            its acceptance, the state and the first round reach it within a minute, where the poll of a member
+            without the pace of its session waits ten minutes. The hour counts from the first step of the
+            subscription, which a restart of the service does not move, and a member accepted before the restart is
+            no member just accepted.
+        */
+        long long eager_until = clock_() + 3600;
+        bool was_accepted = false;
+        bool eager_known = false;
         const auto end_here = [this](const std::string& reason, const std::string& error) {
             std::lock_guard<std::mutex> lock(m_);
             if (!error.empty())
@@ -330,6 +365,13 @@ namespace training
                     std::lock_guard<std::mutex> lock(m_);
                     engine_ = std::move(e);
                 }
+                if (!eager_known)
+                {
+                    const long long first = engine_->subscribed_at();
+                    eager_until = (first > 0 ? first : clock_()) + 3600;
+                    was_accepted = engine_->accepted();
+                    eager_known = true;
+                }
                 if (!engine_->subscribed())
                 {
                     try
@@ -349,7 +391,7 @@ namespace training
                             throw;
                         // The relay refuses the membership for good (a key removed, a closed session, the
                         // keys of the installation spent): the subscription cannot run.
-                        end_here("join_refused", e.what());
+                        end_here(e.closed() ? "session_closed" : "join_refused", e.what());
                         break;
                     }
                     moved = true;
@@ -396,15 +438,20 @@ namespace training
                     moved = engine_->step(clock_()) || moved;
                     pacing.succeeded();
                     next_step_at = 0;
+                    if (engine_->accepted() && !was_accepted)
+                        eager_until = clock_() + 3600;
+                    was_accepted = engine_->accepted();
                     if (!moved)
                     {
+                        // The pace the master published, ten seconds at least as the wire allows it (0.10.0).
                         const long long hint = engine_->poll_after(clock_());
                         if (hint > 0)
                             next_step_at = clock_() + static_cast<long long>(std::llround(pacing.poll(
-                                std::max(30.0, std::min(6.0 * 3600, static_cast<double>(hint))))));
+                                std::max(10.0, std::min(6.0 * 3600, static_cast<double>(hint))))));
                     }
                 }
-                wait = pacing.poll(session_.poll_seconds);
+                wait = pacing.poll(clock_() < eager_until ? std::min(60.0, session_.poll_seconds) :
+                    session_.poll_seconds);
                 if (next_step_at > 0)
                     wait = std::min(wait, std::max(0.0, static_cast<double>(next_step_at - clock_())));
                 std::lock_guard<std::mutex> lock(m_);
@@ -415,11 +462,27 @@ namespace training
                     status_.finished = true;
                     break;
                 }
-                if (moved)
+                // A state worse than the report of this step told, which the service gave during the step, leaves at
+                // once: set_storage() compared it with the state told before (0.10.0). The next step reports it, which
+                // a member that stopped never does.
+                if (moved || (status_.accepted && !status_.stopped &&
+                        storage_rank(storage_) > storage_rank(storage_told_)))
+                {
+                    // The step that follows at once serves a wake given meanwhile.
                     wait = 0;
+                    next_step_at = 0;
+                    woken_ = false;
+                }
             }
             catch (const unavailable& e)
             {
+                // The relay closed the session (its master closed it, or the operator withdrew it): the subscription
+                // ends, which no later attempt would change (0.10.0).
+                if (e.closed())
+                {
+                    end_here("session_closed", e.what());
+                    break;
+                }
                 const bool refused = !e.transient() && !e.full() && dynamic_cast<const worker_failure*>(&e) != nullptr;
                 if (refused && (!engine_ || !engine_->subscribed()))
                 {
@@ -499,17 +562,24 @@ namespace training
         if (thread_.joinable())
             return;
         stop_ = false;
+        stopping_.reset();
         status_.running = true;
         thread_ = std::thread([this] { run(); });
     }
 
-    void master_runner::stop()
+    void master_runner::request_stop()
     {
         {
             std::lock_guard<std::mutex> lock(m_);
             stop_ = true;
         }
+        stopping_.stop();
         cv_.notify_all();
+    }
+
+    void master_runner::stop()
+    {
+        request_stop();
         if (thread_.joinable())
             thread_.join();
     }
@@ -706,6 +776,8 @@ namespace training
 
     void master_runner::run()
     {
+        // The requests of this thread to the relay end once the runner is told to stop (0.10.0).
+        set_thread_scope(&stopping_);
         std::random_device device;
         retry_pacing pacing(session_.retry_seconds, session_.retry_ceiling_seconds,
             (static_cast<uint64_t>(device()) << 32) ^ device() ^ session_.seed);
@@ -726,8 +798,18 @@ namespace training
                 // with those after it, for the next step.
                 if (!orders.empty())
                 {
-                    for (const order& o : orders)
-                        apply(o);
+                    // The sendings of the batch leave with the step below, after the checkpoint that holds it (0.10.0).
+                    struct deferral
+                    {
+                        master_engine& e;
+                        explicit deferral(master_engine& engine) : e(engine) { e.defer_sendings(true); }
+                        ~deferral() { e.defer_sendings(false); }
+                    };
+                    {
+                        const deferral held(*engine_);
+                        for (const order& o : orders)
+                            apply(o);
+                    }
                     engine_->checkpoint(store_);
                     std::lock_guard<std::mutex> lock(m_);
                     orders_.erase(orders_.begin(), orders_.begin() + static_cast<std::ptrdiff_t>(orders.size()));
@@ -737,12 +819,19 @@ namespace training
                 }
                 const bool moved = engine_->step(clock_()) || !orders.empty();
                 pacing.succeeded();
-                wait = moved ? 0 : pacing.poll(session_.poll_seconds);
+                // Fifteen seconds while the phase in progress waits for updates or evaluations (0.10.0).
+                const double pace = engine_->awaiting() ? std::min(15.0, session_.poll_seconds) :
+                    session_.poll_seconds;
+                wait = moved ? 0 : pacing.poll(pace);
                 std::lock_guard<std::mutex> lock(m_);
                 read_engine();
                 status_.last_error.clear();
+                // The step that follows at once serves a wake given meanwhile, the orders it brought read first.
                 if (moved)
+                {
                     state_ = engine_->state();
+                    woken_ = false;
+                }
                 if (status_.ended && status_.queued == 0)
                 {
                     status_.finished = true;
@@ -752,6 +841,29 @@ namespace training
             }
             catch (const unavailable& e)
             {
+                /*
+                    The relay closed the session (the operator withdrew it): the engine ends here, nothing more leaving
+                    for it, its checkpoint kept so that a later start takes it up ended, and the host closes it on its
+                    side (0.10.0).
+                */
+                if (e.closed())
+                {
+                    try
+                    {
+                        engine_->end_closed("session_closed");
+                        engine_->checkpoint(store_);
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                    std::lock_guard<std::mutex> lock(m_);
+                    read_engine();
+                    status_.last_error = e.what();
+                    status_.ended = status_.finished = true;
+                    status_.end_reason = "session_closed";
+                    state_ = engine_->state();
+                    break;
+                }
                 std::lock_guard<std::mutex> lock(m_);
                 status_.last_error = e.what();
                 wait = pacing.after_failure(static_cast<double>(e.retry_after()));

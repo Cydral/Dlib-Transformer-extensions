@@ -65,7 +65,8 @@ return [
     'max_member_bytes' => 1 << 30,
     'max_installation_bytes' => 8000000000,
     'max_relay' => 40000000000,
-    // The masters read and drop the objects of their whole cohort.
+    // The masters read and drop the objects of their whole cohort; each key a batch of removals names counts as
+    // one request, a batch taking half a minute of rate at most.
     'owner_rate_per_minute' => 1200,
     // A shared base of the Startup offer of OVHcloud holds 1 GB; the owner of a session keeps a margin.
     'max_database_bytes' => 800 << 20,

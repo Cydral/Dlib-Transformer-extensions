@@ -46,7 +46,7 @@ namespace window_model
 
         const char* reach_name(action_reach r)
         {
-            static const char* const names[] = {"administrator", "anyone", "window"};
+            static const char* const names[] = {"administrator", "local", "anyone", "window"};
             return names[static_cast<int>(r)];
         }
 
@@ -215,6 +215,66 @@ namespace window_model
             return -1;
         }
 
+        /*
+            Whether something computes on this computer while its rules let it (0.10.0): a subscription, a
+            generation of dialogues, the teacher of its subscription, an inventory, or a session of its master that
+            has members and runs, neither paused nor replaced by a version nor destroyed.
+        */
+        bool works(const json& s)
+        {
+            const json& roles = roles_of(s);
+            if (roles["student"].is_object() || s["student_teacher"].as_bool(false) ||
+                    s["inventory_running"].as_bool(false))
+                return true;
+            static const std::set<std::string> running = {"preparing", "reading", "downloading", "loading",
+                "generating"};
+            if (s["distillation"].is_object() && running.count(s["distillation"]["step"].as_string()) > 0)
+                return true;
+            for (const json& m : roles["schemas"].elements())
+                if (m["created"].as_bool(false) && !m["ended"].as_bool(false) && !m["closed"].as_bool(false) &&
+                        !m["paused"].as_bool(false) && !m["destroyed"].as_bool(false) &&
+                        m["superseded"].as_string().empty() && m["members"].as_int(0) > 0)
+                    return true;
+            return false;
+        }
+
+        // The title of a session of the master that runs without member, neither paused nor ended, empty when none
+        // (0.10.0).
+        std::string waiting_session(const json& s)
+        {
+            for (const json& m : roles_of(s)["schemas"].elements())
+                if (m["created"].as_bool(false) && !m["ended"].as_bool(false) && !m["closed"].as_bool(false) &&
+                        !m["paused"].as_bool(false) && !m["destroyed"].as_bool(false) &&
+                        m["superseded"].as_string().empty() && m["members"].as_int(0) == 0)
+                    return m["title"].as_string().empty() ? m["schema"].as_string() : m["title"].as_string();
+            return std::string();
+        }
+
+        /*
+            What brings work to a master that has none (0.10.0), from the sessions of its infrastructure that a version
+            did not replace nor its master destroy, in the order of what brings it soonest: one being created on the
+            relay, which pauses the version before it; one paused; one the relay refused; none that runs; empty when a
+            session runs, the computer then taking the step of a student.
+        */
+        const char* master_next(const json& s)
+        {
+            const json& schemas = roles_of(s)["schemas"];
+            if (schemas.size() == 0)
+                return "hero_ready_detail_master";
+            bool creating = false, refused = false, paused = false, runs = false;
+            for (const json& m : schemas.elements())
+            {
+                if (m["destroyed"].as_bool(false) || !m["superseded"].as_string().empty())
+                    continue;
+                if (!m["created"].as_bool(false))
+                    (m["create_error"].as_string().empty() ? creating : refused) = true;
+                else if (!m["ended"].as_bool(false) && !m["closed"].as_bool(false))
+                    (m["paused"].as_bool(false) ? paused : runs) = true;
+            }
+            return creating ? "hero_ready_detail_creating" : paused ? "hero_ready_detail_paused" :
+                refused ? "hero_ready_detail_refused" : !runs ? "hero_ready_detail_none" : "";
+        }
+
         // The head of the overview: whether the computer computes, why it waits, and what an update does.
         json hero_of(const json& s, language l)
         {
@@ -249,6 +309,14 @@ namespace window_model
                 h["title"] = text("hero_workspace_closed", l);
                 h["detail"] = say("hero_workspace_closed_detail", l, {{"{e}", closed}});
             }
+            else if (enabled && !s["roles_problem"].as_string().empty())
+            {
+                // Roles that the service cannot start, which it tries again every two seconds (0.10.0).
+                h["tone"] = "critical";
+                h["icon"] = "power";
+                h["title"] = text("hero_roles_failed", l);
+                h["detail"] = say("hero_roles_failed_detail", l, {{"{e}", s["roles_problem"].as_string()}});
+            }
             else if (!s["confined"].as_bool(true) && s["switched_on"].as_bool(true))
             {
                 // Switched on, the component computes nothing while the service cannot confine its worker.
@@ -264,7 +332,7 @@ namespace window_model
                 h["title"] = text("disabled", l);
                 h["detail"] = text("hero_disabled_detail", l);
             }
-            else if (compute)
+            else if (compute && works(s))
             {
                 h["tone"] = "good";
                 h["icon"] = "play";
@@ -272,6 +340,31 @@ namespace window_model
                 h["detail"] = say("hero_computing_detail", l, {{"{c}", count(s["cpu_cap"].as_int(0))}});
                 for (const json& r : s["reduced"].elements())
                     reasons.push_back(named("reduced_", r.as_string(), l));
+            }
+            else if (compute)
+            {
+                // The rules let the computer compute, and nothing asks for it yet (0.10.0); roles the service has not
+                // read yet are starting.
+                const std::string waiting = waiting_session(s);
+                const bool starting = !roles_of(s)["role"].is_object();
+                h["tone"] = "info";
+                h["icon"] = "hourglass";
+                h["title"] = text(starting ? "hero_starting" : waiting.empty() ? "hero_ready" : "hero_waiting_students",
+                    l);
+                /*
+                    What brings work to the computer: a master creates a session, or resumes one, a computer that
+                    follows no master pins one, a computer that follows its master joins its sessions on its own or
+                    from its page; roles that the service has not read yet say nothing more.
+                */
+                const json& role = roles_of(s)["role"];
+                const char* next = leads(s) ? master_next(s) : "";
+                if (*next == '\0')
+                    next = !role.is_object() ? "hero_ready_detail_starting" :
+                        !leads(s) && role["fingerprint"].as_string().empty() ? "hero_ready_detail_follow" :
+                        role["computer"]["joins_on_its_own"].as_bool(false) ? "hero_ready_detail_own" :
+                        "hero_ready_detail_ask";
+                h["detail"] = !waiting.empty() ? say("hero_waiting_students_detail", l, {{"{t}", waiting}}) :
+                    text(next, l);
             }
             else
             {
@@ -325,13 +418,30 @@ namespace window_model
 
         // This computer in the infrastructure: its role, the identity it leads or follows, its name and its
         // participation.
+        /*
+            What a card that reads the roles says while the status holds none (0.10.0), from the state the head of the
+            overview tells: no service; roles that stay stopped (an update cut short, a workspace that did not open,
+            roles that cannot start); a switch turned off; roles that start.
+        */
+        std::string without_roles(const json& s, language l)
+        {
+            if (!service_answers(s))
+                return text("hero_no_service", l);
+            if (!s["update_interrupted"].as_string().empty() || !s["workspace_problem"].as_string().empty() ||
+                    !s["roles_problem"].as_string().empty())
+                return text("roles_stopped_note", l);
+            // The switch alone, as the actions read it: the roles follow it, confined or not.
+            const bool on = s.contains("switched_on") ? s["switched_on"].as_bool(false) : s["enabled"].as_bool(false);
+            return text(on ? "roles_starting_note" : "roles_off", l);
+        }
+
         facts_card role_card(const json& s, language l)
         {
             facts_card c;
             const json& roles = roles_of(s);
             if (!roles.is_object())
             {
-                c.note = text(service_answers(s) ? "roles_off" : "hero_no_service", l);
+                c.note = without_roles(s, l);
                 c.note_tone = "dim";
                 return c;
             }
@@ -416,6 +526,13 @@ namespace window_model
             c.add(text("fact_budget", l), gib(s["budget"].as_double(-1), l));
             c.add(text("fact_reserve", l), gib(s["reserve"].as_double(-1), l));
             c.add(text("fact_disk_free", l), gib(s["readings"]["disk_free"].as_double(-1), l));
+            // What the workspace holds, and whether it nears its budget or the reserve of the volume (0.10.0).
+            const json& storage = s["storage"];
+            const std::string state = storage["state"].as_string();
+            if (state == "ok" || state == "low" || state == "full")
+                c.add(text("fact_storage", l), say("storage_words_" + state, l,
+                    {{"{u}", gib(storage["used"].as_double(-1), l)}}), state == "full" ? "critical" :
+                    state == "low" ? "caution" : "");
             // The engine of the worker (D16): the one it computes with, or the one it would start with.
             const icon_view v = view_of_icon(s, json(), 0, false);
             if (!v.accelerator.empty())
@@ -456,7 +573,7 @@ namespace window_model
             const json& roles = roles_of(s);
             if (!roles.is_object())
             {
-                c.note = text(service_answers(s) ? "roles_off" : "hero_no_service", l);
+                c.note = without_roles(s, l);
                 c.note_tone = "dim";
                 return c;
             }
@@ -523,7 +640,7 @@ namespace window_model
             const json& roles = roles_of(s);
             if (!roles.is_object())
             {
-                c.note = text(service_answers(s) ? "roles_off" : "hero_no_service", l);
+                c.note = without_roles(s, l);
                 c.note_tone = "dim";
                 return c;
             }
@@ -679,7 +796,7 @@ namespace window_model
                 c.add(text("fact_documents", l), documents_words(st, l));
                 if (s["inventory_running"].as_bool(false))
                     c.add(text("fact_inventory", l), text("inventory_running", l), "info");
-                c.note = text("frozen", l);
+                c.note = text("policy_live", l);
                 c.note_tone = "dim";
             }
             else
@@ -760,7 +877,7 @@ namespace window_model
             const json& roles = roles_of(s);
             if (!roles.is_object())
             {
-                c.note = text(service_answers(s) ? "roles_off" : "hero_no_service", l);
+                c.note = without_roles(s, l);
                 c.note_tone = "dim";
                 return c;
             }
@@ -930,6 +1047,24 @@ namespace window_model
             return out;
         }
 
+        // An event as the page lists it: its time in UTC when known, the role that tells it, and its words.
+        json event_line(const std::string& time, const std::string& words)
+        {
+            json one = json::object();
+            if (!time.empty())
+                one["time"] = time;
+            std::string role = "service", rest = words;
+            for (const char* prefix : {"master: ", "student: "})
+                if (rest.compare(0, std::string(prefix).size(), prefix) == 0)
+                {
+                    role = std::string(prefix).substr(0, std::string(prefix).size() - 2);
+                    rest = rest.substr(std::string(prefix).size());
+                }
+            one["role"] = role;
+            one["text"] = rest;
+            return one;
+        }
+
         // The events of the roles, the newest first: their time in UTC, the role that tells them, and their words.
         json events_of(const json& s)
         {
@@ -938,24 +1073,11 @@ namespace window_model
             for (size_t k = events.size(); k > 0; --k)
             {
                 const std::string e = events[k - 1].as_string();
-                json one = json::object();
                 const size_t space = e.find(' ');
-                std::string rest = e;
                 if (space != std::string::npos && space >= 10 && e[4] == '-')
-                {
-                    one["time"] = e.substr(0, space);
-                    rest = e.substr(space + 1);
-                }
-                std::string role = "service";
-                for (const char* prefix : {"master: ", "student: "})
-                    if (rest.compare(0, std::string(prefix).size(), prefix) == 0)
-                    {
-                        role = std::string(prefix).substr(0, std::string(prefix).size() - 2);
-                        rest = rest.substr(std::string(prefix).size());
-                    }
-                one["role"] = role;
-                one["text"] = rest;
-                out.push_back(one);
+                    out.push_back(event_line(e.substr(0, space), e.substr(space + 1)));
+                else
+                    out.push_back(event_line(std::string(), e));
             }
             return out;
         }
@@ -984,11 +1106,13 @@ namespace window_model
                 line["identity"] = e.identity;
                 line["key"] = e.key;
                 line["state"] = e.state;
-                line["tone"] = state_tone(e.state);
+                // A member short of room is marked, its computer unable to keep what a round asks (0.10.0).
+                line["tone"] = e.storage == "full" && e.state != "excluded" ? "caution" : state_tone(e.state);
                 json cells = json::array();
                 cells.push_back(or_dash(e.name) + (e.same_name ? "  (" + text("same_name", l) + ")" : std::string()));
                 cells.push_back(e.identity.substr(0, 16));
-                cells.push_back(named("state_", e.state, l));
+                cells.push_back(named("state_", e.state, l) + (e.storage.empty() ? std::string() :
+                    ", " + text("pool_storage_" + e.storage, l)));
                 cells.push_back(e.session.empty() ? std::string("-") : e.schema + ", " + say("schema_version", l,
                     {{"{n}", count(e.version)}}));
                 std::string teacher = "-";
@@ -1011,7 +1135,7 @@ namespace window_model
             }
             p["lines"] = lines;
             if (lines.size() == 0)
-                p["empty"] = text(leads(s) ? "pool_empty" : "roles_off", l);
+                p["empty"] = leads(s) ? text("pool_empty", l) : without_roles(s, l);
             return p;
         }
 
@@ -1297,6 +1421,7 @@ namespace window_model
                 {"rest_minutes", 0, 240, 1, false, false},
                 {"upload_bytes_per_second", 1e4, 1e10, 0.001, false, false},
                 {"download_bytes_per_second", 1e4, 1e10, 0.001, false, false},
+                {"inventory_minutes", 5, 1440, 1, false, false},
                 {"other_cpu_limit", 0.05, 1, 100, false, false},
                 {"other_gpu_active", 0.05, 1, 100, false, false},
                 {"headroom_margin", 0, 0.5, 100, false, false},
@@ -1451,8 +1576,14 @@ namespace window_model
             a["dissolve"] = created && !ended;
             a["purge"] = session && (ended || refused || !created);
             a["new_version"] = created && !refused;
+            /*
+                A first session opens from any choice; a pool that holds schemas opens another from the entry of a
+                new schema alone, a schema chosen taking its next version (0.10.0, the pair of the card).
+            */
+            a["create"] = answers && (roles["schemas"].size() == 0 || schema == new_schema);
             a["accept"] = session && m["pending_count"].as_int(static_cast<long long>(m["pending"].size())) > 0;
-            a["destroy_schema"] = session && !refused;
+            // The default class pauses and ends, and is never destroyed (training_host::destroy_schema()).
+            a["destroy_schema"] = session && !refused && !m["default"].as_bool(false) && !m["destroyed"].as_bool(false);
             const json& st = roles["student"];
             // A computer that leads its infrastructure, or follows a master, joins its sessions (0.9.0).
             const json& role = roles["role"];
@@ -1473,6 +1604,8 @@ namespace window_model
             a["stop_generation"] = generating;
             a["clear_generation"] = answers && !generating && d["held"].as_int(0) > 0;
             a["purge_datasets"] = roles["datasets"]["kept"].as_int(0) > 0;
+            // The journal holds at least the events of the roles in the status.
+            a["purge_journal"] = answers && roles["events"].size() > 0;
             // The folders of an account whose SID the service read (D20).
             a["save_folders"] = answers && s["account"]["known"].as_bool(false);
             a["forget_former"] = answers && s["account"]["former"].as_bool(false);
@@ -1487,6 +1620,8 @@ namespace window_model
             // A master stops leading once none of its sessions is left (0.9.0).
             a["relinquish"] = leads(s) && roles["schemas"].size() == 0;
             a["copy_installation"] = !roles["installations"]["master"].as_string().empty();
+            // A grant entered, or one that cannot be read, is what its removal takes away (0.10.0).
+            a["remove_grant"] = answers && (s["relay"]["grant"].is_object() || s["relay"].contains("grant_error"));
             a["reset_defaults"] = answers;
             return a;
         }
@@ -1643,6 +1778,15 @@ namespace window_model
             action_map[a.label] = one;
         }
         out["actions"] = action_map;
+        json pairs = json::array();
+        for (const auto& pair : action_pairs())
+        {
+            json one = json::array();
+            one.push_back(pair.first);
+            one.push_back(pair.second);
+            pairs.push_back(one);
+        }
+        out["pairs"] = pairs;
         json all = json::object();
         for (const std::string& key : text_keys())
             all[key] = text(key, l);
@@ -1676,6 +1820,8 @@ namespace window_model
         out["cards"] = card_map;
         out["gauges"] = gauges_of(s, l);
         out["events"] = events_of(s);
+        // The count of the events told since the start of the roles, whose change brings the page Journal up to date.
+        out["events_told"] = roles_of(s)["events_told"].as_int(0);
         out["pool"] = pool_of_state(s, l);
         out["waiting"] = waiting_of_state(s, l);
         out["graph"] = graph_of(s, l);
@@ -1708,6 +1854,17 @@ namespace window_model
         }
         out["lists"] = lists;
         out["actions"] = actions_of(s, c.schema);
+        // The period of administration of this window (0.10.0): its bar says how long it still runs.
+        const json& period = s["administration"];
+        json administration = json::object();
+        administration["open"] = period["open"].as_bool(false);
+        if (period["open"].as_bool(false))
+        {
+            const long long minutes = std::max(1LL, (period["seconds"].as_int(0) + 59) / 60);
+            administration["text"] = say("admin_period_open", l, {{"{m}", count(minutes)}});
+            administration["end"] = text("end_administration", l);
+        }
+        out["administration"] = administration;
         return out;
     }
 
@@ -1761,6 +1918,31 @@ namespace window_model
             return json();
         }
         return settings;
+    }
+
+    json journal_page(const json& reply)
+    {
+        json out = json::object();
+        out["ok"] = false;
+        if (!reply.is_object() || reply.contains("error") || !reply["events"].is_array())
+        {
+            out["error"] = reply["error"].as_string();
+            if (reply["administrator"].as_bool(false))
+                out["administrator"] = true;
+            return out;
+        }
+        json events = json::array();
+        for (const json& e : reply["events"].elements())
+        {
+            json one = event_line(e["time"].as_string(), e["text"].as_string());
+            one["id"] = e["id"].as_int(0);
+            events.push_back(one);
+        }
+        out["ok"] = true;
+        out["events"] = events;
+        out["more"] = reply["more"].as_bool(false);
+        out["total"] = reply["total"].as_int(0);
+        return out;
     }
 }
 }

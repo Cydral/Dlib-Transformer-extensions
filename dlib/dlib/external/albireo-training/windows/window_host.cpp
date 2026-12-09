@@ -25,6 +25,7 @@
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
 #include "../../albireo/windows/pe_version.h"
+#include "../common/status_parts.h"
 #include "../common/version.h"
 #include "../core/keys.h"
 #include "../core/staged.h"
@@ -364,6 +365,10 @@ namespace window_host
             json status;
             std::atomic<bool> ending{false};
             std::atomic<bool> refresh{false};   // an action ended: the status is read again at once
+            // Ends the wait of the thread of the readings (refresh_status(), the end of the window), and whether the
+            // window was minimized, whose return reads the status at once (0.10.0).
+            HANDLE read_now = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            bool minimized = false;
             bool replaced = false;          // an update replaced the program: the window gives its place
             bool sizing = false;            // the user moves or sizes the window: its place is kept at the end
             bool placing = false;           // the window takes the place it kept, in the pixels of its screen
@@ -383,6 +388,16 @@ namespace window_host
         };
 
         window_state* state = nullptr;
+
+        // The status read again at once: after an action, or when the window shows again (0.10.0).
+        void refresh_status()
+        {
+            if (!state)
+                return;
+            state->refresh = true;
+            if (state->read_now)
+                SetEvent(state->read_now);
+        }
 
         void post_to_page(const std::string& text)
         {
@@ -607,14 +622,16 @@ namespace window_host
         enum class consent { done, declined, cancelled, missing, unfinished, unavailable, refused, no_service };
 
         /*
-            A change that needs the rights of an administrator (D20, D21): the window stages its requests at the
-            service, under a name the service draws and binds to the account and the session of the window, then
-            starts the program of the installed component through the prompt of Windows (--confirm <name> <action>),
-            which takes them, checks them and sends them, then waits for that program and reads the replies the service
-            kept for this account. The window never runs elevated, and no request of the page reaches the service with
-            those rights unless an administrator accepted the prompt of Windows. On the thread of the changes; id is
-            the action of the page, which its notice names; detail gives why the service refused the change
-            (consent::refused).
+            A change that needs the rights of an administrator (D20, D21, 0.10.0): the window stages its requests at
+            the service, under a name the service draws and binds to the account, the session and the process of the
+            window. A period of administration open for this window hands it to its elevated program, which the
+            administrator confirms it in; otherwise the window starts the program of the installed component through
+            the prompt of Windows (--confirm <name> <action>), which takes it, has the administrator confirm it, sends
+            it and opens a period for the next ones. The window then reads the replies the service kept for this
+            account. The window never runs elevated, and no request of the page reaches the service with those rights
+            unless an administrator accepted the prompt of Windows and confirmed the change. On the thread of the
+            changes; id is the action of the page, which its notices name; detail gives why the service refused the
+            change (consent::refused).
         */
         consent through_administrator(long long id, const std::string& action, const json& requests, json& replies,
             std::string& detail)
@@ -623,22 +640,41 @@ namespace window_host
             if (program.empty())
                 return consent::unavailable;
             // Each request as the text of its JSON, which the service reads under the bounds of a request.
-            json q = json::object(), staged, texts = json::array();
+            json texts = json::array();
             for (const json& r : requests.elements())
                 texts.push_back(r.dump());
-            q["type"] = "stage";
-            q["action"] = action;
-            q["requests"] = texts;
-            if (!win::ask_service(q, staged))
-                return consent::no_service;
-            const std::string name = staged["id"].as_string();
-            if (staged.contains("error") || name.size() != 32 ||
-                    name.find_first_not_of("0123456789abcdef") != std::string::npos)
-            {
-                detail = staged["error"].as_string();
-                return consent::refused;
-            }
-            // The change waits; what the window asked of the service under that name, which only its account reads.
+            /*
+                The service decides the way of the change when it stages it (0.10.0): the period of administration of
+                this window, whose program takes it (by_period, the program named), or the prompt of Windows; a change
+                staged for the prompt (prompt) is never taken by a period.
+            */
+            bool by_period = false;
+            long long period_program = 0;
+            const auto stage = [&](std::string& name, bool prompt) {
+                json q = json::object(), staged;
+                q["type"] = "stage";
+                q["action"] = action;
+                q["requests"] = texts;
+                if (prompt)
+                    q["prompt"] = true;
+                if (!win::ask_service(q, staged))
+                    return consent::no_service;
+                name = staged["id"].as_string();
+                if (staged.contains("error") || name.size() != 32 ||
+                        name.find_first_not_of("0123456789abcdef") != std::string::npos)
+                {
+                    detail = staged["error"].as_string();
+                    return consent::refused;
+                }
+                by_period = staged["period"].as_bool(false);
+                period_program = staged["program"].as_int(0);
+                return consent::done;
+            };
+            std::string name;
+            const consent staged = stage(name, false);
+            if (staged != consent::done)
+                return staged;
+            // The change waits; what the window asked of the service under its name, which only its account reads.
             const auto outcome = [&name](bool cancel) {
                 json ask = json::object(), reply;
                 ask["type"] = "staged_outcome";
@@ -649,13 +685,121 @@ namespace window_host
                     reply = json();
                 return reply;
             };
+            const auto notice = [id](const char* key) {
+                json n = json::object();
+                n["type"] = "notice";
+                n["tone"] = "info";
+                n["message"] = t(key);
+                n["action"] = id;
+                post_to_page(n.dump());
+            };
+            /*
+                What came of a change taken by an elevated program: its replies once it ended, read every half second
+                until then, an hour and ten minutes at most, a close of the window stopping the wait. process is that
+                program when this window started it, which a wait also ends with; the service says when the program
+                of a period ended without the change (0.10.0).
+            */
+            const auto ending = [&](HANDLE process, const json& first) {
+                const ULONGLONG until = GetTickCount64() + consent_wait_ms;
+                // The state a wait read already, which the service let go once it said it ended (0.10.0).
+                const std::string first_state = first["state"].as_string();
+                const bool first_ended = first_state == "done" || first_state == "abandoned" ||
+                    first_state == "missing" || first["program_ended"].as_bool(false);
+                json polled = first_ended ? first : json();
+                bool program_ended = first_ended && (first["program_ended"].as_bool(false) ||
+                    first_state == "abandoned");
+                while (!first_ended && !state->ending && GetTickCount64() < until)
+                {
+                    if (process ? WaitForSingleObject(process, 500) != WAIT_TIMEOUT : (Sleep(500), false))
+                        break;
+                    const json now = outcome(false);
+                    const std::string st = now["state"].as_string();
+                    if (st == "done" || st == "abandoned" || st == "missing" || now["program_ended"].as_bool(false))
+                    {
+                        polled = now;
+                        program_ended = now["program_ended"].as_bool(false) || st == "abandoned";
+                        break;
+                    }
+                }
+                /*
+                    The program ends with 0 once it sent the change, whatever became of its replies, and with 2 when it
+                    runs without the rights of an administrator, as a standard account does where the prompt of
+                    Windows is turned off.
+                */
+                DWORD code = STILL_ACTIVE;
+                const bool exited = process && GetExitCodeProcess(process, &code) != FALSE && code != STILL_ACTIVE;
+                const bool sent = exited && code == 0;
+                const bool without_rights = exited && code == 2;
+                // Read through a constant: a member read never adds itself to an answer the service did not give.
+                const json r = polled.is_object() ? polled : outcome(false);
+                const std::string ended = r["state"].as_string();
+                if (ended == "done")
+                {
+                    // A decline says why when the elevated program refused the change unseen.
+                    if (r["declined"].as_bool(false))
+                    {
+                        detail = r["reason"].as_string();
+                        return consent::declined;
+                    }
+                    // The replies as the elevated program gave them back, each the text of its JSON.
+                    replies = json::array();
+                    for (const json& text : r["replies"].elements())
+                        replies.push_back(json::parse_or_null(text.as_string()));
+                    return consent::done;
+                }
+                // A change the program did not take: the service forgets it, the rights of an administrator not given.
+                if (ended == "waiting")
+                {
+                    outcome(true);
+                    if (without_rights)
+                        return consent::cancelled;
+                }
+                if (ended == "abandoned")
+                    return consent::missing;
+                /*
+                    A change begun or sent whose replies did not come back, the service silent after a change sent
+                    among them, or whose program ended: the state of the service says what came of it.
+                */
+                if (ended == "begun" || program_ended || (sent && (ended == "missing" || !r.is_object())))
+                    return consent::unfinished;
+                return r.is_object() ? consent::missing : consent::no_service;
+            };
+            /*
+                The period of administration of this window serves the change (0.10.0): its elevated program takes it
+                within fifteen seconds and shows its dialog above the window, without the keyboard of the window, its
+                button flashing in the taskbar; one that does not, its period ended or a change of its own under way,
+                leaves the change to a new prompt of Windows, staged again for it alone.
+            */
+            if (by_period)
+            {
+                notice("consent_period");
+                const ULONGLONG give_up = GetTickCount64() + 15000;
+                json last;
+                std::string st = "waiting";
+                while (!state->ending && st == "waiting" && GetTickCount64() < give_up)
+                {
+                    Sleep(250);
+                    last = outcome(false);
+                    st = last["state"].as_string();
+                }
+                if (st != "waiting" && st != "abandoned" && st != "missing")
+                    return ending(nullptr, last);
+                if (st == "waiting")
+                {
+                    // A change the program took meanwhile cannot be cancelled: its end is waited for.
+                    const json cancelled = outcome(true);
+                    const std::string cs = cancelled["state"].as_string();
+                    if (cs == "taken" || cs == "begun" || cs == "done")
+                        return ending(nullptr, cancelled);
+                }
+                if (state->ending)
+                    return consent::missing;
+                const consent again = stage(name, true);
+                if (again != consent::done)
+                    return again;
+            }
             // The notice says what comes: the prompt of Windows, the change following once it is accepted.
-            json notice = json::object();
-            notice["type"] = "notice";
-            notice["tone"] = "info";
-            notice["message"] = t("consent_pending");
-            notice["action"] = id;
-            post_to_page(notice.dump());
+            notice("consent_pending");
             // The action follows the name, so that the details of the prompt of Windows name it (D21).
             const std::wstring params = L"--confirm " + widen(name) + L" " + widen(action);
             SHELLEXECUTEINFOW info = {};
@@ -673,68 +817,9 @@ namespace window_host
                 outcome(true);
                 return error == ERROR_CANCELLED ? consent::cancelled : consent::unavailable;
             }
-            /*
-                The program sends the change at once, however long it runs: the window waits for it, an hour and ten
-                minutes at most, and a close of the window stops the wait.
-            */
-            const ULONGLONG until = GetTickCount64() + consent_wait_ms;
-            json polled;
-            ULONGLONG asked = GetTickCount64();
-            while (!state->ending && GetTickCount64() < until &&
-                    WaitForSingleObject(info.hProcess, 200) == WAIT_TIMEOUT)
-            {
-                // What came of the change, read every two seconds: a change the program ended ends the wait.
-                if (GetTickCount64() - asked < 2000)
-                    continue;
-                asked = GetTickCount64();
-                const json now = outcome(false);
-                if (now["state"].as_string() == "done")
-                {
-                    polled = now;
-                    break;
-                }
-            }
-            /*
-                The program ends with 0 once it sent the change, whatever became of its replies, and with 2 when it
-                runs without the rights of an administrator, as a standard account does where the prompt of Windows
-                is turned off.
-            */
-            DWORD code = STILL_ACTIVE;
-            const bool exited = GetExitCodeProcess(info.hProcess, &code) != FALSE;
-            const bool sent = exited && code == 0;
-            const bool without_rights = exited && code == 2;
+            const consent c = ending(info.hProcess, json());
             CloseHandle(info.hProcess);
-            // Read through a constant: a member read never adds itself to an answer the service did not give.
-            const json r = polled.is_object() ? polled : outcome(false);
-            const std::string ended = r["state"].as_string();
-            if (ended == "done")
-            {
-                // A decline says why when the elevated program refused the change unseen.
-                if (r["declined"].as_bool(false))
-                {
-                    detail = r["reason"].as_string();
-                    return consent::declined;
-                }
-                // The replies as the elevated program gave them back, each the text of its JSON.
-                replies = json::array();
-                for (const json& text : r["replies"].elements())
-                    replies.push_back(json::parse_or_null(text.as_string()));
-                return consent::done;
-            }
-            // A change the program did not take: the service forgets it, the rights of an administrator not given.
-            if (ended == "waiting")
-            {
-                outcome(true);
-                if (without_rights)
-                    return consent::cancelled;
-            }
-            /*
-                A change begun or sent whose replies did not come back, the service silent after a change sent among
-                them: the state of the service says what came of it.
-            */
-            if (ended == "begun" || (sent && (ended == "missing" || !r.is_object())))
-                return consent::unfinished;
-            return r.is_object() ? consent::missing : consent::no_service;
+            return c;
         }
 
         // A change that an administrator confirms, on the thread of the changes, and what came of it for the page.
@@ -749,7 +834,7 @@ namespace window_host
                 post_to_page(result(id, false, t(detail == "changed" ? "confirm_changed" : detail == "malformed" ?
                     "confirm_malformed" : detail == "no_service" ? "no_service" : detail == "refused_by_user" ?
                     "elevation_cancelled" : "admin_declined")).dump());
-                state->refresh = true;
+                refresh_status();
                 return;
             }
             if (c != consent::done)
@@ -763,12 +848,12 @@ namespace window_host
                 if (!detail.empty())
                     answer["detail"] = detail;
                 post_to_page(answer.dump());
-                state->refresh = true;
+                refresh_status();
                 return;
             }
             post_to_page(outcome_of(id, requests, replies, note).dump());
             // The state the change made shows at once.
-            state->refresh = true;
+            refresh_status();
         }
 
         void queue_change(std::function<void()> change);
@@ -787,6 +872,16 @@ namespace window_host
                 const bool copied = !installation.empty() && to_clipboard(state->hwnd, installation);
                 answer = result(id, copied, copied ? t("installation_copied") : t("action_failed"));
                 post_to_page(answer.dump());
+                return;
+            }
+            // The end of the period of administration of this window (0.10.0), which its bar asks for.
+            if (action == "end_administration")
+            {
+                json q = json::object(), reply;
+                q["type"] = "period_close";
+                const bool ended = win::ask_service(q, reply) && !reply.contains("error");
+                post_to_page(result(id, ended, ended ? std::string() : t("no_service")).dump());
+                refresh_status();
                 return;
             }
             if (action == "open_site" || action == "open_project")
@@ -828,10 +923,23 @@ namespace window_host
                 f.fields[kv.first.substr(0, 64)] = field_text(kv.second, 16384);
             }
             f.schema = field_text(m["schema"], 128);
-            const std::string identity = field_text(m["identity"], 128), key = field_text(m["key"], 128);
-            for (const wm::pool_entry& e : wm::pool_of(status["roles"]))
-                if (!identity.empty() && e.identity == identity && e.key == key)
-                    f.chosen = e;
+            /*
+                The computers chosen in the pool, by their identity and their key, 64 at most (0.10.0); the first
+                one named alone otherwise. A computer the pool no longer lists is left out.
+            */
+            std::vector<std::pair<std::string, std::string>> named;
+            for (const json& c : m["chosen"].elements())
+                if (named.size() < 64)
+                    named.emplace_back(field_text(c["identity"], 128), field_text(c["key"], 128));
+            if (named.empty())
+                named.emplace_back(field_text(m["identity"], 128), field_text(m["key"], 128));
+            const std::vector<wm::pool_entry> pool = wm::pool_of(status["roles"]);
+            for (const auto& n : named)
+                for (const wm::pool_entry& e : pool)
+                    if (!n.first.empty() && e.identity == n.first && e.key == n.second)
+                        f.chosen_all.push_back(e);
+            if (!f.chosen_all.empty())
+                f.chosen = f.chosen_all.front();
             // The teacher chosen, by the value of its line: -1 for the draw, its rank from 0 otherwise.
             const std::string teacher = field_text(m["teacher"], 8);
             f.teacher_rank = -2;
@@ -889,6 +997,27 @@ namespace window_host
                     q["force"] = true;
                 requests.push_back(q);
             }
+            /*
+                A policy the session under way refuses makes this computer leave it (0.10.0): the window says so before
+                it saves, and saves once the page confirms it (accept_leave).
+            */
+            if (action == "save_policy" && !m["accept_leave"].as_bool(false))
+                for (const json& q : requests.elements())
+                {
+                    if (q["type"].as_string() != "policy")
+                        continue;
+                    json check = q, reply;
+                    check["check"] = true;
+                    if (win::ask_service(check, reply) && !reply["leaves"].as_string().empty())
+                    {
+                        json answer = result(id, false, t("policy_leaves"));
+                        answer["confirm_leave"] = true;
+                        const std::string plain = wm::plain_refusal(reply["leaves"].as_string());
+                        answer["detail"] = plain.empty() ? reply["leaves"].as_string() : plain;
+                        post_to_page(answer.dump());
+                        return;
+                    }
+                }
             if (administrator_only)
             {
                 consent_and_answer(id, action, requests, a.note);
@@ -901,19 +1030,24 @@ namespace window_host
                 return;
             }
             /*
-                Folders whose import folder needs the consent of an administrator (D20): the service saved nothing,
-                and the window stages them, waiting for that consent on the thread of the changes.
+                A request the service took only with the consent of an administrator (D20, 0.10.0): folders with
+                another import folder, a policy that gives more of the documents, a computer that takes part on its own
+                again, or any change of the first tier from an account that is no administrator. The service applied
+                the requests before it and nothing after it: the window stages that request and those that follow,
+                waiting for that consent on the thread of the changes.
             */
-            if (action == "save_folders" && replies.size() == 1 &&
-                    replies.elements().front()["administrator"].as_bool(false))
+            if (replies.size() > 0 && replies.elements().back()["administrator"].as_bool(false))
             {
+                json rest = json::array();
+                for (size_t k = replies.size() - 1; k < requests.size(); ++k)
+                    rest.push_back(requests[k]);
                 const std::string note = a.note;
-                queue_change([id, action, requests, note] { consent_and_answer(id, action, requests, note); });
+                queue_change([id, action, rest, note] { consent_and_answer(id, action, rest, note); });
                 return;
             }
             post_to_page(outcome_of(id, requests, replies, a.note).dump());
             // The state the action changed shows at once.
-            state->refresh = true;
+            refresh_status();
         }
 
         /*
@@ -1008,24 +1142,54 @@ namespace window_host
             state->reader_handle = this_thread();
             program_version();
             ULONGLONG answered = 0;
+            // The revision of the status held (0.10.0, common/status_parts.h): a reading names it, and the service
+            // answers the live members alone while it holds.
+            std::string revision;
             while (!state->ending)
             {
                 json request = json::object(), reply;
                 request["type"] = "status";
+                if (!revision.empty())
+                    request["known"] = revision;
                 if (!win::ask_service(request, reply))
                     reply = json();
-                const ULONGLONG now_ms = GetTickCount64();
+                bool taken = false;
                 if (reply.is_object())
-                    answered = now_ms;
-                // A reading the service misses while it starts, stops or answers late keeps the last state shown for
-                // twenty seconds; a service that stopped is said so.
-                const DWORD service = win::service_state();
-                const bool between = service == SERVICE_START_PENDING || service == SERVICE_STOP_PENDING ||
-                    service == SERVICE_RUNNING;
                 {
                     std::lock_guard<std::mutex> lock(state->m);
-                    if (reply.is_object() || !between || now_ms - answered > 20000)
-                        state->status = reply;
+                    taken = albireo::training::take_status(state->status, revision, reply);
+                }
+                // A short answer of another revision than the one held: the whole status at once.
+                if (reply.is_object() && !taken)
+                {
+                    request.erase("known");
+                    if (!win::ask_service(request, reply))
+                        reply = json();
+                    if (reply.is_object())
+                    {
+                        std::lock_guard<std::mutex> lock(state->m);
+                        taken = albireo::training::take_status(state->status, revision, reply);
+                    }
+                }
+                const ULONGLONG now_ms = GetTickCount64();
+                if (taken)
+                    answered = now_ms;
+                else
+                {
+                    /*
+                        A reading the service misses while it starts, stops or answers late keeps the last state shown
+                        for twenty seconds; a service that stopped is said so. The service manager is asked only when
+                        no answer came (0.10.0).
+                    */
+                    const DWORD service = win::service_state();
+                    const bool between = service == SERVICE_START_PENDING || service == SERVICE_STOP_PENDING ||
+                        service == SERVICE_RUNNING;
+                    std::lock_guard<std::mutex> lock(state->m);
+                    if (!between || now_ms - answered > 20000)
+                    {
+                        state->status = json();
+                        revision.clear();
+                    }
                 }
                 PostMessageW(state->hwnd, status_message, 0, 0);
                 // The window of a program an update replaced gives its place to the new program once the service of
@@ -1038,10 +1202,17 @@ namespace window_host
                     PostMessageW(state->hwnd, replace_message, 0, 0);
                 }
                 // Every second while the window shows, every ten seconds while it is minimized or hidden, at once
-                // after an action.
+                // after an action or when the window shows again: a wait on an event, which nothing wakes in between
+                // (0.10.0).
                 const bool shown = !IsIconic(state->hwnd) && IsWindowVisible(state->hwnd);
-                for (int i = 0; i < (shown ? 10 : 100) && !state->ending && !state->refresh; ++i)
-                    Sleep(100);
+                if (!state->ending && !state->refresh)
+                {
+                    if (state->read_now)
+                        WaitForSingleObject(state->read_now, shown ? 1000 : 10000);
+                    else
+                        for (int i = 0; i < (shown ? 10 : 100) && !state->ending && !state->refresh; ++i)
+                            Sleep(100);
+                }
                 state->refresh = false;
             }
             state->reader_done = true;
@@ -1213,6 +1384,28 @@ namespace window_host
             write_prefs();
         }
 
+        /*
+            A page of the list of events the page Journal asks for (0.10.0), read on the thread of the actions and given
+            to the page with the number of its request, which the page compares with its last one.
+        */
+        void read_journal(const json& m)
+        {
+            json q = json::object(), reply;
+            q["type"] = "journal";
+            q["before"] = std::max<long long>(0, m["before"].as_int(0));
+            q["count"] = std::min<long long>(500, std::max<long long>(1, m["count"].as_int(100)));
+            const std::string role = field_text(m["role"], 16);
+            if (role == "master" || role == "student" || role == "service")
+                q["role"] = role;
+            const std::string words = field_text(m["words"], 200);
+            if (!words.empty())
+                q["words"] = words;
+            json page = wm::journal_page(win::ask_service(q, reply) ? reply : json());
+            page["type"] = "journal";
+            page["id"] = m["id"].as_int(0);
+            post_to_page(page.dump());
+        }
+
         // A message of the page, on the thread of the window.
         void on_page_message(const json& m)
         {
@@ -1267,6 +1460,14 @@ namespace window_host
             else if (type == "action")
             {
                 queue_action(m);
+            }
+            else if (type == "journal")
+            {
+                {
+                    std::lock_guard<std::mutex> lock(state->actions_m);
+                    state->actions.push_back([m] { read_journal(m); });
+                }
+                state->actions_cv.notify_all();
             }
             else if (type == "folded")
             {
@@ -1775,7 +1976,20 @@ namespace window_host
                     if (state && !state->sizing && (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED) &&
                             IsWindowVisible(h))
                         keep_placement(h);
+                    // A window given back from the taskbar shows the state of the moment at once (0.10.0).
+                    if (state && wp == SIZE_MINIMIZED)
+                        state->minimized = true;
+                    else if (state && state->minimized && (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED))
+                    {
+                        state->minimized = false;
+                        refresh_status();
+                    }
                     return 0;
+                case WM_SHOWWINDOW:
+                    // So does a hidden window that shows again.
+                    if (wp)
+                        refresh_status();
+                    break;
                 case WM_ENTERSIZEMOVE:
                     if (state)
                         state->sizing = true;
@@ -2084,6 +2298,325 @@ namespace window_host
         return answer["ok"].as_bool(false) ? 0 : 1;
     }
 
+    namespace
+    {
+        /*
+            The dialog that confirms a change (0.10.0): a message box above every window, whose buttons carry no letter
+            that answers them, its button Yes waiting a second after the box shows, No the button the keyboard takes
+            first. Yes answers two gestures that typing never makes: a click, of the mouse or of what clicks for it (the
+            keys of the mouse of Windows, a reader of the screen), and the space bar held down on Yes for two seconds
+            from a press made there. The box ignores Yes from any other key (Space pressed briefly, Enter once the
+            button has the focus), so that no keystroke meant for the window, nor a program that makes one, confirms a
+            change; its sentence says how to confirm. The box does not ask Windows for the front: its button flashes
+            in the taskbar until the user comes to it.
+        */
+        namespace confirm_box
+        {
+            HHOOK hook = nullptr;
+            std::wstring yes, no;
+            WNDPROC box_proc = nullptr, yes_proc = nullptr;
+            bool by_gesture = false;        // a gesture that confirms is reaching the box
+            bool space_held = false;        // the space bar went down on Yes and is held from there
+            DWORD space_since = 0;          // the time of that key-down (GetMessageTime())
+
+            void flash(HWND box)
+            {
+                FLASHWINFO f = {};
+                f.cbSize = sizeof(f);
+                f.hwnd = box;
+                f.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+                FlashWindowEx(&f);
+            }
+
+            VOID CALLBACK enable_yes(HWND box, UINT, UINT_PTR timer, DWORD)
+            {
+                KillTimer(box, timer);
+                EnableWindow(GetDlgItem(box, IDYES), TRUE);
+                if (GetForegroundWindow() != box)
+                    flash(box);
+            }
+
+            /*
+                The button Yes: a release of the mouse button over it clicks it, and so does the release of the space
+                bar held down for two seconds from a press made on it, its repetitions aside. The two seconds are those
+                between the key events themselves (GetMessageTime()), whatever delay the thread took to handle them.
+            */
+            LRESULT CALLBACK yes_button(HWND button, UINT message, WPARAM wp, LPARAM lp)
+            {
+                bool gesture = message == WM_LBUTTONUP;
+                if (message == WM_KEYDOWN && wp == VK_SPACE && !(lp & (1L << 30)))
+                {
+                    space_held = true;
+                    space_since = static_cast<DWORD>(GetMessageTime());
+                }
+                else if ((message == WM_KEYDOWN && wp != VK_SPACE) || message == WM_KILLFOCUS)
+                    space_held = false;
+                else if (message == WM_KEYUP && wp == VK_SPACE)
+                {
+                    gesture = space_held && static_cast<DWORD>(GetMessageTime()) - space_since >= 2000;
+                    space_held = false;
+                }
+                if (!gesture)
+                    return CallWindowProcW(yes_proc, button, message, wp, lp);
+                by_gesture = true;
+                const LRESULT r = CallWindowProcW(yes_proc, button, message, wp, lp);
+                by_gesture = false;
+                return r;
+            }
+
+            // The box: Yes counts only within such a release, the button telling the box at once (BN_CLICKED).
+            LRESULT CALLBACK box(HWND window, UINT message, WPARAM wp, LPARAM lp)
+            {
+                if (message == WM_COMMAND && LOWORD(wp) == IDYES && !by_gesture)
+                    return 0;
+                return CallWindowProcW(box_proc, window, message, wp, lp);
+            }
+
+            // Once the box made its controls (WM_INITDIALOG), before it shows, whether or not Windows activates it.
+            LRESULT CALLBACK made(int code, WPARAM wp, LPARAM lp)
+            {
+                const HHOOK self = hook;
+                const CWPRETSTRUCT* m = reinterpret_cast<const CWPRETSTRUCT*>(lp);
+                if (code == HC_ACTION && m && m->message == WM_INITDIALOG)
+                {
+                    const HWND window = m->hwnd;
+                    wchar_t kind[16] = {};
+                    const HWND button = GetDlgItem(window, IDYES);
+                    if (GetClassNameW(window, kind, 16) && std::wcscmp(kind, L"#32770") == 0 && button)
+                    {
+                        SetDlgItemTextW(window, IDYES, yes.c_str());
+                        SetDlgItemTextW(window, IDNO, no.c_str());
+                        EnableWindow(button, FALSE);
+                        SetTimer(window, 1, 1000, enable_yes);
+                        flash(window);
+                        box_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC,
+                            reinterpret_cast<LONG_PTR>(box)));
+                        yes_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(button, GWLP_WNDPROC,
+                            reinterpret_cast<LONG_PTR>(yes_button)));
+                        UnhookWindowsHookEx(hook);
+                        hook = nullptr;
+                    }
+                }
+                return CallNextHookEx(self, code, wp, lp);
+            }
+        }
+
+        bool confirmed_by_click(const std::string& sentence, wm::language l)
+        {
+            // Texts without a letter that answers them, whatever a translation writes.
+            const auto plain = [](std::string t) {
+                t.erase(std::remove(t.begin(), t.end(), '&'), t.end());
+                return widen(t);
+            };
+            confirm_box::yes = plain(wm::text("dialog_yes", l));
+            confirm_box::no = plain(wm::text("dialog_no", l));
+            confirm_box::box_proc = nullptr;
+            confirm_box::yes_proc = nullptr;
+            confirm_box::by_gesture = false;
+            confirm_box::space_held = false;
+            confirm_box::space_since = 0;
+            confirm_box::hook = SetWindowsHookExW(WH_CALLWNDPROCRET, confirm_box::made, nullptr, GetCurrentThreadId());
+            // Without the hook, the box asks nothing: the change is declined rather than confirmed by a key.
+            if (!confirm_box::hook)
+                return false;
+            const std::string said = sentence + "\n\n" + wm::text("dialog_click", l);
+            const int answer = MessageBoxW(nullptr, widen(said).c_str(), L"Albireo-Training",
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST);
+            const bool hooked = confirm_box::box_proc && confirm_box::yes_proc;
+            if (confirm_box::hook)
+            {
+                UnhookWindowsHookEx(confirm_box::hook);
+                confirm_box::hook = nullptr;
+            }
+            // A box the hook did not reach could answer a key: its Yes does not count.
+            return hooked && answer == IDYES;
+        }
+
+        /*
+            A change the window staged (D21, 0.10.0), which this elevated program takes, checks, has the administrator
+            confirm in plain words and sends, the window saying what came of it (through_administrator()). named is the
+            action the prompt of Windows named, which the change must be; period: a change of a period of
+            administration, whatever its action, which a dialog confirms in every case. Returns 0 once the change was
+            sent, 1 when it was declined or could not be taken. opened, given for the first change, tells whether the
+            period of administration opened once that change began (0.10.0).
+        */
+        int send_staged(const std::string& name, const std::string& named, bool period, bool* opened = nullptr)
+        {
+            json ask = json::object(), taken;
+            ask["type"] = "staged_take";
+            ask["id"] = name;
+            if (!win::ask_service(ask, taken) || taken.contains("error"))
+                return 1;
+            // The reply read through a constant view, which adds no member it lacks.
+            const json& given = taken;
+            // What the service ends the change with, and why it was declined.
+            const auto end = [&](bool declined, const json& replies, const std::string& reason) {
+                json done = json::object(), reply;
+                done["type"] = "staged_done";
+                done["id"] = name;
+                done["declined"] = declined;
+                done["replies"] = replies;
+                if (!reason.empty())
+                    done["reason"] = reason;
+                return win::ask_service(done, reply) && !reply.contains("error");
+            };
+            /*
+                An action of the pages that an administrator confirms, and requests of the types its window builds, no
+                more of them than it sends (staged_actions()): anything else is declined. The service checks each
+                request again when it comes.
+            */
+            const std::string action = given["action"].as_string();
+            const json& requests = given["requests"];
+            const auto known = staged_actions().find(action);
+            // The action the prompt of Windows named, which the change must be, whatever action in a period.
+            bool formed = known != staged_actions().end() && (period || action == named) && requests.is_array() &&
+                requests.size() >= 1 && requests.size() <= known->second.most;
+            for (const json& q : requests.elements())
+                formed = formed && q.is_object() && known->second.types.count(q["type"].as_string()) > 0;
+            if (!formed)
+            {
+                end(true, json::array(), "malformed");
+                return 1;
+            }
+            /*
+                What the service holds now under the members of a policy or of the resources, and the folders of the
+                account or the address of the relay the service gave with the change: a policy or rules of the activity
+                built over other settings than those the window read, folders or a relay that moved since the change was
+                staged, and values that do not fit their action (staged_values_fit()), are declined.
+            */
+            json status = json::object(), current;
+            status["type"] = "status";
+            if (!win::ask_service(status, current))
+            {
+                end(true, json::array(), "no_service");
+                return 1;
+            }
+            bool changed = false, fitting = true;
+            size_t k = 0;
+            for (const json& q : requests.elements())
+            {
+                const std::string type = q["type"].as_string();
+                const json& before = given["befores"][k++];
+                if (type == "policy" || type == "resources")
+                {
+                    const json& now = current[type == "policy" ? "policy" : "resources"];
+                    changed = changed || !now.is_object() || q["base"].as_string() != settings_base(now);
+                }
+                else if (type == "account_folders" || type == "relay")
+                {
+                    changed = changed || !before.is_object() || q["base"].as_string() != before["base"].as_string();
+                }
+                std::string why;
+                fitting = fitting && staged_values_fit(action, q, current["relay"]["url"].as_string(), why);
+            }
+            if (!fitting || changed)
+            {
+                end(true, json::array(), !fitting ? "malformed" : "changed");
+                return 1;
+            }
+            /*
+                The change said in plain words, which the administrator confirms (0.9.0, 0.10.0): what moves data or
+                trust off this computer, and what an action of an administrator does to the infrastructure
+                (confirmation_sentence()); in a period of administration every change, the prompt of Windows not asked
+                again. No is the button the keyboard takes first. The window of this elevated program takes no input
+                from a program of lower integrity.
+            */
+            const wm::language l = windows_language();
+            std::string sentence = wm::confirmation_sentence(action, requests, current, l);
+            if (sentence.empty() && period)
+                sentence = wm::say("short_change", l, {{"{a}", wm::text(action, l)}});
+            if (!sentence.empty() && !confirmed_by_click(sentence, l))
+            {
+                end(true, json::array(), "refused_by_user");
+                return 1;
+            }
+            /*
+                The service begins the change, which it refuses once its time passed: it ends declined then. A beginning
+                whose reply did not come back ends declined too, nothing being sent, so that the window does not read it
+                as sent; a service gone lets it expire.
+            */
+            json begin = json::object(), begun;
+            begin["type"] = "staged_begin";
+            begin["id"] = name;
+            if (!win::ask_service(begin, begun))
+            {
+                end(true, json::array(), "no_service");
+                return 1;
+            }
+            if (begun.contains("error"))
+            {
+                end(true, json::array(), std::string());
+                return 1;
+            }
+            /*
+                The period of administration opens once the first change begins (0.10.0), before the window may read
+                its end and the service let it go.
+            */
+            if (opened)
+            {
+                json open = json::object(), reply;
+                open["type"] = "period_open";
+                open["id"] = name;
+                *opened = win::ask_service(open, reply) && !reply.contains("error");
+            }
+            // A request the service did not answer is said with the replies, so that no one reads the change as done.
+            json replies;
+            if (!send_requests(requests, replies))
+            {
+                json none = json::object();
+                none["error"] = wm::text("no_service", windows_language());
+                replies.push_back(none);
+            }
+            /*
+                The replies go back as the texts of their JSON, within what a request of the pipe carries (64 KiB): a
+                reply too long, then every reply while the whole stays too long, keeps what the window reads of it, its
+                error, its success, whether a forced end is possible and the fingerprint of a master.
+            */
+            const auto essential = [](const json& r) {
+                json kept = json::object();
+                for (const char* member : {"error", "ok", "force_possible", "fingerprint"})
+                    if (r.contains(member))
+                        kept[member] = r[member];
+                return kept;
+            };
+            const auto texts_of = [&](bool shortened) {
+                json texts = json::array();
+                for (const json& r : replies.elements())
+                    texts.push_back(shortened || r.dump().size() > 16384 ? essential(r).dump() : r.dump());
+                return texts;
+            };
+            json texts = texts_of(false);
+            if (texts.dump().size() > 60000)
+                texts = texts_of(true);
+            end(false, texts, std::string());
+            return 0;
+            return 0;
+        }
+
+        /*
+            The period of administration that a change sent opens (0.10.0): this program waits for the next changes
+            of the same window, each confirmed in its dialog, until the service ends the period (its term, the end of
+            the window, a lock, a logoff or a disconnection of the session of Windows, a request of the window, a stop
+            of the service), then ends it on its side.
+        */
+        void administration_period()
+        {
+            for (;;)
+            {
+                json next = json::object(), got;
+                next["type"] = "period_next";
+                if (!win::ask_service(next, got) || got.contains("error") || got["closed"].as_bool(false))
+                    break;
+                const std::string id = got["id"].as_string();
+                if (id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos)
+                    send_staged(id, std::string(), true);
+            }
+            json close = json::object(), closed;
+            close["type"] = "period_close";
+            win::ask_service(close, closed);
+        }
+    }
+
     int confirm(const std::wstring& arguments)
     {
         // The program of the folder of the installed component alone, elevated: wWinMain() refused a copy elsewhere.
@@ -2094,145 +2627,11 @@ namespace window_host
                 named.empty() || named.size() > 64 ||
                 named.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz_") != std::wstring::npos)
             return 2;
-        /*
-            The change the window staged, applied once the administrator accepted the prompt of Windows (D21), the
-            window saying what came of it (through_administrator()): no dialog of its own, but the short confirmation of
-            a change that moves data or trust off this computer (0.9.0).
-        */
-        json ask = json::object(), taken;
-        ask["type"] = "staged_take";
-        ask["id"] = narrow(name);
-        if (!win::ask_service(ask, taken) || taken.contains("error"))
-            return 1;
-        // The reply read through a constant view, which adds no member it lacks.
-        const json& given = taken;
-        // What the service ends the change with, and why it was declined.
-        const auto end = [&](bool declined, const json& replies, const std::string& reason) {
-            json done = json::object(), reply;
-            done["type"] = "staged_done";
-            done["id"] = narrow(name);
-            done["declined"] = declined;
-            done["replies"] = replies;
-            if (!reason.empty())
-                done["reason"] = reason;
-            return win::ask_service(done, reply) && !reply.contains("error");
-        };
-        /*
-            An action of the pages that an administrator confirms, and requests of the types its window builds, no
-            more of them than it sends (staged_actions()): anything else is declined. The service checks each request
-            again when it comes.
-        */
-        const std::string action = given["action"].as_string();
-        const json& requests = given["requests"];
-        const auto known = staged_actions().find(action);
-        // The action the prompt of Windows named, which the change must be.
-        bool formed = known != staged_actions().end() && action == narrow(named) && requests.is_array() &&
-            requests.size() >= 1 && requests.size() <= known->second.most;
-        for (const json& q : requests.elements())
-            formed = formed && q.is_object() && known->second.types.count(q["type"].as_string()) > 0;
-        if (!formed)
-        {
-            end(true, json::array(), "malformed");
-            return 1;
-        }
-        /*
-            What the service holds now under the members of a policy or of the resources, and the folders of the
-            account or the address of the relay the service gave with the change: a policy or rules of the activity
-            built over other settings than those the window read, folders or a relay that moved since the change was
-            staged, and values that do not fit their action (staged_values_fit()), are declined.
-        */
-        json status = json::object(), current;
-        status["type"] = "status";
-        if (!win::ask_service(status, current))
-        {
-            end(true, json::array(), "no_service");
-            return 1;
-        }
-        bool changed = false, fitting = true;
-        size_t k = 0;
-        for (const json& q : requests.elements())
-        {
-            const std::string type = q["type"].as_string();
-            const json& before = given["befores"][k++];
-            if (type == "policy" || type == "resources")
-            {
-                const json& now = current[type == "policy" ? "policy" : "resources"];
-                changed = changed || !now.is_object() || q["base"].as_string() != settings_base(now);
-            }
-            else if (type == "account_folders" || type == "relay")
-            {
-                changed = changed || !before.is_object() || q["base"].as_string() != before["base"].as_string();
-            }
-            std::string why;
-            fitting = fitting && staged_values_fit(action, q, current["relay"]["url"].as_string(), why);
-        }
-        if (!fitting || changed)
-        {
-            end(true, json::array(), !fitting ? "malformed" : "changed");
-            return 1;
-        }
-        /*
-            A change that moves data or trust off this computer asks the administrator for a short confirmation, in
-            plain words (0.9.0): joining, following, leading or no longer leading, another relay, a policy that gives
-            more of the documents, another import folder, an export. No is the button the keyboard takes first. The
-            window of this elevated program takes no input from a program of lower integrity.
-        */
-        const std::string sentence = wm::sensitive_sentence(action, requests, current, windows_language());
-        if (!sentence.empty() && MessageBoxW(nullptr, widen(sentence).c_str(), L"Albireo-Training",
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) != IDYES)
-        {
-            end(true, json::array(), "refused_by_user");
-            return 1;
-        }
-        /*
-            The service begins the change, which it refuses once its time passed: it ends declined then. A beginning
-            whose reply did not come back ends declined too, nothing being sent, so that the window does not read it as
-            sent; a service gone lets it expire.
-        */
-        json begin = json::object(), begun;
-        begin["type"] = "staged_begin";
-        begin["id"] = narrow(name);
-        if (!win::ask_service(begin, begun))
-        {
-            end(true, json::array(), "no_service");
-            return 1;
-        }
-        if (begun.contains("error"))
-        {
-            end(true, json::array(), std::string());
-            return 1;
-        }
-        // A request the service did not answer is said with the replies, so that no one reads the change as done.
-        json replies;
-        if (!send_requests(requests, replies))
-        {
-            json none = json::object();
-            none["error"] = wm::text("no_service", windows_language());
-            replies.push_back(none);
-        }
-        /*
-            The replies go back as the texts of their JSON, within what a request of the pipe carries (64 KiB): a reply
-            too long, then every reply while the whole stays too long, keeps what the window reads of it, its error,
-            its success, whether a forced end is possible and the fingerprint of a master.
-        */
-        const auto essential = [](const json& r) {
-            json kept = json::object();
-            for (const char* member : {"error", "ok", "force_possible", "fingerprint"})
-                if (r.contains(member))
-                    kept[member] = r[member];
-            return kept;
-        };
-        const auto texts_of = [&](bool shortened) {
-            json texts = json::array();
-            for (const json& r : replies.elements())
-                texts.push_back(shortened || r.dump().size() > 16384 ? essential(r).dump() : r.dump());
-            return texts;
-        };
-        json texts = texts_of(false);
-        if (texts.dump().size() > 60000)
-            texts = texts_of(true);
-        end(false, texts, std::string());
-        return 0;
+        bool opened = false;
+        const int sent = send_staged(narrow(name), narrow(named), false, &opened);
+        if (sent == 0 && opened)
+            administration_period();
+        return sent;
     }
 
     int run(HINSTANCE instance, const std::wstring& arguments)
@@ -2402,6 +2801,8 @@ namespace window_host
             ws.ending = true;
         }
         ws.actions_cv.notify_all();
+        if (ws.read_now)
+            SetEvent(ws.read_now);
         /*
             The requests under way end at once: a service that does not answer keeps no window process alive. The
             threads that have not ended ten seconds after the close end with the process.
@@ -2440,6 +2841,9 @@ namespace window_host
         close_view();
         ws.hwnd = nullptr;
         state = nullptr;
+        // The threads ended: nothing waits on the event of the readings any more.
+        if (ws.read_now)
+            CloseHandle(ws.read_now);
         if (big) DestroyIcon(big);
         if (small_icon) DestroyIcon(small_icon);
         CoUninitialize();

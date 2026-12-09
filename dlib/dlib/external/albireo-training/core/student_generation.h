@@ -126,6 +126,14 @@ namespace training
         void set_teacher(const std::string& model);
         // The corpus dropped dialogues written on documents that left it or changed (D30): the teacher writes again.
         void documents_changed();
+        /*
+            The documents of the corpus after an inventory (0.10.0): base, how many it held at the first inventory
+            of the subscription, and used, how many it holds now. A session whose students write on their documents
+            (settings.documents) has its count of dialogues grow with the documents added, used / base times the
+            count of the session, eight times at most and within the room of the workspace: the teacher writes on
+            the new documents as well.
+        */
+        void set_documents(long long base, long long used);
 
         struct state
         {
@@ -181,6 +189,9 @@ namespace training
         std::function<long long()> room_;
         passage_reader passages_;
         unsigned long documents_revision_ = 0;  // under m_, grown by documents_changed()
+        long long documents_base_ = 0, documents_used_ = 0;   // under m_ (set_documents())
+        // The count of dialogues to write with each teacher (set_documents()); the caller holds m_.
+        long long target_locked() const;
         long long backoff_ = 600;           // the next wait of a teacher that failed, thread alone
         bool held_ = false;                 // a teacher prepared and not released yet, thread alone
         std::thread thread_;

@@ -155,6 +155,13 @@ namespace training
         */
         unsigned long revision() const { return revision_; }
 
+        // The bytes of the workspace the corpus may hold (corpus_builder::set_share()), 0 for its budget alone
+        // (0.10.0).
+        void set_share(long long bytes)
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            builder_->set_share(bytes);
+        }
         // Fixed for the life of the object, the folders of the account an inventory reads staying apart from it
         // (corpus_builder::set_folders()).
         const effective_policy& policy() const { return builder_->policy(); }
@@ -182,8 +189,13 @@ namespace training
         bool unchecked_ = false;
         // True when the comparison took dialogues out of the store.
         bool compare_store(bool feeding);
-        std::shared_ptr<const std::vector<std::string>> master_data_;   // under m_
-        std::shared_ptr<const std::string> tokenizer_;                   // under m_
+        /*
+            The share of the data of the master and the tokenizer of the session, under a lock of their own (0.10.0):
+            a runner that receives them never waits for an inventory, which holds m_ for its whole run.
+        */
+        mutable std::mutex shared_m_;
+        std::shared_ptr<const std::vector<std::string>> master_data_;   // under shared_m_
+        std::shared_ptr<const std::string> tokenizer_;                   // under shared_m_
         std::unique_ptr<dialogue_store> dialogues_;
         std::unique_ptr<dialogue_store> preferences_;
         std::string tag_key_;

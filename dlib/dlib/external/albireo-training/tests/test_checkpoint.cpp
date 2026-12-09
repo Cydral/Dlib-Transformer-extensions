@@ -18,17 +18,23 @@
     once only; the local policy of the computer makes the privacy of a restored student stricter. The
     store of the workspace keeps the parts of a master sealed, in an area of their own, readable with
     the key of their record alone. A decision of the administrator taken before a stop is applied by the
-    runner of the next start, once. Records written in the layouts of earlier versions are restored.
+    runner of the next start, once; twenty decisions waiting leave under one checkpoint, in two requests to
+    the relay, and none while the store refuses that checkpoint. Records written in the layouts of earlier
+    versions are restored.
 */
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <dlib/dnn.h>
 
@@ -597,6 +603,160 @@ namespace
     }
 
     /*
+        The decisions waiting are taken together (0.10.0): twenty exclusions queued before a start leave under one
+        checkpoint, their messages in one request and the removals of their keys in another; while the store
+        refuses the checkpoint of the batch, every decision stays in the queue and nothing leaves.
+    */
+    void orders_in_one_batch()
+    {
+        struct batch_relay : public memory_relay
+        {
+            std::mutex m;
+            std::set<std::string> watched;
+            int alone = 0, keys_alone = 0;
+            std::vector<size_t> batches, removals;
+            long long deposit(const std::string& s, const std::string& box, const std::string& blob) override
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    if (watched.count(box))
+                        ++alone;
+                }
+                return memory_relay::deposit(s, box, blob);
+            }
+            void deposit_many(const std::string& s, const std::vector<std::pair<std::string, std::string>>& r)
+                override
+            {
+                size_t to_watched = 0;
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    for (const auto& x : r)
+                        to_watched += watched.count(x.first);
+                    if (to_watched > 0)
+                        batches.push_back(to_watched);
+                }
+                for (const auto& x : r)
+                    memory_relay::deposit(s, x.first, x.second);
+            }
+            void leave(const std::string&, const std::string&) override
+            {
+                std::lock_guard<std::mutex> lock(m);
+                ++keys_alone;
+            }
+            void leave_many(const std::string&, const std::vector<std::string>& keys) override
+            {
+                std::lock_guard<std::mutex> lock(m);
+                removals.push_back(keys.size());
+            }
+        } relay;
+        // A store whose record the disk refuses while fail is set.
+        struct refusing_store : public checkpoint_store
+        {
+            memory_checkpoint_store& inner;
+            std::atomic<bool> fail{false};
+            std::atomic<int> refused{0};
+            explicit refusing_store(memory_checkpoint_store& s) : inner(s) {}
+            bool has_part(const std::string& name) override { return inner.has_part(name); }
+            void put_part(const std::string& name, const std::string& bytes) override { inner.put_part(name, bytes); }
+            std::string get_part(const std::string& name) override { return inner.get_part(name); }
+            void commit(const std::string& record, const std::vector<std::string>& parts) override
+            {
+                if (fail)
+                {
+                    ++refused;
+                    throw std::runtime_error("the disk refuses the record");
+                }
+                inner.commit(record, parts);
+            }
+            bool load(std::string& record) override { return inner.load(record); }
+        };
+        const std::string session = new_identifier();
+        const session_settings settings = test_settings(4);
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        std::unique_ptr<master_engine> master(new master_engine(relay, session, seed_model.layout(), initial,
+            settings));
+        memory_checkpoint_store memory;
+        refusing_store store(memory);
+        master->set_checkpoint_store(&store);
+        // Twenty-one members, the session paused so that no round opens while the test runs.
+        std::vector<std::string> ids;
+        for (int k = 0; k < 21; ++k)
+        {
+            const key_pair sign = key_pair::generate(), agree = key_pair::generate();
+            master->admit(sign.public_der(), agree.public_der());
+            ids.push_back(sign.key_id());
+        }
+        master->pause();
+        master->step(1000);
+        const bool joined = master->members() == 21;
+        {
+            std::lock_guard<std::mutex> lock(relay.m);
+            for (int k = 0; k < 20; ++k)
+                relay.watched.insert("s." + ids[k]);
+        }
+        const std::string orders = "checkpoint-batch-" + to_hex(random_bytes(4)) + ".json";
+        struct removed_at_end
+        {
+            std::string path;
+            ~removed_at_end() { albireo::remove_file(path); }
+        } cleanup{orders};
+        master_session ms;
+        ms.orders_path = orders;
+        ms.poll_seconds = 1;
+        ms.retry_seconds = 0.1;
+        ms.retry_ceiling_seconds = 0.4;
+        // The time of the session goes on from its first step: no member falls silent while the test runs.
+        const auto origin = std::chrono::steady_clock::now();
+        const auto clock = [origin] {
+            return 1000 + static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - origin).count());
+        };
+        master_runner runner(std::move(master), store, ms, clock);
+        for (int k = 0; k < 20; ++k)
+            runner.exclude(ids[k]);
+        const bool queued = runner.snapshot().orders == 20;
+        store.fail = true;
+        runner.start();
+        for (int k = 0; k < 200 && store.refused < 3; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const master_runner::status held = runner.snapshot();
+        bool nothing = false;
+        {
+            std::lock_guard<std::mutex> lock(relay.m);
+            nothing = relay.alone == 0 && relay.keys_alone == 0 && relay.batches.empty() && relay.removals.empty();
+        }
+        check(joined && queued && store.refused >= 3 && held.orders == 20 && albireo::file_exists(orders) &&
+            nothing && !held.last_error.empty(),
+            "while the store refuses the checkpoint of a batch of decisions, each stays in the queue and nothing "
+            "leaves");
+        const unsigned long before = memory.commits();
+        store.fail = false;
+        for (int k = 0; k < 300 && (runner.snapshot().orders > 0 || runner.snapshot().members != 1); ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // The step that follows the checkpoint sends what the batch decided.
+        for (int k = 0; k < 100; ++k)
+        {
+            {
+                std::lock_guard<std::mutex> lock(relay.m);
+                if (!relay.removals.empty())
+                    break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const master_runner::status st = runner.snapshot();
+        runner.stop();
+        const unsigned long commits = memory.commits() - before;
+        check(st.orders == 0 && st.members == 1 && !albireo::file_exists(orders) && commits >= 1 && commits <= 2,
+            "twenty exclusions queued before a start leave under " + std::to_string(commits) + " checkpoint(s)");
+        std::lock_guard<std::mutex> lock(relay.m);
+        check(relay.batches == std::vector<size_t>{20} && relay.removals == std::vector<size_t>{20} &&
+            relay.alone == 0 && relay.keys_alone == 0,
+            "their messages leave in one request and the removals of their keys in another");
+    }
+
+    /*
         The records of earlier versions: a master and a student checkpointed in the layouts of versions 10, 11
         and 12 are restored by this code, the master with the contributions of its members from version 11 on.
     */
@@ -674,6 +834,7 @@ int main()
         subscription_after_restore();
         sealed_parts();
         orders_survive_a_stop();
+        orders_in_one_batch();
         earlier_records();
         restarts();
     }

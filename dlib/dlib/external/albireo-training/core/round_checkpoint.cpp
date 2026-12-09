@@ -1229,6 +1229,12 @@ namespace training
                 e->unsent_[op] = std::make_pair(round, packed);
             }
             e->storage_ = get<std::string>(in);
+            /*
+                The state restored is taken for told once the member is accepted: a restore sends no report of its own
+                for it (0.10.0). A request still pending could tell nothing: its first report tells it.
+            */
+            e->storage_told_ = e->keys_.empty() ? std::string("ok") : e->storage_;
+            e->unreported_ = true;
             // The generator of the noise, which a record before version 9 kept and none keeps now.
             if (version < 9)
             {

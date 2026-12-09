@@ -77,6 +77,8 @@ namespace window_model
         // Its contribution (D31), once an iteration drew it: the score, 0 to 1, and the iterations it stands on.
         double score = 1;
         long long drawn = 0;
+        // How the storage of its computer stands, "low" or "full", as its last report told; empty otherwise (0.10.0).
+        std::string storage;
     };
 
     /*!
@@ -111,6 +113,11 @@ namespace window_model
         // empty when nothing is chosen, which stands for the default schema.
         std::string schema;
         pool_entry chosen;                           // the computer chosen in the pool; an empty state for none
+        /*
+            The computers chosen together in the pool (0.10.0), 64 at most, chosen first among them: an assignment, an
+            exclusion and a readmission act on each of them the action fits, a teacher on chosen alone.
+        */
+        std::vector<pool_entry> chosen_all;
         long long teacher_rank = -2;                 // the teacher chosen for a member, -1 for the draw, -2 none
         int protection_level = -1;                   // a level chosen anew, -1 to keep the one of the policy
         std::string folder;                          // the folder an export goes to, empty when none was chosen
@@ -160,13 +167,25 @@ namespace window_model
             - Returns the sentence that the elevated program of the component asks an administrator to confirm, in the
               language l, before a change that moves data or trust off this computer (0.9.0): joining the session of
               its master, following a master, leading the infrastructure or no longer leading it, another address of
-              the relay, a policy that gives more of the documents of this computer (its documents given to the
-              sessions, the fictive values of Pseudalis turned off, a weaker protection, a larger daily quota, its
-              passages read by the teachers of its Albireo), another import folder, and an export. Returns "" for any
-              other change, which the prompt of Windows alone confirms. action is the action of the window, requests
-              the requests its change sends, status the state of the service before the change.
+              the relay, a policy that gives more of the documents of this computer (policy_widenings(), 0.10.0),
+              another import folder, an export, and a computer that takes part on its own again in the sessions of its
+              master (0.10.0). Returns "" for any other change. action is the action of the window, requests the
+              requests its change sends, status the state of the service before the change.
     !*/
     std::string sensitive_sentence(const std::string& action, const json& requests, const json& status, language l);
+
+    /*!
+        ensures
+            - Returns the sentence the elevated program of the component asks an administrator to confirm before a
+              change (0.10.0): sensitive_sentence() for a change that moves data or trust off this computer or lets it
+              take part on its own again, and otherwise what an action of an administrator does to the
+              infrastructure (dissolving, purging or creating a session, a new version, deleting a schema, accepting,
+              assigning, excluding or readmitting computers, assigning a teacher, removing or entering the grant of the
+              operator, forgetting the folders of the former version, installing an update). Returns "" for a change
+              of the first tier, which the prompt of Windows alone confirms for an account that is no administrator.
+    !*/
+    std::string confirmation_sentence(const std::string& action, const json& requests, const json& status,
+        language l);
 }
 }
 }

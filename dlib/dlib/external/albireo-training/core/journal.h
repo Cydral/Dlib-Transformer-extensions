@@ -62,10 +62,23 @@ namespace training
     // The days an intent done stays in the journal: a short history of the transitions, the table kept short.
     const long long intent_days = 30;
 
+    // An event of the roles the journal keeps (add_events()): its number, its time in seconds since 1970, and its
+    // words, which begin with the role that tells them ("master: ", "student: "), the service otherwise.
+    struct journal_event
+    {
+        long long id = 0;
+        long long at = 0;
+        std::string text;
+    };
+
+    // The events the journal keeps at most (0.10.0): the oldest go first.
+    const long long events_kept = 10000;
+
     /*
         The version of the tables of the journal this program writes (PRAGMA user_version of training.db); a
         journal written before the versions counts as version 1. Version 2: the index of the intents done, the
-        pages freed by a purge given back to the disk (auto_vacuum incremental).
+        pages freed by a purge given back to the disk (auto_vacuum incremental). The events of the roles (0.10.0)
+        take a table that a journal of version 2 receives when it opens, which a former program leaves alone.
     */
     const int journal_version = 2;
     // The migrations of the journal kept in the folder migration beside it, the last ones.
@@ -147,17 +160,20 @@ namespace training
         /*
             Enters a file before it exists, with the size and the SHA-256 it is planned to have when known, which
             tell a file a crash left under its final name before its completion; throws when the path is entered
-            already.
+            already. With a budget of 0 bytes or more, the entry is made only when the bytes of the registry with
+            the planned ones stay within it, checked under the same lock (0.10.0): -1 otherwise, so that two writings
+            at once never pass the budget together.
         */
         long long enter_file(const std::string& session, const std::string& path, const std::string& temp,
-            long long planned, const std::string& sha256 = std::string());
+            long long planned, const std::string& sha256 = std::string(), long long budget = -1);
         void complete_file(long long id, long long size, const std::string& sha256);
         void forget_file(long long id);
         std::vector<file_entry> files(const std::string& session = std::string());
         // The bytes of the files of one area: the size of a complete file, the planned one of a file being written.
         long long area_bytes(const std::string& session);
         bool find_file(const std::string& path, file_entry& entry);
-        // The bytes the registry holds: for each file, the larger of its reservation and its size.
+        // The bytes the registry holds: for each file, the larger of its reservation and its size, kept as the
+        // registry changes (0.10.0).
         long long registered_bytes();
 
         long long enqueue(const std::string& session, const std::string& kind, const std::string& blob);
@@ -169,7 +185,21 @@ namespace training
         void forget_document(const std::string& session, const std::string& id);
         void erase_documents(const std::string& session);
 
-        // Runs f in one transaction: either every change of f is kept, or none.
+        /*
+            The events of the roles (0.10.0), which the window lists page by page. add_events() writes events, each
+            a time and its words, in one transaction with the removal of the oldest beyond keep; events() gives count
+            events at most, the newest first, among those numbered below before (0: from the newest), of one role
+            ("master", "student", "service", or "" for all) and holding words ("" for all), the case of the letters of
+            ASCII and of Latin-1 aside, the letters of the five languages of the window; count_events()
+            counts the events of such a choice; clear_events() removes them all, their numbers never given again.
+        */
+        void add_events(const std::vector<std::pair<long long, std::string>>& events, long long keep);
+        std::vector<journal_event> events(long long before, size_t count, const std::string& role,
+            const std::string& words);
+        long long count_events(const std::string& role, const std::string& words);
+        void clear_events();
+
+        // Runs f in one transaction: either every change of f is kept, or none; a transaction f runs is part of it.
         void transaction(const std::function<void()>& f);
 
         // Gives the pages that purges freed back to the disk.
@@ -184,6 +214,9 @@ namespace training
         json migration_;
         std::unique_ptr<dlib::database> db_;
         std::recursive_mutex m_;
+        int transaction_depth_ = 0;     // under m_: the transactions open within one another
+        long long registered_total_ = -1;   // under m_: registered_bytes() as kept, -1 to read it again (0.10.0)
+        long long held_by(long long id);
     };
 
 }

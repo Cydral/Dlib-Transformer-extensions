@@ -21,7 +21,15 @@ let nextId = 1 + Math.floor(Math.random() * 1e9);
 const pending = new Map();          // the actions sent, by their identifier: their name
 const busy = new Set();             // the names of the actions under way, whose buttons wait
 const rowUi = {};                   // the controls of each row, made once and kept across the pages
-let selected = null;                // the computer chosen in the pool: {identity, key, state}
+/*
+  The computers chosen in the pool, by their identity: {identity, key, state} each (0.10.0), in the order they were
+  chosen; the line a range of Shift starts from; the column the list is sorted on and its way; the state and the words
+  that filter it.
+*/
+let chosen = new Map();
+let chosenAnchor = null;
+const POOL_MOST = 64;               // the computers one action of the pool takes (staged_actions())
+const poolView = { column: -1, down: false, state: '', words: '' };
 let schemaChoice = null;            // the schema the pages of the master show, null before any choice
 let savedSchema = null;             // the schema chosen at the last opening, which the first list takes (0.9.0)
 
@@ -150,6 +158,15 @@ function show(pageName) {
   const target = pageOf(pageName) ? pageName : 'overview';
   const visible = pagesOf(pageOf(target).section);
   currentPage = visible.includes(target) ? target : visible[0];
+  // The journal opens on its newest page, with the choice it had.
+  if (currentPage === 'journal') {
+    journal.pages = [0];
+    journal.page = null;
+    journal.error = '';
+    journal.focusFirst = false;
+    if (state) journal.told = state.events_told;
+    askJournal();
+  }
   renderShell();
   renderPage();
   updatePage();
@@ -986,13 +1003,36 @@ function actionButton(name) {
   return b;
 }
 
-// The buttons of an action, waiting while it runs, and as the state allows them otherwise.
+/*
+  The two actions of a pair share their place in their card (0.10.0, layout.pairs): the one that applies shows, the
+  first one when neither does, both while both do; an action that runs keeps its button, which waits, its partner
+  hidden until its result.
+*/
+const pairOf = new Map();
+
+function pairShows(name, pair) {
+  if (busy.has(name)) return true;
+  if (busy.has(pair.other)) return false;
+  const on = (n) => !state || state.actions[n] !== false;
+  return on(name) || (pair.first && !on(pair.other));
+}
+
+// A button of an action: waiting while it runs, shown and enabled as the state allows it otherwise.
+function drawButton(b) {
+  const name = b.dataset.action;
+  const waiting = busy.has(name);
+  b.classList.toggle('busy', waiting);
+  const pair = pairOf.get(name);
+  if (pair) b.hidden = !pairShows(name, pair);
+  else if (name === 'forget_former') b.hidden = !!state && state.actions[name] === false;
+  b.disabled = waiting || !!(state && state.actions && state.actions[name] === false) || !fitsSelection(name);
+}
+
+// The buttons of an action, and of the other action of its pair.
 function markButtons(name) {
-  for (const b of document.querySelectorAll('button[data-action="' + name + '"]')) {
-    const waiting = busy.has(name);
-    b.classList.toggle('busy', waiting);
-    b.disabled = waiting || !!(state && state.actions && state.actions[name] === false) || !fitsSelection(name);
-  }
+  const pair = pairOf.get(name);
+  for (const n of pair ? [name, pair.other] : [name])
+    for (const b of document.querySelectorAll('button[data-action="' + n + '"]')) drawButton(b);
 }
 
 // What the rows of the window hold, by their names, for the requests of an action.
@@ -1253,7 +1293,9 @@ function run(name, extra, auto) {
   const sent = fields();
   const message = JSON.stringify(Object.assign({
     type: 'action', id, action: name, fields: sent, schema: schemaChoice === null ? '' : schemaChoice,
-    identity: selected ? selected.identity : '', key: selected ? selected.key : '',
+    identity: chosen.size ? chosen.values().next().value.identity : '',
+    key: chosen.size ? chosen.values().next().value.key : '',
+    chosen: Array.from(chosen.values()).slice(0, 64).map((c) => ({ identity: c.identity, key: c.key })),
     teacher: rowControl('teacher_assigned').value, protection: level,
     policy_read: state ? state.policy_read || '' : '',
   }, extra));
@@ -1320,7 +1362,9 @@ function finish(message) {
     else autoSent.delete(label);
   }
   if (message.ok && entry.auto) autoSettling.set(entry.action, { policyRead: entry.policyRead, states: 0 });
-  if (entry.auto && !message.ok && !message.force) putBack(entry.action, message.row, entry.sent);
+  if (entry.auto && !message.ok && !message.force && !message.confirm_leave) {
+    putBack(entry.action, message.row, entry.sent);
+  }
   if (autoAgain.delete(entry.action)) autoAfterState.add(entry.action);
   // The row a refusal names, shown on its page and marked.
   if (message.row && rowUi[message.row]) {
@@ -1344,6 +1388,31 @@ function finish(message) {
       { text: t('ui_force'), style: 'danger', run: () => run(entry.action, { force: true }) },
       { text: t('ui_cancel') },
     ]);
+    return;
+  }
+  /*
+    A policy the session under way refuses (0.10.0): saved once the user accepts that this computer leaves the
+    session, its rows put back otherwise.
+  */
+  // The bar of the administration gives its button back after a failure; an emptied journal opens on its first page.
+  if (entry.action === 'end_administration' && !message.ok) {
+    $('admin-bar').dataset.shown = '';
+    renderAdminBar();
+  }
+  if (entry.action === 'purge_journal' && message.ok) {
+    journal.pages = [0];
+    journal.page = null;
+    askJournal();
+  }
+  if (message.confirm_leave) {
+    const back = () => { if (entry.auto) putBack(entry.action, null, entry.sent); };
+    dialog(layout.actions[entry.action].label, message.message, message.detail, [
+      {
+        text: t('policy_leave_save'), style: 'danger',
+        run: () => run(entry.action, { accept_leave: true }, entry.auto),
+      },
+      { text: t('ui_cancel'), run: back },
+    ], back);
     return;
   }
   // A report of the check of the confinement, line by line; nothing to say for a link opened, nor for a setting
@@ -1617,63 +1686,408 @@ function renderEvents(body, most) {
   body.appendChild(list);
 }
 
-function renderPool(body) {
-  // The line that held the focus takes it back once the table is drawn again.
-  const focused = document.activeElement && document.activeElement.dataset ?
-    document.activeElement.dataset.identity : undefined;
-  body.replaceChildren();
-  const pool = state.pool;
-  if (!pool.lines.length) {
-    body.appendChild(element('div', 'empty', pool.empty || ''));
-    selected = null;
-    for (const name of ['assign', 'exclude', 'readmit', 'assign_teacher']) markButtons(name);
+/*
+  The list of the page Journal (0.10.0): pages of a hundred events that the service reads from its journal, the newest
+  first, of one role and holding words when chosen. The first page follows the events the roles tell while it shows.
+  Without an answer of the service, the last events of the state show, with the reason. The arrows move from event to
+  event, Page Down and Page Up go to the older and the newer page.
+*/
+const journal = { pages: [0], role: '', words: '', asked: 0, told: -1, page: null, error: '', turning: false,
+  focusFirst: false, retryAt: 0 };
+let journalTimer = null;
+
+// Asks the page shown for again, or the page a turn goes to (turn): a later request replaces an earlier one.
+function askJournal(turn) {
+  journal.asked = nextId++;
+  if (turn) journal.turning = true;
+  send({ type: 'journal', id: journal.asked, before: journal.pages[journal.pages.length - 1], count: 100,
+    role: journal.role, words: journal.words });
+}
+
+function journalReceived(message) {
+  if (message.id !== journal.asked) return;
+  journal.turning = false;
+  journal.page = message.ok ? { events: message.events, more: message.more, total: message.total } : null;
+  journal.error = message.ok ? '' : message.administrator ? 'journal_admin' : 'journal_unavailable';
+  updatePage();
+}
+
+// What the card of the page Journal shows, which it is drawn again for when it changes.
+function journalContent() {
+  return [journal.page, journal.error, journal.pages.length, journal.turning,
+    journal.page ? null : state.events.slice(0, 200)];
+}
+
+/*
+  Whether the older or the newer page can be asked for now: one turn at a time, a refresh of the page shown holding
+  none back; an older page from the last event shown, a newer one from any page but the first, an empty one included.
+*/
+function journalCanTurn(older) {
+  if (journal.turning) return false;
+  if (!older) return journal.pages.length > 1;
+  return !!journal.page && journal.page.events.length > 0 && !!journal.page.more;
+}
+
+function journalPage(older, keyboard) {
+  if (!journalCanTurn(older)) return;
+  if (older) journal.pages.push(journal.page.events[journal.page.events.length - 1].id);
+  else journal.pages.pop();
+  journal.focusFirst = !!keyboard;
+  askJournal(true);
+}
+
+function journalLines(events) {
+  const list = element('div', 'events');
+  list.tabIndex = 0;
+  list.setAttribute('role', 'list');
+  events.forEach((e, k) => {
+    const line = element('div', 'event');
+    line.tabIndex = -1;
+    line.dataset.key = e.id !== undefined ? 'id' + e.id : 'at' + k;
+    line.setAttribute('role', 'listitem');
+    line.appendChild(element('div', 'time', e.time ? localTime(e.time) : ''));
+    const tone = e.role === 'master' ? 'master' : e.role === 'student' ? 'student' : 'neutral';
+    line.appendChild(element('span', 'badge ' + tone, t('event_' + e.role)));
+    line.appendChild(element('div', 'text', e.text));
+    list.appendChild(line);
+  });
+  list.addEventListener('keydown', (e) => {
+    const lines = Array.from(list.children);
+    const at = lines.indexOf(document.activeElement);
+    let next = -1;
+    if (e.key === 'ArrowDown') next = Math.min(lines.length - 1, at + 1);
+    else if (e.key === 'ArrowUp') next = Math.max(0, at < 0 ? 0 : at - 1);
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = lines.length - 1;
+    else if ((e.key === 'PageDown' || e.key === 'PageUp') && journalCanTurn(e.key === 'PageDown')) {
+      // Page Down and Page Up turn the page when one can be turned, and scroll the page otherwise.
+      e.preventDefault();
+      journalPage(e.key === 'PageDown', true);
+      return;
+    }
+    if (next < 0 || !lines.length) return;
+    e.preventDefault();
+    lines[next].focus();
+  });
+  return list;
+}
+
+function renderJournal(body) {
+  // The tools stay while the page shows: a search being typed keeps its focus when the list is drawn again.
+  let tools = body.querySelector('.journal-tools');
+  if (!tools) {
+    body.replaceChildren();
+    tools = element('div', 'journal-tools');
+    const role = element('select');
+    role.setAttribute('aria-label', t('journal_role'));
+    for (const [value, key] of [['', 'journal_all'], ['master', 'event_master'], ['student', 'event_student'],
+      ['service', 'event_service']]) {
+      const o = element('option', '', t(key));
+      o.value = value;
+      role.appendChild(o);
+    }
+    role.value = journal.role;
+    role.addEventListener('change', () => {
+      journal.role = role.value;
+      journal.pages = [0];
+      journal.focusFirst = false;
+      askJournal();
+    });
+    const words = element('input', 'journal-search');
+    words.type = 'search';
+    words.maxLength = 200;
+    words.placeholder = t('journal_search');
+    words.setAttribute('aria-label', t('journal_search'));
+    words.value = journal.words;
+    words.addEventListener('input', () => {
+      clearTimeout(journalTimer);
+      journalTimer = setTimeout(() => {
+        journal.words = words.value.trim();
+        journal.pages = [0];
+        journal.focusFirst = false;
+        askJournal();
+      }, 300);
+    });
+    const range = element('span', 'journal-range');
+    const newer = element('button', 'button standard journal-newer', t('journal_newer'));
+    newer.addEventListener('click', () => journalPage(false));
+    const older = element('button', 'button standard journal-older', t('journal_older'));
+    older.addEventListener('click', () => journalPage(true));
+    tools.append(role, words, range, newer, older);
+    body.appendChild(tools);
+    body.appendChild(element('div', 'journal-slot'));
+  }
+  const slot = body.querySelector('.journal-slot');
+  const p = journal.page;
+  tools.querySelector('.journal-newer').disabled = !journalCanTurn(false);
+  tools.querySelector('.journal-older').disabled = !journalCanTurn(true);
+  const range = tools.querySelector('.journal-range');
+  // The line that held the focus takes it back once the list is drawn again; after a page turned by the keyboard,
+  // the first line of the new page takes it.
+  const active = document.activeElement;
+  const held = active && slot.contains(active) ? (active.dataset.key || 'list') : null;
+  // The first line takes the focus after a turn by the keyboard only while the focus stayed in the list or went
+  // nowhere: a field the user moved to meanwhile keeps it.
+  const stayed = held !== null || !active || active === document.body;
+  const focusFirst = journal.focusFirst && !journal.turning && stayed;
+  if (!journal.turning) journal.focusFirst = false;
+  const refocus = () => {
+    const list = slot.querySelector('.events');
+    if (!list) return;
+    const line = focusFirst ? list.firstElementChild :
+      held ? Array.from(list.children).find((l) => l.dataset.key === held) : null;
+    if (line) line.focus({ preventScroll: !focusFirst });
+    else if (held || focusFirst) list.focus({ preventScroll: true });
+  };
+  slot.replaceChildren();
+  if (!p) {
+    // The last events of the state, with the reason the whole journal does not show.
+    range.textContent = '';
+    if (journal.error) slot.appendChild(element('p', 'note', t(journal.error)));
+    const events = state.events.slice(0, 200);
+    slot.appendChild(events.length ? journalLines(events) : element('div', 'empty', t('no_events')));
+    refocus();
     return;
   }
-  // The computer chosen stays while its identity is listed, with the key of its line: a move gives it a new one.
-  if (selected) {
-    const line = pool.lines.find((l) => l.identity === selected.identity);
-    selected = line ? { identity: line.identity, key: line.key, state: line.state } : null;
+  const from = 100 * (journal.pages.length - 1);
+  range.textContent = p.events.length ? fillText('journal_range', { from: from + 1, to: from + p.events.length,
+    total: p.total }) : '';
+  const filtered = journal.role !== '' || journal.words !== '';
+  slot.appendChild(p.events.length ? journalLines(p.events) : element('div', 'empty',
+    t(journal.pages.length > 1 ? 'journal_no_older' : filtered ? 'journal_none' : 'no_events')));
+  refocus();
+}
+
+// The lines of the pool the filters keep, in the order of the column chosen.
+function poolLines(pool) {
+  const words = poolView.words.toLowerCase();
+  const lines = pool.lines.filter((l) => (!poolView.state || l.state === poolView.state) &&
+    (!words || l.cells[0].toLowerCase().includes(words) || l.identity.toLowerCase().includes(words)));
+  if (poolView.column >= 0) {
+    const c = poolView.column;
+    lines.sort((a, b) => {
+      const order = String(a.cells[c] || '').localeCompare(String(b.cells[c] || ''), layout.language,
+        { numeric: true, sensitivity: 'base' });
+      return poolView.down ? -order : order;
+    });
+  }
+  return lines;
+}
+
+// The buttons that act on the computers chosen follow them.
+function poolChoiceChanged() {
+  for (const name of ['assign', 'exclude', 'readmit', 'assign_teacher']) markButtons(name);
+  const count = document.querySelector('.pool-count');
+  if (count) count.textContent = chosen.size ? fillText('pool_chosen', { n: chosen.size }) : '';
+}
+
+/*
+  The pool of the master (0.10.0): a click chooses a computer, Ctrl and a click add or take one away, Shift and a click
+  choose from the last one to that one, Ctrl+A every computer the filters keep, Escape none; the arrows move from
+  line to line, the space bar adds or takes away the line, Enter chooses it alone. A click on the head of a column sorts
+  the list on it, again in the other way. The tools filter the lines by their state and by words of their name or of
+  their identity; the computers chosen stay chosen while the list shows them.
+*/
+function renderPool(body) {
+  // The line or the head of a column that held the focus takes it back once the table is drawn again.
+  const focused = document.activeElement && document.activeElement.dataset ?
+    document.activeElement.dataset.identity : undefined;
+  const focusedColumn = document.activeElement && document.activeElement.dataset ?
+    document.activeElement.dataset.column : undefined;
+  const pool = state.pool;
+  // The computers chosen stay while the pool lists them, with the key and the state of their line now.
+  for (const [identity, c] of Array.from(chosen)) {
+    const line = pool.lines.find((l) => l.identity === identity);
+    if (line) chosen.set(identity, { identity, key: line.key, state: line.state });
+    else chosen.delete(identity);
+  }
+  if (!pool.lines.length) {
+    body.replaceChildren();
+    body.appendChild(element('div', 'empty', pool.empty || ''));
+    chosen.clear();
+    poolChoiceChanged();
+    return;
+  }
+  // The tools stay while the page shows: words being typed keep their focus when the table is drawn again.
+  let tools = body.querySelector('.pool-tools');
+  if (!tools) {
+    body.replaceChildren();
+    tools = element('div', 'pool-tools');
+    const states = element('select', 'pool-state');
+    states.setAttribute('aria-label', t('column_state'));
+    states.addEventListener('change', () => {
+      poolView.state = states.value;
+      renderPool(body);
+    });
+    const words = element('input', 'pool-search');
+    words.type = 'search';
+    words.maxLength = 64;
+    words.placeholder = t('pool_search');
+    words.setAttribute('aria-label', t('pool_search'));
+    words.value = poolView.words;
+    words.addEventListener('input', () => {
+      poolView.words = words.value.trim();
+      renderPool(body);
+    });
+    const count = element('span', 'pool-count');
+    count.setAttribute('aria-live', 'polite');
+    tools.append(states, words, count);
+    body.appendChild(tools);
+    body.appendChild(element('div', 'pool-slot'));
+    body.appendChild(element('p', 'pool-hint', t('pool_hint')));
+  }
+  // The states the pool holds now, each named as its lines say it.
+  const states = tools.querySelector('.pool-state');
+  const named = new Map();
+  for (const l of pool.lines) if (!named.has(l.state)) named.set(l.state, l.cells[2]);
+  if (poolView.state && !named.has(poolView.state)) poolView.state = '';
+  const options = [['', t('pool_filter_all')]].concat(Array.from(named));
+  if (states.dataset.shown !== JSON.stringify(options)) {
+    states.dataset.shown = JSON.stringify(options);
+    states.replaceChildren();
+    for (const [value, words] of options) {
+      const o = element('option', '', words);
+      o.value = value;
+      states.appendChild(o);
+    }
+  }
+  states.value = poolView.state;
+  const slot = body.querySelector('.pool-slot');
+  slot.replaceChildren();
+  const lines = poolLines(pool);
+  // An action acts on the computers the list shows: a filter lets go of the others.
+  for (const identity of Array.from(chosen.keys()))
+    if (!lines.some((l) => l.identity === identity)) chosen.delete(identity);
+  if (!lines.length) {
+    slot.appendChild(element('div', 'empty', t('pool_none_match')));
+    poolChoiceChanged();
+    return;
   }
   const wrap = element('div', 'pool-wrap');
+  // A grid whose lines are chosen (aria-selected), one of them reached by Tab, the arrows moving between them.
   const table = element('table', 'pool');
+  table.setAttribute('role', 'grid');
+  table.setAttribute('aria-multiselectable', 'true');
+  table.setAttribute('aria-label', t('column_computer'));
   const head = element('tr');
-  for (const c of pool.columns) head.appendChild(element('th', '', c));
+  pool.columns.forEach((c, i) => {
+    const th = element('th', 'sortable', c);
+    th.tabIndex = 0;
+    th.dataset.column = String(i);
+    th.setAttribute('aria-sort', poolView.column === i ? (poolView.down ? 'descending' : 'ascending') : 'none');
+    if (poolView.column === i) th.classList.add(poolView.down ? 'down' : 'up');
+    const sort = () => {
+      poolView.down = poolView.column === i ? !poolView.down : false;
+      poolView.column = i;
+      renderPool(body);
+    };
+    th.addEventListener('click', sort);
+    th.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        sort();
+      }
+    });
+    head.appendChild(th);
+  });
   const thead = element('thead');
   thead.appendChild(head);
   table.appendChild(thead);
   const tbody = element('tbody');
-  for (const line of pool.lines) {
-    const tr = element('tr', 'line' + (selected && selected.identity === line.identity ? ' selected' : ''));
-    tr.tabIndex = 0;
+  const rows = [];
+  const mark = () => {
+    for (const r of rows) {
+      const on = chosen.has(r.dataset.identity);
+      r.classList.toggle('selected', on);
+      r.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    poolChoiceChanged();
+  };
+  const choose = (line, how) => {
+    const entry = { identity: line.identity, key: line.key, state: line.state };
+    const from = how === 'range' && chosenAnchor !== null ? lines.findIndex((l) => l.identity === chosenAnchor) : -1;
+    if (how === 'toggle') {
+      if (chosen.has(line.identity)) chosen.delete(line.identity);
+      else if (chosen.size >= POOL_MOST) toast('info', t('pool_most'));
+      else chosen.set(line.identity, entry);
+      chosenAnchor = line.identity;
+    } else if (from >= 0) {
+      // From the first line of the range toward the line clicked, 64 computers at most.
+      const to = lines.findIndex((l) => l.identity === line.identity);
+      const step = to >= from ? 1 : -1;
+      chosen.clear();
+      for (let k = from; chosen.size < POOL_MOST; k += step) {
+        chosen.set(lines[k].identity, { identity: lines[k].identity, key: lines[k].key, state: lines[k].state });
+        if (k === to) break;
+      }
+      if (Math.abs(to - from) + 1 > POOL_MOST) toast('info', t('pool_most'));
+    } else {
+      chosen.clear();
+      chosen.set(line.identity, entry);
+      chosenAnchor = line.identity;
+    }
+    mark();
+  };
+  // The line Tab reaches: the one that had the focus, else the anchor of the choice, else the first.
+  const reached = lines.some((l) => l.identity === focused) ? focused :
+    lines.some((l) => l.identity === chosenAnchor) ? chosenAnchor : lines[0].identity;
+  for (const line of lines) {
+    const tr = element('tr', 'line');
+    tr.tabIndex = line.identity === reached ? 0 : -1;
     tr.dataset.identity = line.identity;
+    tr.addEventListener('focus', () => {
+      for (const r of rows) r.tabIndex = r === tr ? 0 : -1;
+    });
     line.cells.forEach((cell, i) => {
       const td = element('td', i === 1 ? 'identity' : '');
       if (i === 2) td.appendChild(element('span', 'badge ' + line.tone, cell));
       else td.textContent = cell;
       tr.appendChild(td);
     });
-    const choose = () => {
-      selected = { identity: line.identity, key: line.key, state: line.state };
-      for (const other of tbody.children) other.classList.remove('selected');
-      tr.classList.add('selected');
-      // The buttons that act on the computer chosen follow it.
-      for (const name of ['assign', 'exclude', 'readmit', 'assign_teacher']) markButtons(name);
-    };
-    tr.addEventListener('click', choose);
+    tr.addEventListener('click', (e) => choose(line, e.shiftKey ? 'range' : e.ctrlKey || e.metaKey ? 'toggle' :
+      'one'));
     tr.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
+      const at = rows.indexOf(tr);
+      if (e.key === 'Enter') {
         e.preventDefault();
-        choose();
+        choose(line, 'one');
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        choose(line, e.shiftKey ? 'range' : 'toggle');
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const next = rows[Math.max(0, Math.min(rows.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))];
+        next.focus();
+        if (e.shiftKey) choose(lines[rows.indexOf(next)], 'range');
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        rows[e.key === 'Home' ? 0 : rows.length - 1].focus();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
+        e.preventDefault();
+        chosen.clear();
+        for (const l of lines.slice(0, POOL_MOST))
+          chosen.set(l.identity, { identity: l.identity, key: l.key, state: l.state });
+        if (lines.length > POOL_MOST) toast('info', t('pool_most'));
+        mark();
+      } else if (e.key === 'Escape') {
+        chosen.clear();
+        mark();
       }
     });
+    rows.push(tr);
     tbody.appendChild(tr);
   }
   table.appendChild(tbody);
   wrap.appendChild(table);
-  body.appendChild(wrap);
+  slot.appendChild(wrap);
+  mark();
   if (focused !== undefined)
-    for (const tr of tbody.children)
+    for (const tr of rows)
       if (tr.dataset.identity === focused) tr.focus();
+  if (focusedColumn !== undefined) {
+    const th = head.children[Number(focusedColumn)];
+    if (th) th.focus({ preventScroll: true });
+  }
 }
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -1834,7 +2248,8 @@ function cardContent(card) {
   switch (card.kind) {
     case 'hero': return state.hero;
     case 'gauges': return [state.gauges, card.wide];
-    case 'events': return state.events.slice(0, currentPage === 'overview' ? 6 : 200);
+    case 'events': return currentPage === 'journal' ? journalContent() :
+      state.events.slice(0, currentPage === 'overview' ? 6 : 200);
     case 'pool': return state.pool;
     case 'waiting': return state.waiting;
     case 'graph': return state.graph;
@@ -1844,9 +2259,50 @@ function cardContent(card) {
   }
 }
 
+/*
+  The period of administration of this window (0.10.0): a bar under the head of every page says how long it still runs,
+  each change of an administrator being confirmed in a dialog of the elevated program, and its button ends it, the next
+  such change asking for the prompt of Windows again.
+*/
+function renderAdminBar() {
+  const bar = $('admin-bar');
+  const a = state && state.administration;
+  const open = !!(a && a.open);
+  bar.hidden = !open;
+  if (!open) {
+    bar.replaceChildren();
+    bar.dataset.shown = '';
+    return;
+  }
+  if (bar.dataset.shown === a.text) return;
+  // The minutes change in place: the button keeps its focus, and the text alone is announced.
+  const text = bar.querySelector('.text');
+  if (text && bar.dataset.shown) {
+    text.textContent = a.text;
+    bar.dataset.shown = a.text;
+    return;
+  }
+  bar.dataset.shown = a.text;
+  bar.replaceChildren();
+  bar.appendChild(iconElement('admin', 'shield'));
+  const said = element('div', 'text', a.text);
+  said.setAttribute('role', 'status');
+  bar.appendChild(said);
+  const end = element('button', 'button standard');
+  end.appendChild(element('span', '', a.end));
+  end.addEventListener('click', () => {
+    end.disabled = true;
+    const id = nextId++;
+    pending.set(id, { action: 'end_administration' });
+    send({ type: 'action', id, action: 'end_administration', fields: {} });
+  });
+  bar.appendChild(end);
+}
+
 function updatePage() {
   if (!state) return;
   renderServiceLine();
+  renderAdminBar();
   const page = pageOf(currentPage);
   for (const card of page.cards) {
     const el = document.querySelector('.card[data-key="' + card.key + '"]');
@@ -1860,6 +2316,7 @@ function updatePage() {
     else if (card.kind === 'facts') renderFacts(el, body, state.cards[card.key]);
     else if (card.kind === 'form') renderFacts(el, body.querySelector('.facts-slot'), state.cards[card.key]);
     else if (card.kind === 'gauges') renderGauges(body, card.wide);
+    else if (card.kind === 'events' && currentPage === 'journal') renderJournal(body);
     else if (card.kind === 'events') renderEvents(body, currentPage === 'overview' ? 6 : 200);
     else if (card.kind === 'pool') renderPool(body);
     else if (card.kind === 'waiting') renderWaiting(body);
@@ -1867,34 +2324,32 @@ function updatePage() {
     else if (card.kind === 'loss') renderLoss(body);
     else if (card.kind === 'generation') renderGeneration(body);
   }
-  // Each button that does not apply to the state is disabled, and waits while its action runs; the two of the
-  // activation show one at a time, and the forgetting of the folders of a former version shows while some remain.
-  for (const b of document.querySelectorAll('button[data-action]')) {
-    const name = b.dataset.action;
-    const applies = state.actions[name] !== false && fitsSelection(name);
-    if (name === 'enable' || name === 'disable' || name === 'forget_former') b.hidden = state.actions[name] === false;
-    b.disabled = busy.has(name) || !applies;
-  }
+  // Each button that does not apply to the state is disabled, and waits while its action runs; the two actions of a
+  // pair show one at a time, and the forgetting of the folders of a former version shows while some remain.
+  for (const b of document.querySelectorAll('button[data-action]')) drawButton(b);
 }
 
 /*
-  Whether the computer chosen in the pool fits an action that applies to it (0.9.0), as the requests of the program
-  weigh it (window_model::requests_of()): an assignment takes a computer waiting, or any computer not excluded when a
-  schema is shown; an exclusion a computer neither excluded nor leaving; a readmission an excluded one; a teacher a
-  member assigned or joining. Every other action needs no choice.
+  Whether the computers chosen in the pool fit an action that applies to them (0.9.0), as the requests of the program
+  weigh them (window_model::requests_of()), one of them at least, the action leaving the others as they are (0.10.0):
+  an assignment takes a computer waiting, or any computer not excluded when a schema is shown; an exclusion a computer
+  neither excluded nor leaving; a readmission an excluded one; a teacher one member alone, assigned or joining. Every
+  other action needs no choice.
 */
 function fitsSelection(name) {
-  const at = selected ? selected.state : '';
+  const states = Array.from(chosen.values()).map((c) => c.state);
+  const any = (f) => states.some(f);
   // A computer goes to a schema of the pool, never to the entry of a new one, which the model refuses (schema_pick).
   if (name === 'assign') {
     if (layout && schemaChoice === layout.new_schema) return false;
-    return !!selected && (schemaChoice ? at !== 'excluded' : at === 'waiting' || at === 'returning');
+    return any((at) => schemaChoice ? at !== 'excluded' : at === 'waiting' || at === 'returning');
   }
-  if (name === 'exclude') return !!selected && at !== 'excluded' && at !== 'leaving';
-  if (name === 'readmit') return !!selected && at === 'excluded';
+  if (name === 'exclude') return any((at) => at !== 'excluded' && at !== 'leaving');
+  if (name === 'readmit') return any((at) => at === 'excluded');
+  // A teacher goes to one member at a time.
   if (name === 'assign_teacher') {
     if (layout && schemaChoice === layout.new_schema) return false;
-    return !!selected && (at === 'assigned' || at === 'joining');
+    return states.length === 1 && (states[0] === 'assigned' || states[0] === 'joining');
   }
   return true;
 }
@@ -1962,11 +2417,25 @@ function onState(next) {
     show(currentPage);
     return;
   }
+  // The first page of the journal follows the events the roles tell; a page the service could not read now is asked
+  // again ten seconds later, whatever page it is.
+  const retry = !journal.page && journal.error === 'journal_unavailable' && Date.now() >= journal.retryAt;
+  if (currentPage === 'journal' && !journal.turning &&
+      ((journal.pages.length < 2 && state.events_told !== journal.told) || retry)) {
+    journal.told = state.events_told;
+    if (retry) journal.retryAt = Date.now() + 10000;
+    askJournal();
+  }
   updatePage();
 }
 
 function onLayout(next) {
   layout = next;
+  pairOf.clear();
+  for (const [first, second] of layout.pairs || []) {
+    pairOf.set(first, { other: second, first: true });
+    pairOf.set(second, { other: first, first: false });
+  }
   // The automatic action of each row that one reads.
   for (const name of Object.keys(layout.actions)) {
     if (!layout.actions[name].automatic) continue;
@@ -1991,6 +2460,7 @@ function dispatch(message) {
   else if (message.type === 'state' && layout) onState(message.state);
   else if (message.type === 'result') finish(message);
   else if (message.type === 'picked') picked(message);
+  else if (message.type === 'journal' && layout) journalReceived(message);
   else if (message.type === 'show' && layout) show(message.page);
   else if (message.type === 'notice' && layout) {
     const box = toast(message.tone || 'info', message.message, message.detail);

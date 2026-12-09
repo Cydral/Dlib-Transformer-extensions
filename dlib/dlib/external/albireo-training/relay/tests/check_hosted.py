@@ -9,14 +9,15 @@ Checks the relay once the website publishes it, leaving only rows that the relay
         test (albireo-training-grant issue ... --sessions 1 --days 1);
     python3 check_hosted.py <url> --token-file <token file> [--grant-file <grant file>]
                             [--operator-token-file <file>] [--master <fingerprint>]
-        checks the transport, the headers, the refusals and the files the relay never serves; with
-        the grant, a session under a lookup drawn here (listed to nobody else) created, a chunk of
-        the largest size written in it, read back and dropped, and the session closed whatever
-        happens in between, which the relay then reports closed; with the token of the operator, its
-        counts. A relay whose setting masters names the infrastructures it serves takes the session
-        under the infrastructure of the master named by --master alone, where the students of that
-        master pass it over, its description being signed by no master, and refuses one under a
-        lookup drawn here.
+        checks the transport, the headers, the routes the relay names, the directory of a revision
+        held (304), the refusals and the files the relay never serves; with the grant, a session
+        under a lookup drawn here (listed to nobody else) created, a chunk of the largest size
+        written in it, read back and dropped, a poll and a removal of keys of its owner, and the
+        session closed whatever happens in between, which the relay then reports closed; with the
+        token of the operator, its counts. A relay whose setting masters names the infrastructures it
+        serves takes the session under the infrastructure of the master named by --master alone,
+        where the students of that master pass it over, its description being signed by no master,
+        and refuses one under a lookup drawn here.
 
 <url> is the address of the relay, https://cydral-technology.eu/api/training/v1/. --allow-http
 serves the tests of the component against the relay of serve.sh, on the loopback alone: the server
@@ -233,6 +234,15 @@ def main(argv):
           "the installation of the token keeps the identifier its token gives (%s)" % r)
     r = call(api + "sessions", token=token)
     check(r.status == 200 and isinstance(r.json.get("sessions"), list), "the directory answers (%s)" % r)
+    check(r.headers.get("X-Training-Relay", "") == "poll, bans",
+          "the relay names the routes of version 0.10.0 (%s)" % r.headers.get("X-Training-Relay", "none"))
+    # The directory of a revision held comes back as 304 through the server of the hosting (0.10.0).
+    listed = api + "sessions?lookup=" + secrets.token_hex(16)
+    r = call(listed, token=token)
+    tag = r.headers.get("ETag", "")
+    held = call(listed, token=token, extra={"If-None-Match": tag}) if tag else r
+    check(r.status == 200 and len(tag) == 34 and held.status == 304,
+          "the directory of a revision held comes back as 304 (%s, then %s)" % (r, held))
     policies = r.headers.get_all("Content-Security-Policy") or []
     check(any("default-src 'none'" in v and "sandbox" in v for v in policies) and
           set(r.headers.get_all("X-Frame-Options") or []) == {"DENY"} and
@@ -314,6 +324,13 @@ def main(argv):
             check(r.status == 200 and r.raw == data, "the chunk is read back byte for byte (%s)" % r)
             r = call(objects, "DELETE", token)
             check(r.status == 200, "the chunk is dropped (%s)" % r)
+            # The poll of the owner and the removal of several keys pass the server and its firewall (0.10.0).
+            r = call(api + "sessions/" + sid + "/poll?master=0&space=1", token=token)
+            boxes = r.json.get("boxes") or [{}]
+            check(r.status == 200 and boxes[0].get("box") == "master" and "members" in (r.json.get("space") or {}),
+                  "the owner reads the box of its master and its room in one request (%s)" % r)
+            r = call(api + "sessions/" + sid + "/bans", "POST", token, {"keys": [secrets.token_hex(16)]})
+            check(r.status == 200 and r.json.get("removed") == 0, "the owner removes several keys at once (%s)" % r)
         finally:
             close(sid, "the session of the check")
     print("%s: %d failure(s)" % ("FAILED" if failures else "PASSED", failures))

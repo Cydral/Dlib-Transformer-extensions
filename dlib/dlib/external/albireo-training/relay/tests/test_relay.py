@@ -3,31 +3,29 @@
 """
 Checks the rights and the bounds of the relay of Albireo-Training against a running relay:
     python3 test_relay.py http://127.0.0.1:8099/api/training/v1/ [scratch folder of serve.sh]
-The owner of a session alone deposits in "all" and in the boxes of its members and reads "master";
-a member deposits in "master" and reads "all" and its own box; an installation that takes no part
-reads and writes nothing; a session admits only the installations that show the key of its
-infrastructure, and a key its owner removed joins no more; an installation holds a few keys per
-session at a time and a few more over its life, and a few open sessions; a member stores a bounded
-share of a session, given back when its objects go, and members together the quota of a session, its
-owner still writing; members writing at once in sessions of their own all get through; the
-directory lists the sessions of an infrastructure under its lookup identifier and nothing without
-one; positions count within each session; tokens are checked, sizes bounded, and a closed
-session takes nothing more while its messages stay readable. A participant learns the room it has
-left; a refusal for lack of room, for the rate or for a busy database gives the pause before a new
-attempt; the owner acknowledges the messages read, deposits several messages at once and members drop
-several objects at once. The object of a member goes to the owner alone; a page of a
-browser, a method or a type of body the programs do not use are refused, and no answer can be framed
-or run. With its scratch folder, the grants of the operator are checked (signature, relay, installation,
-validity, revocation, bound of sessions), a grant revoked or an installation banned closes their
-sessions, the operator reads the counts of the relay with its token, the installations are bounded, and with
-TRAINING_GRANT_TOOL naming
-the program albireo-training-grant, a grant it issues creates a session. The relay under test runs with the configuration of serve.sh, whose share of
-a member is 64 MiB and quota of a session 150 MiB; with its scratch folder, the settings a test changes
-(rate, reserves of the disk and of the database, bound of the directory, a database out of reach) are
-checked too, with the gate before the database: what no program sends refused before the base, the requests, the
-refusals out of form and the registrations of one address bounded, the requests at once bounded, floods of garbage
-and of valid requests sent at once reaching the base within those bounds alone, and the messages a member leaves its
-master unread bounded.
+The owner of a session alone deposits in "all" and in the boxes of its members and reads "master"; a member deposits
+in "master" and reads "all" and its own box; an installation that takes no part reads and writes nothing; a session
+admits only the installations that show the key of its infrastructure, and a key its owner removed joins no more; an
+installation holds a few keys per session at a time and a few more over its life, and a few open sessions; a member
+stores a bounded share of a session, given back when its objects go, and members together the quota of a session,
+its owner still writing; members writing at once in sessions of their own all get through; the directory lists the
+sessions of an infrastructure under its lookup identifier and nothing without one; positions count within each
+session; tokens are checked, sizes bounded, and a closed session takes nothing more while its messages stay
+readable. A participant learns the room it has left; a refusal for lack of room, for the rate or for a busy database
+gives the pause before a new attempt and names the limit that refused; the owner acknowledges the messages read,
+deposits several messages and removes several keys at once, members drop several objects at once, and a participant
+reads its boxes and its room in one poll; the directory of a revision a program holds comes back as 304. The object
+of a member goes to the owner alone; a page of a browser, a method or a type of body the programs do not use are
+refused, and no answer can be framed or run. With its scratch folder, the grants of the operator are checked
+(signature, relay, installation, validity, revocation, bound of sessions), a grant revoked or an installation banned
+closes their sessions, the operator reads the counts of the relay with its token, the installations are bounded, and
+with TRAINING_GRANT_TOOL naming the program albireo-training-grant, a grant it issues creates a session. The relay
+under test runs with the configuration of serve.sh, whose share of a member is 64 MiB and quota of a session 150
+MiB; with its scratch folder, the settings a test changes (rate, reserves of the disk and of the database, bound of
+the directory, a database out of reach) are checked too, with the gate before the database: what no program sends
+refused before the base, the requests, the refusals out of form and the registrations of one address bounded, the
+requests at once bounded, floods of garbage and of valid requests sent at once reaching the base within those bounds
+alone, and the messages a member leaves its master unread bounded.
 """
 import hashlib
 import base64
@@ -191,6 +189,20 @@ check(call(master, "POST", "sessions", body(id=named.upper()))[0] == 400 and
 check(call(master, "DELETE", "sessions/%s" % named)[0] == 200, "the named session closes")
 status, j = call(outsider, "GET", "sessions?lookup=" + lookup)
 check(status == 200 and s in [x["session"] for x in j["sessions"]], "the lookup identifier finds the session")
+# The directory of the revision a program holds comes back as 304, without its descriptions; a session created or
+# closed gives another revision (0.10.0).
+tag = last_headers.get("ETag", "")
+held = call(outsider, "GET", "sessions?lookup=" + lookup, extra={"If-None-Match": tag})[0]
+created = call(master, "POST", "sessions", body())[1]["session"]
+after_creation = call(outsider, "GET", "sessions?lookup=" + lookup, extra={"If-None-Match": tag})
+created_tag = last_headers.get("ETag", "")
+call(master, "DELETE", "sessions/%s" % created)
+after_close = call(outsider, "GET", "sessions?lookup=" + lookup, extra={"If-None-Match": created_tag})[0]
+other_tag = call(outsider, "GET", "sessions?lookup=" + lookup, extra={"If-None-Match": '"' + "0" * 32 + '"'})[0]
+check(len(tag) == 34 and held == 304 and after_creation[0] == 200 and
+      created in [x["session"] for x in after_creation[1]["sessions"]] and created_tag != tag and after_close == 200 and
+      other_tag == 200,
+      "the directory of the revision a program holds comes back as 304, a session created or closed changing it")
 status, j = call(outsider, "GET", "sessions")
 check(status == 200 and j["sessions"] == [], "without a lookup identifier the relay lists nothing")
 status, j = call(outsider, "GET", "sessions?lookup=" + secrets.token_hex(16))
@@ -490,16 +502,149 @@ check(call(space_member, "POST", "sessions/%s/objects" % sp, {"drop": ["x"]})[0]
       call(space_member, "POST", "sessions/%s/objects" % sp, {"drop": [secrets.token_hex(16)] * 257})[0] == 400,
       "a batch of removals names at most 256 objects by their identifiers")
 
+# The poll of a participant, in one request (0.10.0): a member reads its own box and the box of all after their
+# positions, with its room, as GET boxes and GET space give them; the owner reads the box of the master and its room;
+# a box the caller may not read is told refused and the others given; a poll that reads nothing is refused.
+check(last_headers.get("X-Training-Relay") == "poll, bans", "every answer names the routes of this version")
+call(space_owner, "POST", "sessions/%s/boxes/s.%s" % (sp, space_key), b"for the member", True)
+posted = call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"for the master", True)[1]["position"]
+own_read = call(space_member, "GET", "sessions/%s/boxes/s.%s?after=0" % (sp, space_key))[1]["messages"]
+all_read = call(space_member, "GET", "sessions/%s/boxes/all?after=0" % sp)[1]["messages"]
+room = call(space_member, "GET", "sessions/%s/space" % sp)[1]
+status, j = call(space_member, "GET", "sessions/%s/poll?key=%s&own=0&all=0&space=1" % (sp, space_key))
+boxes = j.get("boxes", [])
+check(status == 200 and j.get("state") == "open" and [x.get("box") for x in boxes] == ["s." + space_key, "all"] and
+      boxes[0].get("messages") == own_read and boxes[1].get("messages") == all_read and len(own_read) == 1 and
+      boxes[0].get("more") is False and j.get("space") == room,
+      "a member reads its own box, the box of all and its room in one request")
+status, j = call(space_member, "GET", "sessions/%s/poll?key=%s&own=%d&all=%d" %
+                 (sp, space_key, own_read[-1][0], all_read[-1][0]))
+check(status == 200 and [x.get("messages") for x in j.get("boxes", [])] == [[], []] and "space" not in j,
+      "after their positions, a poll reads what follows alone")
+master_read = call(space_owner, "GET", "sessions/%s/boxes/master?after=0" % sp)[1]["messages"]
+status, j = call(space_owner, "GET", "sessions/%s/poll?master=0&space=1" % sp)
+check(status == 200 and [x.get("box") for x in j.get("boxes", [])] == ["master"] and
+      j["boxes"][0].get("messages") == master_read and posted in [m[0] for m in master_read] and
+      j.get("space") == call(space_owner, "GET", "sessions/%s/space" % sp)[1],
+      "the owner reads the box of the master and its room in one request")
+status, j = call(space_member, "GET", "sessions/%s/poll?key=%s&own=0&master=0" % (sp, space_key))
+check(status == 200 and [x.get("refused") for x in j.get("boxes", [])] == [None, "box"] and
+      j["boxes"][0].get("messages") == own_read,
+      "a box the caller may not read is told refused, the others given")
+status, j = call(space_outsider, "GET", "sessions/%s/poll?all=0&space=1" % sp)
+check(status == 403 and j.get("error") == "box", "a poll that reads nothing is refused")
+second_member = installation()
+call(second_member, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))
+status, j = call(second_member, "GET", "sessions/%s/poll?key=%s&own=0&all=0" % (sp, space_key))
+owner_poll = call(space_owner, "GET", "sessions/%s/poll?key=%s&own=0&master=0" % (sp, space_key))
+check(status == 200 and [x.get("refused") for x in j.get("boxes", [])] == ["box", None] and
+      j["boxes"][1].get("messages") == all_read and owner_poll[0] == 200 and
+      [x.get("refused") for x in owner_poll[1].get("boxes", [])] == ["box", None],
+      "a member polls the box of another member's key in vain, and so does the owner, each reading its other box")
+malformed = [call(space_member, "GET", "sessions/%s/poll%s" % (sp, q)) for q in
+             ("", "?key=" + space_key, "?key=xyz&own=0", "?all=-1", "?all=0&space=2")]
+check([m[0] for m in malformed] == [400] * 5 and all(m[1].get("error") == "poll" for m in malformed),
+      "a poll names its boxes with their positions, and asks the room with 1")
+status, j = call(space_member, "GET", "sessions/%s/boxes/all?after=%d" % (sp, 10 ** 15))
+check(status == 200 and j["messages"] == [], "a position past the last one of the session reads nothing")
+
+# The owner removes several keys in one request, each as DELETE members removes it: none joins again, a key no
+# member held included; a member removes none, and a list holds 1 to 256 keys in their form (0.10.0).
+banned_members = [installation() for _ in range(3)]
+banned_keys = [secrets.token_hex(16) for _ in banned_members]
+for i, k in zip(banned_members, banned_keys):
+    call(i, "POST", "sessions/%s/members" % sp, joining(k))
+call(space_owner, "POST", "sessions/%s/boxes/s.%s" % (sp, banned_keys[0]), b"your exclusion", True)
+left_behind = call(banned_members[1], "POST", "sessions/%s/boxes/master" % sp, b"from a member", True)[1]["position"]
+never_held = secrets.token_hex(16)
+outsider_bans = call(space_outsider, "POST", "sessions/%s/bans" % sp, {"keys": banned_keys})
+status, j = call(space_owner, "POST", "sessions/%s/bans" % sp, {"keys": banned_keys + [banned_keys[0], never_held]})
+again = [call(i, "POST", "sessions/%s/members" % sp, joining(k))[0] for i, k in zip(banned_members, banned_keys)]
+check(outsider_bans[0] == 403 and outsider_bans[1].get("error") == "owner" and
+      status == 200 and j.get("removed") == 3 and again == [403] * 3 and
+      call(installation(), "POST", "sessions/%s/members" % sp, joining(never_held))[0] == 403 and
+      all(call(i, "GET", "sessions/%s/boxes/all?after=0" % sp)[0] == 403 for i in banned_members),
+      "the owner removes several keys in one request, each for good, a key no member held included")
+status, j = call(banned_members[0], "GET", "sessions/%s/poll?key=%s&own=0&all=0" % (sp, banned_keys[0]))
+master_after = call(space_owner, "GET", "sessions/%s/boxes/master?after=%d" % (sp, left_behind - 1))[1]["messages"]
+check(status == 200 and [x.get("refused") for x in j.get("boxes", [])] == [None, "box"] and
+      [base64.b64decode(m[1]) for m in j["boxes"][0].get("messages", [])] == [b"your exclusion"] and
+      left_behind not in [m[0] for m in master_after],
+      "a key removed still reads its own box, where its exclusion waits, and what its installation left goes")
+status, j = call(space_member, "POST", "sessions/%s/bans" % sp, {"keys": [space_key]})
+bad = [call(space_owner, "POST", "sessions/%s/bans" % sp, b)[0] for b in
+       ({"keys": [secrets.token_hex(16) for _ in range(257)]}, {"keys": []}, {"keys": ["xyz"]},
+        {"keys": {"a": secrets.token_hex(16)}}, {"other": 1}, {"keys": ["0" * 32] * 2000})]
+check(status == 403 and j.get("error") == "owner" and bad == [400] * 5 + [413] and
+      call(space_member, "GET", "sessions/%s/space" % sp)[0] == 200,
+      "a member removes no key, and a list holds 1 to 256 keys in their form")
+
 if WORK:
     try:
+        # A poll gives the messages of a box within the bounds of an answer, and says the box holds more.
+        call(space_owner, "POST", "sessions/%s/boxes/all" % sp, b"first of two", True)
+        call(space_owner, "POST", "sessions/%s/boxes/all" % sp, b"second of two", True)
+        override({"collect_limit": 1})
+        limited = call(space_member, "GET", "sessions/%s/poll?all=0" % sp)[1].get("boxes", [{}])[0]
+        override({"collect_bytes": 1})
+        bounded = call(space_member, "GET", "sessions/%s/poll?all=0" % sp)[1].get("boxes", [{}])[0]
+        shared = call(space_member, "GET", "sessions/%s/poll?key=%s&own=0&all=0" % (sp, space_key))[1].get("boxes", [])
+        check(len(shared) == 2 and len(shared[0].get("messages", [])) == 1 and shared[1].get("messages") == [] and
+              shared[1].get("more") is True,
+              "the boxes of a poll share the bound of its answer, which gives a first message beyond it once")
+        override({})
+        whole = call(space_member, "GET", "sessions/%s/poll?all=0" % sp)[1].get("boxes", [{}])[0]
+        check(len(limited.get("messages", [])) == 1 and limited.get("more") is True and
+              len(bounded.get("messages", [])) == 1 and bounded.get("more") is True and
+              len(whole.get("messages", [])) >= 3 and whole.get("more") is False,
+              "a poll gives the messages of a box within the bounds of an answer, and says the box holds more")
         override({"rate_per_minute": 3, "owner_rate_per_minute": 1000})
+        fresh_minute()
         member_codes = [call(space_member, "GET", "sessions/%s/space" % sp)[0] for _ in range(8)]
         paused = last_headers.get("Retry-After", "")
+        member_limit = last_headers.get("X-Training-Limit", "")
         owner_codes = [call(space_owner, "GET", "sessions/%s/space" % sp)[0] for _ in range(8)]
-        check(429 in member_codes and paused.isdigit() and 1 <= int(paused) <= 80 and owner_codes == [200] * 8,
-              "the master of an open session has a rate of its own, and a refusal for the rate gives its pause")
-        elsewhere = [call(space_owner, "GET", "sessions")[0] for _ in range(6)]
-        check(429 in elsewhere, "the requests of an owner beyond its session count against the common rate")
+        check(429 in member_codes and paused.isdigit() and 1 <= int(paused) <= 80 and owner_codes == [200] * 8 and
+              member_limit == "installation",
+              "the master of an open session has a rate of its own, and a refusal for the rate gives its pause and "
+              "names the rate of the installation")
+        elsewhere = [call(space_owner, "GET", "sessions") for _ in range(6)]
+        check(429 in [e[0] for e in elsewhere] and
+              all(e[1].get("limit") == "installation" for e in elsewhere if e[0] == 429),
+              "the requests of an owner beyond its session count against the common rate")
+        override({"rate_per_minute": 100000, "owner_rate_per_minute": 2})
+        owner_refused = [call(space_owner, "GET", "sessions/%s/space" % sp) for _ in range(4)]
+        check(owner_refused[-1][0] == 429 and owner_refused[-1][1].get("limit") == "owner" and
+              last_headers.get("X-Training-Limit") == "owner",
+              "a refusal of the rate of the master of an open session names it")
+        # Each key of a batch of removals counts against the rate of the owner, a batch taking half a minute of rate
+        # at most, and a session keeps a bounded number of bans of keys no member held, past which a removal of such
+        # a key writes nothing (0.10.0).
+        override({"rate_per_minute": 100000, "owner_rate_per_minute": 10})
+        fresh_minute()
+        sql("DELETE FROM tr_rate")
+        batches = [call(space_owner, "POST", "sessions/%s/bans" % sp,
+                        {"keys": [secrets.token_hex(16) for _ in range(4)]}) for _ in range(3)]
+        fresh_minute()
+        sql("DELETE FROM tr_rate")
+        largest = call(space_owner, "POST", "sessions/%s/bans" % sp,
+                       {"keys": [secrets.token_hex(16) for _ in range(20)]})
+        rest = [call(space_owner, "GET", "sessions/%s/space" % sp)[0] for _ in range(6)]
+        check([b[0] for b in batches] == [200, 200, 429] and batches[2][1].get("limit") == "owner" and
+              largest[0] == 200 and rest == [200] * 5 + [429],
+              "each key of a batch of removals counts against the rate of the owner, a batch taking half a minute of "
+              "rate at most")
+        unheld = sql("SELECT COUNT(*) FROM tr_bans WHERE session = '%s' AND installation = ''" % sp)
+        if unheld is not None:
+            override({"rate_per_minute": 100000, "owner_rate_per_minute": 100000, "bans_per_session": int(unheld) + 2})
+            past = [secrets.token_hex(16) for _ in range(4)]
+            status, j = call(space_owner, "POST", "sessions/%s/bans" % sp, {"keys": past})
+            kept = sql("SELECT COUNT(*) FROM tr_bans WHERE session = '%s' AND installation = ''" % sp)
+            sql("DELETE FROM tr_joins")
+            check(status == 200 and kept == str(int(unheld) + 2) and
+                  call(installation(), "POST", "sessions/%s/members" % sp, joining(past[0]))[0] == 403 and
+                  call(installation(), "POST", "sessions/%s/members" % sp, joining(past[3]))[0] == 200,
+                  "a session keeps a bounded number of bans of keys no member held")
         override({"max_member_db_bytes": 1})
         status, j = call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"x", True)
         check(status == 507 and j.get("error") == "message_quota" and last_headers.get("Retry-After") == "120" and
@@ -542,6 +687,7 @@ if WORK:
         daily_codes = [call(space_member, "PUT", "sessions/%s/objects/%s/chunks/%d" % (sp, daily, n), b"d" * 1000,
                             True)[0] for n in range(4)]
         paused = last_headers.get("Retry-After", "")
+        transfer_limit = last_headers.get("X-Training-Limit", "")
         refused_error = call(space_member, "PUT", "sessions/%s/objects/%s/chunks/9" % (sp, daily), b"d" * 1000,
                              True)[1].get("error")
         owner_read = call(space_owner, "GET", "sessions/%s/objects/%s/chunks/0" % (sp, daily))[0]
@@ -550,6 +696,7 @@ if WORK:
         transferred = sql("SELECT bytes FROM tr_transfer WHERE installation = '%s' AND day = %d" %
                           (derived(space_member), int(time.time()) // 86400))
         check(foreign_put == 403 and daily_codes == [200, 200, 200, 429] and refused_error == "daily_transfer" and
+              transfer_limit == "transfer" and
               paused.isdigit() and 86400 - int(time.time()) % 86400 - 5 <= int(paused) <= 86400 + 600 and
               owner_read == 200 and owner_refused == 429 and transferred == "3000",
               "an installation transfers the bytes of chunks of its day, the owner of the session within its own "
@@ -564,8 +711,10 @@ if WORK:
         first_join = call(outsider, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))[0]
         status, j = call(outsider, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))
         hour_pause = last_headers.get("Retry-After", "")
+        joins_limit = last_headers.get("X-Training-Limit", "")
         counted = sql("SELECT SUM(count) FROM tr_joins WHERE session = '%s' AND source = ''" % sp)
         check(refused_joins == [403, 403, 403] and first_join == 200 and status == 429 and j.get("error") == "joins" and
+              j.get("limit") == "joins" and joins_limit == "joins" and
               hour_pause.isdigit() and int(hour_pause) <= 3600 + 120 and counted == "1",
               "a session takes a bounded number of members in an hour, the attempts it refuses not counted")
         # The installations of one address take a share of that hour, and those of another address, reached here
@@ -585,8 +734,13 @@ if WORK:
         override({"dsn": "mysql:unix_socket=%s;dbname=training" % os.path.join(WORK, "absent.sock")})
         status, j = call(space_member, "GET", "sessions/%s/space" % sp)
         paused = last_headers.get("Retry-After", "")
-        check(status == 503 and j.get("error") == "busy" and paused.isdigit() and 5 <= int(paused) <= 30,
-              "a database out of reach answers busy, with the pause before a new attempt")
+        check(status == 503 and j.get("error") == "busy" and paused.isdigit() and 5 <= int(paused) <= 30 and
+              j.get("limit") == "database" and last_headers.get("X-Training-Limit") == "database",
+              "a database out of reach answers busy, with the pause before a new attempt, and names the database")
+        through = [call(space_member, "GET", "sessions/%s/poll?all=0" % sp)[1].get("error"),
+                   call(space_owner, "POST", "sessions/%s/bans" % sp, {"keys": [secrets.token_hex(16)]})[1]
+                   .get("error")]
+        check(through == ["busy", "busy"], "the gate lets the routes poll and bans through to the base")
         # The gate refuses before the database what no program sends: with the base out of reach, each refusal says
         # what it is, never busy.
         override({"dsn": "mysql:unix_socket=%s;dbname=training" % os.path.join(WORK, "absent.sock"),
@@ -627,7 +781,8 @@ if WORK:
         paused = last_headers.get("Retry-After", "")
         valid = call(space_member, "GET", "sessions/%s/space" % sp)[0]
         other = from_other_address(space_member, "sessions/%s/space" % sp)
-        check(bad == [401] * 6 and status == 429 and j.get("error") == "refused" and paused.isdigit() and
+        check(bad == [401] * 6 and status == 429 and j.get("error") == "refused" and j.get("limit") == "form" and
+              paused.isdigit() and
               1 <= int(paused) <= 30 and valid == 200 and other[0] == 403 and other[1].get("error") == "https",
               "an address past its requests out of form has them refused for a while, its valid requests going on")
         # The counters of the gate are files of its folder: removed, the address is free again.
@@ -638,14 +793,16 @@ if WORK:
         fresh_minute()
         codes = [call(space_member, "GET", "sessions/%s/space" % sp)[0] for _ in range(7)]
         paused = last_headers.get("Retry-After", "")
-        check(codes == [200] * 5 + [429] * 2 and paused.isdigit() and 1 <= int(paused) <= 70,
+        check(codes == [200] * 5 + [429] * 2 and paused.isdigit() and 1 <= int(paused) <= 70 and
+              last_headers.get("X-Training-Limit") == "address",
               "the requests of one address in a minute are bounded, with the pause to the next minute")
         for name in os.listdir(gate):
             if name.startswith("c."):
                 os.remove(os.path.join(gate, name))
         override({"gate_registrations_per_hour": 2})
         registered = [call(secrets.token_hex(32), "POST", "installations")[0] for _ in range(3)]
-        check(registered == [200, 200, 429], "the registrations of one address in an hour are bounded")
+        check(registered == [200, 200, 429] and last_headers.get("X-Training-Limit") == "registration",
+              "the registrations of one address in an hour are bounded")
         for name in os.listdir(gate):
             if name.startswith("c."):
                 os.remove(os.path.join(gate, name))
@@ -657,8 +814,8 @@ if WORK:
             status, j = call(space_member, "GET", "sessions/%s/space" % sp)
             paused = last_headers.get("Retry-After", "")
             fcntl.flock(held, fcntl.LOCK_UN)
-        check(status == 503 and j.get("error") == "busy" and paused.isdigit() and 2 <= int(paused) <= 10 and
-              call(space_member, "GET", "sessions/%s/space" % sp)[0] == 200,
+        check(status == 503 and j.get("error") == "busy" and j.get("limit") == "address" and paused.isdigit() and
+              2 <= int(paused) <= 10 and call(space_member, "GET", "sessions/%s/space" % sp)[0] == 200,
               "the requests that run at once are bounded: beyond, the relay is busy for a moment")
         # Saturation: a flood from one address, sent at once by sixteen clients, never reaches the base beyond the
         # bounds of the gate. Tokens out of form open no connection of the base, and the address is refused once
@@ -749,7 +906,8 @@ check(call(space_member, "PATCH", "sessions/%s/space" % sp)[0] == 405, "a method
 status, _ = call(space_member, "POST", "sessions/%s/boxes/master" % sp, {"text": "json"})
 check(status == 415, "a message comes as sealed bytes")
 req = urllib.request.Request(BASE + "index.php/sessions", data=b"kind=public", method="POST",
-                             headers={"X-Training-Token": space_owner, "Content-Type": "application/x-www-form-urlencoded"})
+                             headers={"X-Training-Token": space_owner,
+                                      "Content-Type": "application/x-www-form-urlencoded"})
 try:
     urllib.request.urlopen(req)
     form = 200
@@ -822,7 +980,17 @@ if WORK:
             second = j.get("session", second)
         joiner = installation()
         call(joiner, "POST", "sessions/%s/members" % first, joining(secrets.token_hex(16)))
+        # The revision of the directory follows its answer alone: a grant revoked elsewhere leaves it, one of a session
+        # it lists changes it at once (0.10.0).
+        call(joiner, "GET", "sessions?lookup=" + lookup)
+        listed_tag = last_headers.get("ETag", "")
+        override({"require_grant": True, "revoked_grants": [secrets.token_hex(16)]})
+        elsewhere_revoked = call(joiner, "GET", "sessions?lookup=" + lookup, extra={"If-None-Match": listed_tag})[0]
         override({"require_grant": True, "revoked_grants": [granted_id]})
+        listed = call(joiner, "GET", "sessions?lookup=" + lookup, extra={"If-None-Match": listed_tag})
+        check(elsewhere_revoked == 304 and listed[0] == 200 and
+              all(x["session"] != first for x in listed[1]["sessions"]),
+              "the revision of the directory follows its answer alone, a grant revoked there changing it at once")
         status, j = call(joiner, "GET", "sessions/%s" % first)
         check(status == 200 and j["state"] == "closed" and
               call(joiner, "POST", "sessions/%s/boxes/master" % first, b"x", True)[0] == 410,
@@ -976,6 +1144,10 @@ check(call(master, "POST", "sessions/%s/boxes/all" % s, b"late", True)[0] == 410
 status, j = call(student, "GET", "sessions/%s/boxes/all?after=0" % s)
 check(status == 200 and [base64.b64decode(m[1]) for m in j["messages"]] == [b"broadcast"],
       "its messages stay readable for its members until their retention")
+status, j = call(student, "GET", "sessions/%s/poll?key=%s&own=0&all=0" % (s, key))
+check(status == 200 and j.get("state") == "closed" and
+      [base64.b64decode(m[1]) for m in j["boxes"][1]["messages"]] == [b"broadcast"],
+      "a poll reads them too, and says the session is closed")
 status, j = call(outsider, "GET", "sessions/%s" % s)
 check(status == 200 and j["state"] == "closed", "and stays as a tombstone")
 print("%s: %d failure(s)" % ("FAILED" if failures else "PASSED", failures))

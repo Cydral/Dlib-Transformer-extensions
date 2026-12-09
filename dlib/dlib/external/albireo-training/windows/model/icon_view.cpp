@@ -122,10 +122,12 @@ namespace window_model
             */
             const std::string why = e["reason"].as_string();
             std::string& problem = view.engine_problems[variant];
-            if (e["retry_seconds"].is_number())
+            // The seconds before it is tried again, which move by themselves (0.10.0).
+            const json& retry = status["engine_retry"][e["variant"].as_string()];
+            if (retry.is_number())
             {
                 problem = "retry";
-                const long long seconds = std::max(0LL, e["retry_seconds"].as_int(0));
+                const long long seconds = std::max(0LL, retry.as_int(0));
                 view.retry_minutes[variant] = std::max(1LL, (seconds + 59) / 60);
             }
             else if (!e["set_aside"].as_bool(false) && (why == "processor" || why == "missing" || why == "device"))

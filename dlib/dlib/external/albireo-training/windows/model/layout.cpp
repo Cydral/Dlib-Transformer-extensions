@@ -175,6 +175,8 @@ namespace window_model
             {page::activity, "rest_minutes", "5", row_kind::number, "card_cycle", "unit_minutes"},
             {page::activity, "upload_bytes_per_second", "4000", row_kind::number, "card_cycle", "unit_kbps"},
             {page::activity, "download_bytes_per_second", "16000", row_kind::number, "card_cycle", "unit_kbps"},
+            // How often an inventory looks for new documents while the computer computes (0.10.0).
+            {page::activity, "inventory_minutes", "30", row_kind::number, "card_cycle", "unit_minutes"},
             {page::activity, "other_cpu_limit", "30", row_kind::number, "card_advanced", "unit_percent"},
             {page::activity, "other_gpu_active", "30", row_kind::number, "card_advanced", "unit_percent"},
             {page::activity, "headroom_margin", "8", row_kind::number, "card_advanced", "unit_percent"},
@@ -277,44 +279,48 @@ namespace window_model
     {
         using st = action_style;
         using r = action_reach;
+        /*
+            A plain sentence of the page asks for confirmation only before an action of the first tier that deletes
+            data or ends a membership (D21, 0.10.0); an action of an administrator is confirmed in the dialog of the
+            elevated program, which says what it does (confirmation_sentence()).
+        */
         static const std::vector<action_spec> list = {
-            {page::overview, "enable", "card_hero", st::primary},
-            // A plain sentence asks for confirmation only before an action that deletes data or ends a membership
-            // (D21): the others, a change of settings included, run at once.
-            {page::overview, "disable", "card_hero", st::standard, r::administrator},
-            {page::overview, "selftest", "card_hero"},
-            {page::session, "pause", "card_current_session"},
-            {page::session, "resume", "card_current_session"},
+            {page::overview, "enable", "card_hero", st::primary, r::local},
+            {page::overview, "disable", "card_hero", st::standard, r::local},
+            {page::overview, "selftest", "card_hero", st::standard, r::local},
+            {page::session, "pause", "card_current_session", st::standard, r::local},
+            {page::session, "resume", "card_current_session", st::standard, r::local},
             {page::session, "export", "card_current_session"},
-            {page::session, "dissolve", "card_current_session", st::danger, r::administrator, "confirm_dissolve"},
-            {page::session, "purge", "card_current_session", st::danger, r::administrator, "confirm_purge"},
+            {page::session, "dissolve", "card_current_session", st::danger},
+            {page::session, "purge", "card_current_session", st::danger},
             {page::session, "create", "card_new_session", st::primary},
             {page::session, "new_version", "card_new_session"},
-            {page::session, "destroy_schema", "card_new_session", st::danger, r::administrator,
-                "confirm_destroy_schema"},
+            {page::session, "destroy_schema", "card_new_session", st::danger},
             {page::pool, "accept", "card_pool", st::primary},
             {page::pool, "assign", "card_pool"},
             {page::pool, "readmit", "card_pool"},
-            {page::pool, "exclude", "card_pool", st::danger, r::administrator, "confirm_exclude"},
+            {page::pool, "exclude", "card_pool", st::danger},
             {page::pool, "assign_teacher", "card_teacher_assignment", st::primary},
-            {page::distillation, "generate", "card_dialogues", st::primary},
-            {page::distillation, "stop_generation", "card_dialogues"},
-            {page::distillation, "clear_generation", "card_dialogues", st::danger, r::administrator,
+            {page::distillation, "generate", "card_dialogues", st::primary, r::local},
+            {page::distillation, "stop_generation", "card_dialogues", st::standard, r::local},
+            {page::distillation, "clear_generation", "card_dialogues", st::danger, r::local,
                 "confirm_clear_generation"},
             {page::computer, "join", "card_subscription", st::primary},
-            {page::computer, "inventory", "card_subscription"},
-            {page::computer, "leave", "card_subscription", st::danger, r::administrator, "confirm_leave"},
+            {page::computer, "inventory", "card_subscription", st::standard, r::local},
+            {page::computer, "leave", "card_subscription", st::danger, r::local, "confirm_leave"},
             // The settings save themselves once their rows change (0.9.0): these actions show no button.
-            {page::computer, "save_computer", "card_computer", st::primary, r::administrator, "", true},
+            {page::computer, "save_computer", "card_computer", st::primary, r::local, "", true},
             {page::documents, "save_folders", "card_folders", st::primary, r::anyone, "", true},
             // The folders of the policy of an earlier delivery, which an administrator forgets for every account.
-            {page::documents, "forget_former", "card_folders", st::danger, r::administrator, "confirm_forget_former"},
-            {page::documents, "inventory", "card_corpus"},
-            {page::documents, "purge_datasets", "card_corpus", st::danger, r::administrator, "confirm_purge_datasets"},
-            {page::documents, "save_policy", "", st::primary, r::administrator, "", true},
-            {page::privacy, "save_policy", "", st::primary, r::administrator, "", true},
-            {page::sharing, "save_policy", "", st::primary, r::administrator, "", true},
-            {page::activity, "save_resources", "", st::primary, r::administrator, "", true},
+            {page::documents, "forget_former", "card_folders", st::danger},
+            {page::documents, "inventory", "card_corpus", st::standard, r::local},
+            {page::documents, "purge_datasets", "card_corpus", st::danger, r::local, "confirm_purge_datasets"},
+            // The events of the journal erased (0.10.0), the event that tells it opening the list again.
+            {page::journal, "purge_journal", "card_journal", st::danger, r::local, "confirm_purge_journal"},
+            {page::documents, "save_policy", "", st::primary, r::local, "", true},
+            {page::privacy, "save_policy", "", st::primary, r::local, "", true},
+            {page::sharing, "save_policy", "", st::primary, r::local, "", true},
+            {page::activity, "save_resources", "", st::primary, r::local, "", true},
             {page::connection, "save", "card_relay", st::primary, r::administrator, "", true},
             /*
                 The values of a new installation put back in the rows of the page, which then save themselves
@@ -326,19 +332,27 @@ namespace window_model
             {page::activity, "reset_defaults", "", st::standard, r::window},
             {page::connection, "reset_defaults", "", st::standard, r::window},
             {page::connection, "copy_installation", "card_relay", st::standard, r::window},
-            {page::connection, "remove_grant", "card_relay", st::danger, r::administrator, "confirm_remove_grant"},
-            {page::connection, "follow", "card_infrastructure", st::primary, r::administrator, "confirm_follow"},
-            {page::connection, "show_key", "card_infrastructure"},
-            {page::connection, "lead", "card_infrastructure", st::standard, r::administrator, "confirm_lead"},
+            {page::connection, "remove_grant", "card_relay", st::danger},
+            {page::connection, "follow", "card_infrastructure", st::primary},
+            {page::connection, "show_key", "card_infrastructure", st::standard, r::local},
+            {page::connection, "lead", "card_infrastructure"},
             // The computer stops leading its infrastructure, its identity kept on it for a lead taken again (0.9.0).
-            {page::connection, "relinquish", "card_infrastructure", st::standard, r::administrator},
+            {page::connection, "relinquish", "card_infrastructure"},
             {page::about, "open_site", "card_about", st::standard, r::window},
             {page::about, "open_project", "card_about", st::standard, r::window},
             {page::about, "check_updates", "card_updates", st::standard, r::anyone},
-            {page::about, "apply_update", "card_updates", st::primary, r::administrator},
-            {page::about, "download_update", "card_updates"},
+            {page::about, "apply_update", "card_updates", st::primary},
+            {page::about, "download_update", "card_updates", st::standard, r::local},
         };
         return list;
+    }
+
+    const std::vector<std::pair<std::string, std::string>>& action_pairs()
+    {
+        static const std::vector<std::pair<std::string, std::string>> pairs = {{"enable", "disable"},
+            {"pause", "resume"}, {"dissolve", "purge"}, {"create", "new_version"}, {"join", "leave"},
+            {"generate", "stop_generation"}, {"lead", "relinquish"}, {"apply_update", "download_update"}};
+        return pairs;
     }
 
     std::vector<std::string> rows_read(const std::string& action)

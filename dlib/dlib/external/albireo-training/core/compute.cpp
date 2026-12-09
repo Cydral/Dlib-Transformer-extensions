@@ -118,7 +118,7 @@ namespace training
 
 // ----------------------------------------------------------------------------------------
 
-    worker_client::worker_client(sender send) : send_(std::move(send))
+    worker_client::worker_client(sender send, sender try_send) : send_(std::move(send)), try_send_(std::move(try_send))
     {
     }
 
@@ -174,6 +174,43 @@ namespace training
         json m = json::object();
         m["type"] = "cancel";
         m["id"] = id;
+        const std::vector<std::string> frames(1, m.dump());
+        if (!try_send_)
+        {
+            send_(frames);
+            return;
+        }
+        /*
+            A pipe another writer holds is the request of this client being written, or a control of the service: the
+            cancellation waits for the end of that writing, and the thread of the request sends it, once its frames
+            are written or from its wait for the answer (0.10.0).
+        */
+        if (try_send_(frames))
+            return;
+        std::lock_guard<std::mutex> lock(m_);
+        if (!answered_ && waiting_ == id)
+        {
+            pending_cancel_ = id;
+            cv_.notify_all();
+        }
+    }
+
+    void worker_client::release(const std::string& why)
+    {
+        long long id = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            id = answered_ ? 0 : waiting_;
+            if (id == 0)
+                return;
+            last_abandon_ = why.empty() ? std::string("released") : why;
+            // The request waiting now fails; the next one waits for its own answer (abandoned_ unchanged).
+            ++abandons_;
+            cv_.notify_all();
+        }
+        json m = json::object();
+        m["type"] = "cancel";
+        m["id"] = id;
         send_(std::vector<std::string>(1, m.dump()));
     }
 
@@ -213,9 +250,31 @@ namespace training
         if (!sent)
         {
             waiting_ = 0;
+            pending_cancel_ = 0;
             throw failure("the pipe of the worker is closed", true);
         }
-        cv_.wait(lock, [this, abandons] { return answered_ || abandons_ != abandons; });
+        // A cancellation that found the pipe taken (cancel()) leaves from this thread, which may wait for the pipe.
+        const auto cancel_pending = [&] {
+            if (pending_cancel_ != id)
+                return;
+            pending_cancel_ = 0;
+            json m = json::object();
+            m["type"] = "cancel";
+            m["id"] = id;
+            lock.unlock();
+            send_(std::vector<std::string>(1, m.dump()));
+            lock.lock();
+        };
+        // One asked while the frames were written leaves now, one asked during the wait for the answer at once.
+        cancel_pending();
+        while (!answered_ && abandons_ == abandons)
+        {
+            cv_.wait(lock, [this, abandons, id] {
+                return answered_ || abandons_ != abandons || pending_cancel_ == id;
+            });
+            cancel_pending();
+        }
+        pending_cancel_ = 0;
         waiting_ = 0;
         if (!answered_)
             throw failure(last_abandon_, true);

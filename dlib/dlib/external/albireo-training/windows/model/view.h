@@ -64,6 +64,16 @@ namespace window_model
               its margin of pause, returns null and sets row to its label; row is empty otherwise.
     !*/
     json resources_of(const std::map<std::string, std::string>& fields, const json& current, std::string& row);
+
+    /*!
+        ensures
+            - Returns a page of the list of events for the page Journal (0.10.0) from reply, the answer of the service
+              to a request "journal" (null when it did not answer): "ok", and with it "events", each with its "id",
+              its "time", the role that tells it ("master", "student" or "service") and its "text", the newest first,
+              "more" (whether older events remain) and "total" (the events of the choice); "error" otherwise, with
+              "administrator" when the list is the administrators' to read.
+    !*/
+    json journal_page(const json& reply);
 }
 }
 }

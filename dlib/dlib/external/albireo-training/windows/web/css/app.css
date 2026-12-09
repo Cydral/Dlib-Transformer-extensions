@@ -187,6 +187,19 @@ button { cursor: pointer; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
 @media (max-width: 1080px) { .grid { grid-template-columns: minmax(0, 1fr); } }
 
+.admin-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--caution);
+  border-radius: 8px;
+  background: var(--caution-bg);
+}
+.admin-bar[hidden] { display: none; }
+.admin-bar .text { flex: 1; min-width: 0; }
+.admin-bar .icon { flex: none; }
 .schema-bar {
   display: flex; align-items: center; gap: 14px; margin-bottom: 18px; padding: 12px 16px;
   background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
@@ -284,11 +297,11 @@ button { cursor: pointer; }
 .row.invalid input:not([type="checkbox"]) { border-color: var(--critical); }
 .control { display: flex; align-items: center; gap: 8px; min-width: 0; justify-content: flex-end; }
 .row.full .control { justify-content: flex-start; flex-wrap: wrap; }
-input[type="text"], input[type="number"], select {
+input[type="text"], input[type="number"], input[type="search"], select {
   width: 100%; min-width: 0; height: 34px; border-radius: 8px; border: 1px solid var(--border-strong);
   background: var(--bg-input); padding: 0 10px; outline: none;
 }
-input[type="text"]:focus, input[type="number"]:focus, select:focus {
+input[type="text"]:focus, input[type="number"]:focus, input[type="search"]:focus, select:focus {
   border-color: var(--blue-strong); box-shadow: 0 0 0 3px var(--bg-active);
 }
 .row .guide-error { color: var(--critical); font-size: 12.5px; margin-top: 4px; }
@@ -464,6 +477,15 @@ input.number { width: 110px; text-align: right; }
 .event .time { color: var(--text-faint); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .event .text { overflow-wrap: anywhere; font-size: 13.5px; }
 .event .badge { justify-self: start; font-size: 11.5px; padding: 2px 8px; }
+.event:focus-visible { outline: 2px solid var(--blue-strong); outline-offset: 2px; border-radius: 6px; }
+.events:focus-visible { outline: 2px solid var(--blue-strong); outline-offset: 4px; border-radius: 6px; }
+/* The tools of the page Journal: the role, the words, the range shown and the pages (0.10.0). */
+.journal-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.journal-tools select { width: auto; }
+.journal-tools .journal-search { flex: 1 1 180px; min-width: 140px; }
+.journal-tools .journal-range { margin-left: auto; color: var(--text-faint); font-size: 12.5px;
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+.journal-slot .note { margin: 0 0 10px; color: var(--text-soft); font-size: 12.5px; }
 
 /* The pool of the master. */
 .pool { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13.5px; }
@@ -478,6 +500,17 @@ input.number { width: 110px; text-align: right; }
 .pool tr.line:focus-visible { outline: 2px solid var(--blue-strong); outline-offset: -2px; }
 .pool td.identity { font-family: var(--mono); font-size: 12px; color: var(--text-soft); }
 .pool-wrap { overflow-x: auto; }
+/* The sort of the pool on a column, the tools that filter it and the count of the computers chosen (0.10.0). */
+.pool th.sortable { cursor: pointer; user-select: none; }
+.pool th.sortable:hover { color: var(--text); }
+.pool th.sortable:focus-visible { outline: 2px solid var(--blue-strong); outline-offset: -2px; }
+.pool th.up::after { content: " \25B2"; font-size: 9px; }
+.pool th.down::after { content: " \25BC"; font-size: 9px; }
+.pool-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.pool-tools select { width: auto; }
+.pool-tools .pool-search { flex: 1 1 180px; min-width: 140px; }
+.pool-tools .pool-count { margin-left: auto; color: var(--text-soft); font-size: 12.5px; white-space: nowrap; }
+.pool-hint { margin: 8px 0 0; color: var(--text-faint); font-size: 12px; }
 
 /* The drawing of the session and the curve of the loss. */
 .graph svg, .loss svg { width: 100%; height: auto; display: block; }

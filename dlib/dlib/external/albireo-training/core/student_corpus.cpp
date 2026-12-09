@@ -182,18 +182,47 @@ namespace training
                 return visit(f, why);
             });
         };
+        /*
+            A reading the cancel cut short (its collector ended by the service, 0.10.0) stops the inventory as well,
+            its document never recorded as unreadable.
+        */
         const corpus_builder::reader cancellable_read = [&](const file_facts& f) {
             if (cancelled_)
                 throw inventory_stopped("the subscription ended");
-            return read(f);
+            try
+            {
+                return read(f);
+            }
+            catch (const inventory_stopped&)
+            {
+                throw;
+            }
+            catch (...)
+            {
+                if (cancelled_)
+                    throw inventory_stopped("the subscription ended");
+                throw;
+            }
         };
+        /*
+            The pseudonymizer and the readiness stop the inventory as the reader does (0.10.0): a cancel never lets
+            the inventory record, one by one, the documents left to pseudonymize; nor does the builder go on to the
+            next document (stopped).
+        */
         const corpus_builder::pseudonymizer cancellable_pseudo = [&](std::string& text, const std::string& document,
             std::string& by) {
-            return !cancelled_ && pseudo && pseudo(text, document, by);
+            if (cancelled_)
+                throw inventory_stopped("the subscription ended");
+            return pseudo && pseudo(text, document, by);
         };
-        const corpus_builder::readiness cancellable_ready = [&] { return !cancelled_ && (!ready || ready()); };
+        const corpus_builder::readiness cancellable_ready = [&] {
+            if (cancelled_)
+                throw inventory_stopped("the subscription ended");
+            return !ready || ready();
+        };
         const corpus_builder::counts c = builder_->update(cancellable_walk, now, cancellable_read,
-            pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready);
+            pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready,
+            [this] { return cancelled_.load(); });
         // The worker of a session whose students write their dialogues receives the dialogues alone: a document
         // added or removed changes nothing it was given, unless it receives the documents as well (D18).
         if ((c.added > 0 || c.removed > 0) && (!builder_->policy().generated || mixes()))
@@ -334,9 +363,12 @@ namespace training
 
     size_t student_corpus::documents()
     {
-        std::lock_guard<std::mutex> lock(m_);
         if (builder_->policy().master_data)
+        {
+            std::lock_guard<std::mutex> lock(shared_m_);
             return master_data_ ? master_data_->size() : 0;
+        }
+        std::lock_guard<std::mutex> lock(m_);
         if (dialogues_ && !mixes())
             return static_cast<size_t>(dialogues_->count());
         return builder_->corpus_files().size() + (dialogues_ ? static_cast<size_t>(dialogues_->generated()) : 0);
@@ -344,14 +376,14 @@ namespace training
 
     void student_corpus::set_master_data(std::shared_ptr<const std::vector<std::string>> documents)
     {
-        std::lock_guard<std::mutex> lock(m_);
+        std::lock_guard<std::mutex> lock(shared_m_);
         master_data_ = std::move(documents);
         ++revision_;
     }
 
     void student_corpus::set_tokenizer(std::shared_ptr<const std::string> serialized)
     {
-        std::lock_guard<std::mutex> lock(m_);
+        std::lock_guard<std::mutex> lock(shared_m_);
         tokenizer_ = std::move(serialized);
         ++revision_;
     }
@@ -371,7 +403,7 @@ namespace training
         else if (a->vocabulary != 256)
         {
             {
-                std::lock_guard<std::mutex> lock(m_);
+                std::lock_guard<std::mutex> lock(shared_m_);
                 tokenizer = tokenizer_;
             }
             if (!tokenizer || tokenizer->empty())
@@ -384,10 +416,10 @@ namespace training
         if (builder_->policy().master_data)
         {
             std::shared_ptr<const std::vector<std::string>> share;
+            if (cancelled_)
+                throw worker_failure("the subscription ended");
             {
-                std::lock_guard<std::mutex> lock(m_);
-                if (cancelled_)
-                    throw worker_failure("the subscription ended");
+                std::lock_guard<std::mutex> lock(shared_m_);
                 share = master_data_;
             }
             if (!share || share->empty())

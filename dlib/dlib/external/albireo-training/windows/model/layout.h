@@ -4,6 +4,7 @@
 #define ALBIREO_TRAINING_WINDOWS_MODEL_LAYOUT_H_
 
 #include <string>
+#include <utility>
 #include <vector>
 
 /*
@@ -52,11 +53,14 @@ namespace window_model
     enum class action_style { primary, standard, danger };
 
     /*
-        Who may run an action: an administrator, who confirms it through the prompt of Windows, the elevated program
-        of the component then sending it at once (D20, D21); any user of the computer, the folders of an account
-        among them; or the window alone, which asks nothing of the service (a copy, a link).
+        Who may run an action: an administrator, who confirms it in a dialog of the elevated program of the component,
+        which the prompt of Windows starts once for a period of administration and which then sends it at once (D20,
+        D21, 0.10.0); an administrator of the computer from its window without elevation, for a change that keeps the
+        documents and the trust of this computer on it, the service asking for that consent when the change gives more
+        or comes from another account (local, 0.10.0); any user of the computer, the folders of an account among
+        them; or the window alone, which asks nothing of the service (a copy, a link).
     */
-    enum class action_reach { administrator, anyone, window };
+    enum class action_reach { administrator, local, anyone, window };
 
     struct card_spec
     {
@@ -130,6 +134,11 @@ namespace window_model
     const std::vector<card_spec>& cards();
     const std::vector<row_spec>& rows();
     const std::vector<action_spec>& actions();
+    /*
+        The pairs of actions that share their place in a card (0.10.0), the one the state allows showing alone: the
+        first and the second of each, the first shown when neither applies. Their two states exclude each other.
+    */
+    const std::vector<std::pair<std::string, std::string>>& action_pairs();
 
     // Whether a page belongs to the computer that leads its infrastructure alone: the pages of the master, which act
     // on the schema the bar above their cards chooses (the row "schema").

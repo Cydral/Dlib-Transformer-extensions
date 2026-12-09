@@ -356,7 +356,7 @@ namespace
 
     void acceptance()
     {
-        // Three members join at once and the first acceptance deposited fails once.
+        // Three members join at once and the first acceptance deposited fails once, alone or in its batch.
         failing_relay relay;
         const std::string session = new_identifier();
         session_settings s = base_settings();
@@ -371,7 +371,7 @@ namespace
         for (auto& st : c.students)
             st->subscribe(offer);
         relay.fail = [&](const std::string& op, const std::string& box) {
-            return op == "deposit" && box.compare(0, 2, "s.") == 0 && relay.fired == 0;
+            return (op == "batch" || (op == "deposit" && box.compare(0, 2, "s.") == 0)) && relay.fired == 0;
         };
         long long now = 1000;
         drive(master, c, now, 20000, [] {});
@@ -455,7 +455,8 @@ namespace
     {
         // Forty members, ten of them excluded: each exclusion costs the master its message of exclusion,
         // and the ten lead to one new epoch before the next content to all, whose key goes to the thirty
-        // members that stay in one batch, each copy in the box of its member.
+        // members that stay in one batch, each copy in the box of its member. The admissions of the forty left
+        // in batches of their own (0.10.0).
         failing_relay relay;
         const std::string session = new_identifier();
         session_settings s = base_settings();
@@ -473,18 +474,18 @@ namespace
         long long now = 1000;
         for (int i = 0; i < 20 && master.history().empty(); ++i)
             master.step(now);
-        const long long before = relay.deposits;
+        const long long before = relay.deposits, batches = relay.batches, batched = relay.batched;
         for (int k = 0; k < 10; ++k)
             master.exclude(c.students[static_cast<size_t>(k)]->key_id(), "harmful_updates");
-        const bool messages = relay.deposits - before == 10 && relay.batches == 0;
-        for (int i = 0; i < 50 && relay.batches == 0; ++i)
+        const bool messages = relay.deposits - before == 10 && relay.batches == batches;
+        for (int i = 0; i < 50 && relay.batches == batches; ++i)
         {
             for (auto& st : c.students)
                 st->step(now);
             master.step(now);
             now += 600;
         }
-        check(messages && relay.batches == 1 && relay.batched == 30,
+        check(messages && relay.batches == batches + 1 && relay.batched - batched == 30,
             "departures cost the master their exclusions and one batch of keys for the members that stay");
     }
 
@@ -1031,6 +1032,177 @@ namespace
         out.flush(r, "s", nullptr, 3001);
         check(one_ack && r.batches == std::vector<size_t>{5} && out.empty(),
             "consecutive removals leave in one request, one acknowledgment for a box");
+    }
+
+    // A refusal of the relay for good, as a relay of the website answers it.
+    class refused_for_good : public relay_unavailable
+    {
+    public:
+        refused_for_good() : relay_unavailable("the relay refused the batch") {}
+        bool transient() const override { return false; }
+        bool answered() const override { return true; }
+    };
+
+    /*
+        The sendings to the boxes of the members and the removals of keys outside any operation leave in two
+        requests, the deposits first (0.10.0): a message to all ends the run; a batch refused for good goes one
+        sending at a time; 600 deposits leave in two batches.
+    */
+    void outbox_member_runs()
+    {
+        struct run_relay : public memory_relay
+        {
+            std::vector<std::string> calls;
+            bool refuse_batch = false;
+            long long deposit(const std::string& s, const std::string& box, const std::string& blob) override
+            {
+                calls.push_back("deposit " + box);
+                return memory_relay::deposit(s, box, blob);
+            }
+            void deposit_many(const std::string& s, const std::vector<std::pair<std::string, std::string>>& r)
+                override
+            {
+                if (refuse_batch)
+                    throw refused_for_good();
+                calls.push_back("batch " + std::to_string(r.size()));
+                for (const auto& m : r)
+                    memory_relay::deposit(s, m.first, m.second);
+            }
+            void leave(const std::string&, const std::string& key) override
+            {
+                calls.push_back("leave " + key);
+            }
+            void leave_many(const std::string&, const std::vector<std::string>& keys) override
+            {
+                calls.push_back("leaves " + std::to_string(keys.size()));
+            }
+        } r;
+        relay_outbox out(true, 7);
+        const std::string a = std::string(32, 'a'), b = std::string(32, 'b');
+        out.deposit("s." + a, "exclusion of a");
+        out.leave(a);
+        out.deposit("s." + b, "exclusion of b");
+        out.leave(b);
+        out.deposit("all", "epoch");
+        out.deposit("s." + a, "late");
+        out.flush(r, "s", nullptr, 1000);
+        const std::vector<std::string> grouped = {"batch 2", "leaves 2", "deposit all", "deposit s." + a};
+        check(r.calls == grouped && out.empty() && r.collect("s", "s." + a, 0).size() == 2,
+            "deposits to the boxes of members and removals leave in two requests, a message to all ending the run");
+        r.calls.clear();
+        r.refuse_batch = true;
+        out.deposit("s." + a, "one");
+        out.deposit("s." + b, "two");
+        out.flush(r, "s", nullptr, 1001);
+        const std::vector<std::string> alone = {"deposit s." + a, "deposit s." + b};
+        check(r.calls == alone && out.empty(), "a batch the relay refuses for good goes one sending at a time");
+        r.calls.clear();
+        r.refuse_batch = false;
+        for (int k = 0; k < 600; ++k)
+            out.deposit("s." + a, "message " + std::to_string(k));
+        out.flush(r, "s", nullptr, 1002);
+        const std::vector<std::string> two = {"batch 512", "batch 88"};
+        check(r.calls == two && out.empty(), "600 deposits to the boxes of members leave in two batches");
+
+        // Deposits sent and removals refused for a while: only the removals stay, for the next flush.
+        struct removals_fail : public memory_relay
+        {
+            bool fail = true;
+            int batches = 0, removals = 0;
+            void deposit_many(const std::string& s, const std::vector<std::pair<std::string, std::string>>& r)
+                override
+            {
+                ++batches;
+                for (const auto& m : r)
+                    memory_relay::deposit(s, m.first, m.second);
+            }
+            void leave_many(const std::string&, const std::vector<std::string>& keys) override
+            {
+                if (fail)
+                    throw relay_unavailable("the relay does not answer");
+                removals += static_cast<int>(keys.size());
+            }
+        } partial;
+        relay_outbox again(true, 9);
+        again.deposit("s." + a, "exclusion of a");
+        again.leave(a);
+        again.deposit("s." + b, "exclusion of b");
+        again.leave(b);
+        bool transient = false;
+        try { again.flush(partial, "s", nullptr, 2000); }
+        catch (const unavailable& e) { transient = e.transient(); }
+        const bool removals_left = again.size() == 2 && partial.batches == 1 &&
+            partial.collect("s", "s." + a, 0).size() == 1;
+        partial.fail = false;
+        again.flush(partial, "s", nullptr, 2001);
+        check(transient && removals_left && again.empty() && partial.batches == 1 && partial.removals == 2,
+            "deposits sent and removals refused for a while leave the removals alone for the next flush");
+
+        // The outbox of a master keeps its chunks and the manifest behind them when the transfers of its day are
+        // refused: the refusal is transient there, and the members never read a manifest of chunks it dropped.
+        struct spent_day : public memory_relay
+        {
+            bool spent = true;
+            void put_chunk(const std::string& s, const std::string& object, size_t index, const std::string& bytes)
+                override
+            {
+                if (spent)
+                    throw quota_refusal("the transfers of the day of this installation are spent", 3600, false);
+                memory_relay::put_chunk(s, object, index, bytes);
+            }
+        } day;
+        relay_outbox master_out(true, 11);
+        master_out.put_chunk("direction", 0, "first");
+        master_out.put_chunk("direction", 1, "second");
+        master_out.deposit("all", "manifest of the direction");
+        bool kept_back = false;
+        try { master_out.flush(day, "s", nullptr, 3000); }
+        catch (const unavailable& e) { kept_back = e.transient() && e.quota(); }
+        const bool all_kept = master_out.size() == 3 && day.collect("s", "all", 0).empty();
+        day.spent = false;
+        master_out.flush(day, "s", nullptr, 3001);
+        std::string chunk;
+        check(kept_back && all_kept && master_out.empty() && day.get_chunk("s", "direction", 1, chunk) &&
+            chunk == "second" && day.collect("s", "all", 0).size() == 1,
+            "the outbox of a master keeps its chunks and their manifest while the transfers of its day are refused");
+    }
+
+    /*
+        A relay without room for a round is asked again at the pause it gave, and the master tells its members why
+        no round opens (0.10.0).
+    */
+    void room_asked_at_its_pause()
+    {
+        struct no_room : public memory_relay
+        {
+            int asked = 0;
+            relay_space space(const std::string& session) override
+            {
+                ++asked;
+                relay_space out = memory_relay::space(session);
+                out.members = 0;
+                out.retry_after = 120;
+                return out;
+            }
+        } relay;
+        const std::string session = new_identifier();
+        session_settings s = base_settings();
+        master_engine master(relay, session, layout_of(), initial_state(), s);
+        student_privacy p;
+        p.local_data = false;
+        cohort c;
+        student_engine* st = c.add(relay, session, master, s, p, 360);
+        master.admit(st->sign_public(), st->agree_public());
+        long long now = 1000;
+        for (int k = 0; k < 60; ++k)
+        {
+            try { master.step(now); } catch (const unavailable&) {}
+            try { st->step(now); } catch (const unavailable&) {}
+            now += 10;
+        }
+        check(relay.asked >= 4 && relay.asked <= 6 && master.history().empty(),
+            "a relay without room for a round is asked again at the pause it gave (" + std::to_string(relay.asked) +
+            " questions in 600 s)");
     }
 
     void cohort_of_rounds()
@@ -1723,8 +1895,8 @@ namespace
     void stuck_member()
     {
         // A member that never receives the state of its admission keeps reporting every day and asks its
-        // master for the state once a day: its master sends it again three times, then excludes it, which
-        // its signature decides, and the others go on.
+        // master for the state at once, then once a day (0.10.0): its master sends it again three times, then
+        // excludes it, which its signature decides, and the others go on.
         memory_relay relay;
         blind_relay blind(relay);
         const std::string session = new_identifier();
@@ -1751,8 +1923,8 @@ namespace
                 left_at = now;
         });
         std::printf("     the member without its state was excluded after %.1f days\n", (left_at - 1000) / 86400.0);
-        check(master.finished() && c.students[0]->end_reason() == "out_of_sync" && left_at - 1000 > 3 * 86400 &&
-              left_at - 1000 < 7 * 86400 && master.members() == 2 && all_with_master(c, master, 1),
+        check(master.finished() && c.students[0]->end_reason() == "out_of_sync" && left_at - 1000 > 2 * 86400 &&
+              left_at - 1000 < 6 * 86400 && master.members() == 2 && all_with_master(c, master, 1),
             "a member that never receives its state asks for it again, then its master excludes it");
     }
 
@@ -1832,6 +2004,8 @@ int main()
         budget();
         kept_directions_only();
         outbox_under_saturation();
+        outbox_member_runs();
+        room_asked_at_its_pause();
         cohort_of_rounds();
         cohort_of_the_room();
         update_waits_for_room();

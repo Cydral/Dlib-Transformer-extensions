@@ -74,7 +74,10 @@
     A stop of the service ends the
     requests to the relay in progress (http_cancel_all()) and those of the worker before the roles
     stop, and a stop of the roles ends the collector of an inventory under way, whose documents keep
-    their decisions.
+    their decisions. The roles tick on two threads of their own (0.10.0), that of the student and that
+    of the master, so that the loop of the roles never waits for the relay; a stop of the roles ends
+    their requests, those of the installations of the host and those to Pseudalis that its purges,
+    the inventory and a reading of the data of a master wait for, and no other request of the process.
     A session open without a fresh report of its agent holds the computation back (agent_missing)
     while the settings wait for the idle computer or pause for a full screen: its input and its
     display are unknown. A logon, an unlock or a connection to a session counts as an input.
@@ -109,7 +112,9 @@ int main()
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
@@ -129,6 +134,7 @@ int main()
 #include "../../albireo/host/certificates.h"
 #include "../../albireo/host/http_fetch.h"
 #include "../../albireo/windows/service_client.h"
+#include "../common/status_parts.h"
 #include "../common/version.h"
 #include "../core/channel.h"
 #include "../core/collector.h"
@@ -149,6 +155,7 @@ int main()
 #include "../windows/admin_only.h"
 #include "../windows/leftovers.h"
 #include "../windows/confine.h"
+#include "../windows/file_rename.h"
 #include "../windows/setup_lock.h"
 #include "../windows/sensors.h"
 
@@ -230,6 +237,43 @@ namespace
             return std::string();
         const std::string sid = narrow(text.p);
         return sid_form(sid) ? sid : std::string();
+    }
+
+    /*
+        Whether the token names the group sid among its groups, for denying alone as well: the token of an
+        administrator whose program runs without elevation holds the group of the administrators that way (0.10.0).
+    */
+    bool token_names_group(HANDLE token, PSID group)
+    {
+        DWORD size = 0;
+        GetTokenInformation(token, TokenGroups, nullptr, 0, &size);
+        if (size == 0)
+            return false;
+        std::vector<unsigned char> buffer(size);
+        if (!GetTokenInformation(token, TokenGroups, buffer.data(), size, &size))
+            return false;
+        const TOKEN_GROUPS* groups = reinterpret_cast<const TOKEN_GROUPS*>(buffer.data());
+        for (DWORD k = 0; k < groups->GroupCount; ++k)
+            if (EqualSid(groups->Groups[k].Sid, group))
+                return true;
+        return false;
+    }
+
+    // Whether the token runs at the medium level of integrity or above: a program of low integrity speaks for no
+    // administrator (0.10.0).
+    bool token_medium_or_above(HANDLE token)
+    {
+        DWORD size = 0;
+        GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
+        if (size == 0)
+            return false;
+        std::vector<unsigned char> buffer(size);
+        if (!GetTokenInformation(token, TokenIntegrityLevel, buffer.data(), size, &size))
+            return false;
+        const PSID label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer.data())->Label.Sid;
+        if (!IsValidSid(label) || *GetSidSubAuthorityCount(label) == 0)
+            return false;
+        return *GetSidSubAuthority(label, *GetSidSubAuthorityCount(label) - 1) >= SECURITY_MANDATORY_MEDIUM_RID;
     }
 
     /*
@@ -832,6 +876,44 @@ namespace
         return false;
     }
 
+    /*
+        The requests to Pseudalis of the purges of a host (0.10.0): each purge holds a cancellable of its own while it
+        runs, whatever its thread, so that cancel() ends them all; a purge that starts after cancel() fails at once.
+    */
+    class purge_requests
+    {
+    public:
+        std::shared_ptr<albireo::cancellable> open()
+        {
+            const std::shared_ptr<albireo::cancellable> c = std::make_shared<albireo::cancellable>();
+            std::lock_guard<std::mutex> lock(m_);
+            if (cancelled_)
+                c->cancel();
+            live_.insert(c);
+            return c;
+        }
+        void close(const std::shared_ptr<albireo::cancellable>& c)
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            live_.erase(c);
+        }
+        void cancel()
+        {
+            std::vector<std::shared_ptr<albireo::cancellable>> all;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                cancelled_ = true;
+                all.assign(live_.begin(), live_.end());
+            }
+            for (const std::shared_ptr<albireo::cancellable>& c : all)
+                c->cancel();
+        }
+    private:
+        std::mutex m_;
+        bool cancelled_ = false;
+        std::set<std::shared_ptr<albireo::cancellable>> live_;
+    };
+
     class training_service
     {
     public:
@@ -856,6 +938,15 @@ namespace
             client_.reset(new worker_client([this](const std::vector<std::string>& frames) {
                 std::lock_guard<std::mutex> lock(worker_send_m_);
                 if (!worker_channel_)
+                    return false;
+                for (const std::string& f : frames)
+                    if (!worker_channel_->send(f))
+                        return false;
+                return true;
+            }, [this](const std::vector<std::string>& frames) {
+                // A cancellation never waits for a writer of the pipe: it leaves after that writing (0.10.0).
+                std::unique_lock<std::mutex> lock(worker_send_m_, std::try_to_lock);
+                if (!lock.owns_lock() || !worker_channel_)
                     return false;
                 for (const std::string& f : frames)
                     if (!worker_channel_->send(f))
@@ -890,6 +981,12 @@ namespace
         struct client_rights
         {
             bool elevated = false;
+            /*
+                An administrator of the computer, elevated or not, at the medium level of integrity at least
+                (0.10.0): its window makes the changes that keep the documents and the trust of this computer on it
+                without the prompt of Windows (keeps_on_computer()).
+            */
+            bool administrator = false;
             std::string sid;
             unsigned long session = 0xFFFFFFFFul;
             // When the client connected, in units of 100 ns since 1601 (GetSystemTimeAsFileTime()), which its process
@@ -918,6 +1015,13 @@ namespace
             double created = 0, taken_at = -1, begun_at = -1, done_at = -1;
             json outcome;
             std::shared_ptr<void> stager;
+            // The process of the window that staged it, and the elevated program that took it, each by its
+            // identifier and its time of creation (0.10.0).
+            unsigned long window_pid = 0, program_pid = 0;
+            unsigned long long window_created = 0, program_created = 0;
+            // Whether the period of its window held when it was staged, whose program alone takes it then; a change
+            // staged without a period goes to the program the prompt of Windows starts (0.10.0).
+            bool by_period = false;
         };
         json stage_request(const std::string& type, const json& request, const client_rights& rights, HANDLE pipe);
         /*
@@ -964,11 +1068,41 @@ namespace
         bool connection_slot(HANDLE pipe, bool agent, unsigned long& session);
         void release_slot(bool agent, unsigned long session);
         void open_workspace(const std::string& folder);
-        std::shared_ptr<training_host> make_host();
+        /*
+            A host of the settings; serial, when given, receives the count of the policies saved it was made after,
+            and purges the requests to Pseudalis of its purges, which stop_host() cancels (0.10.0).
+        */
+        std::shared_ptr<training_host> make_host(unsigned long long* serial = nullptr,
+            std::shared_ptr<purge_requests>* purges = nullptr);
         void start_host();
         std::string start_failure_;            // the last failure of start_host(), logged once
         void stop_host();
         void roles_loop(std::atomic<bool>& stop);
+        /*
+            The two threads of the ticks of the host (0.10.0): tick_student() and tick_master() each on a thread of
+            its own, every two seconds or at once when woken (wake_roles()), each bound to a stop scope that ends its
+            requests to the relay when the roles stop; the loop of the roles keeps the switch, the restarts, the
+            inventory and the reading of the roles, and asks the relay nothing. Started and stopped by the thread of
+            the loop alone: start_ticks() starts those that do not run, stop_ticks() ends both and waits for them.
+        */
+        struct tick_thread
+        {
+            std::thread t;
+            stop_scope scope;
+            std::atomic<bool> ending{false};
+            HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        };
+        tick_thread ticks_[2];
+        void start_ticks(const std::shared_ptr<training_host>& h);
+        // Tells both threads to end, their requests to the relay ended, without waiting for them.
+        void signal_ticks();
+        void stop_ticks();
+        /*
+            The pause of the loop of the roles between two looks: two seconds, less when a request changed what the
+            roles do (wake_roles()) or when the service stops (0.10.0), which waits on its stop event.
+        */
+        void roles_pause();
+        void wake_roles();
         void corpus_inventory(std::shared_ptr<training_host> host);
         // Starts the collector of the console session, confined, and gives the profile of its account and its SID.
         bool start_collector(win::job& j, win::confined_process& p, std::string& profile, std::string& sid,
@@ -984,13 +1118,21 @@ namespace
             collector of the console session reads as its account: chooser, the account that chose the folder, must
             be that account (D21).
         */
-        std::vector<std::string> master_data(const std::string& folder, const std::string& chooser);
+        // stopped, when given, ends the reading as a stop of the roles does (the stop of a generation, 0.10.0).
+        std::vector<std::string> master_data(const std::string& folder, const std::string& chooser,
+            const std::function<bool()>& stopped = std::function<bool()>());
         // Ends the reading of the data of a master under way and waits for it, a minute at most; stop_master_data()
         // also refuses every reading until the roles start again.
         void end_master_data();
         void stop_master_data();
         static json roles_status(training_host& host);
         json role_request(const std::string& type, const json& request, const client_rights& rights, HANDLE pipe);
+        /*
+            The events of the roles that the journal keeps (0.10.0): a page of them for the window ("journal", read
+            as the status is), the newest first, or their removal ("journal_purge", a change of an administrator),
+            which the event that opens the new list tells with the account that asked for it.
+        */
+        json journal_request(const std::string& type, const json& request, const client_rights& rights);
         bool send_control(const json& m);
         std::shared_ptr<training_host> host();
 
@@ -1021,8 +1163,43 @@ namespace
         std::string folders_base(const std::string& sid);
         std::mutex staged_m_;
         std::map<std::string, staged_change> staged_;
+        /*
+            A period of administration (0.10.0): the elevated program of the component that sent the first change of
+            a window keeps running and sends the later changes that window stages, each confirmed by the
+            administrator in a dialog of that program, without another prompt of Windows. One period by session of
+            Windows, under staged_m_: it belongs to the account and to the process of the window that staged its first
+            change, and to the elevated program of the same account that opened it. It ends fifteen minutes after
+            it opened, at the end of that window or of that program, at a lock, a logoff or a disconnection of its
+            session of Windows, when the window asks for it, and when the service stops.
+        */
+        struct admin_period
+        {
+            std::string sid;
+            unsigned long window_pid = 0, program_pid = 0;
+            unsigned long long window_created = 0, program_created = 0;
+            double opened = 0, until = 0;
+        };
+        std::map<unsigned long, admin_period> periods_;
+        // A change staged, a period ended, the service stopping: what a program that waits for the next change hears.
+        std::condition_variable staged_cv_;
+        json period_request(const std::string& type, const json& request, const client_rights& rights, HANDLE pipe);
+        // Whether the period of the session still holds, its window and its program running; the caller holds
+        // staged_m_, and a period that no longer holds goes.
+        bool period_holds(unsigned long session, double t);
+    public:
+        // The session of Windows locked, logged off or disconnected: its period of administration ends (0.10.0).
+        void session_left(unsigned long session);
+    private:
         std::map<DWORD, agent_report> agents_;
-        json status_ = json::object();
+        /*
+            The status by revision (0.10.0, common/status_parts.h), under m_: each pass of the protection keeps the live
+            members apart from the settled part, whose revision moves when the settled part changes or when the roles
+            or the models of Albireo moved (their serials, which the threads that read them move on a change); an
+            answer is put together on demand from these, the roles and the models. The epoch, drawn at each start of
+            the service, makes the first reading of a window whole.
+        */
+        status_revisions status_{to_hex(random_bytes(8))};
+        unsigned long long roles_serial_ = 0, models_serial_ = 0;
         json relay_status_ = json::object();   // what the window shows of the access to the relay
         bool settings_changed_ = false;
         std::unique_ptr<win::job> job_;
@@ -1031,6 +1208,11 @@ namespace
         std::shared_ptr<channel> worker_channel_;
         std::mutex worker_send_m_;                 // the writers of the pipe of the worker take turns
         std::thread worker_reader_;
+        // A real handle of the thread of the reader, which a stop cancels the read of when the worker does not end
+        // (0.10.0); null before the thread takes it.
+        std::atomic<void*> worker_reader_handle_{nullptr};
+        std::atomic<int> journal_calls_{0};            // the requests of the journal under way (journal_request())
+        std::atomic<bool> worker_reader_done_{true};   // the reader of the reports of the worker ended
         std::atomic<double> worker_heard_at_{-1};
         double worker_stop_at_ = -1;
         bool worker_paused_ = false;
@@ -1053,10 +1235,12 @@ namespace
             engine "cpu", whose SSE2 every x64 processor runs, never; a device that failed in a request (the code 4
             of the worker) sets its engine aside for ten minutes, for an hour when it failed so again without
             answering a request in between. With the engine "cpu" set aside as well, no worker starts.
-            choose_engine(), engines_status(), set_engine_aside() and engine_set_aside() run under m_.
+            choose_engine(), engines_status(), set_engine_aside() and engine_set_aside() run under m_. The seconds
+            before an engine set aside for a while is tried again go to retry, by variant, a member of the status that
+            moves by itself (0.10.0).
         */
         std::string choose_engine();
-        json engines_status();
+        json engines_status(json& retry);
         bool device_present(const std::string& variant) const;
         // seconds below 0: until the service starts again or the accelerator changes.
         void set_engine_aside(const std::string& variant, const std::string& why, double seconds);
@@ -1091,6 +1275,7 @@ namespace
         std::unique_ptr<workspace> ws_;
         std::unique_ptr<pseudalis_corpora> pseudalis_;
         std::string workspace_problem_;         // why the workspace did not open at the start, guarded by m_
+        std::string roles_problem_;             // why the roles do not start, while it lasts, guarded by m_ (0.10.0)
         std::string update_interrupted_;        // the version of an update cut before its end, by m_
         // Whether an update in place may still go back, putting the former journal back (update-plan.json).
         bool update_may_go_back();
@@ -1104,14 +1289,42 @@ namespace
         // the loop of the protection never waits for the network. A request of the window holds a copy of it.
         std::mutex host_m_;
         std::shared_ptr<training_host> host_;
+        std::shared_ptr<purge_requests> host_purges_;   // the purges of host_ (make_host()), under host_m_
+        /*
+            The storage of the roles (0.10.0): the free space of the volume and the reserve as the loop of the
+            protection last read them, the budget of the workspace, and the state the loop of the roles computes
+            every ten seconds (storage_state()), shown under storage and told to the host on a change.
+        */
+        std::atomic<double> disk_free_{-1}, disk_reserve_{0};
+        std::atomic<long long> workspace_budget_{0};
+        json storage_status_;                   // {state, used}, guarded by m_
+        std::string storage_told_;              // what the host was told, by the thread of the roles alone
+        std::string storage_last_;              // what the last reading gave, the base of its margin, likewise
+        double storage_read_ = -1e9;            // when the thread of the roles last computed it
         json roles_;                            // what the thread of the roles last read, guarded by m_
         std::atomic<bool> student_active_{false};
         std::atomic<bool> computing_{false};    // what the protection last decided
         std::atomic<bool> restart_roles_{false};   // the address of the relay changed: the roles start again
+        /*
+            One request of the policy at a time, from its check to its application to the host, and the start of a
+            host that takes a policy saved while it started (0.10.0); taken before m_ and the lock of the host.
+            policy_serial_ counts the policies saved, under m_.
+        */
+        std::mutex policy_m_;
+        unsigned long long policy_serial_ = 0;
+        // Ends the pause of the loop of the roles (wake_roles()); the service object is never destroyed.
+        HANDLE roles_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         std::atomic<bool> uninstalling_{false};    // the roles end for the uninstallation: the loop leaves them
         std::atomic<bool> roles_parked_{false};    // the loop of the roles left them, its inventory ended
         std::atomic<bool> uninstall_busy_{false};  // an uninstallation runs: one at a time
         std::atomic<bool> service_stops_{false};   // run() is ending: nothing takes requests again
+        /*
+            When the waits of an uninstallation end (uninstall_purge(), 0.10.0), on the clock of now(): the requests to
+            Albireo end then as at a stop (albireo_stops()), so that the service answers the installer within its
+            bound. Far ahead outside an uninstallation.
+        */
+        std::atomic<double> uninstall_until_{1e300};
+        bool albireo_stops() const { return service_stops_.load() || now() > uninstall_until_.load(); }
         /*
             The updates of the component, read from its feed two minutes after the start and every six hours, at once
             on update_check: a check that could not read the website comes again 15 minutes later, then after twice
@@ -1129,6 +1342,10 @@ namespace
         std::mutex collector_m_;
         win::job* collector_job_ = nullptr;
         win::job* master_job_ = nullptr;               // the collector reading the data of a master
+        // The requests to Pseudalis of the inventory and of the reading of the data of a master under way, which
+        // the end of their collector cancels (0.10.0).
+        albireo::cancellable* collector_cancel_ = nullptr;
+        albireo::cancellable* master_cancel_ = nullptr;
         std::mutex master_data_m_;                     // one reading of the data of a master at a time
         std::mutex export_m_;                          // one export at a time
         // The operations of an administrator under way, an export or a self-test, which an update installed while
@@ -1186,10 +1403,21 @@ namespace
         void distillation_count(dialogue_store& store);
         // Gives Albireo back the general model a generation took for a teacher, when the record names one; the prober
         // leaves a record to the generation under way and waits ten minutes between two requests, where a generation
-        // and the uninstallation ask at once. restore_locked() is called under albireo_model_m_; both return false
-        // when the record remains.
-        bool restore_albireo_model(albireo_link& albireo, bool from_prober = false);
-        bool restore_locked(albireo_link& albireo, bool throttled = false);
+        // and the uninstallation ask for the former model at once, a function of the user that Albireo refused
+        // waiting ten minutes for any caller that can wait. restore_locked() is called under albireo_model_m_; both
+        // return false when the record remains.
+        bool restore_albireo_model(albireo_link& albireo, bool from_prober = false, const json* status = nullptr);
+        /*
+            given_up, when given, receives the functions of the user that Albireo did not take back and that no later
+            pass asks for again (0.10.0), which the uninstallation names. keep_refused lets a refusal that does not last
+            keep a function for the prober, for a caller that does not need the record cleared to go on; settled, when
+            given, tells whether the general function settled, functions of the user being left or not; seen, when
+            given, is the status of Albireo the prober just read, which spares a reading; look_only stops once the
+            record noted what that status tells, for the prober while a generation holds Albireo.
+        */
+        bool restore_locked(albireo_link& albireo, bool throttled = false,
+            std::vector<std::string>* given_up = nullptr, bool keep_refused = false, bool* settled = nullptr,
+            const json* seen = nullptr, bool look_only = false);
         /*
             The steps of a teacher, which the generation of the master and that of a student of this computer
             (D25) share: fetch_teacher() has Albireo download a model of its catalog it does not hold, telling
@@ -1201,7 +1429,8 @@ namespace
         */
         void fetch_teacher(albireo_link& albireo, const std::string& model, json& overview,
             const std::function<bool()>& stopped, const std::function<void(long long)>& progress);
-        void serve_teacher(albireo_link& albireo, const std::string& model, const std::function<void()>& loading);
+        void serve_teacher(albireo_link& albireo, const std::string& model, const std::function<void()>& loading,
+            const std::function<bool()>& stopped);
         teacher_answer ask_teacher(albireo_link& albireo, const std::string& model, const std::string& instructions,
             const std::string& question, long long max_tokens, double temperature, unsigned long seed,
             const std::function<bool()>& stopped, bool student = false);
@@ -1224,30 +1453,76 @@ namespace
         std::atomic<bool> albireo_installed_{false};   // as the prober last saw it
         std::string albireo_restore_file() const { return join_path(folder_, "albireo-restore.json"); }
         /*
+            The teachers whose functions of the user a restore gave up while the teacher stays installed (0.10.0),
+            by the SHA-256 of their identifiers, in a record sealed by DPAPI that outlives a restart:
+            remove_teachers_locked() lets them leave its record without removing them from Albireo, the user being told
+            to choose them again, and a teacher a subscription notes again leaves it. spared_m_ guards the file, a lock
+            taken last, under which nothing but the file and the log is reached.
+        */
+        std::string albireo_spared_file() const { return join_path(folder_, "albireo-spared.json"); }
+        std::mutex spared_m_;
+        std::set<std::string> read_spared_locked();
+        bool write_spared_locked(const std::set<std::string>& spared);
+        void spare_teacher(const std::string& digest, bool kept);
+        /*
             The teachers the subscriptions of this computer had Albireo download, in a record sealed by DPAPI that
             names each by the SHA-256 of its identifier, held while a subscription may use them, with the times of
             the downloads of the last day. student_prepare() holds the record through a preparation: it notes a
             teacher before its download, the teachers noted before it leaving Albireo first, and holds again a
             teacher of the record that Albireo still keeps; teacher_services::forget() tells the end of the
             subscription; the prober removes the teachers no subscription holds an hour after that end, and the
-            uninstallation every one, cancelling the downloads still under way. A teacher a function of Albireo
-            serves once its former model came back was chosen by the people of the computer: it stays in Albireo
-            and leaves the record. All under teachers_m_, which no thread takes holding distillation_m_ or
-            albireo_model_m_.
+            uninstallation every one, cancelling the downloads still under way. The functions Albireo gives a
+            teacher at its install go back at once (release_installed_locked()), the teacher staying in the record
+            until they do, so that a teacher a function of Albireo serves once its former model came back was chosen
+            by the people of the computer: it stays in Albireo and leaves the record. A teacher Albireo took for its
+            work in the background stays in Albireo as its own and leaves the record. All under teachers_m_, which no
+            thread takes holding distillation_m_ or albireo_model_m_.
         */
         std::string albireo_teachers_file() const { return join_path(folder_, "albireo-teachers.json"); }
         std::mutex teachers_m_;
+        /*
+            The end of a subscription that teacher_services::forget() could not write, the lock of the teachers busy
+            (0.10.0): the thread of the roles never waits for it. The next holder of the lock writes it
+            (apply_teachers_forgotten_locked()) before it reads the record: the prober, a preparation, which marks
+            the teachers held afterwards, and the uninstallation. A note that cannot be written goes back for the next
+            holder, but in a preparation (kept false), whose subscription the note would otherwise release.
+        */
+        std::atomic<long long> teachers_forgotten_at_{0};
+        void forget_teachers_locked(long long ended);
+        void apply_teachers_forgotten_locked(bool kept = true);
         // The prober removes teachers: set under distillation_m_, no generation starts meanwhile.
         std::atomic<bool> removing_teachers_{false};
         std::atomic<bool> albireo_restoring_{false};   // the general model of Albireo given back after a generation
         json read_teachers_locked();
         void write_teachers_locked(json record);
-        // Removes from Albireo the teachers of the record but keep (a digest); all: the uninstallation, which
-        // cancels their downloads and removes the record. Returns the teachers of the record Albireo keeps.
-        size_t remove_teachers_locked(albireo_link& albireo, const std::string& keep, bool all);
+        /*
+            Removes from Albireo the teachers of the record but keep (a digest); all: the uninstallation, which
+            cancels their downloads and removes the record. Returns the teachers Albireo kept when asked to remove
+            them, or that a stop left; serving, when given, receives those that stay for functions of the user: a
+            function serves them, their functions were given up, or the restore record waits to give them back. The
+            teacher of an install note that stays keeps its place in the record but at the uninstallation, and a
+            teacher Albireo took for its work in the background leaves the record without being removed or counted.
+        */
+        size_t remove_teachers_locked(albireo_link& albireo, const std::string& keep, bool all,
+            size_t* serving = nullptr);
+        /*
+            The functions Albireo gave a teacher a subscription had it download (0.10.0): a model that installs takes
+            the functions its entry names that no model holds, and the general one when it is free (on_installed()
+            of Albireo), and loads for them. The record notes before the download the teacher and the functions free
+            then (fresh, free); once the install ended, the functions the teacher took go where they went before
+            the download, the general model serving those that followed it, so that no function of the user stays
+            with a model that a subscription downloaded. A teacher that holds a function that was not free was chosen
+            since, and keeps them all. Under teachers_m_, albireo_model_m_ taken for the requests that move the
+            functions; wait lets an install under way end first, 15 minutes at most. True once the note went,
+            false while it stays: a download under way, Albireo silent, a refusal or a stop, the next preparation
+            or removal trying again.
+        */
+        bool release_installed_locked(albireo_link& albireo, json& record, const std::function<bool()>& stopped,
+            bool wait);
         // The merged model of an export, written by the service before the client copies it.
         std::string export_staging_file() const { return join_path(folder_, "export-model.gguf"); }
         double restore_logged_ = -1e9;         // the last error of a restore in the log, under albireo_model_m_
+        double install_logged_ = -1e9;         // the last functions of an install kept, in the log, under teachers_m_
         double restore_tried_ = -1e9;          // the last request for the former model after the teacher left
         std::mutex distillation_m_;
         std::thread distillation_thread_;
@@ -1386,14 +1661,17 @@ namespace
                 albireo_checked_ = now();
             }
             albireo_installed_ = installed;
-            // A generation cut short by a stop of the service left the general model of Albireo to a teacher.
-            if (answered && !distillation_running_ && file_exists(albireo_restore_file()))
-                restore_albireo_model(albireo, true);
+            /*
+                A generation cut short by a stop of the service left the general model of Albireo to a teacher; while
+                a generation runs, the prober only notes what it sees of that function (0.10.0).
+            */
+            if (!stop && answered && file_exists(albireo_restore_file()))
+                restore_albireo_model(albireo, true, &status);
             /*
                 The teachers no subscription holds, an hour after the end of the last one, every ten minutes at
                 most: a subscription that follows soon, as a move to the next version of a schema, holds them again.
             */
-            if (answered && !student_teacher_ && !distillation_running_ && now() - forgot >= 600 &&
+            if (!stop && answered && !student_teacher_ && !distillation_running_ && now() - forgot >= 600 &&
                     file_exists(albireo_teachers_file()))
             {
                 forgot = now();
@@ -1402,8 +1680,10 @@ namespace
                 {
                     try
                     {
+                        apply_teachers_forgotten_locked();
+                        // A note of an install whose functions may remain counts as a teacher (0.10.0).
                         json r = read_teachers_locked();
-                        if (!r["held"].as_bool(false) && !r["teachers"].empty() &&
+                        if (!r["held"].as_bool(false) && (!r["teachers"].empty() || r.contains("fresh")) &&
                                 now_unix() - r["ended"].as_int(0) >= 3600)
                         {
                             // A generation of the master or of the student starts once the removal ended, which
@@ -1453,6 +1733,23 @@ namespace
         {
             // Letters, digits and "-_.", opening with a letter or a digit: never a path of the interface of Albireo.
             if (id.empty() || id.size() > 128 || id[0] == '-' || id[0] == '_' || id[0] == '.')
+                return false;
+            for (char c : id)
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                      c == '-' || c == '_'))
+                    return false;
+            return true;
+        }
+
+        /*
+            An identifier Albireo gives a model (safe_id() of Albireo, 0.10.0): letters, digits and "-_.", 128 bytes at
+            most, not opening with a dot, the name of a file imported in Albireo opening with "-" or "_" at times. A
+            model read from Albireo, which the requests of the component name, passes it; a teacher, which a master
+            names, passes model_identifier().
+        */
+        bool albireo_identifier(const std::string& id)
+        {
+            if (id.empty() || id.size() > 128 || id[0] == '.')
                 return false;
             for (char c : id)
                 if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
@@ -1560,7 +1857,11 @@ namespace
             list.push_back(e);
         }
         std::lock_guard<std::mutex> lock(m_);
-        albireo_models_ = list;
+        if (list != albireo_models_)
+        {
+            albireo_models_ = list;
+            ++models_serial_;
+        }
         return true;
     }
 
@@ -1676,7 +1977,7 @@ namespace
         distillation_["generated"] = generated;
     }
 
-    bool training_service::restore_albireo_model(albireo_link& albireo, bool from_prober)
+    bool training_service::restore_albireo_model(albireo_link& albireo, bool from_prober, const json* status)
     {
         // The prober does not wait behind a teacher that Albireo loads: it looks at the activity of Albireo meanwhile.
         std::unique_lock<std::mutex> lock(albireo_model_m_, std::defer_lock);
@@ -1684,8 +1985,12 @@ namespace
             lock.lock();
         else if (!lock.try_lock())
             return false;
+        /*
+            While a generation holds Albireo, the prober only notes in the record what the status it read tells of the
+            general function (0.10.0), with no request to Albireo; a record it cannot open goes, as at any pass.
+        */
         if (from_prober && (distillation_running_ || student_teacher_))
-            return false;
+            return status && restore_locked(albireo, true, nullptr, true, nullptr, status, true);
         // The model Albireo loads again is the work of the component, which the use of the cards leaves out.
         struct restoring
         {
@@ -1693,11 +1998,22 @@ namespace
             explicit restoring(std::atomic<bool>& f) : flag(f) { flag = true; }
             ~restoring() { flag = false; }
         } during(albireo_restoring_);
-        return restore_locked(albireo, from_prober);
+        return restore_locked(albireo, from_prober, nullptr, true, nullptr, status);
     }
 
-    bool training_service::restore_locked(albireo_link& albireo, bool throttled)
+    bool training_service::restore_locked(albireo_link& albireo, bool throttled, std::vector<std::string>* given_up,
+        bool keep_refused, bool* settled, const json* seen, bool look_only)
     {
+        if (settled)
+            *settled = false;
+        /*
+            A stop of the service gives back nothing (0.10.0): the record stays for the prober of the next start, and
+            a request to Albireo under way ends within a quarter of a second. An uninstallation, which does not stop
+            the service, gives the model back whole.
+        */
+        if (albireo_stops())
+            return false;
+        const std::function<bool()> stopping = [this] { return albireo_stops(); };
         std::string sealed;
         if (!read_file(albireo_restore_file(), sealed, 1 << 16))
             return true;
@@ -1713,13 +2029,249 @@ namespace
                 "removed");
             return true;
         }
+        // The record written again, sealed: false when it cannot be, a seal that fails included (0.10.0).
+        const auto keep = [&](const json& record) {
+            try
+            {
+                return write_file_atomic(albireo_restore_file(), dpapi_seal(record.dump()));
+            }
+            catch (const std::exception&)
+            {
+                return false;
+            }
+        };
+        /*
+            What becomes of a general function that the release left free, Albireo having no model in the background
+            (0.10.0). Albireo gives such a function on its own to a model of its choice once it starts, reads its
+            catalog (every six hours while online) or goes back online, and to a model that installs; any other change
+            is the user's. Each pass over a released record, before any wait, reads in the status of Albireo (that the
+            prober read, else read here) its start, its last reading of the catalog, whether it is offline and its
+            general model, which the record keeps, written when they change, with the time of the look that saw it go
+            back online (online_at), Albireo telling no time of that return: a model that took the function, free at
+            the last look, becomes Albireo's choice (albireo_choice) when Albireo started again, read its catalog or
+            went back online since that look, when it started or read its catalog less than ten minutes before this
+            look, when the look that first saw it back online came less than ten minutes before, or when the model
+            was installed since the release, the record noting before the release the models installed. A release
+            whose status could not be read notes no start, reading or state, which no later look differs from; a
+            time ahead of the clock of the service, set back since, is no recent one.
+        */
+        const json& noted = r;
+        const bool left_free = (noted.contains("background") && noted["background"].as_string().empty()) ||
+            (noted.contains("released_general") && noted["released_general"].as_string().empty());
+        bool looked = false, offline_now = false;
+        long long started_now = 0, uptime_now = -1, catalog_now = 0;
+        std::string general_looked;
+        // The status of Albireo, read once: false when it does not tell its start.
+        const auto look = [&] {
+            if (!looked)
+            {
+                looked = true;
+                json read;
+                std::string why;
+                const json* status = seen;
+                if (!status && albireo.get("/albireo/v1/status", read, why, 30))
+                    status = &read;
+                if (status)
+                {
+                    const json& st = *status;
+                    started_now = std::max<long long>(0, st["started_at"].as_int(0));
+                    uptime_now = st["uptime"].as_int(-1);
+                    catalog_now = std::max<long long>(0, st["catalog"]["time"].as_int(0));
+                    offline_now = st["offline"].as_bool(false);
+                    general_looked = st["selected"]["general"].as_string();
+                }
+            }
+            return started_now > 0;
+        };
+        // A model that took the free general function since the last look, which Albireo gave it on its own (above).
+        const auto albireo_took = [&](const std::string& model) {
+            if (model.empty() || model == noted["albireo_choice"].as_string() || !look())
+                return false;
+            if (noted["installed"].is_array())
+            {
+                const std::string digest = to_hex(sha256(model));
+                bool known = false;
+                for (const json& d : noted["installed"].elements())
+                    known = known || d.as_string() == digest;
+                if (!known)
+                    return true;
+            }
+            const long long last_start = noted["albireo_started"].as_int(0), online_at = noted["online_at"].as_int(0);
+            const long long now_s = static_cast<long long>(now_unix()), recent = now_s - 600;
+            const bool catalog_read = catalog_now > 0 && ((noted.contains("catalog_time") &&
+                catalog_now != noted["catalog_time"].as_int(0)) || (catalog_now > recent && catalog_now <= now_s));
+            return (last_start > 0 && started_now != last_start) || (uptime_now >= 0 && uptime_now < 600) ||
+                catalog_read || (noted["albireo_offline"].as_bool(false) && !offline_now) ||
+                (online_at > recent && online_at <= now_s);
+        };
+        // What the last look saw in the general function, before this one notes its own.
+        const std::string seen_before = noted["seen_general"].as_string();
+        // What this look saw, noted in the record, with the time of a return online it is the first to see.
+        const auto note_look = [&] {
+            if (noted["albireo_offline"].as_bool(false) && !offline_now)
+                r["online_at"] = static_cast<long long>(now_unix());
+            r["albireo_started"] = started_now;
+            r["seen_general"] = general_looked;
+            r["catalog_time"] = catalog_now;
+            r["albireo_offline"] = offline_now;
+        };
+        if (left_free && noted["released"].as_bool(false) && look())
+        {
+            if (seen_before.empty() && albireo_took(general_looked))
+                r["albireo_choice"] = general_looked;
+            if (started_now != noted["albireo_started"].as_int(0) || general_looked != seen_before ||
+                    catalog_now != noted["catalog_time"].as_int(0) ||
+                    offline_now != noted["albireo_offline"].as_bool(false))
+            {
+                note_look();
+                // A record not written looks again at the next pass.
+                keep(r);
+            }
+        }
+        // A pass of the prober while a generation holds Albireo only looks (0.10.0).
+        if (look_only)
+            return false;
+        /*
+            The prober asks again ten minutes after a request Albireo refused for a while (a former model that waits, a
+            function of the user refused), before it asks Albireo anything (0.10.0).
+        */
+        {
+            const json& waiting = r;
+            const bool refused_before = waiting["settled"].as_bool(false) && waiting["tries"].as_int(0) > 0;
+            if (now() - restore_tried_ < 600 && ((throttled && (waiting["released"].as_bool(false) ||
+                    refused_before)) || (keep_refused && refused_before)))
+            {
+                if (settled)
+                    *settled = waiting["settled"].as_bool(false);
+                return false;
+            }
+        }
         json overview, out;
         std::string error;
         if (!albireo.get("/albireo/v1/models", overview, error, 30))
+        {
+            if (settled)
+                *settled = static_cast<const json&>(r)["settled"].as_bool(false);
             return false;     // Albireo does not answer: the prober tries again
+        }
+        // The functions of the user that a record names, a list of 16 names of 64 bytes at most.
+        const auto roles_of = [](const json& record) {
+            std::vector<std::string> roles;
+            for (const json& role : record["roles_left"].elements())
+                if (role.is_string() && !role.as_string().empty() && role.as_string().size() <= 64)
+                    roles.push_back(role.as_string());
+            if (roles.size() > 16)
+                roles.clear();
+            return roles;
+        };
+        // What a record that cannot be kept leaves the user to choose again in Albireo, for the log.
+        const auto to_choose = [&](const json& record) {
+            std::string names;
+            for (const std::string& role : roles_of(record))
+                names += (names.empty() ? "" : ", ") + role;
+            return "choose the general model" + (names.empty() ? std::string() : " and the functions " + names) +
+                " again in Albireo";
+        };
+        // A teacher whose functions of the user are given up while Albireo still holds it (spare_teacher()).
+        const auto spare = [this](const std::string& model) {
+            if (model_identifier(model))
+                spare_teacher(to_hex(sha256(model)), true);
+        };
+        /*
+            The functions of the user go back to the teacher, one at a time (0.10.0), each while Albireo still gives
+            it the model the release left it (left_with, its background model) or none: a function the user gave
+            another model since is the user's. A stop keeps those left in the record for the next pass; so does a
+            refusal that does not last (the model that does not load now, Albireo silent) for a caller that can wait
+            (keep_refused), the prober asking again three times at most, ten minutes apart; any other refusal gives
+            the function up, said in the log and to the uninstallation (given_up), its teacher staying in Albireo.
+        */
+        const auto give_back = [&](const std::string& model, const std::vector<std::string>& roles,
+                const std::string& left_with, long long tries) {
+            std::vector<std::string> left;
+            bool refused_now = false;
+            for (size_t k = 0; k < roles.size(); ++k)
+            {
+                const std::string served = overview["selected"][roles[k]].as_string();
+                if (!served.empty() && served != model && served != left_with)
+                    continue;
+                json role_body = json::object(), role_out;
+                std::string role_error;
+                role_body["role"] = roles[k];
+                if (!stopping() && send_stoppable(albireo, "/albireo/v1/models/" + model + "/activate", role_body,
+                        role_out, role_error, 300, stopping))
+                    continue;
+                if (stopping())
+                {
+                    left.insert(left.end(), roles.begin() + static_cast<std::ptrdiff_t>(k), roles.end());
+                    break;
+                }
+                const std::string code = role_out["code"].as_string();
+                const bool lasts = code == "not_installed" || code == "being_deleted" || code == "unknown_role" ||
+                    code == "needs_embedding_model" || code == "embedding_model_only";
+                if (!lasts && keep_refused && tries < 3)
+                {
+                    left.push_back(roles[k]);
+                    refused_now = true;
+                    continue;
+                }
+                log_error("distillation: Albireo did not take back the model of the " + roles[k] + " function (" +
+                    albireo_refusal(role_out, role_error) + "): choose it again in Albireo");
+                if (given_up)
+                    given_up->push_back(roles[k]);
+                // A teacher Albireo still holds stays in it, for the user to choose again.
+                if (!lasts)
+                    spare(model);
+            }
+            if (left.empty())
+                return true;
+            // The general function settled, the record keeps the functions left alone, for a later pass.
+            json kept = json::object(), names = json::array();
+            for (const std::string& role : left)
+                names.push_back(role);
+            kept["settled"] = true;
+            kept["roles_model"] = model;
+            kept["roles_left"] = names;
+            kept["background"] = left_with;
+            kept["tries"] = tries + (refused_now ? 1 : 0);
+            if (refused_now)
+                restore_tried_ = now();
+            if (!keep(kept))
+            {
+                /*
+                    A record that cannot be kept goes, the functions left with it, so that no former record is asked
+                    again at each pass of the prober.
+                */
+                log_error("distillation: the functions of Albireo left to give back to their model cannot be kept: "
+                    "choose them again in Albireo");
+                remove_file(albireo_restore_file());
+                if (given_up)
+                    given_up->insert(given_up->end(), left.begin(), left.end());
+                spare(model);
+                return true;
+            }
+            if (settled)
+                *settled = true;
+            return false;
+        };
+        if (r["settled"].as_bool(false))
+        {
+            const std::string model = r["roles_model"].as_string();
+            const std::vector<std::string> roles = roles_of(r);
+            if (!model_identifier(model) || roles.empty())
+            {
+                remove_file(albireo_restore_file());
+                return true;
+            }
+            if (!give_back(model, roles, r["background"].as_string(), r["tries"].as_int(0)))
+                return false;
+            remove_file(albireo_restore_file());
+            if (settled)
+                *settled = true;
+            return true;
+        }
         const std::string general = overview["selected"]["general"].as_string();
         const std::string previous = r["previous"].as_string();
-        const bool former = model_identifier(previous);
+        const bool former = albireo_identifier(previous);
         const bool released = r["released"].as_bool(false);
         // The teacher still serves the general function, which the generation gave it.
         const bool ours = model_identifier(general) && to_hex(sha256(general)) == r["teacher"].as_string();
@@ -1727,8 +2279,8 @@ namespace
         body["role"] = "general";
         const auto activate_former = [&] {
             out = json();
-            return former &&
-                albireo.send("POST", "/albireo/v1/models/" + previous + "/activate", body, out, error, 900);
+            return former && send_stoppable(albireo, "/albireo/v1/models/" + previous + "/activate", body, out,
+                error, 900, stopping);
         };
         // A refusal that lasts: the former model removed, being removed or of another kind.
         const auto lasting = [&] {
@@ -1745,51 +2297,151 @@ namespace
             return false;
         };
         bool restored = false, lost = false;
-        if (released)
+        // What came of the general function, said once it settled.
+        const auto tell = [&] {
+            if (restored)
+                log_info("distillation: Albireo took back its general model");
+            else if (lost)
+                log_error("distillation: Albireo could not take back its former general model (" +
+                    albireo_refusal(out, error) + "); the function goes to its default model");
+        };
+        /*
+            The functions of the user that the record keeps, given back to their model once the general function
+            settled (0.10.0): false, the record kept for those left, when a stop came first.
+        */
+        const auto give_back_kept = [&] {
+            const std::string model = r["roles_model"].as_string();
+            const std::vector<std::string> roles = roles_of(r);
+            return !model_identifier(model) || roles.empty() || give_back(model, roles, r["background"].as_string(), 0);
+        };
+        /*
+            A release of the teacher that a stop cut (releasing, 0.10.0): a teacher that left the general function
+            since goes on as a release whose former model waits, its functions given back once that function settles;
+            one that holds it still is released again below. So is a released teacher that holds the general function
+            again when Albireo gave it that function on its own (albireo_choice, above); a user chose it otherwise.
+        */
+        const bool cut = !released && !ours && r["releasing"].as_bool(false);
+        const bool take_back = ours && (!released || noted["albireo_choice"].as_string() == general);
+        // What Albireo gives the general function itself: none, its model in the background, noted or now, its choice.
+        const std::string background_now = static_cast<const json&>(overview)["background"].as_string();
+        const auto albireo_own = [&](const std::string& model) {
+            return model.empty() || model == noted["background"].as_string() || model == background_now ||
+                model == noted["albireo_choice"].as_string();
+        };
+        // What Albireo may give a free general function on its own, noted: the models installed, 64 at most.
+        const auto note_albireo = [&](const json& view) {
+            json installed = json::array();
+            for (const json& m : view["models"].elements())
+                if (m["installed"].as_bool(false) && albireo_identifier(m["id"].as_string()))
+                    installed.push_back(to_hex(sha256(m["id"].as_string())));
+            if (installed.size() <= 64)
+                r["installed"] = installed;
+            else
+                r.erase("installed");
+            // A status Albireo does not tell leaves nothing noted, which no later look then differs from.
+            if (look())
+            {
+                r["albireo_started"] = started_now;
+                r["catalog_time"] = catalog_now;
+                r["albireo_offline"] = offline_now;
+            }
+            else
+                for (const char* field : {"albireo_started", "catalog_time", "albireo_offline"})
+                    r.erase(field);
+        };
+        if (!take_back && (released || cut))
         {
             /*
                 The teacher left every function already, and the former model waits for Albireo to take it: the
                 prober asks again once in ten minutes at most, a generation and the uninstallation at once, while
                 the general function stays the one Albireo gave when the teacher left; a model chosen since keeps
-                it.
+                it. A change between the status read above and the overview is left to the next look.
             */
+            if (left_free && looked && started_now > 0 && general != general_looked)
+                return false;
             if (!r.contains("released_general"))
             {
                 /*
-                    A record that says nothing of it, which an earlier version of this program wrote or which a
-                    request that failed left: what Albireo serves now becomes the reference, written before the
-                    former model is asked for, so that a model the user chooses afterwards keeps the function.
+                    A record that says nothing of it, a release that a stop cut or whose answer did not come back:
+                    the release left the general function to the background model of Albireo, or to none, which the
+                    record notes before the release (0.10.0), so that any other general model is one the user chose
+                    since, which keeps the function. What Albireo serves now becomes the reference otherwise, and for a
+                    record of an earlier version, written before the former model is asked for, so that a model the
+                    user chooses afterwards keeps the function.
                 */
-                r["released_general"] = general;
-                if (!write_file_atomic(albireo_restore_file(), dpapi_seal(r.dump())))
+                /*
+                    A model that took the function the release left free, which Albireo gave it on its own (above),
+                    and the look of this pass, noted with the release as at any look; a change between the status
+                    and the overview is left to the next look.
+                */
+                if (left_free && look() && general != general_looked)
+                    return false;
+                if (left_free && seen_before.empty() && albireo_took(general))
+                    r["albireo_choice"] = general;
+                if (left_free && look())
+                    note_look();
+                const bool chosen_since = noted.contains("background") && !albireo_own(general);
+                const std::string reference = chosen_since ? noted["background"].as_string() : general;
+                r["released"] = true;
+                r["released_general"] = reference;
+                if (!keep(r))
                 {
-                    log_error("distillation: the record of the general model of Albireo cannot be written: choose "
-                        "the general model again in Albireo");
+                    log_error("distillation: the record of the general model of Albireo cannot be written: " +
+                        to_choose(r));
                     remove_file(albireo_restore_file());
+                    if (given_up)
+                        for (const std::string& role : roles_of(r))
+                            given_up->push_back(role);
+                    if (!roles_of(r).empty())
+                        spare(r["roles_model"].as_string());
                     return false;
                 }
             }
-            else if (general != r["released_general"].as_string())
+            const std::string reference = static_cast<const json&>(r)["released_general"].as_string();
+            if (general != reference && !(albireo_own(general) && albireo_own(reference)))
             {
+                // The general function settled by the user; the functions of the user go back to the teacher.
                 log_info("distillation: the general model of Albireo was chosen again since the teacher left it");
+                if (!give_back_kept())
+                    return false;
                 remove_file(albireo_restore_file());
+                if (settled)
+                    *settled = true;
                 return true;
             }
             if (throttled && now() - restore_tried_ < 600)
                 return false;
             restore_tried_ = now();
+            // Without a former model, the general function stays the default one Albireo gave.
             restored = activate_former();
-            if (!restored && (!out.is_object() || !lasting()))
+            if (!restored && former && (!out.is_object() || !lasting()))
                 return later("Albireo did not take back its former general model yet");
-            lost = !restored;
+            lost = !restored && former;
+            if (!give_back_kept())
+            {
+                tell();
+                return false;
+            }
         }
-        // The function changed hands since (the administrator of Albireo chose another model): nothing to give back.
-        else if (ours)
+        else if (take_back)
         {
+            /*
+                The functions of the user that an earlier release of this teacher left in the record, when Albireo gave
+                it the general function again (0.10.0): they go back to it with those it holds once that function
+                settles.
+            */
+            std::vector<std::string> earlier;
+            if (noted["roles_model"].as_string() == general)
+                earlier = roles_of(r);
             restored = activate_former();
             // Without an answer of Albireo, the prober tries again later.
             if (!restored && former && !out.is_object())
                 return later("Albireo did not take back its general model");
+            if (restored && !give_back(general, earlier, noted["background"].as_string(), 0))
+            {
+                tell();
+                return false;
+            }
             if (!restored)
             {
                 /*
@@ -1803,14 +2455,46 @@ namespace
                 */
                 const bool lasts = !former || lasting();
                 // The functions the user had chosen the teacher for, which the release gives to the models that
-                // come with Albireo.
-                std::vector<std::string> own_roles;
-                for (const auto& kv : overview["selected"].items())
-                    if (kv.first != "general" && kv.second.as_string() == general)
+                // come with Albireo, those of an earlier release first.
+                const json& view = overview;
+                std::vector<std::string> own_roles = earlier;
+                for (const auto& kv : view["selected"].items())
+                    if (kv.first != "general" && kv.second.as_string() == general &&
+                            std::find(own_roles.begin(), own_roles.end(), kv.first) == own_roles.end())
                         own_roles.push_back(kv.first);
+                /*
+                    The record says first that the teacher is being released, with those functions (0.10.0): a stop
+                    during the release, or during the request for the former model that follows, leaves them to the
+                    next pass, which gives them back once the general function settled. What an earlier release
+                    noted goes.
+                */
+                json names = json::array();
+                for (const std::string& role : own_roles)
+                    names.push_back(role);
+                for (const char* stale : {"released", "released_general", "background", "installed",
+                        "albireo_started", "albireo_choice", "seen_general", "catalog_time", "albireo_offline",
+                        "online_at"})
+                    r.erase(stale);
+                r["releasing"] = true;
+                r["roles_model"] = general;
+                r["roles_left"] = names;
+                /*
+                    What the release leaves the functions, when the overview of Albireo says it, and without a model
+                    in the background, what Albireo may give the free general function on its own.
+                */
+                if (view.contains("background"))
+                {
+                    r["background"] = view["background"].as_string();
+                    if (view["background"].as_string().empty())
+                        note_albireo(view);
+                }
+                if (!keep(r))
+                    log_error("distillation: the record of the general model of Albireo cannot be written: a stop "
+                        "during the release of the teacher would leave the functions of the user to the models of "
+                        "Albireo");
                 out = json();
-                if (!albireo.send("POST", "/albireo/v1/models/" + general + "/deactivate", json::object(), out, error,
-                        120))
+                if (!send_stoppable(albireo, "/albireo/v1/models/" + general + "/deactivate", json::object(), out,
+                        error, 120, stopping))
                     return later("Albireo did not release the teacher");
                 if (!lasts)
                 {
@@ -1822,8 +2506,9 @@ namespace
                             since, so that a model the user chooses meanwhile keeps the function. Without an answer
                             of Albireo the record says nothing of it, and the next request takes what Albireo serves
                             then as that model. The functions the user had chosen the teacher for stay with the
-                            models of Albireo while the general function waits: giving them back here would load
-                            the teacher again, and the memory it took is what the former model waits for.
+                            models of Albireo while the general function waits, kept in the record: giving them back
+                            here would load the teacher again, and the memory it took is what the former model waits
+                            for.
                         */
                         json now_served;
                         std::string served_error;
@@ -1832,39 +2517,39 @@ namespace
                         if (told)
                             r["released_general"] = now_served["selected"]["general"].as_string();
                         restore_tried_ = now();
-                        if (!write_file_atomic(albireo_restore_file(), dpapi_seal(r.dump())))
+                        if (!keep(r))
                         {
-                            log_error("distillation: the record of the general model of Albireo cannot be written: "
-                                "choose the general model again in Albireo");
+                            log_error("distillation: the record of the general model of Albireo cannot be written: " +
+                                to_choose(r));
                             remove_file(albireo_restore_file());
+                            if (given_up)
+                                for (const std::string& role : roles_of(r))
+                                    given_up->push_back(role);
+                            if (!roles_of(r).empty())
+                                spare(r["roles_model"].as_string());
                             return false;
                         }
                         return later("Albireo did not take back its former general model yet");
                     }
                 }
+                lost = !restored && !previous.empty();
                 /*
                     The general function is settled, so the functions of the user go back to the teacher, which
                     Albireo loads again for them.
                 */
-                for (const std::string& role : own_roles)
+                if (!give_back(general, own_roles, r["background"].as_string(), 0))
                 {
-                    json role_body = json::object(), role_out;
-                    std::string role_error;
-                    role_body["role"] = role;
-                    if (!albireo.send("POST", "/albireo/v1/models/" + general + "/activate", role_body, role_out,
-                            role_error, 300))
-                        log_error("distillation: Albireo did not take back the model of the " + role + " function (" +
-                            albireo_refusal(role_out, role_error) + "): choose it again in Albireo");
+                    tell();
+                    return false;
                 }
-                lost = !restored && !previous.empty();
             }
         }
-        if (restored)
-            log_info("distillation: Albireo took back its general model");
-        else if (lost)
-            log_error("distillation: Albireo could not take back its former general model (" +
-                albireo_refusal(out, error) + "); the function goes to its default model");
+        // Otherwise the function changed hands before the release (the user chose another model): nothing to give
+        // back.
+        tell();
         remove_file(albireo_restore_file());
+        if (settled)
+            *settled = true;
         return true;
     }
 
@@ -1927,8 +2612,12 @@ namespace
     }
 
     void training_service::serve_teacher(albireo_link& albireo, const std::string& model,
-        const std::function<void()>& loading)
+        const std::function<void()>& loading, const std::function<bool()>& stopped)
     {
+        // A stop of the service or of the work that asks for the teacher ends the loading at once (0.10.0).
+        const std::function<bool()> stopping = [this, &stopped] {
+            return service_stops_.load() || uninstalling_.load() || (stopped && stopped());
+        };
         std::string error;
         json served, overview;
         if (!albireo.get("/v1/models", served, error, 30))
@@ -1951,8 +2640,9 @@ namespace
             throw std::runtime_error("the record of the general model of Albireo cannot be written");
         json body = json::object(), out;
         body["role"] = "general";
-        if (!albireo.send("POST", "/albireo/v1/models/" + model + "/activate", body, out, error, 900))
-            throw std::runtime_error("Albireo did not load the teacher: " + albireo_refusal(out, error));
+        if (!send_stoppable(albireo, "/albireo/v1/models/" + model + "/activate", body, out, error, 900, stopping))
+            throw std::runtime_error(stopping() ? std::string("the loading of the teacher stopped") :
+                "Albireo did not load the teacher: " + albireo_refusal(out, error));
         if (!albireo.get("/v1/models", served, error, 30) || !served_by(served, model))
             throw std::runtime_error("Albireo does not serve the teacher");
     }
@@ -2075,8 +2765,17 @@ namespace
             }
             student_teacher_ = true;
         }
-        // The record of the teachers stays with this preparation: the prober removes none of them meanwhile.
+        // The record of the teachers stays with this preparation: the prober removes none of them meanwhile. The end
+        // of the former subscription, if its note waits, is written before this one holds its teachers (0.10.0).
         std::lock_guard<std::mutex> teachers(teachers_m_);
+        try
+        {
+            apply_teachers_forgotten_locked(false);
+        }
+        catch (const std::exception& e)
+        {
+            log_error(std::string("distillation: ") + e.what());
+        }
         const auto stopped = [&] { return stop() || uninstalling_.load() || service_stops_.load(); };
         if (!model_identifier(model))
         {
@@ -2084,6 +2783,19 @@ namespace
             return p;
         }
         albireo_link albireo;
+        /*
+            The functions Albireo gave a teacher at an install that a stop cut short of their release go back first,
+            whatever the teacher of this preparation (0.10.0): the student waits while they stay.
+        */
+        {
+            json noted = read_teachers_locked();
+            if (!release_installed_locked(albireo, noted, stopped, true))
+            {
+                p.reason = "busy";
+                p.detail = "the functions Albireo gave a teacher at its install have not gone back yet";
+                return p;
+            }
+        }
         json overview;
         std::string error;
         if (!albireo.get("/albireo/v1/models", overview, error, 30))
@@ -2311,6 +3023,15 @@ namespace
                 // Noted before it is downloaded: the end of the subscription removes it, whatever stops meanwhile.
                 if (!noted)
                     record["teachers"].push_back(digest);
+                // A teacher the subscriptions manage again is no longer one kept for the user (0.10.0).
+                spare_teacher(digest, false);
+                // The functions no model holds now, which Albireo gives the teacher at its install (0.10.0).
+                json free_roles = json::array();
+                for (const char* role : {"general", "code", "security"})
+                    if (static_cast<const json&>(overview)["selected"][role].as_string().empty())
+                        free_roles.push_back(std::string(role));
+                record["fresh"] = digest;
+                record["free"] = free_roles;
                 record["held"] = true;
                 json download = json::array();
                 download.push_back(static_cast<long long>(now_unix()));
@@ -2327,6 +3048,13 @@ namespace
                 p.reason = stopped() ? "busy" : "failed";
                 return p;
             }
+            // The functions Albireo gave the teacher at its install go back before it serves, the install awaited.
+            if (downloading && !release_installed_locked(albireo, record, stopped, true))
+            {
+                p.reason = "busy";
+                p.detail = "the functions Albireo gave the teacher at its install have not gone back yet";
+                return p;
+            }
             // The download goes on through a pause of the protection, which Albireo would otherwise start again
             // from nothing; the teacher is loaded once the protection lets the computer compute.
             while (!computing_ && !stopped())
@@ -2340,16 +3068,45 @@ namespace
             json now_held;
             if (albireo.get("/albireo/v1/models", now_held, error, 30) && !fits(now_held, p))
                 return p;
-            serve_teacher(albireo, model, nullptr);
+            serve_teacher(albireo, model, nullptr, stopped);
         }
         catch (const std::exception& e)
         {
-            p.reason = "failed";
+            p.reason = stopped() ? "busy" : "failed";
             p.detail = e.what();
             if (downloading && !installed_now())
                 forget_digest();
         }
         return p;
+    }
+
+    void training_service::forget_teachers_locked(long long ended)
+    {
+        json record = read_teachers_locked();
+        if (!record["held"].as_bool(false))
+            return;
+        record["held"] = false;
+        record["ended"] = ended;
+        write_teachers_locked(record);
+    }
+
+    void training_service::apply_teachers_forgotten_locked(bool kept)
+    {
+        const long long ended = teachers_forgotten_at_.exchange(0);
+        if (ended == 0)
+            return;
+        try
+        {
+            forget_teachers_locked(ended);
+        }
+        catch (...)
+        {
+            // Written by the next holder; a preparation drops it, as it holds the teachers for its subscription.
+            long long none = 0;
+            if (kept)
+                teachers_forgotten_at_.compare_exchange_strong(none, ended);
+            throw;
+        }
     }
 
     json training_service::read_teachers_locked()
@@ -2396,12 +3153,25 @@ namespace
         out["ended"] = r["ended"].as_int(0);
         out["teachers"] = teachers;
         out["downloads"] = downloads;
+        // The teacher whose install may give it functions of the user, and the functions free before its download.
+        const json& in = r;
+        const std::string fresh = in["fresh"].as_string();
+        if (fresh.size() == 64 && fresh.find_first_not_of("0123456789abcdef") == std::string::npos)
+        {
+            json free_roles = json::array();
+            for (const json& role : in["free"].elements())
+                if (role.as_string() == "general" || role.as_string() == "code" || role.as_string() == "security")
+                    free_roles.push_back(role.as_string());
+            out["fresh"] = fresh;
+            out["free"] = free_roles;
+        }
         return out;
     }
 
     void training_service::write_teachers_locked(json record)
     {
-        if (record["teachers"].empty() && record["downloads"].empty() && !record["held"].as_bool(false))
+        if (record["teachers"].empty() && record["downloads"].empty() && !record["held"].as_bool(false) &&
+                static_cast<const json&>(record)["fresh"].as_string().empty())
         {
             remove_file(albireo_teachers_file());
             return;
@@ -2410,14 +3180,190 @@ namespace
             throw std::runtime_error("the record of the teachers downloaded for the subscriptions cannot be written");
     }
 
-    size_t training_service::remove_teachers_locked(albireo_link& albireo, const std::string& keep, bool all)
+    bool training_service::release_installed_locked(albireo_link& albireo, json& record,
+        const std::function<bool()>& stopped, bool wait)
     {
+        const std::string fresh = static_cast<const json&>(record)["fresh"].as_string();
+        if (fresh.empty())
+            return true;
+        const std::function<bool()> stopping = [this, &stopped] { return albireo_stops() || (stopped && stopped()); };
+        json overview;
+        std::string error, model;
+        bool installed = false;
+        // Albireo gives the functions while it installs the teacher, its download still under way until then.
+        for (int tick = 0;; ++tick)
+        {
+            if (!albireo.get("/albireo/v1/models", overview, error, 30))
+                return false;
+            const json& view = overview;
+            model.clear();
+            installed = false;
+            for (const json& m : view["models"].elements())
+                if (model_identifier(m["id"].as_string()) && to_hex(sha256(m["id"].as_string())) == fresh)
+                {
+                    model = m["id"].as_string();
+                    installed = m["installed"].as_bool(false);
+                }
+            bool running = false;
+            for (const json& d : view["downloads"].elements())
+                running = running || (!model.empty() && d["id"].as_string() == model && download_running(d));
+            if (!running)
+                break;
+            if (!installed || !wait || tick >= 1800 || stopping())
+                return false;
+            Sleep(500);
+        }
+        const json& view = overview;
+        if (installed)
+        {
+            // The functions the teacher holds, each free before its download unless one was chosen since.
+            std::vector<std::string> given;
+            bool chosen = false;
+            for (const auto& kv : view["selected"].items())
+                if (kv.second.as_string() == model)
+                {
+                    bool was_free = false;
+                    for (const json& role : static_cast<const json&>(record)["free"].elements())
+                        was_free = was_free || role.as_string() == kv.first;
+                    if (was_free)
+                        given.push_back(kv.first);
+                    else
+                        chosen = true;
+                }
+            if (!chosen && !given.empty())
+            {
+                /*
+                    A general function that was free goes back to the model of Albireo in the background, or free,
+                    with the functions that followed it: the release of the teacher gives them so. Otherwise the
+                    functions the teacher took followed the general model, which takes them.
+                */
+                const std::string general = view["selected"]["general"].as_string();
+                json out;
+                std::string why, names;
+                bool back = true;
+                {
+                    std::lock_guard<std::mutex> lock(albireo_model_m_);
+                    if (general.empty() || general == model)
+                        back = !stopping() && send_stoppable(albireo, "/albireo/v1/models/" + model + "/deactivate",
+                            json::object(), out, why, 120, stopping);
+                    else if (!albireo_identifier(general))
+                        back = false;
+                    else
+                        for (const std::string& role : given)
+                        {
+                            json body = json::object();
+                            body["role"] = role;
+                            out = json();
+                            if (stopping() || !send_stoppable(albireo, "/albireo/v1/models/" + general + "/activate",
+                                    body, out, why, 300, stopping))
+                            {
+                                back = false;
+                                break;
+                            }
+                        }
+                }
+                for (const std::string& role : given)
+                    names += (names.empty() ? "" : ", ") + role;
+                if (!back)
+                {
+                    if (!stopping() && now() - install_logged_ > 3600)
+                    {
+                        log_error("distillation: the functions " + names + " that Albireo gave a teacher downloaded "
+                            "for a subscription at its install did not go back (" + albireo_refusal(out, why) +
+                            "); they are asked for again");
+                        install_logged_ = now();
+                    }
+                    return false;
+                }
+                log_info("distillation: the functions " + names + " that Albireo gave a teacher downloaded for a "
+                    "subscription at its install went back");
+            }
+        }
+        record.erase("fresh");
+        record.erase("free");
+        try
+        {
+            write_teachers_locked(record);
+        }
+        catch (const std::exception& e)
+        {
+            // The note read again finds the functions gone.
+            log_error(std::string("distillation: ") + e.what());
+        }
+        return true;
+    }
+
+    std::set<std::string> training_service::read_spared_locked()
+    {
+        std::set<std::string> spared;
+        std::string sealed;
+        if (!read_file(albireo_spared_file(), sealed, 1 << 16))
+            return spared;
+        try
+        {
+            const json j = json::parse_or_null(dpapi_open(sealed));
+            for (const json& d : j["spared"].elements())
+                if (d.is_string() && d.as_string().size() == 64 && spared.size() < 64)
+                    spared.insert(d.as_string());
+        }
+        catch (const std::exception&)
+        {
+            remove_file(albireo_spared_file());
+            log_error("distillation: a record of teachers kept for the user that this service did not seal was "
+                "removed");
+        }
+        return spared;
+    }
+
+    bool training_service::write_spared_locked(const std::set<std::string>& spared)
+    {
+        if (spared.empty())
+            return remove_file(albireo_spared_file()) || !file_exists(albireo_spared_file());
+        json j = json::object(), list = json::array();
+        for (const std::string& d : spared)
+            list.push_back(d);
+        j["spared"] = list;
+        try
+        {
+            return write_file_atomic(albireo_spared_file(), dpapi_seal(j.dump()));
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
+
+    void training_service::spare_teacher(const std::string& digest, bool kept)
+    {
+        bool written = true;
+        {
+            std::lock_guard<std::mutex> lock(spared_m_);
+            std::set<std::string> spared = read_spared_locked();
+            const bool changed = kept ? spared.insert(digest).second : spared.erase(digest) > 0;
+            // A 65th teacher is not noted, the record holding 64 at most.
+            if (changed)
+                written = spared.size() <= 64 && write_spared_locked(spared);
+        }
+        if (!written)
+            log_error("distillation: the teachers to keep in Albireo cannot be noted");
+    }
+
+    size_t training_service::remove_teachers_locked(albireo_link& albireo, const std::string& keep, bool all,
+        size_t* serving)
+    {
+        if (serving)
+            *serving = 0;
         json record = read_teachers_locked();
+        // The functions Albireo gave a teacher at its install go back first, so that it leaves as the others do.
+        release_installed_locked(albireo, record, std::function<bool()>(), false);
         const size_t noted = record["teachers"].size();
         if (noted == 0)
         {
             if (all)
                 remove_file(albireo_teachers_file());
+            // Without a teacher noted, no teacher to keep is one the subscriptions manage (0.10.0).
+            std::lock_guard<std::mutex> lock(spared_m_);
+            write_spared_locked(std::set<std::string>());
             return 0;
         }
         json overview;
@@ -2431,59 +3377,139 @@ namespace
         }
         // While Albireo has not taken back its general model, the teacher that holds it stays in the record.
         const bool restoring = file_exists(albireo_restore_file());
+        /*
+            The teacher the record of the general model waits to give the functions of the user back to stays as well
+            (0.10.0), noted, whether or not a function serves it now.
+        */
+        std::string awaited;
+        {
+            std::string sealed;
+            if (read_file(albireo_restore_file(), sealed, 1 << 16))
+            {
+                try
+                {
+                    const json waiting = json::parse_or_null(dpapi_open(sealed));
+                    if (waiting["roles_left"].size() > 0 && model_identifier(waiting["roles_model"].as_string()))
+                        awaited = to_hex(sha256(waiting["roles_model"].as_string()));
+                }
+                catch (const std::exception&)
+                {
+                }
+            }
+        }
+        // A stop, or the end of the waits of an uninstallation, ends the requests under way (0.10.0): the teachers
+        // not removed then stay in the record, or are counted for the installer.
+        const std::function<bool()> stopping = [this] { return albireo_stops(); };
+        // The teachers whose functions of the user a restore gave up leave the record and stay in Albireo (0.10.0).
+        std::set<std::string> spared;
+        {
+            std::lock_guard<std::mutex> lock(spared_m_);
+            spared = read_spared_locked();
+        }
         // The models of the overview by the digest of their identifier.
+        const json& view = overview;
         std::map<std::string, std::string> ids;
-        for (const json& m : overview["models"].elements())
+        for (const json& m : view["models"].elements())
         {
             const std::string id = m["id"].as_string();
             if (model_identifier(id))
                 ids[to_hex(sha256(id))] = id;
         }
+        /*
+            The teacher whose install note stays, the functions Albireo gave it not gone back (0.10.0): it keeps its
+            place in the record, but at the uninstallation, where it leaves Albireo as the others do when every
+            function it holds was free before its download.
+        */
+        const std::string pending = static_cast<const json&>(record)["fresh"].as_string();
+        const auto install_only = [&](const std::string& model) {
+            bool only = true;
+            for (const auto& kv : view["selected"].items())
+                if (kv.second.as_string() == model)
+                {
+                    bool was_free = false;
+                    for (const json& role : static_cast<const json&>(record)["free"].elements())
+                        was_free = was_free || role.as_string() == kv.first;
+                    only = only && was_free;
+                }
+            return only;
+        };
         json left = json::array();
-        size_t kept = 0, removed = 0;
+        size_t kept = 0, removed = 0, chosen = 0;
         for (const json& t : record["teachers"].elements())
         {
             const std::string digest = t.as_string();
-            if (digest == keep)
+            const auto found = ids.find(digest);
+            const json* entry = found == ids.end() ? nullptr : model_entry(overview, found->second);
+            // Whether Albireo holds the teacher, its files installed.
+            const bool held = entry && (*entry)["installed"].as_bool(false);
+            /*
+                The teacher being prepared stays, and the one the functions of the user go back to, which the
+                uninstallation, whose keep it is, counts among the teachers kept for the user.
+            */
+            if (digest == keep || (!awaited.empty() && digest == awaited))
+            {
+                if (held && (digest == awaited || all))
+                    ++chosen;
+                left.push_back(digest);
+                continue;
+            }
+            if (found == ids.end())
+                continue;     // Albireo no longer lists it
+            const std::string& model = found->second;
+            const bool noted_install = !pending.empty() && digest == pending;
+            if (noted_install && !all)
             {
                 left.push_back(digest);
                 continue;
             }
-            const auto found = ids.find(digest);
-            if (found == ids.end())
-                continue;     // Albireo no longer lists it
-            const std::string& model = found->second;
-            const json* entry = model_entry(overview, model);
-            if (!entry || !(*entry)["installed"].as_bool(false))
+            // A teacher whose functions were given up stays in Albireo, counted while Albireo holds it (0.10.0).
+            if (spared.count(digest) > 0)
+            {
+                if (held)
+                    ++chosen;
+                continue;
+            }
+            // A teacher Albireo took for its work in the background, which it never deletes, is its own.
+            if (held && model == view["background"].as_string())
+                continue;
+            if (held && selected_model(overview, model) && !(noted_install && install_only(model)))
+            {
+                // A function serves it: the people of the computer chose it once the former model came back.
+                ++chosen;
+                if (restoring && !all)
+                    left.push_back(digest);
+                continue;
+            }
+            if (stopping())
+            {
+                ++kept;
+                if (!all)
+                    left.push_back(digest);
+                continue;
+            }
+            if (!held)
             {
                 // A download of it still under way: cancelled with its partial files at the uninstallation, kept
                 // in the record otherwise.
                 bool running = false;
-                for (const json& d : overview["downloads"].elements())
+                for (const json& d : view["downloads"].elements())
                     running = running || (d["id"].as_string() == model && download_running(d));
                 if (running && all)
                 {
                     json out;
                     std::string why;
-                    if (!albireo.send("DELETE", "/albireo/v1/models/" + model + "/download", json::object(), out, why,
-                            30))
+                    if (!send_stoppable(albireo, "/albireo/v1/models/" + model + "/download", json::object(), out, why,
+                            30, stopping, "DELETE"))
                         ++kept;
                 }
                 else if (running)
                     left.push_back(digest);
                 continue;
             }
-            if (selected_model(overview, model))
-            {
-                // A function serves it: the people of the computer chose it once the former model came back.
-                ++kept;
-                if (restoring && !all)
-                    left.push_back(digest);
-                continue;
-            }
             json out;
             std::string why;
-            if (albireo.send("DELETE", "/albireo/v1/models/" + model, json::object(), out, why, 120))
+            if (send_stoppable(albireo, "/albireo/v1/models/" + model, json::object(), out, why, 120, stopping,
+                    "DELETE"))
             {
                 ++removed;
                 continue;
@@ -2500,6 +3526,26 @@ namespace
         {
             record["teachers"] = left;
             write_teachers_locked(record);
+        }
+        if (serving)
+            *serving = chosen;
+        /*
+            The entries read go: their teachers left the record above or were never noted, but for the teacher being
+            prepared, whose download made its entry stale, and the one the restore record waits for, which a restore
+            that gives its functions up spares again.
+        */
+        if (!spared.empty())
+        {
+            bool written = true;
+            {
+                std::lock_guard<std::mutex> lock(spared_m_);
+                std::set<std::string> now_spared = read_spared_locked();
+                for (const std::string& digest : spared)
+                    now_spared.erase(digest);
+                written = write_spared_locked(now_spared);
+            }
+            if (!written)
+                log_error("distillation: the teachers to keep in Albireo cannot be noted");
         }
         if (removed > 0)
             log_info("distillation: " + std::to_string(removed) + " teachers downloaded for the subscriptions left "
@@ -2659,7 +3705,7 @@ namespace
             {
                 // Read under the policy of this computer, which says whether they are pseudonymized.
                 show("reading", 0);
-                documents = master_data(job.data_folder, job.chooser);
+                documents = master_data(job.data_folder, job.chooser, stopped);
                 if (documents.empty())
                     throw std::runtime_error("the folder of the data of the master gives no document");
             }
@@ -2717,7 +3763,7 @@ namespace
                     });
                     if (stopped())
                         break;
-                    serve_teacher(albireo, model, [&] { show("loading", k + 1); });
+                    serve_teacher(albireo, model, [&] { show("loading", k + 1); }, stopped);
                 }
                 catch (const std::exception& e)
                 {
@@ -2759,10 +3805,15 @@ namespace
                     pair_marks.push_back(plan.last_mark());
                 });
                 flush();
-                // The general model of Albireo goes back to the model it was, before the next teacher.
+                /*
+                    The general model of Albireo goes back to the model it was, before the next teacher; functions of
+                    the user that Albireo refused for a while wait for the prober, and the next teacher asks for them
+                    once more before it takes the general function (0.10.0).
+                */
                 {
                     std::lock_guard<std::mutex> lock(albireo_model_m_);
-                    if (!restore_locked(albireo))
+                    bool general_back = false;
+                    if (!restore_locked(albireo, false, nullptr, true, &general_back) && !general_back)
                         throw std::runtime_error("Albireo has not taken back the general model teacher " +
                             std::to_string(k + 1) + " replaced");
                 }
@@ -2894,6 +3945,12 @@ namespace
             error = "the desktop of the worker is missing";
             return false;
         }
+        // An uninstallation abandoned the requests of the worker for good: no worker undoes that (0.10.0).
+        if (uninstalling_ || service_stops_)
+        {
+            error = "the component stops";
+            return false;
+        }
         std::string variant;
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -2923,9 +3980,20 @@ namespace
         client_->reset();
         worker_heard_at_ = now();
         std::shared_ptr<channel> ch = worker_channel_;
-        worker_reader_ = std::thread([this, ch] { read_worker(ch.get()); });
+        worker_reader_done_ = false;
+        worker_reader_ = std::thread([this, ch] {
+            HANDLE self = nullptr;
+            if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE,
+                    DUPLICATE_SAME_ACCESS))
+                worker_reader_handle_ = self;
+            read_worker(ch.get());
+            worker_reader_done_ = true;
+        });
         worker_paused_ = true;
         log_info("worker: started, process " + std::to_string(worker_.pid) + ", engine " + variant);
+        // A student that failed while no worker ran steps again at once, without waiting for its backoff (0.10.0).
+        if (const std::shared_ptr<training_host> h = host())
+            h->worker_ready();
         return true;
     }
 
@@ -2989,8 +4057,9 @@ namespace
         return std::string();
     }
 
-    json training_service::engines_status()
+    json training_service::engines_status(json& retry)
     {
+        retry = json::object();
         json a = json::object();
         a["setting"] = settings_.accelerator;
         a["engine"] = engine_in_use_.empty() ? json() : json(engine_in_use_);
@@ -3015,7 +4084,7 @@ namespace
                 e["set_aside"] = true;
                 // An engine set aside for a while gives the seconds before it is tried again.
                 if (aside.second >= 0)
-                    e["retry_seconds"] = static_cast<long long>(std::ceil(std::max(0.0, aside.second - now())));
+                    retry[variant] = static_cast<long long>(std::ceil(std::max(0.0, aside.second - now())));
             }
             e["usable"] = why.empty();
             if (!why.empty())
@@ -3045,7 +4114,22 @@ namespace
             const DWORD code = worker_.exit_code();
             // The pipes close with the process: the reader of its reports ends, and the requests in progress fail.
             client_->abandon("the worker stopped");
-            if (worker_reader_.joinable()) worker_reader_.join();
+            /*
+                A worker that does not end (a driver that holds it) leaves its pipe open: the reads of the reader are
+                cancelled until it ends, a read it begins after a cancel cancelled as well (0.10.0).
+            */
+            if (worker_reader_.joinable())
+            {
+                while (worker_.alive() && !worker_reader_done_)
+                {
+                    if (void* reader = worker_reader_handle_.load())
+                        CancelSynchronousIo(reader);
+                    Sleep(50);
+                }
+                worker_reader_.join();
+            }
+            if (void* reader = worker_reader_handle_.exchange(nullptr))
+                CloseHandle(reader);
             {
                 std::lock_guard<std::mutex> lock(worker_send_m_);
                 worker_channel_.reset();
@@ -3395,7 +4479,46 @@ namespace
             log_warning("state: copies of a migration of the journal could not be removed; they go later");
         ULARGE_INTEGER free_bytes = {}, total = {}, free_total = {};
         GetDiskFreeSpaceExW(widen(folder).c_str(), &free_bytes, &total, &free_total);
-        const disk_budget budget = automatic_disk_budget(total.QuadPart, free_bytes.QuadPart);
+        /*
+            The free space counts what the workspace holds already, and the largest budget an opening gave on its
+            volume, kept in the folder of the state, holds whatever else fills the volume (0.10.0): its budget does not
+            shrink as the volume fills, a tenth of the volume at most, and the reserve of the volume, which
+            storage_state() weighs, guards it.
+        */
+        disk_budget budget = automatic_disk_budget(total.QuadPart, free_bytes.QuadPart +
+            static_cast<uint64_t>(std::max<long long>(0, journal_->registered_bytes())));
+        {
+            /*
+                The budget kept is "<serial number of the volume> <bytes>": another volume, or a file out of its form,
+                starts it again from the budget of this opening, and a file that cannot be read now leaves this opening
+                its computed budget, the file kept as it is.
+            */
+            const std::string kept_path = join_path(state, "workspace.budget");
+            wchar_t volume[MAX_PATH + 1] = {};
+            DWORD serial = 0;
+            if (GetVolumePathNameW(widen(folder).c_str(), volume, MAX_PATH + 1) &&
+                    GetVolumeInformationW(volume, nullptr, 0, &serial, nullptr, nullptr, nullptr, 0))
+            {
+                const bool exists = file_exists(kept_path);
+                std::string text;
+                const bool read = exists && read_file(kept_path, text, 64);
+                const size_t space = text.find(' ');
+                unsigned long long kept = 0;
+                bool same = false;
+                if (read && space != std::string::npos && space >= 1 && space <= 10 && text.size() > space + 1 &&
+                        text.size() - space - 1 <= 20 && text.find_first_not_of("0123456789 ") == std::string::npos &&
+                        text.find(' ', space + 1) == std::string::npos)
+                {
+                    same = std::strtoull(text.substr(0, space).c_str(), nullptr, 10) == serial;
+                    kept = std::strtoull(text.c_str() + space + 1, nullptr, 10);
+                }
+                if (same && kept > 0)
+                    budget.budget = std::min<uint64_t>(total.QuadPart / 10, std::max<uint64_t>(kept, budget.budget));
+                if ((!exists || read) && (!same || budget.budget > kept) &&
+                        !write_file_atomic(kept_path, std::to_string(serial) + " " + std::to_string(budget.budget)))
+                    log_warning("workspace: its budget cannot be kept");
+            }
+        }
         ws_.reset(new workspace(folder, id, *journal_, static_cast<long long>(budget.budget)));
         pseudalis_.reset(new pseudalis_corpora());
         log_info("workspace: opened, budget " + std::to_string(budget.budget >> 20) + " MiB");
@@ -3415,8 +4538,13 @@ namespace
         return host_;
     }
 
-    std::shared_ptr<training_host> training_service::make_host()
+    std::shared_ptr<training_host> training_service::make_host(unsigned long long* serial,
+        std::shared_ptr<purge_requests>* purges)
     {
+        // The requests to Pseudalis of the purges of this host, which a stop of its roles ends (0.10.0).
+        const std::shared_ptr<purge_requests> requests = std::make_shared<purge_requests>();
+        if (purges)
+            *purges = requests;
         host_services hs;
         hs.seal = dpapi_seal;
         hs.open = dpapi_open;
@@ -3543,17 +4671,23 @@ namespace
             return albireo_link::installed() && albireo_link().trusted(why);
         };
         hs.teachers.forget = [this] {
-            // The teachers of the subscription that ended are held no more: the prober removes them an hour later,
-            // unless the next subscription holds them again.
-            std::lock_guard<std::mutex> lock(teachers_m_);
-            json record = read_teachers_locked();
-            if (!record["held"].as_bool(false))
+            /*
+                The teachers of the subscription that ended are held no more: the prober removes them an hour later,
+                unless the next subscription holds them again. The thread that tells it never waits for the lock of
+                the teachers (0.10.0): busy, the end is noted for its next holder.
+            */
+            std::unique_lock<std::mutex> lock(teachers_m_, std::try_to_lock);
+            if (!lock.owns_lock())
+            {
+                teachers_forgotten_at_ = static_cast<long long>(now_unix());
                 return;
-            record["held"] = false;
-            record["ended"] = static_cast<long long>(now_unix());
-            write_teachers_locked(record);
+            }
+            teachers_forgotten_at_ = 0;
+            forget_teachers_locked(static_cast<long long>(now_unix()));
         };
-        hs.purge = [this](const std::string& area) {
+        // A document an inventory reads ends with the subscription that cancelled it (0.10.0).
+        hs.end_inventory = [this] { end_collector(); };
+        hs.purge = [this, requests](const std::string& area) {
             // An area the host names: 32 hexadecimal digits in lower case, never empty, which the journal would read
             // as every area (0.2.0).
             bool named = area.size() == 32;
@@ -3571,7 +4705,19 @@ namespace
             } under_way(purge_calls_);
             const purge_report r = ws_->purge(area);
             journal_->erase_documents(area);
-            forget_corpus(*journal_, *pseudalis_, area);
+            {
+                // A cancellable of its own, which a stop of the roles ends with those of the other purges.
+                struct held
+                {
+                    purge_requests& all;
+                    const std::shared_ptr<albireo::cancellable> c;
+                    explicit held(purge_requests& r) : all(r), c(r.open()) {}
+                    ~held() { all.close(c); }
+                    held(const held&) = delete;
+                    held& operator=(const held&) = delete;
+                } one(*requests);
+                forget_corpus(*journal_, *pseudalis_, area, one.c.get());
+            }
             /*
                 The copies a migration made of the rows outlive no purge, but while an update may still go back
                 (update_may_go_back()), which puts its copy of the journal back: they go at the next purge after it,
@@ -3595,6 +4741,8 @@ namespace
         {
             std::lock_guard<std::mutex> lock(m_);
             hs.policy = settings_.policy;
+            if (serial)
+                *serial = policy_serial_;
         }
         return std::shared_ptr<training_host>(new training_host(hs, join_path(folder_, "state")));
     }
@@ -3606,19 +4754,58 @@ namespace
         master_data_stop_ = false;
         try
         {
-            std::shared_ptr<training_host> h = make_host();
+            unsigned long long serial = 0;
+            std::shared_ptr<purge_requests> purges;
+            std::shared_ptr<training_host> h = make_host(&serial, &purges);
             h->start();
-            std::lock_guard<std::mutex> lock(host_m_);
-            host_ = h;
+            {
+                std::lock_guard<std::mutex> lock(host_m_);
+                host_ = h;
+                host_purges_ = purges;
+            }
+            start_ticks(h);
+            /*
+                A policy saved while this host started, which a request of the policy did not find it to apply to
+                (0.10.0): the host takes it here, after any such request, which holds policy_m_ until it is done.
+            */
+            {
+                std::lock_guard<std::mutex> one(policy_m_);
+                local_policy now;
+                bool saved_since = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    saved_since = policy_serial_ != serial;
+                    now = settings_.policy;
+                }
+                if (saved_since)
+                {
+                    try
+                    {
+                        h->apply_policy(now);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        log_error(std::string("policy: the roles start again to take it (") + e.what() + ")");
+                        restart_roles_ = true;
+                    }
+                }
+            }
             start_failure_.clear();
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                roles_problem_.clear();
+            }
             log_info("roles: started");
         }
         catch (const std::exception& e)
         {
-            // Tried again every two seconds: a failure that repeats is logged once (0.2.0).
+            // Tried again every two seconds: a failure that repeats is logged once (0.2.0), and the window says it
+            // while it lasts (0.10.0).
             if (e.what() != start_failure_)
                 log_error(std::string("roles: ") + e.what());
             start_failure_ = e.what();
+            std::lock_guard<std::mutex> lock(m_);
+            roles_problem_ = e.what();
         }
     }
 
@@ -3627,15 +4814,20 @@ namespace
         std::lock_guard<std::mutex> lock(collector_m_);
         if (collector_job_)
             collector_job_->terminate(1);
+        if (collector_cancel_)
+            collector_cancel_->cancel();
     }
 
     void training_service::end_master_data()
     {
-        // The collector of the reading ends; the reading, which sees the flag, stops at its next document.
+        // The collector of the reading ends, its requests to Pseudalis with it; the reading, which sees the flag,
+        // stops at its next document.
         {
             std::lock_guard<std::mutex> lock(collector_m_);
             if (master_job_)
                 master_job_->terminate(1);
+            if (master_cancel_)
+                master_cancel_->cancel();
         }
         for (int k = 0; k < 600 && master_data_calls_ > 0; ++k)
             Sleep(100);
@@ -3649,9 +4841,23 @@ namespace
 
     void training_service::stop_host()
     {
+        /*
+            The threads of the ticks are told to end first (0.10.0), their requests to the relay ended, so that they
+            begin nothing more; then what the roles wait for ends: the requests to Pseudalis of the purges of the host,
+            of the inventory and of a reading of the data of a master; then the threads of the ticks are waited for;
+            then the host, which ends the requests of its installations, those of the runners that take them again
+            from their checkpoints. The other requests of the process, the updates among them, go on.
+        */
+        signal_ticks();
+        {
+            std::lock_guard<std::mutex> lock(host_m_);
+            if (host_purges_)
+                host_purges_->cancel();
+        }
         corpus_stop_ = true;
         stop_master_data();
         end_collector();
+        stop_ticks();
         if (corpus_thread_.joinable())
             corpus_thread_.join();
         corpus_stop_ = false;
@@ -3659,25 +4865,83 @@ namespace
         {
             std::lock_guard<std::mutex> lock(host_m_);
             h.swap(host_);
+            host_purges_.reset();
         }
         if (h)
         {
-            // A request to the relay in progress ends at once, and the runners take it again from their
-            // checkpoints. The requests that follow the stop go out again.
-            const bool cancelled = http_cancelled();
-            if (!cancelled)
-                http_cancel_all("the roles stop");
             h->stop();
-            if (!cancelled)
-            {
-                http_restore();
-                // A stop of the service that began meanwhile ends the requests again.
-                if (service_stops_)
-                    http_cancel_all("the service stops");
-            }
             student_active_ = false;
             log_info("roles: stopped, their checkpoints kept");
         }
+    }
+
+    void training_service::start_ticks(const std::shared_ptr<training_host>& h)
+    {
+        for (int k = 0; k < 2; ++k)
+        {
+            tick_thread& t = ticks_[k];
+            if (t.t.joinable())
+                continue;
+            t.ending = false;
+            t.scope.reset();
+            const bool master = k == 1;
+            try
+            {
+                t.t = std::thread([this, h, &t, master] {
+                    set_thread_scope(&t.scope);
+                    // A failure that repeats from tick to tick is logged once.
+                    std::string last_failure;
+                    while (!t.ending)
+                    {
+                        try
+                        {
+                            if (master)
+                                h->tick_master();
+                            else
+                                h->tick_student();
+                            last_failure.clear();
+                        }
+                        catch (const std::exception& e)
+                        {
+                            if (e.what() != last_failure)
+                                log_error(std::string("roles: ") + e.what());
+                            last_failure = e.what();
+                        }
+                        if (t.ending)
+                            break;
+                        // The stop of the service ends the ticks; the loop of the roles then stops the host.
+                        const HANDLE events[2] = {stop_event, t.wake};
+                        if (WaitForMultipleObjects(t.wake ? 2 : 1, events, FALSE, 2000) == WAIT_OBJECT_0)
+                            break;
+                    }
+                    set_thread_scope(nullptr);
+                });
+            }
+            catch (const std::exception& e)
+            {
+                // Tried again at the next pass of the loop of the roles.
+                log_error(std::string("roles: the thread of the ticks cannot start (") + e.what() + ")");
+            }
+        }
+    }
+
+    void training_service::signal_ticks()
+    {
+        for (tick_thread& t : ticks_)
+        {
+            t.ending = true;
+            t.scope.stop();
+            if (t.wake)
+                SetEvent(t.wake);
+        }
+    }
+
+    void training_service::stop_ticks()
+    {
+        signal_ticks();
+        for (tick_thread& t : ticks_)
+            if (t.t.joinable())
+                t.t.join();
     }
 
     void training_service::roles_loop(std::atomic<bool>& stop)
@@ -3690,8 +4954,10 @@ namespace
         {
             if (uninstalling_)
             {
-                // The uninstallation ends the roles itself, once the inventory and the reading of the data of a
-                // master under way have ended; uninstall_purge() refuses the readings meanwhile.
+                // The uninstallation ends the roles itself, once the threads of the ticks, the inventory and the
+                // reading of the data of a master under way have ended; uninstall_purge() refuses the readings
+                // meanwhile.
+                stop_ticks();
                 corpus_stop_ = true;
                 end_master_data();
                 end_collector();
@@ -3699,8 +4965,7 @@ namespace
                     corpus_thread_.join();
                 corpus_stop_ = false;
                 roles_parked_ = true;
-                for (int k = 0; k < 20 && !stop; ++k)
-                    Sleep(100);
+                roles_pause();
                 continue;
             }
             bool want = false;
@@ -3711,9 +4976,51 @@ namespace
             if (restart_roles_.exchange(false) && host())
                 stop_host();
             if (want && !host() && ws_)
+            {
                 start_host();
+                // A new host is told how the storage stands at once.
+                storage_told_.clear();
+                storage_read_ = -1e9;
+            }
             else if (!want && host())
                 stop_host();
+            // How the storage of the roles stands (0.10.0), every ten seconds, the cadence of the free space: shown
+            // in the window, and told to the host on a change, which its subscription tells its master.
+            if (ws_ && now() - storage_read_ >= 10)
+            {
+                storage_read_ = now();
+                try
+                {
+                    const long long used = ws_->used();
+                    workspace_budget_ = ws_->budget();
+                    const std::string state = storage_state(used, ws_->budget(), disk_free_.load(),
+                        disk_reserve_.load(), storage_last_);
+                    storage_last_ = state;
+                    json st = json::object();
+                    st["state"] = state;
+                    st["used"] = used;
+                    {
+                        std::lock_guard<std::mutex> lock(m_);
+                        storage_status_ = st;
+                    }
+                    if (std::shared_ptr<training_host> h = host())
+                        if (state != storage_told_)
+                        {
+                            h->set_storage(state);
+                            storage_told_ = state;
+                        }
+                }
+                catch (const std::exception& e)
+                {
+                    log_error(std::string("workspace: the state of the storage cannot be read (") + e.what() + ")");
+                }
+            }
+            // Roles the switch turns off are no roles that fail to start.
+            if (!want)
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                roles_problem_.clear();
+            }
             // An inventory a save of folders asked within five minutes of the last one, once they passed.
             {
                 std::lock_guard<std::mutex> lock(m_);
@@ -3730,9 +5037,12 @@ namespace
                 // The inventories asked before the roles are read, which roles without a subscription drop.
                 const unsigned long long asks = corpus_asks_.load();
                 bool read = false;
+                // The ticks run on threads of their own (0.10.0), started again here when an uninstallation gave the
+                // roles back; this loop writes the events and reads the roles, and waits for no relay.
+                start_ticks(h);
                 try
                 {
-                    h->tick();
+                    h->flush_events();
                     roles = roles_status(*h);
                     read = true;
                     last_failure.clear();
@@ -3745,12 +5055,14 @@ namespace
                 }
                 student_active_ = roles.contains("student");
                 /*
-                    The inventory: asked from the window or by a student that joins, at once while the computer
-                    computes or nothing but the presence of the user holds the computation back, the administrator
-                    being at the computer; never taken, or older than an hour, while the computer computes, a quarter
-                    of an hour at least after the last attempt, so that a collector that cannot start (no console
-                    session) is not started again every two seconds; never during an uninstallation. A request made
-                    before roles without a subscription were read is dropped.
+                    The inventory: asked from the window, by a student that joins, a change of the folders or of the
+                    policy, at once while the computer computes or nothing but the presence of the user holds the
+                    computation back, the administrator being at the computer; never taken, or older than the period
+                    of the rules of the activity (30 minutes by default, 0.10.0), while the computer computes, that
+                    period or a quarter of an hour at most after the last attempt, so that a collector that cannot
+                    start (no console session) is not started again every two seconds; never during an
+                    uninstallation, nor while the subscription has no corpus open (one starting again), the request
+                    waiting for it. A request made before roles without a subscription were read is dropped.
                 */
                 if (read && !student_active_)
                     corpus_served_ = asks;
@@ -3758,7 +5070,13 @@ namespace
                 if (student_active_ && !corpus_running_ && (computing_ || asked) && !uninstalling_)
                 {
                     const long long age = h->corpus_age();
-                    if (asked || ((age < 0 || age > 3600) && now() - corpus_tried_ >= 900))
+                    double period = 1800;
+                    {
+                        std::lock_guard<std::mutex> lock(m_);
+                        period = settings_.resources.inventory_minutes * 60;
+                    }
+                    if (age != -2 && (asked || ((age < 0 || age > period) &&
+                            now() - corpus_tried_ >= std::min(900.0, period))))
                     {
                         if (corpus_thread_.joinable())
                             corpus_thread_.join();
@@ -3775,13 +5093,32 @@ namespace
             else
                 student_active_ = false;
             {
+                // The roles move the revision of the status when they changed (0.10.0).
                 std::lock_guard<std::mutex> lock(m_);
-                roles_ = roles;
+                if (roles != roles_)
+                {
+                    roles_ = roles;
+                    ++roles_serial_;
+                }
             }
-            for (int k = 0; k < 20 && !stop; ++k)
-                Sleep(100);
+            roles_pause();
         }
         stop_host();
+    }
+
+    void training_service::roles_pause()
+    {
+        const HANDLE events[2] = {stop_event, roles_wake_};
+        WaitForMultipleObjects(roles_wake_ ? 2 : 1, events, FALSE, 2000);
+    }
+
+    void training_service::wake_roles()
+    {
+        if (roles_wake_)
+            SetEvent(roles_wake_);
+        for (tick_thread& t : ticks_)
+            if (t.wake)
+                SetEvent(t.wake);
     }
 
     json training_service::uninstall_purge()
@@ -3800,36 +5137,95 @@ namespace
         struct release
         {
             std::atomic<bool>& busy;
-            ~release() { busy = false; }
-        } released{uninstall_busy_};
+            std::atomic<double>& until;
+            ~release()
+            {
+                until = 1e300;
+                busy = false;
+            }
+        } released{uninstall_busy_, uninstall_until_};
+        /*
+            The waits of the uninstallation end 25 minutes after it began at the latest (0.10.0), the requests to
+            Albireo with them: the service answers within the half hour the installer gives it (setup.cpp). Each wait
+            keeps its own bound within that one.
+        */
+        const double until = now() + 1500;
+        uninstall_until_ = until;
+        const auto left = [&](int seconds) {
+            return static_cast<int>(std::max(0.0, std::min(static_cast<double>(seconds), until - now())));
+        };
+        const auto wait_while = [&](const std::function<bool()>& holds, int seconds) {
+            const double end = now() + left(seconds);
+            while (holds() && now() < end)
+                Sleep(100);
+        };
         roles_parked_ = false;
         uninstalling_ = true;
         master_data_stop_ = true;
         // The generation of dialogues writes in the workspace too: it ends first, its question in progress answered,
         // and Albireo takes back the general model a teacher took; its record goes in any case.
-        const bool generation_ended = distillation_end(300);
+        const bool generation_ended = distillation_end(left(300));
         // The subscription of this computer gives back the teacher it holds: its next request sees the
         // uninstallation, and its download stops.
-        for (int k = 0; k < 3000 && student_teacher_; ++k)
-            Sleep(100);
-        bool albireo_restored = true;
-        size_t teachers_left = 0;
+        wait_while([this] { return student_teacher_.load(); }, 300);
+        bool albireo_restored = true, general_settled = true;
+        size_t teachers_left = 0, teachers_serving = 0;
+        json roles_left = json::array();
         if (generation_ended)
         {
             albireo_link albireo;
+            std::string awaited;
             {
                 std::lock_guard<std::mutex> lock(albireo_model_m_);
-                albireo_restored = restore_locked(albireo);
+                std::vector<std::string> given_up;
+                albireo_restored = restore_locked(albireo, false, &given_up);
+                /*
+                    What the record still says once the restore ends (0.10.0): a record of the functions alone says
+                    that the general function settled; the functions it names, and those Albireo did not take back,
+                    the installer tells, their teacher staying in Albireo.
+                */
+                general_settled = albireo_restored;
+                std::string sealed;
+                if (!albireo_restored && read_file(albireo_restore_file(), sealed, 1 << 16))
+                {
+                    try
+                    {
+                        const json r = json::parse_or_null(dpapi_open(sealed));
+                        general_settled = r["settled"].as_bool(false);
+                        for (const json& role : r["roles_left"].elements())
+                            if (role.is_string() && !role.as_string().empty() && role.as_string().size() <= 64)
+                                given_up.push_back(role.as_string());
+                        if (r["roles_left"].size() > 0 && model_identifier(r["roles_model"].as_string()))
+                            awaited = to_hex(sha256(r["roles_model"].as_string()));
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                }
+                for (const std::string& role : given_up)
+                {
+                    bool named = false;
+                    for (const json& known : roles_left.elements())
+                        named = named || known.as_string() == role;
+                    if (!named && roles_left.size() < 16)
+                        roles_left.push_back(role);
+                }
                 remove_file(albireo_restore_file());
             }
-            // The teachers downloaded for the subscriptions of this computer leave Albireo, as far as it answers, a
-            // preparation under way ending first; those a function of Albireo serves stay, and the installer counts
-            // them.
+            /*
+                The teachers downloaded for the subscriptions of this computer leave Albireo, as far as it answers, a
+                preparation under way ending first; those that stay for functions of the user (a function serves
+                them, the restore gave their functions up or was to give them back) the installer counts apart from
+                those Albireo kept (0.10.0).
+            */
             std::lock_guard<std::mutex> lock(teachers_m_);
-            teachers_left = remove_teachers_locked(albireo, std::string(), true);
+            teachers_forgotten_at_ = 0;
+            teachers_left = remove_teachers_locked(albireo, awaited, true, &teachers_serving);
+            // The teachers kept for the user are told to the installer: their record goes.
+            std::lock_guard<std::mutex> spared_lock(spared_m_);
+            write_spared_locked(std::set<std::string>());
         }
-        for (int k = 0; k < 300 && !roles_parked_; ++k)
-            Sleep(100);
+        wait_while([this] { return !roles_parked_; }, 30);
         bool abandoned = false;
         // The requests of the relay and of the worker taken again, unless the service stops: a stop that begins
         // meanwhile ends them again.
@@ -3858,21 +5254,23 @@ namespace
                 if (master_job_)
                     master_job_->terminate(1);
             }
-            for (int k = 0; k < 1200 && !roles_parked_; ++k)
-                Sleep(100);
+            wait_while([this] { return !roles_parked_; }, 120);
             // The worker stays abandoned through the purge, or until the roles go on.
             restore_requests(false);
         }
         // A reading of the data of a master holds the workspace and the journal as well.
-        for (int k = 0; k < 600 && master_data_calls_ > 0; ++k)
-            Sleep(100);
+        wait_while([this] { return master_data_calls_ > 0; }, 60);
         json report = json::object();
         // A teacher that Albireo still serves as its general model, which the installer tells the user about, and
         // the teachers downloaded for the subscriptions that Albireo kept.
-        if (!albireo_restored)
+        if (!general_settled)
             report["albireo_general_not_restored"] = true;
+        if (roles_left.size() > 0)
+            report["albireo_roles_left"] = roles_left;
         if (teachers_left > 0)
             report["albireo_teachers_left"] = static_cast<long long>(teachers_left);
+        if (teachers_serving > 0)
+            report["albireo_teachers_chosen"] = static_cast<long long>(teachers_serving);
         if (!roles_parked_ || master_data_calls_ > 0 || !generation_ended)
         {
             // The loop or the generation of dialogues still holds the workspace and the journal: nothing is purged,
@@ -3891,6 +5289,7 @@ namespace
         {
             std::lock_guard<std::mutex> lock(host_m_);
             h.swap(host_);
+            host_purges_.reset();
         }
         try
         {
@@ -3898,7 +5297,7 @@ namespace
             {
                 // The ends of the roles are given a minute to reach the relay; the requests still in progress then
                 // end, and everything purges.
-                report["roles"] = h->uninstall(60, [] { http_cancel_all("the uninstallation"); });
+                report["roles"] = h->uninstall(left(60), [] { http_cancel_all("the uninstallation"); });
                 restore_requests(false);
             }
             else if (ws_)
@@ -3920,8 +5319,9 @@ namespace
         // A purge of the roles still under way outside their lock (a join that takes back what a former subscription
         // left) holds the workspace and the journal: the uninstallation waits for it a minute at most, then keeps
         // the data of the component (0.2.0).
-        for (int k = 0; k < 600 && purge_calls_ > 0; ++k)
-            Sleep(100);
+        wait_while([this] { return purge_calls_ > 0; }, 60);
+        // So do the requests of the journal under way (0.10.0); none begins once the uninstallation began.
+        wait_while([this] { return journal_calls_ > 0; }, 60);
         // What the roles leave: every area the registry of the workspace knows, the corpora of Pseudalis, the
         // journal and the folder of the state. The folder of the state, the marker of the workspace and the
         // settings, which name the workspace, stay unless the purge ran whole, and the installer names the
@@ -3930,6 +5330,8 @@ namespace
         const std::string workspace_root = ws_ ? ws_->root() : workspace_folder();
         if (purge_calls_ > 0)
             report["purge_error"] = "a purge of the roles did not end";
+        else if (journal_calls_ > 0)
+            report["purge_error"] = "a request of the journal did not end";
         else if (ws_ && journal_)
         {
             try
@@ -3977,10 +5379,15 @@ namespace
             settings_.enabled = false;
             settings_changed_ = true;
             roles_ = json();
+            ++roles_serial_;
             return report;
         }
-        ws_.reset();
-        journal_.reset();
+        {
+            // Under the lock that a clearing of the dialogues and a generation take before they use them (0.10.0).
+            std::lock_guard<std::mutex> lock(distillation_m_);
+            ws_.reset();
+            journal_.reset();
+        }
         /*
             The workspace first, emptied by the purges: its folders, each removed only when empty, then its marker and
             its copies, then the folder itself. The folder of the state follows, the identifier of the workspace last:
@@ -4023,6 +5430,7 @@ namespace
             settings_.enabled = false;
             settings_changed_ = true;
             roles_ = json();
+            ++roles_serial_;
             remove_file(join_path(folder_, "settings.json"));
         }
         log_info("uninstall: the roles ended and the data of the component purged");
@@ -4036,7 +5444,9 @@ namespace
         // The area of the corpus: the dataset of the subscription (D15), whose corpus of Pseudalis it names too.
         std::string error, area;
         effective_policy policy;
-        if (!host->corpus_policy(policy, area))
+        // The corpus this policy is the one of: a corpus opened meanwhile takes nothing of this walk (0.10.0).
+        unsigned long long serial = 0;
+        if (!host->corpus_policy(policy, area, &serial))
         {
             corpus_running_ = false;
             return;
@@ -4062,24 +5472,33 @@ namespace
             corpus_running_ = false;
             return;
         }
-        // The job is known while the collector runs, and forgotten on every way out of this function.
+        /*
+            The job is known while the collector runs, and forgotten on every way out of this function; so are the
+            requests of the inventory to Pseudalis, which the end of the collector cancels with it (0.10.0).
+        */
+        albireo::cancellable requests;
         struct known_job
         {
             training_service& s;
-            known_job(training_service& owner, win::job& job) : s(owner)
+            known_job(training_service& owner, win::job& job, albireo::cancellable& cancel) : s(owner)
             {
                 // A stop that ran before the job was known ends it here, before its walk.
                 std::lock_guard<std::mutex> lock(s.collector_m_);
                 s.collector_job_ = &job;
+                s.collector_cancel_ = &cancel;
                 if (s.corpus_stop_)
+                {
                     job.terminate(1);
+                    cancel.cancel();
+                }
             }
             ~known_job()
             {
                 std::lock_guard<std::mutex> lock(s.collector_m_);
                 s.collector_job_ = nullptr;
+                s.collector_cancel_ = nullptr;
             }
-        } known(*this, j);
+        } known(*this, j, requests);
         try
         {
             channel ch = handle_channel(p.from_child, p.to_child, 1u << 20);
@@ -4102,7 +5521,7 @@ namespace
                 log_error("inventory: " + std::to_string(held) + " folder(s) of the account read nothing: a folder it "
                     "excludes, or its import folder, keeps a short name (8.3) that its collector could not write out");
             fictive_pseudonymizer pseudo(*pseudalis_, *journal_, area,
-                fictive_settings_for(policy, computer_language()));
+                fictive_settings_for(policy, computer_language()), &requests);
             const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
             corpus_builder::counts counts;
             // A stop of the roles ends the walk or the reading at once: what the inventory decided stays, and no
@@ -4159,7 +5578,7 @@ namespace
                         throw;
                     }
                 },
-                pseudo.function(), pseudo.writer(), pseudo.readiness(), &counts, &folders);
+                pseudo.function(), pseudo.writer(), pseudo.readiness(), &counts, &folders, serial);
             collector.quit();
             log_info("inventory: " + std::to_string(counts.used) + " documents in the corpus");
         }
@@ -4223,8 +5642,10 @@ namespace
         return true;
     }
 
-    std::vector<std::string> training_service::master_data(const std::string& folder, const std::string& chooser)
+    std::vector<std::string> training_service::master_data(const std::string& folder, const std::string& chooser,
+        const std::function<bool()>& stopped)
     {
+        const auto ends = [this, &stopped] { return master_data_stop_.load() || (stopped && stopped()); };
         // The documents of the folder the account of the console session chose for its master (D21), read by the
         // collector of that session as an inventory reads them, under the local policy of this computer and
         // pseudonymized as it asks, in an area of the workspace of their own that the reading empties again: the
@@ -4253,12 +5674,14 @@ namespace
             former "master-data" and every document read under it (D20).
         */
         const std::string area = master_data_area;
+        // The requests of the reading to Pseudalis, which its end cancels with its collector (0.10.0).
+        albireo::cancellable requests;
         const auto purge = [&] {
             try
             {
                 ws_->purge(area);
                 journal_->erase_documents(area);
-                forget_corpus(*journal_, *pseudalis_, area);
+                forget_corpus(*journal_, *pseudalis_, area, &requests);
             }
             catch (const std::exception& e)
             {
@@ -4299,19 +5722,24 @@ namespace
         struct known_job
         {
             training_service& s;
-            known_job(training_service& owner, win::job& job) : s(owner)
+            known_job(training_service& owner, win::job& job, albireo::cancellable& cancel) : s(owner)
             {
                 std::lock_guard<std::mutex> lock(s.collector_m_);
                 s.master_job_ = &job;
+                s.master_cancel_ = &cancel;
                 if (s.master_data_stop_)
+                {
                     job.terminate(1);
+                    cancel.cancel();
+                }
             }
             ~known_job()
             {
                 std::lock_guard<std::mutex> lock(s.collector_m_);
                 s.master_job_ = nullptr;
+                s.master_cancel_ = nullptr;
             }
-        } known(*this, j);
+        } known(*this, j, requests);
         std::string data_key = random_bytes(32), journal_key = random_bytes(32);
         std::vector<std::string> documents;
         const auto finish = [&] {
@@ -4346,7 +5774,7 @@ namespace
                 throw std::runtime_error("a folder the account of the console session excludes, or its import folder, "
                     "keeps a short name (8.3) that its collector could not write out, and may lie within the folder");
             fictive_pseudonymizer pseudo(*pseudalis_, *journal_, area,
-                fictive_settings_for(policy, computer_language()));
+                fictive_settings_for(policy, computer_language()), &requests);
             const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
             corpus_builder builder(*journal_, *ws_, area, data_key, journal_key, policy);
             // The sealed documents within what a session carries, and a little more for their seals.
@@ -4354,18 +5782,18 @@ namespace
             corpus_builder::counts counts = builder.update(
                 [&](const corpus_builder::visitor& visit) {
                     collector.inventory(scope, policy, now_unix(), [&](const file_facts& f, const std::string& why) {
-                        if (master_data_stop_)
-                            throw inventory_stopped("the roles stop");
+                        if (ends())
+                            throw inventory_stopped("the reading stops");
                         return visit(f, why);
                     });
                 },
                 now_unix(),
                 [&](const file_facts& f) {
-                    if (master_data_stop_)
-                        throw inventory_stopped("the roles stop");
+                    if (ends())
+                        throw inventory_stopped("the reading stops");
                     return collector.read(f, max_bytes);
                 },
-                pseudo.function(), pseudo.writer(), pseudo.readiness());
+                pseudo.function(), pseudo.writer(), pseudo.readiness(), ends);
             collector.quit();
             // A set of documents in part is refused: those waiting for Pseudalis, or beyond what a session carries.
             if (counts.reasons["pseudonymization"] > 0)
@@ -4532,26 +5960,6 @@ namespace
         return SetFileInformationByHandle(file, FileDispositionInfo, &gone, sizeof(gone)) != 0;
     }
 
-    // Renames an open file to name, of MAX_PATH characters at most, within the folder of handle folder, replacing
-    // a file of that name or not; allocates nothing, so that an undo runs to its end.
-    bool rename_within(HANDLE file, HANDLE folder, const std::wstring& name, bool replace)
-    {
-        unsigned long long buffer[(sizeof(FILE_RENAME_INFO) + (MAX_PATH + 1) * sizeof(wchar_t)) /
-            sizeof(unsigned long long) + 1];
-        if (name.size() > MAX_PATH)
-        {
-            SetLastError(ERROR_FILENAME_EXCED_RANGE);
-            return false;
-        }
-        FILE_RENAME_INFO* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer);
-        std::memset(buffer, 0, sizeof(buffer));
-        info->ReplaceIfExists = replace ? TRUE : FALSE;
-        info->RootDirectory = folder;
-        info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
-        std::memcpy(info->FileName, name.c_str(), (name.size() + 1) * sizeof(wchar_t));
-        return SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(sizeof(buffer))) != 0;
-    }
-
     // The serial number of the volume of a folder, or 0.
     unsigned long volume_of(const std::string& folder)
     {
@@ -4567,7 +5975,11 @@ namespace
         export writes in it: a folder that is no link and that no link leads to. Its files are staged under names
         drawn at random, checked to lie in it and deleted with their handles until commit() gives them their
         names through their handles, within the folder held: a file or a link under any name is never written
-        through. Run as the client, but for its destruction, which deletes the files staged and not committed.
+        through, nor replaced. In a folder of the network, whose server refuses a rename beside the handle of a
+        folder, a rename names the full path of its file instead (\\?\UNC\...), which the name UNC, if the account
+        defines it for its own session meanwhile as it may a drive letter, could lead to another folder of that
+        share, one the account may write to itself. Run as the client, but for its destruction, which deletes
+        the files staged and not committed.
     */
     class client_folder
     {
@@ -4738,25 +6150,50 @@ namespace
             {
                 owned_handle file;
                 std::wstring name;
+                std::wstring path;           // its full path, by which it is opened
+                std::wstring place;          // what a rename to its name names (target())
                 std::wstring aside_name;
-                std::wstring gone_name;
+                std::wstring aside_place;
+                std::wstring gone_place;
                 bool aside = false;
             };
-            // Every name and every slot is drawn before the first rename: the undo allocates nothing.
+            /*
+                Every name, every target, every slot and the room of a rename are drawn before the first rename: the
+                undo allocates nothing. A rename within a folder of this computer names its name beside the handle of
+                the folder held, which no path leads elsewhere; within a folder of the network, whose server refuses
+                such a handle, it names the full path of its file (windows/file_rename.h).
+            */
+            const auto target = [this](const std::wstring& name) {
+                return remote_ ? dir_path_ + L"\\" + name : name;
+            };
             const size_t count = staged_.size();
             std::vector<std::unique_ptr<former>> formers;
             std::vector<std::wstring> away;
             formers.reserve(count);
             away.reserve(count);
+            size_t longest = 0;
             for (const std::unique_ptr<staged_file>& staged : staged_)
             {
                 std::unique_ptr<former> f(new former());
                 f->name = widen(staged->name);
+                f->path = dir_path_ + L"\\" + f->name;
+                f->place = target(f->name);
                 f->aside_name = drawn(L"." + f->name + L".former");
-                f->gone_name = drawn(L".partial");
+                f->aside_place = target(f->aside_name);
+                f->gone_place = target(drawn(L".partial"));
+                away.push_back(target(drawn(L".partial")));
+                longest = std::max(longest, std::max(std::max(f->place.size(), f->aside_place.size()),
+                    std::max(f->gone_place.size(), away.back().size())));
                 formers.push_back(std::move(f));
-                away.push_back(drawn(L".partial"));
             }
+            if (!remote_ && !win::rename_within_ready())
+                throw std::runtime_error("the files of the export cannot take their names in " + folder_ +
+                    ": Windows gives no rename within a folder");
+            std::vector<unsigned long long> request(win::rename_room(longest));
+            const auto rename_file = [this, &request](HANDLE file, const std::wstring& place) {
+                return remote_ ? win::rename_to(file, place, request) : win::rename_within(file, dir_.h, place,
+                    request);
+            };
             std::vector<char> placed(count, 0), back(count, 1), stays(count, 0), stuck(count, 0);
             std::exception_ptr failure;
             try
@@ -4765,7 +6202,7 @@ namespace
                 {
                     former& f = *formers[k];
                     const std::string name = staged_[k]->name;
-                    const std::wstring path = dir_path_ + L"\\" + f.name;
+                    const std::wstring& path = f.path;
                     f.file.h = CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
                     if (!f.file.valid())
@@ -4786,7 +6223,7 @@ namespace
                     if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
                         throw std::runtime_error(name + " in " + folder_ + " is read-only: make it writable, or choose "
                             "another folder");
-                    if (!rename_within(f.file.h, dir_.h, f.aside_name, false))
+                    if (!rename_file(f.file.h, f.aside_place))
                         throw std::runtime_error(name + " cannot be replaced in " + folder_ + " (error " +
                             std::to_string(GetLastError()) + ")");
                     f.aside = true;
@@ -4795,7 +6232,7 @@ namespace
                 {
                     staged_file& staged = *staged_[k];
                     if (!set_deleted(staged.file.h, false) ||
-                            !rename_within(staged.file.h, dir_.h, formers[k]->name, false))
+                            !rename_file(staged.file.h, formers[k]->place))
                     {
                         const DWORD why = GetLastError();
                         set_deleted(staged.file.h, true);
@@ -4818,7 +6255,7 @@ namespace
                     if (!placed[k])
                         continue;
                     staged_file& staged = *staged_[k];
-                    const bool left = rename_within(staged.file.h, dir_.h, away[k], false);
+                    const bool left = rename_file(staged.file.h, away[k]);
                     const bool gone = set_deleted(staged.file.h, true);
                     if (!left)
                     {
@@ -4829,7 +6266,7 @@ namespace
                 }
                 for (size_t k = 0; k < count; ++k)
                     if (formers[k]->aside)
-                        back[k] = rename_within(formers[k]->file.h, dir_.h, formers[k]->name, false) ? 1 : 0;
+                        back[k] = rename_file(formers[k]->file.h, formers[k]->place) ? 1 : 0;
                 std::string stayed, kept;
                 for (size_t k = 0; k < count; ++k)
                 {
@@ -4865,7 +6302,7 @@ namespace
             for (size_t k = 0; k < count; ++k)
                 if (formers[k]->aside)
                 {
-                    const bool renamed = rename_within(formers[k]->file.h, dir_.h, formers[k]->gone_name, false);
+                    const bool renamed = rename_file(formers[k]->file.h, formers[k]->gone_place);
                     stuck[k] = !set_deleted(formers[k]->file.h, true) && !renamed ? 1 : 0;
                 }
             std::string left;
@@ -5159,7 +6596,10 @@ namespace
             const std::string name = o.text("name", 64);
             const bool available = o.boolean("available");
             o.done();
-            h->set_computer(name, available);
+            // A computer that takes part on its own again waits for the consent of an administrator (0.10.0).
+            if (!h->set_computer(name, available, rights.elevated))
+                throw needs_administrator("a computer that takes part on its own needs the consent of an "
+                    "administrator");
             reply["ok"] = true;
         }
         else if (type == "master_dissolve")
@@ -5405,8 +6845,17 @@ namespace
             return ok;
         };
         confined = confine();
-        std::thread agents([this, &stop] { agent_server(stop); });
-        std::thread ui([this, &stop] { ui_server(stop); });
+        // Whether each server ended, which a server left to the end of the process may still write.
+        const std::shared_ptr<std::atomic<bool>> agents_ended = std::make_shared<std::atomic<bool>>(false);
+        const std::shared_ptr<std::atomic<bool>> ui_ended = std::make_shared<std::atomic<bool>>(false);
+        std::thread agents([this, &stop, agents_ended] {
+            agent_server(stop);
+            *agents_ended = true;
+        });
+        std::thread ui([this, &stop, ui_ended] {
+            ui_server(stop);
+            *ui_ended = true;
+        });
         std::thread albireo([this, &stop] { albireo_prober(stop); });
 
         /*
@@ -5485,215 +6934,294 @@ namespace
         // generates with it, while the service gives its general model back or takes a teacher away, and a minute
         // after, so that the loads these leave count as theirs.
         double albireo_ours_until = -1;
+        // The passes that failed in a row, and the reason of the last one, logged once (0.10.0).
+        int pass_failures = 0;
+        std::string pass_failure;
         while (!stop)
         {
-            if (!confined && workspace_ok && now() - confinement_tried >= 60 && confine())
+            try
             {
-                confined = true;
-                std::lock_guard<std::mutex> lock(m_);
-                settings_changed_ = true;
-            }
-            {
-                std::lock_guard<std::mutex> lock(m_);
-                if (settings_changed_)
+                if (!confined && workspace_ok && now() - confinement_tried >= 60 && confine())
                 {
-                    applied = settings_.resources;
-                    applied.enabled = settings_.enabled && confined;
-                    switched_on = settings_.enabled;
-                    engine.set_settings(applied);
-                    // The rates of the transfers with the relay (0.2.0).
-                    http_relay::set_transfer_rates(applied.upload_bytes_per_second,
-                        applied.download_bytes_per_second);
-                    settings_changed_ = false;
+                    confined = true;
+                    std::lock_guard<std::mutex> lock(m_);
+                    settings_changed_ = true;
                 }
-            }
-            host_readings r;
-            r.time = now();
-            SYSTEMTIME local;
-            GetLocalTime(&local);
-            r.weekday = (local.wDayOfWeek + 6) % 7;
-            r.minute = local.wHour * 60 + local.wMinute;
-            const unsigned long long albireo_now = albireo_time.read(r.time);
-            if (student_teacher_ && albireo_last > 0 && albireo_now >= albireo_last)
-                albireo_charged += albireo_now - albireo_last;
-            albireo_last = albireo_now;
-            // The processes whose use of the cards is the work of the component: the worker, this service, and Albireo
-            // while it works for the component; the system and its idle process, whose paging of the memory of a card
-            // follows the worker, are no other program either.
-            std::vector<unsigned long> own = job_->process_ids();
-            own.push_back(GetCurrentProcessId());
-            own.push_back(0);
-            own.push_back(4);
-            if (student_teacher_ || distillation_running_ || removing_teachers_ || albireo_restoring_)
-                albireo_ours_until = r.time + 60;
-            if (r.time < albireo_ours_until && albireo_time.process_id())
-                own.push_back(albireo_time.process_id());
-            sensors.watch_cards(applied.enabled, own);
-            sensors.read(r, r.time, job_->cpu_time() + albireo_charged);
-            readings_of_sessions(r);
-            probe_albireo(r);
-            const protection_decision d = engine.update(r);
-            manage_worker(d);
-            computing_ = d.compute;
-            // Whether the presence of the user alone holds the computation back, which an inventory the window asks
-            // for passes over.
-            bool by_user = !d.compute;
-            for (const auto& w : d.reasons)
-                by_user = by_user && (w == "user_active" || w == "gpu_active" || w == "busy_display" ||
-                    w == "agent_missing");
-            held_by_user_ = by_user;
-            /*
-                An inventory under way follows the rules of protection (0.2.0): a pause ends it, what it decided staying
-                for the next one, except the presence of the user alone for an inventory the window asked for; while
-                the computer computes, its collector takes the cap of the processors of the worker.
-            */
-            if (corpus_running_ && !corpus_stop_ && !d.compute && !(corpus_asked_ && by_user))
-            {
-                corpus_stop_ = true;
-                end_collector();
-                log_info("inventory: stopped by the protection of the computer; it is taken again later");
-            }
-            {
-                std::lock_guard<std::mutex> lock(collector_m_);
-                std::string cap_error;
-                if (collector_job_ && d.compute)
-                    collector_job_->set_cpu_cap(std::max(1, d.cpu_cap_percent), cap_error);
-            }
-            std::string reasons;
-            for (const auto& w : d.reasons) reasons += (reasons.empty() ? "" : ",") + w;
-            if (reasons != last_reasons)
-            {
-                log_info(d.compute ? "compute" : "pause: " + (reasons.empty() ? std::string("waiting") : reasons));
-                last_reasons = reasons;
-            }
-            // The checks of the updates (update_schedule): due, asked by a user, sooner after a failure, held while the
-            // connection is metered, whose installer then waits for another connection.
-            bool download = true;
-            if (updates.due(r.time, r.network_metered, update_check_asked_.exchange(false), download))
-                updater_->check_async(download);
-            json s = json::object();
-            s["version"] = ALBIREO_TRAINING_VERSION;
-            const json update = updater_->status();
-            updates.ended(r.time, update["checked_at"].as_int(0), update["code"].as_string());
-            // What went wrong with the updates, logged once each time it changes; a download that waits for a
-            // connection that is not metered is no error.
-            const std::string update_error = update["error"].as_string();
-            if (update_error != last_update_error)
-            {
-                if (update["code"].as_string() == "metered")
-                    log_info("update: " + update_error);
-                else if (!update_error.empty())
-                    log_error("update: " + update_error);
-                last_update_error = update_error;
-            }
-            // The version staged installs while the service runs at the first resume of the computer, or after a
-            // day, once the service could stop: no process of the worker, which manage_worker() may just have
-            // started, and no work of the roles or of an administrator. Windows keeps a service running for weeks.
-            const bool quiet = job_->idle() && !student_teacher_ && !distillation_running_ && !removing_teachers_ &&
-                !albireo_restoring_ && !corpus_running_ && master_data_calls_ == 0 && admin_operations_ == 0;
-            const std::string automatic = update.contains("staged") && update["automatic"].as_bool(false) ?
-                update["staged"].as_string() : std::string();
-            if (install_moment.due(r.time, automatic, resumed_.exchange(false), quiet, update["judged_at"].as_int(0)))
-            {
-                std::string version, why;
-                if (installer_runs())
                 {
-                    log_info("update: an installer of the component runs; version " + automatic + " waits");
+                    std::lock_guard<std::mutex> lock(m_);
+                    if (settings_changed_)
+                    {
+                        applied = settings_.resources;
+                        applied.enabled = settings_.enabled && confined;
+                        switched_on = settings_.enabled;
+                        engine.set_settings(applied);
+                        // The rates of the transfers with the relay (0.2.0).
+                        http_relay::set_transfer_rates(applied.upload_bytes_per_second,
+                            applied.download_bytes_per_second);
+                        settings_changed_ = false;
+                    }
                 }
-                else if (updater_->apply_staged(version, why))
+                host_readings r;
+                r.time = now();
+                SYSTEMTIME local;
+                GetLocalTime(&local);
+                r.weekday = (local.wDayOfWeek + 6) % 7;
+                r.minute = local.wHour * 60 + local.wMinute;
+                const unsigned long long albireo_now = albireo_time.read(r.time);
+                if (student_teacher_ && albireo_last > 0 && albireo_now >= albireo_last)
+                    albireo_charged += albireo_now - albireo_last;
+                albireo_last = albireo_now;
+                // The processes whose use of the cards is the work of the component: the worker, this service, and
+                // Albireo while it works for the component; the system and its idle process, whose paging of the memory
+                // of a card follows the worker, are no other program either.
+                std::vector<unsigned long> own = job_->process_ids();
+                own.push_back(GetCurrentProcessId());
+                own.push_back(0);
+                own.push_back(4);
+                if (student_teacher_ || distillation_running_ || removing_teachers_ || albireo_restoring_)
+                    albireo_ours_until = r.time + 60;
+                if (r.time < albireo_ours_until && albireo_time.process_id())
+                    own.push_back(albireo_time.process_id());
+                sensors.watch_cards(applied.enabled, own);
+                sensors.read(r, r.time, job_->cpu_time() + albireo_charged);
+                readings_of_sessions(r);
+                probe_albireo(r);
+                const protection_decision d = engine.update(r);
+                /*
+                    While passes fail, the worker stays held from one pass to the next (0.10.0), whichever step of the
+                    pass fails: paused under the cap of a pause, ended once three passes in a row failed. The first
+                    pass that runs to its end lets it compute again at the next one.
+                */
+                if (pass_failures > 0)
                 {
-                    log_info("update: the installer of version " + version + " starts while the service runs");
+                    protection_decision hold;
+                    hold.keep_worker = pass_failures < 3;
+                    manage_worker(hold);
+                    computing_ = false;
                 }
                 else
                 {
-                    // Refused until a check judges the version again: the resumes meanwhile try nothing.
-                    install_moment.refused();
-                    if (!why.empty())
-                        log_error("update: " + why);
+                    manage_worker(d);
+                    computing_ = d.compute;
+                }
+                // Whether the presence of the user alone holds the computation back, which an inventory the window asks
+                // for passes over.
+                bool by_user = !d.compute;
+                for (const auto& w : d.reasons)
+                    by_user = by_user && (w == "user_active" || w == "gpu_active" || w == "busy_display" ||
+                        w == "agent_missing");
+                held_by_user_ = by_user;
+                /*
+                    An inventory under way follows the rules of protection (0.2.0): a pause ends it, what it decided
+                    staying for the next one, except the presence of the user alone for an inventory the window asked
+                    for; while the computer computes, its collector takes the cap of the processors of the worker.
+                */
+                if (corpus_running_ && !corpus_stop_ && !d.compute && !(corpus_asked_ && by_user))
+                {
+                    corpus_stop_ = true;
+                    end_collector();
+                    log_info("inventory: stopped by the protection of the computer; it is taken again later");
+                }
+                {
+                    std::lock_guard<std::mutex> lock(collector_m_);
+                    std::string cap_error;
+                    if (collector_job_ && d.compute)
+                        collector_job_->set_cpu_cap(std::max(1, d.cpu_cap_percent), cap_error);
+                }
+                std::string reasons;
+                for (const auto& w : d.reasons) reasons += (reasons.empty() ? "" : ",") + w;
+                if (reasons != last_reasons)
+                {
+                    log_info(d.compute ? "compute" : "pause: " + (reasons.empty() ? std::string("waiting") : reasons));
+                    last_reasons = reasons;
+                }
+                // The checks of the updates (update_schedule): due, asked by a user, sooner after a failure, held while
+                // the connection is metered, whose installer then waits for another connection.
+                bool download = true;
+                if (updates.due(r.time, r.network_metered, update_check_asked_.exchange(false), download))
+                    updater_->check_async(download);
+                json s = json::object();
+                s["version"] = ALBIREO_TRAINING_VERSION;
+                const json update = updater_->status();
+                updates.ended(r.time, update["checked_at"].as_int(0), update["code"].as_string());
+                // What went wrong with the updates, logged once each time it changes; a download that waits for a
+                // connection that is not metered is no error.
+                const std::string update_error = update["error"].as_string();
+                if (update_error != last_update_error)
+                {
+                    if (update["code"].as_string() == "metered")
+                        log_info("update: " + update_error);
+                    else if (!update_error.empty())
+                        log_error("update: " + update_error);
+                    last_update_error = update_error;
+                }
+                // The version staged installs while the service runs at the first resume of the computer, or after a
+                // day, once the service could stop: no process of the worker, which manage_worker() may just have
+                // started, and no work of the roles or of an administrator. Windows keeps a service running for weeks.
+                const bool quiet = job_->idle() && !student_teacher_ && !distillation_running_ && !removing_teachers_ &&
+                    !albireo_restoring_ && !corpus_running_ && master_data_calls_ == 0 && admin_operations_ == 0;
+                const std::string automatic = update.contains("staged") && update["automatic"].as_bool(false) ?
+                    update["staged"].as_string() : std::string();
+                if (install_moment.due(r.time, automatic, resumed_.exchange(false), quiet,
+                        update["judged_at"].as_int(0)))
+                {
+                    std::string version, why;
+                    if (installer_runs())
+                    {
+                        log_info("update: an installer of the component runs; version " + automatic + " waits");
+                    }
+                    else if (updater_->apply_staged(version, why))
+                    {
+                        log_info("update: the installer of version " + version + " starts while the service runs");
+                    }
+                    else
+                    {
+                        // Refused until a check judges the version again: the resumes meanwhile try nothing.
+                        install_moment.refused();
+                        if (!why.empty())
+                            log_error("update: " + why);
+                    }
+                }
+                const std::string install_error = update["install_error"].as_string();
+                if (install_error != last_install_error)
+                {
+                    if (!install_error.empty())
+                        log_error("update: " + install_error);
+                    last_install_error = install_error;
+                }
+                s["update"] = update;
+                s["enabled"] = applied.enabled;
+                // The switch of the component as its administrator set it, which a confinement that does not hold
+                // leaves without effect.
+                s["switched_on"] = switched_on;
+                s["confined"] = confined;
+                s["compute"] = d.compute;
+                s["keep_worker"] = d.keep_worker;
+                s["cpu_cap"] = d.cpu_cap_percent;
+                s["gpu_cap"] = d.gpu_cap_percent;
+                s["intensity"] = d.intensity;
+                json lowered = json::array();
+                for (const auto& w : d.reduced) lowered.push_back(w);
+                s["reduced"] = lowered;
+                json why = json::array(), missing = json::array();
+                for (const auto& w : d.reasons) why.push_back(w);
+                for (const auto& w : d.unavailable) missing.push_back(w);
+                s["reasons"] = why;
+                s["unavailable"] = missing;
+                s["resume_in"] = d.compute ? 0.0 : std::max(0.0, d.resume_at - r.time);
+                json readings = json::object();
+                readings["idle_seconds"] = r.idle_seconds;
+                readings["memory_available"] = r.memory_available_share;
+                readings["other_cpu"] = r.other_cpu_share;
+                readings["other_cpu_recent"] = r.other_cpu_recent;
+                readings["host_work"] = r.host_work_share;
+                readings["gpu_utilization"] = r.gpu_utilization;
+                readings["other_gpu"] = r.other_gpu_share;
+                readings["other_gpu_recent"] = r.other_gpu_recent;
+                readings["gpu_celsius"] = r.gpu_celsius;
+                readings["cpu_celsius"] = r.cpu_celsius;
+                // The loads of the processors over the last 5 s, which the page Resources shows (0.9.0).
+                readings["cpu_load"] = r.cpu_load;
+                readings["nvidia_load"] = r.nvidia_load;
+                readings["intel_gpu_load"] = r.intel_gpu_load;
+                readings["npu_load"] = r.npu_load;
+                readings["battery"] = r.battery_percent;
+                readings["on_battery"] = r.on_battery;
+                readings["disk_free"] = r.disk_free_bytes;
+                s["readings"] = readings;
+                disk_free_ = r.disk_free_bytes;
+                disk_reserve_ = static_cast<double>(budget.reserve);
+                s["workspace"] = workspace;
+                // The budget the workspace opened with, which counts the bytes it held then (0.10.0).
+                const long long opened_with = workspace_budget_.load();
+                s["budget"] = opened_with > 0 ? static_cast<unsigned long long>(opened_with) :
+                    static_cast<unsigned long long>(budget.budget);
+                s["reserve"] = static_cast<unsigned long long>(budget.reserve);
+                s["resources"] = applied.to_json();
+                s["inventory_running"] = corpus_running_.load();
+                // The subscription of this computer writes the dialogues of its master with Albireo: no generation of
+                // the master starts meanwhile (0.9.0, the buttons of the window).
+                s["student_teacher"] = student_teacher_.load();
+                {
+                    std::lock_guard<std::mutex> lock(distillation_m_);
+                    s["distillation"] = distillation_;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    if (storage_status_.is_object())
+                        s["storage"] = storage_status_;
+                    s["relay"] = relay_status_;
+                    s["policy"] = settings_.policy.to_json();
+                    json retry;
+                    s["accelerator"] = engines_status(retry);
+                    s["engine_retry"] = retry;
+                    s["computer"] = profile_.to_json();
+                    s["resource_defaults"] = defaults_.to_json();
+                    // The policy of a new installation, which "Restore the default values" of the window takes (0.9.0).
+                    s["policy_defaults"] = local_policy().to_json();
+                    // Why the roles stay off from the start: an update cut short, or a workspace that did not open
+                    // (0.9.0).
+                    if (!update_interrupted_.empty())
+                        s["update_interrupted"] = update_interrupted_;
+                    if (!workspace_problem_.empty())
+                        s["workspace_problem"] = workspace_problem_;
+                    if (!roles_problem_.empty())
+                        s["roles_problem"] = roles_problem_;
+                    /*
+                        The status by revision (0.10.0): the live members apart; the settled part, the roles and the
+                        models of Albireo move the revision when they changed, which a reading compares with its own.
+                    */
+                    status_.keep(s, roles_serial_, models_serial_);
+                }
+                if (pass_failures > 0)
+                {
+                    log_info("service: the passes of the protection succeed again");
+                    pass_failures = 0;
+                    pass_failure.clear();
                 }
             }
-            const std::string install_error = update["install_error"].as_string();
-            if (install_error != last_install_error)
+            catch (const std::exception& e)
             {
-                if (!install_error.empty())
-                    log_error("update: " + install_error);
-                last_install_error = install_error;
-            }
-            s["update"] = update;
-            s["enabled"] = applied.enabled;
-            // The switch of the component as its administrator set it, which a confinement that does not hold leaves
-            // without effect.
-            s["switched_on"] = switched_on;
-            s["confined"] = confined;
-            s["compute"] = d.compute;
-            s["keep_worker"] = d.keep_worker;
-            s["cpu_cap"] = d.cpu_cap_percent;
-            s["gpu_cap"] = d.gpu_cap_percent;
-            s["intensity"] = d.intensity;
-            json lowered = json::array();
-            for (const auto& w : d.reduced) lowered.push_back(w);
-            s["reduced"] = lowered;
-            json why = json::array(), missing = json::array();
-            for (const auto& w : d.reasons) why.push_back(w);
-            for (const auto& w : d.unavailable) missing.push_back(w);
-            s["reasons"] = why;
-            s["unavailable"] = missing;
-            s["resume_in"] = d.compute ? 0.0 : std::max(0.0, d.resume_at - r.time);
-            json readings = json::object();
-            readings["idle_seconds"] = r.idle_seconds;
-            readings["memory_available"] = r.memory_available_share;
-            readings["other_cpu"] = r.other_cpu_share;
-            readings["other_cpu_recent"] = r.other_cpu_recent;
-            readings["host_work"] = r.host_work_share;
-            readings["gpu_utilization"] = r.gpu_utilization;
-            readings["other_gpu"] = r.other_gpu_share;
-            readings["other_gpu_recent"] = r.other_gpu_recent;
-            readings["gpu_celsius"] = r.gpu_celsius;
-            readings["cpu_celsius"] = r.cpu_celsius;
-            // The loads of the processors over the last 5 s, which the page Resources shows (0.9.0).
-            readings["cpu_load"] = r.cpu_load;
-            readings["nvidia_load"] = r.nvidia_load;
-            readings["intel_gpu_load"] = r.intel_gpu_load;
-            readings["npu_load"] = r.npu_load;
-            readings["battery"] = r.battery_percent;
-            readings["on_battery"] = r.on_battery;
-            readings["disk_free"] = r.disk_free_bytes;
-            s["readings"] = readings;
-            s["workspace"] = workspace;
-            s["budget"] = static_cast<unsigned long long>(budget.budget);
-            s["reserve"] = static_cast<unsigned long long>(budget.reserve);
-            s["resources"] = applied.to_json();
-            s["inventory_running"] = corpus_running_.load();
-            // The subscription of this computer writes the dialogues of its master with Albireo: no generation of
-            // the master starts meanwhile (0.9.0, the buttons of the window).
-            s["student_teacher"] = student_teacher_.load();
-            {
-                std::lock_guard<std::mutex> lock(distillation_m_);
-                s["distillation"] = distillation_;
-            }
-            {
-                std::lock_guard<std::mutex> lock(m_);
-                s["roles"] = roles_;
-                s["albireo_models"] = albireo_models_;
-                s["relay"] = relay_status_;
-                s["policy"] = settings_.policy.to_json();
-                s["accelerator"] = engines_status();
-                s["computer"] = profile_.to_json();
-                s["resource_defaults"] = defaults_.to_json();
-                // The policy of a new installation, which "Restore the default values" of the window takes (0.9.0).
-                s["policy_defaults"] = local_policy().to_json();
-                // Why the roles stay off from the start: an update cut short, or a workspace that did not open (0.9.0).
-                if (!update_interrupted_.empty())
-                    s["update_interrupted"] = update_interrupted_;
-                if (!workspace_problem_.empty())
-                    s["workspace_problem"] = workspace_problem_;
-                status_ = s;
+                /*
+                    A pass that fails (a memory that runs out while the state is built) holds the computation back
+                    until a pass runs to its end again (0.10.0): no decision of the protection holds without its
+                    readings. The worker pauses under the cap of a pause, here and at each pass until then, and ends
+                    once three passes in a row failed, which gives its memory back. Each reason is logged once; the loop
+                    never ends on an exception, which would end the process before the service is reported stopped.
+                */
+                ++pass_failures;
+                computing_ = false;
+                // The log and the hold allocate too: a memory that runs out again here only waits for the next pass.
+                try
+                {
+                    if (e.what() != pass_failure)
+                        log_error(std::string("service: a pass of the protection failed (") + e.what() + "); the "
+                            "computation waits until a pass succeeds");
+                    pass_failure = e.what();
+                }
+                catch (...)
+                {
+                }
+                try
+                {
+                    protection_decision hold;
+                    hold.keep_worker = pass_failures < 3;
+                    manage_worker(hold);
+                }
+                catch (...)
+                {
+                }
             }
             WaitForSingleObject(stop_event, 500);
         }
         // The roles stop first: the requests to the relay in progress end at once, those of their student fail, and
         // the worker ends.
         service_stops_ = true;
+        // A program that waits for the next change of its period of administration hears it at once (0.10.0).
+        {
+            std::lock_guard<std::mutex> lock(staged_m_);
+            staged_cv_.notify_all();
+        }
         http_cancel_all("the service stops");
         updater_->cancel();
         client_->abandon("the service stops");
@@ -5707,8 +7235,32 @@ namespace
         }
         roles.join();
         stop_worker(true);
-        agents.detach();
-        ui.detach();
+        /*
+            The servers of the pipes wait for a connection: one made here wakes each, which then sees the stop and
+            ends (0.10.0), a few seconds at most; a server that does not end in that time is left to the end of the
+            process.
+        */
+        const auto wake = [](const wchar_t* name, DWORD access) {
+            const HANDLE h = CreateFileW(name, access, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h != INVALID_HANDLE_VALUE)
+                CloseHandle(h);
+        };
+        for (int k = 0; k < 30 && (!*agents_ended || !*ui_ended); ++k)
+        {
+            if (!*agents_ended)
+                wake(L"\\\\.\\pipe\\albireo-training-agent", GENERIC_WRITE);
+            if (!*ui_ended)
+                wake(L"\\\\.\\pipe\\albireo-training", GENERIC_READ | GENERIC_WRITE);
+            Sleep(100);
+        }
+        if (*agents_ended)
+            agents.join();
+        else
+            agents.detach();
+        if (*ui_ended)
+            ui.join();
+        else
+            ui.detach();
         albireo.join();
         log_info("Albireo-Training stops");
         CoUninitialize();
@@ -5777,8 +7329,14 @@ namespace
             }
             first = false;
             unsigned long session = 0;
-            if ((ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) &&
-                connection_slot(pipe, true, session))
+            const bool connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
+            // The connection that wakes the server at a stop of the service ends it (0.10.0).
+            if (stop)
+            {
+                CloseHandle(pipe);
+                break;
+            }
+            if (connected && connection_slot(pipe, true, session))
             {
                 try
                 {
@@ -5838,10 +7396,28 @@ namespace
         CloseHandle(pipe);
     }
 
-    // Whether the client is an elevated administrator, and the SID of its account (D20).
-    void client_rights_of(HANDLE pipe, bool& elevated, std::string& sid)
+    /*
+        The requests an administrator of the computer makes from its window without elevation (0.10.0): none of them
+        gives more of the documents of this computer than its policy does, reaches the relay under the identity of its
+        master or moves the trust of the computer; a policy that gives more and an availability turned on are refused
+        where they are saved.
+    */
+    bool keeps_on_computer(const std::string& type)
+    {
+        static const std::set<std::string> kept = {"enable", "selftest", "resources", "policy", "inventory",
+            "student_leave", "student_datasets_purge", "student_computer", "distillation_start", "distillation_stop",
+            "distillation_clear", "master_pause", "master_resume", "master_key", "update_download", "journal_purge"};
+        return kept.count(type) > 0;
+    }
+
+    /*
+        Whether the client is an elevated administrator, whether it is an administrator of the computer at all, its
+        program running at the medium level of integrity at least (0.10.0), and the SID of its account (D20).
+    */
+    void client_rights_of(HANDLE pipe, bool& elevated, bool& administrator, std::string& sid)
     {
         elevated = false;
+        administrator = false;
         sid.clear();
         if (!ImpersonateNamedPipeClient(pipe)) return;
         HANDLE token = nullptr;
@@ -5856,6 +7432,7 @@ namespace
                 BOOL member = FALSE;
                 if (CheckTokenMembership(token, admins, &member) && member)
                     elevated = true;
+                administrator = elevated || (token_names_group(token, admins) && token_medium_or_above(token));
                 // The account of the client, which its folders and the changes it stages are kept under.
                 sid = token_sid(token);
             }
@@ -5864,6 +7441,7 @@ namespace
         {
             // A buffer the system refused: no right is told.
             elevated = false;
+            administrator = false;
             sid.clear();
         }
         if (admins)
@@ -5875,6 +7453,7 @@ namespace
             // The thread keeps the identity of the client: no right is told, and its connection ends.
             identity_kept = true;
             elevated = false;
+            administrator = false;
             sid.clear();
         }
     }
@@ -5894,8 +7473,14 @@ namespace
             }
             first = false;
             unsigned long session = 0;
-            if ((ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) &&
-                connection_slot(pipe, false, session))
+            const bool connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
+            // The connection that wakes the server at a stop of the service ends it (0.10.0).
+            if (stop)
+            {
+                CloseHandle(pipe);
+                break;
+            }
+            if (connected && connection_slot(pipe, false, session))
             {
                 // The moment of the connection, before which the process of the client was created.
                 FILETIME at = {};
@@ -5934,12 +7519,16 @@ namespace
             {
                 // The identity of the client is the one of the message just read.
                 client_rights rights;
-                client_rights_of(pipe, rights.elevated, rights.sid);
+                client_rights_of(pipe, rights.elevated, rights.administrator, rights.sid);
                 rights.session = session;
                 rights.connected = connected;
                 if (identity_kept)
                     throw std::runtime_error("the service could not take its own identity back: the connection ends");
-                reply = answer(parse_canonical(frame, 1 << 16, 6, 512), rights, pipe);
+                const json request = parse_canonical(frame, 1 << 16, 6, 512);
+                // A service that stops answers its state alone (0.10.0): no change begins against its end.
+                if (service_stops_ && request["type"].as_string() != "status")
+                    throw std::runtime_error("the component stops");
+                reply = answer(request, rights, pipe);
             }
             catch (const waiting_for_relay& e)
             {
@@ -6281,6 +7870,197 @@ namespace
             client.nFileIndexHigh == installed.nFileIndexHigh && client.nFileIndexLow == installed.nFileIndexLow;
     }
 
+    /*
+        Ends the confined processes of a job that does not answer within its time (0.10.0): their pipes then close,
+        and a read that waits for them returns. Disarmed at its destruction, which waits for its thread.
+    */
+    class watchdog
+    {
+    public:
+        watchdog(win::job& j, int seconds) : thread_([this, &j, seconds] {
+            std::unique_lock<std::mutex> lock(m_);
+            if (!cv_.wait_for(lock, std::chrono::seconds(seconds), [this] { return done_; }))
+                j.terminate(1);
+        })
+        {
+        }
+        ~watchdog()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                done_ = true;
+            }
+            cv_.notify_all();
+            thread_.join();
+        }
+        watchdog(const watchdog&) = delete;
+        watchdog& operator=(const watchdog&) = delete;
+
+    private:
+        std::mutex m_;
+        std::condition_variable cv_;
+        bool done_ = false;
+        std::thread thread_;
+    };
+
+    // The process of the client of the pipe, by its identifier and its time of creation (0.10.0).
+    bool client_process(HANDLE pipe, unsigned long& pid, unsigned long long& created)
+    {
+        ULONG id = 0;
+        if (!GetNamedPipeClientProcessId(pipe, &id) || id == 0)
+            return false;
+        owned_handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id));
+        FILETIME made = {}, ended = {}, kernel = {}, user = {};
+        if (!process.valid() || !GetProcessTimes(process.h, &made, &ended, &kernel, &user))
+            return false;
+        pid = id;
+        created = (static_cast<unsigned long long>(made.dwHighDateTime) << 32) | made.dwLowDateTime;
+        return true;
+    }
+
+    // Whether the process of that identifier and that time of creation still runs (0.10.0).
+    bool process_runs(unsigned long pid, unsigned long long created)
+    {
+        if (pid == 0)
+            return false;
+        owned_handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+        FILETIME made = {}, ended = {}, kernel = {}, user = {};
+        return process.valid() && GetProcessTimes(process.h, &made, &ended, &kernel, &user) &&
+            ((static_cast<unsigned long long>(made.dwHighDateTime) << 32) | made.dwLowDateTime) == created &&
+            WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT;
+    }
+
+    bool training_service::period_holds(unsigned long session, double t)
+    {
+        const auto found = periods_.find(session);
+        if (found == periods_.end())
+            return false;
+        const admin_period& p = found->second;
+        if (t < p.until && process_runs(p.window_pid, p.window_created) &&
+                process_runs(p.program_pid, p.program_created))
+            return true;
+        periods_.erase(found);
+        staged_cv_.notify_all();
+        log_info("administration: a period ended, its term reached or its window or its program gone");
+        return false;
+    }
+
+    void training_service::session_left(unsigned long session)
+    {
+        std::lock_guard<std::mutex> lock(staged_m_);
+        if (periods_.erase(session) > 0)
+        {
+            staged_cv_.notify_all();
+            log_info("administration: a period ended with its session of Windows");
+        }
+    }
+
+    json training_service::period_request(const std::string& type, const json& request, const client_rights& rights,
+        HANDLE pipe)
+    {
+        json reply = json::object();
+        if (type == "period_close")
+        {
+            // The window ends the period of its session and of its account, or the program its own at its end.
+            strict_object o(request, "request", 1);
+            o.choice("type", {"period_close"});
+            o.done();
+            /*
+                The window ends the period of its own process, the elevated program its own period (0.10.0): an older
+                program whose period another one replaced ends nothing of it.
+            */
+            unsigned long caller = 0;
+            unsigned long long caller_created = 0;
+            const bool known = client_process(pipe, caller, caller_created);
+            std::lock_guard<std::mutex> lock(staged_m_);
+            const auto found = periods_.find(rights.session);
+            if (found != periods_.end() && known && !rights.sid.empty() && found->second.sid == rights.sid &&
+                    ((found->second.window_pid == caller && found->second.window_created == caller_created) ||
+                    (found->second.program_pid == caller && found->second.program_created == caller_created)))
+            {
+                periods_.erase(found);
+                staged_cv_.notify_all();
+                log_info("administration: a period ended at the request of its window or of its program");
+            }
+            reply["ok"] = true;
+            return reply;
+        }
+        // The elevated program of the installed component alone opens a period and waits in it.
+        unsigned long pid = 0;
+        unsigned long long created = 0;
+        if (!rights.elevated || !client_runs_installed_program(pipe, rights.connected) ||
+                !client_process(pipe, pid, created))
+            throw std::runtime_error("a period of administration is the work of the elevated program of the component");
+        if (type == "period_open")
+        {
+            strict_object o(request, "request", 2);
+            o.choice("type", {"period_open"});
+            const std::string id = o.hex("id", 16);
+            o.done();
+            const double t = now();
+            std::lock_guard<std::mutex> lock(staged_m_);
+            const auto found = staged_.find(id);
+            /*
+                Its first change, begun once confirmed (0.10.0: the window may read the end of that change and so let
+                it go before this request comes): taken by this program in its session of Windows, for the account
+                that runs it, never declined. A change an administrator confirmed for another account, over its
+                shoulder, opens no period, so that no account makes the changes of an administrator without its
+                consent each time.
+            */
+            if (found == staged_.end() || found->second.begun_at < 0 ||
+                    (found->second.done_at >= 0 && found->second.outcome["declined"].as_bool(true)) ||
+                    found->second.session != rights.session ||
+                    found->second.program_pid != pid || found->second.program_created != created ||
+                    rights.sid.empty() || found->second.sid != rights.sid || found->second.window_pid == 0)
+                throw std::runtime_error("no change this program sent for its own account opens a period");
+            admin_period p;
+            p.sid = rights.sid;
+            p.window_pid = found->second.window_pid;
+            p.window_created = found->second.window_created;
+            p.program_pid = pid;
+            p.program_created = created;
+            p.opened = found->second.created;
+            p.until = t + 900;
+            periods_[rights.session] = p;
+            log_info("administration: a period of fifteen minutes opens for " + found->second.account);
+            reply["ok"] = true;
+            reply["seconds"] = 900;
+            return reply;
+        }
+        // period_next: the next change the window of the period staged, waited for ten seconds at most.
+        strict_object o(request, "request", 1);
+        o.choice("type", {"period_next"});
+        o.done();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        std::unique_lock<std::mutex> lock(staged_m_);
+        for (;;)
+        {
+            const auto found = periods_.find(rights.session);
+            if (service_stops_ || uninstalling_ || found == periods_.end() || found->second.program_pid != pid ||
+                    found->second.program_created != created || !period_holds(rights.session, now()))
+            {
+                reply["closed"] = true;
+                return reply;
+            }
+            const admin_period& p = found->second;
+            for (const auto& kv : staged_)
+            {
+                const staged_change& c = kv.second;
+                if (c.taken_at < 0 && c.by_period && c.session == rights.session && c.sid == p.sid &&
+                        c.window_pid == p.window_pid && c.window_created == p.window_created && c.created >= p.opened)
+                {
+                    reply["id"] = kv.first;
+                    return reply;
+                }
+            }
+            if (staged_cv_.wait_until(lock, deadline) == std::cv_status::timeout)
+            {
+                reply["wait"] = true;
+                return reply;
+            }
+        }
+    }
+
     training_service::staged_account training_service::staged_actor(const std::string& id,
         const std::set<std::string>& actions)
     {
@@ -6388,10 +8168,12 @@ namespace
                 The requests come as the texts of their JSON, each read under the bounds of a request of this pipe,
                 so that staging one nests nothing deeper than the pipe reads.
             */
-            strict_object o(request, "request", 3);
+            strict_object o(request, "request", 4);
             o.choice("type", {"stage"});
             const std::string action = o.token("action", 64, "_");
             const json& texts = o.array("requests", 64);
+            // A change the window sends to the prompt of Windows, which no period takes (0.10.0).
+            const bool prompt = o.boolean("prompt", false);
             o.done();
             const auto known = staged_actions().find(action);
             if (known == staged_actions().end())
@@ -6463,8 +8245,24 @@ namespace
             c.requests = requests;
             c.created = t;
             c.stager = stager;
+            // The window that staged it, which a period of administration serves alone (0.10.0).
+            client_process(pipe, c.window_pid, c.window_created);
+            /*
+                The service decides the way of the change, under the lock of the changes: the period of this window, its
+                program taking it, or the prompt of Windows, which the window raises when the reply says no period.
+            */
+            const auto period = periods_.find(rights.session);
+            c.by_period = !prompt && period != periods_.end() && c.window_pid != 0 &&
+                period->second.sid == rights.sid && period->second.window_pid == c.window_pid &&
+                period->second.window_created == c.window_created && period_holds(rights.session, t);
+            const unsigned long program = c.by_period ? periods_[rights.session].program_pid : 0;
             staged_[id] = c;
+            staged_cv_.notify_all();
             reply["id"] = id;
+            reply["period"] = c.by_period;
+            // The program of the period, which the window lets come to the front for its dialog.
+            if (c.by_period)
+                reply["program"] = static_cast<long long>(program);
             return reply;
         }
         strict_object o(request, "request", 5);
@@ -6497,6 +8295,20 @@ namespace
                 reply["state"] = "cancelled";
                 return reply;
             }
+            /*
+                The program that took it ended before its end (0.10.0): a change it did not begin goes, the window
+                asking again; one it began says so, and the state of the service tells what came of it.
+            */
+            if (c.taken_at >= 0 && c.program_pid != 0 && !process_runs(c.program_pid, c.program_created))
+            {
+                if (c.begun_at < 0)
+                {
+                    staged_.erase(found);
+                    reply["state"] = "abandoned";
+                    return reply;
+                }
+                reply["program_ended"] = true;
+            }
             reply["state"] = c.begun_at >= 0 ? "begun" : c.taken_at >= 0 ? "taken" : "waiting";
             return reply;
         }
@@ -6512,6 +8324,8 @@ namespace
             if (rights.session != c.session)
                 throw std::runtime_error("this change was asked for in another session of Windows");
             c.taken_at = t;
+            // The program that took it, whose end the window hears of (0.10.0).
+            client_process(pipe, c.program_pid, c.program_created);
             reply["action"] = c.action;
             reply["requests"] = c.requests;
             reply["account"] = c.account;
@@ -6562,6 +8376,79 @@ namespace
         return reply;
     }
 
+    json training_service::journal_request(const std::string& type, const json& request, const client_rights& rights)
+    {
+        // Counted before the check: an uninstallation waits for the requests under way before the journal goes.
+        struct counted
+        {
+            std::atomic<int>& calls;
+            explicit counted(std::atomic<int>& c) : calls(c) { ++calls; }
+            ~counted() { --calls; }
+        } call(journal_calls_);
+        if (uninstalling_ || service_stops_)
+            throw std::runtime_error("the component stops");
+        const std::shared_ptr<training_host> h = host();
+        json reply = json::object();
+        if (type == "journal_purge")
+        {
+            strict_object o(request, "request", 1);
+            o.choice("type", {"journal_purge"});
+            o.done();
+            const std::string who = rights.sid.empty() ? std::string("an administrator") : account_name(rights.sid);
+            if (h)
+            {
+                h->clear_events(who);
+            }
+            else
+            {
+                // Under the lock an uninstallation takes before it lets the journal go.
+                std::lock_guard<std::mutex> lock(distillation_m_);
+                if (!journal_)
+                    throw std::runtime_error("the workspace of the component is not open");
+                // One transaction: the list is emptied with the event that tells who emptied it, or not at all.
+                journal_->transaction([&] {
+                    journal_->clear_events();
+                    journal_->add_events({{static_cast<long long>(now_unix()), "the list of events was emptied by " +
+                        who}}, events_kept);
+                });
+            }
+            log_info("journal: the list of events was emptied by " + who);
+            reply["ok"] = true;
+            return reply;
+        }
+        // The history of the events is the administrators' to read; the status carries the last fifty to every
+        // window.
+        if (!rights.elevated && !rights.administrator)
+            throw needs_administrator("the list of events is read by an administrator");
+        strict_object o(request, "request", 5);
+        o.choice("type", {"journal"});
+        const long long before = o.integer("before", 0, 1LL << 62, 0);
+        const long long count = o.integer("count", 1, 500, 100);
+        const std::string role = o.choice("role", {"", "master", "student", "service"}, "");
+        const std::string words = o.text("words", 200, "");
+        o.done();
+        // The events told a moment ago first.
+        if (h)
+            h->flush_events();
+        std::lock_guard<std::mutex> lock(distillation_m_);
+        if (!journal_)
+            throw std::runtime_error("the workspace of the component is not open");
+        const std::vector<journal_event> page = journal_->events(before, static_cast<size_t>(count) + 1, role, words);
+        json events = json::array();
+        for (size_t k = 0; k < page.size() && k < static_cast<size_t>(count); ++k)
+        {
+            json e = json::object();
+            e["id"] = page[k].id;
+            e["time"] = iso_time(page[k].at);
+            e["text"] = page[k].text;
+            events.push_back(e);
+        }
+        reply["events"] = events;
+        reply["more"] = page.size() > static_cast<size_t>(count);
+        reply["total"] = journal_->count_events(role, words);
+        return reply;
+    }
+
     json training_service::answer(const json& request, const client_rights& rights, HANDLE pipe)
     {
         const std::string type = request["type"].as_string();
@@ -6583,8 +8470,52 @@ namespace
         }
         if (type == "status")
         {
+            /*
+                The period of administration of the window (0.10.0): whether it holds, how long it still runs, and the
+                elevated program the window lets come to the front for the dialog of each change.
+            */
+            json administration = json::object();
+            administration["open"] = false;
+            {
+                std::lock_guard<std::mutex> lock(staged_m_);
+                const double t = now();
+                const auto found = periods_.find(rights.session);
+                if (found != periods_.end() && !rights.sid.empty() && found->second.sid == rights.sid &&
+                        period_holds(rights.session, t))
+                {
+                    const admin_period& p = periods_[rights.session];
+                    administration["open"] = true;
+                    administration["seconds"] = static_cast<long long>(std::ceil(p.until - t));
+                    administration["program"] = static_cast<long long>(p.program_pid);
+                }
+            }
             std::lock_guard<std::mutex> lock(m_);
-            json s = status_;
+            /*
+                A reading that names the revision it holds gets the live members alone while the revision holds
+                (0.10.0); any other gets the whole status, put together here, with its revision. A window of an earlier
+                version names none.
+            */
+            const std::string revision = status_.revision();
+            const std::string known = request["known"].as_string();
+            json s;
+            if (status_.kept() && !known.empty() && known.size() <= 48 && known == revision)
+            {
+                s = status_.live();
+                s["unchanged"] = true;
+            }
+            else
+            {
+                s = status_.settled();
+                for (const auto& kv : status_.live().items())
+                    s[kv.first] = kv.second;
+                if (status_.kept())
+                {
+                    s["roles"] = roles_;
+                    s["albireo_models"] = albireo_models_;
+                }
+            }
+            s["revision"] = revision;
+            s["administration"] = administration;
             /*
                 The folders of the account of the window (D20), its own alone: those of the former policy, which an
                 administrator saved for the computer, stay unseen as they were, the window saying where they come from.
@@ -6602,12 +8533,27 @@ namespace
             s["account"] = account;
             return s;
         }
+        if (type == "journal")
+            return journal_request(type, request, rights);
         if (type == "account_folders")
             return save_folders(request, rights);
         if (type == "stage" || type == "staged_outcome")
             return stage_request(type, request, rights, pipe);
-        if (!rights.elevated)
-            throw schema_error("this request needs the rights of an administrator");
+        if (type == "period_open" || type == "period_next" || type == "period_close")
+            return period_request(type, request, rights, pipe);
+        /*
+            The changes that keep the documents and the trust of this computer on it (0.10.0): an administrator of the
+            computer makes them from its window without elevation, a policy and an availability checked again where
+            they are saved. Every other change, and these from another account, wait for the consent of an
+            administrator, which the window asks for through the elevated program of the component (D20).
+        */
+        /*
+            Whether a policy would make the subscription leave its session changes nothing: every window asks it before
+            it saves or stages that policy, so that the leave is said to any account (0.10.0).
+        */
+        const bool policy_check = type == "policy" && request["check"].as_bool(false);
+        if (!rights.elevated && (!rights.administrator || !keeps_on_computer(type)) && !policy_check)
+            throw needs_administrator("this change needs the consent of an administrator");
         if (type == "staged_take")
         {
             /*
@@ -6720,9 +8666,12 @@ namespace
         }
         else if (type == "policy")
         {
-            // The documents the next subscription may use: refused during a subscription, whose policy is frozen
-            // in the record of its host. The host takes it at once, and so does a host started meanwhile.
-            strict_object o(request, "request", 4);
+            /*
+                The documents this computer gives and how (0.10.0): the policy holds at once, for the subscription
+                under way as well, which leaves a session the policy no longer fits (training_host::apply_policy()).
+                "check" asks only whether the subscription would leave, which the window says before it saves.
+            */
+            strict_object o(request, "request", 5);
             o.choice("type", {"policy"});
             const json& given = o.raw("policy");
             // The folders belong to the accounts (D20): a policy that names some is refused.
@@ -6732,28 +8681,70 @@ namespace
                         "account, which saves them from its window");
             const local_policy p = local_policy::from_json(given);
             const std::string base = o.has("base") ? o.hex("base", 32) : std::string();
+            const bool check = o.boolean("check", false);
             o.done();
-            // A policy built over a policy that changed since is refused, as the rules of the activity are.
-            {
-                std::lock_guard<std::mutex> lock(m_);
+            /*
+                One request of the policy at a time, from its check to its application (0.10.0): the policy saved last
+                is the one the host holds. The settings are saved first, under the lock under which the policy they
+                replace is checked: a host that a stop or a power loss keeps from taking it takes it at its next start
+                (training_host::start()), and a host that starts meanwhile takes it once started (start_host()).
+            */
+            std::lock_guard<std::mutex> one(policy_m_);
+            const auto changed_since = [&] {
+                // A policy built over a policy that changed since is refused, as the rules of the activity are.
                 if (!base.empty() && base != settings_base(settings_.policy.to_json()))
                     throw std::runtime_error("the policy changed since the window read it: read it again and save it "
                         "anew");
+            };
+            if (check)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    changed_since();
+                }
+                std::shared_ptr<training_host> h = host();
+                reply["ok"] = true;
+                reply["leaves"] = h ? h->subscription_unfit(p) : std::string();
+                return reply;
             }
-            std::shared_ptr<training_host> h = host();
-            // The check and the change under one lock of the host, which the end of a join holds too (0.2.0).
-            if (h && !h->set_policy_unless_subscribed(p))
-                throw std::runtime_error("the policy is frozen during a subscription: leave the session first");
             {
                 std::lock_guard<std::mutex> lock(m_);
+                changed_since();
+                // A policy that gives more of the documents waits for the consent of an administrator (0.10.0).
+                if (!rights.elevated && !policy_widenings(settings_.policy.to_json(), p.to_json()).empty())
+                    throw needs_administrator("this policy gives more of the documents of this computer");
+                const local_policy former = settings_.policy;
                 settings_.policy = p;
+                if (!settings_.save(join_path(folder_, "settings.json")))
+                {
+                    // Nothing changes: the host keeps the policy the settings keep.
+                    settings_.policy = former;
+                    reply["ok"] = false;
+                    return reply;
+                }
+                ++policy_serial_;
                 settings_changed_ = true;
-                reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
             }
-            // A host started meanwhile took the former policy: it takes this one for its next subscription.
-            std::shared_ptr<training_host> now_host = host();
-            if (now_host && now_host != h)
-                now_host->set_policy_unless_subscribed(p);
+            reply["ok"] = true;
+            // The host takes it; a failure there starts the roles again, the new host made with the saved policy.
+            try
+            {
+                std::shared_ptr<training_host> h = host();
+                const std::string left = h ? h->apply_policy(p) : std::string();
+                if (!left.empty())
+                    reply["left"] = left;
+            }
+            catch (const std::exception& e)
+            {
+                log_error(std::string("policy: the roles start again to take it (") + e.what() + ")");
+                restart_roles_ = true;
+            }
+            // The documents of the new policy are read at once (0.10.0).
+            ++corpus_asks_;
+        }
+        else if (type == "journal_purge")
+        {
+            reply = journal_request(type, request, rights);
         }
         else if (type == "former_folders_clear")
         {
@@ -6798,16 +8789,38 @@ namespace
             strict_object o(request, "request", 1);
             o.choice("type", {"distillation_clear"});
             o.done();
-            std::lock_guard<std::mutex> lock(distillation_m_);
-            if (distillation_running_)
-                throw std::runtime_error("a generation of dialogues is under way: stop it first");
-            if (!ws_ || !journal_)
-                throw std::runtime_error("the workspace of the component is not open");
+            /*
+                Marked as a generation under way while the files go, outside the lock that the loop of the protection
+                takes every half second (0.10.0): no generation starts meanwhile, and neither a stop nor an
+                uninstallation releases the workspace under it.
+            */
+            {
+                std::lock_guard<std::mutex> lock(distillation_m_);
+                if (distillation_running_)
+                    throw std::runtime_error("a generation of dialogues is under way: stop it first");
+                if (uninstalling_ || service_stops_)
+                    throw std::runtime_error("the component stops");
+                if (!ws_ || !journal_)
+                    throw std::runtime_error("the workspace of the component is not open");
+                distillation_running_ = true;
+            }
+            struct cleared
+            {
+                training_service& s;
+                ~cleared()
+                {
+                    std::lock_guard<std::mutex> lock(s.distillation_m_);
+                    s.distillation_running_ = false;
+                }
+            } ends{*this};
             dialogue_store store(*ws_, *journal_, store_seal, store_open);
             store.clear();
-            distillation_ = json::object();
-            distillation_["held"] = 0ll;
-            distillation_["generated"] = 0ll;
+            {
+                std::lock_guard<std::mutex> lock(distillation_m_);
+                distillation_ = json::object();
+                distillation_["held"] = 0ll;
+                distillation_["generated"] = 0ll;
+            }
             log_info("distillation: the dialogues were erased");
             reply["ok"] = true;
         }
@@ -6861,6 +8874,8 @@ namespace
         {
             throw schema_error("unknown request " + type);
         }
+        // The roles take the change at once rather than at their next look (0.10.0).
+        wake_roles();
         return reply;
     }
 
@@ -6906,6 +8921,8 @@ namespace
                     error))
             {
                 channel ch = handle_channel(p.from_child, p.to_child, data_frame_bytes);
+                // A worker that does not answer within a minute ends, and the test with it (0.10.0).
+                const watchdog guard(j, 60);
                 // A process that dies at its start is seen here, its code with it.
                 Sleep(1000);
                 w["alive"] = p.alive();
@@ -6982,6 +8999,8 @@ namespace
                 win::start_confined(token, widen(collector_path), L"", L"winsta0\\default", j, p, error))
             {
                 channel ch = handle_channel(p.from_child, p.to_child, 1u << 20);
+                // A collector that does not answer within a minute ends, and the test with it (0.10.0).
+                const watchdog guard(j, 60);
                 Sleep(1000);
                 c["alive"] = p.alive();
                 if (!p.alive())
@@ -7070,13 +9089,30 @@ namespace
         if (started.exchange(true)) return;
         try
         {
+            /*
+                The stop reports its progress every two seconds, two minutes and a half at most (0.10.0): a stop held
+                beyond by a request that does not end reports the service stopped and ends the process, every file
+                of the component being written whole or not at all, so that neither the manager of the services nor
+                an installer waits without end.
+            */
             std::thread([] {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(150);
                 for (;;)
                 {
                     std::this_thread::sleep_for(std::chrono::seconds(2));
                     {
                         std::lock_guard<std::mutex> lock(status_m);
                         if (reported_stopped) return;
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline)
+                    {
+                        /*
+                            Reported without an error (0.10.0): the manager of the services restarts a service that
+                            stops with one, whose administrator asked for its stop.
+                        */
+                        log_error("service: the stop did not end within two minutes and a half; the process ends");
+                        report(SERVICE_STOPPED, NO_ERROR);
+                        TerminateProcess(GetCurrentProcess(), 1);
                     }
                     report(SERVICE_STOP_PENDING);
                 }
@@ -7087,13 +9123,15 @@ namespace
         }
     }
 
-    DWORD WINAPI control(DWORD code, DWORD event, LPVOID, LPVOID)
+    DWORD WINAPI control(DWORD code, DWORD event, LPVOID data, LPVOID)
     {
         if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_PRESHUTDOWN || code == SERVICE_CONTROL_SHUTDOWN)
         {
             report(SERVICE_STOP_PENDING);
             stopping = true;
             SetEvent(stop_event);
+            // The requests under way end at once, those of the start of the service included (0.10.0).
+            http_cancel_all("the service stops");
             report_stop_progress();
             return NO_ERROR;
         }
@@ -7104,6 +9142,10 @@ namespace
             if ((event == WTS_CONSOLE_CONNECT || event == WTS_REMOTE_CONNECT || event == WTS_SESSION_LOGON ||
                     event == WTS_SESSION_UNLOCK) && service)
                 service->session_event();
+            // A session locked, logged off or disconnected ends its period of administration (0.10.0).
+            if ((event == WTS_SESSION_LOCK || event == WTS_SESSION_LOGOFF || event == WTS_CONSOLE_DISCONNECT ||
+                    event == WTS_REMOTE_DISCONNECT) && service && data)
+                service->session_left(static_cast<const WTSSESSION_NOTIFICATION*>(data)->dwSessionId);
             return NO_ERROR;
         }
         if (code == SERVICE_CONTROL_POWEREVENT)
@@ -7130,15 +9172,21 @@ namespace
             if (argv[i] && std::wstring(argv[i]) == L"--after-setup" && win::setup_running())
                 service->started_by_setup();
         active_service = service;
+        /*
+            Once the service is reported stopped, the process ends at once (0.10.0): the threads a stop leaves (a
+            connection of a pipe, a request to Albireo) never meet the state of the program as its end destroys it.
+        */
         if (!service->secure())
         {
             service->run(stopping);
             report(SERVICE_STOPPED, ERROR_ACCESS_DENIED);
+            TerminateProcess(GetCurrentProcess(), 0);
             return;
         }
         report(SERVICE_RUNNING);
         service->run(stopping);
         report(SERVICE_STOPPED);
+        TerminateProcess(GetCurrentProcess(), 0);
     }
 
     BOOL WINAPI console_handler(DWORD)

@@ -107,6 +107,7 @@
 #include "confine.h"
 #include "desktop_shell.h"
 #include "resource.h"
+#include "service_ask.h"
 #include "service_pipe.h"
 #include "setup_lock.h"
 
@@ -609,25 +610,31 @@ namespace
         return ok;
     }
 
-    bool ask_service(const json& request, json& reply)
+    // A request to the service, answered within seconds (0.10.0): a service that accepts the connection and stops
+    // answering holds neither the installation nor the uninstallation (win::within_seconds()).
+    bool ask_service(const json& request, json& reply, int seconds = 15)
     {
-        HANDLE pipe = win::open_service_pipe(L"\\\\.\\pipe\\albireo-training", GENERIC_READ | GENERIC_WRITE);
-        if (pipe == INVALID_HANDLE_VALUE) return false;
-        channel ch = handle_channel(pipe, pipe, 1 << 20);
-        std::string frame;
-        const bool ok = ch.send(request.dump()) && ch.receive(frame);
-        CloseHandle(pipe);
-        reply = ok ? json::parse_or_null(frame) : json();
-        return ok && reply.is_object();
+        return win::within_seconds(seconds, [&] {
+            HANDLE pipe = win::open_service_pipe(L"\\\\.\\pipe\\albireo-training", GENERIC_READ | GENERIC_WRITE);
+            if (pipe == INVALID_HANDLE_VALUE) return false;
+            channel ch = handle_channel(pipe, pipe, 1 << 20);
+            std::string frame;
+            const bool ok = ch.send(request.dump()) && ch.receive(frame);
+            CloseHandle(pipe);
+            reply = ok ? json::parse_or_null(frame) : json();
+            return ok && reply.is_object();
+        });
     }
 
     bool service_answers(int seconds)
     {
         json request = json::object(), reply;
         request["type"] = "status";
-        for (int i = 0; i < seconds; ++i)
+        // Within seconds whatever the service does: each reading waits five seconds at most (0.10.0).
+        const ULONGLONG end = GetTickCount64() + static_cast<ULONGLONG>(seconds) * 1000;
+        while (GetTickCount64() < end)
         {
-            if (ask_service(request, reply) && reply.contains("version")) return true;
+            if (ask_service(request, reply, 5) && reply.contains("version")) return true;
             Sleep(1000);
         }
         return false;
@@ -924,11 +931,11 @@ namespace
                               "what it learns to itself: the texts never leave it, only the updates of the model "
                               "travel.\n\nThe service computes while the computer is idle, and stops as soon as it is "
                               "used again.\n\nVersion {v} goes in {d}.",
-                              "Cet ordinateur entra\xC3\xAEne de petits mod\xC3\xA8les de langue avec les autres "
+                              "Ce poste entra\xC3\xAEne de petits mod\xC3\xA8les de langue avec les autres "
                               "d'une session, et garde pour lui ce qu'il apprend : les textes ne le quittent jamais, "
                               "seules les mises \xC3\xA0 jour du mod\xC3\xA8le circulent.\n\nLe service calcule "
-                              "pendant que l'ordinateur est inoccup\xC3\xA9, et s'arr\xC3\xAAte d\xC3\xA8s qu'il "
-                              "resert.\n\nLa version {v} s'installe dans {d}.",
+                              "pendant que le poste est inoccup\xC3\xA9, et s'arr\xC3\xAAte d\xC3\xA8s qu'il "
+                              "ressert.\n\nLa version {v} s'installe dans {d}.",
                               "Dieser Rechner trainiert kleine Sprachmodelle zusammen mit den anderen einer Sitzung "
                               "und beh\xC3\xA4lt das Gelernte f\xC3\xBCr sich: die Texte verlassen ihn nie, nur die "
                               "Aktualisierungen des Modells wandern.\n\nDer Dienst rechnet, solange der Rechner "
@@ -938,10 +945,10 @@ namespace
                               "tiene per s\xC3\xA9 quello che impara: i testi non lo lasciano mai, viaggiano solo gli "
                               "aggiornamenti del modello.\n\nIl servizio calcola mentre il computer \xC3\xA8 inattivo "
                               "e si ferma appena torna in uso.\n\nLa versione {v} si installa in {d}.",
-                              "Este ordenador entrena peque\xC3\xB1os modelos de lengua con los dem\xC3\xA1s de una "
+                              "Este equipo entrena peque\xC3\xB1os modelos de lengua con los dem\xC3\xA1s de una "
                               "sesi\xC3\xB3n y guarda para s\xC3\xAD lo que aprende: los textos nunca lo abandonan, "
                               "solo viajan las actualizaciones del modelo.\n\nEl servicio calcula mientras el "
-                              "ordenador est\xC3\xA1 inactivo y se detiene en cuanto vuelve a usarse.\n\nLa "
+                              "equipo est\xC3\xA1 inactivo y se detiene en cuanto vuelve a usarse.\n\nLa "
                               "versi\xC3\xB3n {v} se instala en {d}."}},
             {"update_text", {"Albireo-Training {o} is installed in {d}.\n\nThis update replaces its programs with "
                              "those of version {v} and keeps everything else: the settings, the workspace, the roles "
@@ -949,7 +956,7 @@ namespace
                              "time of the copy; when it does not answer again, the previous version comes back.",
                              "Albireo-Training {o} est install\xC3\xA9 dans {d}.\n\nCette mise \xC3\xA0 jour remplace "
                              "ses programmes par ceux de la version {v} et conserve tout le reste : les "
-                             "r\xC3\xA9glages, l'espace de travail, les r\xC3\xB4les de cet ordinateur et sa place "
+                             "r\xC3\xA9glages, l'espace de travail, les r\xC3\xB4les de ce poste et sa place "
                              "dans les sessions qu'il a rejointes.\n\nLe service s'arr\xC3\xAAte le temps de la copie "
                              "; s'il ne r\xC3\xA9pond plus, la version pr\xC3\xA9" "c\xC3\xA9" "dente revient.",
                              "Albireo-Training {o} ist in {d} eingerichtet.\n\nDiese Aktualisierung ersetzt die "
@@ -964,7 +971,7 @@ namespace
                              "la versione precedente torna al suo posto.",
                              "Albireo-Training {o} est\xC3\xA1 instalado en {d}.\n\nEsta actualizaci\xC3\xB3n "
                              "sustituye sus programas por los de la versi\xC3\xB3n {v} y conserva todo lo "
-                             "dem\xC3\xA1s: los ajustes, el espacio de trabajo, los papeles de este ordenador y su "
+                             "dem\xC3\xA1s: los ajustes, el espacio de trabajo, los roles de este equipo y su "
                              "lugar en las sesiones a las que se uni\xC3\xB3.\n\nEl servicio se detiene durante la "
                              "copia; si deja de responder, la versi\xC3\xB3n anterior vuelve."}},
             {"newer_installed", {"Version {o}, which is installed in {d}, is newer than the version {v} of this "
@@ -1203,7 +1210,7 @@ namespace
             {"step_roles", {"Ending the roles and purging the data",
                             "Fin des r\xC3\xB4les et purge des donn\xC3\xA9" "es",
                             "Die Rollen enden, die Daten werden gel\xC3\xB6scht",
-                            "Fine dei ruoli e cancellazione dei dati", "Fin de los papeles y purga de los datos"}},
+                            "Fine dei ruoli e cancellazione dei dati", "Fin de los roles y purga de los datos"}},
             {"step_remove", {"Removing the programs", "Suppression des programmes", "Die Programme werden entfernt",
                              "Rimozione dei programmi", "Eliminaci\xC3\xB3n de los programas"}},
             {"finish_title", {"Albireo-Training is installed", "Albireo-Training est install\xC3\xA9",
@@ -1230,18 +1237,18 @@ namespace
                              "e la sua finestra mostra lo stato dei due ruoli, i dati condivisi, le sessioni e le "
                              "impostazioni.",
                              "El servicio est\xC3\xA1 registrado y responde. Su icono est\xC3\xA1 en el \xC3\xA1rea "
-                             "de notificaci\xC3\xB3n y su ventana muestra el estado de los dos papeles, los datos "
+                             "de notificaci\xC3\xB3n y su ventana muestra el estado de los dos roles, los datos "
                              "compartidos, las sesiones y los ajustes."}},
             {"update_done_text", {"The programs go from {o} to {v}. The settings, the workspace and the roles of this "
                                   "computer are kept.",
                                   "Les programmes passent de {o} \xC3\xA0 {v}. Les r\xC3\xA9glages, l'espace de "
-                                  "travail et les r\xC3\xB4les de cet ordinateur sont conserv\xC3\xA9s.",
+                                  "travail et les r\xC3\xB4les de ce poste sont conserv\xC3\xA9s.",
                                   "Die Programme gehen von {o} auf {v}. Die Einstellungen, der Arbeitsbereich und die "
                                   "Rollen dieses Rechners bleiben erhalten.",
                                   "I programmi passano da {o} a {v}. Le impostazioni, lo spazio di lavoro e i ruoli "
                                   "di questo computer sono conservati.",
-                                  "Los programas pasan de {o} a {v}. Los ajustes, el espacio de trabajo y los papeles "
-                                  "de este ordenador se conservan."}},
+                                  "Los programas pasan de {o} a {v}. Los ajustes, el espacio de trabajo y los roles "
+                                  "de este equipo se conservan."}},
             {"error_text", {"The installation stopped: {e}", "L'installation s'est arr\xC3\xAAt\xC3\xA9" "e : {e}",
                             "Die Installation hat angehalten: {e}", "L'installazione si \xC3\xA8 fermata: {e}",
                             "La instalaci\xC3\xB3n se ha detenido: {e}"}},
@@ -1259,7 +1266,7 @@ namespace
                                 "and the subscription of the student is left, the relay is told, then the service "
                                 "purges the data of the component before its programs go.\n\nThe models and the "
                                 "corpora of the workspace go with them. This takes a minute or two.",
-                                "La suppression met fin aux r\xC3\xB4les de cet ordinateur : la session du "
+                                "La suppression met fin aux r\xC3\xB4les de ce poste : la session du "
                                 "ma\xC3\xAEtre est dissoute et l'abonnement de l'\xC3\xA9l\xC3\xA8ve est "
                                 "quitt\xC3\xA9, le relais en est inform\xC3\xA9, puis le service purge les "
                                 "donn\xC3\xA9" "es du composant avant le d\xC3\xA9part de ses programmes.\n\nLes "
@@ -1275,7 +1282,7 @@ namespace
                                 "\xC3\xA8 informato, poi il servizio cancella i dati del componente prima che i suoi "
                                 "programmi se ne vadano.\n\nI modelli e i corpora dello spazio di lavoro se ne vanno "
                                 "con loro. Ci vogliono uno o due minuti.",
-                                "La eliminaci\xC3\xB3n pone fin a los papeles de este ordenador: la sesi\xC3\xB3n del "
+                                "La eliminaci\xC3\xB3n pone fin a los roles de este equipo: la sesi\xC3\xB3n del "
                                 "maestro se disuelve y la suscripci\xC3\xB3n del alumno se abandona, el rel\xC3\xA9 "
                                 "queda informado y luego el servicio purga los datos del componente antes de que sus "
                                 "programas se vayan.\n\nLos modelos y los corpus del espacio de trabajo se van con "
@@ -1289,10 +1296,10 @@ namespace
                                   "La rimozione non \xC3\xA8 giunta al termine.",
                                   "La eliminaci\xC3\xB3n no ha llegado a su fin."}},
             {"not_installed", {"Albireo-Training is not installed on this computer.",
-                               "Albireo-Training n'est pas install\xC3\xA9 sur cet ordinateur.",
+                               "Albireo-Training n'est pas install\xC3\xA9 sur ce poste.",
                                "Albireo-Training ist auf diesem Rechner nicht eingerichtet.",
                                "Albireo-Training non \xC3\xA8 installato su questo computer.",
-                               "Albireo-Training no est\xC3\xA1 instalado en este ordenador."}},
+                               "Albireo-Training no est\xC3\xA1 instalado en este equipo."}},
             {"need_windows", {"Albireo-Training needs Windows 10 version 1903 or later, or Windows 11.",
                               "Albireo-Training demande Windows 10 version 1903 ou ult\xC3\xA9rieure, ou Windows 11.",
                               "Albireo-Training braucht Windows 10 Version 1903 oder neuer, oder Windows 11.",
@@ -3500,8 +3507,41 @@ namespace
         const bool answers = service_for_uninstall(started);
         step(30, tr("step_roles"));
         bool incomplete = false, purged = false;
-        // The service answers once the roles ended and the data purged: what did not reach the relay is told.
-        if (!answers || !ask_service(request, reply))
+        // What Albireo keeps of what the generations of dialogues changed in it, told whatever came of the purge.
+        const auto albireo_kept = [&] {
+            if (reply["albireo_general_not_restored"].as_bool(false))
+                say("Albireo did not take back the general model that a generation of dialogues replaced: choose "
+                    "the general model again in Albireo", true);
+            std::string roles;
+            for (const json& role : reply["albireo_roles_left"].elements())
+                roles += (roles.empty() ? "" : ", ") + role.as_string();
+            if (!roles.empty())
+                say("Albireo did not give back to the model its users chose for them the functions " + roles + ", "
+                    "which a generation of dialogues moved: choose their model again in Albireo", true);
+            /*
+                The teachers that stay for the functions of its users, those named above or chosen in Albireo, apart
+                from those Albireo kept when it was asked to remove them (0.10.0).
+            */
+            const long long serving = reply["albireo_teachers_chosen"].as_int(0);
+            if (serving == 1)
+                say("1 model that Albireo downloaded for the dialogues of a distillation stays in Albireo for a "
+                    "function of its users, named above or chosen in Albireo: keep it, or remove it from its list of "
+                    "models once that function has another model", true);
+            else if (serving > 1)
+                say(std::to_string(serving) + " models that Albireo downloaded for the dialogues of a distillation "
+                    "stay in Albireo for functions of its users, named above or chosen in Albireo: keep them, or "
+                    "remove them from its list of models once those functions have other models", true);
+            const long long left = reply["albireo_teachers_left"].as_int(0);
+            if (left == 1)
+                say("1 model that Albireo downloaded for the dialogues of a distillation stays in Albireo: remove it "
+                    "from its list of models", true);
+            else if (left > 1)
+                say(std::to_string(left) + " models that Albireo downloaded for the dialogues of a distillation stay "
+                    "in Albireo: remove them from its list of models", true);
+        };
+        // The service answers once the roles ended and the data purged: what did not reach the relay is told. Its
+        // waits end within 25 minutes (uninstall_purge()); half an hour without an answer leaves the data in place.
+        if (!answers || !ask_service(request, reply, 1800))
         {
             say(service_disabled() ? "the service is disabled: its data stays in " + data_dir() :
                 "the service did not answer: its data stays in " + data_dir(), true);
@@ -3515,12 +3555,7 @@ namespace
         }
         else if (reply.contains("error"))
         {
-            if (reply["albireo_general_not_restored"].as_bool(false))
-                say("Albireo did not take back the general model that a generation of dialogues replaced: choose "
-                    "the general model again in Albireo", true);
-            if (reply["albireo_teachers_left"].as_int(0) > 0)
-                say(std::to_string(reply["albireo_teachers_left"].as_int(0)) + " models that Albireo downloaded "
-                    "for the dialogues of a distillation stay in Albireo: remove them from its list of models", true);
+            albireo_kept();
             // The roles did not stop, and the service purged nothing: the service and the programs stay, so that the
             // uninstallation can run again once the roles are free.
             say("the service could not end its roles (" + reply["error"].as_string() + "): nothing is removed; run "
@@ -3530,12 +3565,7 @@ namespace
         }
         else
         {
-            if (reply["albireo_general_not_restored"].as_bool(false))
-                say("Albireo did not take back the general model that a generation of dialogues replaced: choose "
-                    "the general model again in Albireo", true);
-            if (reply["albireo_teachers_left"].as_int(0) > 0)
-                say(std::to_string(reply["albireo_teachers_left"].as_int(0)) + " models that Albireo downloaded "
-                    "for the dialogues of a distillation stay in Albireo: remove them from its list of models", true);
+            albireo_kept();
             const json& roles = reply["roles"];
             if (roles.is_object() && !roles["master_told"].as_bool(true))
                 say("the end of the session of the master did not reach the relay: it closes at its retention", true);

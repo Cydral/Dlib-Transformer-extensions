@@ -82,7 +82,12 @@ namespace training
         !*/
     public:
         using sender = std::function<bool(const std::vector<std::string>& frames)>;
-        explicit worker_client(sender send);
+        /*
+            try_send, when given, writes as send does but returns false at once when another writer holds the pipe
+            (0.10.0): cancel() then never waits for the frames of a request being written, its cancellation leaving
+            once they are.
+        */
+        explicit worker_client(sender send, sender try_send = sender());
 
         // Hands over an answer and its data frames; false when no request waits for it.
         bool deliver(const json& answer, std::vector<std::string> data);
@@ -93,8 +98,14 @@ namespace training
         void abandon(const std::string& why);
         void reset();
 
-        // Sends {"type":"cancel"} for the request in progress, if any.
+        // Sends {"type":"cancel"} for the request in progress, if any; with try_send, without waiting for the pipe.
         void cancel();
+        /*
+            Fails the request in progress at once, its cancellation sent as cancel() does, without failing the
+            later ones (0.10.0): a session that stops leaves a worker whose computation does not end; its answer, if
+            it ever comes, names a request no one waits for and goes.
+        */
+        void release(const std::string& why);
 
         /*!
             ensures
@@ -113,7 +124,9 @@ namespace training
         long long answer_frames(size_t frame_bytes);
 
     private:
-        sender send_;
+        sender send_, try_send_;
+        // The request whose cancellation waits for the end of the writing of its frames (cancel()).
+        long long pending_cancel_ = 0;
         std::mutex m_;
         std::condition_variable cv_;
         long long next_id_ = 1;

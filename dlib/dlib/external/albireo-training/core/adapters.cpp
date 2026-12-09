@@ -17,6 +17,7 @@
 
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/crypto.h"
+#include "round.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -503,7 +504,13 @@ namespace training
             return false;
         if (named.bytes > 0 && static_cast<long long>(file_size(path)) != named.bytes)
             return false;
-        return sha256_file(path) == named.digest;
+        // A runner told to stop waits for no hash of gigabytes (0.10.0): the hash ends, and the check comes again at
+        // the next start of the runner.
+        const std::atomic<bool>* stop = thread_stop_flag();
+        const std::string digest = sha256_file(path, nullptr, stop);
+        if (digest.empty() && stop && stop->load())
+            throw unavailable("the runner stops");
+        return digest == named.digest;
     }
 
     void initial_adapters(const std::string& path, const adapter_settings& settings, unsigned long seed,

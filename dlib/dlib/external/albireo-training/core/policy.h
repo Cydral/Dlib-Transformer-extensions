@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -17,8 +18,10 @@
     it with criteria of form taken from closed lists: families of documents, languages, bounds
     of length, of age, of quality and of volume, and the privacy a session demands. No rule names
     a word, a pattern, a path, a file or an author, so that no master can make a student look for
-    a content. The effective policy is their intersection; it is frozen with its fingerprint
-    when the student subscribes, and stays so until the student leaves the session.
+    a content. The effective policy is their intersection, taken when the student subscribes
+    and again whenever its administrator changes the local policy during the subscription
+    (0.10.0): documents it no longer gives leave the corpus, and a policy the session refuses
+    makes the student leave it.
 */
 
 namespace albireo
@@ -150,7 +153,8 @@ namespace training
             sends or receives waits for the next day once the rest of the day cannot take it whole, its messages
             passing all the same (metered_relay of training_host.h), and a round whose update the day cannot store
             is left to the others before any training; 0 sets no bound, and a bound holds 64 MiB at least, eight
-            chunks of the largest size. Like the rest of the policy, it changes between two subscriptions.
+            chunks of the largest size. Like the rest of the policy, it holds at once, during a subscription as
+            well (0.10.0).
         */
         long long daily_transfer_mb = 0;
 
@@ -193,6 +197,80 @@ namespace training
                     std::fabs(max_epsilon - protection_levels[k].max_epsilon) < 1e-9)
                 return k;
         return -1;
+    }
+
+    /*
+        What the policy after gives of the documents of this computer beyond the policy before (0.10.0), each by a
+        word the window names: "families" (a family of documents added), "extensions" (an extension no longer left
+        out), "size" (larger files read), "documents" (its documents given to the sessions), "fictive" (the fictive
+        values of Pseudalis turned off, for the documents or for the import folders), "cities" (the cities kept),
+        "dates" (a shorter shift of the dates), "protection" (a lower floor of noise, a larger or unbounded budget, a
+        larger delta), "generation" (the teachers of its Albireo writing the dialogues of its master), "teachers" (its
+        passages read by those teachers), "licenses" (a license no longer refused) and "quota" (a larger or unbounded
+        daily quota). Both are policies as local_policy::to_json() writes them, before whole; a member missing from
+        after keeps the value of before. Empty when after gives nothing more: an administrator of the computer then
+        saves it from its window without elevation.
+    */
+    inline std::vector<std::string> policy_widenings(const json& before, const json& after)
+    {
+        const auto taken = [&](const char* name) -> const json& {
+            return after.contains(name) ? after[name] : before[name];
+        };
+        const auto texts = [](const json& list) {
+            std::set<std::string> out;
+            for (const json& v : list.elements())
+            {
+                std::string t = v.as_string();
+                for (char& c : t)
+                    if (c >= 'A' && c <= 'Z')
+                        c = static_cast<char>(c - 'A' + 'a');
+                out.insert(t);
+            }
+            return out;
+        };
+        const auto beyond = [](const std::set<std::string>& a, const std::set<std::string>& b) {
+            for (const std::string& t : a)
+                if (!b.count(t))
+                    return true;
+            return false;
+        };
+        const auto turned_on = [&](const char* name, bool fallback) {
+            return !before[name].as_bool(fallback) && taken(name).as_bool(fallback);
+        };
+        const auto turned_off = [&](const char* name, bool fallback) {
+            return before[name].as_bool(fallback) && !taken(name).as_bool(fallback);
+        };
+        std::vector<std::string> more;
+        if (beyond(texts(taken("families")), texts(before["families"])))
+            more.push_back("families");
+        if (beyond(texts(before["excluded_extensions"]), texts(taken("excluded_extensions"))))
+            more.push_back("extensions");
+        if (taken("max_file_mb").as_double(0) > before["max_file_mb"].as_double(0))
+            more.push_back("size");
+        if (turned_on("local_documents", true))
+            more.push_back("documents");
+        if (turned_off("pseudonymize", false) || turned_off("import_pseudonymize", false))
+            more.push_back("fictive");
+        if (turned_on("keep_cities", true))
+            more.push_back("cities");
+        if (taken("date_shift_days").as_double(0) < before["date_shift_days"].as_double(0))
+            more.push_back("dates");
+        const double epsilon = before["max_epsilon"].as_double(0), next_epsilon = taken("max_epsilon").as_double(0);
+        if (taken("noise_floor").as_double(0) < before["noise_floor"].as_double(0) ||
+                (epsilon > 0 && (next_epsilon <= 0 || next_epsilon > epsilon)) ||
+                taken("delta").as_double(0) > before["delta"].as_double(0))
+            more.push_back("protection");
+        if (turned_on("teacher_generation", true))
+            more.push_back("generation");
+        if (turned_on("teacher_documents", true))
+            more.push_back("teachers");
+        if (beyond(texts(before["refused_licenses"]), texts(taken("refused_licenses"))))
+            more.push_back("licenses");
+        const double quota = before["daily_transfer_mb"].as_double(0);
+        const double next_quota = taken("daily_transfer_mb").as_double(0);
+        if (quota > 0 && (next_quota <= 0 || next_quota > quota))
+            more.push_back("quota");
+        return more;
     }
 
     struct effective_policy

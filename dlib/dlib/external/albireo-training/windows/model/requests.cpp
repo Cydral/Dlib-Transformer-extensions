@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <map>
 #include <set>
 #include "../../core/policy.h"
 #include "icon_view.h"
@@ -210,6 +211,9 @@ namespace window_model
                 e.teacher_reason = who["teacher_reason"].as_string();
                 e.teacher_dialogues = who["teacher_dialogues"].as_int(0);
             }
+            const std::string storage = who["storage"].as_string();
+            if (storage == "low" || storage == "full")
+                e.storage = storage;
             const json& contribution = who["contribution"];
             e.drawn = std::max<long long>(0, contribution["drawn"].as_int(0));
             if (e.drawn > 0)
@@ -370,36 +374,57 @@ namespace window_model
         }
         if (action == "save_policy" && q["type"].as_string() == "policy")
         {
-            // What the new policy gives of the documents beyond the one in force: the whole policy the window stages
-            // over the one the service holds (merged_policy()), or the fields of the page.
-            const json& now = status["policy"];
-            const json& next = q.contains("policy") ? q["policy"] : q["fields"];
-            std::vector<std::string> more;
-            if (next.contains("local_documents") && next["local_documents"].as_bool(true) &&
-                    !now["local_documents"].as_bool(true))
-                more.push_back(text("short_more_documents", l));
-            if ((next.contains("pseudonymize") && !next["pseudonymize"].as_bool(false) &&
-                    now["pseudonymize"].as_bool(false)) || (next.contains("import_pseudonymize") &&
-                    !next["import_pseudonymize"].as_bool(false) && now["import_pseudonymize"].as_bool(false)))
-                more.push_back(text("short_more_fictive", l));
-            if (next.contains("noise_floor") && (next["noise_floor"].as_double(0) < now["noise_floor"].as_double(0) ||
-                    (now["max_epsilon"].as_double(0) > 0 && (next["max_epsilon"].as_double(0) == 0 ||
-                    next["max_epsilon"].as_double(0) > now["max_epsilon"].as_double(0)))))
-                more.push_back(text("short_more_protection", l));
-            const long long daily = next["daily_transfer_mb"].as_int(-1), held = now["daily_transfer_mb"].as_int(0);
-            if (next.contains("daily_transfer_mb") && held > 0 && (daily == 0 || daily > held))
-                more.push_back(text("short_more_quota", l));
-            if (next.contains("teacher_documents") && next["teacher_documents"].as_bool(true) &&
-                    !now["teacher_documents"].as_bool(true))
-                more.push_back(text("short_more_teachers", l));
-            if (more.empty())
-                return std::string();
+            /*
+                What the new policy gives of the documents beyond the one in force (policy_widenings(), 0.10.0): the
+                whole policy the window stages over the one the service holds (merged_policy()), or the fields of the
+                page.
+            */
+            static const std::map<std::string, const char*> words = {{"families", "short_more_families"},
+                {"extensions", "short_more_extensions"}, {"size", "short_more_size"},
+                {"documents", "short_more_documents"}, {"fictive", "short_more_fictive"},
+                {"cities", "short_more_cities"}, {"dates", "short_more_dates"},
+                {"protection", "short_more_protection"}, {"generation", "short_more_generation"},
+                {"teachers", "short_more_teachers"}, {"licenses", "short_more_licenses"},
+                {"quota", "short_more_quota"}};
             std::string listed;
-            for (const std::string& m : more)
-                listed += (listed.empty() ? "" : ", ") + m;
-            return say("short_policy", l, {{"{w}", listed}});
+            for (const std::string& w : policy_widenings(status["policy"], q.contains("policy") ? q["policy"] :
+                    q["fields"]))
+            {
+                const auto found = words.find(w);
+                if (found != words.end())
+                    listed += (listed.empty() ? "" : ", ") + text(found->second, l);
+            }
+            return listed.empty() ? std::string() : say("short_policy", l, {{"{w}", listed}});
         }
+        // A computer that takes part on its own in the sessions of its master again (0.10.0).
+        if (action == "save_computer" && q["type"].as_string() == "student_computer" &&
+                q["available"].as_bool(false) && !status["roles"]["role"]["computer"]["available"].as_bool(true))
+            return text("short_available", l);
         return std::string();
+    }
+
+    std::string confirmation_sentence(const std::string& action, const json& requests, const json& status, language l)
+    {
+        const std::string sensitive = sensitive_sentence(action, requests, status, l);
+        if (!sensitive.empty())
+            return sensitive;
+        // The changes of an administrator that move no data off this computer, said by what they do to the
+        // infrastructure: a statement of the page followed by the question, or a question of their own.
+        static const std::map<std::string, const char*> said = {{"dissolve", "confirm_dissolve"},
+            {"purge", "confirm_purge"}, {"destroy_schema", "confirm_destroy_schema"}, {"exclude", "confirm_exclude"},
+            {"remove_grant", "confirm_remove_grant"}, {"forget_former", "confirm_forget_former"},
+            {"accept", "short_accept"}, {"assign", "short_assign"}, {"readmit", "short_readmit"},
+            {"assign_teacher", "short_assign_teacher"}, {"create", "short_create"},
+            {"new_version", "short_new_version"}, {"apply_update", "short_apply_update"}, {"save", "short_grant"}};
+        const auto found = said.find(action);
+        if (found == said.end())
+            return std::string();
+        std::string key = found->second;
+        // Several computers excluded at once are said with their count (0.10.0).
+        if (action == "exclude" && requests.size() > 1)
+            return say("short_confirm", l, {{"{w}", say("confirm_exclude_many", l,
+                {{"{n}", std::to_string(requests.size())}})}});
+        return key.compare(0, 8, "confirm_") == 0 ? say("short_confirm", l, {{"{w}", text(key, l)}}) : text(key, l);
     }
 
     action_requests requests_of(const std::string& action, const form& f, const json& status)
@@ -658,33 +683,48 @@ namespace window_model
         }
         if (action == "assign" || action == "exclude" || action == "readmit")
         {
-            // The computer chosen in the list, when the action applies to where it stands: a schema chosen takes any
-            // computer of the pool that is not excluded, moved there at once.
-            const pool_entry& c = f.chosen;
-            const bool chosen = !c.state.empty();
-            const bool waiting = c.state == "waiting" || c.state == "returning";
-            const bool assignable = !c.identity.empty() && c.state != "excluded";
-            const bool fits = chosen && (action == "assign" ? (f.schema.empty() ? waiting : assignable) :
-                action == "readmit" ? c.state == "excluded" : (c.state != "excluded" && c.state != "leaving"));
-            if (!fits)
+            /*
+                The computers chosen in the list, each where the action applies to where it stands, the others left
+                as they are (0.10.0): a schema chosen takes any computer of the pool that is not excluded, moved
+                there at once. None that fits refuses the action.
+            */
+            std::vector<pool_entry> chosen = f.chosen_all;
+            if (chosen.empty() && !f.chosen.state.empty())
+                chosen.push_back(f.chosen);
+            action_requests r;
+            std::set<std::string> taken;
+            for (const pool_entry& c : chosen)
+            {
+                const bool waiting = c.state == "waiting" || c.state == "returning";
+                const bool assignable = !c.identity.empty() && c.state != "excluded";
+                const bool fits = !c.state.empty() && (action == "assign" ? (f.schema.empty() ? waiting :
+                    assignable) : action == "readmit" ? c.state == "excluded" :
+                    (c.state != "excluded" && c.state != "leaving"));
+                // A computer listed twice, or beyond the 64 one confirmation takes, is asked once.
+                if (!fits || !taken.insert(c.identity + "|" + c.key).second || r.requests.size() == 64)
+                    continue;
+                json one_request = json::object();
+                if (action == "readmit")
+                {
+                    one_request["type"] = "master_readmit";
+                    one_request["identity"] = c.identity;
+                }
+                else if (action == "assign" && !f.schema.empty())
+                {
+                    one_request["type"] = "master_assign";
+                    one_request["identity"] = c.identity;
+                    one_request["session"] = f.schema;
+                }
+                else
+                {
+                    one_request["type"] = action == "assign" ? "master_accept" : "master_exclude";
+                    one_request["key"] = c.key;
+                }
+                r.requests.push_back(one_request);
+            }
+            if (r.requests.size() == 0)
                 return refused("pick_student");
-            if (action == "readmit")
-            {
-                q["type"] = "master_readmit";
-                q["identity"] = c.identity;
-            }
-            else if (action == "assign" && !f.schema.empty())
-            {
-                q["type"] = "master_assign";
-                q["identity"] = c.identity;
-                q["session"] = f.schema;
-            }
-            else
-            {
-                q["type"] = action == "assign" ? "master_accept" : "master_exclude";
-                q["key"] = c.key;
-            }
-            return one(q);
+            return r;
         }
         if (action == "assign_teacher")
         {
@@ -860,7 +900,7 @@ namespace window_model
             {"inventory", "inventory"}, {"lead", "master_become"}, {"relinquish", "master_relinquish"},
             {"selftest", "selftest"},
             {"purge_datasets", "student_datasets_purge"}, {"forget_former", "former_folders_clear"},
-            {"check_updates", "update_check"}};
+            {"check_updates", "update_check"}, {"purge_journal", "journal_purge"}};
         const auto at = plain.find(action);
         if (at == plain.end())
             return action_requests();

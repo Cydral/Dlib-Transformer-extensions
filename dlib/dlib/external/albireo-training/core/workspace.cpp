@@ -371,7 +371,10 @@ namespace training
             the rename and the completion leaves a final name that remove_file() and purge() know as written here.
         */
         const std::string digest = sha256_hex(data);
-        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()), digest);
+        // The budget checked again with the entry, under one lock of the journal (0.10.0).
+        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()), digest, budget_);
+        if (id < 0)
+            throw workspace_error("the budget of the workspace cannot hold " + path);
         const std::wstring root_final = root_final_of(root_handle_);
         std::vector<std::unique_ptr<handle>> held;
         std::wstring dir;
@@ -864,7 +867,10 @@ namespace training
             the link and the completion leaves a final name that remove_file() and purge() know as written here.
         */
         const std::string digest = sha256_hex(data);
-        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()), digest);
+        // The budget checked again with the entry, under one lock of the journal (0.10.0).
+        const long long id = j_.enter_file(session, path, temp, static_cast<long long>(data.size()), digest, budget_);
+        if (id < 0)
+            throw workspace_error("the budget of the workspace cannot hold " + path);
         fd_holder dir(walk(static_cast<int>(root_handle_), parts, true));
         if (dir.fd < 0)
         {

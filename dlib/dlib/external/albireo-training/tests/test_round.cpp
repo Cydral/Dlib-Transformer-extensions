@@ -1681,6 +1681,15 @@ namespace
     public:
         explicit spent_day_relay(relay& inner) : inner_(inner) {}
         bool blocked = false;
+        // A relay that says its box of each member holds more than it gave, as a relay that cut its answer does.
+        bool cut = false;
+        relay_poll_answer poll(const std::string& session, const relay_poll_request& q) override
+        {
+            relay_poll_answer a = relay::poll(session, q);
+            if (cut && !a.messages.empty() && !a.messages[0].empty())
+                a.more[0] = true;
+            return a;
+        }
         long long deposit(const std::string& session, const std::string& box, const std::string& blob) override
         {
             return inner_.deposit(session, box, blob);
@@ -1825,11 +1834,34 @@ namespace
         long long before = 0;
         for (auto& w : workers)
             before += w->trainings;
-        // The days of the students are spent for three extensions of the round, a fourth student subscribing.
+        // The days of the students are spent for three extensions of the round, a fourth student subscribing; the
+        // relay says the box of each member holds more than it gave (0.10.0).
         day.blocked = true;
+        day.cut = true;
         subscribe(3);
+        int fourth_steps = 0, fourth_moved = 0;
         for (const long long until = now + 3 * settings.round_seconds + 120; now < until; now += 60)
-            step_all();
+        {
+            bool moved = master.step(now);
+            for (size_t k = 0; k < students.size(); ++k)
+            {
+                try
+                {
+                    const bool stepped = students[k]->step(now);
+                    moved = stepped || moved;
+                    if (k == 3)
+                    {
+                        ++fourth_steps;
+                        fourth_moved += stepped ? 1 : 0;
+                    }
+                }
+                catch (const unavailable&)
+                {
+                    threw = true;
+                }
+            }
+        }
+        day.cut = false;
         long long during = 0;
         for (auto& w : workers)
             during += w->trainings;
@@ -1859,6 +1891,9 @@ namespace
             "students whose day is spent leave the rounds to the others before training them (" +
             std::to_string(during - before) + " trainings while " + std::to_string(waiting.extensions) +
             " extensions), a fourth waits for its state in its box, and no step stops on what their day refuses");
+        check(fourth_steps >= 20 && fourth_moved <= 2, "a member whose box the relay cut asks no step at once while "
+            "its day holds the message it waits for (" + std::to_string(fourth_moved) + " of " +
+            std::to_string(fourth_steps) + " steps moved)");
         // The next day.
         day.blocked = false;
         for (int iteration = 0; iteration < 200000 && !master.finished(); ++iteration)
@@ -2434,6 +2469,184 @@ namespace
         }
         check(reasons, "each query is refused with its reason");
     }
+
+    // A relay that counts the deposits of each box, those of the students as "s.".
+    class counting_relay : public memory_relay
+    {
+    public:
+        long long deposit(const std::string& session, const std::string& box, const std::string& blob) override
+        {
+            ++deposits[box.compare(0, 2, "s.") == 0 ? std::string("s.") : box];
+            return memory_relay::deposit(session, box, blob);
+        }
+        std::map<std::string, size_t> deposits;
+    };
+
+    // The refusal of a relay that knows the key of a request no more.
+    class forgotten_key : public relay_unavailable
+    {
+    public:
+        forgotten_key() : relay_unavailable("this installation has no right on this box") {}
+        bool transient() const override { return false; }
+        bool answered() const override { return true; }
+        bool forgotten() const override { return true; }
+    };
+
+    // A relay that forgets the keys of the requests once forget is set.
+    class forgetting_relay : public memory_relay
+    {
+    public:
+        std::vector<std::pair<long long, std::string>> collect(const std::string& session, const std::string& box,
+            long long after) override
+        {
+            if (forget && box.compare(0, 2, "s.") == 0)
+                throw forgotten_key();
+            return memory_relay::collect(session, box, after);
+        }
+        bool forget = false;
+    };
+
+    /*
+        The flows of 0.10.0. A paused session tells its members once to read their boxes at the slowest pace of a
+        round, and renews their lease once a day; a member reports once a day while it sends its master nothing,
+        and not while its updates reach it; a round brings its own pace back. A request its master leaves
+        unanswered reads its box once a quarter of a round after a day, and one the relay forgot ends, nothing sent.
+    */
+    void flows_of_a_session()
+    {
+        counting_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = 20;
+        settings.min_students = 2;
+        settings.round_seconds = 600;
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 99);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        subscription_rules rules;
+        rules.automatic = true;
+        master.set_subscription_rules(rules);
+        student_privacy privacy;
+        privacy.local_data = false;
+        cygnus_student first_model(texts[0], 21), second_model(texts[1], 22);
+        student_engine first(relay, session, master.sign_public(), master.agree_public(), first_model, settings,
+            privacy, 31);
+        student_engine second(relay, session, master.sign_public(), master.agree_public(), second_model, settings,
+            privacy, 32);
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        long long now = 1000;
+        const auto run_for = [&](long long seconds) {
+            const long long until = now + seconds;
+            for (int k = 0; k < 200000 && now < until; ++k)
+            {
+                bool moved = master.step(now);
+                moved = first.step(now) || moved;
+                moved = second.step(now) || moved;
+                if (!moved)
+                    now += 60;
+            }
+        };
+        master.pause();
+        first.subscribe(offer);
+        second.subscribe(offer);
+        run_for(2 * 3600);
+        const long long slowest = std::max<long long>(10, std::min<long long>(3600, settings.round_seconds / 4));
+        check(first.accepted() && second.accepted() && relay.deposits["all"] == 1 &&
+              first.poll_after(now) == slowest && second.poll_after(now) == slowest,
+            "a paused session tells its members once to read their boxes at the slowest pace of a round (" +
+            std::to_string(relay.deposits["all"]) + " messages to all, a pace of " +
+            std::to_string(first.poll_after(now)) + " s)");
+        run_for(26 * 3600);
+        check(first.reports_sent() == 1 && second.reports_sent() == 1 && relay.deposits["all"] == 2,
+            "a member that sends its master nothing for a day reports once, and a paused master renews the lease of "
+            "its members once a day (" + std::to_string(first.reports_sent()) + " reports, " +
+            std::to_string(relay.deposits["all"]) + " messages to all)");
+        // One round, then the pause again once it is announced.
+        master.resume();
+        for (int k = 0; k < 10000 && master.history().empty(); ++k)
+        {
+            bool moved = master.step(now);
+            moved = first.step(now) || moved;
+            moved = second.step(now) || moved;
+            if (!moved)
+                now += 10;
+        }
+        const long long round_pace = first.poll_after(now);
+        master.pause();
+        for (int k = 0; k < 10000 && (master.awaiting() || master.history().back().updates < 2); ++k)
+        {
+            bool moved = master.step(now);
+            moved = first.step(now) || moved;
+            moved = second.step(now) || moved;
+            if (!moved)
+                now += 10;
+        }
+        check(master.history().size() == 1 && master.history()[0].updates == 2 && round_pace > 0 &&
+              round_pace < slowest, "a round brings its own pace back (" + std::to_string(round_pace) + " s)");
+        run_for(23 * 3600);
+        check(first.reports_sent() == 1 && second.reports_sent() == 1,
+            "a member whose update reached its master within the day sends no report");
+        run_for(2 * 3600);
+        check(first.reports_sent() == 2 && second.reports_sent() == 2,
+            "it reports again a day after its last update");
+
+        // The storage of the computer (0.10.0): a worse state at once, a better one ten minutes later at the soonest.
+        const auto storage_of = [&](const std::string& key) {
+            for (const master_engine::member_state& m : master.pool())
+                if (m.key_id == key)
+                    return m.storage;
+            return std::string("?");
+        };
+        first.set_storage("full");
+        run_for(120);
+        const bool full_told = first.reports_sent() == 3 && storage_of(first.key_id()) == "full";
+        first.set_storage("low");
+        run_for(120);
+        const bool low_waits = first.reports_sent() == 3 && storage_of(first.key_id()) == "full";
+        run_for(600);
+        check(full_told && low_waits && first.reports_sent() == 4 && storage_of(first.key_id()) == "low" &&
+              storage_of(second.key_id()) == "ok" && second.reports_sent() == 2,
+            "a member whose storage gets worse tells its master at once, a better state ten minutes later at the "
+            "soonest, and the pool of the master shows it");
+        // A student restored with the storage it told reports nothing of it (D10).
+        memory_checkpoint_store first_store;
+        first.checkpoint(first_store);
+        const std::unique_ptr<student_engine> again = student_engine::restore(relay, first_model, first_store);
+        again->set_storage("low");
+        for (const long long until = now + 900; now < until; now += 60)
+        {
+            master.step(now);
+            again->step(now);
+            second.step(now);
+        }
+        check(again->reports_sent() == 0 && storage_of(first.key_id()) == "low",
+            "a student restored with the storage it told sends no report of it");
+
+        // A request its master leaves unanswered, then one the relay forgets.
+        forgetting_relay quiet;
+        const std::string other = new_identifier();
+        cygnus_student third_model(texts[2], 23);
+        student_engine waiting(quiet, other, master.sign_public(), master.agree_public(), third_model, settings,
+            privacy, 33);
+        waiting.subscribe(offer);
+        waiting.step(5000);
+        const long long early = waiting.poll_after(5000 + 3600);
+        waiting.step(5000 + 86401);
+        check(early == 0 && waiting.poll_after(5000 + 86401) == slowest,
+            "a request its master leaves unanswered reads its box once a quarter of a round after a day");
+        quiet.forget = true;
+        waiting.step(5000 + 86500);
+        check(waiting.stopped() && waiting.end_reason() == "lease_expired" && waiting.queued() == 0,
+            "a request the relay forgot ends here, nothing sent");
+    }
 }
 
 int main()
@@ -2535,6 +2748,7 @@ int main()
         federated_against_alone();
         session_tokenizer();
         flaky_network();
+        flows_of_a_session();
     }
     catch (const std::exception& e)
     {

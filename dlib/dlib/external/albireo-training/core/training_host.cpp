@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -250,13 +251,72 @@ namespace training
 
     std::string registering_relay::ensure_registered()
     {
-        std::lock_guard<std::mutex> lock(m_);
-        if (!registered_)
+        unsigned long long seen = 0;
         {
-            installation_ = inner_->register_installation();
-            registered_ = true;
+            std::lock_guard<std::mutex> lock(m_);
+            if (registered_ && !registering_)
+                return installation_;
+            seen = ended_;
         }
+        register_since(seen);
+        std::lock_guard<std::mutex> lock(m_);
         return installation_;
+    }
+
+    unsigned long long registering_relay::registrations() const
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return ended_;
+    }
+
+    void registering_relay::register_since(unsigned long long seen)
+    {
+        std::unique_lock<std::mutex> lock(m_);
+        while (true)
+        {
+            // A registration that ended since the request left answers its refusal, its failure as well.
+            if (ended_ > seen)
+            {
+                if (failure_)
+                    std::rethrow_exception(failure_);
+                return;
+            }
+            if (!registering_)
+                break;
+            registered_cv_.wait_for(lock, std::chrono::milliseconds(200));
+            if (thread_stopped() || inner_->cancelled())
+                throw relay_failure(0, "network", "the registration of the installation was not waited for");
+        }
+        registering_ = true;
+        lock.unlock();
+        std::string id;
+        std::exception_ptr failed;
+        try
+        {
+            id = inner_->register_installation();
+        }
+        catch (...)
+        {
+            failed = std::current_exception();
+        }
+        lock.lock();
+        registering_ = false;
+        // A registration that the stop of the scope of this thread ended tells the others nothing: one of them,
+        // whose scope runs, registers itself (0.10.0).
+        if (!(failed && thread_stopped()))
+        {
+            ++ended_;
+            failure_ = failed;
+            if (!failed)
+            {
+                installation_ = id;
+                registered_ = true;
+            }
+        }
+        lock.unlock();
+        registered_cv_.notify_all();
+        if (failed)
+            std::rethrow_exception(failed);
     }
 
     long long registering_relay::deposit(const std::string& session, const std::string& box, const std::string& blob)
@@ -311,6 +371,16 @@ namespace training
         const std::vector<std::pair<std::string, std::string>>& records)
     {
         with_registration([&] { inner_->deposit_many(session, records); });
+    }
+
+    relay_poll_answer registering_relay::poll(const std::string& session, const relay_poll_request& q)
+    {
+        return with_registration([&] { return inner_->poll(session, q); });
+    }
+
+    void registering_relay::leave_many(const std::string& session, const std::vector<std::string>& key_ids)
+    {
+        with_registration([&] { inner_->leave_many(session, key_ids); });
     }
 
     void registering_relay::drop_objects(const std::string& session, const std::vector<std::string>& object_ids)
@@ -400,6 +470,22 @@ namespace training
             bytes += static_cast<long long>(b.second.size());
         count(bytes);
         return got;
+    }
+
+    relay_poll_answer metered_relay::poll(const std::string& session, const relay_poll_request& q)
+    {
+        relay_poll_answer got = inner_.poll(session, q);
+        long long bytes = 0;
+        for (const auto& box : got.messages)
+            for (const auto& b : box)
+                bytes += static_cast<long long>(b.second.size());
+        count(bytes);
+        return got;
+    }
+
+    void metered_relay::leave_many(const std::string& session, const std::vector<std::string>& key_ids)
+    {
+        inner_.leave_many(session, key_ids);
     }
 
     // The chunks of an object admitted whole pass, counted: refusing one in the middle would lose the others.
@@ -591,6 +677,17 @@ namespace training
         if (!dir_exists(folder_) && !make_dirs(folder_))
             throw std::runtime_error("training_host: the folder of the state cannot be created");
         load_record();
+        // The last events of the former runs, which the window shows again (0.10.0); a journal that cannot be read
+        // leaves the list empty.
+        try
+        {
+            const std::vector<journal_event> last = services_.j->events(0, 50, std::string(), std::string());
+            for (auto it = last.rbegin(); it != last.rend(); ++it)
+                events_.push_back(iso_time(it->at) + " " + it->text);
+        }
+        catch (const std::exception&)
+        {
+        }
     }
 
     training_host::~training_host()
@@ -600,13 +697,72 @@ namespace training
 
     void training_host::event(const std::string& what)
     {
-        // The same event in a row is told once: a relay that keeps failing does not fill the list.
-        if (!events_.empty() && events_.back().size() > what.size() &&
-                events_.back().compare(events_.back().size() - what.size(), what.size(), what) == 0)
+        // The same event in a row of this host is told once: a relay that keeps failing does not fill the list. The
+        // events of a former run, which the list shows again, are no event of this one (0.10.0).
+        if (what == last_told_)
             return;
-        events_.push_back(iso_time(services_.clock()) + " " + what);
+        last_told_ = what;
+        const long long at = services_.clock();
+        events_.push_back(iso_time(at) + " " + what);
         if (events_.size() > 50)
             events_.erase(events_.begin());
+        ++events_told_;
+        // A journal that refuses its writings keeps the last thousand events waiting, no more; a host whose stop
+        // wrote its last events keeps the others for its window alone, the journal perhaps gone.
+        if (events_closed_)
+            return;
+        unsaved_events_.emplace_back(at, what);
+        if (unsaved_events_.size() > 1000)
+            unsaved_events_.erase(unsaved_events_.begin());
+    }
+
+    void training_host::flush_events()
+    {
+        std::lock_guard<std::mutex> writing(events_flush_m_);
+        std::vector<std::pair<long long, std::string>> batch;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            batch.swap(unsaved_events_);
+        }
+        if (batch.empty())
+            return;
+        try
+        {
+            services_.j->add_events(batch, events_kept);
+        }
+        catch (const std::exception&)
+        {
+            // Written at the next call, before the events told meanwhile.
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            batch.insert(batch.end(), unsaved_events_.begin(), unsaved_events_.end());
+            unsaved_events_.swap(batch);
+            if (unsaved_events_.size() > 1000)
+                unsaved_events_.erase(unsaved_events_.begin(),
+                    unsaved_events_.begin() + static_cast<std::ptrdiff_t>(unsaved_events_.size() - 1000));
+        }
+    }
+
+    void training_host::clear_events(const std::string& who)
+    {
+        std::lock_guard<std::mutex> writing(events_flush_m_);
+        /*
+            The journal first, and the list it emptied written at once with the event that tells who emptied it: a
+            journal that refuses keeps the events as they were, those waiting included (0.10.0). Under m_ throughout,
+            so that an event told meanwhile comes after the purge, in the journal and in the list; the lock of the
+            journal takes no other.
+        */
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const long long at = services_.clock();
+        const std::string said = "the list of events was emptied by " + who;
+        services_.j->transaction([&] {
+            services_.j->clear_events();
+            services_.j->add_events({{at, said}}, events_kept);
+        });
+        events_.clear();
+        unsaved_events_.clear();
+        events_.push_back(iso_time(at) + " " + said);
+        last_told_ = said;
+        ++events_told_;
     }
 
     void training_host::check_running() const
@@ -646,6 +802,9 @@ namespace training
         slot->id = to_hex(sha256("installation|" + to_hex(sha256(token)))).substr(0, 32);
         slot->relay.reset(new registering_relay(services_.connect(token)));
         wipe_secret(token);
+        // A host that stopped asks the relay nothing more (0.10.0).
+        if (stopped_)
+            slot->relay->http().cancel();
         return *slot;
     }
 
@@ -743,6 +902,9 @@ namespace training
         const std::string fingerprint = identity["fingerprint"].as_string();
         record_["retired_identity"] = identity;
         record_.erase("identity");
+        // A lead taken again joins its sessions on request first, as a new one does (0.10.0).
+        if (static_cast<const json&>(record_)["computer"].is_object())
+            record_["computer"].erase("self_student");
         try
         {
             save_record();
@@ -838,7 +1000,7 @@ namespace training
         save_record();
     }
 
-    void training_host::set_computer(const std::string& name, bool available)
+    bool training_host::set_computer(const std::string& name, bool available, bool may_widen)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         check_running();
@@ -846,6 +1008,8 @@ namespace training
         if (label != name)
             throw std::runtime_error("a name holds 64 bytes at most, without control characters");
         ensure_computer();
+        if (available && !may_widen && !static_cast<const json&>(record_)["computer"]["available"].as_bool(true))
+            return false;
         record_["computer"]["name"] = label;
         record_["computer"]["available"] = available;
         // A computer kept out follows no move of its master either.
@@ -859,6 +1023,7 @@ namespace training
         next_look_at_ = 0;
         event(std::string("this computer is named \"") + label + "\" and " +
             (available ? "takes part on its own in the sessions of its master" : "waits to be asked to join"));
+        return true;
     }
 
     void training_host::note_end(const std::string& session, const std::string& reason, bool left)
@@ -896,7 +1061,13 @@ namespace training
     {
         const std::string path = join_path(folder_, "host.record");
         std::string sealed;
+        /*
+            The registry of the datasets is always in the record (0.10.0): the members of an object are held in a
+            vector, so that a key added at the top of the record later would move the subscription that a caller
+            holds a reference to (assign_dataset() from start() or restart_student()).
+        */
         record_ = json::object();
+        record_["datasets"] = json::object();
         if (!file_exists(path))
             return;
         /*
@@ -912,6 +1083,8 @@ namespace training
         if (!j.is_object())
             throw schema_error("the record of the roles is out of its form");
         record_ = j;
+        if (!static_cast<const json&>(record_)["datasets"].is_object())
+            record_["datasets"] = json::object();
         /*
             The single session of a master of a former version becomes the default schema of its pool, under the
             names of its checkpoint and of its orders, which stay; a session ending and purged as before.
@@ -983,6 +1156,19 @@ namespace training
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         stopped_ = false;
+        // The installations a stop cancelled ask nothing more: a start that follows takes new ones (0.10.0).
+        for (std::unique_ptr<installation>* r : {&master_role_, &student_role_})
+            if (*r && (*r)->relay->http().cancelled())
+            {
+                if (r == &student_role_ && student_meter_)
+                    cancelled_meters_.push_back(std::move(student_meter_));
+                // The engines of the sessions not created yet hold the installation retired: their checkpoints give
+                // them back on the new one (publish_master()).
+                if (r == &master_role_)
+                    for (auto& entry : slots_)
+                        entry.second->pending.reset();
+                cancelled_roles_.push_back(std::move(*r));
+            }
         // A removal of everything that a stop or a power loss cut (uninstall()) goes to its end: no role starts over
         // what it removed.
         const json& marked = record_;
@@ -1060,6 +1246,43 @@ namespace training
         {
             try
             {
+                /*
+                    A change of the policy that a stop came before (0.10.0): nothing runs yet, so the subscription
+                    starts at once under that policy, its corpus read anew from a dataset of it when its documents
+                    changed, as restart_student() does.
+                */
+                json& s = record_["student"];
+                const json& held = s;
+                /*
+                    A policy the service saved that the record does not hold yet, a stop or a power loss between the
+                    settings and this record (0.10.0): the subscription takes it now, as apply_policy() does.
+                */
+                if (held.contains("policy") && !held.contains("leaving") &&
+                        local_policy::from_json(held["policy"]).to_json().dump() != services_.policy.to_json().dump())
+                    fit_subscription(services_.policy);
+                if (held.contains("policy_restart") && !held.contains("leaving"))
+                {
+                    const json before = record_;
+                    const bool reread = held["policy_restart"].as_string() == "corpus";
+                    s.erase("policy_restart");
+                    try
+                    {
+                        if (reread)
+                        {
+                            release_dataset(s);
+                            for (const char* name : {"area", "taken_back", "corpus_documents", "corpus_at",
+                                    "documents_base"})
+                                s.erase(name);
+                            assign_dataset(s, local_policy::from_json(s["policy"]));
+                        }
+                        save_record();
+                    }
+                    catch (const std::exception&)
+                    {
+                        record_ = before;
+                        throw;
+                    }
+                }
                 start_student(true);
             }
             catch (const std::exception& e)
@@ -1082,6 +1305,14 @@ namespace training
             std::lock_guard<std::recursive_mutex> lock(m_);
             first = !stopped_;
             stopped_ = true;
+            /*
+                The requests of both installations end first, whatever their thread (0.10.0): those of the runners,
+                which take them again from their checkpoints at the next start, and those of the ticks and of the
+                window. The host never asks the relay again; the other requests of the process go on.
+            */
+            for (installation* i : {master_role_.get(), student_role_.get()})
+                if (i && i->relay)
+                    i->relay->http().cancel();
             for (auto& entry : slots_)
                 if (entry.second->runner)
                     masters_stopping.push_back(std::move(entry.second->runner));
@@ -1097,6 +1328,9 @@ namespace training
         generation.reset();
         if (corpus)
             corpus->cancel();
+        // The runners are told to stop together, then waited for one by one (0.10.0).
+        for (std::unique_ptr<master_runner>& master : masters_stopping)
+            master->request_stop();
         for (std::unique_ptr<master_runner>& master : masters_stopping)
             master->stop();
         if (student)
@@ -1128,6 +1362,15 @@ namespace training
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        // The events of the first stop reach the journal, and no later event does: the destructor of a host that
+        // outlives its journal writes nothing (0.10.0).
+        if (first)
+        {
+            flush_events();
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            events_closed_ = true;
+            unsaved_events_.clear();
         }
     }
 
@@ -1394,38 +1637,46 @@ namespace training
         {
             if (!(f.status() == 409 && f.code() == "id"))
             {
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_);
+                    slot(session).publishing = false;
+                    if (stopped_ || !masters().contains(session))
+                        throw std::runtime_error("the roles are stopping: try again in a moment");
+                    /*
+                        The relay refuses a grant, or an infrastructure its line masters does not name, before it writes
+                        anything: a session whose first request is so refused goes whole, and the administrator creates
+                        it again once the grant or the settings of the relay serve, with no purge (0.9.0). A later
+                        request may follow one that the relay took, its answer lost: that session waits for its purge,
+                        which closes it on the relay. Its files go outside the lock, the slot marked meanwhile
+                        (withdraw_master(), 0.10.0).
+                    */
+                    const bool withdrawn = !sent_before && f.status() == 403 &&
+                        (f.code() == "grant" || f.code() == "infrastructure");
+                    if (withdrawn)
+                        slot(session).publishing = true;
+                    else if (!f.transient() && !f.full())
+                    {
+                        // Another refusal stays: the administrator purges the session, then creates another; a version
+                        // refused gives its schema back to the version it was to replace.
+                        masters()[session]["create_error"] = std::string(f.what());
+                        release_former(session);
+                        save_record();
+                        event(std::string("master: the relay refused the session (") + f.what() + "); purge it");
+                        throw std::runtime_error(std::string("the relay refused the session (") + f.what() +
+                            "): purge it, then create another");
+                    }
+                    else
+                    {
+                        slot(session).publish_retry_at = services_.clock() + 60;
+                        event(std::string("master: the relay did not create the session yet (") + f.what() + ")");
+                        throw std::runtime_error(std::string("the relay did not answer (") + f.what() +
+                            "): the session is created as soon as it does");
+                    }
+                }
+                withdraw_master(session);
                 std::lock_guard<std::recursive_mutex> lock(m_);
-                slot(session).publishing = false;
-                if (stopped_ || !masters().contains(session))
-                    throw std::runtime_error("the roles are stopping: try again in a moment");
-                /*
-                    The relay refuses a grant, or an infrastructure its line masters does not name, before it writes
-                    anything: a session whose first request is so refused goes whole, and the administrator creates
-                    it again once the grant or the settings of the relay serve, with no purge (0.9.0). A later request
-                    may follow one that the relay took, its answer lost: that session waits for its purge, which
-                    closes it on the relay.
-                */
-                if (!sent_before && f.status() == 403 && (f.code() == "grant" || f.code() == "infrastructure"))
-                {
-                    withdraw_master(session);
-                    event(std::string("master: the relay refused the session (") + f.what() + "); it is withdrawn");
-                    throw std::runtime_error(std::string("the relay refused the session (") + f.what() + ")");
-                }
-                if (!f.transient() && !f.full())
-                {
-                    // Another refusal stays: the administrator purges the session, then creates another; a version
-                    // refused gives its schema back to the version it was to replace.
-                    masters()[session]["create_error"] = std::string(f.what());
-                    release_former(session);
-                    save_record();
-                    event(std::string("master: the relay refused the session (") + f.what() + "); purge it");
-                    throw std::runtime_error(std::string("the relay refused the session (") + f.what() +
-                        "): purge it, then create another");
-                }
-                slot(session).publish_retry_at = services_.clock() + 60;
-                event(std::string("master: the relay did not create the session yet (") + f.what() + ")");
-                throw std::runtime_error(std::string("the relay did not answer (") + f.what() +
-                    "): the session is created as soon as it does");
+                event(std::string("master: the relay refused the session (") + f.what() + "); it is withdrawn");
+                throw std::runtime_error(std::string("the relay refused the session (") + f.what() + ")");
             }
         }
         catch (const std::exception& e)
@@ -1466,21 +1717,35 @@ namespace training
     void training_host::withdraw_master(const std::string& session)
     {
         /*
-            The caller holds m_. The files go before the record: a stop between them leaves a session whose
-            checkpoint is gone and that publish_master() drops at the next start, never files that no record names.
+            The caller holds no lock and marked the slot publishing, so that no tick, purge, version or restore takes
+            it meanwhile (0.10.0). The files go before the record, outside the lock as purge_master() purges, the
+            corpora of Pseudalis with them: a stop between them leaves a session whose checkpoint is gone and that
+            publish_master() drops at the next start, never files that no record names.
         */
-        const std::string area = master_area(session);
-        const json& record = record_;
-        const std::string orders = record["masters"][session]["orders"].str("master-" + session + ".orders");
-        master_slot& s = slot(session);
-        s.pending.reset();
+        std::string area, orders;
+        std::unique_ptr<workspace_checkpoint_store> store;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            master_slot& s = slot(session);
+            try
+            {
+                area = master_area(session);
+                const json& record = record_;
+                orders = record["masters"][session]["orders"].str("master-" + session + ".orders");
+                s.pending.reset();
+                store = s.store ? std::move(s.store) : store_for("master", session);
+            }
+            catch (...)
+            {
+                s.publishing = false;
+                throw;
+            }
+        }
         bool left = false;
+        std::string kept;
         try
         {
-            if (s.store)
-                s.store->erase();
-            else
-                store_for("master", session)->erase();
+            store->erase();
             remove_file(join_path(folder_, orders));
             if (services_.purge)
                 services_.purge(area);
@@ -1489,9 +1754,12 @@ namespace training
         catch (const std::exception& e)
         {
             left = true;
-            event(std::string("master: files of session ") + session + " stay to purge (" + e.what() + ")");
+            kept = e.what();
         }
-        s.store.reset();
+        store.reset();
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (left && !kept.empty())
+            event(std::string("master: files of session ") + session + " stay to purge (" + kept + ")");
         release_former(session);
         masters().erase(session);
         slots_.erase(session);
@@ -2506,6 +2774,8 @@ namespace training
             master_slot& s = slot(session);
             s.store = std::move(store);
             s.pending = std::move(engine);
+            // The creation this request sends below is not taken meanwhile by the thread of the ticks (0.10.0).
+            s.publish_retry_at = services_.clock() + 60;
             event("master: session " + session + " prepared for the schema \"" + m["schema"].as_string() +
                 "\", version " + std::to_string(m["version"].as_int(1)) + " (" + (low_rank ? "adapters of " +
                 req.base_model : req.architecture) + ", " + std::to_string(req.rounds) + " rounds)");
@@ -2843,9 +3113,8 @@ namespace training
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
             // A computer its administrator keeps out takes no part on its own, a move of its master included.
-            if (stopped_ || finishing_ || record_.contains("student") || is_master() ||
-                    record_["identity"]["fingerprint"].as_string().empty() ||
-                    !record_["computer"]["available"].as_bool(true) || services_.clock() < next_look_at_ ||
+            if (stopped_ || finishing_ || record_.contains("student") || !joins_on_its_own() ||
+                    record_["identity"]["fingerprint"].as_string().empty() || services_.clock() < next_look_at_ ||
                     !services_.worker)
                 return;
             next_look_at_ = services_.clock() + services_.availability_seconds;
@@ -2902,6 +3171,12 @@ namespace training
             next_look_at_ = services_.clock() + (record_.contains("next_session") ? 1 : 3) *
                 services_.availability_seconds;
         last_look_ = found;
+    }
+
+    bool training_host::joins_on_its_own() const
+    {
+        const json& computer = record_["computer"];
+        return computer["available"].as_bool(true) && (!is_master() || computer["self_student"].as_bool(false));
     }
 
     void training_host::dissolve(const std::string& named)
@@ -3110,23 +3385,45 @@ namespace training
                 close_error = e.what();
             }
         }
+        std::unique_ptr<workspace_checkpoint_store> store;
+        std::string orders;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            master_slot& s = slot(session);
+            // A host stopped meanwhile leaves the purge to the host that follows it.
+            if (stopped_)
+            {
+                s.publishing = false;
+                throw std::runtime_error("the roles restarted during the purge: purge the session again");
+            }
+            if (!close_error.empty())
+                event("master: the relay did not close the session (" + close_error + ")");
+            s.pending.reset();
+            store = s.store ? std::move(s.store) : store_for("master", session);
+            orders = join_path(folder_, masters()[session]["orders"].str("master-" + session + ".orders"));
+        }
+        /*
+            The checkpoint, the orders and the files of the session go outside the lock of the host (0.10.0): the
+            window, the ticks and a stop never wait for a purge of the workspace or of a corpus of Pseudalis. The
+            session stays marked (publishing, purging) until then, which neither a tick nor a restore takes up.
+        */
+        try
+        {
+            store->erase();
+            store.reset();
+            remove_file(orders);
+            if (services_.purge)
+                services_.purge(master_area(session));
+        }
+        catch (...)
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            slot(session).publishing = false;
+            throw;
+        }
         std::lock_guard<std::recursive_mutex> lock(m_);
-        slot(session).publishing = false;
-        // A host stopped meanwhile leaves the purge to the host that follows it.
-        if (stopped_)
-            throw std::runtime_error("the roles restarted during the purge: purge the session again");
-        if (!close_error.empty())
-            event("master: the relay did not close the session (" + close_error + ")");
         master_slot& s = slot(session);
-        s.pending.reset();
-        if (s.store)
-            s.store->erase();
-        else
-            store_for("master", session)->erase();
-        s.store.reset();
-        remove_file(join_path(folder_, masters()[session]["orders"].str("master-" + session + ".orders")));
-        if (services_.purge)
-            services_.purge(master_area(session));
+        s.publishing = false;
         /*
             A file the workspace could not remove (held by another program) keeps the session to purge again, six
             times; its area then goes to the leftovers that tick() purges again every hour (0.2.0).
@@ -3145,6 +3442,18 @@ namespace training
             const json& record = record_;
             if (!record["masters"][session]["created"].as_bool(false))
                 release_former(session);
+            /*
+                A session purged here alone that the relay may still hold open is closed there once the relay
+                answers again, every hour for thirty days (close_forgotten(), 0.10.0): its members stop instead
+                of polling it until their lease ends.
+            */
+            else if (force && !closed)
+            {
+                if (!record_["to_close"].is_object())
+                    record_["to_close"] = json::object();
+                if (record_["to_close"].size() < 32)
+                    record_["to_close"][session] = services_.clock() + 30 * 86400;
+            }
         }
         masters().erase(session);
         slots_.erase(session);
@@ -3187,7 +3496,8 @@ namespace training
         const std::string session = s["session"].as_string();
         if (!services_.worker || !services_.generation)
             throw std::runtime_error("the worker of the students is not available here");
-        // The local policy the subscription joined with: frozen for its life, a later one waiting for the next.
+        // The local policy of the subscription: the one it joined with, or the one its administrator set since
+        // (apply_policy(), 0.10.0).
         const local_policy local = s.contains("policy") ? local_policy::from_json(s["policy"]) : services_.policy;
         std::shared_ptr<student_corpus> corpus;
         {
@@ -3283,6 +3593,24 @@ namespace training
         }
         ss.store = store.get();
         ss.corpus_revision = [corpus] { return corpus->revision(); };
+        /*
+            The corpus of the subscription takes at most the budget of the workspace less what its checkpoints need
+            (0.10.0), on the parameters the join counts, those of the adapters of a fine tuning or of the architecture:
+            its inventory never takes the room of a checkpoint.
+        */
+        if (services_.ws)
+        {
+            // An architecture this version does not hold fails further on; its share keeps the layout of the engine.
+            size_t parameters = ss.layout.size();
+            try
+            {
+                parameters = low_rank ? adapter_layout_of(s).size() : parameter_count(ss.architecture);
+            }
+            catch (const std::exception&)
+            {
+            }
+            corpus->set_share(std::max<long long>(1, services_.ws->budget() - checkpoint_reserve(parameters)));
+        }
         const auto feed = services_.feed;
         const std::string architecture = ss.architecture;
         // The container of a session of adapters, which the worker reads for its tokenizer and its weights: still the
@@ -3334,6 +3662,8 @@ namespace training
         // Through the meter of the student role: the bytes of a day stay within what the policy lets it exchange.
         std::unique_ptr<student_runner> runner(new student_runner(student_meter(), *services_.worker,
             *services_.generation, give, ss, services_.clock));
+        // How the storage of this computer stands, which its master reads (set_storage(), 0.10.0).
+        runner->set_storage(storage_);
         const bool resumed = resume && store->exists();
         if (resumed)
         {
@@ -3395,7 +3725,7 @@ namespace training
                             held += std::max(f.planned, f.size);
                     return ws->budget() - ws->used() - std::max(0LL, reserve - held);
                 };
-            // The policy the subscription joined with, which it keeps for its life.
+            // The policy of the subscription, whose change starts the subscription again (apply_policy(), 0.10.0).
             distillation_settings settings = generation_settings(s["description"]["distillation"]);
             // The answers of a session of adapters keep within their bound: its examples take 1024 tokens at most.
             settings.bounded_answers = low_rank;
@@ -3415,17 +3745,23 @@ namespace training
                 }));
         }
         corpus_ = corpus;
+        ++corpus_serial_;
         corpus_at_ = s["corpus_at"].as_int(0);
         // An inventory this subscription took before a restart of the service: the corpus holds what it found.
         if (corpus_at_ > 0)
             corpus->mark_inventoried();
         student_store_ = std::move(store);
+        // Told before the threads start: nothing that can throw follows a thread started (0.10.0).
+        event(std::string("student: session ") + session + (resumed ? " resumed from its checkpoint" : " joined"));
         student_runner_ = std::move(runner);
         student_runner_->start();
         generation_ = std::move(generation);
         if (generation_)
+        {
+            // The documents the inventories of the subscription found, which its count of dialogues follows.
+            generation_->set_documents(s["documents_base"].as_int(0), s["corpus_documents"].as_int(0));
             generation_->start();
-        event(std::string("student: session ") + session + (resumed ? " resumed from its checkpoint" : " joined"));
+        }
     }
 
     namespace
@@ -3502,6 +3838,199 @@ namespace training
                     "administrator joins them again on request only";
         }
         return std::string();
+    }
+
+    std::string training_host::policy_fit(const json& body, const std::string& session, const local_policy& local)
+    {
+        // Why the local policy keeps this computer out of the session of that description, empty when it fits: the
+        // checks of a join that the policy alone decides, which a policy changed during a subscription meets too.
+        effective_policy e;
+        try
+        {
+            e = intersect(local, master_rules::from_json(body["rules"]));
+        }
+        catch (const std::exception& ex)
+        {
+            return ex.what();
+        }
+        const std::string refused = schema_refusal(body, session, local, false);
+        if (!refused.empty())
+            return refused;
+        if (e.generated)
+        {
+            if (!local.teacher_generation)
+                return "this session has its students write their dialogues with the generative models of their "
+                    "Albireo, which the policy of this computer does not allow";
+            // Examples on the documents of this computer as well (D30): its policy lets its teachers read them and
+            // gives them, or it joins not.
+            if (e.generated_documents && !local.teacher_documents)
+                return "this session has the teachers of its students write examples on their documents, which the "
+                    "policy of this computer does not allow";
+            if (e.generated_documents && !e.local_documents)
+                return "this session has its students write examples on their documents, which the policy of this "
+                    "computer does not give";
+        }
+        else if (e.master_data)
+        {
+            if (e.master_data_mb <= 0)
+                return "the policy of this computer takes no data of a master";
+            const long long largest_mb = body["data"]["largest_mb"].as_int(0);
+            if (largest_mb > e.master_data_mb)
+                return "a share of this session holds " + std::to_string(largest_mb) + " MB, beyond the " +
+                    std::to_string(e.master_data_mb) + " MB of data of a master the policy of this computer takes";
+        }
+        else if (!e.local_documents)
+            return "this session brings no data of its master, and the policy of this computer gives it none of its "
+                "documents";
+        // The secure aggregation of a session bounds the noise of its students, which the protection of this computer
+        // may exceed.
+        const session_settings settings = session_settings::from_description(body);
+        if (!e.master_data && settings.secure_aggregation && e.privacy.noise_multiplier > settings.secure_noise_limit)
+            return "the protection of this computer adds a noise beyond the limit that the secure aggregation of this "
+                "session allows its students: lower it, or join another session";
+        return std::string();
+    }
+
+    std::string training_host::apply_policy(const local_policy& policy)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        // A host that stopped writes no record: the next host takes the policy from the service (0.10.0).
+        if (stopped_)
+            return std::string();
+        set_policy(policy);
+        return fit_subscription(policy);
+    }
+
+    std::string training_host::fit_subscription(const local_policy& policy)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const json& kept = record_;
+        if (!kept.contains("student") || kept["student"].contains("ended") || kept["student"].contains("leaving"))
+            return std::string();
+        json& s = record_["student"];
+        const std::string session = s["session"].as_string();
+        const local_policy former = s.contains("policy") ? local_policy::from_json(s["policy"]) : policy;
+        const std::string why = policy_fit(s["description"], session, policy);
+        if (!why.empty())
+        {
+            // The subscription leaves as its administrator would, its master told; its schema is not left for good.
+            s["leaving"] = "policy_changed";
+            save_record();
+            if (student_runner_)
+                student_runner_->leave("policy_changed");
+            event("student: the policy of this computer no longer fits session " + session + " (" + why + "); the "
+                "subscription leaves and purges");
+            return why;
+        }
+        const master_rules rules = master_rules::from_json(s["description"]["rules"]);
+        const effective_policy before = intersect(former, rules), after = intersect(policy, rules);
+        s["policy"] = policy.to_json();
+        /*
+            Documents or a protection that change: the subscription starts again with the new policy at the next
+            tick, its corpus read anew from a dataset of that policy when its documents change (restart_student()).
+            A quota alone holds at once (set_policy()).
+        */
+        const bool documents = before.corpus_fingerprint() != after.corpus_fingerprint();
+        const bool corpus_pending = static_cast<const json&>(s)["policy_restart"].as_string() == "corpus";
+        /*
+            What the teachers of the subscription may be and read, which no fingerprint carries: the generation takes
+            the policy at its start, and starts again for a change of it (0.10.0).
+        */
+        const bool teachers = former.teacher_generation != policy.teacher_generation ||
+            former.teacher_documents != policy.teacher_documents ||
+            former.refused_licenses != policy.refused_licenses;
+        if (documents || teachers || before.fingerprint() != after.fingerprint())
+            s["policy_restart"] = std::string(documents || corpus_pending ? "corpus" : "protection");
+        save_record();
+        if (s.contains("policy_restart"))
+            event(std::string("student: the policy of this computer changed during session ") + session + "; the "
+                "subscription takes it at once" + (documents ? ", its documents read anew" : ""));
+        return std::string();
+    }
+
+    void training_host::restart_student()
+    {
+        std::unique_ptr<student_runner> runner;
+        std::unique_ptr<student_generation> generation;
+        std::shared_ptr<student_corpus> corpus;
+        std::unique_ptr<workspace_checkpoint_store> store;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            const json& kept = record_;
+            if (stopped_ || finishing_ || !kept["student"].contains("policy_restart") ||
+                    kept["student"].contains("ended") || kept["student"].contains("leaving"))
+                return;
+            runner.swap(student_runner_);
+            generation.swap(generation_);
+            corpus.swap(corpus_);
+            store.swap(student_store_);
+            corpus_at_ = 0;
+            // No end of the subscription and no other start while the former runner stops.
+            finishing_ = true;
+        }
+        /*
+            Stopped outside the lock as at the end of a subscription, its checkpoint kept: the runner of the next start
+            takes the session up from it. A failure meanwhile never leaves the host waiting for that end (0.10.0): the
+            subscription starts again whatever happened, a minute later.
+        */
+        std::string failure;
+        try
+        {
+            if (generation)
+                generation->stop();
+            generation.reset();
+            if (corpus)
+                corpus->cancel();
+            if (corpus && services_.end_inventory)
+                services_.end_inventory();
+            if (runner)
+                runner->stop();
+            runner.reset();
+            if (corpus)
+                corpus->wait_idle();
+            corpus.reset();
+            store.reset();
+        }
+        catch (const std::exception& e)
+        {
+            failure = e.what();
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        finishing_ = false;
+        const json& kept = record_;
+        if (stopped_ || !kept.contains("student"))
+            return;
+        // tick() starts it again at once with what the record holds, a minute later after a failure.
+        restart_student_at_ = services_.clock() + (failure.empty() ? 0 : 60);
+        if (!failure.empty())
+            event("student: the subscription stopped badly before it starts again (" + failure + ")");
+        const json before = record_;
+        json& s = record_["student"];
+        const bool reread = static_cast<const json&>(s)["policy_restart"].as_string() == "corpus";
+        s.erase("policy_restart");
+        try
+        {
+            if (reread && !s.contains("ended"))
+            {
+                // The dataset of the former policy goes (release_dataset()), and the subscription takes one of the new.
+                release_dataset(s);
+                for (const char* name : {"area", "taken_back", "corpus_documents", "corpus_at", "documents_base"})
+                    s.erase(name);
+                assign_dataset(s, local_policy::from_json(s["policy"]));
+            }
+            save_record();
+        }
+        catch (const std::exception& e)
+        {
+            // The record as it was, its restart still asked: the next tick takes it again (restart_student()).
+            record_ = before;
+            restart_student_at_ = 0;
+            event(std::string("student: the record of the restart of the subscription cannot be written (") +
+                e.what() + "); it is tried again");
+            return;
+        }
+        event(std::string("student: the subscription starts again under the new policy") +
+            (reread ? ", its corpus read anew" : ""));
     }
 
     json training_host::join_session(const student_request& req)
@@ -3600,6 +4129,10 @@ namespace training
             const std::string refused = schema_refusal(desc.body, found->session, local, req.automatic || req.moved);
             if (!refused.empty())
                 throw std::runtime_error(refused);
+            // What the policy of this computer alone keeps it out of (policy_fit(), 0.10.0).
+            const std::string unfit = policy_fit(desc.body, found->session, local);
+            if (!unfit.empty())
+                throw std::runtime_error(unfit);
         }
         /*
             A session of adapters fine-tunes a model of Albireo, which this computer holds when its own
@@ -3616,7 +4149,8 @@ namespace training
                 !desc.body["tokenizer"].contains("digest"))
             throw std::runtime_error("this session of " + architecture + " gives no tokenizer");
         // The data the session trains on: the documents of this computer, or a share of the data of its master,
-        // as the policy of this computer allows; the subscription keeps that policy for its life.
+        // as the policy of this computer allows (policy_fit()); a policy changed during the subscription holds at
+        // once (apply_policy(), 0.10.0).
         {
             const effective_policy e = intersect(local, master_rules::from_json(desc.body["rules"]));
             if (e.generated)
@@ -3626,23 +4160,12 @@ namespace training
                     Albireo (D25): the policy of this computer allows it, and the workspace holds the dialogues of a
                     teacher, a dialogue taking its answer in tokens of four bytes at most and its question.
                 */
-                if (!local.teacher_generation)
-                    throw std::runtime_error("this session has its students write their dialogues with the generative "
-                        "models of their Albireo, which the policy of this computer does not allow");
                 if (!services_.teachers.prepare || !services_.teachers.ask || !services_.teachers.release)
                     throw std::runtime_error("this session has its students write their dialogues with the generative "
                         "models of their Albireo, which this computer does not offer");
                 if (services_.teachers.present && !services_.teachers.present())
                     throw std::runtime_error("this session has its students write their dialogues with the generative "
                         "models of their Albireo, which is not installed on this computer");
-                // Examples on the documents of this computer as well (D30): its policy lets its teachers read them
-                // and gives them, or it joins not.
-                if (e.generated_documents && !local.teacher_documents)
-                    throw std::runtime_error("this session has the teachers of its students write examples on their "
-                        "documents, which the policy of this computer does not allow");
-                if (e.generated_documents && !e.local_documents)
-                    throw std::runtime_error("this session has its students write examples on their documents, which "
-                        "the policy of this computer does not give");
                 // The dialogues of a teacher, and the checkpoints of the subscription beside them: the parameters of
                 // the architecture, or of the adapters of a fine tuning.
                 distillation_settings g = generation_settings(desc.body["distillation"]);
@@ -3665,13 +4188,7 @@ namespace training
             }
             else if (e.master_data)
             {
-                if (e.master_data_mb <= 0)
-                    throw std::runtime_error("the policy of this computer takes no data of a master");
                 const long long largest_mb = desc.body["data"]["largest_mb"].as_int(0);
-                if (largest_mb > e.master_data_mb)
-                    throw std::runtime_error("a share of this session holds " + std::to_string(largest_mb) +
-                        " MB, beyond the " + std::to_string(e.master_data_mb) + " MB of data of a master the policy "
-                        "of this computer takes");
                 // The share goes into the checkpoint of the subscription, within the budget of the workspace, where
                 // a share received again is written before the former one goes.
                 const long long room = services_.ws ? services_.ws->budget() - services_.ws->used() : -1;
@@ -3679,16 +4196,6 @@ namespace training
                     throw std::runtime_error("the workspace leaves " + std::to_string(room >> 20) + " MiB; a share "
                         "of this session holds " + std::to_string(largest_mb) + " MB");
             }
-            else if (!e.local_documents)
-                throw std::runtime_error("this session brings no data of its master, and the policy of this computer "
-                    "gives it none of its documents");
-            // The secure aggregation of a session bounds the noise of its students, which the protection of this
-            // computer may exceed.
-            const session_settings settings = session_settings::from_description(desc.body);
-            if (!e.master_data && settings.secure_aggregation &&
-                    e.privacy.noise_multiplier > settings.secure_noise_limit)
-                throw std::runtime_error("the protection of this computer adds a noise beyond the limit that the "
-                    "secure aggregation of this session allows its students: lower it, or join another session");
         }
         /*
             A session of adapters fine-tunes a model of Albireo, which this computer holds when its own Albireo
@@ -3767,7 +4274,7 @@ namespace training
             throw std::runtime_error("this computer is subscribed to a session already");
         // A look on its own, or a move, that the administrator overtook meanwhile subscribes nothing.
         const json& kept = record_;   // read only: a move cleared meanwhile is not written back as empty
-        if ((req.automatic || req.moved) && (!kept["computer"]["available"].as_bool(true) || is_master() ||
+        if ((req.automatic || req.moved) && (!joins_on_its_own() ||
                 identity_in_force().fingerprint != identity.fingerprint ||
                 (req.moved && kept["next_session"].as_string() != req.session)))
             throw std::runtime_error("this computer no longer takes part on its own in the sessions of this master");
@@ -3790,6 +4297,10 @@ namespace training
         // The documents of this computer stay between the sessions of one schema of its master (D15).
         assign_dataset(s, local);
         record_["student"] = s;
+        // The administrator of a computer that leads its infrastructure joins from it: its looks join on their own
+        // from then on, until the administrator leaves (0.10.0).
+        if (!req.automatic && !req.moved && is_master())
+            record_["computer"]["self_student"] = true;
         // A join of the administrator leaves no move of the master waiting for after it.
         if (!req.moved)
         {
@@ -3806,7 +4317,17 @@ namespace training
         }
         catch (...)
         {
-            // The dataset the join took is no longer held: its purges reach it again.
+            /*
+                A runner that started before the failure is stopped and purged by finish_student() outside the lock,
+                as any end (0.10.0): its subscription stays in the record, ended. Otherwise the dataset the join took
+                is no longer held: its purges reach it again.
+            */
+            if (student_runner_)
+            {
+                record_["student"]["ended"] = "start_failed";
+                save_record();
+                throw;
+            }
             if (record_["student"].contains("area"))
                 dataset_registry(record_["datasets"]).release(record_["student"]["area"].as_string(),
                     services_.clock(), true);
@@ -3828,9 +4349,12 @@ namespace training
             throw std::runtime_error("this computer is subscribed to no session");
         if (record_["student"].contains("ended"))
             return;
-        // The administrator leaves: no move of its master sends the computer anywhere meanwhile.
+        // The administrator leaves: no move of its master sends the computer anywhere meanwhile, and a computer that
+        // leads its infrastructure joins its sessions on request only from then on (0.10.0).
         record_.erase("next_session");
         record_.erase("next_session_tries");
+        if (static_cast<const json&>(record_)["computer"].is_object())
+            record_["computer"].erase("self_student");
         if (force)
         {
             // The subscription purges at once, its runner stopped there: the master is told nothing.
@@ -3851,19 +4375,46 @@ namespace training
         event("student: leaving the session; the subscription purges");
     }
 
-    bool training_host::set_policy_unless_subscribed(const local_policy& policy)
+    void training_host::set_storage(const std::string& state)
+    {
+        if (state != "ok" && state != "low" && state != "full")
+            return;
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        storage_ = state;
+        if (student_runner_)
+            student_runner_->set_storage(state);
+    }
+
+    void training_host::worker_ready()
+    {
+        // Called from the loop of the protection, which never waits for the lock of the host: a lock held now leaves
+        // the wake to the next tick.
+        std::unique_lock<std::recursive_mutex> lock(m_, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            worker_ready_ = true;
+            return;
+        }
+        worker_ready_ = false;
+        if (student_runner_)
+            student_runner_->wake();
+    }
+
+    std::string training_host::subscription_unfit(const local_policy& policy)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
-        if (record_.contains("student"))
-            return false;
-        set_policy(policy);
-        return true;
+        const json& kept = record_;
+        if (!kept.contains("student") || kept["student"].contains("ended") || kept["student"].contains("leaving"))
+            return std::string();
+        return policy_fit(kept["student"]["description"], kept["student"]["session"].as_string(), policy);
     }
 
     void training_host::set_policy(const local_policy& policy)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         services_.policy = policy;
+        // A computer without a subscription looks for a session at once under the new policy (0.10.0).
+        next_look_at_ = 0;
         if (student_meter_)
             student_meter_->set_quota(policy.daily_transfer_mb << 20);
         // A dataset kept between sessions outlives no local policy it was read under (D15): one that the policy
@@ -3968,7 +4519,20 @@ namespace training
                 save_record();
             if (area.empty() || !services_.purge)
                 return;
+            // Marked as a purge of leftovers, which an uninstallation waits for before the files go (0.10.0).
+            if (!leftovers_busy_.insert(area).second)
+                return;
         }
+        struct unmark
+        {
+            training_host& h;
+            const std::string& area;
+            ~unmark()
+            {
+                std::lock_guard<std::recursive_mutex> lock(h.m_);
+                h.leftovers_busy_.erase(area);
+            }
+        } unmarked{*this, area};
         // One dataset a tick, outside the lock, as the purge of a subscription; a dataset set to purge is never
         // given to a subscription meanwhile.
         try
@@ -4158,7 +4722,8 @@ namespace training
             }
             reason = s["ended"].as_string();
             session = s["session"].as_string();
-            left = s.contains("leaving");
+            // A policy that no longer fits leaves the session without leaving its schema (0.10.0).
+            left = s.contains("leaving") && s["leaving"].as_string() != "policy_changed";
             moved_to = s["moved_to"].as_string();
             // The schema of the session, whose later sessions go on from what this one spent (D23, D24), and
             // whether the policy the subscription joined with bounded what it gave of the documents.
@@ -4222,6 +4787,9 @@ namespace training
             }
             if (corpus)
                 corpus->cancel();
+            // A document the inventory reads now ends at once (0.10.0).
+            if (corpus && services_.end_inventory)
+                services_.end_inventory();
             bool bounded = false, from_engine = false;
             if (runner)
             {
@@ -4381,10 +4949,11 @@ namespace training
                 not_followed = "the session it left";
             else if (left)
                 not_followed = "its administrator left the session meanwhile";
-            else if (is_master())
-                not_followed = "this computer leads the sessions of its infrastructure";
             else if (!record["computer"]["available"].as_bool(true))
                 not_followed = "its administrator keeps it out of the sessions of its master";
+            else if (!joins_on_its_own())
+                not_followed = "this computer leads the sessions of its infrastructure, which its administrator "
+                    "joins from it";
             else if (record["ends"][moved_to]["left"].as_bool(false))
                 not_followed = "a session it left for good";
             else if (moves >= 6)
@@ -4411,13 +4980,16 @@ namespace training
 
     bool training_host::update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
         const corpus_builder::pseudonymizer& pseudo, const std::string& writer, const corpus_builder::readiness& ready,
-        corpus_builder::counts* counts, const document_folders* folders)
+        corpus_builder::counts* counts, const document_folders* folders, unsigned long long serial)
     {
         std::shared_ptr<student_corpus> corpus;
         std::string session;
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
             if (!corpus_ || !record_.contains("student") || record_["student"].contains("ended"))
+                return false;
+            // A corpus opened since the policy of the walk was read takes nothing of it (0.10.0).
+            if (serial != 0 && serial != corpus_serial_)
                 return false;
             corpus = corpus_;
             session = record_["student"]["session"].as_string();
@@ -4443,6 +5015,14 @@ namespace training
         corpus_at_ = services_.clock();
         record_["student"]["corpus_at"] = corpus_at_;
         record_["student"]["corpus_documents"] = static_cast<long long>(n.used);
+        /*
+            The documents of the first inventory of the subscription, which the count of dialogues of a session whose
+            students write on their documents grows from as documents are added (0.10.0).
+        */
+        if (record_["student"]["documents_base"].as_int(0) <= 0 && n.used > 0)
+            record_["student"]["documents_base"] = static_cast<long long>(n.used);
+        if (generation_)
+            generation_->set_documents(record_["student"]["documents_base"].as_int(0), static_cast<long long>(n.used));
         // The dataset keeps what its inventory found for the next subscription that takes it (D15). Documents set
         // aside for want of room in the workspace have the datasets no subscription holds purged.
         const json& kept = record_;
@@ -4466,7 +5046,7 @@ namespace training
         return true;
     }
 
-    bool training_host::corpus_policy(effective_policy& policy, std::string& area)
+    bool training_host::corpus_policy(effective_policy& policy, std::string& area, unsigned long long* serial)
     {
         std::shared_ptr<student_corpus> corpus;
         {
@@ -4474,6 +5054,8 @@ namespace training
             if (!corpus_ || !record_.contains("student") || record_["student"].contains("ended"))
                 return false;
             corpus = corpus_;
+            if (serial)
+                *serial = corpus_serial_;
             const json& s = record_["student"];
             area = s["area"].str(s["session"].as_string());
         }
@@ -4487,7 +5069,7 @@ namespace training
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
         if (!corpus_)
-            return -1;
+            return -2;
         // A session that reads no document of this computer needs no inventory.
         if (!corpus_->policy().local_documents)
             return 0;
@@ -4516,9 +5098,20 @@ namespace training
             s.closing = true;
         }
         std::string error;
+        bool unknown = false;
         try
         {
             r->relay->with_registration([&] { r->relay->http().close(session); });
+        }
+        catch (const relay_failure& f)
+        {
+            /*
+                A relay that no longer knows the session (its trace forgotten, another relay) or no longer lets this
+                installation own it will never close it: the session counts as closed there (0.10.0), so that no
+                close is asked again every minute without end.
+            */
+            unknown = (f.status() == 404 && f.code() == "session") || (f.status() == 403 && f.code() == "owner");
+            error = f.what();
         }
         catch (const std::exception& e)
         {
@@ -4528,12 +5121,14 @@ namespace training
         slot(session).closing = false;
         if (stopped_)
             return;
-        if (!error.empty())
+        if (!error.empty() && !unknown)
         {
             slot(session).close_retry_at = services_.clock() + 60;
             event("master: the relay did not close the session yet (" + error + ")");
             return;
         }
+        if (unknown)
+            event("master: the relay no longer holds session " + session + " (" + error + "); it counts as closed");
         if (!masters().contains(session))
             return;
         masters()[session]["closed"] = true;
@@ -4771,6 +5366,13 @@ namespace training
 
     void training_host::tick()
     {
+        flush_events();
+        tick_student();
+        tick_master();
+    }
+
+    void training_host::tick_student()
+    {
         finish_student();
         purge_datasets_due();
         purge_leftovers();
@@ -4780,6 +5382,34 @@ namespace training
             meter_transfer();
         }
         look_for_session();
+        // A subscription whose local policy changed starts again under it (0.10.0), its runner stopped outside m_.
+        restart_student();
+        // A worker that started while the lock was held wakes the student now (worker_ready()).
+        if (worker_ready_.exchange(false))
+            worker_ready();
+        {
+            // A subscription whose start failed, or whose checkpoint could not be read for a while, starts again.
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            if (!stopped_ && !finishing_ && !student_runner_ && restart_student_at_ > 0 &&
+                    services_.clock() >= restart_student_at_ && record_.contains("student") &&
+                    !record_["student"].contains("ended"))
+            {
+                restart_student_at_ = 0;
+                try
+                {
+                    start_student(true);
+                }
+                catch (const std::exception& e)
+                {
+                    restart_student_at_ = services_.clock() + services_.restart_seconds;
+                    event(std::string("student: ") + e.what());
+                }
+            }
+        }
+    }
+
+    void training_host::tick_master()
+    {
         std::vector<std::string> sessions, to_publish, to_purge;
         std::set<std::string> purged_alone;
         {
@@ -4904,25 +5534,6 @@ namespace training
             else
                 tick_errors_.clear();
         }
-        {
-            // A subscription whose start failed, or whose checkpoint could not be read for a while, starts again.
-            std::lock_guard<std::recursive_mutex> lock(m_);
-            if (!stopped_ && !finishing_ && !student_runner_ && restart_student_at_ > 0 &&
-                    services_.clock() >= restart_student_at_ && record_.contains("student") &&
-                    !record_["student"].contains("ended"))
-            {
-                restart_student_at_ = 0;
-                try
-                {
-                    start_student(true);
-                }
-                catch (const std::exception& e)
-                {
-                    restart_student_at_ = services_.clock() + services_.restart_seconds;
-                    event(std::string("student: ") + e.what());
-                }
-            }
-        }
         for (const std::string& session : to_publish)
         {
             try { publish_master(session); }
@@ -4935,6 +5546,66 @@ namespace training
             try { purge_master(purged_alone.count(session) > 0, session); }
             catch (const std::exception&) {}   // taken again at the next tick
         }
+        close_forgotten();
+    }
+
+    void training_host::close_forgotten()
+    {
+        std::string session;
+        installation* r = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            const json& kept = record_;
+            const long long now = services_.clock();
+            if (stopped_ || !kept["to_close"].is_object() || kept["to_close"].size() == 0 || now < forgotten_at_)
+                return;
+            forgotten_at_ = now + 3600;
+            // The sessions whose thirty days passed go, which the relay forgets on its own (0.10.0); the others are
+            // tried in turn, one an hour, so that none waits behind a session whose close keeps failing.
+            std::vector<std::string> expired, left;
+            for (const auto& entry : kept["to_close"].items())
+                (now >= entry.second.as_int(0) ? expired : left).push_back(entry.first);
+            if (!expired.empty())
+            {
+                for (const std::string& name : expired)
+                    record_["to_close"].erase(name);
+                save_record();
+            }
+            if (left.empty())
+                return;
+            session = left[forgotten_turn_++ % left.size()];
+            try
+            {
+                r = &role("master");
+            }
+            catch (const std::exception&)
+            {
+                return;   // the installation of the master cannot be read now: taken again in an hour
+            }
+        }
+        bool done = false;
+        try
+        {
+            r->relay->with_registration([&] { r->relay->http().close(session); });
+            done = true;
+        }
+        catch (const relay_failure& f)
+        {
+            // The relay itself no longer knows the session (code "session"), or no longer lets this installation own
+            // it: a page of another server names neither (0.10.0).
+            done = (f.status() == 404 && f.code() == "session") || (f.status() == 403 && f.code() == "owner");
+        }
+        catch (const std::exception&)
+        {
+        }
+        if (!done)
+            return;
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (stopped_)
+            return;
+        record_["to_close"].erase(session);
+        save_record();
+        event("master: the relay closed session " + session + ", purged here alone before");
     }
 
     json training_host::status()
@@ -4971,6 +5642,8 @@ namespace training
             computer["fingerprint"] = record_["computer"]["fingerprint"].as_string();
             computer["name"] = record_["computer"]["name"].as_string();
             computer["available"] = record_["computer"]["available"].as_bool(true);
+            // Whether its looks join the sessions of its master on their own, a computer that leads included.
+            computer["joins_on_its_own"] = joins_on_its_own();
             if (!last_look_.empty())
                 computer["look"] = last_look_;
             role_held["computer"] = computer;
@@ -5132,6 +5805,9 @@ namespace training
                     one["joining"] = m.joining;
                     one["in_cohort"] = m.in_cohort;
                     one["contributed"] = m.contributed;
+                    // A computer short of room, as its last report told (0.10.0).
+                    if (!m.storage.empty() && m.storage != "ok")
+                        one["storage"] = m.storage;
                     // Its contribution (D31): the score, its three parts, and the rounds that drew it.
                     json c = json::object();
                     c["score"] = m.score;
@@ -5316,6 +5992,7 @@ namespace training
         for (const std::string& e : events_)
             events.push_back(e);
         out["events"] = events;
+        out["events_told"] = events_told_;
         return out;
     }
 
@@ -5387,10 +6064,51 @@ namespace training
             }
         }
         bool masters_told = true;
+        /*
+            The closes on the relay take wait_seconds at most together (0.10.0): a session skipped counts as not told,
+            and a close still in flight then ends, the installation of the master cancelled by a watch of its own.
+        */
+        const auto closes_until = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(0, wait_seconds));
+        struct closes_watch
+        {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            std::thread t;
+            void watch(http_relay& r, std::chrono::steady_clock::time_point until)
+            {
+                if (t.joinable())
+                    return;
+                try
+                {
+                    t = std::thread([this, &r, until] {
+                        std::unique_lock<std::mutex> lock(m);
+                        if (!cv.wait_until(lock, until, [this] { return done; }))
+                            r.cancel();
+                    });
+                }
+                catch (const std::exception&)
+                {
+                    // Without a thread, each close keeps the bounds of its own requests.
+                }
+            }
+            ~closes_watch()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    done = true;
+                }
+                cv.notify_all();
+                if (t.joinable())
+                    t.join();
+            }
+        };
+        std::unique_ptr<closes_watch> watched(new closes_watch());
         for (closing& c : sessions)
         {
             const bool ended = !c.runs || finished.count(c.session);
-            if (!c.closed && wait_seconds > 0 && (ended || !c.created))
+            if (!c.closed && wait_seconds > 0 && (ended || !c.created) &&
+                    std::chrono::steady_clock::now() < closes_until)
             {
                 try
                 {
@@ -5401,6 +6119,7 @@ namespace training
                         std::lock_guard<std::recursive_mutex> lock(m_);
                         r = &role("master");
                     }
+                    watched->watch(r->relay->http(), closes_until);
                     r->relay->with_registration([&] { r->relay->http().close(c.session); });
                     c.closed = true;
                 }
@@ -5421,6 +6140,7 @@ namespace training
             }
             masters_told = masters_told && c.closed && (ended || !c.created);
         }
+        watched.reset();
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
             report["master_told"] = masters_told;
@@ -5529,6 +6249,7 @@ namespace training
         if (!whole)
             return false;
         record_ = json::object();
+        record_["datasets"] = json::object();
         for (const char* name : {"host.record", "master.orders", "corpus.secret", "installation-master.token",
                                  "installation-student.token", "master.checkpoint", "student.checkpoint"})
             remove_file(join_path(folder_, name));

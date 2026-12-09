@@ -26,7 +26,8 @@ namespace window_model
     std::string end_words(const std::string& reason, language l)
     {
         static const std::set<std::string> told = {"objective_reached", "excluded", "master_stopped", "student_left",
-            "policy_changed", "privacy_budget", "converged", "time_limit", "moved", "inactive", "harmful_updates"};
+            "policy_changed", "privacy_budget", "converged", "time_limit", "moved", "inactive", "harmful_updates",
+            "session_closed"};
         return told.count(reason) ? text("end_" + reason, l) : or_dash(reason);
     }
 

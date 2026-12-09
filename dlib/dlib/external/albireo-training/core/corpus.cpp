@@ -456,7 +456,8 @@ namespace training
     }
 
     corpus_builder::counts corpus_builder::update(const inventory_scope& scope, int64_t now, const reader& read,
-        const pseudonymizer& pseudo, const std::string& writer, const readiness& ready)
+        const pseudonymizer& pseudo, const std::string& writer, const readiness& ready,
+        const std::function<bool()>& stopped)
     {
         const effective_policy walked = walked_policy();
         return update([&](const visitor& visit) {
@@ -476,11 +477,12 @@ namespace training
                 p.families = walked.import_families;
                 walk_inventory(import, p, now, visit);
             }
-        }, now, read, pseudo, writer, ready);
+        }, now, read, pseudo, writer, ready, stopped);
     }
 
     corpus_builder::counts corpus_builder::update(const walker& walk, int64_t now, const reader& read,
-        const pseudonymizer& pseudo, const std::string& writer, const readiness& ready)
+        const pseudonymizer& pseudo, const std::string& writer, const readiness& ready,
+        const std::function<bool()>& stopped)
     {
         // The policy with the folders of the account whose documents this update reads (set_folders()).
         const effective_policy walked = walked_policy();
@@ -541,6 +543,9 @@ namespace training
 
         for (const auto& item : listed)
         {
+            // A stop ends the inventory at this document, as a reader that stops does (0.10.0).
+            if (stopped && stopped())
+                throw inventory_stopped("the inventory stops");
             const file_facts& f = item.first;
             const std::string& why = item.second;
             const std::string id = document_id(f.path);
@@ -598,6 +603,10 @@ namespace training
                 }
                 catch (...)
                 {
+                    // A reading that failed because the inventory was stopped meanwhile leaves the document as it
+                    // was (0.10.0); any other failure makes it unreadable.
+                    if (stopped && stopped())
+                        throw inventory_stopped("the inventory was stopped");
                     reason = "unreadable";
                 }
             }

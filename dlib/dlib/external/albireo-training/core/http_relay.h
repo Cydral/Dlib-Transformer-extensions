@@ -3,14 +3,19 @@
 #ifndef ALBIREO_TRAINING_CORE_HTTP_RELAY_H_
 #define ALBIREO_TRAINING_CORE_HTTP_RELAY_H_
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <map>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include "../../albireo/common/json.h"
 #include "round.h"
+
+namespace httplib { class Client; }
 
 /*
     The relay of the website as the engines see it (relay/api/training/v1): every request carries
@@ -18,8 +23,16 @@
     (host/http_fetch.h), and every answer is read within its bounds. A refusal of the relay throws a
     relay_failure with its status and its code; the service retries at its next poll. The answers are
     read within their bounds as they arrive, an exchange is bounded in time as a whole, and after a
-    refusal for the rate or for a busy database no request leaves before the time the relay gave. A
-    refusal carries the pause the relay gave (Retry-After), which the engines and their runners wait.
+    refusal for the rate or for a busy database no request of the scope that the refusal concerns leaves
+    before the time the relay gave (scope_of()): a busy relay or the rate of an address hold every request,
+    the transfers of a day the chunks, the joins of a session the joins of that session, the rate of an
+    installation, or a pause given for another reason, the requests of the session refused or those that name
+    none (0.10.0). A refusal carries the pause the relay gave (Retry-After), which the engines and their runners
+    wait.
+
+    The relay names the routes it adds in the header X-Training-Relay (0.10.0): the poll of several boxes
+    in one request (poll) and the removal of several keys (bans), which this client asks only once the
+    relay named them, and forgets for an hour after a relay that does not know them.
 */
 
 namespace albireo
@@ -45,6 +58,12 @@ namespace training
         // A refusal of the relay, the rate and a busy database included; no answer, a failure of the relay
         // and a gateway that lost the request leave it unknown whether the relay took it.
         bool answered() const override { return status_ != 0 && status_ != 500 && status_ != 502 && status_ != 504; }
+        // 410: the session is closed on the relay.
+        bool closed() const override { return status_ == 410; }
+        // 429 for the transfers of a day (0.10.0): a student takes it as the quota of its own day (D31).
+        bool quota() const override { return status_ == 429 && code_ == "daily_transfer"; }
+        // 403 with the code box: the key that asked is no member of the session, nor a member removed (0.10.0).
+        bool forgotten() const override { return status_ == 403 && code_ == "box"; }
     private:
         int status_;
         std::string code_;
@@ -70,8 +89,8 @@ namespace training
             of the activity give them (resource_settings), 0 for no bound: a request whose body or answer holds 64 KiB
             or more waits, before its body leaves or after its answer arrived, what a bucket of one second of rate
             asks, a minute at most, the bucket keeping a minute of rate as debt at most; smaller requests never wait.
-            http_cancel_all() (host/http_fetch.h), with which a stop of the roles ends the requests, ends the waits
-            as well.
+            http_cancel_all() (host/http_fetch.h), the stop of the scope of the thread (stop_scope of round.h) and the
+            cancel of the installation (cancel()), with which the requests end, end the waits as well.
         */
         static void set_transfer_rates(double upload_bytes_per_second, double download_bytes_per_second);
 
@@ -94,6 +113,31 @@ namespace training
         void leave(const std::string& session, const std::string& key_id) override;
         void close(const std::string& session);
 
+        /*
+            The scopes of a request (0.10.0): "*" always, "s:<session>" for a route that names a session or "x",
+            "chunks" for a chunk put or got, "join:<session>" for a join, "register" for a registration and
+            "feature:<name>" for a route the relay named. A request leaves while none of them is held.
+        */
+        static std::vector<std::string> scopes_of(const std::string& method, const std::string& route);
+        /*
+            The scope a refusal holds (0.10.0): status and code as the relay answered them, limit as its header
+            X-Training-Limit names it (empty from a relay that names none).
+        */
+        static std::string scope_of(int status, const std::string& code, const std::string& limit,
+            const std::string& method, const std::string& route);
+        /*
+            Ends the requests of this installation for good (0.10.0): those in flight, whatever their thread, and every
+            later one, at once, as a failure of the network; the waits of their pacing end too. A host that stops
+            cancels its installations, which it never uses again; the other installations of the process, and its
+            other requests (the updates), go on.
+        */
+        void cancel();
+        bool cancelled() const { return cancelled_.load(); }
+        // Whether the relay named that route (poll, bans) and no refusal turned it off since.
+        bool feature(const std::string& name);
+        // The exchanges this client made with the relay, for the tests.
+        unsigned long long requests() const { return requests_.load(); }
+
         long long deposit(const std::string& session, const std::string& box, const std::string& blob) override;
         std::vector<std::pair<long long, std::string>> collect(const std::string& session, const std::string& box,
             long long after) override;
@@ -108,20 +152,48 @@ namespace training
         void deposit_many(const std::string& session,
             const std::vector<std::pair<std::string, std::string>>& records) override;
         void drop_objects(const std::string& session, const std::vector<std::string>& object_ids) override;
+        // One request where the relay named the route poll, the boxes one by one otherwise (0.10.0).
+        relay_poll_answer poll(const std::string& session, const relay_poll_request& q) override;
+        // 256 keys a request where the relay named the route bans, one request a key otherwise (0.10.0).
+        void leave_many(const std::string& session, const std::vector<std::string>& key_ids) override;
 
     private:
+        /*
+            One exchange; with status, an answer 404 or 304 returns instead of throwing. if_none_match, when not
+            empty, names the revision of an answer held, and etag receives the revision of the answer (0.10.0).
+        */
         std::string call(const char* method, const std::string& route, const std::string& body,
-            const char* content_type, size_t max_answer, int* status = nullptr);
+            const char* content_type, size_t max_answer, int* status = nullptr,
+            const std::string& if_none_match = std::string(), std::string* etag = nullptr);
         json call_json(const char* method, const std::string& route, const json& body);
         static void check_name(const std::string& value, const char* what);
         static void check_box(const std::string& box);
 
         std::string origin_, prefix_, token_;
         int timeout_;
+        // The keys of joining by session, which the host sets and the thread of a runner reads (0.10.0).
+        std::mutex join_keys_m_;
         std::map<std::string, std::string> join_keys_;
-        // The pause a refusal of the relay asked for, which every thread of the client reads (0.2.0).
+        // The pauses refusals of the relay asked for, by scope, which every thread of the client reads (0.10.0).
+        struct block
+        {
+            std::chrono::steady_clock::time_point until;
+            int status = 0;
+            std::string code;
+        };
         std::mutex blocked_m_;
-        std::chrono::steady_clock::time_point blocked_until_;
+        std::map<std::string, block> blocks_;
+        // The directory of each infrastructure as the relay last gave it, with its revision (0.10.0).
+        std::mutex directory_m_;
+        std::map<std::string, std::pair<std::string, std::vector<session_entry>>> directories_;
+        // The routes the relay named, and until when a refusal turned one off.
+        std::set<std::string> features_;
+        std::map<std::string, std::chrono::steady_clock::time_point> features_off_;
+        std::atomic<unsigned long long> requests_{0};
+        // The cancel of the installation, and the clients of its requests in flight that it stops (0.10.0).
+        std::atomic<bool> cancelled_{false};
+        std::mutex active_m_;
+        std::set<std::shared_ptr<httplib::Client>> active_;
     };
 }
 }

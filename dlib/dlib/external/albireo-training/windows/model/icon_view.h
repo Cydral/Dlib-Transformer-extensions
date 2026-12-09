@@ -90,7 +90,8 @@ namespace window_model
               frame at rest ("tip_waiting"). An update ready to install marks the frame at rest, and the frame off
               of the component off.
             - The accelerator comes from status["accelerator"] (engines_status() of the service), each value out of
-              its choices ignored, as if absent.
+              its choices ignored, as if absent; the seconds before an engine set aside is tried again come from
+              status["engine_retry"], by variant (0.10.0).
             - A version, a step or a time out of their form is ignored, as if absent.
     !*/
     icon_view view_of_icon(const json& status, const json& progress, long long now, bool installer_runs);

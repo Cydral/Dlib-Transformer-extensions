@@ -150,7 +150,9 @@ namespace training
         void stop();
         // Wakes the thread before the end of its wait, when the service knows there is something to do.
         void wake();
-        // How the storage of the computer stands (storage_state()), which the daily report tells the master.
+        // How the storage of the computer stands (storage_state()), which the daily report tells the master (0.10.0):
+        // a state worse than the one the last report carried wakes the thread and leaves at once, once the member is
+        // accepted; any other change waits for the next step.
         void set_storage(const std::string& state);
         // Where the generation of the dialogues of a distillation stands on this computer, which a report tells the
         // master at the next step (student_engine::set_teacher_state()); a change wakes the thread.
@@ -171,7 +173,7 @@ namespace training
             long long round = 0;
             std::string digest;                // of the state the student holds
             double epsilon = 0;
-            // The budget of this subscription, from its frozen policy, and the clipping norm of the
+            // The budget of this subscription, from the policy it started under, and the clipping norm of the
             // session as the student knows it: what the window shows of the privacy of the computer.
             double epsilon_max = 0;
             double clip_norm = 0;
@@ -218,8 +220,9 @@ namespace training
         mutable std::mutex m_;
         std::condition_variable cv_;
         bool stop_ = false, woken_ = false;
-        std::atomic<bool> stopping_{false};
+        stop_scope stopping_;   // the scope of the requests of the thread (stop())
         std::string storage_ = "ok";
+        std::string storage_told_ = "ok";   // the state the last report of the engine carried (read_engine())
         // The state of the generation for the engine, and whether it changed since the engine took it.
         std::string teacher_state_, teacher_reason_;
         long long teacher_dialogues_ = 0;
@@ -250,7 +253,9 @@ namespace training
                 queue that the thread takes between two steps, the
                 engine being touched by that thread alone; the queue is written in orders_path at
                 each decision, and a decision leaves it once a checkpoint of the engine holds what it
-                did, so that a decision taken before a stop of the service is applied after it. Each
+                did, so that a decision taken before a stop of the service is applied after it. The
+                decisions waiting are taken together, under one checkpoint, what they send leaving with
+                the step that follows in as few requests as the relay allows (0.10.0). Each
                 decision applies once whatever the number of times it is read: a key accepted, declined
                 or excluded already, or a session ended, is left as it stands. stop() ends the thread
                 at its next wait; the engine restored from the store goes on where the checkpoint left
@@ -263,6 +268,11 @@ namespace training
 
         void start();
         void stop();
+        /*
+            Tells the thread to stop and returns at once (0.10.0): its requests to the relay end, the one in flight
+            with them (stop_scope of round.h), so that several runners stop together before stop() joins each.
+        */
+        void request_stop();
         void wake();
         void accept(const std::string& key_id);
         void decline(const std::string& key_id);
@@ -335,6 +345,7 @@ namespace training
         mutable std::mutex m_;
         std::condition_variable cv_;
         bool stop_ = false, woken_ = false;
+        stop_scope stopping_;   // the scope of the requests of the thread (request_stop())
         std::vector<order> orders_;
         status status_;
         std::vector<float> state_;

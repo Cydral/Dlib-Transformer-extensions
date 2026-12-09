@@ -3,6 +3,7 @@
 #include "student_generation.h"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <random>
 #include <stdexcept>
@@ -150,6 +151,33 @@ namespace training
             ++documents_revision_;
         }
         cv_.notify_all();
+    }
+
+    long long student_generation::target_locked() const
+    {
+        if (!settings_.documents || documents_base_ <= 0 || documents_used_ <= documents_base_)
+            return settings_.dialogues;
+        const double grown = static_cast<double>(settings_.dialogues) * documents_used_ / documents_base_;
+        return static_cast<long long>(std::min(8.0 * settings_.dialogues, std::floor(grown)));
+    }
+
+    void student_generation::set_documents(long long base, long long used)
+    {
+        bool grew = false;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            const long long before = target_locked();
+            documents_base_ = base;
+            documents_used_ = used;
+            const long long after = target_locked();
+            state_.target = after;
+            // A count that grows has a teacher whose writing ended write on the new documents.
+            grew = after > before;
+            if (grew)
+                ++documents_revision_;
+        }
+        if (grew)
+            cv_.notify_all();
     }
 
     student_generation::state student_generation::snapshot() const
@@ -313,11 +341,37 @@ namespace training
             {
                 const std::string tag = corpus_->teacher_tag(model);
                 const long long done = store.generated(tag);
+                // The count of the session, grown with the documents added since the first inventory (0.10.0).
+                long long target = settings_.dialogues;
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    target = target_locked();
+                }
                 refresh(false);
-                if (done < settings_.dialogues)
+                /*
+                    A count grown with the documents takes what the workspace holds of it beyond the count of the
+                    session (0.10.0): the dialogues that fit are written, the others wait for room, which the pass
+                    looks at again an hour later. Beyond the count of the session, the teacher is prepared for a batch
+                    at least, or for all that remains, never for the few dialogues a little room lets in.
+                */
+                bool cut = false;
+                if (room_ && target > settings_.dialogues && done < target)
+                {
+                    const long long fits = std::max<long long>(0, room_()) / std::max<long long>(1,
+                        dialogue_bytes(settings_));
+                    const long long within = std::max(std::min<long long>(settings_.dialogues, target),
+                        std::min(target, done + fits));
+                    const long long batch = std::max<long long>(25, settings_.dialogues / 64);
+                    cut = within < target;
+                    if (cut && done >= settings_.dialogues && within - done < std::min(batch, target - done))
+                        target = done;
+                    else
+                        target = within;
+                }
+                if (done < target)
                 {
                     // The dialogues of this teacher fit in the workspace beside what the engine needs.
-                    const long long need = (settings_.dialogues - done) * dialogue_bytes(settings_);
+                    const long long need = (target - done) * dialogue_bytes(settings_);
                     if (room_ && room_() < need)
                     {
                         if (!refused("space", names, "student: the workspace leaves no room for the dialogues of the "
@@ -525,7 +579,7 @@ namespace training
                         return origin >= 0 && static_cast<size_t>(origin) < sources.size() ?
                             sources[static_cast<size_t>(origin)] : std::string();
                     };
-                    plan.generate(settings_.dialogues - done, ask, [&] { return moved() || stale; },
+                    plan.generate(target - done, ask, [&] { return moved() || stale; },
                         [&](const std::string& d) {
                             batch.push_back(d);
                             batch_sources.push_back(origin_key());
@@ -563,7 +617,7 @@ namespace training
                             return;
                         continue;
                     }
-                    if (written == 0 || (!counts.error.empty() && written < settings_.dialogues))
+                    if (written == 0 || (!counts.error.empty() && written < target))
                     {
                         if (!refused("failed", names, "student: the teacher of the session stopped answering after " +
                                 std::to_string(counts.kept) + " dialogues" +
@@ -577,7 +631,7 @@ namespace training
                 refresh(true);
                 set_state("ready", "");
                 backoff_ = first_backoff;
-                if (!pause(-1, model, pass_revision))
+                if (!pause(cut ? 3600 : -1, model, pass_revision))
                     return;
             }
             catch (const std::exception& e)

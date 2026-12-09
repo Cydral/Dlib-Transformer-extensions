@@ -21,12 +21,15 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "../common/status_parts.h"
 #include "../common/version.h"
+#include "../core/policy.h"
 #include "../core/staged.h"
 #include "../windows/model/icon_view.h"
 #include "../windows/model/layout.h"
@@ -38,8 +41,12 @@
 
 using namespace albireo;
 using namespace albireo::training::window_model;
+using albireo::training::policy_widenings;
 using albireo::training::staged_actions;
 using albireo::training::staged_values_fit;
+using albireo::training::split_status;
+using albireo::training::status_revisions;
+using albireo::training::take_status;
 
 namespace
 {
@@ -233,6 +240,15 @@ namespace
                     untranslated += " " + k + "/" + code_of(static_cast<language>(l));
         check(keys.size() > 300 && untranslated.empty() && !translated("no such key", language::english),
             "every text of the table has its five languages, none borrowed from English" + untranslated);
+        // The dialog that confirms a change of an administrator (0.10.0): no letter answers its buttons.
+        std::string marked;
+        for (const char* k : {"dialog_yes", "dialog_no"})
+            for (int l = 0; l < 5; ++l)
+                if (!translated(k, static_cast<language>(l)) ||
+                        text(k, static_cast<language>(l)).find('&') != std::string::npos)
+                    marked += std::string(" ") + k + "/" + code_of(static_cast<language>(l));
+        check(marked.empty() && translated("dialog_click", language::french),
+            "the buttons of the dialog that confirms a change carry no letter that answers them" + marked);
         check(text("role_student", language::french) == "\xC3\x89l\xC3\xA8ve" &&
             text("role_student", language::german) == "Sch\xC3\xBCler" && text("no such key", language::italian) ==
             "no such key", "a text in its language, and the key itself for a text the table does not hold");
@@ -715,6 +731,8 @@ namespace
         leaving["key"] = "k-leave";
         leaving["identity"] = "id-leave";
         leaving["leaving"] = true;
+        // A computer whose storage is full, as its last report told (0.10.0).
+        leaving["storage"] = "full";
         main["pool"].push_back(leaving);
         schemas.push_back(other);
         schemas.push_back(main);
@@ -768,6 +786,11 @@ namespace
             {"{n}", "3"}}) && c(lines)[size_t(4)]["tone"].as_string() == "critical",
             "the table of the pool gives each computer its name, its state, its teacher by its rank from 1, its "
             "writing and its contribution");
+        const json& short_of_room = c(lines)[size_t(2)];
+        check(pool[2].storage == "full" && pool[3].storage.empty() &&
+            c(short_of_room["cells"])[size_t(2)].as_string() ==
+            text("state_leaving", language::english) + ", " + text("pool_storage_full", language::english) &&
+            short_of_room["tone"].as_string() == "caution", "a computer whose storage is full is marked in the pool");
         form f;
         check(requests_of("assign", f, status).refusal == "pick_student", "an assignment needs a computer chosen");
         f.chosen = pool[0];
@@ -785,6 +808,23 @@ namespace
             "a computer set aside is readmitted, never assigned nor excluded again");
         f.chosen = pool[2];
         check(requests_of("exclude", f, status).refusal == "pick_student", "a computer that leaves is not excluded");
+        // Several computers chosen together (0.10.0): each that the action fits, once, the others left as they are.
+        form several;
+        several.chosen_all = {pool[0], pool[2], pool[4], pool[3], pool[0]};
+        several.chosen = pool[0];
+        r = requests_of("exclude", several, status);
+        check(r.requests.size() == 2 && c(r.requests)[size_t(0)]["key"].as_string() == "k-wait" &&
+            c(r.requests)[size_t(1)]["type"].as_string() == "master_exclude" &&
+            requests_of("readmit", several, status).requests.size() == 1 &&
+            requests_of("assign", several, status).requests.size() == 1,
+            "an action on several computers takes each one it fits once, and leaves the others");
+        check(staged_fits("exclude", r) && confirmation_sentence("exclude", r.requests, status,
+            language::english) == say("short_confirm", language::english, {{"{w}", say("confirm_exclude_many",
+            language::english, {{"{n}", "2"}})}}), "the exclusion of several computers is one change, said with "
+            "their count");
+        several.chosen_all = {pool[2]};
+        check(requests_of("exclude", several, status).refusal == "pick_student",
+            "a choice that the action fits nowhere is refused");
         f.chosen = pool[1];
         f.chosen.state = "assigned";
         f.teacher_rank = -1;
@@ -1074,6 +1114,84 @@ namespace
             "a policy that weakens the protection, lifts the quota or gives the documents to the teachers");
     }
 
+    // The two tiers of the changes and what the elevated program asks to confirm (0.10.0).
+    void tiers_and_confirmations()
+    {
+        const language en = language::english;
+        json status = json::object();
+        status["compute"] = false;
+        status["roles"]["role"]["computer"]["available"] = false;
+        // Every action of an administrator is said in plain words, none of the first tier but what gives more.
+        bool said = true, quiet = true;
+        for (const action_spec& a : actions())
+        {
+            const std::string sentence = confirmation_sentence(a.label, json::array(), status, en);
+            if (a.reach == action_reach::administrator)
+                said = said && !sentence.empty();
+            else
+                quiet = quiet && sentence.empty();
+        }
+        check(said && quiet, "the elevated program says every change of an administrator in plain words, and asks "
+            "nothing more for a change of the first tier");
+        check(confirmation_sentence("dissolve", json::array(), status, en) ==
+                say("short_confirm", en, {{"{w}", text("confirm_dissolve", en)}}) &&
+              confirmation_sentence("accept", json::array(), status, en) == text("short_accept", en),
+            "a statement of the page takes the question of the dialog, other actions their own question");
+        // A computer that takes part on its own again gives more; kept out, or already in, it asks nothing.
+        json computer = json::array(), out = json::array();
+        json c = json::object();
+        c["type"] = "student_computer";
+        c["name"] = "PC";
+        c["available"] = true;
+        computer.push_back(c);
+        c["available"] = false;
+        out.push_back(c);
+        json in = status;
+        in["roles"]["role"]["computer"]["available"] = true;
+        check(sensitive_sentence("save_computer", computer, status, en) == text("short_available", en) &&
+              sensitive_sentence("save_computer", out, status, en).empty() &&
+              sensitive_sentence("save_computer", computer, in, en).empty(),
+            "a computer that takes part on its own again asks for the consent of an administrator");
+        // What a policy gives more, member by member; a stricter policy gives nothing more.
+        json before = json::parse_or_null(R"({"families": ["word", "pdf"], "excluded_extensions": ["tmp"],
+            "max_file_mb": 25, "pseudonymize": true, "import_pseudonymize": true, "keep_cities": false,
+            "date_shift_days": 180, "local_documents": false, "noise_floor": 5.5, "max_epsilon": 10, "delta": 1e-6,
+            "teacher_generation": false, "refused_licenses": ["NC"], "teacher_documents": false,
+            "daily_transfer_mb": 256})");
+        const auto widened = [&](const char* member, const json& value) {
+            json after = before;
+            after[member] = value;
+            return policy_widenings(before, after);
+        };
+        const auto one = [](const std::vector<std::string>& v, const char* w) { return v.size() == 1 && v[0] == w; };
+        check(one(widened("families", json::parse_or_null(R"(["word", "pdf", "excel"])")), "families") &&
+              one(widened("excluded_extensions", json::array()), "extensions") &&
+              one(widened("max_file_mb", 64), "size") && one(widened("pseudonymize", false), "fictive") &&
+              one(widened("import_pseudonymize", false), "fictive") && one(widened("keep_cities", true), "cities") &&
+              one(widened("date_shift_days", 30), "dates") && one(widened("local_documents", true), "documents") &&
+              one(widened("noise_floor", 1.0), "protection") && one(widened("max_epsilon", 0), "protection") &&
+              one(widened("delta", 1e-5), "protection") && one(widened("teacher_generation", true), "generation") &&
+              widened("refused_licenses", json::parse_or_null(R"(["nc", "GPL"])")).empty() &&
+              one(widened("refused_licenses", json::array()), "licenses") &&
+              one(widened("teacher_documents", true), "teachers") && one(widened("daily_transfer_mb", 0), "quota") &&
+              one(widened("daily_transfer_mb", 512), "quota"),
+            "each member of a policy that gives more of the documents is named, a license compared case ignored");
+        json stricter = before;
+        stricter["families"] = json::parse_or_null(R"(["pdf"])");
+        stricter["excluded_extensions"] = json::parse_or_null(R"(["tmp", "bak"])");
+        stricter["max_file_mb"] = 10;
+        stricter["date_shift_days"] = 365;
+        stricter["noise_floor"] = 13;
+        stricter["max_epsilon"] = 4;
+        stricter["daily_transfer_mb"] = 128;
+        json fields = json::object();
+        fields["noise_floor"] = 5.5;
+        check(policy_widenings(before, stricter).empty() && policy_widenings(before, before).empty() &&
+              policy_widenings(before, fields).empty() &&
+              one(policy_widenings(before, json::parse_or_null(R"({"local_documents": true})")), "documents"),
+            "a stricter or equal policy gives nothing more, a member missing keeping the value in force");
+    }
+
     void layout_of_the_view()
     {
         const language en = language::english;
@@ -1167,14 +1285,16 @@ namespace
             "the families of documents are chips of the page of the data, each named by a text of its own");
         const json& purge = layout["actions"]["purge"];
         check(purge["style"].as_string() == "danger" && purge["reach"].as_string() == "administrator" &&
-            purge["confirm"].as_string() == text("confirm_purge", en) &&
+            !purge.contains("confirm") &&
+            layout["actions"]["leave"]["confirm"].as_string() == text("confirm_leave", en) &&
+            layout["actions"]["leave"]["reach"].as_string() == "local" &&
             layout["actions"]["check_updates"]["reach"].as_string() == "anyone" &&
             layout["actions"]["save_folders"]["reach"].as_string() == "anyone" &&
-            layout["actions"]["save_policy"]["reach"].as_string() == "administrator" &&
+            layout["actions"]["save_policy"]["reach"].as_string() == "local" &&
             layout["actions"]["open_site"]["reach"].as_string() == "window" &&
             !layout["actions"]["create"].contains("confirm"),
             "an action gives its style, who may run it and the question it asks first, the folders of an account "
-            "saved by anyone");
+            "saved by anyone, an action of an administrator confirmed by the elevated program (0.10.0)");
         check(layout["texts"].size() == text_keys().size() && french["language"].as_string() == "fr" &&
             french["texts"]["role_student"].as_string() == "\xC3\x89l\xC3\xA8ve" &&
             french["pages"]["documents"]["bar"].size() == 1 &&
@@ -1354,6 +1474,92 @@ namespace
             lists(busy["hero"]["reasons"], text("reduced_cpu_warm", en)) &&
             c(busy["gauges"])[size_t(2)]["tone"].as_string() == "accent",
             "a computation under way says its cap and what lowers it");
+        // The rules let the computer compute and nothing asks for it (0.10.0): a session of its master waits for its
+        // students, or the computer waits for a session, joining those of its master on its own or on request.
+        json idle = json::object();
+        idle["compute"] = true;
+        idle["enabled"] = true;
+        idle["confined"] = true;
+        const json unpinned = state_json(idle, view_choices(), en);
+        idle["roles"]["role"]["master"] = false;
+        const json unfollowed = state_json(idle, view_choices(), en);
+        idle["roles"]["role"]["fingerprint"] = std::string(64, 'a');
+        idle["roles"]["role"]["computer"]["joins_on_its_own"] = false;
+        const json ready = state_json(idle, view_choices(), en);
+        idle["roles"]["role"]["computer"]["joins_on_its_own"] = true;
+        const json ready_own = state_json(idle, view_choices(), en);
+        json leading = idle;
+        leading["roles"]["role"]["master"] = true;
+        const json lead_alone = state_json(leading, view_choices(), en);
+        // A master whose sessions do not run: one paused, one being created or refused, or none left that runs.
+        const auto lead_with = [&](const char* sessions) {
+            json l = leading;
+            l["roles"]["schemas"] = json::parse_or_null(sessions);
+            return state_json(l, view_choices(), en);
+        };
+        const json lead_paused = lead_with(R"([{"session": "s1", "schema": "main", "title": "Summer", "created": true,
+            "paused": true, "members": 2}, {"session": "s0", "schema": "main", "created": true, "ended": true}])");
+        const json lead_creating = lead_with(R"([{"session": "s1", "schema": "main", "created": false}])");
+        const json lead_refused = lead_with(R"([{"session": "s1", "schema": "main", "created": false,
+            "create_error": "refused"}])");
+        const json lead_over = lead_with(R"([{"session": "s1", "schema": "main", "created": true, "members": 2,
+            "superseded": "s2"}, {"session": "s3", "schema": "other", "created": true, "members": 3,
+            "destroyed": true}, {"session": "s4", "schema": "third", "created": true, "closed": true}])");
+        // A refused session waiting for its purge does not hide a paused one, nor does a paused one without member
+        // wait for students.
+        const json lead_mixed = lead_with(R"([{"session": "s1", "schema": "main", "created": false,
+            "create_error": "refused"}, {"session": "s2", "schema": "other", "title": "Winter", "created": true,
+            "paused": true, "members": 0}])");
+        // Roles that the service fails to start, said while it lasts.
+        json failing = idle;
+        failing["roles"] = json();
+        failing["roles_problem"] = "the record of the roles cannot be read now";
+        const json roles_failed = state_json(failing, view_choices(), en);
+        // An update cut short, the switch on: the cards say that the roles stay stopped, never to turn it on.
+        json cut_short = idle;
+        cut_short["roles"] = json();
+        cut_short["enabled"] = false;
+        cut_short["switched_on"] = true;
+        cut_short["update_interrupted"] = "0.10.0";
+        const json held_back = state_json(cut_short, view_choices(), en);
+        idle["roles"]["schemas"] = json::parse_or_null(R"([{"session": "s1", "schema": "main", "title": "Summer",
+            "created": true, "ended": false, "closed": false, "members": 0}])");
+        const json alone = state_json(idle, view_choices(), en);
+        idle["roles"]["schemas"] = json::parse_or_null(R"([{"session": "s1", "schema": "main", "title": "Summer",
+            "created": true, "ended": false, "closed": false, "members": 2}])");
+        const json taught = state_json(idle, view_choices(), en);
+        idle["roles"]["schemas"] = json::parse_or_null(R"([{"session": "s1", "schema": "main", "title": "Summer",
+            "created": true, "ended": false, "closed": false, "paused": true, "members": 2}])");
+        const json paused_session = state_json(idle, view_choices(), en);
+        check(ready["hero"]["title"].as_string() == text("hero_ready", en) &&
+              ready["hero"]["detail"].as_string() == text("hero_ready_detail_ask", en) &&
+              ready_own["hero"]["detail"].as_string() == text("hero_ready_detail_own", en) &&
+              unpinned["hero"]["title"].as_string() == text("hero_starting", en) &&
+              unpinned["hero"]["detail"].as_string() == text("hero_ready_detail_starting", en) &&
+              unpinned["cards"]["card_role"]["note"].as_string() == text("roles_starting_note", en) &&
+              roles_failed["cards"]["card_role"]["note"].as_string() == text("roles_stopped_note", en) &&
+              held_back["cards"]["card_role"]["note"].as_string() == text("roles_stopped_note", en) &&
+              roles_failed["hero"]["tone"].as_string() == "critical" &&
+              roles_failed["hero"]["detail"].as_string() == say("hero_roles_failed_detail", en,
+                  {{"{e}", "the record of the roles cannot be read now"}}) &&
+              lead_mixed["hero"]["title"].as_string() == text("hero_ready", en) &&
+              lead_mixed["hero"]["detail"].as_string() == text("hero_ready_detail_paused", en) &&
+              unfollowed["hero"]["detail"].as_string() == text("hero_ready_detail_follow", en) &&
+              lead_alone["hero"]["detail"].as_string() == text("hero_ready_detail_master", en) &&
+              lead_paused["hero"]["title"].as_string() == text("hero_ready", en) &&
+              lead_paused["hero"]["detail"].as_string() == text("hero_ready_detail_paused", en) &&
+              lead_creating["hero"]["detail"].as_string() == text("hero_ready_detail_creating", en) &&
+              lead_refused["hero"]["detail"].as_string() == text("hero_ready_detail_refused", en) &&
+              lead_over["hero"]["title"].as_string() == text("hero_ready", en) &&
+              lead_over["hero"]["detail"].as_string() == text("hero_ready_detail_none", en) &&
+              paused_session["hero"]["title"].as_string() == text("hero_ready", en) &&
+              alone["hero"]["title"].as_string() == text("hero_waiting_students", en) &&
+              alone["hero"]["detail"].as_string() == say("hero_waiting_students_detail", en, {{"{t}", "Summer"}}) &&
+              taught["hero"]["title"].as_string() == text("computing", en),
+            "a computer the rules let compute says whether a session of its master waits for its students or it waits "
+            "for a session, and what brings one (a master creates it or resumes it, a computer pins a master, then "
+            "joins), says the roles start while they are unread and fail while they cannot start, and computes once a "
+            "session that runs has members, neither replaced nor destroyed");
         // A component switched on whose worker cannot be confined, then a component switched off: the switch decides
         // Enable and Disable, whatever the rules let compute.
         json unconfined = sample_status();
@@ -1419,7 +1625,7 @@ namespace
             held = held && !kv.second.as_bool(false);
         check(!away["service"].as_bool(true) && away["hero"]["tone"].as_string() == "critical" &&
             away["gauges"].size() == 0 && away["events"].size() == 0 && away["values"].size() == 0 && held &&
-            away["pool"]["empty"].as_string() == text("roles_off", en),
+            away["pool"]["empty"].as_string() == text("hero_no_service", en),
             "a service that does not answer is said so, with no reading, no value and no action");
     }
 
@@ -1498,18 +1704,21 @@ namespace
             problem(v, "cpu-avx2") == "processor" && problem(v, "cpu").empty(),
             "an engine for AVX2 asked on a processor without AVX2: the engine of the next start and the reason");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
-            "reason": "processor", "set_aside": true, "retry_seconds": 412}])");
+            "reason": "processor", "set_aside": true}])");
+        s["engine_retry"] = json::parse_or_null(R"({"cpu-avx2": 412})");
         v = view_of_icon(s, json(), now, false);
         check(problem(v, "cpu-avx2") == "retry" && v.retry_minutes.count("cpu-avx2") &&
             v.retry_minutes.at("cpu-avx2") == 7, "an engine set aside for a while is tried again, whatever the reason, "
             "within the minutes left, rounded up");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
-            "reason": "load", "set_aside": true, "retry_seconds": 0}])");
+            "reason": "load", "set_aside": true}])");
+        s["engine_retry"] = json::parse_or_null(R"({"cpu-avx2": 0})");
         v = view_of_icon(s, json(), now, false);
         check(problem(v, "cpu-avx2") == "retry" && v.retry_minutes.at("cpu-avx2") == 1,
             "an engine tried again at once is said within a minute");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
             "reason": "arguments", "set_aside": true}])");
+        s.erase("engine_retry");
         check(problem(view_of_icon(s, json(), now, false), "cpu-avx2") == "failed",
             "any other reason is a set-aside until a restart or a change");
         s["accelerator"]["engines"] = json::parse_or_null(R"([{"variant": "cpu-avx2", "usable": false,
@@ -1571,6 +1780,25 @@ namespace
             fallback_said = fallback_said || f["value"].as_string() == say("engine_fallback", en,
                 {{"{e}", text("accel_cpu", en)}});
         check(fallback_said, "an engine that replaces the one chosen is not named as chosen");
+
+        // How the storage of the roles stands (0.10.0): what the workspace holds, a mark once it nears its bounds.
+        bool storage_unsaid = true;
+        for (const json& f : st["cards"]["card_workspace"]["facts"].elements())
+            storage_unsaid = storage_unsaid && f["label"].as_string() != text("fact_storage", en);
+        s["storage"] = json::parse_or_null(R"({"state": "low", "used": 3221225472})");
+        st = state_json(s, view_choices(), en);
+        bool storage_said = false;
+        for (const json& f : st["cards"]["card_workspace"]["facts"].elements())
+            storage_said = storage_said || (f["label"].as_string() == text("fact_storage", en) &&
+                f["value"].as_string() == say("storage_words_low", en, {{"{u}", "3.0 " + text("unit_gib", en)}}) &&
+                f["tone"].as_string() == "caution");
+        s["storage"] = json::parse_or_null(R"({"state": "unknown", "used": 1})");
+        st = state_json(s, view_choices(), en);
+        for (const json& f : st["cards"]["card_workspace"]["facts"].elements())
+            storage_unsaid = storage_unsaid && f["label"].as_string() != text("fact_storage", en);
+        s.erase("storage");
+        check(storage_unsaid && storage_said, "the workspace card says what the workspace holds and when it nears its "
+            "bounds, a state out of its list unsaid");
 
         // The values "Restore the default values" puts back (0.9.0): those the service gives, in the units of the rows.
         st = state_json(s, view_choices(), en);
@@ -1637,6 +1865,109 @@ namespace
             text("end_converged", language::english), "a schema with its version, the default one, and why it ended");
         check(end_words("someone_else", language::english) == "someone_else" &&
             end_words("", language::english) == "-", "an end the window does not name is said as the service says it");
+        check(end_words("session_closed", language::english) == text("end_session_closed", language::english),
+            "a session the relay closed is said so");
+    }
+
+    // The pairs of buttons (0.10.0): two actions of one card, which no state allows together.
+    void pairs_of_buttons()
+    {
+        const language en = language::english;
+        std::map<std::string, std::string> card_of;
+        for (const action_spec& a : actions())
+            card_of[a.label] = a.card;
+        bool together = !action_pairs().empty();
+        for (const auto& p : action_pairs())
+            together = together && card_of.count(p.first) && card_of.count(p.second) &&
+                !card_of[p.first].empty() && card_of[p.first] == card_of[p.second];
+        check(together, "the two actions of a pair are buttons of one card");
+        check(layout_json(en)["pairs"].size() == action_pairs().size(), "the layout gives the pairs to the page");
+        // The service on and off, a master whose session runs, is paused or ended, the schema of its pool or the
+        // entry of a new one chosen, a generation under way, a student, and a computer that follows a master.
+        std::vector<std::pair<json, std::string>> states;
+        json base = json::object();
+        base["compute"] = false;
+        base["switched_on"] = false;
+        states.emplace_back(base, std::string());
+        json on = base;
+        on["switched_on"] = true;
+        json master = on;
+        master["roles"] = pool_roles();
+        master["roles"]["master"]["created"] = true;
+        states.emplace_back(master, std::string());
+        states.emplace_back(master, std::string(new_schema));
+        json paused = master;
+        paused["roles"]["master"]["paused"] = true;
+        states.emplace_back(paused, std::string());
+        json ended = master;
+        ended["roles"]["master"]["ended"] = true;
+        states.emplace_back(ended, std::string());
+        json generating = on;
+        generating["distillation"]["step"] = "generating";
+        states.emplace_back(generating, std::string());
+        json student = on;
+        student["roles"]["student"]["session"] = "s9";
+        student["roles"]["role"]["fingerprint"] = std::string(64, 'a');
+        states.emplace_back(student, std::string());
+        json follower = student;
+        follower["roles"].erase("student");
+        states.emplace_back(follower, std::string());
+        bool apart = true, shown = true;
+        for (const auto& st : states)
+        {
+            view_choices choice;
+            choice.schema = st.second;
+            const json a = state_json(st.first, choice, en)["actions"];
+            for (const auto& p : action_pairs())
+            {
+                apart = apart && !(a[p.first].as_bool(true) && a[p.second].as_bool(true));
+                shown = shown && a[p.first].is_bool() && a[p.second].is_bool();
+            }
+        }
+        const json running = state_json(master, view_choices(), en)["actions"];
+        check(apart && shown && running["pause"].as_bool(false) && running["new_version"].as_bool(false) &&
+              !running["create"].as_bool(true), "no state allows the two actions of a pair together, and the state "
+            "says of each whether it applies");
+    }
+
+    // The page Journal (0.10.0): a page of events from the journal of the service, and its purge.
+    void journal_of_the_window()
+    {
+        json reply = json::object();
+        json events = json::array();
+        json e = json::object();
+        e["id"] = 41;
+        e["time"] = "2026-12-09T10:00:00Z";
+        e["text"] = "master: session 0123456789abcdef created";
+        events.push_back(e);
+        e["id"] = 40;
+        e["text"] = "the list of events was emptied by PC\\admin";
+        events.push_back(e);
+        reply["events"] = events;
+        reply["more"] = true;
+        reply["total"] = 120;
+        const json page = journal_page(reply);
+        check(page["ok"].as_bool(false) && page["events"].size() == 2 && page["events"][0]["id"].as_int() == 41 &&
+              page["events"][0]["role"].as_string() == "master" &&
+              page["events"][0]["text"].as_string() == "session 0123456789abcdef created" &&
+              page["events"][1]["role"].as_string() == "service" && page["more"].as_bool(false) &&
+              page["total"].as_int() == 120, "a page of the journal gives each event its role, its words and its "
+            "number, and tells what remains");
+        json refused = json::object();
+        refused["error"] = "the list of events is read by an administrator";
+        refused["administrator"] = true;
+        const json closed = journal_page(refused);
+        check(!closed["ok"].as_bool(true) && closed["administrator"].as_bool(false) &&
+              !journal_page(json())["ok"].as_bool(true), "a journal refused or a service silent gives no page");
+        const action_spec* purge = nullptr;
+        for (const action_spec& a : actions())
+            if (std::string(a.label) == "purge_journal")
+                purge = &a;
+        check(purge && purge->reach == action_reach::local && *purge->confirm,
+            "the purge of the journal is a change of the first tier that the page confirms");
+        const action_requests r = requests_of("purge_journal", form(), json::object());
+        check(r.requests.size() == 1 && r.requests[0]["type"].as_string() == "journal_purge",
+            "the purge of the journal sends its request alone");
     }
 }
 
@@ -1743,6 +2074,88 @@ namespace
     }
 }
 
+namespace
+{
+    /*
+        The status by revision (0.10.0, common/status_parts.h): a status splits into its live and settled members; a
+        short answer of the revision held updates its live members and gives the view the whole status would give,
+        one of another revision or with nothing held is not taken, a whole status without revision replaces the one
+        held; the revision moves with the settled part and the serials of the roles and of the models alone.
+    */
+    void status_by_revision()
+    {
+        const json full = json::parse_or_null(R"({"version": "0.10.0", "compute": true, "reasons": [],
+            "readings": {"cpu_load": 0.2, "disk_free": 5e10}, "administration": {"open": false},
+            "account": {"known": true}, "enabled": true, "switched_on": true, "budget": 10737418240,
+            "workspace": "C:\\ProgramData\\Albireo-Training\\workspace",
+            "roles": {"role": "student", "student": {"session": "s1", "title": "Session", "round": 3}},
+            "revision": "00112233aabbccdd-4"})");
+        json live, settled;
+        split_status(full, live, settled);
+        check(live.contains("compute") && live.contains("readings") && live.contains("administration") &&
+            live.contains("account") && !live.contains("roles") && settled.contains("roles") &&
+            settled.contains("budget") && !settled.contains("revision") && !live.contains("revision") &&
+            live.size() + settled.size() + 1 == full.size(), "a status splits into its live and settled members");
+        json held;
+        std::string revision;
+        json short_answer = json::parse_or_null(R"({"unchanged": true, "revision": "00112233aabbccdd-4",
+            "version": "0.10.0", "compute": false, "reasons": ["user_active"], "readings": {"cpu_load": 0.9,
+            "disk_free": 4e10}, "account": {"known": true}})");
+        check(!take_status(held, revision, short_answer) && revision.empty() && held.is_null(),
+            "a short answer with nothing held is not taken");
+        check(take_status(held, revision, full) && revision == "00112233aabbccdd-4" && !held.contains("revision") &&
+            held["roles"]["student"]["round"].as_int() == 3, "a whole status replaces the one held with its revision");
+        check(take_status(held, revision, short_answer) && !held["compute"].as_bool(true) &&
+            held["readings"]["cpu_load"].as_double() == 0.9 && !held.contains("administration") &&
+            held["roles"]["student"]["round"].as_int() == 3 && held["budget"].as_double() == 10737418240.0,
+            "a short answer of the revision held updates its live members, the settled ones kept");
+        json whole = full;
+        whole.erase("revision");
+        whole.erase("administration");
+        whole["compute"] = false;
+        whole["reasons"] = short_answer["reasons"];
+        whole["readings"] = short_answer["readings"];
+        for (const language l : {language::english, language::french})
+            check(state_json(held, view_choices(), l).dump() == state_json(whole, view_choices(), l).dump(),
+                "the status updated by a short answer gives the view the whole status gives");
+        json later = short_answer;
+        later["moving"] = 7;
+        json overlaid = held;
+        std::string same = revision;
+        check(take_status(overlaid, same, later) && overlaid["moving"].as_int() == 7 &&
+            overlaid["roles"]["student"]["round"].as_int() == 3,
+            "a member a later service moves by itself, in a short answer, moves here too");
+        json other = short_answer;
+        other["revision"] = "00112233aabbccdd-5";
+        const json before = held;
+        check(!take_status(held, revision, other) && revision.empty() && held == before,
+            "a short answer of another revision is not taken, the revision held forgotten");
+        json former = full;
+        former.erase("revision");
+        former["compute"] = true;
+        check(take_status(held, revision, former) && revision.empty() && held["compute"].as_bool(false),
+            "the whole status of a service of an earlier version replaces the one held, without revision");
+
+        status_revisions kept("00112233aabbccdd");
+        json pass = full;
+        pass.erase("revision");
+        const bool first = kept.keep(pass, 0, 0);
+        const std::string r1 = kept.revision();
+        pass["readings"]["cpu_load"] = 0.5;
+        pass["compute"] = false;
+        const bool live_moved = kept.keep(pass, 0, 0);
+        pass["budget"] = 1;
+        const bool settled_moved = kept.keep(pass, 0, 0);
+        const bool roles_moved = kept.keep(pass, 1, 0);
+        const bool models_moved = kept.keep(pass, 1, 1);
+        check(first && r1 == "00112233aabbccdd-1" && !live_moved && settled_moved && roles_moved && models_moved &&
+            kept.revision() == "00112233aabbccdd-4" && kept.live()["readings"]["cpu_load"].as_double() == 0.5 &&
+            kept.settled()["budget"].as_int() == 1 && !kept.settled().contains("compute"),
+            "the revision moves with the settled part and the serials of the roles and of the models, never with "
+            "the live members");
+    }
+}
+
 int main()
 {
     try
@@ -1761,12 +2174,16 @@ int main()
         window_requests();
         layout_of_the_view();
         refusals_and_confirmations();
+        tiers_and_confirmations();
         state_of_the_view();
         rules_of_the_activity();
         engines_and_defaults();
         waiting_in_the_pool();
         sentences_of_the_window();
+        pairs_of_buttons();
+        journal_of_the_window();
         staged_requests();
+        status_by_revision();
     }
     catch (const std::exception& e)
     {

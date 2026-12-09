@@ -9,7 +9,8 @@
     identity finds and a directory without that identifier does not list. The master names its session
     and publishes its description signed by its identity; each student finds the session by the lookup
     identifier, opens the description against the identity it pinned, subscribes and runs in a thread
-    of its own, speaking to the relay over HTTP only. An installation without the key of the
+    of its own, speaking to the relay over HTTP only. The relay names its routes of version 0.10.0,
+    and a member reads its boxes and its room in one request. An installation without the key of the
     infrastructure cannot join the session on the relay. The session
     trains a small form of Cygnus for five rounds; one student leaves after the second, and the relay
     then refuses it the box of all. The two others end with the state of the master to the last bit,
@@ -19,10 +20,12 @@
 */
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <utility>
 #include <dlib/dnn.h>
 #include "../../albireo/host/crypto.h"
 #include "../core/http_relay.h"
@@ -171,6 +174,11 @@ namespace
 
 int main(int argc, char** argv)
 {
+#if defined(SIGPIPE)
+    // A request that a stop ends may still write to its socket, shut down meanwhile: the error tells it, as on
+    // Windows, and no signal ends the program (0.10.0).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     if (argc < 2)
     {
         std::printf("usage: test_relay_round <address of the relay>\n");
@@ -181,6 +189,9 @@ int main(int argc, char** argv)
     {
         http_relay master_relay(base, to_hex(random_bytes(32)));
         check(master_relay.register_installation().size() == 32, "the master registers its installation");
+        // Every answer of the relay names the routes of this version, which the client takes up (0.10.0).
+        check(master_relay.feature("poll") && master_relay.feature("bans"),
+            "the relay names its routes poll and bans, which the client takes up");
         // The identity of the master of this infrastructure: its fingerprint derives where the relay
         // lists its sessions and what writes a subscription to them, and every student pins it.
         const key_pair identity = key_pair::generate();
@@ -269,6 +280,18 @@ int main(int argc, char** argv)
         try { outsider.collect(session, "all", 0); }
         catch (const relay_failure& f) { refused = f.status() == 403; }
         check(refused, "an installation that is no member reads nothing");
+        // A member reads its own box, the box of all and its room in one request (0.10.0).
+        {
+            relay_poll_request q;
+            q.boxes.push_back(std::make_pair("s." + students[0]->key_id(), 0LL));
+            q.boxes.push_back(std::make_pair(std::string("all"), 0LL));
+            q.space = true;
+            const unsigned long long before = relays[0]->requests();
+            const relay_poll_answer a = relays[0]->poll(session, q);
+            check(relays[0]->requests() - before == 1 && a.messages.size() == 2 && a.refused.size() == 2 &&
+                !a.refused[0] && !a.refused[1] && !a.closed && a.space.objects > 0,
+                "a member reads its boxes and its room in one request");
+        }
 
         std::atomic<bool> done(false);
         std::atomic<int> errors(0);

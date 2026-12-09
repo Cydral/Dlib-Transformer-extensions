@@ -3,6 +3,12 @@
 #ifndef ALBIREO_TRAINING_WINDOWS_SERVICE_ASK_H_
 #define ALBIREO_TRAINING_WINDOWS_SERVICE_ASK_H_
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <system_error>
+#include <thread>
+
 #include "../../albireo/common/json.h"
 #include "../core/channel.h"
 #include "service_pipe.h"
@@ -40,6 +46,77 @@ namespace win
             return false;
         reply = json::parse_or_null(frame);
         return reply.is_object();
+    }
+
+    /*
+        Runs ask(), a request to the service made on the calling thread, within seconds (0.10.0): a service that
+        accepts the connection and does not answer has the reads and writes of that thread cancelled
+        (CancelSynchronousIo), again every fifth of a second until ask() returns, which then fails. For a thread that
+        must stay responsive, the one of the icon or of an installer. A request that cannot be bounded, its watcher
+        not started, is not made; one that throws fails, its watcher ended first.
+    */
+    template <typename asking>
+    inline bool within_seconds(int seconds, asking ask)
+    {
+        // What the watcher shares with the calling thread, which ends the watcher whatever way ask() returns.
+        struct watch
+        {
+            HANDLE self = nullptr;
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            std::thread watcher;
+
+            ~watch()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    done = true;
+                }
+                cv.notify_all();
+                if (watcher.joinable())
+                    watcher.join();
+                if (self)
+                    CloseHandle(self);
+            }
+        } w;
+        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &w.self, 0, FALSE,
+                DUPLICATE_SAME_ACCESS))
+        {
+            w.self = nullptr;
+            return false;
+        }
+        try
+        {
+            w.watcher = std::thread([&w, seconds] {
+                std::unique_lock<std::mutex> lock(w.m);
+                if (w.cv.wait_for(lock, std::chrono::seconds(seconds), [&] { return w.done; }))
+                    return;
+                while (!w.done)
+                {
+                    CancelSynchronousIo(w.self);
+                    w.cv.wait_for(lock, std::chrono::milliseconds(200), [&] { return w.done; });
+                }
+            });
+        }
+        catch (const std::system_error&)
+        {
+            return false;
+        }
+        try
+        {
+            return ask();
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
+
+    // ask_service() within seconds (within_seconds()).
+    inline bool ask_service_within(const json& request, json& reply, int seconds)
+    {
+        return within_seconds(seconds, [&] { return ask_service(request, reply); });
     }
 }
 }

@@ -146,6 +146,7 @@ namespace training
         s.upload_bytes_per_second = o.number("upload_bytes_per_second", 1e4, 1e10, s.upload_bytes_per_second);
         s.download_bytes_per_second = o.number("download_bytes_per_second", 1e4, 1e10,
             s.download_bytes_per_second);
+        s.inventory_minutes = o.number("inventory_minutes", 5, 1440, s.inventory_minutes);
         if (o.has("schedule"))
         {
             const json& list = o.array("schedule", 28);
@@ -198,6 +199,7 @@ namespace training
         j["keep_worker_seconds"] = keep_worker_seconds;
         j["upload_bytes_per_second"] = upload_bytes_per_second;
         j["download_bytes_per_second"] = download_bytes_per_second;
+        j["inventory_minutes"] = inventory_minutes;
         json windows = json::array();
         for (const auto& w : schedule)
         {
@@ -284,12 +286,18 @@ namespace training
         return b;
     }
 
-    std::string storage_state(long long used, long long budget, double free_bytes, double reserve_bytes)
+    std::string storage_state(long long used, long long budget, double free_bytes, double reserve_bytes,
+        const std::string& previous)
     {
-        if ((budget > 0 && used >= budget) || (free_bytes >= 0 && free_bytes < reserve_bytes))
+        // A state left behind keeps its hold for 5 % of the budget and of the reserve beyond its threshold.
+        const double margin_full = previous == "full" ? 0.05 : 0.0;
+        const double margin_low = previous == "full" || previous == "low" ? 0.05 : 0.0;
+        const double u = static_cast<double>(used), b = static_cast<double>(budget);
+        if ((budget > 0 && u >= (1.0 - margin_full) * b) ||
+            (free_bytes >= 0 && free_bytes < (1.0 + margin_full) * reserve_bytes))
             return "full";
-        if ((budget > 0 && static_cast<double>(used) >= 0.9 * static_cast<double>(budget)) ||
-            (free_bytes >= 0 && free_bytes < 1.25 * reserve_bytes))
+        if ((budget > 0 && u >= (0.9 - margin_low) * b) ||
+            (free_bytes >= 0 && free_bytes < (1.25 + margin_low) * reserve_bytes))
             return "low";
         return "ok";
     }

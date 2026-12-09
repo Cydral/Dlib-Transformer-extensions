@@ -15,7 +15,7 @@
 
 /*
     The corpus of a student (section 6, steps 2 to 7): the text of each admitted document is
-    read, its secrets removed, checked against the criteria of the frozen policy, pseudonymized
+    read, its secrets removed, checked against the criteria of the policy of the corpus, pseudonymized
     when the policy asks for it, and written in the corpus format of dlib (<<<doc>>>) as a file of
     the workspace sealed under the data key of the session. Each document considered gets an
     entry of the journal, sealed under the key of the journal and named by a keyed hash of its
@@ -163,16 +163,20 @@ namespace training
                 - A walk that throws ends the inventory before any document is decided; a reader
                   that throws inventory_stopped ends it at that document, the documents decided
                   before it keeping their decision: in both cases no document leaves the corpus
-                  for not being listed, and the exception reaches the caller.
+                  for not being listed, and the exception reaches the caller. stopped, when given,
+                  is asked before each document: true ends the inventory there as a reader that
+                  throws inventory_stopped does (0.10.0).
                 - A file of the corpus that the workspace cannot remove (held by another process)
                   never ends the inventory: its document leaves the corpus, its file still named
                   by the registry, and each later inventory removes the file once it can, as it
                   removes a file of the corpus that no document names.
         !*/
         counts update(const walker& walk, int64_t now, const reader& read, const pseudonymizer& pseudo,
-            const std::string& writer = std::string(), const readiness& ready = readiness());
+            const std::string& writer = std::string(), const readiness& ready = readiness(),
+            const std::function<bool()>& stopped = std::function<bool()>());
         counts update(const inventory_scope& scope, int64_t now, const reader& read, const pseudonymizer& pseudo,
-            const std::string& writer = std::string(), const readiness& ready = readiness());
+            const std::string& writer = std::string(), const readiness& ready = readiness(),
+            const std::function<bool()>& stopped = std::function<bool()>());
 
         // The policy of the corpus, which its construction fixed: the folders of an account stay apart from it.
         const effective_policy& policy() const { return policy_; }

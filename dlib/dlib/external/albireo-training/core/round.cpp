@@ -23,6 +23,61 @@ namespace albireo
 {
 namespace training
 {
+    namespace
+    {
+        // The scope of this thread (set_thread_scope()), null on any other thread.
+        thread_local stop_scope* thread_scope_of = nullptr;
+    }
+
+    void stop_scope::stop()
+    {
+        stopped_ = true;
+        std::function<void()> end;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            end = held_;
+        }
+        if (end)
+            end();
+    }
+
+    void stop_scope::hold(const std::function<void()>& end_request)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            held_ = end_request;
+        }
+        // Either stop() finds the request, or the request finds the stop.
+        if (stopped_ && end_request)
+            end_request();
+    }
+
+    void stop_scope::release()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        held_ = nullptr;
+    }
+
+    void set_thread_scope(stop_scope* scope)
+    {
+        thread_scope_of = scope;
+    }
+
+    stop_scope* thread_scope()
+    {
+        return thread_scope_of;
+    }
+
+    bool thread_stopped()
+    {
+        return thread_scope_of && thread_scope_of->stopped();
+    }
+
+    const std::atomic<bool>* thread_stop_flag()
+    {
+        return thread_scope_of ? &thread_scope_of->flag() : nullptr;
+    }
+
 
     // ---------------------------------------------------------------------------------------
 
@@ -79,6 +134,38 @@ namespace training
     {
         if (quota_ > 0 && bytes > 0 && stored_locked(session) + bytes > quota_)
             throw memory_full(retry_after_);
+    }
+
+    relay_poll_answer relay::poll(const std::string& session, const relay_poll_request& q)
+    {
+        relay_poll_answer a;
+        for (size_t i = 0; i < q.boxes.size(); ++i)
+        {
+            bool refused = false;
+            std::vector<std::pair<long long, std::string>> messages;
+            if (i == 0)
+                messages = collect(session, q.boxes[i].first, q.boxes[i].second);
+            else
+            {
+                try
+                {
+                    messages = collect(session, q.boxes[i].first, q.boxes[i].second);
+                }
+                catch (const unavailable& e)
+                {
+                    // A box the relay refuses for good is no failure of the poll.
+                    if (e.transient() || e.full() || !e.answered() || e.closed())
+                        throw;
+                    refused = true;
+                }
+            }
+            a.messages.push_back(std::move(messages));
+            a.refused.push_back(refused);
+            a.more.push_back(false);
+        }
+        if (q.space)
+            a.space = space(session);
+        return a;
     }
 
     long long memory_relay::stored(const std::string& session)
@@ -336,6 +423,22 @@ namespace training
         return std::max<long long>(1, static_cast<long long>(static_cast<double>(base) * f));
     }
 
+    void relay_outbox::clear()
+    {
+        items_.clear();
+        group_ = 0;
+        stored_.clear();
+        expires_.clear();
+        sent_.clear();
+        withdrawn_.clear();
+        uncertain_.clear();
+        unanswered_.clear();
+        admitted_.clear();
+        waiting_until_ = 0;
+        quota_until_ = 0;
+        ++revision_;
+    }
+
     void relay_outbox::withdraw(long long group)
     {
         // An operation refused in part goes as a whole: its other sendings are dropped, and the objects
@@ -386,6 +489,8 @@ namespace training
                 withdraw(g);
             }
         }
+        // A batch of deposits the relay refused for good is sent again one deposit at a time.
+        bool one_by_one = false;
         while (!items_.empty())
         {
             const long long group = items_.front().group;
@@ -416,6 +521,72 @@ namespace training
             // answer is lost may have reached the relay, which the withdrawal of the operation then cleans.
             if (group != 0 && i.k == kind::chunk)
                 stored_[group].insert(i.name);
+            /*
+                A run of deposits to the boxes of members and of removals of keys, outside any operation, leaves in
+                two requests (0.10.0): its deposits in one batch, then its removals, so that each key reads what
+                tells it its removal before it goes. The run ends at any other sending, a message to all among them,
+                at 512 messages or 2 MiB. Deposits sent and removals refused, the deposits leave the queue.
+            */
+            const size_t run = one_by_one ? 0 : member_run();
+            if (run > 1)
+            {
+                try
+                {
+                    std::vector<std::pair<std::string, std::string>> records;
+                    std::vector<std::string> keys;
+                    for (size_t k = 0; k < run; ++k)
+                        if (items_[k].k == kind::deposit)
+                            records.push_back(std::make_pair(items_[k].name, items_[k].bytes));
+                        else
+                            keys.push_back(items_[k].name);
+                    if (!records.empty())
+                    {
+                        if (records.size() == 1)
+                            r.deposit(session, records[0].first, records[0].second);
+                        else
+                            r.deposit_many(session, records);
+                        for (size_t k = run; k-- > 0;)
+                            if (items_[k].k == kind::deposit)
+                                items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(k));
+                    }
+                    if (!keys.empty())
+                    {
+                        r.leave_many(session, keys);
+                        items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(keys.size()));
+                    }
+                    waiting_until_ = 0;
+                    continue;
+                }
+                catch (const unavailable& ex)
+                {
+                    if (ex.closed() || ex.transient())
+                        throw;
+                    if (ex.full())
+                    {
+                        if (wait_for_room_)
+                        {
+                            if (free_held(r, session, 1, refused))
+                                continue;
+                            throw;
+                        }
+                        if (now > 0)
+                        {
+                            waiting_until_ = now + pause(ex.retry_after());
+                            return refused;
+                        }
+                    }
+                    // Refused for good: each sending of the run goes on its own, so that one refused takes no
+                    // other with it.
+                    one_by_one = true;
+                    continue;
+                }
+                catch (const std::invalid_argument&)
+                {
+                    // A batch out of the form of the relay: each sending goes on its own as well.
+                    one_by_one = true;
+                    continue;
+                }
+            }
             try
             {
                 switch (i.k)
@@ -473,9 +644,16 @@ namespace training
             }
             catch (const unavailable& ex)
             {
-                // The quota of the day of this computer refused the sending (D31): its operation goes now, its
-                // values back to its engine, and the sendings behind it leave, its messages first of all.
-                if (ex.quota())
+                // A session the relay closed takes nothing more: the runner of the engine ends (0.10.0).
+                if (ex.closed())
+                    throw;
+                /*
+                    The quota of the day of this computer refused the sending (D31): its operation goes now, its
+                    values back to its engine, and the sendings behind it leave, its messages first of all. The outbox
+                    of a master, which waits for room, keeps its sendings instead, a refusal of the transfers of its
+                    day being transient there: the members never read the manifest of chunks it dropped (0.10.0).
+                */
+                if (ex.quota() && !wait_for_room_)
                 {
                     refused.push_back(std::string("the quota of a day of this computer refused a sending: ") +
                         ex.what());
@@ -538,6 +716,33 @@ namespace training
             items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(taken));
         }
         return refused;
+    }
+
+    size_t relay_outbox::member_run() const
+    {
+        size_t count = 0, records = 0, bytes = 0;
+        for (const item& f : items_)
+        {
+            const bool member_box = f.k == kind::deposit && f.group == 0 && f.tag.empty() && f.name.size() > 2 &&
+                f.name.compare(0, 2, "s.") == 0;
+            const bool removal = f.k == kind::leave && f.group == 0;
+            if (!member_box && !removal)
+                break;
+            if (member_box)
+            {
+                // A message a batch cannot carry (empty, or beyond the 1 MiB of a message) goes alone, refused
+                // there with its reason.
+                if (records + 1 > 512 || bytes + f.bytes.size() > (2u << 20) || f.bytes.empty() ||
+                        f.bytes.size() > (1u << 20))
+                    break;
+                ++records;
+                bytes += f.bytes.size();
+            }
+            else if (count - records >= 256)
+                break;
+            ++count;
+        }
+        return count;
     }
 
     bool relay_outbox::free_held(relay& r, const std::string& session, size_t from, std::vector<std::string>& refused)
@@ -1232,6 +1437,11 @@ namespace training
         return false;
     }
 
+    int storage_rank(const std::string& state)
+    {
+        return state == "full" ? 2 : state == "low" ? 1 : 0;
+    }
+
     std::string pack_documents(const std::vector<std::string>& documents)
     {
         size_t total = 0;
@@ -1450,6 +1660,10 @@ namespace training
         // What a member tells of its generation, kept for the window of its master: nothing a round reads.
         if (body.contains("teacher") && !teachers_.empty())
             m.teacher_report = body["teacher"];
+        // And of its storage (0.10.0), which the wire checked: the window of the master marks a computer short of
+        // room.
+        if (body.contains("storage"))
+            m.storage = body["storage"].as_string();
     }
 
     std::string master_engine::digest() const
@@ -1468,6 +1682,9 @@ namespace training
 
     void master_engine::flush_quietly()
     {
+        // The decisions of a batch of orders leave with the step that follows it (defer_sendings()).
+        if (deferred_)
+            return;
         try
         {
             flush();
@@ -1481,6 +1698,10 @@ namespace training
     void master_engine::publish(const std::string& type, const json& body)
     {
         rekey();
+        // Any message to all renews the lease of the members (0.10.0), but an idle one, which a member of an
+        // earlier version does not read.
+        if (type != "idle")
+            published_at_ = now_;
         const std::string blob = sign_envelope(new_envelope(session_, type, epoch_, ++seq_, "*", now_, body), sign_);
         outbox_.deposit("all", seal_for_session(blob, session_, epoch_, content_key_));
     }
@@ -1633,6 +1854,7 @@ namespace training
             m.resyncs = entry.second.resyncs;
             m.in_cohort = cohort_all_ || cohort_rank(cohort_seed_, entry.first) < cohort_below_;
             m.contributed = heard_.count(entry.first) != 0;
+            m.storage = entry.second.storage;
             teacher_of(entry.second, m);
             contribution_of(entry.second, m);
             out.push_back(m);
@@ -1826,13 +2048,21 @@ namespace training
         target = std::min(target, std::floor(static_cast<double>(settings_.round_memory_bytes) / update));
         if (fold_seconds_ > 0)
             target = std::min(target, std::floor(0.8 * static_cast<double>(settings_.round_seconds) / fold_seconds_));
+        room_wait_ = 0;
         if (!ignore_room)
         {
-            const relay_space room = relay_.space(session_);
+            const double before_room = target;
+            // The room the poll of this step read, else asked now.
+            const relay_space room = polled_room_ ? polled_space_ : relay_.space(session_);
+            polled_room_ = false;
             if (room.members >= 0)
                 target = std::min(target, std::floor(0.9 * static_cast<double>(room.members) / update));
             if (room.member_limit >= 0 && static_cast<double>(room.member_limit) < update)
                 target = 0;
+            // A room too small for the round: the pause the relay gave, a minute when it gave none (0.10.0).
+            if (target < before_room && static_cast<long long>(std::max(0.0, target)) < settings_.min_students &&
+                    static_cast<long long>(before_room) >= settings_.min_students)
+                room_wait_ = room.retry_after > 0 ? std::min<long long>(room.retry_after, 3600) : 60;
         }
         const long long count = static_cast<long long>(std::max(0.0, target));
         if (count < settings_.min_students)
@@ -1859,18 +2089,46 @@ namespace training
         return true;
     }
 
-    long long master_engine::poll_seconds() const
+    long long master_engine::poll_bound() const
     {
-        // Two requests at each poll of a member, within the rate given for the relay, and four polls in a
-        // round at least, so that no member misses a phase; a cohort of the size the room allows keeps
-        // both bounds for the sessions the relay holds.
-        const double seconds = 2 * static_cast<double>(members_.size()) / settings_.relay_requests_per_second;
         long long bound = std::max<long long>(10, std::min<long long>(3600, settings_.round_seconds / 4));
         // Four polls in each stage of a secure aggregation too.
         if (settings_.secure_aggregation)
             bound = std::max<long long>(10, std::min<long long>(bound, settings_.secure_stage_seconds / 4));
+        return bound;
+    }
+
+    long long master_engine::poll_seconds() const
+    {
+        // Two requests at each poll of a member, within the rate given for the relay, and four polls in a
+        // round at least, so that no member misses a phase; a cohort of the size the room allows keeps
+        // both bounds for the sessions the relay holds. A member of this version polls in one request where
+        // the relay has its route (http_relay::poll()), one of an earlier version in two: the pace counts two.
+        const double seconds = 2 * static_cast<double>(members_.size()) / settings_.relay_requests_per_second;
+        const long long bound = poll_bound();
         return std::max<long long>(std::min<long long>(60, bound),
             std::min<long long>(bound, static_cast<long long>(std::ceil(seconds))));
+    }
+
+    void master_engine::tell_idle(const std::string& reason, long long now)
+    {
+        /*
+            A session that opens no round for a while, paused, below its quorum or without room on the relay, tells
+            its members to read their boxes at the slowest pace that still gives four polls in a round (0.10.0): once
+            it waited the pace of the rounds, again when its reason changes, ten minutes apart at least, never while
+            its sendings wait for room. The next round brings the pace of the rounds back.
+        */
+        if (idle_since_ == 0)
+            idle_since_ = now;
+        if (blocked_ || reason == idle_told_ || now - idle_since_ < poll_seconds() ||
+                (idle_told_at_ > 0 && now - idle_told_at_ < 600))
+            return;
+        json body = json::object();
+        body["poll"] = poll_bound();
+        body["reason"] = reason;
+        publish("idle", body);
+        idle_told_ = reason;
+        idle_told_at_ = now;
     }
 
     std::string master_engine::stop_reason(long long now) const
@@ -1998,6 +2256,8 @@ namespace training
 
     void master_engine::join_members()
     {
+        // The members admitted at this boundary alone (announce_round(), 0.10.0).
+        admitted_.clear();
         if (joining_.empty() && resyncing_.empty())
             return;
         // The key a joining member receives is the one of the epoch the next contents go under.
@@ -2051,6 +2311,7 @@ namespace training
             send_teacher(j.first, m);
             members_[j.first] = m;
             a.waiting.push_back(j.first);
+            admitted_.insert(j.first);
         }
         joining_.clear();
         // A member that asked for the state again receives it the same way, with the key of the epoch and
@@ -2087,6 +2348,43 @@ namespace training
         resyncing_.clear();
         if (a.waiting.empty())
             contributed(std::string());
+    }
+
+    bool master_engine::withdrawn(const std::string& signer, const std::string& inner)
+    {
+        // The signing key of a computer that asked to join, or that joins, as its request gave it.
+        std::string der;
+        for (const subscription_request& q : pending_)
+            if (q.key_id == signer)
+                der = q.sign_der;
+        const auto j = joining_.find(signer);
+        if (der.empty() && j != joining_.end())
+            der = j->second.sign_der;
+        if (der.empty())
+            return false;
+        const envelope e = open_signed(inner, der);
+        if (e.type != "unsubscribe")
+            return false;
+        if (e.session != session_ || e.to != sign_.key_id())
+            throw schema_error("message for another session or another recipient");
+        /*
+            It leaves before it became a member (0.10.0): its request goes, or its acceptance with what waited to
+            reach it, no exclusion following it, and its key comes back no more; the administrator no longer sees a
+            request that the computer withdrew.
+        */
+        moved_to_.erase(signer);
+        outbox_.leave(signer);
+        remember_removed(signer);
+        for (size_t i = 0; i < pending_.size(); ++i)
+            if (pending_[i].key_id == signer)
+            {
+                pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        pending_seq_.erase(signer);
+        if (j != joining_.end())
+            joining_.erase(j);
+        return true;
     }
 
     void master_engine::on_subscription(const std::string& inner)
@@ -2221,8 +2519,24 @@ namespace training
     bool master_engine::read_inbox()
     {
         bool moved = false;
-        for (const auto& b : relay_.collect(session_, "master", after_))
+        /*
+            The box of the master, and in the train phase, when a round may open at this step, the room of the relay
+            for its cohort, read in one poll where the relay has the route (0.10.0).
+        */
+        relay_poll_request q;
+        q.boxes.push_back(std::make_pair(std::string("master"), after_));
+        q.space = phase_ == phase::train && !paused_ && !blocked_ && room_retry_at_ <= now_ &&
+            static_cast<long long>(members_.size()) >= settings_.min_students;
+        const relay_poll_answer polled = relay_.poll(session_, q);
+        if (polled.messages.size() != 1 || polled.more.size() != 1)
+            throw relay_unavailable("the relay answered a poll outside its form");
+        polled_space_ = polled.space;
+        polled_room_ = q.space;
+        moved = polled.more[0];
+        for (const auto& b : polled.messages[0])
         {
+            if (b.first <= after_)
+                continue;
             after_ = b.first;
             moved = true;
             // The member whose signature a message carries, once checked: a refusal of it counts against it.
@@ -2237,6 +2551,9 @@ namespace training
                     // A key the session removed may still have messages on their way, refused as its own.
                     if (removed_.count(signer))
                         throw schema_error("message of a key removed from the session");
+                    // A computer that asked to join, or that joins, and leaves before it became a member (0.10.0).
+                    if (withdrawn(signer, inner))
+                        continue;
                     on_subscription(inner);
                     continue;
                 }
@@ -2344,6 +2661,15 @@ namespace training
         return true;
     }
 
+    void master_engine::end_closed(const std::string& reason)
+    {
+        if (phase_ == phase::done)
+            return;
+        end_reason_ = reason;
+        phase_ = phase::done;
+        outbox_.clear();
+    }
+
     void master_engine::dissolve(const std::string& reason)
     {
         if (phase_ == phase::done)
@@ -2369,6 +2695,7 @@ namespace training
         // room stops no reading: the master still takes the updates, drops what it refuses and
         // acknowledges what it read, which give room back, and starts no round until room comes back.
         blocked_ = false;
+        polled_room_ = false;
         try
         {
             flush();
@@ -2389,7 +2716,8 @@ namespace training
     {
         if (lease_at_ == 0)
             lease_at_ = now;
-        if (phase_ != phase::done && now - lease_at_ >= lease_seconds)
+        // A day without a message to all renews the lease of the members: the rounds renew it otherwise (0.10.0).
+        if (phase_ != phase::done && now - std::max(lease_at_, published_at_) >= lease_seconds)
         {
             json body = json::object();
             body["until"] = now + lease_days * 86400;
@@ -2432,7 +2760,10 @@ namespace training
                 // A session its administrator paused opens no round and ends on none of its conditions; its
                 // members keep their place, and the conditions apply again from its resumption.
                 if (paused_)
+                {
+                    tell_idle("paused", now);
                     return moved;
+                }
                 // The conditions that end the session.
                 const std::string why = stop_reason(now);
                 if (!why.empty())
@@ -2441,7 +2772,17 @@ namespace training
                     return true;
                 }
                 if (static_cast<long long>(members_.size()) < settings_.min_students || blocked_)
+                {
+                    if (!blocked_)
+                        tell_idle("quorum", now);
                     return moved;
+                }
+                // A relay that left no room for a round is asked again at the pause it gave (0.10.0).
+                if (room_retry_at_ > now)
+                {
+                    tell_idle("room", now);
+                    return moved;
+                }
                 // A relay without room for the smallest round starts none: the room comes back as the
                 // retention and the members free it. The size of the largest update of the last round
                 // sizes the next cohort, within what the codec of the session gives.
@@ -2453,9 +2794,12 @@ namespace training
                     if (!waiting_room_)
                         refuse("the relay leaves no room for the updates of a round: the round waits");
                     waiting_room_ = true;
+                    room_retry_at_ = room_wait_ > 0 ? now + room_wait_ : 0;
+                    tell_idle("room", now);
                     return moved;
                 }
                 waiting_room_ = false;
+                room_retry_at_ = 0;
                 floors_.push_back(std::make_pair(round_, last_position_));
                 if (last_taken_at_ == 0)
                     last_taken_at_ = now;
@@ -2492,6 +2836,9 @@ namespace training
 
     void master_engine::announce_round(long long now)
     {
+        // A round ends the wait an idle message told: the round gives its pace.
+        idle_told_.clear();
+        idle_since_ = 0;
         // The command to train, to the cohort drawn, until the deadline.
         json body = json::object();
         body["round"] = round_;
@@ -2528,6 +2875,17 @@ namespace training
         expected_ = selected_;
         for (const std::string& id : resyncing_)
             expected_.erase(id);
+        /*
+            A member admitted at this boundary reads its acceptance and the state before it trains (0.10.0): the
+            round waits for it only when it waits for no other member, its update taken if it comes in time.
+        */
+        size_t others = 0;
+        for (const std::string& id : expected_)
+            others += admitted_.count(id) ? 0 : 1;
+        if (others > 0)
+            for (const std::string& id : admitted_)
+                expected_.erase(id);
+        admitted_.clear();
         sent_.clear();
     }
 
@@ -3801,6 +4159,10 @@ namespace training
         // its master may have taken it, and the student still evaluates its round when asked.
         std::vector<long long> sent, withdrawn, uncertain;
         outbox_.take_finished(sent, withdrawn, &uncertain);
+        // An update, an evaluation or an input of a secure aggregation reached the relay for the master: the master
+        // heard this member, which needs no report of the day to keep its place (0.10.0).
+        if (!sent.empty())
+            told_master_at_ = now_;
         for (long long g : sent)
             unsent_.erase(g);
         for (long long g : withdrawn)
@@ -3827,9 +4189,19 @@ namespace training
     long long student_engine::poll_after(long long now) const
     {
         long long wait = poll_;
-        // A member outside the cohort of a round has nothing to do before its end.
+        /*
+            A member outside the cohort of a round reads its boxes at the pace of the session, a minute at least,
+            and never after the end of the round (0.10.0): a next round that comes early reaches it in time.
+        */
         if (skipped_round_ == round_ && deadline_ > now)
-            wait = std::max(wait, std::min<long long>(deadline_ - now, 6 * 3600));
+            wait = std::min<long long>(deadline_ - now, std::max<long long>(poll_, 60));
+        /*
+            A request its master has not answered for a day reads its box once a quarter of a round, once an hour when
+            rounds last longer (0.10.0): its acceptance comes with the state of a boundary, which a master keeps for
+            four admissions; a state already dropped is asked again at once.
+        */
+        if (keys_.empty() && subscribed_at_ > 0 && now - subscribed_at_ > 86400)
+            wait = std::max(wait, std::max<long long>(10, std::min<long long>(3600, settings_.round_seconds / 4)));
         // A download the quota of the day of this computer refused waits for the day that takes it.
         if (quota_until_ > now)
             wait = std::max(wait, std::min<long long>(quota_until_ - now, 6 * 3600));
@@ -4030,19 +4402,23 @@ namespace training
         return so.manifest.to_json();
     }
 
-    bool student_engine::read_own_box(bool& held)
+    bool student_engine::read_own_box(bool& held, const std::vector<std::pair<long long, std::string>>& messages)
     {
         bool moved = false;
         held = false;
-        for (const auto& b : relay_.collect(session_, "s." + sign_.key_id(), after_own_))
+        for (const auto& b : messages)
         {
+            if (b.first <= after_own_)
+                continue;
             const long long previous_position = after_own_, previous_seq = master_seq_own_;
             const bool moved_before = moved;
             after_own_ = b.first;
             moved = true;
+            std::string type;
             try
             {
                 const envelope e = open_signed(open_for_key(b.second, agree_, session_), master_sign_);
+                type = e.type;
                 if (e.session != session_ || e.to != sign_.key_id())
                     throw schema_error("message for another session or another student");
                 if (e.seq <= master_seq_own_)
@@ -4128,10 +4504,16 @@ namespace training
                     break;
                 }
                 refusals_.push_back(ex.what());
+                // The first state that cannot be read for good, as one whose object the master dropped meanwhile,
+                // is asked again at once rather than a day later (0.10.0), unless the subscription ended on it.
+                if (type == "state" && !have_state_ && !stopped_)
+                    ask_resync("the state of the session cannot be read");
             }
             catch (const std::exception& ex)
             {
                 refusals_.push_back(ex.what());
+                if (type == "state" && !have_state_ && !stopped_)
+                    ask_resync("the state of the session cannot be read");
             }
         }
         // What this member read of its own box leaves the relay. The engine keeps nothing on disk yet:
@@ -4264,6 +4646,7 @@ namespace training
         const double spent = epsilon_spent();
         body["epsilon"] = std::isfinite(spent) && spent < 1e6 ? spent : 1e6;
         body["storage"] = storage_;
+        storage_told_ = storage_;
         if (teacher_state_.is_object())
         {
             body["teacher"] = teacher_state_;
@@ -4373,7 +4756,53 @@ namespace training
             return true;
         }
         bool held = false;
-        bool moved = read_own_box(held);
+        bool moved = false;
+        /*
+            One poll reads the box of this member and, once it is accepted, the box of all (0.10.0): one request where
+            the relay has the route, two otherwise. The box of all is read again in this step when the box of this
+            member changed what it reads from: an acceptance read now, or the state of a resynchronization that moves
+            back the position it reads all after.
+        */
+        relay_poll_request q;
+        q.boxes.push_back(std::make_pair("s." + sign_.key_id(), after_own_));
+        const bool asked_all = !keys_.empty();
+        const long long all_after = after_all_;
+        if (asked_all)
+            q.boxes.push_back(std::make_pair(std::string("all"), after_all_));
+        relay_poll_answer polled;
+        /*
+            A box the relay cut (more) asks the next step at once only once this step read what the poll gave of it:
+            a message held for a later day, or a box that waits for a key or a state, leaves the pace as it is
+            (0.10.0).
+        */
+        const auto read_through = [](long long cursor, const std::vector<std::pair<long long, std::string>>& got) {
+            return got.empty() || cursor >= got.back().first;
+        };
+        try
+        {
+            polled = relay_.poll(session_, q);
+            if (polled.messages.size() != q.boxes.size() || polled.refused.size() != q.boxes.size() ||
+                    polled.more.size() != q.boxes.size())
+                throw relay_unavailable("the relay answered a poll outside its form");
+            moved = read_own_box(held, polled.messages[0]);
+            if (polled.more[0] && !held && read_through(after_own_, polled.messages[0]))
+                moved = true;
+        }
+        catch (const unavailable& e)
+        {
+            /*
+                The relay forgot a request of subscription (0.10.0): a key that did not write to the box of its master
+                within the grace of the relay, its service stopped or the relay full meanwhile, is no member there
+                any more, and its own box is refused for good. The request ends here, as one its master left without
+                an answer, nothing sent; the computer may look again with keys of its own.
+            */
+            if (!keys_.empty() || !e.forgotten())
+                throw;
+            refusals_.push_back("the relay forgot the request of subscription of this computer");
+            stopped_ = true;
+            end_reason_ = "lease_expired";
+            return true;
+        }
         if (stopped_)
             return moved;
         if (keys_.empty())
@@ -4414,24 +4843,58 @@ namespace training
             current["reason"].as_string() != told["reason"].as_string();
         const bool teacher_changed = teacher_state_.is_object() && teacher_state_.dump() != teacher_told_.dump() &&
             !keys_.empty() && (teacher_told_at_ == 0 || new_state || now_ - teacher_told_at_ >= 600);
-        if (reported_at_ == 0 && !teacher_changed)
+        /*
+            The storage of the computer (0.10.0): once the member is accepted, a state worse than the one its master
+            last read leaves at once in a report of its own, a better one ten minutes after the last such report at
+            the soonest, besides the daily report; a member restored, whose checkpoint keeps no time of that report,
+            sends a better one at once until its first such report.
+        */
+        const bool storage_changed = !keys_.empty() && storage_ != storage_told_ &&
+            (storage_rank(storage_) > storage_rank(storage_told_) || now_ - storage_told_at_ >= 600);
+        /*
+            A member short of room reports every day whatever else it sent: a master started again, which keeps the
+            storage of its members in memory alone, learns it within a day (0.10.0). So does a member restored until
+            its first report: the state it restored, taken for told, may be one its master never read.
+        */
+        const long long heard_by_master = storage_ == "ok" && !unreported_ ? std::max(reported_at_, told_master_at_) :
+            reported_at_;
+        if (reported_at_ == 0 && !teacher_changed && !storage_changed)
             reported_at_ = now_;
-        else if (now_ - reported_at_ >= lease_seconds || teacher_changed)
+        else if (now_ - heard_by_master >= lease_seconds || teacher_changed || storage_changed)
         {
             // The latest report replaces one still waiting: a relay that refuses for lack of room keeps
             // one report of each member.
             send("report", report_body(), "report");
             reported_at_ = now_;
+            ++reports_sent_;
+            unreported_ = false;
             if (teacher_changed)
                 teacher_told_at_ = now_;
+            if (storage_changed)
+                storage_told_at_ = now_;
         }
         // The messages of the box of this member come before those to all: one that waits for the quota of a later
         // day holds the rounds back with it.
         if (held)
             return moved;
-        bool stuck = false;   // the master writes in an epoch whose key, or to a state, this member lacks
-        for (const auto& b : relay_.collect(session_, "all", after_all_))
+        // The box of all as the poll read it, unless the box of this member changed where it reads from.
+        std::vector<std::pair<long long, std::string>> again;
+        const bool read_again = !asked_all || after_all_ < all_after;
+        if (read_again)
+            again = relay_.collect(session_, "all", after_all_);
+        else if (polled.refused[1])
         {
+            refusals_.push_back("the relay refuses the box of all to this member");
+            return moved;
+        }
+        bool stuck = false;   // the master writes in an epoch whose key, or to a state, this member lacks
+        bool day_held = false;   // a message whose download waits for the quota of a later day
+        for (const auto& b : read_again ? again : polled.messages[1])
+        {
+            // An acceptance moves the position of the box of all forward: what it passed is no business of this
+            // member.
+            if (b.first <= after_all_)
+                continue;
             long long epoch = 0;
             std::string inner;
             try
@@ -4472,7 +4935,7 @@ namespace training
             }
             // The state of a member comes through its own box before any round it takes part in: a
             // round read before it waits for it.
-            if (!have_state_ && e.type != "close" && e.type != "dissolve")
+            if (!have_state_ && e.type != "close" && e.type != "dissolve" && e.type != "idle")
             {
                 stuck = true;
                 break;
@@ -4495,6 +4958,8 @@ namespace training
                     on_decision(e);
                 else if (e.type == "secure_unmask")
                     on_secure_unmask(e);
+                else if (e.type == "idle")
+                    poll_ = e.body["poll"].as_int();   // until the next round, which gives its own (0.10.0)
                 else if (e.type == "close" || e.type == "dissolve")
                 {
                     stopped_ = true;
@@ -4515,6 +4980,7 @@ namespace training
                     moved = moved_before;
                     quota_until_ = now_ + std::max<long long>(60, ex.retry_after());
                     note_quota(ex.what());
+                    day_held = true;
                     break;
                 }
                 refusals_.push_back(ex.what());
@@ -4527,6 +4993,10 @@ namespace training
             if (stopped_)
                 break;
         }
+        // The rest of a box of all that the relay cut is read at once, once this step read what it gave.
+        if (!read_again && polled.more[1] && !stuck && !day_held && !stopped_ &&
+                read_through(after_all_, polled.messages[1]))
+            moved = true;
         // A member that its master keeps writing to, but that waits for a key or a state that does not
         // come, asks for the state of the session after a day, with the key of its epoch.
         if (!stuck || stopped_)

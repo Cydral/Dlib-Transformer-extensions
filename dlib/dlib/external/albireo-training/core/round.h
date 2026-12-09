@@ -3,6 +3,7 @@
 #ifndef ALBIREO_TRAINING_CORE_ROUND_H_
 #define ALBIREO_TRAINING_CORE_ROUND_H_
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -77,6 +78,49 @@ namespace albireo
 namespace training
 {
 
+    class stop_scope
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                The stop of the requests of a thread (0.10.0): a runner, or a thread of the ticks of the service,
+                binds one to itself (set_thread_scope()). stop() makes every later request of that thread to the
+                relay fail at once, as a failure of the network that an engine reads again later, ends its pacing
+                of a transfer, a wait for the registration of its installation and its hash of a container, and
+                ends the request in flight, whose end the client of the relay holds here (hold()) and runs from a
+                thread of its own; reset() lets the thread ask again.
+        !*/
+    public:
+        stop_scope() = default;
+        stop_scope(const stop_scope&) = delete;
+        stop_scope& operator=(const stop_scope&) = delete;
+
+        void stop();
+        void reset() { stopped_ = false; }
+        bool stopped() const { return stopped_.load(); }
+        const std::atomic<bool>& flag() const { return stopped_; }
+        // What ends the request in flight, run at once when the scope is stopped already; release() forgets it.
+        void hold(const std::function<void()>& end_request);
+        void release();
+
+    private:
+        std::atomic<bool> stopped_{false};
+        std::mutex m_;
+        std::function<void()> held_;
+    };
+
+    /*
+        The scope of the calling thread (0.10.0): once it is stopped, the client of the relay (http_relay) asks nothing
+        more on that thread. Each runner binds its own for its thread (session_runner.cpp), and the service one for
+        each thread of its ticks; null, as on every other thread, leaves the requests to the cancel of their
+        installation (http_relay::cancel()) and to http_cancel_all() alone.
+    */
+    void set_thread_scope(stop_scope* scope);
+    stop_scope* thread_scope();
+    bool thread_stopped();
+    // The flag of the scope of the calling thread, null when none: a long reading of that thread (the hash of a
+    // container of gigabytes) ends once it is set.
+    const std::atomic<bool>* thread_stop_flag();
+
     class unavailable : public std::runtime_error
     {
         /*!
@@ -97,9 +141,19 @@ namespace training
         // Whether the relay answered with a refusal, which tells that it did not take the request; false
         // when no answer came, the request perhaps taken.
         virtual bool answered() const { return false; }
-        // Whether the quota of a day of this computer refused the bytes (quota_refusal): the outbox withdraws
-        // the operation whose sending it refused, and the engine reads on.
+        // Whether the quota of a day of this computer refused the bytes (quota_refusal): the outbox of a student
+        // withdraws the operation whose sending it refused, and the engine reads on; that of a master, which waits
+        // for room, keeps it as a transient failure (0.10.0).
         virtual bool quota() const { return false; }
+        // Whether the relay closed the session the request names (0.10.0): nothing more leaves for it, and the
+        // runner of the engine ends ("session_closed").
+        virtual bool closed() const { return false; }
+        /*
+            Whether the relay knows the key of the request no more (0.10.0): no member of the session, its own box
+            refused for good. A request of subscription that never wrote to the box of its master within the grace
+            of the relay is forgotten so, and its subscription ends here.
+        */
+        virtual bool forgotten() const { return false; }
     };
 
     // A failure of the relay.
@@ -146,6 +200,32 @@ namespace training
         long long members = -1;        // bytes of objects the members together may still store
         long long member_limit = -1;   // the share of one member
         long long retry_after = 0;     // seconds the relay suggests before writing again once full
+    };
+
+    struct relay_poll_request
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                What one poll of a participant reads (0.10.0): its boxes, each after its position, and,
+                when asked, its room.
+        !*/
+        std::vector<std::pair<std::string, long long>> boxes;   // "s.<key id>", "all" or "master", three at most
+        bool space = false;                                     // the room of the caller as well
+    };
+
+    struct relay_poll_answer
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                What a poll read: the messages of each box in the order asked, whether the relay refused a
+                box after the first or held more messages than it gave, whether it closed the session, and
+                the room when it was asked (below 0 otherwise, as relay_space says).
+        !*/
+        std::vector<std::vector<std::pair<long long, std::string>>> messages;
+        std::vector<bool> refused;
+        std::vector<bool> more;
+        bool closed = false;
+        relay_space space;
     };
 
     class relay
@@ -199,6 +279,18 @@ namespace training
         {
             for (const std::string& id : object_ids)
                 drop_object(session, id);
+        }
+        /*
+            Reads the boxes of a poll, then the room when it is asked, as one request where the relay has the route
+            (0.10.0): this one reads each box in turn. A refusal of the first box is thrown, as collect() throws it;
+            a later box that the relay refuses for good is told refused, its messages empty, and the poll goes on.
+        */
+        virtual relay_poll_answer poll(const std::string& session, const relay_poll_request& q);
+        // The owner removes several keys from the session (0.10.0): this one removes them one by one.
+        virtual void leave_many(const std::string& session, const std::vector<std::string>& key_ids)
+        {
+            for (const std::string& id : key_ids)
+                leave(session, id);
         }
     };
 
@@ -292,8 +384,10 @@ namespace training
                 or given up. flush() hands them to the relay one after the other and stops at the
                 first transient failure, keeping the rest for a later call, so that an operation made
                 of several sendings is never cut in two: each one leaves the relay in the order of the
-                decisions and exactly once. Consecutive removals leave in one request. A sending the
-                relay refuses for good is dropped with its reason.
+                decisions and exactly once. Consecutive removals leave in one request; a run of deposits
+                to the boxes of members with the removals of keys among them leaves in two, its deposits
+                in one and its removals in the other (member_run(), 0.10.0). A sending the relay refuses
+                for good is dropped with its reason.
                 A sending refused for lack of room waits: the outbox of a master, whose sendings keep
                 its members in step, sends first the removals and acknowledgments held behind it,
                 which give room back, and throws; the outbox of a student keeps it, sends only the
@@ -304,9 +398,10 @@ namespace training
                 stored chunks removed, and take_finished() reports it, so that its engine reinstates
                 what it held; one whose deposit may have reached the relay, its answer lost, is
                 reported apart, since its recipient may have read it. Before the first chunk of an
-                object, the relay admits its bytes whole (relay::admit_object()); a sending that the
-                quota of a day of the computer refuses (unavailable::quota()) withdraws its operation
-                at once, and the sendings behind it go on.
+                object, the relay admits its bytes whole (relay::admit_object()); in the outbox of a
+                student, a sending that the quota of a day of the computer refuses (unavailable::quota())
+                withdraws its operation at once, and the sendings behind it go on; the outbox of a master
+                keeps it as a transient failure (0.10.0).
         !*/
     public:
         explicit relay_outbox(bool wait_for_room = false, unsigned long long seed = 1)
@@ -365,6 +460,8 @@ namespace training
         // Until when the quota of a day of the computer refuses what this outbox sends, after a refusal of it
         // during a flush given the time, 0 before any.
         long long quota_until() const { return quota_until_; }
+        // Drops every sending and every operation under way (0.10.0): the session they go to is closed on the relay.
+        void clear();
 
     private:
         enum class kind { deposit, batch, chunk, drop, ack, join, leave };
@@ -386,6 +483,9 @@ namespace training
         bool free_held(relay& r, const std::string& session, size_t from, std::vector<std::string>& refused);
         // Drops the operation of the first sending, its stored objects removed next.
         void withdraw(long long group);
+        // The count of the sendings at the head of the queue that leave together: deposits to the boxes of members
+        // and removals of keys, outside any operation (0.10.0).
+        size_t member_run() const;
         long long pause(long long retry_after);
 
         std::deque<item> items_;
@@ -871,6 +971,12 @@ namespace training
         void pause();
         void resume();
         bool paused() const { return paused_; }
+        /*
+            While deferred, what the decisions of the administrator send (an exclusion, a refusal, a move, a
+            dissolution) waits for the step that follows instead of leaving at once (0.10.0): a batch of orders is
+            then held by one checkpoint and leaves in a few requests.
+        */
+        void defer_sendings(bool deferred) { deferred_ = deferred; }
 
         /*!
             requires
@@ -918,6 +1024,9 @@ namespace training
             long long teacher = -1;
             std::string teacher_state, teacher_reason;
             long long teacher_dialogues = 0;
+            // How the storage of its computer stands as its last report tells it, ok, low or full (0.10.0); empty
+            // before a report reached this master since its start.
+            std::string storage;
             /*
                 Its contribution (D31): the rounds that asked it for an update (the cohort a round waited for, or
                 the roster of a secure round, which a round rejected for the fault of a member counts too), its
@@ -959,6 +1068,9 @@ namespace training
 
         // Ends the session before its last round: every member stops and purges what it produced.
         void dissolve(const std::string& reason = "master_stopped");
+        // The relay closed the session (0.10.0): the engine ends here with reason, sending nothing, and drops what
+        // its outbox held for it.
+        void end_closed(const std::string& reason);
 
         /*!
             requires
@@ -993,6 +1105,12 @@ namespace training
 
         // Advances the session as far as the messages received allow; false when nothing moved.
         bool step(long long now);
+        // Whether the phase in progress waits for the updates or the evaluations of members (0.10.0): its runner
+        // reads its box more often meanwhile.
+        bool awaiting() const
+        {
+            return (phase_ == phase::updates || phase_ == phase::evaluations) && !expected_.empty();
+        }
 
         bool finished() const { return phase_ == phase::done; }
         // Why the session ended: a reason of close, or the reason given to dissolve().
@@ -1041,6 +1159,9 @@ namespace training
             long long teacher = -1;            // the rank of the teacher its master assigned it, -1 for the draw
             long long teacher_revision = 1;    // of its "teacher" message, which an assignment alone changes
             json teacher_report;               // the "teacher" member of its last report, null before one
+            // How the storage of its computer stands as its last report tells it (0.10.0), empty before one; kept
+            // in memory alone, unknown again after a restart of the master until its next report.
+            std::string storage;
             // Its contribution (D31), as member_state tells it.
             long long drawn = 0, taken = 0, refused = 0, aligned = 0;
             double reliability = 1, validity = 1, alignment = 0;
@@ -1076,6 +1197,11 @@ namespace training
         void end_session(const std::string& reason);
         void resync(const std::string& id);
         long long poll_seconds() const;
+        // The slowest pause between two polls that still gives four polls in a round (and in a stage of a secure
+        // aggregation), within 10 seconds and an hour.
+        long long poll_bound() const;
+        // A train phase that opens no round for reason ("paused", "quorum", "room") (0.10.0).
+        void tell_idle(const std::string& reason, long long now);
         void acknowledge_read();
         std::string stop_reason(long long now) const;
         void publish(const std::string& type, const json& body);
@@ -1097,6 +1223,9 @@ namespace training
         void decide(bool accepted, double step, const std::vector<float>& direction, const json& manifest);
         bool read_inbox();
         void on_subscription(const std::string& inner);
+        // An unsubscription of a computer that asked to join, or that joins, before it became a member: its
+        // request goes (0.10.0). False for any other message, which on_subscription() reads.
+        bool withdrawn(const std::string& signer, const std::string& inner);
         void join_members();
         void remove_member(const std::string id, const std::string& reason, bool notify);
         // Removes a member whose unsubscription came, noting a departure of its own will (departures()).
@@ -1140,6 +1269,7 @@ namespace training
         std::map<std::string, member> members_;   // by the key_id() of their signing key
         std::map<std::string, member> joining_;   // accepted, joining at the next boundary or extension
         std::set<std::string> resyncing_;         // members receiving the state at the next one
+        std::set<std::string> admitted_;          // members admitted at the boundary of this step (0.10.0)
         /*
             Keys excluded, declined or gone, never taken again: 4096 at most (0.2.0), those of the smallest
             identifiers going first, the relay keeping every key the owner removed out of the session itself, so
@@ -1169,6 +1299,8 @@ namespace training
         std::vector<admission> admissions_;
         long long last_position_ = 0;             // of the last message in the box of all
         long long lease_at_ = 0;                  // when the master last renewed the lease of its members
+        long long published_at_ = 0;              // when it last published to all, an idle message aside (0.10.0)
+        bool deferred_ = false;                   // defer_sendings()
         dlib::delta_consolidator consolidator_;
         dlib::delta_encoder downlink_, downlink_saved_;
         phase phase_ = phase::train;
@@ -1197,6 +1329,14 @@ namespace training
         std::set<std::string> selected_;          // the cohort of the round in progress
         std::set<std::string> expected_;          // the members the phase in progress waits for
         bool waiting_room_ = false;               // a round waits for room on the relay
+        relay_space polled_space_;                // the room the poll of this step read, when polled_room_
+        bool polled_room_ = false;
+        long long room_wait_ = 0;                 // the pause the relay gave with a room too small for a round
+        long long room_retry_at_ = 0;             // before which a round that waits for room asks no room again
+        // The idle message told (tell_idle()): its reason, since when the session opens no round, and when it was
+        // last told; no checkpoint keeps them, so that a master started again tells it once more.
+        std::string idle_told_;
+        long long idle_since_ = 0, idle_told_at_ = 0;
         double fold_seconds_ = 0;                 // seconds this master takes to fold one update
         long long update_bytes_ = 0, update_bytes_round_ = 0;   // the largest update of the last round
         long long acked_master_ = 0, acked_all_ = 0;
@@ -1281,8 +1421,10 @@ namespace training
             WHAT THIS OBJECT REPRESENTS
                 A member of a session: it trains each round its cohort draws it into, once, before the
                 deadline, evaluates the steps of the rounds it trained, applies each decision and
-                reports to its master every day. A member that no longer holds the state of the
-                others asks its master for it and takes part in no round until it comes. It leaves on
+                reports to its master every day it sends it nothing else, a member short of room every
+                day, a member restored within a day of its last report, and at once when its storage
+                gets worse (0.10.0). A member that no longer holds the state of the others asks its
+                master for it and takes part in no round until it comes. It leaves on
                 nothing the relay alone can cause: only a signature of its master (close,
                 dissolution, exclusion), its lease, its budget, its own failures or the bounds its
                 session announced end its membership.
@@ -1317,9 +1459,13 @@ namespace training
         // whose quota takes a download refused, six hours at most, or the pause between two polls that the
         // master published (0 when it published none).
         long long poll_after(long long now) const;
-        // How the storage of the computer stands, which the daily report tells the master: "ok", "low"
-        // or "full".
+        // How the storage of the computer stands, "ok", "low" or "full", which the reports tell the master: a worse
+        // state at once once accepted, a better one ten minutes after the last such report at the soonest, at once for
+        // a member restored until its first such report, its checkpoint keeping no time of the last one (0.10.0).
         void set_storage(const std::string& state);
+        // The state of the storage the last report carried, "ok" before one; a member restored takes the state it
+        // restored for told, "ok" while it waits for its acceptance.
+        const std::string& storage_told() const { return storage_told_; }
 
         /*
             In a distillation whose students write their dialogues (D25): the body of the last "teacher" message
@@ -1342,6 +1488,10 @@ namespace training
 
         long long round() const { return round_; }
         bool accepted() const { return !keys_.empty(); }
+        // The first step of this member, 0 before it.
+        long long subscribed_at() const { return subscribed_at_; }
+        // The reports this engine sent since it was made or restored, for the tests.
+        long long reports_sent() const { return reports_sent_; }
         // The sendings decided and not yet taken by the relay, as for the master.
         size_t queued() const { return outbox_.size(); }
         // Whether the student left, or the master declined or excluded it, and why.
@@ -1429,7 +1579,8 @@ namespace training
         const std::string& epoch_key(long long epoch) const;
         json seal_object_for_master(const std::string& kind, const std::string& data);
         // Reads the box of this member; held tells that a message waits there for the quota of a later day.
-        bool read_own_box(bool& held);
+        // The messages of the own box of this member that a poll read, in their order.
+        bool read_own_box(bool& held, const std::vector<std::pair<long long, std::string>>& messages);
         void on_state(const envelope& e);
         void ask_resync(const std::string& why);
         void on_data(const envelope& e);
@@ -1471,6 +1622,8 @@ namespace training
         std::string moved_to_;                    // the session a move named, kept by no checkpoint
         long long heard_at_ = 0;                  // when the master last signed a message to all
         long long reported_at_ = 0;               // when this member last reported to its master
+        long long told_master_at_ = 0;            // when an update or an evaluation of it last left (0.10.0)
+        long long reports_sent_ = 0;
         long long trained_tokens_ = 0;
         long long round_ = 0;
         std::vector<float> state_;
@@ -1530,9 +1683,20 @@ namespace training
         json teacher_state_;                      // the "teacher" member of the next report, null for none
         json teacher_told_;                       // the one the last report carried
         long long teacher_told_at_ = 0;           // when a report last carried a change of it
+        // The state of the storage the last report carried, and when a report of its own last carried a change of
+        // it (0.10.0); in memory alone, a restored member taking the state it restored for told, "ok" while it
+        // waits for its acceptance.
+        std::string storage_told_ = "ok";
+        long long storage_told_at_ = 0;
+        // A member restored that sent no report since (0.10.0): its next report leaves within a day of its last one,
+        // whatever it sent meanwhile, so that its master learns the state of its storage the restore took for told.
+        bool unreported_ = false;
         // A report that carries what changed of the generation, when the time allows it; the caller sends it.
         json report_body();
     };
+
+    // How bad a state of the storage is (0.10.0): 0 for "ok" and any other, 1 for "low", 2 for "full".
+    int storage_rank(const std::string& state);
 
     // The documents of a share of the data of a master, each behind its length on eight bytes; unpack_documents()
     // throws schema_error on bytes out of that form or holding more than max_documents.

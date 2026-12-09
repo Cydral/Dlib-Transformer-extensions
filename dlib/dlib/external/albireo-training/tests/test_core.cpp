@@ -761,6 +761,30 @@ namespace
                 "the pairs need two answers and dialogues, four answers at most, and the texts of a foundation take "
                 "their tasks and the share its rules give, from 0.05 to 0.5, in a foundation alone");
         }
+        // A session that opens no round tells its members the pace to keep until the next one (0.10.0).
+        {
+            const json idle = parse("{\"poll\":900,\"reason\":\"paused\"}");
+            std::string why;
+            try { open_signed(sign_envelope(make(session, "idle", 5, idle), master), master.public_der()); }
+            catch (const std::exception& x) { why = x.what(); }
+            sender_role role = sender_role::student;
+            check(why.empty() && known_message_type("idle", role) && role == sender_role::master,
+                "a master tells its members that no round opens for a while" +
+                (why.empty() ? std::string() : " (" + why + ")"));
+            json fast = idle;
+            fast["poll"] = 9;
+            json slow = idle;
+            slow["poll"] = 3601;
+            json other = idle;
+            other["reason"] = "holiday";
+            json more = idle;
+            more["until"] = 1;
+            check(throws([&] { sign_envelope(make(session, "idle", 6, fast), master); }) &&
+                  throws([&] { sign_envelope(make(session, "idle", 6, slow), master); }) &&
+                  throws([&] { sign_envelope(make(session, "idle", 6, other), master); }) &&
+                  throws([&] { sign_envelope(make(session, "idle", 6, more), master); }),
+                "an idle message gives a pace of 10 seconds to an hour and a reason of its list, and nothing else");
+        }
         // The teachers of a member, sealed for it, and where its generation stands in its report.
         {
             json t = parse("{\"student\":\"0123456789abcdef0123456789abcdef\",\"revision\":1,\"rule\":\"draw\","
@@ -833,6 +857,7 @@ namespace
         long long first = 0, file = 0;
         {
             journal j(path);
+            file_entry e0;
             first = j.begin("subscribe", "s1", parse("{\"step\":1}"));
             const long long second = j.begin("purge", "s1", json::object());
             j.finish(second);
@@ -843,6 +868,9 @@ namespace
             j.complete_file(file, 90, "abc");
             j.enqueue("s1", "unsubscribe", std::string("\x00\x01\x02", 3));
             check(throws([&] { j.enter_file("s1", "models/s1/state.dat", "x", 1); }), "a path is entered once");
+            check(j.enter_file("s1", "models/s1/more.dat", "models/s1/more.dat.part-1", 60, std::string(), 150) == -1,
+                "an entry the budget cannot hold besides the registry is refused with its check");
+            check(!j.find_file("models/s1/more.dat", e0), "and nothing is entered");
             check(throws([&] { j.transaction([&] { j.put("role", "master"); throw std::runtime_error("stop"); }); }),
                 "a failed transaction throws");
             std::string role;
@@ -859,6 +887,34 @@ namespace
         file_entry e;
         check(j.find_file("models/s1/state.dat", e) && e.complete && e.size == 90 && j.registered_bytes() == 100,
             "the registry keeps its files and counts their reservation");
+        // The total the journal keeps follows its registry (0.10.0): entries, completions beyond the reservation,
+        // removals, a transaction undone, a reopening.
+        {
+            const auto summed = [&] {
+                dlib::database db(path);
+                dlib::statement st(db, "SELECT COALESCE(SUM(MAX(planned, size)), 0) FROM files");
+                st.exec();
+                return st.move_next() ? st.get_column_as_int64(0) : -1LL;
+            };
+            const long long grown = j.enter_file("s1", "models/s1/grown.dat", "models/s1/grown.dat.part-1", 10);
+            j.complete_file(grown, 70, "def");
+            const long long gone = j.enter_file("s1", "models/s1/gone.dat", "models/s1/gone.dat.part-1", 25);
+            bool kept = j.registered_bytes() == summed() && j.registered_bytes() == 195;
+            j.forget_file(gone);
+            kept = kept && j.registered_bytes() == summed() && j.registered_bytes() == 170;
+            check(throws([&] {
+                j.transaction([&] {
+                    j.enter_file("s1", "models/s1/undone.dat", "models/s1/undone.dat.part-1", 500);
+                    throw std::runtime_error("stop");
+                });
+            }) && j.registered_bytes() == summed() && j.registered_bytes() == 170 && kept,
+                "the total of the registry follows its entries, completions, removals and transactions undone");
+            journal again(path);
+            check(again.registered_bytes() == 170 && again.enter_file("s1", "models/s1/late.dat",
+                "models/s1/late.dat.part-1", 31, std::string(), 200) == -1,
+                "a journal opened again counts the same total, against which the budget refuses an entry");
+            j.forget_file(grown);
+        }
         const std::vector<outgoing> o = j.outbox();
         check(o.size() == 1 && o[0].blob == std::string("\x00\x01\x02", 3), "the outbox keeps its messages as bytes");
         j.acknowledge(o[0].id);
@@ -888,6 +944,42 @@ namespace
         const std::vector<intent> still = j.pending();
         check(held == 2 && j.intents_held() == 1 && still.size() == 1 && still[0].id == first,
             "the intents done go from the journal after their days, the pending ones stay");
+        // The events of the roles (0.10.0): pages the newest first, chosen by role and words, the oldest going
+        // beyond what is kept, numbers never given twice.
+        {
+            std::vector<std::pair<long long, std::string>> told;
+            for (int k = 0; k < 30; ++k)
+                told.emplace_back(1000 + k, (k % 3 == 0 ? "master: round " : k % 3 == 1 ? "student: step " :
+                    "the service ") + std::to_string(k) + (k == 7 ? " Relay refused" : ""));
+            j.add_events(told, 25);
+            const std::vector<journal_event> newest = j.events(0, 10, "", "");
+            check(newest.size() == 10 && newest[0].text == "the service 29" && newest[0].at == 1029 &&
+                newest[9].text == "the service 20" && j.count_events("", "") == 25,
+                "the newest events come first, the oldest beyond those kept gone");
+            const std::vector<journal_event> next = j.events(newest.back().id, 10, "", "");
+            check(next.size() == 10 && next[0].text == "student: step 19" && next[0].id < newest.back().id,
+                "the next page begins below the last event of the page before");
+            const std::vector<journal_event> masters = j.events(0, 100, "master", "");
+            bool only = !masters.empty();
+            for (const journal_event& e : masters)
+                only = only && e.text.compare(0, 8, "master: ") == 0;
+            check(only && masters.size() == 8 && j.count_events("master", "") == 8 &&
+                j.count_events("service", "") == 9 && j.count_events("student", "") == 8,
+                "a role chooses its events, the service those of neither role");
+            check(j.events(0, 5, "", "relay REFUSED").size() == 1 && j.count_events("student", "refused") == 1 &&
+                j.count_events("master", "refused") == 0, "words choose the events that hold them, case aside");
+            j.add_events({{1100, "student: the computer \xC3\xA9l\xC3\xA8ve-\xC5\x93uvre left"}}, 25);
+            check(j.count_events("", "\xC3\x89L\xC3\x88VE-\xC5\x92UVRE") == 1 &&
+                j.count_events("", "\xC3\xA9l\xC3\xA8ve") == 1,
+                "the capitals of the letters of the languages of the window are found as their small letters");
+            check(throws([&] { j.events(0, 5, "nobody", ""); }), "a role out of its list is refused");
+            const long long last = newest[0].id;
+            j.clear_events();
+            j.add_events({{2000, "the list of events was emptied by someone"}}, 25);
+            const std::vector<journal_event> after = j.events(0, 10, "", "");
+            check(after.size() == 1 && after[0].id > last && j.count_events("", "") == 1,
+                "an emptied list keeps none of its events and gives none of their numbers again");
+        }
     }
 
     // A journal as the component wrote it before the versions of its tables, with what later versions lack or add.

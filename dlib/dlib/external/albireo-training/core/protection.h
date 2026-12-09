@@ -122,6 +122,8 @@ namespace training
         double keep_worker_seconds = 30;
         double upload_bytes_per_second = 4e6;
         double download_bytes_per_second = 16e6;
+        // Minutes between two inventories of the documents of a subscription while the computer computes (0.10.0).
+        double inventory_minutes = 30;
         std::vector<schedule_window> schedule;   // empty: every hour
 
         static resource_settings from_json(const json& value);
@@ -198,9 +200,14 @@ namespace training
             - Returns how the storage of a role stands: "full" when what its workspace holds reaches its
               budget or the free space of its volume is below the reserve, "low" from 90 % of the budget or
               below 1.25 times the reserve, "ok" otherwise; a free space below 0 is unknown. A student
-              tells its master in its daily report; a master and a student set aside what would go beyond.
+              tells its master in its reports, a worse state at once; a master and a student set aside what
+              would go beyond.
+            - A state better than previous, the one the last reading gave, needs a margin of 5 % of the budget and
+              of the reserve beyond its threshold (0.10.0): a volume whose free space hovers at a threshold keeps
+              its state from one reading to the next.
     !*/
-    std::string storage_state(long long used, long long budget, double free_bytes, double reserve_bytes);
+    std::string storage_state(long long used, long long budget, double free_bytes, double reserve_bytes,
+        const std::string& previous = std::string());
 
     /*!
         ensures

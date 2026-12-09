@@ -43,11 +43,14 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include "../../albireo/common/json.h"
 #include "../../albireo/common/platform.h"
 #include "../../albireo/windows/pe_version.h"
+#include "../common/status_parts.h"
 #include "../common/version.h"
 #include "resource.h"
 #include "service_ask.h"
@@ -73,6 +76,8 @@ namespace
     // The end of a choice of the accelerator from the menu of the icon (choose_accelerator()); WM_APP + 6 is the one
     // of an elevated start of the window (window_host.h).
     const UINT accelerator_message = WM_APP + 7;
+    // A reading of the service that the thread of the readings made (reader()).
+    const UINT state_message = WM_APP + 8;
     const wchar_t* const tray_class = window_host::tray_class;
 
     // The window of the icon at work in the session: at the top level, or among the windows of messages alone,
@@ -118,8 +123,48 @@ namespace
 
     std::atomic<bool> ending(false);
 
+    /*
+        The threads of the icon (0.10.0): the agent, which tells the service the inputs of the session, and the reader
+        of the state of the service. Each keeps a handle of itself, through which the end of the icon cancels a request
+        the service does not answer (end_thread()), and says when it ended.
+    */
+    std::atomic<void*> agent_handle{nullptr}, reader_handle{nullptr};
+    std::atomic<bool> agent_done{false}, reader_done{false};
+
+    void* this_thread()
+    {
+        HANDLE h = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE,
+                DUPLICATE_SAME_ACCESS))
+            return nullptr;
+        return h;
+    }
+
+    // Ends a thread of the icon: its requests are cancelled until it ends, ten seconds at most, after which it ends
+    // with the process.
+    void end_thread(std::thread& t, std::atomic<void*>& handle, std::atomic<bool>& done)
+    {
+        const ULONGLONG deadline = GetTickCount64() + 10000;
+        while (t.joinable() && !done && GetTickCount64() < deadline)
+        {
+            if (void* h = handle.load())
+                CancelSynchronousIo(static_cast<HANDLE>(h));
+            Sleep(20);
+        }
+        if (t.joinable())
+        {
+            if (done)
+                t.join();
+            else
+                t.detach();
+        }
+        if (void* h = handle.exchange(nullptr))
+            CloseHandle(static_cast<HANDLE>(h));
+    }
+
     void agent()
     {
+        agent_handle = this_thread();
         HANDLE pipe = INVALID_HANDLE_VALUE;
         while (!ending)
         {
@@ -147,6 +192,65 @@ namespace
             Sleep(500);
         }
         if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+        agent_done = true;
+    }
+
+    /*
+        The readings of the status of the service (0.10.0), made by a thread of their own so that the thread of the
+        icon, its menu included, never waits for a service that accepts the connection and does not answer: a reading
+        that read_state() asks for (read_now) waits five seconds at most, and the icon takes it once the reader posts
+        it (take_state()). A service that answers without the state of the computation is starting: an update may
+        still be under way, and the reading counts as no answer.
+    */
+    HANDLE read_now = nullptr;
+    std::mutex reading_m;
+    json reading;
+
+    // known: the revision of the status the reader holds (0.10.0), empty for the whole status.
+    bool read_status(json& s, const std::string& known)
+    {
+        json request = json::object();
+        request["type"] = "status";
+        if (!known.empty())
+            request["known"] = known;
+        try
+        {
+            return win::ask_service_within(request, s, 5) && s.contains("compute");
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
+
+    void reader(HWND tray)
+    {
+        reader_handle = this_thread();
+        // The status held and its revision (0.10.0, common/status_parts.h): the service answers the live members alone
+        // while the revision holds.
+        json held;
+        std::string revision;
+        while (!ending)
+        {
+            if (WaitForSingleObject(read_now, 1000) != WAIT_OBJECT_0 || ending)
+                continue;
+            json s;
+            bool answered = read_status(s, revision) && albireo::training::take_status(held, revision, s);
+            // A short answer of another revision than the one held: the whole status at once.
+            if (!answered && s.is_object() && s["unchanged"].as_bool(false))
+                answered = read_status(s, std::string()) && albireo::training::take_status(held, revision, s);
+            if (!answered)
+            {
+                held = json();
+                revision.clear();
+            }
+            {
+                std::lock_guard<std::mutex> lock(reading_m);
+                reading = answered ? held : json();
+            }
+            PostMessageW(tray, state_message, 0, 0);
+        }
+        reader_done = true;
     }
 
     /*
@@ -412,16 +516,37 @@ namespace
         return t;
     }
 
-    // The service as the icon tells it, an update under way while the service is away, and an update of the program,
-    // which the new icon takes over.
+    void take_state();
+
+    // Asks the reader for a reading of the service, which the icon takes once made; without the reader, made here.
     void read_state()
+    {
+        if (read_now)
+        {
+            SetEvent(read_now);
+            return;
+        }
+        json s;
+        const bool answered = read_status(s, std::string());
+        {
+            std::lock_guard<std::mutex> lock(reading_m);
+            reading = answered ? s : json();
+        }
+        take_state();
+    }
+
+    // The service as the icon tells it, an update under way while the service is away, and an update of the program,
+    // which the new icon takes over: from the last reading.
+    void take_state()
     {
         if (!icon.added)
             add_icon(icon.nid.hWnd);
-        json request = json::object(), s;
-        request["type"] = "status";
-        // A service that answers without the state of the computation is starting: an update may still be under way.
-        const bool answered = ask_service(request, s) && s.contains("compute");
+        json s;
+        {
+            std::lock_guard<std::mutex> lock(reading_m);
+            s = reading;
+        }
+        const bool answered = s.is_object();
         bool runs = false;
         const json progress = answered ? json() : read_update_progress(runs);
         const albireo::training::window_model::icon_view view = albireo::training::window_model::view_of_icon(
@@ -753,6 +878,11 @@ namespace
             PostQuitMessage(0);
             return 0;
         }
+        if (msg == state_message)
+        {
+            take_state();
+            return 0;
+        }
         if (msg == taskbar_created && taskbar_created != 0)
         {
             add_icon(h);
@@ -860,7 +990,7 @@ namespace
                 // Any user asks: the service reads the feed once a minute at most, and the icon says the outcome.
                 json q = json::object(), answer;
                 q["type"] = "update_check";
-                if (!ask_service(q, answer))
+                if (!win::ask_service_within(q, answer, 5))
                 {
                     notify(L"Albireo-Training", tr("hero_no_service"));
                 }
@@ -982,6 +1112,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
     ChangeWindowMessageFilterEx(tray, taskbar_created, MSGFLT_ALLOW, nullptr);
     icon.updated_from = updated;
     add_icon(tray);
+    read_now = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::thread r;
+    if (read_now)
+    {
+        try
+        {
+            r = std::thread(reader, tray);
+        }
+        catch (const std::system_error&)
+        {
+            // Without the thread, the readings are made on the thread of the icon, five seconds at most each.
+            CloseHandle(read_now);
+            read_now = nullptr;
+        }
+    }
     read_state();
     SetTimer(tray, state_timer, state_ms, nullptr);
     std::thread a(agent);
@@ -994,7 +1139,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int)
         DispatchMessageW(&msg);
     }
     ending = true;
-    a.join();
+    if (read_now)
+        SetEvent(read_now);
+    // A request the service does not answer holds neither thread (0.10.0).
+    end_thread(a, agent_handle, agent_done);
+    end_thread(r, reader_handle, reader_done);
     Shell_NotifyIconW(NIM_DELETE, &icon.nid);
     if (single)
     {

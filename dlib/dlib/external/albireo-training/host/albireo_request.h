@@ -47,10 +47,11 @@ namespace training
         folder. timeout_seconds bounds the wait for the answer. Returns true with out holding the answer, an answer
         read whole before a stop included; false with error telling why, "stopped" after a stop, and out holding
         the body of a refusal of Albireo, null when no answer came. stopped() is called from another thread, and
-        may be empty. Nothing leaves for an Albireo that albireo_link does not trust.
+        may be empty. Nothing leaves for an Albireo that albireo_link does not trust. method is the method of the
+        request, "POST" by default (0.10.0).
     */
     bool send_stoppable(const albireo_link& albireo, const std::string& path, const json& body, json& out,
-        std::string& error, int timeout_seconds, const std::function<bool()>& stopped);
+        std::string& error, int timeout_seconds, const std::function<bool()>& stopped, const char* method = "POST");
 }
 }
 

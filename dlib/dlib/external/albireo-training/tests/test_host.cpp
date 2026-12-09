@@ -39,12 +39,19 @@
     version ends and goes.
     The generation of the dialogues of a student (D25) is checked first, on teachers of the test and a clock
     of its own: test_host generation <scratch folder> runs that check alone.
+    test_host flows <scratch folder> checks the flows of version 0.10.0 against a relay of the test on the
+    loopback (fake_relay.h), without a relay of the website: the stop of the requests of a thread, of an
+    installation and of a runner; the registration of an installation, once at a time and without a lock
+    across its request; the poll in one request, the routes a relay of an earlier version lacks, the scopes
+    of the refusals, the directory of a revision held and the removals of several keys; the halves of the
+    tick, the withdrawal of a session outside the lock of the host and its stop while the window waits.
 */
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,6 +68,7 @@
 #include <dlib/data_io/language_model_data.h>
 
 #include "../../albireo/common/platform.h"
+#include "../../albireo/host/http_fetch.h"
 #include "../core/checkpoint_store.h"
 #include "../core/corpus.h"
 #include "../core/dialogue.h"
@@ -71,11 +79,13 @@
 #include "../core/model.h"
 #include "../core/training_host.h"
 #include "../core/workspace.h"
+#include "fake_relay.h"
 #include "small_container.h"
 #include "worker_process.h"
 
 using namespace albireo;
 using namespace albireo::training;
+using test_support::fake_relay;
 using test_support::worker_process;
 
 namespace
@@ -189,6 +199,8 @@ namespace
         std::atomic<long long> offset{0};       // seconds the clock of this computer runs ahead
         std::string inventoried;                // the session of the last inventory
         document_folders folders;               // those of the account whose documents the inventory reads (D20)
+        long long quota_mb = 0;                 // the daily quota of its policy, 0 for none
+        std::atomic<int> purge_delay_ms{0};     // what each purge of the service takes (the flows, 0.10.0)
         // The teachers of its Albireo that answered a distillation of its master, and how many questions each took;
         // the requests they took by kind (D18): judge, topic, continuation or other.
         std::mutex teacher_m;
@@ -318,6 +330,7 @@ namespace
             };
             // The purge of the service: the files of the area and the entries of its documents.
             s.purge = [this](const std::string& session) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(purge_delay_ms.load()));
                 ws->purge(session);
                 j->erase_documents(session);
                 purged.push_back(session);
@@ -368,6 +381,7 @@ namespace
             s.retry_seconds = 2;
             s.restart_seconds = 2;
             s.availability_seconds = 2;
+            s.policy.daily_transfer_mb = quota_mb;
             return s;
         }
 
@@ -1095,10 +1109,737 @@ namespace
         }
         return false;
     }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // The flows of the host with a relay of the test (0.10.0): test_host flows <scratch folder>.
+
+    long long now_ms()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    bool spin_until(const std::function<bool()>& done, int milliseconds = 10000)
+    {
+        for (int k = 0; k < milliseconds / 10; ++k)
+        {
+            if (done())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return done();
+    }
+
+    /*
+        The stop of the requests of a thread and of an installation: a thread whose scope stops leaves the request it
+        waits for within a second and asks nothing more until its scope is reset; the cancel of an installation ends
+        the requests of its threads, those of another installation and of the process going on; a runner told to
+        stop while its engine waits for the relay stops within a second.
+    */
+    void check_flow_scopes(fake_relay& fake)
+    {
+        const std::string session = to_hex(random_bytes(16));
+        {
+            http_relay one(fake.base(), to_hex(random_bytes(32)));
+            one.register_installation();
+            fake.hold_requests("GET sessions/*/boxes");
+            stop_scope scope;
+            std::atomic<int> step{0};
+            std::atomic<bool> ended{false}, silent{false}, again{false};
+            std::atomic<long long> returned_at{0};
+            std::thread t([&] {
+                set_thread_scope(&scope);
+                try { one.collect(session, "all", 0); }
+                catch (const relay_failure& f) { ended = f.status() == 0; }
+                returned_at = now_ms();
+                const int before = fake.count("GET sessions/*/boxes/all");
+                try { one.collect(session, "all", 0); }
+                catch (const relay_failure& f) { silent = f.status() == 0; }
+                silent = silent && fake.count("GET sessions/*/boxes/all") == before;
+                step = 1;
+                while (step.load() != 2)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                scope.reset();
+                try { one.collect(session, "all", 0); again = true; }
+                catch (const std::exception&) {}
+                set_thread_scope(nullptr);
+            });
+            spin_until([&] { return fake.waiting() == 1; });
+            const long long stopped_at = now_ms();
+            scope.stop();
+            spin_until([&] { return step.load() == 1; });
+            fake.release();
+            step = 2;
+            t.join();
+            check(ended && returned_at - stopped_at < 1500, "a thread whose scope stops leaves the request it waits "
+                "for within a second (" + std::to_string(returned_at - stopped_at) + " ms)");
+            check(silent && again, "it asks nothing more until its scope is reset, then asks again");
+        }
+        {
+            http_relay one(fake.base(), to_hex(random_bytes(32))), other(fake.base(), to_hex(random_bytes(32)));
+            one.register_installation();
+            other.register_installation();
+            fake.hold_requests("GET sessions/*/space");
+            std::atomic<int> ended{0};
+            std::atomic<bool> other_done{false}, other_ok{false};
+            std::vector<std::thread> threads;
+            for (int k = 0; k < 2; ++k)
+                threads.emplace_back([&] {
+                    try { one.space(session); }
+                    catch (const relay_failure& f) { if (f.status() == 0) ++ended; }
+                });
+            threads.emplace_back([&] {
+                try { other.space(session); other_ok = true; }
+                catch (const std::exception&) {}
+                other_done = true;
+            });
+            spin_until([&] { return fake.waiting() == 3; });
+            const long long cancelled_at = now_ms();
+            one.cancel();
+            spin_until([&] { return ended.load() == 2; }, 3000);
+            const long long took = now_ms() - cancelled_at;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const bool other_waits = !other_done;
+            fake.release();
+            for (std::thread& t : threads)
+                t.join();
+            bool refused = false;
+            try { one.space(session); }
+            catch (const relay_failure& f) { refused = f.status() == 0; }
+            check(ended == 2 && took < 1500 && refused, "the cancel of an installation ends the requests of its "
+                "threads within a second (" + std::to_string(took) + " ms) and every later one");
+            check(other_waits && other_ok && !http_cancelled(), "the requests of another installation and of the "
+                "process go on");
+        }
+        // A stop during the pace of an upload sends nothing: a cancel of the installation, then a stop of the scope.
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            http_relay one(fake.base(), to_hex(random_bytes(32)));
+            one.register_installation();
+            http_relay::set_transfer_rates(64 << 10, 0);
+            const int before = fake.count("PUT sessions/*/objects/*/chunks/*");
+            stop_scope scope;
+            std::atomic<bool> ended{false};
+            std::atomic<long long> returned_at{0};
+            std::thread t([&] {
+                set_thread_scope(&scope);
+                try { one.put_chunk(session, to_hex(random_bytes(16)), 0, std::string(1 << 20, 'x')); }
+                catch (const relay_failure& f) { ended = f.status() == 0; }
+                returned_at = now_ms();
+                set_thread_scope(nullptr);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const long long stopped_at = now_ms();
+            if (mode == 0)
+                one.cancel();
+            else
+                scope.stop();
+            t.join();
+            http_relay::set_transfer_rates(0, 0);
+            const long long took = returned_at - stopped_at;
+            check(ended && took < 1000 && fake.count("PUT sessions/*/objects/*/chunks/*") == before,
+                std::string(mode == 0 ? "the cancel of an installation" : "the stop of a scope") + " during the pace "
+                "of an upload ends it within a second, its chunk not sent (" + std::to_string(took) + " ms)");
+        }
+        {
+            std::unique_ptr<http_relay> relay(new http_relay(fake.base(), to_hex(random_bytes(32))));
+            relay->register_installation();
+            std::vector<std::vector<int>> documents(1);
+            for (int k = 0; k < 4000; ++k)
+                documents[0].push_back(k % 251);
+            training_options options;
+            options.seed = 7;
+            std::unique_ptr<trainable> t = make_trainable("cygnus-test", documents, options);
+            std::vector<float> state;
+            t->get_parameters(state);
+            session_settings settings;
+            settings.min_students = 1;
+            std::unique_ptr<master_engine> engine(new master_engine(*relay, session, t->layout(), state, settings));
+            memory_checkpoint_store store;
+            master_session ms;
+            ms.poll_seconds = 1;
+            ms.retry_seconds = 1;
+            fake.hold_requests("GET sessions/*/");
+            master_runner runner(std::move(engine), store, ms, [] { return seconds(); });
+            runner.start();
+            const bool waits = spin_until([&] { return fake.waiting() >= 1; });
+            const long long stopping = now_ms();
+            runner.stop();
+            const long long took = now_ms() - stopping;
+            fake.release();
+            check(waits && took < 1500, "a runner told to stop while its engine waits for the relay stops within a "
+                "second (" + std::to_string(took) + " ms)");
+        }
+    }
+
+    /*
+        The registration of an installation (0.10.0): two threads that find it forgotten post it once; a request that
+        left before a registration ended and comes back refused after it asks again without posting; a relay that
+        forgets the installation again has it posted again; a thread that waits for a registration leaves within half
+        a second once its scope stops; and a registration refused for the rate gives its refusal and its pause to
+        the thread that waited for it, which posts nothing.
+    */
+    void check_flow_registration(fake_relay& fake)
+    {
+        const std::string session = to_hex(random_bytes(16));
+        const auto fresh = [&] {
+            return std::unique_ptr<registering_relay>(new registering_relay(std::unique_ptr<http_relay>(
+                new http_relay(fake.base(), to_hex(random_bytes(32))))));
+        };
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.register_delay_ms = 500;
+        }
+        std::unique_ptr<registering_relay> r = fresh();
+        int posts = fake.count("POST installations");
+        std::atomic<int> answered{0};
+        std::vector<std::thread> both;
+        for (int k = 0; k < 2; ++k)
+            both.emplace_back([&] {
+                try { r->space(session); ++answered; }
+                catch (const std::exception&) {}
+            });
+        for (std::thread& t : both)
+            t.join();
+        check(answered == 2 && fake.count("POST installations") == posts + 1,
+            "two threads that find their installation forgotten register it once");
+
+        r = fresh();
+        posts = fake.count("POST installations");
+        fake.hold_requests("GET sessions/*/boxes");
+        std::atomic<bool> late_ok{false};
+        std::thread late([&] {
+            try { r->collect(session, "all", 0); late_ok = true; }
+            catch (const std::exception&) {}
+        });
+        spin_until([&] { return fake.waiting() == 1; });
+        bool first_ok = false;
+        try { r->space(session); first_ok = true; }
+        catch (const std::exception&) {}
+        fake.release();
+        late.join();
+        check(first_ok && late_ok && fake.count("POST installations") == posts + 1,
+            "a request that left before the registration ended asks again without registering");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.forget = true;
+        }
+        bool again = false;
+        try { r->space(session); again = true; }
+        catch (const std::exception&) {}
+        check(again && fake.count("POST installations") == posts + 2,
+            "an installation the relay forgets again registers again");
+
+        r = fresh();
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.register_delay_ms = 3000;
+        }
+        posts = fake.count("POST installations");
+        std::thread first([&] {
+            try { r->space(session); }
+            catch (const std::exception&) {}
+        });
+        fake.wait_for_count("POST installations", posts + 1);
+        stop_scope scope;
+        std::atomic<long long> left_at{0};
+        std::atomic<bool> left{false};
+        std::atomic<long long> stopped_at{0};
+        std::thread waiter([&] {
+            set_thread_scope(&scope);
+            try { r->space(session); }
+            catch (const relay_failure& f) { left = f.status() == 0; }
+            left_at = now_ms();
+            set_thread_scope(nullptr);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        stopped_at = now_ms();
+        scope.stop();
+        waiter.join();
+        first.join();
+        check(left && left_at - stopped_at < 600 && fake.count("POST installations") == posts + 1,
+            "a thread that waits for the registration leaves once its scope stops (" +
+            std::to_string(left_at - stopped_at) + " ms)");
+
+        r = fresh();
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.register_delay_ms = 2000;
+        }
+        posts = fake.count("POST installations");
+        stop_scope registering_scope;
+        std::atomic<bool> registering_left{false}, waiter_ok{false};
+        std::thread registering([&] {
+            set_thread_scope(&registering_scope);
+            try { r->space(session); }
+            catch (const relay_failure& f) { registering_left = f.status() == 0; }
+            set_thread_scope(nullptr);
+        });
+        fake.wait_for_count("POST installations", posts + 1);
+        std::thread waiting([&] {
+            try { r->space(session); waiter_ok = true; }
+            catch (const std::exception&) {}
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.register_delay_ms = 0;
+        }
+        registering_scope.stop();
+        registering.join();
+        waiting.join();
+        check(registering_left && waiter_ok && fake.count("POST installations") == posts + 2,
+            "a registration that the stop of its own thread ends leaves another thread, whose scope runs, to "
+            "register itself");
+
+        r = fresh();
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.register_delay_ms = 500;
+            fake.register_status = 429;
+        }
+        posts = fake.count("POST installations");
+        std::atomic<int> refusals{0};
+        std::atomic<long long> pause{0};
+        std::thread registers([&] {
+            try { r->space(session); }
+            catch (const relay_failure& f) { if (f.status() == 429) ++refusals; }
+        });
+        fake.wait_for_count("POST installations", posts + 1);
+        std::thread waits([&] {
+            try { r->space(session); }
+            catch (const relay_failure& f)
+            {
+                if (f.status() == 429)
+                {
+                    ++refusals;
+                    pause = f.retry_after();
+                }
+            }
+        });
+        registers.join();
+        waits.join();
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.register_delay_ms = 0;
+            fake.register_status = 200;
+        }
+        check(refusals == 2 && pause == 60 && fake.count("POST installations") == posts + 1,
+            "a registration refused for the rate gives its refusal and its pause to the thread that waited for it");
+    }
+
+    /*
+        The protocol of the client of version 0.10.0 against the relay: a poll of two boxes and of the room is one
+        request where the relay names the route, three otherwise; a route the relay does not know is asked no more;
+        a refusal of the transfers of the day holds the chunks alone, and one of the joins of a session the joins of
+        that session alone; the directory of a revision held comes back as 304; the removals of keys go 256 a
+        request where the relay names the route, one a key otherwise.
+    */
+    void check_flow_protocol(fake_relay& fake)
+    {
+        const std::string session = to_hex(random_bytes(16)), key = to_hex(random_bytes(16));
+        relay_poll_request q;
+        q.boxes.push_back(std::make_pair("s." + key, 0LL));
+        q.boxes.push_back(std::make_pair(std::string("all"), 0LL));
+        q.space = true;
+        http_relay named(fake.base(), to_hex(random_bytes(32)));
+        named.register_installation();
+        unsigned long long before = named.requests();
+        int polls = fake.count("GET sessions/*/poll");
+        const relay_poll_answer a = named.poll(session, q);
+        check(named.feature("poll") && named.feature("bans") && named.requests() - before == 1 &&
+            fake.count("GET sessions/*/poll") == polls + 1 && a.messages.size() == 2 && a.space.objects > 0,
+            "a poll of two boxes and of the room is one request where the relay names the route");
+        relay_poll_request reversed;
+        reversed.boxes.push_back(std::make_pair(std::string("all"), 0LL));
+        reversed.boxes.push_back(std::make_pair("s." + key, 0LL));
+        before = named.requests();
+        polls = fake.count("GET sessions/*/poll");
+        const relay_poll_answer back = named.poll(session, reversed);
+        check(named.requests() - before == 2 && fake.count("GET sessions/*/poll") == polls &&
+            back.messages.size() == 2, "a poll in another order than the one of the route reads its boxes one by one");
+        // The scope each refusal holds, row by row.
+        const std::string at = "sessions/" + session;
+        check(http_relay::scope_of(503, "busy", "database", "GET", at + "/space") == "*" &&
+            http_relay::scope_of(503, "", "", "GET", at + "/space") == "*" &&
+            http_relay::scope_of(503, "migration", "database", "POST", "sessions") == "*" &&
+            http_relay::scope_of(503, "configuration", "", "POST", "sessions") == "x" &&
+            http_relay::scope_of(503, "configuration", "", "GET", at + "/space") == "s:" + session &&
+            http_relay::scope_of(429, "rate", "address", "GET", at + "/space") == "*" &&
+            http_relay::scope_of(429, "daily_transfer", "transfer", "PUT", at + "/objects/" + key + "/chunks/0") ==
+                "chunks" &&
+            http_relay::scope_of(429, "joins", "joins", "POST", at + "/members") == "join:" + session &&
+            http_relay::scope_of(429, "registrations", "registration", "POST", "installations") == "register" &&
+            http_relay::scope_of(429, "refused", "", "GET", at + "/poll") == "feature:poll" &&
+            http_relay::scope_of(429, "rate", "owner", "GET", at + "/space") == "sessions" &&
+            http_relay::scope_of(429, "rate", "owner", "GET", "sessions") == "x" &&
+            http_relay::scope_of(429, "rate", "installation", "GET", at + "/space") == "s:" + session &&
+            http_relay::scope_of(429, "rate", "installation", "GET", "sessions") == "x",
+            "each refusal holds its scope: every request for a busy relay, a database or an address, the chunks, the "
+            "joins of a session, the registrations, a route, the sessions of an owner, a session or the requests "
+            "that name none");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.named = false;
+            fake.poll_known = false;
+        }
+        http_relay earlier(fake.base(), to_hex(random_bytes(32)));
+        earlier.register_installation();
+        before = earlier.requests();
+        polls = fake.count("GET sessions/*/poll");
+        earlier.poll(session, q);
+        check(!earlier.feature("poll") && earlier.requests() - before == 3 &&
+            fake.count("GET sessions/*/poll") == polls, "a relay of an earlier version is asked box by box");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.named = true;
+        }
+        http_relay lost(fake.base(), to_hex(random_bytes(32)));
+        lost.register_installation();
+        polls = fake.count("GET sessions/*/poll");
+        before = lost.requests();
+        lost.poll(session, q);
+        const unsigned long long first_poll = lost.requests() - before;
+        before = lost.requests();
+        lost.poll(session, q);
+        check(first_poll == 4 && lost.requests() - before == 3 && fake.count("GET sessions/*/poll") == polls + 1,
+            "a route the relay does not know is asked no more");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.poll_known = true;
+            fake.refuse_chunks = true;
+        }
+        const std::string object = to_hex(random_bytes(16));
+        int puts = fake.count("PUT sessions/*/objects/*/chunks/*");
+        int refused = 0;
+        for (int k = 0; k < 2; ++k)
+        {
+            try { named.put_chunk(session, object, 0, "chunk"); }
+            catch (const relay_failure& f) { if (f.status() == 429 && f.quota()) ++refused; }
+        }
+        const int deposits = fake.count("POST sessions/*/boxes/master");
+        bool deposited = false;
+        try { named.deposit(session, "master", "message"); deposited = true; }
+        catch (const std::exception&) {}
+        check(refused == 2 && fake.count("PUT sessions/*/objects/*/chunks/*") == puts + 1 && deposited &&
+            fake.count("POST sessions/*/boxes/master") == deposits + 1,
+            "a refusal of the transfers of the day holds the chunks alone");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.refuse_chunks = false;
+            fake.refuse_joins = true;
+        }
+        const std::string other = to_hex(random_bytes(16));
+        const int joins = fake.count("POST sessions/*/members");
+        int joins_refused = 0;
+        for (int k = 0; k < 2; ++k)
+        {
+            try { named.join(session, to_hex(random_bytes(16))); }
+            catch (const relay_failure& f) { if (f.status() == 429) ++joins_refused; }
+        }
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.refuse_joins = false;
+        }
+        bool joined_other = false;
+        try { named.join(other, to_hex(random_bytes(16))); joined_other = true; }
+        catch (const std::exception&) {}
+        check(joins_refused == 2 && joined_other && fake.count("POST sessions/*/members") == joins + 2,
+            "a refusal of the joins of a session holds the joins of that session alone");
+        const std::string lookup = to_hex(random_bytes(16));
+        int held_back = 0;
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            held_back = fake.not_modified;
+        }
+        const std::vector<session_entry> listed = named.directory(lookup);
+        const std::vector<session_entry> again = named.directory(lookup);
+        int answered_304 = 0;
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            answered_304 = fake.not_modified - held_back;
+        }
+        check(listed.size() == 1 && again.size() == 1 && again[0].session == listed[0].session &&
+            again[0].description == listed[0].description && answered_304 == 1,
+            "the directory of a revision held comes back as 304, its sessions kept");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.always_304 = true;
+        }
+        http_relay fresh(fake.base(), to_hex(random_bytes(32)));
+        fresh.register_installation();
+        int unasked = 0;
+        try { fresh.directory(lookup); }
+        catch (const relay_failure& f) { unasked = f.status(); }
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.always_304 = false;
+        }
+        check(unasked == 304, "a 304 to a request that named no revision is a refusal");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.chunk_304 = true;
+        }
+        int chunk_status = 0;
+        bool chunk_taken = false;
+        try
+        {
+            std::string bytes;
+            chunk_taken = fresh.get_chunk(session, to_hex(random_bytes(16)), 0, bytes);
+        }
+        catch (const relay_failure& f)
+        {
+            chunk_status = f.status();
+        }
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.chunk_304 = false;
+        }
+        check(chunk_status == 304 && !chunk_taken, "a 304 to the reading of a chunk is a refusal");
+        // A 304 that comes back after another reading replaced the entry gives that entry; after one that removed
+        // it, the directory is asked whole.
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            http_relay one(fake.base(), to_hex(random_bytes(32)));
+            one.register_installation();
+            const std::string place = to_hex(random_bytes(16));
+            one.directory(place);
+            int before = 0;
+            {
+                std::lock_guard<std::mutex> lock(fake.m);
+                fake.delay_304_ms = 800;
+                before = fake.not_modified;
+            }
+            const int asked = fake.count("GET sessions");
+            std::atomic<bool> served{false};
+            std::thread reading([&] {
+                try { served = one.directory(place).size() == 1; }
+                catch (const std::exception&) {}
+            });
+            spin_until([&] {
+                std::lock_guard<std::mutex> lock(fake.m);
+                return fake.not_modified > before;
+            });
+            {
+                std::lock_guard<std::mutex> lock(fake.m);
+                fake.delay_304_ms = 0;
+                fake.directory_tag = mode == 0 ? "\"" + std::string(32, 'c') + "\"" : std::string();
+            }
+            bool other = false;
+            try { other = one.directory(place).size() == 1; }
+            catch (const std::exception&) {}
+            reading.join();
+            const int requests = fake.count("GET sessions") - asked;
+            bool named_none = false;
+            {
+                std::lock_guard<std::mutex> lock(fake.m);
+                fake.directory_tag = "\"" + std::string(32, 'a') + "\"";
+                named_none = fake.last_if_none_match.empty();
+            }
+            check(served && other && requests == (mode == 0 ? 2 : 3) && (mode == 0 || named_none), mode == 0 ?
+                "a 304 that comes back after another reading replaced the entry gives that entry" :
+                "a 304 that comes back after another reading removed the entry asks for the directory whole");
+        }
+        std::vector<std::string> keys;
+        for (int k = 0; k < 300; ++k)
+            keys.push_back(to_hex(random_bytes(16)));
+        const int bans = fake.count("POST sessions/*/bans");
+        named.leave_many(session, keys);
+        size_t named_keys = 0;
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            named_keys = fake.bans.size();
+            fake.named = false;
+        }
+        const int removals = fake.count("DELETE sessions/*/members/*");
+        http_relay plain(fake.base(), to_hex(random_bytes(32)));
+        plain.register_installation();
+        plain.leave_many(session, std::vector<std::string>(keys.begin(), keys.begin() + 5));
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.named = true;
+        }
+        check(fake.count("POST sessions/*/bans") == bans + 2 && named_keys == 300 &&
+            fake.count("DELETE sessions/*/members/*") == removals + 5,
+            "the removals of keys go 256 a request where the relay names the route, one a key otherwise (" +
+            std::to_string(fake.count("POST sessions/*/bans") - bans) + " requests, " + std::to_string(named_keys) +
+            " keys, " + std::to_string(fake.count("DELETE sessions/*/members/*") - removals) + " removals)");
+    }
+
+    // The session of the pool whose creation the relay did not answer yet; empty for none.
+    std::string uncreated(training_host& h)
+    {
+        const json st = h.status();
+        for (const json& s : st["schemas"].elements())
+            if (!s["created"].as_bool(true))
+                return s["session"].as_string();
+        return std::string();
+    }
+
+    bool created(training_host& h, const std::string& session)
+    {
+        const json st = h.status();
+        for (const json& s : st["schemas"].elements())
+            if (s["session"].as_string() == session)
+                return s["created"].as_bool(false);
+        return false;
+    }
+
+    /*
+        The halves of the tick and the locks of the host (0.10.0): while the tick of the master waits for the relay to
+        create a session, the tick of the student and the status answer within a second; the stop of its scope ends
+        that tick within a second, the session still to create, and a host started again creates it under the same
+        name, a name the relay holds already counting as created. A session the relay refuses for its grant goes
+        while the status answers, its files purged outside the lock of the host, and a host that stops while the
+        window waits for the creation of a session stops within two seconds.
+    */
+    void check_flow_ticks(const std::string& root, fake_relay& fake)
+    {
+        computer master(root, "flows-master", std::string(), fake.base(), std::string());
+        master.host->become_master();
+        master_request r;
+        r.title = "Session of the flows";
+        r.rounds = 2;
+        r.inner_steps = 2;
+        r.round_seconds = 60;
+        r.min_students = 2;
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.create_answer = "failed";
+        }
+        try { master.host->create_session(r); }
+        catch (const std::exception&) {}
+        const std::string session = uncreated(*master.host);
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.create_answer = "ok";
+        }
+        fake.hold_requests("POST sessions");
+        master.offset += 61;
+        const int asked = fake.count("POST sessions");
+        stop_scope scope;
+        std::atomic<long long> returned_at{0};
+        std::thread ticking([&] {
+            set_thread_scope(&scope);
+            try { master.host->tick_master(); }
+            catch (const std::exception&) {}
+            returned_at = now_ms();
+            set_thread_scope(nullptr);
+        });
+        const bool waits = fake.wait_for_count("POST sessions", asked + 1) && spin_until([&] {
+            return fake.waiting() == 1; });
+        long long t0 = now_ms();
+        master.host->tick_student();
+        const long long student_took = now_ms() - t0;
+        t0 = now_ms();
+        const json st = master.host->status();
+        const long long status_took = now_ms() - t0;
+        check(!session.empty() && waits && student_took < 1000 && status_took < 1000 && st.is_object(),
+            "while the tick of the master waits for the relay, the tick of the student and the status answer (" +
+            std::to_string(student_took) + " and " + std::to_string(status_took) + " ms)");
+        const long long stopped_at = now_ms();
+        scope.stop();
+        ticking.join();
+        fake.release();
+        check(returned_at - stopped_at < 1500 && uncreated(*master.host) == session,
+            "the stop of its scope ends the tick of the master within a second (" +
+            std::to_string(returned_at - stopped_at) + " ms), the session still to create");
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.create_answer = "id";
+        }
+        master.restart(fake.base());
+        master.offset += 61;
+        master.host->tick_master();
+        std::vector<std::string> names;
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            names = fake.created;
+            fake.create_answer = "grant";
+        }
+        bool same = names.size() >= 3;
+        for (size_t k = names.size() >= 3 ? names.size() - 3 : 0; k < names.size(); ++k)
+            same = same && names[k] == session;
+        check(same && created(*master.host, session), "a host started again creates the session under the same name, "
+            "a name the relay holds already counting as created");
+
+        // A session the relay refuses for its grant: its files go outside the lock while the status answers.
+        master.purge_delay_ms = 2000;
+        master_request refused_request = r;
+        refused_request.schema = "Refused schema";
+        const int before = fake.count("POST sessions");
+        std::atomic<bool> refused{false};
+        std::thread window([&] {
+            try { master.host->create_session(refused_request); }
+            catch (const std::exception& e) { refused = std::string(e.what()).find("refused") != std::string::npos; }
+        });
+        fake.wait_for_count("POST sessions", before + 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        t0 = now_ms();
+        master.host->status();
+        const long long during = now_ms() - t0;
+        window.join();
+        master.purge_delay_ms = 0;
+        bool gone = true;
+        for (const json& s : master.host->status()["schemas"].elements())
+            gone = gone && s["schema"].as_string() != "Refused schema";
+        check(refused && gone && during < 500, "a session the relay refuses for its grant goes, its files purged "
+            "outside the lock while the status answers (" + std::to_string(during) + " ms)");
+
+        // A host that stops while the window waits for the creation of a session.
+        {
+            std::lock_guard<std::mutex> lock(fake.m);
+            fake.create_answer = "ok";
+        }
+        fake.hold_requests("POST sessions");
+        master_request third = r;
+        third.schema = "Third schema";
+        const int third_before = fake.count("POST sessions");
+        std::thread waiting_window([&] {
+            try { master.host->create_session(third); }
+            catch (const std::exception&) {}
+        });
+        fake.wait_for_count("POST sessions", third_before + 1);
+        spin_until([&] { return fake.waiting() == 1; });
+        t0 = now_ms();
+        master.host->stop();
+        const long long stop_took = now_ms() - t0;
+        fake.release();
+        waiting_window.join();
+        check(stop_took < 2000, "a host that stops while the window waits for the creation of a session stops (" +
+            std::to_string(stop_took) + " ms)");
+    }
+
+    void check_flows(const std::string& root)
+    {
+        fake_relay fake;
+        check_flow_scopes(fake);
+        check_flow_registration(fake);
+        check_flow_protocol(fake);
+        check_flow_ticks(root, fake);
+    }
 }
 
 int main(int argc, char** argv)
 {
+#if defined(SIGPIPE)
+    // A request that a stop ends may still write to its socket, shut down meanwhile: the error tells it, as on
+    // Windows, and no signal ends the program (0.10.0).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    if (argc == 3 && std::string(argv[1]) == "flows")
+    {
+        try
+        {
+            check_flows(join_path(argv[2], "host-" + to_hex(random_bytes(4))));
+        }
+        catch (const std::exception& e)
+        {
+            check(false, std::string("exception: ") + e.what());
+        }
+        std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "generation")
     {
         try
@@ -2592,7 +3333,7 @@ int main(int argc, char** argv)
             first.albireo_model.clear();
         }
 
-        // A second session, which the third student joins with its documents; its policy is frozen meanwhile.
+        // A second session, which the third student joins with its documents; its policy may change meanwhile.
         master_request again = r;
         again.title = "Second session of the test of the hosts";
         again.rounds = 50;
@@ -2602,9 +3343,40 @@ int main(int argc, char** argv)
         student_request join2;
         join2.offer.memory_mb = 4096;
         third.host->join_session(join2);
-        check(!third.host->set_policy_unless_subscribed(third.services(relay).policy) &&
-              first.host->set_policy_unless_subscribed(first.services(relay).policy),
-            "a subscription freezes the policy of its computer, which a computer without one takes");
+        /*
+            A policy changes during a subscription (0.10.0): the same policy changes nothing, and one that gives no
+            document is one the session refuses, which the window says before it saves; a computer without a
+            subscription takes any.
+        */
+        {
+            local_policy none = third.services(relay).policy;
+            none.local_documents = false;
+            check(third.host->apply_policy(third.services(relay).policy).empty() &&
+                  !third.host->subscription_unfit(none).empty() &&
+                  first.host->apply_policy(first.services(relay).policy).empty() &&
+                  first.host->subscription_unfit(none).empty(),
+                "a policy changes during a subscription, and one its session refuses is told before it is saved");
+        }
+        /*
+            A policy the service saved while the host was down, a stop or a power loss between its settings and the
+            record of the roles (0.10.0): the subscription takes it at the next start.
+        */
+        {
+            const auto record_quota = [&] {
+                std::string sealed;
+                read_file(join_path(third.folder, "state/host.record"), sealed, 1 << 26);
+                const json record = json::parse_or_null(sealed.size() > 7 ? sealed.substr(7) : std::string());
+                return record["student"]["policy"]["daily_transfer_mb"].as_int(-1);
+            };
+            const long long before = record_quota();
+            third.quota_mb = 4096;
+            third.restart(relay);
+            const long long taken = record_quota();
+            third.quota_mb = 0;
+            third.restart(relay);
+            check(before == 0 && taken == 4096 && record_quota() == 0,
+                "a policy saved while the host was down holds for the subscription at the next start");
+        }
         third.inventory();
         const bool subscribed = wait_until([&] {
             return third.host->status()["student"]["subscribed"].as_bool(false) &&

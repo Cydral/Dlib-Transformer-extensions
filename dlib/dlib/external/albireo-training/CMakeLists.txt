@@ -20,10 +20,10 @@
 # engine it loads at its start, a library built for the processors of its variant (core/engine_api.h).
 
 cmake_minimum_required(VERSION 3.18)
-project(albireo_training VERSION 0.9.0 LANGUAGES C CXX)
+project(albireo_training VERSION 0.10.0 LANGUAGES C CXX)
 
 # The version of project() and those of common/version.h and of the manifests of the programs must agree: each
-# delivery moves it (0.7.0 for the twentieth, 0.8.0 for the twenty-first, 0.9.0 for the twenty-second), so that the
+# delivery moves it (0.8.0 for the twenty-first, 0.9.0 for the twenty-second, 0.10.0 for the twenty-third), so that the
 # installer, the icon and the service name the one installed.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/common/version.h" version_lines REGEX "^#define ALBIREO_TRAINING_VERSION")
 string(REGEX MATCH "#define ALBIREO_TRAINING_VERSION +\"([0-9.]+)\"" found "${version_lines}")
@@ -619,6 +619,13 @@ if (ALBIREO_TRAINING_TESTS)
    add_executable(test_window_bounds tests/test_window_bounds.cpp)
    target_link_libraries(test_window_bounds PRIVATE training_window_model training_net)
    target_compile_options(test_window_bounds PRIVATE ${TRAINING_WARNINGS})
+   if (WIN32)
+      # The renames of an export through the handles of its files, as the service makes them, in a new folder within
+      # the temporary folder of the account or within the folder given: test_rename [folder].
+      add_executable(test_rename tests/test_rename.cpp)
+      target_link_libraries(test_rename PRIVATE shell32)
+      target_compile_options(test_rename PRIVATE ${TRAINING_WARNINGS})
+   endif()
    add_executable(test_collect tests/test_collect.cpp)
    target_link_libraries(test_collect PRIVATE training_programs)
    add_dependencies(test_collect albireo-training-collector)

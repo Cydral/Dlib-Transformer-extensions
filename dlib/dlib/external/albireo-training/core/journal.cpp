@@ -56,8 +56,69 @@ namespace training
             " blob BLOB NOT NULL, created INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS documents ("
             " session TEXT NOT NULL, id TEXT NOT NULL, entry BLOB NOT NULL, used INTEGER NOT NULL,"
-            " updated INTEGER NOT NULL, PRIMARY KEY (session, id))"
+            " updated INTEGER NOT NULL, PRIMARY KEY (session, id))",
+            // The events of the roles (0.10.0), numbered in their order, with their words folded for a search.
+            "CREATE TABLE IF NOT EXISTS events ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, text TEXT NOT NULL,"
+            " folded TEXT NOT NULL DEFAULT '')"
         };
+
+        /*
+            Words folded for a search that ignores case (0.10.0): the capitals of ASCII, of Latin-1 and the ligature
+            of French become small letters, which covers the letters of the five languages of the window; every other
+            byte stays as it is.
+        */
+        std::string folded_words(const std::string& text)
+        {
+            std::string out;
+            out.reserve(text.size());
+            for (size_t i = 0; i < text.size(); ++i)
+            {
+                const unsigned char c = static_cast<unsigned char>(text[i]);
+                const unsigned char d = i + 1 < text.size() ? static_cast<unsigned char>(text[i + 1]) : 0;
+                if (c >= 'A' && c <= 'Z')
+                {
+                    out += static_cast<char>(c + 32);
+                }
+                else if (c == 0xC3 && d >= 0x80 && d <= 0x9E && d != 0x97)
+                {
+                    // From U+00C0 to U+00DE but the sign of multiplication: the small letter is 0x20 further.
+                    out += static_cast<char>(c);
+                    out += static_cast<char>(d + 0x20);
+                    ++i;
+                }
+                else if (c == 0xC5 && d == 0x92)
+                {
+                    out += static_cast<char>(c);
+                    out += static_cast<char>(0x93);
+                    ++i;
+                }
+                else
+                {
+                    out += static_cast<char>(c);
+                }
+            }
+            return out;
+        }
+
+        // The condition of a choice of events (journal::events()), whose values bind from the index first on.
+        std::string events_where(const std::string& role, const std::string& words, bool before)
+        {
+            std::string where = "1 = 1";
+            if (before)
+                where += " AND id < ?";
+            if (role == "master")
+                where += " AND substr(text, 1, 8) = 'master: '";
+            else if (role == "student")
+                where += " AND substr(text, 1, 9) = 'student: '";
+            else if (role == "service")
+                where += " AND substr(text, 1, 8) <> 'master: ' AND substr(text, 1, 9) <> 'student: '";
+            else if (!role.empty())
+                throw std::invalid_argument("journal: no role " + role);
+            if (!words.empty())
+                where += " AND instr(folded, ?) > 0";
+            return where;
+        }
 
         std::string sql_name(const std::string& name)
         {
@@ -701,9 +762,11 @@ namespace training
     }
 
     long long journal::enter_file(const std::string& session, const std::string& path, const std::string& temp,
-        long long planned, const std::string& sha256)
+        long long planned, const std::string& sha256, long long budget)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
+        if (budget >= 0 && registered_bytes() + planned > budget)
+            return -1;
         dlib::statement st(*db_, "INSERT INTO files (session, path, temp, planned, sha256) VALUES (?, ?, ?, ?, ?)");
         st.bind(1, session);
         st.bind(2, path);
@@ -711,25 +774,57 @@ namespace training
         st.bind(4, static_cast<dlib::int64>(planned));
         st.bind(5, sha256);
         st.exec();
+        // The total follows from what the row holds, known before the write: no statement after it can miss it.
+        if (registered_total_ >= 0)
+            registered_total_ += std::max<long long>(0, planned);
         return static_cast<long long>(db_->last_insert_rowid());
+    }
+
+    long long journal::held_by(long long id)
+    {
+        // The caller holds m_. What the registry counts for a file: the larger of its reservation and its size.
+        dlib::statement st(*db_, "SELECT MAX(planned, size) FROM files WHERE id = ?");
+        st.bind(1, static_cast<dlib::int64>(id));
+        st.exec();
+        return st.move_next() ? std::max<long long>(0, st.get_column_as_int64(0)) : 0;
     }
 
     void journal::complete_file(long long id, long long size, const std::string& sha256)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
+        // What the row holds before the write, from which the total follows: no statement after it can miss it.
+        bool found = false;
+        long long planned = 0, before = 0;
+        if (registered_total_ >= 0)
+        {
+            dlib::statement q(*db_, "SELECT planned, size FROM files WHERE id = ?");
+            q.bind(1, static_cast<dlib::int64>(id));
+            q.exec();
+            if (q.move_next())
+            {
+                found = true;
+                planned = q.get_column_as_int64(0);
+                before = std::max<long long>(0, std::max<long long>(planned, q.get_column_as_int64(1)));
+            }
+        }
         dlib::statement st(*db_, "UPDATE files SET size = ?, sha256 = ?, complete = 1 WHERE id = ?");
         st.bind(1, static_cast<dlib::int64>(size));
         st.bind(2, sha256);
         st.bind(3, static_cast<dlib::int64>(id));
         st.exec();
+        if (registered_total_ >= 0 && found)
+            registered_total_ += std::max<long long>(0, std::max(planned, size)) - before;
     }
 
     void journal::forget_file(long long id)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
+        const long long before = registered_total_ >= 0 ? held_by(id) : 0;
         dlib::statement st(*db_, "DELETE FROM files WHERE id = ?");
         st.bind(1, static_cast<dlib::int64>(id));
         st.exec();
+        if (registered_total_ >= 0)
+            registered_total_ -= before;
     }
 
     namespace
@@ -790,10 +885,18 @@ namespace training
 
     long long journal::registered_bytes()
     {
+        /*
+            The total kept as the registry changes (0.10.0), read from the table once, and again after a transaction
+            rolled back: a writing of the workspace and the state of its storage read it without walking the table.
+        */
         std::lock_guard<std::recursive_mutex> lock(m_);
-        dlib::statement st(*db_, "SELECT COALESCE(SUM(MAX(planned, size)), 0) FROM files");
-        st.exec();
-        return st.move_next() ? st.get_column_as_int64(0) : 0;
+        if (registered_total_ < 0)
+        {
+            dlib::statement st(*db_, "SELECT COALESCE(SUM(MAX(planned, size)), 0) FROM files");
+            st.exec();
+            registered_total_ = st.move_next() ? st.get_column_as_int64(0) : 0;
+        }
+        return registered_total_;
     }
 
     long long journal::enqueue(const std::string& session, const std::string& kind, const std::string& blob)
@@ -894,18 +997,100 @@ namespace training
         st.exec();
     }
 
+    void journal::add_events(const std::vector<std::pair<long long, std::string>>& events, long long keep)
+    {
+        if (events.empty())
+            return;
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        transaction([&] {
+            for (const auto& e : events)
+            {
+                dlib::statement st(*db_, "INSERT INTO events (at, text, folded) VALUES (?, ?, ?)");
+                st.bind(1, static_cast<dlib::int64>(e.first));
+                st.bind(2, e.second);
+                st.bind(3, folded_words(e.second));
+                st.exec();
+            }
+            dlib::statement trim(*db_, "DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?");
+            trim.bind(1, static_cast<dlib::int64>(std::max<long long>(1, keep)));
+            trim.exec();
+        });
+    }
+
+    std::vector<journal_event> journal::events(long long before, size_t count, const std::string& role,
+        const std::string& words)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "SELECT id, at, text FROM events WHERE " + events_where(role, words, before > 0) +
+            " ORDER BY id DESC LIMIT ?");
+        int k = 1;
+        if (before > 0)
+            st.bind(k++, static_cast<dlib::int64>(before));
+        if (!words.empty())
+            st.bind(k++, folded_words(words));
+        st.bind(k, static_cast<dlib::int64>(count));
+        st.exec();
+        std::vector<journal_event> out;
+        while (st.move_next())
+        {
+            journal_event e;
+            e.id = st.get_column_as_int64(0);
+            e.at = st.get_column_as_int64(1);
+            e.text = st.get_column_as_text(2);
+            out.push_back(e);
+        }
+        return out;
+    }
+
+    long long journal::count_events(const std::string& role, const std::string& words)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "SELECT COUNT(*) FROM events WHERE " + events_where(role, words, false));
+        if (!words.empty())
+            st.bind(1, folded_words(words));
+        st.exec();
+        return st.move_next() ? st.get_column_as_int64(0) : 0;
+    }
+
+    void journal::clear_events()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        db_->exec("DELETE FROM events");
+    }
+
     void journal::transaction(const std::function<void()>& f)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
+        // A transaction within another one is part of it (0.10.0): the outer one keeps or undoes everything.
+        if (transaction_depth_ > 0)
+        {
+            ++transaction_depth_;
+            try
+            {
+                f();
+            }
+            catch (...)
+            {
+                --transaction_depth_;
+                throw;
+            }
+            --transaction_depth_;
+            return;
+        }
         db_->exec("BEGIN IMMEDIATE");
+        transaction_depth_ = 1;
         try
         {
             f();
+            transaction_depth_ = 0;
             db_->exec("COMMIT");
         }
         catch (...)
         {
+            transaction_depth_ = 0;
             try { db_->exec("ROLLBACK"); } catch (...) {}
+            // What the registry holds is read again from the table.
+            registered_total_ = -1;
             throw;
         }
     }

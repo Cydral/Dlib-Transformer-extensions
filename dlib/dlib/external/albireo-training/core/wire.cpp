@@ -458,7 +458,8 @@ namespace training
     bool known_message_type(const std::string& type, sender_role& role)
     {
         static const std::vector<std::string> master = { "description", "acceptance", "exclusion", "epoch", "round",
-            "decision", "state", "data", "lease", "close", "dissolve", "secure_inbox", "secure_unmask", "teacher" };
+            "decision", "state", "data", "lease", "close", "dissolve", "secure_inbox", "secure_unmask", "teacher",
+            "idle" };
         static const std::vector<std::string> student = { "subscribe", "update", "evaluation", "report",
             "unsubscribe", "resync", "secure_boxes", "secure_input", "secure_reveal" };
         for (const std::string& t : master)
@@ -613,6 +614,13 @@ namespace training
         else if (type == "lease")
         {
             b.integer("until", 0, 1LL << 40);
+        }
+        else if (type == "idle")
+        {
+            // No round opens for a while (0.10.0): the pause between two polls of a member until the next round,
+            // and why the session waits.
+            b.integer("poll", 10, 3600);
+            b.choice("reason", std::vector<std::string>{"paused", "quorum", "room"});
         }
         else if (type == "close" || type == "dissolve" || type == "unsubscribe")
         {
