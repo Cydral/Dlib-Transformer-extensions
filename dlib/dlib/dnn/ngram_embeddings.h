@@ -178,8 +178,7 @@ namespace dlib
             impl::fill_uniform(params, at, static_cast<size_t>(S * KERNEL_), 1.0 / std::sqrt(double(KERNEL_)), rnd);
             ones.set_size(1, 1, 1, D);
             ones = 1;
-            frequencies.set_size(static_cast<long long>(rows), 1, 1, 1);
-            frequencies = 1;
+            prepare_frequencies();
             reset_state();
         }
 
@@ -446,8 +445,7 @@ namespace dlib
             item.D = item.S / STREAMS_;
             item.ones.set_size(1, 1, 1, item.D);
             item.ones = 1;
-            item.frequencies.set_size(item.table_rows(), 1, 1, 1);
-            item.frequencies = 1;
+            item.prepare_frequencies();
             item.reset_state();
             item.clean();
         }
@@ -516,6 +514,16 @@ namespace dlib
             auto dx = alias_tensor(M, STREAMS_, 1, D)(x_grad);
             tt::rms_normalize_gradient(scratch, n.scale, alias_tensor(M, STREAMS_, 1, D)(x).get(), ones, dx, d_ones,
                 d_scale, true);
+        }
+
+        /* The device code of tt::embeddings_gradient() adds into a row of the table with atomic operations
+           only when the frequency of that row is above 1, and the steps of a batch read the same rows
+           through repeated n-grams and through the hash, so every row gets the frequency 2. The layer asks
+           for no scaling by frequency, so these values change no gradient. */
+        void prepare_frequencies()
+        {
+            frequencies.set_size(static_cast<long long>(table_rows()), 1, 1, 1);
+            frequencies = 2;
         }
 
         // Zeros the rows of t that the padding of the network context marks.

@@ -2422,6 +2422,8 @@ namespace dlib { namespace tt
             - freqs.k() == 1
             - freqs.nr() == 1
             - freqs.nc() == 1
+            - freqs[t] > 1 for each token index t that prev holds more than once, since the CUDA
+              implementation updates the rows of the other tokens without atomic operations.
         ensures
             - Updates the `grads` tensor based on the gradients in `gradient_input`.
             - For each sample s, channel k, and row r in prev:
@@ -2432,7 +2434,8 @@ namespace dlib { namespace tt
                         - The scale factor is min(0.15, max(1.0 / freqs[token_idx], 1.0))
                     - For each column c in gradient_input:
                         - Updates grads[token_idx, c] -= gradient_input[s,k,r,c] * learning_rate * freq_scale
-            - The updates to grads are performed atomically to handle concurrent updates to the same embedding.
+            - The updates of the rows whose frequency is above 1 are performed atomically, so that the
+              gradients of all the positions holding the same token add up.
             - The function is thread-safe and processes samples in parallel.
     */
 
