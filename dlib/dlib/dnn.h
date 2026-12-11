@@ -36,6 +36,8 @@
 #include "dnn/lora_adapter.h"
 #include "dnn/transformer.h"
 #include "dnn/linear_attention.h"
+#include "dnn/experts.h"
+#include "dnn/differential_attention.h"
 #include "dnn/hyper_connections.h"
 #include "dnn/ngram_embeddings.h"
 #include "dnn/transformer_config.h"

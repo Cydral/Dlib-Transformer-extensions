@@ -599,6 +599,310 @@ namespace dlib
     using gated_deltanet = add_layer<gated_deltanet_<EMBEDDING_DIM, KEY_HEADS, KEY_DIM, VALUE_HEADS, VALUE_DIM>,
         SUBNET>;
 
+
+// ----------------------------------------------------------------------------------------
+
+    template <
+        long EMBEDDING_DIM_,
+        long HEADS_,
+        long CHANNELS_,
+        long STATE_,
+        long RANK_,
+        long ROTATED_
+        >
+    class mamba3_
+    {
+        static_assert(EMBEDDING_DIM_ > 0 && HEADS_ > 0 && CHANNELS_ > 0 && RANK_ > 0, "invalid mamba3_ geometry");
+        static_assert(STATE_ >= 2 && STATE_ % 2 == 0, "the state of a channel holds an even number of values");
+        static_assert(ROTATED_ >= 0 && ROTATED_ <= STATE_ / 2, "at most half the values of a state turn");
+
+    public:
+        static constexpr long EMBEDDING_DIM = EMBEDDING_DIM_;
+        static constexpr long HEADS = HEADS_;
+        static constexpr long CHANNELS = CHANNELS_;
+        static constexpr long STATE = STATE_;
+        static constexpr long RANK = RANK_;
+        static constexpr long ROTATED = ROTATED_;
+        // Per token: for each head, P gates, P inputs, a step, a decay and a trapezoid weight.
+        static constexpr long HEAD_INPUTS = 2 * CHANNELS_ + 3;
+        static constexpr long INPUTS = HEADS_ * HEAD_INPUTS;
+        // Per token, shared by the heads: R input rows and R output rows of N values, then S turns.
+        static constexpr long ROWS = 2 * RANK_ * STATE_;
+        static constexpr long DYNAMICS = ROWS + ROTATED_;
+        static constexpr long OUTPUTS = HEADS_ * CHANNELS_;
+        static constexpr long STATE_SIZE = HEADS_ * ROTATED_ + HEADS_ * CHANNELS_ * STATE_ +
+            HEADS_ * RANK_ * STATE_ + HEADS_ * CHANNELS_;
+
+        explicit mamba3_(double eps_ = 1e-5, long checkpoint_interval_ = 32) :
+            eps(eps_), checkpoint_interval(checkpoint_interval_), learning_rate_multiplier(1), weight_decay_multiplier(1)
+        {
+            DLIB_CASSERT(eps > 0 && checkpoint_interval > 0);
+        }
+
+        mamba3_(const mamba3_& item) :
+            params(item.params), eps(item.eps), checkpoint_interval(item.checkpoint_interval),
+            learning_rate_multiplier(item.learning_rate_multiplier), weight_decay_multiplier(item.weight_decay_multiplier)
+        {
+            // A copy keeps the parameters; the states of the sequences and what a pass kept start empty.
+        }
+
+        mamba3_& operator=(const mamba3_& item)
+        {
+            if (this == &item) return *this;
+            params = item.params;
+            eps = item.eps;
+            checkpoint_interval = item.checkpoint_interval;
+            learning_rate_multiplier = item.learning_rate_multiplier;
+            weight_decay_multiplier = item.weight_decay_multiplier;
+            reset_state();
+            return *this;
+        }
+
+        double get_eps() const { return eps; }
+        long get_checkpoint_interval() const { return checkpoint_interval; }
+        double get_learning_rate_multiplier() const { return learning_rate_multiplier; }
+        double get_weight_decay_multiplier() const { return weight_decay_multiplier; }
+        void set_learning_rate_multiplier(double val) { learning_rate_multiplier = val; }
+        void set_weight_decay_multiplier(double val) { weight_decay_multiplier = val; }
+
+        void reset_state() { state.clear(); }
+        const tensor& get_state() const { return state; }
+
+        inline dpoint map_input_to_output(const dpoint& p) const { return p; }
+        inline dpoint map_output_to_input(const dpoint& p) const { return p; }
+
+        // The blocks of the parameters, in the layout tt::mamba3_step() reads; setup() has run.
+        alias_tensor_instance input_weights() { return alias_tensor(EMBEDDING_DIM_, INPUTS)(params, offset_in()); }
+        alias_tensor_instance dynamics_weights() { return alias_tensor(EMBEDDING_DIM_, DYNAMICS)(params, offset_dyn()); }
+        alias_tensor_instance output_weights() { return alias_tensor(OUTPUTS, EMBEDDING_DIM_)(params, offset_out()); }
+        alias_tensor_instance norm_weights() { return alias_tensor(1, 2 * STATE_)(params, offset_norms()); }
+        alias_tensor_instance row_biases() { return alias_tensor(1, 2 * HEADS_ * RANK_ * STATE_)(params, offset_bias()); }
+        alias_tensor_instance head_constants() { return alias_tensor(1, 2 * HEADS_)(params, offset_misc()); }
+        alias_tensor_instance channel_factors() { return alias_tensor(1, 2 * HEADS_ * RANK_ * CHANNELS_)(params, offset_mxz()); }
+        alias_tensor_instance output_factors() { return alias_tensor(1, HEADS_ * RANK_ * CHANNELS_)(params, offset_mo()); }
+
+        template <typename SUBNET>
+        void setup(const SUBNET& sub)
+        {
+            const tensor& x = sub.get_output();
+            DLIB_CASSERT(x.k() == 1 && x.nc() == EMBEDDING_DIM_,
+                "mamba3 expects tensors of shape (batch, 1, tokens, " << EMBEDDING_DIM_ << ")");
+            params.set_size(1, total_params());
+            dlib::rand rnd(std::rand());
+            const double inputs = 1.0 / std::sqrt(static_cast<double>(EMBEDDING_DIM_));
+            impl::fill_uniform(params, offset_in(), EMBEDDING_DIM_ * INPUTS, inputs, rnd);
+            impl::fill_uniform(params, offset_dyn(), EMBEDDING_DIM_ * DYNAMICS, inputs, rnd);
+            impl::fill_uniform(params, offset_out(), OUTPUTS * EMBEDDING_DIM_, 1.0 / std::sqrt(static_cast<double>(OUTPUTS)), rnd);
+            float* p = params.host();
+            for (long n = 0; n < 2 * STATE_; ++n) p[offset_norms() + n] = 1;
+            for (long i = 0; i < 2 * HEADS_ * RANK_ * STATE_; ++i) p[offset_bias() + i] = 1;
+            for (long h = 0; h < HEADS_; ++h)
+            {
+                // Steps between 0.001 and 0.1 behind the softplus, and a direct path of one.
+                const double dt = std::exp(std::log(1e-3) + rnd.get_random_double() * (std::log(1e-1) - std::log(1e-3)));
+                p[offset_misc() + h] = static_cast<float>(dt + std::log(-std::expm1(-dt)));
+                p[offset_misc() + HEADS_ + h] = 1;
+            }
+            for (long i = 0; i < 2 * HEADS_ * RANK_ * CHANNELS_; ++i) p[offset_mxz() + i] = 1;
+            for (long i = 0; i < HEADS_ * RANK_ * CHANNELS_; ++i) p[offset_mo() + i] = 1.0f / RANK_;
+            reset_state();
+        }
+
+        template <typename SUBNET>
+        void forward(const SUBNET& sub, resizable_tensor& output)
+        {
+            const tensor& x = sub.get_output();
+            DLIB_CASSERT(x.k() == 1 && x.nc() == EMBEDDING_DIM_,
+                "mamba3 expects tensors of shape (batch, 1, tokens, " << EMBEDDING_DIM_ << ")");
+            const long B = x.num_samples(), T = x.nr(), NT = B * T;
+            const auto mode = network_context::get_inference_mode();
+            const bool stateful = impl::stateful_mode(mode);
+            if (network_context::consume_kv_cache_clear_request() || mode == network_context::inference_mode::prefill
+                || (state.size() != 0 && state.num_samples() != B))
+                reset_state();
+
+            // The two input projections; the padding at the start of a sequence enters as zeros, which
+            // leave the states at zero and the angles where they are.
+            auto xv = alias_tensor(NT, EMBEDDING_DIM_)(x);
+            inp.set_size(B, 1, T, INPUTS);
+            dyn.set_size(B, 1, T, DYNAMICS);
+            auto iv = alias_tensor(NT, INPUTS)(inp);
+            auto dv = alias_tensor(NT, DYNAMICS)(dyn);
+            tt::gemm(0, iv, 1, xv.get(), false, input_weights(), false);
+            tt::gemm(0, dv, 1, xv.get(), false, dynamics_weights(), false);
+            has_mask = impl::padding_mask(B, T, mask);
+            if (has_mask)
+            {
+                tt::scale_rows(iv, iv, mask);
+                tt::scale_rows(dv, dv, mask);
+            }
+
+            /* The recurrence, through tt::mamba3_step(): in training it keeps the states at the start of every
+               run of checkpoint_interval tokens for the backward pass; in the prefill and incremental modes the
+               sequences continue from the states of the layer. */
+            y.set_size(B, 1, T, OUTPUTS);
+            trained = mode == network_context::inference_mode::training;
+            if (stateful && !trained)
+            {
+                if (state.size() == 0)
+                {
+                    state.set_size(B, STATE_SIZE);
+                    state = 0;
+                }
+                tt::mamba3_step(y, state, inp, dyn, norm_weights(), row_biases(), head_constants(), channel_factors(),
+                    output_factors(), static_cast<float>(eps));
+            }
+            else
+            {
+                start.set_size(B, STATE_SIZE);
+                start = 0;
+                tt::mamba3_step(y, start, checkpoints, trained ? checkpoint_interval : 0, inp, dyn, norm_weights(),
+                    row_biases(), head_constants(), channel_factors(), output_factors(), static_cast<float>(eps));
+            }
+
+            output.set_size(B, 1, T, EMBEDDING_DIM_);
+            auto ov = alias_tensor(NT, EMBEDDING_DIM_)(output);
+            tt::gemm(0, ov, 1, alias_tensor(NT, OUTPUTS)(y), false, output_weights(), false);
+        }
+
+        template <typename SUBNET>
+        void backward(const tensor& gradient_input, SUBNET& sub, tensor& params_grad)
+        {
+            DLIB_CASSERT(trained, "mamba3: backward() needs a forward() in the training mode of network_context");
+            const tensor& x = sub.get_output();
+            const long B = x.num_samples(), T = x.nr(), NT = B * T;
+            auto xv = alias_tensor(NT, EMBEDDING_DIM_)(x);
+            params_grad = 0;
+
+            // The output projection.
+            auto gv = alias_tensor(NT, EMBEDDING_DIM_)(gradient_input);
+            auto pg_out = alias_tensor(OUTPUTS, EMBEDDING_DIM_)(params_grad, offset_out());
+            tt::gemm(0, pg_out, 1, alias_tensor(NT, OUTPUTS)(y), true, gv.get(), false);
+            dy.set_size(B, 1, T, OUTPUTS);
+            auto dyv = alias_tensor(NT, OUTPUTS)(dy);
+            tt::gemm(0, dyv, 1, gv.get(), false, output_weights(), true);
+
+            // The recurrence, back in time, run by run from the checkpoints of the forward pass.
+            dinp.set_size(B, 1, T, INPUTS);
+            ddyn.set_size(B, 1, T, DYNAMICS);
+            auto g_norms = alias_tensor(1, 2 * STATE_)(params_grad, offset_norms());
+            auto g_bias = alias_tensor(1, 2 * HEADS_ * RANK_ * STATE_)(params_grad, offset_bias());
+            auto g_misc = alias_tensor(1, 2 * HEADS_)(params_grad, offset_misc());
+            auto g_mxz = alias_tensor(1, 2 * HEADS_ * RANK_ * CHANNELS_)(params_grad, offset_mxz());
+            auto g_mo = alias_tensor(1, HEADS_ * RANK_ * CHANNELS_)(params_grad, offset_mo());
+            tt::mamba3_step_gradient(dinp, ddyn, g_norms, g_bias, g_misc, g_mxz, g_mo, dy, checkpoints,
+                checkpoint_interval, inp, dyn, norm_weights(), row_biases(), head_constants(), channel_factors(),
+                output_factors(), static_cast<float>(eps));
+
+            // The input projections, through the mask of the padding.
+            auto iv = alias_tensor(NT, INPUTS)(dinp);
+            auto dv = alias_tensor(NT, DYNAMICS)(ddyn);
+            if (has_mask)
+            {
+                tt::scale_rows(iv, iv, mask);
+                tt::scale_rows(dv, dv, mask);
+            }
+            auto pg_in = alias_tensor(EMBEDDING_DIM_, INPUTS)(params_grad, offset_in());
+            auto pg_dyn = alias_tensor(EMBEDDING_DIM_, DYNAMICS)(params_grad, offset_dyn());
+            tt::gemm(0, pg_in, 1, xv.get(), true, iv, false);
+            tt::gemm(0, pg_dyn, 1, xv.get(), true, dv, false);
+            auto gx = alias_tensor(NT, EMBEDDING_DIM_)(sub.get_gradient_input());
+            tt::gemm(1, gx, 1, iv, false, input_weights(), true);
+            tt::gemm(1, gx, 1, dv, false, dynamics_weights(), true);
+        }
+
+        const tensor& get_layer_params() const { return params; }
+        tensor& get_layer_params() { return params; }
+
+        void clean()
+        {
+            inp.clear(); dyn.clear(); y.clear(); mask.clear(); checkpoints.clear(); start.clear();
+            dy.clear(); dinp.clear(); ddyn.clear();
+        }
+
+        friend void serialize(const mamba3_& item, std::ostream& out)
+        {
+            serialize("mamba3_", out);
+            serialize(EMBEDDING_DIM_, out);
+            serialize(HEADS_, out);
+            serialize(CHANNELS_, out);
+            serialize(STATE_, out);
+            serialize(RANK_, out);
+            serialize(ROTATED_, out);
+            serialize(item.params, out);
+            serialize(item.eps, out);
+            serialize(item.checkpoint_interval, out);
+            serialize(item.learning_rate_multiplier, out);
+            serialize(item.weight_decay_multiplier, out);
+        }
+
+        friend void deserialize(mamba3_& item, std::istream& in)
+        {
+            std::string version;
+            deserialize(version, in);
+            if (version != "mamba3_")
+                throw serialization_error("Unexpected version '" + version + "' while deserializing mamba3_");
+            long geometry[6] = { 0, 0, 0, 0, 0, 0 };
+            for (long& g : geometry) deserialize(g, in);
+            if (geometry[0] != EMBEDDING_DIM_ || geometry[1] != HEADS_ || geometry[2] != CHANNELS_ ||
+                geometry[3] != STATE_ || geometry[4] != RANK_ || geometry[5] != ROTATED_)
+                throw serialization_error("mamba3_: the layer was saved with another geometry");
+            deserialize(item.params, in);
+            deserialize(item.eps, in);
+            deserialize(item.checkpoint_interval, in);
+            deserialize(item.learning_rate_multiplier, in);
+            deserialize(item.weight_decay_multiplier, in);
+            if (item.params.size() != 0 && item.params.size() != total_params())
+                throw serialization_error("mamba3_: wrong number of parameters");
+            if (!(item.eps > 0) || item.checkpoint_interval <= 0)
+                throw serialization_error("mamba3_: invalid settings");
+            item.reset_state();
+        }
+
+        friend std::ostream& operator<<(std::ostream& out, const mamba3_& item)
+        {
+            out << "mamba3 (heads=" << HEADS_ << ", channels=" << CHANNELS_ << ", state=" << STATE_ << ", rank=" << RANK_
+                << ", rotated=" << ROTATED_ << ")" << " learning_rate_mult=" << item.learning_rate_multiplier
+                << " weight_decay_mult=" << item.weight_decay_multiplier;
+            return out;
+        }
+
+        friend void to_xml(const mamba3_& item, std::ostream& out)
+        {
+            out << "<mamba3 heads='" << HEADS_ << "' channels='" << CHANNELS_ << "' state='" << STATE_ << "' rank='"
+                << RANK_ << "' rotated='" << ROTATED_ << "' eps='" << item.eps << "'/>\n";
+        }
+
+    private:
+        static size_t offset_in() { return 0; }
+        static size_t offset_dyn() { return offset_in() + static_cast<size_t>(EMBEDDING_DIM_) * INPUTS; }
+        static size_t offset_out() { return offset_dyn() + static_cast<size_t>(EMBEDDING_DIM_) * DYNAMICS; }
+        static size_t offset_norms() { return offset_out() + static_cast<size_t>(OUTPUTS) * EMBEDDING_DIM_; }
+        static size_t offset_bias() { return offset_norms() + 2 * STATE_; }
+        static size_t offset_misc() { return offset_bias() + 2 * HEADS_ * RANK_ * STATE_; }
+        static size_t offset_mxz() { return offset_misc() + 2 * HEADS_; }
+        static size_t offset_mo() { return offset_mxz() + 2 * HEADS_ * RANK_ * CHANNELS_; }
+        static size_t total_params() { return offset_mo() + HEADS_ * RANK_ * CHANNELS_; }
+
+        resizable_tensor params;
+        double eps;
+        long checkpoint_interval;
+        double learning_rate_multiplier;
+        double weight_decay_multiplier;
+
+        // What the forward pass keeps for the backward pass, and the state a pass starts from.
+        resizable_tensor inp, dyn, y, mask, checkpoints, start;
+        bool has_mask = false;
+        bool trained = false;
+        // What a sequence keeps between calls in the prefill and incremental modes.
+        resizable_tensor state;
+        // The buffers of the backward pass.
+        resizable_tensor dy, dinp, ddyn;
+    };
+
+    template <long EMBEDDING_DIM, long HEADS, long CHANNELS, long STATE, long RANK, long ROTATED, typename SUBNET>
+    using mamba3 = add_layer<mamba3_<EMBEDDING_DIM, HEADS, CHANNELS, STATE, RANK, ROTATED>, SUBNET>;
+
 // ----------------------------------------------------------------------------------------
 
 }

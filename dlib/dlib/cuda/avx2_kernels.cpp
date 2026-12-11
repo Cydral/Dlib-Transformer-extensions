@@ -679,6 +679,53 @@ namespace dlib
                     }
                 }
             }
+
+            void mamba3_channels (
+                size_t P,
+                size_t N,
+                size_t R,
+                float* s,
+                const float* k,
+                const float* k_before,
+                const float* q,
+                const float* now,
+                const float* before,
+                float alpha,
+                float* y
+            )
+            {
+                const __m256 a = _mm256_set1_ps(alpha);
+                const size_t vec = N - N % 8;
+                for (size_t p = 0; p < P; ++p)
+                {
+                    float* sp = s + p * N;
+                    const float* np = now + p * R;
+                    const float* bp = before + p * R;
+                    float* yp = y + p * R;
+                    __m256 acc[8];
+                    for (size_t r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+                    for (size_t n = 0; n < vec; n += 8)
+                    {
+                        __m256 v = _mm256_mul_ps(a, _mm256_loadu_ps(sp + n));
+                        for (size_t r = 0; r < R; ++r)
+                        {
+                            v = _mm256_fmadd_ps(_mm256_set1_ps(bp[r]), _mm256_loadu_ps(k_before + r * N + n), v);
+                            v = _mm256_fmadd_ps(_mm256_set1_ps(np[r]), _mm256_loadu_ps(k + r * N + n), v);
+                        }
+                        _mm256_storeu_ps(sp + n, v);
+                        for (size_t r = 0; r < R; ++r)
+                            acc[r] = _mm256_fmadd_ps(v, _mm256_loadu_ps(q + r * N + n), acc[r]);
+                    }
+                    for (size_t r = 0; r < R; ++r) yp[r] = sum8(acc[r]);
+                    for (size_t n = vec; n < N; ++n)
+                    {
+                        float v = alpha * sp[n];
+                        for (size_t r = 0; r < R; ++r) v += bp[r] * k_before[r * N + n] + np[r] * k[r * N + n];
+                        sp[n] = v;
+                        for (size_t r = 0; r < R; ++r) yp[r] += v * q[r * N + n];
+                    }
+                }
+            }
         }
     }
 }
@@ -708,6 +755,8 @@ namespace dlib
             long gemm_work_floats () { return 0; }
             void gemm (long, long, long, float, const float*, long, long, const float*, long, long, float, float*, long,
                 float*) {}
+            void mamba3_channels (size_t, size_t, size_t, float*, const float*, const float*, const float*, const float*,
+                const float*, float, float*) {}
         }
     }
 }

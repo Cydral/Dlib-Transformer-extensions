@@ -169,6 +169,53 @@ namespace dlib
             const tensor& weights,
             long per_row
         );
+
+        void expert_select (
+            tensor& picks,
+            tensor& weights,
+            const tensor& scores,
+            const tensor& bias,
+            long top_k,
+            bool normalize,
+            float scale
+        );
+
+        void expert_select_gradient (
+            tensor& scores_grad,
+            const tensor& weights_grad,
+            const tensor& scores,
+            const tensor& picks,
+            const tensor& balance,
+            bool normalize,
+            float scale
+        );
+
+        void gather_rows (
+            tensor& dest,
+            const tensor& src,
+            const tensor& index
+        );
+
+        void scatter_add_rows (
+            tensor& dest,
+            const tensor& src,
+            const tensor& index
+        );
+
+        void mix_rows_gradient (
+            tensor& src_grad,
+            tensor& weights_grad,
+            const tensor& gradient_input,
+            const tensor& src,
+            const tensor& weights,
+            long per_row
+        );
+
+        void squared_relu_gradient (
+            tensor& grad,
+            const tensor& dest,
+            const tensor& gradient_input
+        );
     }
 }
 

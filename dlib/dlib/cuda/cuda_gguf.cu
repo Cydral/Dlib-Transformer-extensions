@@ -1150,6 +1150,150 @@ namespace dlib
             }
 
             /*
+                The experts of the token of each block from the scores the router gave them
+                (tt::expert_select()), ranked as expert_routes_kernel ranks them.
+            */
+            __global__ void expert_select_kernel(
+                const float* __restrict__ scores,
+                const float* __restrict__ bias,
+                int experts,
+                int top_k,
+                bool normalize,
+                float scale,
+                int32_t* __restrict__ picks,
+                float* __restrict__ weights
+            )
+            {
+                __shared__ float ranked[max_route_experts];
+                __shared__ int chosen[max_route_picks];
+                const float* row = scores + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(experts);
+                for (int e = threadIdx.x; e < experts; e += blockDim.x) ranked[e] = row[e] + bias[e];
+                if (static_cast<int>(threadIdx.x) < top_k) chosen[threadIdx.x] = 0;
+                __syncthreads();
+                for (int e = threadIdx.x; e < experts; e += blockDim.x)
+                {
+                    const float mine = ranked[e];
+                    int rank = 0;
+                    for (int o = 0; o < experts && rank < top_k; ++o)
+                    {
+                        const float other = ranked[o];
+                        if (other > mine || (other == mine && o < e)) ++rank;
+                    }
+                    if (rank < top_k) chosen[rank] = e;
+                }
+                __syncthreads();
+                if (static_cast<int>(threadIdx.x) < top_k)
+                {
+                    float selected = 0;
+                    for (int k = 0; k < top_k; ++k) selected += row[chosen[k]];
+                    const int e = chosen[threadIdx.x];
+                    float share = row[e];
+                    if (normalize) share /= selected + 1e-20f;
+                    const size_t at = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(top_k) + threadIdx.x;
+                    picks[at] = e;
+                    weights[at] = share * scale;
+                }
+            }
+
+            // The gradient of the scores of the token of each block (tt::expert_select_gradient()).
+            __global__ void expert_select_gradient_kernel(
+                float* __restrict__ grad,
+                const float* __restrict__ weights_grad,
+                const float* __restrict__ scores,
+                const int32_t* __restrict__ picks,
+                const float* __restrict__ balance,
+                int experts,
+                int top_k,
+                bool normalize,
+                float scale
+            )
+            {
+                const size_t t = blockIdx.x;
+                float* row = grad + t * static_cast<size_t>(experts);
+                const float* srow = scores + t * static_cast<size_t>(experts);
+                for (int e = threadIdx.x; e < experts; e += blockDim.x) row[e] = balance ? balance[e] : 0.0f;
+                __syncthreads();
+                if (threadIdx.x == 0)
+                {
+                    const int32_t* pk = picks + t * static_cast<size_t>(top_k);
+                    const float* gw = weights_grad + t * static_cast<size_t>(top_k);
+                    double selected = 0, weighed = 0;
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        selected += srow[pk[k]];
+                        weighed += static_cast<double>(gw[k]) * srow[pk[k]];
+                    }
+                    const double z = selected + 1e-20;
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const double g = gw[k];
+                        const double v = normalize ? (g / z - weighed / (z * z)) : g;
+                        row[pk[k]] += static_cast<float>(scale * v);
+                    }
+                }
+            }
+
+            // d row j = s row index[j].
+            __global__ void gather_rows_kernel(float* __restrict__ d, const float* __restrict__ s,
+                const int32_t* __restrict__ index, size_t w, size_t n)
+            {
+                for (auto i : grid_stride_range(0, n))
+                {
+                    const size_t j = i / w;
+                    d[i] = s[static_cast<size_t>(index[j]) * w + (i - j * w)];
+                }
+            }
+
+            // d row index[j] += s row j, the rows that meet adding atomically.
+            __global__ void scatter_add_rows_kernel(float* __restrict__ d, const float* __restrict__ s,
+                const int32_t* __restrict__ index, size_t w, size_t n)
+            {
+                for (auto i : grid_stride_range(0, n))
+                {
+                    const size_t j = i / w;
+                    atomicAdd(d + static_cast<size_t>(index[j]) * w + (i - j * w), s[i]);
+                }
+            }
+
+            // The gradient of the rows mixed by mix_rows_kernel.
+            __global__ void mix_rows_grad_src_kernel(float* __restrict__ ds, const float* __restrict__ g,
+                const float* __restrict__ w, int per_row, size_t width, size_t n)
+            {
+                for (auto i : grid_stride_range(0, n))
+                {
+                    const size_t row = i / width;
+                    const size_t t = row / static_cast<size_t>(per_row);
+                    ds[i] = w[row] * g[t * width + (i - row * width)];
+                }
+            }
+
+            // The gradient of the weights of mix_rows_kernel, one weight per thread.
+            __global__ void mix_rows_grad_weights_kernel(float* __restrict__ dw, const float* __restrict__ g,
+                const float* __restrict__ s, int per_row, size_t width, size_t n)
+            {
+                for (auto row : grid_stride_range(0, n))
+                {
+                    const float* gt = g + row / static_cast<size_t>(per_row) * width;
+                    const float* sr = s + row * width;
+                    float sum = 0;
+                    for (size_t i = 0; i < width; ++i) sum += gt[i] * sr[i];
+                    dw[row] = sum;
+                }
+            }
+
+            // The gradient of squared_relu_kernel, read from its output.
+            __global__ void squared_relu_grad_kernel(float* __restrict__ grad, const float* __restrict__ d,
+                const float* __restrict__ gi, bool assign, size_t n)
+            {
+                for (auto i : grid_stride_range(0, n))
+                {
+                    const float v = d[i] > 0.0f ? 2.0f * ::sqrtf(d[i]) * gi[i] : 0.0f;
+                    if (assign) grad[i] = v;
+                    else grad[i] += v;
+                }
+            }
+
+            /*
                 dst[r][i] = src[r][i] / sqrt(mean over j of src[r][j]^2 + eps) * gamma[i]: a block
                 per row, which sums the squares of its row before it scales it.  dst may be src.
             */
@@ -2715,6 +2859,155 @@ namespace dlib
             const unsigned blocks = static_cast<unsigned>(std::min<size_t>((dest.size() + 255) / 256, 4096));
             mix_rows_kernel<<<blocks, 256, 0, next_launch()>>>(src.device(), weights.device(),
                 static_cast<int>(per_row), width, dest.device_write_only(), dest.size());
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void expert_select (
+            tensor& picks,
+            tensor& weights,
+            const tensor& scores,
+            const tensor& bias,
+            long top_k,
+            bool normalize,
+            float scale
+        )
+        {
+            const long experts = static_cast<long>(bias.size());
+            DLIB_CASSERT(experts > 0 && experts <= max_route_experts);
+            DLIB_CASSERT(scores.size() % static_cast<size_t>(experts) == 0);
+            DLIB_CASSERT(top_k > 0 && top_k <= experts && top_k <= max_route_picks);
+            const size_t n = scores.size() / static_cast<size_t>(experts);
+            DLIB_CASSERT(picks.size() == n * static_cast<size_t>(top_k) && weights.size() == picks.size());
+            DLIB_CASSERT(!is_same_object(picks, weights) && !is_same_object(picks, scores)
+                && !is_same_object(weights, scores) && !is_same_object(picks, bias)
+                && !is_same_object(weights, bias));
+            if (n == 0) return;
+            DLIB_CASSERT(n <= static_cast<size_t>(std::numeric_limits<int>::max()));
+            expert_select_kernel<<<static_cast<unsigned>(n), 256, 0, next_launch()>>>(scores.device(), bias.device(),
+                static_cast<int>(experts), static_cast<int>(top_k), normalize, scale,
+                reinterpret_cast<int32_t*>(picks.device_write_only()), weights.device_write_only());
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void expert_select_gradient (
+            tensor& scores_grad,
+            const tensor& weights_grad,
+            const tensor& scores,
+            const tensor& picks,
+            const tensor& balance,
+            bool normalize,
+            float scale
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(scores_grad, scores) && picks.size() == weights_grad.size());
+            DLIB_CASSERT(!is_same_object(scores_grad, weights_grad) && !is_same_object(scores_grad, scores)
+                && !is_same_object(scores_grad, picks) && !is_same_object(scores_grad, balance));
+            const size_t total = scores.size();
+            if (total == 0)
+            {
+                DLIB_CASSERT(picks.size() == 0);
+                return;
+            }
+            const size_t n = static_cast<size_t>(scores.num_samples());
+            DLIB_CASSERT(n > 0 && total % n == 0 && picks.size() % n == 0);
+            const size_t experts = total / n;
+            const size_t top_k = picks.size() / n;
+            DLIB_CASSERT(balance.size() == 0 || balance.size() == experts);
+            DLIB_CASSERT(top_k > 0 && top_k <= static_cast<size_t>(max_route_picks) && top_k <= experts);
+            DLIB_CASSERT(n <= static_cast<size_t>(std::numeric_limits<int>::max())
+                && experts <= static_cast<size_t>(std::numeric_limits<int>::max()));
+            expert_select_gradient_kernel<<<static_cast<unsigned>(n), 256, 0, next_launch()>>>(
+                scores_grad.device_write_only(), weights_grad.device(), scores.device(),
+                reinterpret_cast<const int32_t*>(picks.device()), balance.size() ? balance.device() : nullptr,
+                static_cast<int>(experts), static_cast<int>(top_k), normalize, scale);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void gather_rows (
+            tensor& dest,
+            const tensor& src,
+            const tensor& index
+        )
+        {
+            DLIB_CASSERT(!is_same_object(dest, src) && !is_same_object(dest, index));
+            const size_t m = index.size();
+            if (m == 0)
+            {
+                DLIB_CASSERT(dest.size() == 0);
+                return;
+            }
+            DLIB_CASSERT(dest.size() % m == 0);
+            const size_t w = dest.size() / m;
+            DLIB_CASSERT(w > 0 && src.size() % w == 0);
+            const unsigned blocks = static_cast<unsigned>(std::min<size_t>((dest.size() + 255) / 256, 4096));
+            gather_rows_kernel<<<blocks, 256, 0, next_launch()>>>(dest.device_write_only(), src.device(),
+                reinterpret_cast<const int32_t*>(index.device()), w, dest.size());
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void scatter_add_rows (
+            tensor& dest,
+            const tensor& src,
+            const tensor& index
+        )
+        {
+            DLIB_CASSERT(!is_same_object(dest, src) && !is_same_object(dest, index));
+            const size_t m = index.size();
+            if (m == 0)
+            {
+                DLIB_CASSERT(src.size() == 0);
+                return;
+            }
+            DLIB_CASSERT(src.size() % m == 0);
+            const size_t w = src.size() / m;
+            DLIB_CASSERT(w > 0 && dest.size() % w == 0);
+            const unsigned blocks = static_cast<unsigned>(std::min<size_t>((src.size() + 255) / 256, 4096));
+            scatter_add_rows_kernel<<<blocks, 256, 0, next_launch()>>>(dest.device(), src.device(),
+                reinterpret_cast<const int32_t*>(index.device()), w, src.size());
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void mix_rows_gradient (
+            tensor& src_grad,
+            tensor& weights_grad,
+            const tensor& gradient_input,
+            const tensor& src,
+            const tensor& weights,
+            long per_row
+        )
+        {
+            DLIB_CASSERT(per_row > 0 && static_cast<long long>(per_row) <= std::numeric_limits<int>::max());
+            DLIB_CASSERT(weights.size() % static_cast<size_t>(per_row) == 0);
+            DLIB_CASSERT(have_same_dimensions(src_grad, src) && have_same_dimensions(weights_grad, weights));
+            DLIB_CASSERT(!is_same_object(src_grad, weights_grad));
+            const size_t n = weights.size() / static_cast<size_t>(per_row);
+            if (n == 0) return;
+            DLIB_CASSERT(gradient_input.size() % n == 0);
+            const size_t width = gradient_input.size() / n;
+            DLIB_CASSERT(src.size() == weights.size() * width);
+            if (width == 0) return;
+            const unsigned blocks = static_cast<unsigned>(std::min<size_t>((src.size() + 255) / 256, 4096));
+            mix_rows_grad_src_kernel<<<blocks, 256, 0, next_launch()>>>(src_grad.device_write_only(),
+                gradient_input.device(), weights.device(), static_cast<int>(per_row), width, src.size());
+            CHECK_CUDA(cudaGetLastError());
+            const unsigned wblocks = static_cast<unsigned>(std::min<size_t>((weights.size() + 255) / 256, 4096));
+            mix_rows_grad_weights_kernel<<<wblocks, 256, 0, next_launch()>>>(weights_grad.device_write_only(),
+                gradient_input.device(), src.device(), static_cast<int>(per_row), width, weights.size());
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void squared_relu_gradient (
+            tensor& grad,
+            const tensor& dest,
+            const tensor& gradient_input
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(dest, gradient_input) && have_same_dimensions(dest, grad));
+            if (dest.size() == 0) return;
+            const bool assign = is_same_object(grad, gradient_input);
+            const unsigned blocks = static_cast<unsigned>(std::min<size_t>((dest.size() + 255) / 256, 4096));
+            squared_relu_grad_kernel<<<blocks, 256, 0, next_launch()>>>(grad.device(), dest.device(),
+                gradient_input.device(), assign, dest.size());
             CHECK_CUDA(cudaGetLastError());
         }
 

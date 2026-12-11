@@ -825,9 +825,132 @@ namespace dlib
             long depth
         );
 
+        void geodesic_update(
+            tensor& x,
+            const tensor& g,
+            const tensor& params,
+            long depth
+        );
+
+        void geodesic_update_gradient(
+            tensor& x_grad,
+            tensor& g_grad,
+            tensor& params_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& g,
+            const tensor& params,
+            long depth
+        );
+
+        void tensor_products(
+            tensor& out,
+            const tensor& a,
+            const tensor& b,
+            long heads,
+            long rank,
+            float scale
+        );
+
+        void tensor_products_gradient(
+            tensor& a_grad,
+            tensor& b_grad,
+            const tensor& gradient_input,
+            const tensor& a,
+            const tensor& b,
+            long heads,
+            long rank,
+            float scale
+        );
+
+        void token_shift(
+            tensor& out,
+            const tensor& raw,
+            const tensor& alpha,
+            const tensor& starts
+        );
+
+        void token_shift_gradient(
+            tensor& raw_grad,
+            tensor& alpha_grad,
+            const tensor& gradient_input,
+            const tensor& raw,
+            const tensor& alpha,
+            const tensor& starts
+        );
+
+        void scale_head_rows(
+            tensor& dest,
+            const tensor& src,
+            const tensor& head_scale,
+            const tensor& row_scale
+        );
+
+        void scale_head_rows_gradient(
+            tensor& src_grad,
+            tensor& head_scale_grad,
+            const tensor& gradient_input,
+            const tensor& src,
+            const tensor& head_scale,
+            const tensor& row_scale
+        );
+
+        void differential_heads(
+            tensor& dest,
+            const tensor& heads,
+            const tensor& lambda,
+            long group
+        );
+
+        void differential_heads_gradient(
+            tensor& heads_grad,
+            tensor& lambda_grad,
+            const tensor& gradient_input,
+            const tensor& heads,
+            const tensor& lambda,
+            long group
+        );
+
         void mamba3_step(
             tensor& out,
             tensor& state,
+            resizable_tensor& checkpoints,
+            long chunk,
+            const tensor& in,
+            const tensor& dyn,
+            const tensor& norms,
+            const tensor& bias,
+            const tensor& misc,
+            const tensor& mxz,
+            const tensor& mo,
+            float eps
+        );
+
+        // The same step without checkpoints, for the callers that only run the layer.
+        void mamba3_step(
+            tensor& out,
+            tensor& state,
+            const tensor& in,
+            const tensor& dyn,
+            const tensor& norms,
+            const tensor& bias,
+            const tensor& misc,
+            const tensor& mxz,
+            const tensor& mo,
+            float eps
+        );
+
+        void mamba3_step_gradient(
+            tensor& in_grad,
+            tensor& dyn_grad,
+            tensor& norms_grad,
+            tensor& bias_grad,
+            tensor& misc_grad,
+            tensor& mxz_grad,
+            tensor& mo_grad,
+            const tensor& gradient_input,
+            const tensor& checkpoints,
+            long chunk,
             const tensor& in,
             const tensor& dyn,
             const tensor& norms,

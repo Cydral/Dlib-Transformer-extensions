@@ -749,6 +749,244 @@ namespace dlib
 
     // ----------------------------------------------------------------------------------------
 
+        void expert_select (
+            tensor& picks,
+            tensor& weights,
+            const tensor& scores,
+            const tensor& bias,
+            long top_k,
+            bool normalize,
+            float scale
+        )
+        {
+            const long experts = static_cast<long>(bias.size());
+            DLIB_CASSERT(experts > 0 && scores.size() % static_cast<size_t>(experts) == 0);
+            DLIB_CASSERT(top_k > 0 && top_k <= experts && top_k <= 64);
+            const size_t n = scores.size() / static_cast<size_t>(experts);
+            DLIB_CASSERT(picks.size() == n * static_cast<size_t>(top_k) && weights.size() == picks.size());
+            DLIB_CASSERT(!is_same_object(picks, weights) && !is_same_object(picks, scores)
+                && !is_same_object(weights, scores) && !is_same_object(picks, bias)
+                && !is_same_object(weights, bias));
+            if (n == 0) return;
+            const float* sc = scores.host();
+            const float* b = bias.host();
+            float* p = picks.host_write_only();
+            float* w = weights.host_write_only();
+            std::vector<float> ranked(static_cast<size_t>(experts));
+            int32_t chosen[64];
+            for (size_t t = 0; t < n; ++t)
+            {
+                const float* row = sc + t * static_cast<size_t>(experts);
+                for (long e = 0; e < experts; ++e) ranked[static_cast<size_t>(e)] = row[e] + b[e];
+                // The rank of an expert is the number of experts before it, as the kernel of the device counts it.
+                for (long k = 0; k < top_k; ++k) chosen[k] = 0;
+                for (long e = 0; e < experts; ++e)
+                {
+                    const float mine = ranked[static_cast<size_t>(e)];
+                    long rank = 0;
+                    for (long o = 0; o < experts && rank < top_k; ++o)
+                    {
+                        const float other = ranked[static_cast<size_t>(o)];
+                        if (other > mine || (other == mine && o < e)) ++rank;
+                    }
+                    if (rank < top_k) chosen[rank] = static_cast<int32_t>(e);
+                }
+                float selected = 0;
+                for (long k = 0; k < top_k; ++k) selected += row[chosen[k]];
+                for (long k = 0; k < top_k; ++k)
+                {
+                    float share = row[chosen[k]];
+                    if (normalize) share /= selected + 1e-20f;
+                    const size_t at = t * static_cast<size_t>(top_k) + static_cast<size_t>(k);
+                    std::memcpy(p + at, &chosen[k], sizeof(int32_t));
+                    w[at] = share * scale;
+                }
+            }
+        }
+
+        void expert_select_gradient (
+            tensor& scores_grad,
+            const tensor& weights_grad,
+            const tensor& scores,
+            const tensor& picks,
+            const tensor& balance,
+            bool normalize,
+            float scale
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(scores_grad, scores) && picks.size() == weights_grad.size());
+            DLIB_CASSERT(!is_same_object(scores_grad, weights_grad) && !is_same_object(scores_grad, scores)
+                && !is_same_object(scores_grad, picks) && !is_same_object(scores_grad, balance));
+            const size_t total = scores.size();
+            const size_t rows_of_picks = picks.size();
+            if (total == 0)
+            {
+                DLIB_CASSERT(rows_of_picks == 0);
+                return;
+            }
+            // The rows are the samples of scores, each holding the scores of the experts.
+            const size_t n = static_cast<size_t>(scores.num_samples());
+            DLIB_CASSERT(n > 0 && total % n == 0);
+            const size_t experts = total / n;
+            DLIB_CASSERT(balance.size() == 0 || balance.size() == experts);
+            DLIB_CASSERT(rows_of_picks % n == 0);
+            const size_t top_k = rows_of_picks / n;
+            DLIB_CASSERT(top_k > 0 && top_k <= 64 && top_k <= experts);
+            const float* sc = scores.host();
+            const float* gw = weights_grad.host();
+            const float* pk = picks.host();
+            const float* bl = balance.size() ? balance.host() : nullptr;
+            float* d = scores_grad.host_write_only();
+            for (size_t t = 0; t < n; ++t)
+            {
+                float* row = d + t * experts;
+                const float* srow = sc + t * experts;
+                for (size_t e = 0; e < experts; ++e) row[e] = bl ? bl[e] : 0.0f;
+                int32_t chosen[64];
+                double selected = 0, weighed = 0;
+                for (size_t k = 0; k < top_k; ++k)
+                {
+                    std::memcpy(&chosen[k], pk + t * top_k + k, sizeof(int32_t));
+                    DLIB_CASSERT(chosen[k] >= 0 && static_cast<size_t>(chosen[k]) < experts);
+                    selected += srow[chosen[k]];
+                    weighed += static_cast<double>(gw[t * top_k + k]) * srow[chosen[k]];
+                }
+                const double z = selected + 1e-20;
+                for (size_t k = 0; k < top_k; ++k)
+                {
+                    const double g = gw[t * top_k + k];
+                    const double v = normalize ? (g / z - weighed / (z * z)) : g;
+                    row[chosen[k]] += static_cast<float>(scale * v);
+                }
+            }
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        namespace
+        {
+            // The row an entry of an index names, checked against the rows of the tensor it reads or writes.
+            inline size_t indexed_row(const float* index, size_t j, size_t rows)
+            {
+                int32_t r;
+                std::memcpy(&r, index + j, sizeof(r));
+                DLIB_CASSERT(r >= 0 && static_cast<size_t>(r) < rows, "an index names a row outside its tensor");
+                return static_cast<size_t>(r);
+            }
+        }
+
+        void gather_rows (
+            tensor& dest,
+            const tensor& src,
+            const tensor& index
+        )
+        {
+            DLIB_CASSERT(!is_same_object(dest, src) && !is_same_object(dest, index));
+            const size_t m = index.size();
+            if (m == 0)
+            {
+                DLIB_CASSERT(dest.size() == 0);
+                return;
+            }
+            DLIB_CASSERT(dest.size() % m == 0);
+            const size_t w = dest.size() / m;
+            DLIB_CASSERT(w > 0 && src.size() % w == 0);
+            const size_t rows = src.size() / w;
+            const float* ix = index.host();
+            const float* s = src.host();
+            float* d = dest.host_write_only();
+            for (size_t j = 0; j < m; ++j)
+                std::memcpy(d + j * w, s + indexed_row(ix, j, rows) * w, sizeof(float) * w);
+        }
+
+        void scatter_add_rows (
+            tensor& dest,
+            const tensor& src,
+            const tensor& index
+        )
+        {
+            DLIB_CASSERT(!is_same_object(dest, src) && !is_same_object(dest, index));
+            const size_t m = index.size();
+            if (m == 0)
+            {
+                DLIB_CASSERT(src.size() == 0);
+                return;
+            }
+            DLIB_CASSERT(src.size() % m == 0);
+            const size_t w = src.size() / m;
+            DLIB_CASSERT(w > 0 && dest.size() % w == 0);
+            const size_t rows = dest.size() / w;
+            const float* ix = index.host();
+            const float* s = src.host();
+            float* d = dest.host();
+            for (size_t j = 0; j < m; ++j)
+            {
+                float* row = d + indexed_row(ix, j, rows) * w;
+                const float* from = s + j * w;
+                for (size_t i = 0; i < w; ++i) row[i] += from[i];
+            }
+        }
+
+        void mix_rows_gradient (
+            tensor& src_grad,
+            tensor& weights_grad,
+            const tensor& gradient_input,
+            const tensor& src,
+            const tensor& weights,
+            long per_row
+        )
+        {
+            DLIB_CASSERT(per_row > 0 && weights.size() % static_cast<size_t>(per_row) == 0);
+            DLIB_CASSERT(have_same_dimensions(src_grad, src) && have_same_dimensions(weights_grad, weights));
+            DLIB_CASSERT(!is_same_object(src_grad, weights_grad));
+            const size_t n = weights.size() / static_cast<size_t>(per_row);
+            if (n == 0) return;
+            DLIB_CASSERT(gradient_input.size() % n == 0);
+            const size_t width = gradient_input.size() / n;
+            DLIB_CASSERT(src.size() == weights.size() * width);
+            const float* g = gradient_input.host();
+            const float* s = src.host();
+            const float* w = weights.host();
+            float* ds = src_grad.host_write_only();
+            float* dw = weights_grad.host_write_only();
+            for (size_t t = 0; t < n; ++t)
+                for (long j = 0; j < per_row; ++j)
+                {
+                    const size_t row = t * static_cast<size_t>(per_row) + static_cast<size_t>(j);
+                    const float* gt = g + t * width;
+                    const float* sr = s + row * width;
+                    float* dr = ds + row * width;
+                    float sum = 0;
+                    for (size_t i = 0; i < width; ++i)
+                    {
+                        dr[i] = w[row] * gt[i];
+                        sum += gt[i] * sr[i];
+                    }
+                    dw[row] = sum;
+                }
+        }
+
+        void squared_relu_gradient (
+            tensor& grad,
+            const tensor& dest,
+            const tensor& gradient_input
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(dest, gradient_input) && have_same_dimensions(dest, grad));
+            const float* d = dest.host();
+            const float* gi = gradient_input.host();
+            const bool assign = is_same_object(grad, gradient_input);
+            float* g = grad.host();
+            for (size_t i = 0; i < dest.size(); ++i)
+            {
+                const float v = d[i] > 0.0f ? 2.0f * std::sqrt(d[i]) * gi[i] : 0.0f;
+                if (assign) g[i] = v;
+                else g[i] += v;
+            }
+        }
+
+    // ----------------------------------------------------------------------------------------
+
     }
 }
 

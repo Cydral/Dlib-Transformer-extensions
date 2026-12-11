@@ -3176,23 +3176,42 @@ namespace dlib { namespace tt
         const tensor& mo,
         float eps
     );
+    void mamba3_step(
+        tensor& out,
+        tensor& state,
+        resizable_tensor& checkpoints,
+        long chunk,
+        const tensor& in,
+        const tensor& dyn,
+        const tensor& norms,
+        const tensor& bias,
+        const tensor& misc,
+        const tensor& mxz,
+        const tensor& mo,
+        float eps
+    );
     /*!
         requires
             - The sizes of the tensors give the geometry of the layer: N == norms.size()/2
               values in the state of a channel, N even; H == misc.size()/2 heads;
               R == bias.size()/(2*N*H) inputs and outputs of a state; P == mo.size()/(H*R)
-              channels in a head; T == in.size()/(H*(2*P + 3)) tokens, T > 0;
-              S == dyn.size()/T - 2*R*N rotated pairs, 0 <= S <= N/2.
+              channels in a head; S == dyn.size()/(B*T) - 2*R*N rotated pairs, 0 <= S <= N/2;
+              Z == H*S + H*P*N + H*R*N + H*P values in the state of a sequence;
+              B == state.size()/Z sequences of T tokens, B > 0 and T > 0.
             - bias.size() == 2*H*R*N, mxz.size() == 2*H*R*P, mo.size() == H*R*P
-            - in.size() == T*H*(2*P + 3), dyn.size() == T*(2*R*N + S) and out.size() == T*H*P
-            - state.size() == H*S + H*P*N + H*R*N + H*P
+            - in.size() == B*T*H*(2*P + 3), dyn.size() == B*T*(2*R*N + S),
+              out.size() == B*T*H*P and state.size() == B*Z
+            - chunk >= 0
             - With CUDA, R <= 8, S <= 256, P <= 1024 and 2*R + 2*S + 3*R*N <= 11264.
         ensures
-            - T tokens of a sequence, in their order, through a Mamba-3 layer with several
-              inputs and outputs (Gu and Dao's state space layers in their third version,
-              as the olala family computes them), between the two projections of the
-              layer.  A call with T tokens gives what T calls with one token each give; on
-              a device it is one launch, the tokens of a prompt costing no launch each.
+            - B sequences of T tokens, each in their order, through a Mamba-3 layer with
+              several inputs and outputs (Gu and Dao's state space layers in their third
+              version, as the olala family computes them), between the two projections of
+              the layer.  The sequences follow one another in in, dyn, out and state.  A call
+              with T tokens gives what T calls with one token each give; on a device it is
+              one launch, the tokens of a prompt costing no launch each.  On a processor
+              that runs the kernels of avx2_kernels.h, the channels of a head go through
+              avx2::kernels::mamba3_channels().
               For each token, in holds, for each head, a gate and an input for each of its
               P channels, then a step, a decay and a trapezoid weight; dyn holds R input
               rows and R output rows of N values, shared by the heads, then S turns; out
@@ -3218,9 +3237,276 @@ namespace dlib { namespace tt
                   trapezoid rule), null for the first one;
                 - out[h][p] = sum over r of silu(gate*mz[r][p]) * (dot(s, q[r])
                               + misc[1][h]*x*mx[r][p]) * mo[h][r][p]
-            - state holds what a sequence keeps of the layer, in this order: the angles
-              (H x S), the states of the channels (H x P x N), then the input rows (H x R x N)
-              and the inputs (H x P) of the last token.  A state of zeros starts a sequence.
+            - The state of a sequence holds what it keeps of the layer, in this order: the
+              angles (H x S), the states of the channels (H x P x N), then the input rows
+              (H x R x N) and the inputs (H x P) of the last token.  A state of zeros starts a
+              sequence.
+            - With chunk > 0 (second form), #checkpoints holds the state of each sequence at
+              the start of every run of chunk tokens, the first being the state the call
+              started from: #checkpoints.num_samples() == B,
+              #checkpoints.k() == (T + chunk - 1)/chunk, #checkpoints.nr() == 1 and
+              #checkpoints.nc() == Z.  mamba3_step_gradient() needs them.  With chunk == 0,
+              checkpoints is unchanged.
+    !*/
+
+    void mamba3_step_gradient(
+        tensor& in_grad,
+        tensor& dyn_grad,
+        tensor& norms_grad,
+        tensor& bias_grad,
+        tensor& misc_grad,
+        tensor& mxz_grad,
+        tensor& mo_grad,
+        const tensor& gradient_input,
+        const tensor& checkpoints,
+        long chunk,
+        const tensor& in,
+        const tensor& dyn,
+        const tensor& norms,
+        const tensor& bias,
+        const tensor& misc,
+        const tensor& mxz,
+        const tensor& mo,
+        float eps
+    );
+    /*!
+        requires
+            - chunk > 0, and checkpoints is what mamba3_step() gave with chunk, in, dyn,
+              norms, bias, misc, mxz, mo and eps: B == checkpoints.num_samples() sequences.
+            - gradient_input.size() == B*T*H*P, the size of the out of that call.
+            - in_grad.size() == in.size(), dyn_grad.size() == dyn.size(), and each gradient of
+              a constant has the size of that constant.
+            - The gradients are distinct from one another and from the other tensors.
+            - With CUDA, the limits of mamba3_step(), and
+              12*R*N + 3*P*R + 4*S + 2*N + 4*R + 4 <= 11264.
+        ensures
+            - Let f(in, dyn, norms, bias, misc, mxz, mo) == dot(gradient_input, out), out being
+              what mamba3_step() gives from the first checkpoint of each sequence.  This
+              function assigns the gradients of f with respect to in, dyn, norms, bias, misc,
+              mxz and mo to in_grad, dyn_grad, norms_grad, bias_grad, misc_grad, mxz_grad and
+              mo_grad.
+            - The states the sequences started from are constants: no gradient reaches them.
+            - Each run of chunk tokens is computed again from its checkpoint, its states kept
+              meanwhile: the memory this takes grows with chunk, the memory of the
+              checkpoints with T/chunk.
+    !*/
+
+// ----------------------------------------------------------------------------------------
+
+    void geodesic_update(
+        tensor& x,
+        const tensor& g,
+        const tensor& params,
+        long depth
+    );
+    /*!
+        requires
+            - params.size() == 2
+            - the requirements of the form above
+        ensures
+            - performs geodesic_update(x, g, params[0], params[1], depth), the scale and the bias
+              read where params lies: with CUDA the kernel reads them on the device, and a
+              trained layer, whose parameters the solver moves there, calls it without a
+              transfer.
+    !*/
+
+    void geodesic_update_gradient(
+        tensor& x_grad,
+        tensor& g_grad,
+        tensor& params_grad,
+        const tensor& gradient_input,
+        const tensor& x,
+        const tensor& g,
+        const tensor& params,
+        long depth
+    );
+    /*!
+        requires
+            - x, g, gradient_input, x_grad and g_grad have the same dimensions
+            - params.size() == params_grad.size() == 2
+            - depth > 0
+            - x_grad, g_grad and params_grad are distinct from one another and from the other
+              tensors
+        ensures
+            - x and g are what a call of geodesic_update(x, g, params, depth) read, x before the
+              call.  Let f(x, g, params) == dot(gradient_input, #x) for the #x of that call.
+              This function adds the gradients of f with respect to x and g to x_grad and
+              g_grad, and assigns its gradient with respect to params, the scale then the bias,
+              to params_grad.
+            - A bound of the angle that is reached passes no gradient to what it bounds.
+            - The sums run in double precision, as in geodesic_update().
+    !*/
+
+// ----------------------------------------------------------------------------------------
+
+    void tensor_products (
+        tensor& out,
+        const tensor& a,
+        const tensor& b,
+        long heads,
+        long rank,
+        float scale
+    );
+    /*!
+        requires
+            - heads > 0, rank > 0
+            - a.size() == n*heads*rank for some n > 0, and b.size() == n*rank*w for some w > 0
+            - out.size() == n*heads*w
+            - out is distinct from a and b
+        ensures
+            - The keys or the values of a tensor product attention (Zhang et al., the attention
+              layers of the hybrid decoders of the olala family): for each of the n rows, the
+              heads x rank factors of a times the rank x w factors of b,
+                #out[r][h][e] == scale * sum over j < rank of a[r][h][j] * b[r][j][e]
+              the rows one after the other in each tensor.
+    !*/
+
+    void tensor_products_gradient (
+        tensor& a_grad,
+        tensor& b_grad,
+        const tensor& gradient_input,
+        const tensor& a,
+        const tensor& b,
+        long heads,
+        long rank,
+        float scale
+    );
+    /*!
+        requires
+            - a, b, heads, rank and scale as for tensor_products(), gradient_input of the size of
+              its out
+            - have_same_dimensions(a_grad, a) and have_same_dimensions(b_grad, b), a_grad and
+              b_grad distinct from each other and from the other tensors
+        ensures
+            - Let f(a, b) == dot(gradient_input, out) for the out of tensor_products().  This
+              function assigns the gradients of f with respect to a and b to #a_grad and
+              #b_grad.
+    !*/
+
+    void token_shift (
+        tensor& out,
+        const tensor& raw,
+        const tensor& alpha,
+        const tensor& starts
+    );
+    /*!
+        requires
+            - raw.k() == 1: B == raw.num_samples() sequences of T == raw.nr() tokens of
+              raw.nc() values, G*w of them for G == alpha.nc() heads of some width w
+            - alpha.num_samples() == B, alpha.k() == 1, alpha.nr() == T, alpha.nc() divides
+              raw.nc()
+            - starts.size() == B, each of its values a whole number of [0, T]
+            - have_same_dimensions(out, raw), out distinct from raw, alpha and starts
+        ensures
+            - The token shift of the keys and the values of the attention layers of the hybrid
+              decoders of the olala family: a token leans on the previous one in the share alpha
+              of its head,
+                #out(b,t,h,e) == alpha(b,t,h)*raw(b,t-1,h,e) + (1 - alpha(b,t,h))*raw(b,t,h,e)
+              for t > starts[b], and #out(b,t,h,e) == raw(b,t,h,e) otherwise: the first token of a
+              sequence, after the padding starts[b] counts, has no previous one.
+    !*/
+
+    void token_shift_gradient (
+        tensor& raw_grad,
+        tensor& alpha_grad,
+        const tensor& gradient_input,
+        const tensor& raw,
+        const tensor& alpha,
+        const tensor& starts
+    );
+    /*!
+        requires
+            - raw, alpha and starts as for token_shift(), gradient_input of the size of raw
+            - have_same_dimensions(raw_grad, raw) and have_same_dimensions(alpha_grad, alpha),
+              raw_grad and alpha_grad distinct from each other and from the other tensors
+        ensures
+            - Let f(raw, alpha) == dot(gradient_input, out) for the out of token_shift().  This
+              function assigns the gradients of f with respect to raw and alpha to #raw_grad and
+              #alpha_grad.
+    !*/
+
+    void scale_head_rows (
+        tensor& dest,
+        const tensor& src,
+        const tensor& head_scale,
+        const tensor& row_scale
+    );
+    /*!
+        requires
+            - B == src.num_samples(), H == src.k() heads, T == src.nr() rows, src.nc() values
+            - head_scale.size() == H and row_scale.size() == B*T
+            - have_same_dimensions(dest, src)
+        ensures
+            - #dest(b,h,t,e) == src(b,h,t,e)*head_scale[h]*row_scale[b*T + t]: the queries of an
+              attention layer of the olala family, which grow with the logarithm of the
+              positions they see, each head by its own factor.
+            - dest may be src.
+    !*/
+
+    void scale_head_rows_gradient (
+        tensor& src_grad,
+        tensor& head_scale_grad,
+        const tensor& gradient_input,
+        const tensor& src,
+        const tensor& head_scale,
+        const tensor& row_scale
+    );
+    /*!
+        requires
+            - src, head_scale and row_scale as for scale_head_rows(), gradient_input of the size
+              of src
+            - have_same_dimensions(src_grad, src) and have_same_dimensions(head_scale_grad,
+              head_scale), src_grad and head_scale_grad distinct from each other and from the
+              other tensors
+        ensures
+            - Let f(src, head_scale) == dot(gradient_input, dest) for the dest of
+              scale_head_rows().  This function assigns the gradients of f with respect to src
+              and head_scale to #src_grad and #head_scale_grad.
+    !*/
+
+    void differential_heads (
+        tensor& dest,
+        const tensor& heads,
+        const tensor& lambda,
+        long group
+    );
+    /*!
+        requires
+            - group >= 2
+            - B == heads.num_samples(), heads.k() == G*group heads, T == heads.nr() rows,
+              heads.nc() values
+            - lambda.num_samples() == B, lambda.k() == 1, lambda.nr() == T, lambda.nc() == G
+            - dest.num_samples() == B, dest.k() == G*(group-1), dest.nr() == T,
+              dest.nc() == heads.nc()
+            - dest is distinct from heads and lambda
+        ensures
+            - The differential attention of the olala family: the heads go by groups of group
+              heads, the last head of each group reading the noise, which every other head of
+              its group gives up in the share lambda of its token:
+                #dest(b, g*(group-1) + i, t, e) ==
+                    heads(b, g*group + i, t, e) - lambda(b,t,g)*heads(b, g*group + group - 1, t, e)
+              for i < group - 1.
+    !*/
+
+    void differential_heads_gradient (
+        tensor& heads_grad,
+        tensor& lambda_grad,
+        const tensor& gradient_input,
+        const tensor& heads,
+        const tensor& lambda,
+        long group
+    );
+    /*!
+        requires
+            - heads, lambda and group as for differential_heads(), gradient_input of the size of
+              its dest
+            - have_same_dimensions(heads_grad, heads) and have_same_dimensions(lambda_grad,
+              lambda), heads_grad and lambda_grad distinct from each other and from the other
+              tensors
+        ensures
+            - Let f(heads, lambda) == dot(gradient_input, dest) for the dest of
+              differential_heads().  This function assigns the gradients of f with respect to
+              heads and lambda to #heads_grad and #lambda_grad.
     !*/
 
 // ----------------------------------------------------------------------------------------
@@ -4192,6 +4478,129 @@ namespace dlib { namespace tt
             - performs: dest[t*w + i] = sum over j < per_row of
               weights[t*per_row + j]*src[(t*per_row + j)*w + i], the sum running in the order
               of j: the outputs of the experts of a token, weighted by its router.
+    !*/
+
+    void expert_select (
+        tensor& picks,
+        tensor& weights,
+        const tensor& scores,
+        const tensor& bias,
+        long top_k,
+        bool normalize,
+        float scale
+    );
+    /*!
+        requires
+            - bias.size() == E for some E > 0, and scores.size() == n*E for some n
+            - 0 < top_k <= E and top_k <= 64
+            - picks.size() == weights.size() == n*top_k
+            - picks, weights, scores and bias are distinct objects
+            - With CUDA, E <= 1024.
+        ensures
+            - The choice of the experts of a mixture whose router scores each expert for each
+              token, by a sigmoid (the hybrid decoders of the olala family) or by a softmax (the
+              qwen4 family) that the caller computed with sigmoid() or softmax().  For row t of
+              scores, the experts are ranked by scores[t*E + e] + bias[e], the larger first and
+              the lower index first among equals.
+            - picks[t*top_k + j] holds, in the bits of its float, the 32-bit signed integer
+              index of the expert of rank j of row t, for j < top_k.
+            - weights[t*top_k + j] == the score of that expert, divided by the sum of the scores
+              of the top_k experts of the row plus 1e-20 when normalize is true, times scale.
+            - expert_routes(picks, weights, logits, bias, top_k, normalize, scale) gives what
+              this function gives from the sigmoids of the logits.
+    !*/
+
+    void expert_select_gradient (
+        tensor& scores_grad,
+        const tensor& weights_grad,
+        const tensor& scores,
+        const tensor& picks,
+        const tensor& balance,
+        bool normalize,
+        float scale
+    );
+    /*!
+        requires
+            - picks and the weights of the gradient weights_grad are what expert_select() gave
+              from scores with normalize and scale, scores holding n == scores.num_samples()
+              rows of E scores: picks.size() == weights_grad.size() == n*top_k, top_k <= 64
+            - have_same_dimensions(scores_grad, scores)
+            - balance.size() == E, or balance.size() == 0
+            - scores_grad is distinct from the other tensors
+        ensures
+            - Let f(scores) == dot(weights_grad, weights), the choice of the experts held as it
+              is.  #scores_grad is the gradient of f with respect to scores, plus balance[e] for
+              every row and every expert e when balance is given: the gradient of a loss that
+              balances the load of the experts, such as the one of the switch transformers,
+              whose value the caller computes from the counts of the choices.
+            - The experts a row does not choose receive no gradient but that of balance.
+    !*/
+
+    void gather_rows (
+        tensor& dest,
+        const tensor& src,
+        const tensor& index
+    );
+    /*!
+        requires
+            - index.size() == m for some m, each of its floats holding the bits of a 32-bit
+              signed integer i, 0 <= i < n, src holding n rows of w values: src.size() == n*w
+            - dest.size() == m*w
+            - dest is distinct from src and index
+        ensures
+            - #dest row j == src row index[j], for j < m: the rows of the tokens each expert
+              reads, the experts one after the other.
+    !*/
+
+    void scatter_add_rows (
+        tensor& dest,
+        const tensor& src,
+        const tensor& index
+    );
+    /*!
+        requires
+            - as for gather_rows(), the roles of dest and src exchanged: src holds m rows of w
+              values, dest n rows, and index.size() == m
+        ensures
+            - Adds src row j to dest row index[j], for j < m: the backward pass of
+              gather_rows().  The rows of src sent to the same row of dest add up, with CUDA in
+              an order the device chooses.
+    !*/
+
+    void mix_rows_gradient (
+        tensor& src_grad,
+        tensor& weights_grad,
+        const tensor& gradient_input,
+        const tensor& src,
+        const tensor& weights,
+        long per_row
+    );
+    /*!
+        requires
+            - src, weights and per_row as for mix_rows(), gradient_input of the size of its
+              dest
+            - have_same_dimensions(src_grad, src) and have_same_dimensions(weights_grad,
+              weights), src_grad and weights_grad distinct from each other and from the other
+              tensors
+        ensures
+            - Let f(src, weights) == dot(gradient_input, dest) for the dest of mix_rows().
+              This function assigns the gradients of f with respect to src and weights to
+              #src_grad and #weights_grad.
+    !*/
+
+    void squared_relu_gradient (
+        tensor& grad,
+        const tensor& dest,
+        const tensor& gradient_input
+    );
+    /*!
+        requires
+            - have_same_dimensions(dest, gradient_input) and have_same_dimensions(dest, grad)
+        ensures
+            - dest is what squared_relu() made of some x.  Let f(x) == dot(gradient_input,
+              dest).  This function computes the gradient of f with respect to x,
+              2*sqrt(dest)*gradient_input, and assigns it to grad when
+              is_same_object(grad, gradient_input), adds it to grad otherwise.
     !*/
 
 // ----------------------------------------------------------------------------------------

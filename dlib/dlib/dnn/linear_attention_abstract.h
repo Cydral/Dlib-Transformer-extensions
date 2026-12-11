@@ -245,6 +245,149 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+
+// ----------------------------------------------------------------------------------------
+
+    template <
+        long EMBEDDING_DIM_,
+        long HEADS_,
+        long CHANNELS_,
+        long STATE_,
+        long RANK_,
+        long ROTATED_
+        >
+    class mamba3_
+    {
+        /*!
+            REQUIREMENTS ON TEMPLATE ARGUMENTS
+                - EMBEDDING_DIM_ > 0, HEADS_ > 0, CHANNELS_ > 0, RANK_ > 0
+                - STATE_ >= 2 and STATE_ is even
+                - 0 <= ROTATED_ <= STATE_ / 2
+
+            WHAT THIS OBJECT REPRESENTS
+                This is an implementation of the EXAMPLE_COMPUTATIONAL_LAYER_ interface
+                defined above: the Mamba-3 mixer of the hybrid decoders of the olala family
+                (Gu and Dao's state space layers in their third version, with several inputs
+                and outputs, the trapezoid rule and rotated states), as one layer that
+                carries all its logic for training and for inference, between its two
+                projections. Its input and its output have the shape (batch, 1, tokens,
+                EMBEDDING_DIM_).
+
+                For each token, an input projection gives, for each of the HEADS_ heads, a
+                gate and an input for each of its CHANNELS_ channels, a step, a decay and a
+                trapezoid weight (INPUTS values), and a second projection gives the RANK_
+                input rows and RANK_ output rows of STATE_ values the heads share, then
+                ROTATED_ turns (DYNAMICS values). Each channel keeps a state of STATE_
+                values, updated token after token as tt::mamba3_step() describes:
+                    s = alpha s + sum over r of (gamma x mx[r] k[r] + beta x' mx[r] k'[r])
+                with alpha = exp(A dt) < 1, so that the state is a summary of bounded size of
+                everything read so far, whatever the number of tokens; the output of each
+                channel, gated, then goes through the output projection.
+
+                The recurrence of every sequence of a batch goes through one call of
+                tt::mamba3_step(), on the device when there is one, with the kernels of
+                avx2_kernels.h on a processor that runs them. In the training mode of
+                network_context, that call keeps the state of each sequence every
+                get_checkpoint_interval() tokens, and backward() computes the exact
+                gradients of the parameters and of the input by backpropagation through
+                time with tt::mamba3_step_gradient(), each run of tokens between two
+                checkpoints computed again from the first. In the prefill and incremental
+                modes the layer keeps the state of each sequence (get_state(), in the
+                layout of tt::mamba3_step()) between calls, so that a sequence read in
+                pieces gives what it gives whole.
+
+                The steps that the padding of network_context marks at the start of a
+                sequence enter as zeros: they leave the states at zero and the angles where
+                they are, and add nothing to the output.
+
+                The parameters hold, in this order: the input projection (EMBEDDING_DIM_ x
+                INPUTS), the projection of the dynamics (EMBEDDING_DIM_ x DYNAMICS), the
+                output projection (HEADS_*CHANNELS_ x EMBEDDING_DIM_), then the constants of
+                the layer in the layout tt::mamba3_step() reads: the weights of the
+                normalization of the input rows then of the output rows (2 x STATE_), the
+                biases of the rows of each head (HEADS_ x 2 RANK_ x STATE_), the biases of
+                the steps then the direct weights of the heads (2 x HEADS_), the factors of
+                the inputs then of the gates (HEADS_ x 2 RANK_ x CHANNELS_) and the factors of
+                the outputs (HEADS_ x RANK_ x CHANNELS_). setup() draws the projections
+                uniformly, the steps between 0.001 and 0.1 behind the softplus, and sets the
+                weights of the normalizations, the biases of the rows, the direct weights and
+                the factors of the inputs and of the gates to 1, the factors of the outputs
+                to 1/RANK_.
+        !*/
+
+    public:
+        static constexpr long INPUTS = HEADS_ * (2 * CHANNELS_ + 3);
+        static constexpr long DYNAMICS = 2 * RANK_ * STATE_ + ROTATED_;
+        static constexpr long OUTPUTS = HEADS_ * CHANNELS_;
+        // The values a sequence keeps, as tt::mamba3_step() lays them out.
+        static constexpr long STATE_SIZE = HEADS_ * ROTATED_ + HEADS_ * CHANNELS_ * STATE_ +
+            HEADS_ * RANK_ * STATE_ + HEADS_ * CHANNELS_;
+
+        explicit mamba3_(
+            double eps = 1e-5,
+            long checkpoint_interval = 32
+        );
+        /*!
+            requires
+                - eps > 0, checkpoint_interval > 0
+            ensures
+                - eps is the epsilon of the normalization of the rows; checkpoint_interval
+                  the number of tokens between two kept states in training.
+                - #get_learning_rate_multiplier() == 1
+                - #get_weight_decay_multiplier() == 1
+        !*/
+
+        double get_eps() const;
+        long get_checkpoint_interval() const;
+        double get_learning_rate_multiplier() const;
+        double get_weight_decay_multiplier() const;
+        void set_learning_rate_multiplier(double val);
+        void set_weight_decay_multiplier(double val);
+
+        void reset_state();
+        const tensor& get_state() const;
+        /*!
+            ensures
+                - The state the prefill and incremental modes keep, one row of STATE_SIZE
+                  values per sequence; reset_state() forgets it.
+        !*/
+
+        alias_tensor_instance input_weights();
+        alias_tensor_instance dynamics_weights();
+        alias_tensor_instance output_weights();
+        alias_tensor_instance norm_weights();
+        alias_tensor_instance row_biases();
+        alias_tensor_instance head_constants();
+        alias_tensor_instance channel_factors();
+        alias_tensor_instance output_factors();
+        /*!
+            requires
+                - setup() has run
+            ensures
+                - The blocks of the parameters, for the loaders of trained weights, the
+                  constants in the layout tt::mamba3_step() reads.
+        !*/
+
+        template <typename SUBNET> void setup (const SUBNET& sub);
+        template <typename SUBNET> void forward(const SUBNET& sub, resizable_tensor& output);
+        template <typename SUBNET> void backward(const tensor& gradient_input, SUBNET& sub, tensor& params_grad);
+        dpoint map_input_to_output(dpoint p) const;
+        dpoint map_output_to_input(dpoint p) const;
+        const tensor& get_layer_params() const;
+        tensor& get_layer_params();
+        void clean();
+        /*!
+            These functions are implemented as described in the EXAMPLE_COMPUTATIONAL_LAYER_
+            interface. backward() requires that the last forward() ran in the training mode
+            of network_context.
+        !*/
+    };
+
+    template <long EMBEDDING_DIM, long HEADS, long CHANNELS, long STATE, long RANK, long ROTATED, typename SUBNET>
+    using mamba3 = add_layer<mamba3_<EMBEDDING_DIM, HEADS, CHANNELS, STATE, RANK, ROTATED>, SUBNET>;
+
+// ----------------------------------------------------------------------------------------
+
 }
 
 #endif // DLIB_DNN_LINEAR_ATTENTION_ABSTRACT_H_

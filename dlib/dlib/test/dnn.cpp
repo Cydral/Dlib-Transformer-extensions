@@ -3,6 +3,7 @@
 
 
 #include <sstream>
+#include <cstring>
 #include <string>
 #include <cstdlib>
 #include <ctime>
@@ -7204,6 +7205,349 @@ void test_multm_prev()
         DLIB_TEST(refused);
     }
 
+    // ------------------------------------------------------------------------------------
+
+    /* The output of a Mamba-3 layer computed in double precision from its parameters, as
+       tt::mamba3_step() describes it, the steps of the padding entering as zeros. */
+    template <long E, long H, long P, long N, long R, long S>
+    std::vector<double> mamba3_reference(const std::vector<double>& p, const std::vector<double>& x, long B, long T,
+        const std::vector<long>& pads)
+    {
+        const long I = H * (2 * P + 3), D = 2 * R * N + S, O = H * P;
+        const double* Win = p.data();
+        const double* Wdyn = Win + E * I;
+        const double* Wout = Wdyn + E * D;
+        const double* gam = Wout + O * E;
+        const double* bias = gam + 2 * N;
+        const double* misc = bias + 2 * H * R * N;
+        const double* mxz = misc + 2 * H;
+        const double* mo = mxz + 2 * H * R * P;
+        const double pi = 3.14159265358979323846;
+        auto softplus = [](double v) { return v > 20 ? v : std::log1p(std::exp(v)); };
+        std::vector<double> in(B * T * I, 0.0), dyn(B * T * D, 0.0), y(B * T * O, 0.0), out(B * T * E, 0.0);
+        for (long b = 0; b < B; ++b)
+            for (long t = pads.empty() ? 0 : pads[b]; t < T; ++t)
+            {
+                const double* row = x.data() + (b * T + t) * E;
+                for (long c = 0; c < I; ++c)
+                {
+                    double v = 0;
+                    for (long e = 0; e < E; ++e) v += row[e] * Win[e * I + c];
+                    in[(b * T + t) * I + c] = v;
+                }
+                for (long c = 0; c < D; ++c)
+                {
+                    double v = 0;
+                    for (long e = 0; e < E; ++e) v += row[e] * Wdyn[e * D + c];
+                    dyn[(b * T + t) * D + c] = v;
+                }
+            }
+        for (long b = 0; b < B; ++b)
+            for (long h = 0; h < H; ++h)
+            {
+                std::vector<double> st(P * N, 0.0), angle(S, 0.0), kb(R * N, 0.0), xb(P, 0.0), k(R * N), q(R * N);
+                const double* mx = mxz + h * 2 * R * P;
+                const double* mz = mx + R * P;
+                for (long t = 0; t < T; ++t)
+                {
+                    const double* head = in.data() + ((b * T + t) * H + h) * (2 * P + 3);
+                    const double* tok = dyn.data() + (b * T + t) * D;
+                    const double dt = softplus(head[2 * P] + misc[h]);
+                    const double A = std::min(-softplus(head[2 * P + 1]), -1e-4);
+                    const double w = 1 / (1 + std::exp(-head[2 * P + 2]));
+                    const double al = std::exp(A * dt), be = (1 - w) * dt * al, ga = w * dt;
+                    for (long i = 0; i < S; ++i) angle[i] += std::tanh(tok[2 * R * N + i]) * pi * dt;
+                    for (long j = 0; j < 2 * R; ++j)
+                    {
+                        double ss = 0;
+                        for (long n = 0; n < N; ++n) ss += tok[j * N + n] * tok[j * N + n];
+                        const double sc = 1 / std::sqrt(ss / N + 1e-5);
+                        double* v = j < R ? k.data() + j * N : q.data() + (j - R) * N;
+                        for (long n = 0; n < N; ++n)
+                            v[n] = tok[j * N + n] * sc * gam[(j < R ? 0 : N) + n] + bias[h * 2 * R * N + j * N + n];
+                        for (long i = 0; i < S; ++i)
+                        {
+                            const double c = std::cos(angle[i]), sn = std::sin(angle[i]), a0 = v[i], b0 = v[i + N / 2];
+                            v[i] = a0 * c - b0 * sn;
+                            v[i + N / 2] = a0 * sn + b0 * c;
+                        }
+                    }
+                    for (long pc = 0; pc < P; ++pc)
+                    {
+                        double* sp = st.data() + pc * N;
+                        for (long n = 0; n < N; ++n)
+                        {
+                            sp[n] *= al;
+                            for (long r = 0; r < R; ++r)
+                                sp[n] += ga * head[P + pc] * mx[r * P + pc] * k[r * N + n]
+                                    + be * xb[pc] * mx[r * P + pc] * kb[r * N + n];
+                        }
+                        double sum = 0;
+                        for (long r = 0; r < R; ++r)
+                        {
+                            double yr = 0;
+                            for (long n = 0; n < N; ++n) yr += sp[n] * q[r * N + n];
+                            const double g = head[pc] * mz[r * P + pc];
+                            sum += g / (1 + std::exp(-g)) * (yr + misc[H + h] * head[P + pc] * mx[r * P + pc])
+                                * mo[(h * R + r) * P + pc];
+                        }
+                        y[(b * T + t) * O + h * P + pc] = sum;
+                    }
+                    kb = k;
+                    for (long pc = 0; pc < P; ++pc) xb[pc] = head[P + pc];
+                }
+            }
+        for (long r = 0; r < B * T; ++r)
+            for (long e = 0; e < E; ++e)
+            {
+                double v = 0;
+                for (long c = 0; c < O; ++c) v += y[r * O + c] * Wout[c * E + e];
+                out[r * E + e] = v;
+            }
+        return out;
+    }
+
+    /* The forward pass of a Mamba-3 layer, in training and out of it, and its gradients, against
+       the reference in double precision, with random constants. */
+    // Gaussian values for a tensor of any size.
+    void fill_normal(tensor& t, dlib::rand& rnd, float sd)
+    {
+        float* p = t.host();
+        for (size_t i = 0; i < t.size(); ++i) p[i] = sd * static_cast<float>(rnd.get_random_gaussian());
+    }
+
+    template <long E, long H, long P, long N, long R, long S>
+    void check_mamba3_against_reference(long B, long T, const std::vector<long>& pads, unsigned long seed,
+        long interval)
+    {
+        using layer_type = mamba3_<E, H, P, N, R, S>;
+        using net_type = add_layer<layer_type, input_tensor>;
+        net_type net;
+        net.layer_details() = layer_type(1e-5, interval);
+        resizable_tensor x(B, 1, T, E), staged, Rg;
+        dlib::rand rnd(seed);
+        fill_normal(x, rnd, 1);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        if (!pads.empty()) network_context::set_padding_from_lengths(pads);
+        net.forward(x);
+        fill_normal(net.layer_details().get_layer_params(), rnd, 0.5f);
+        net.forward(x);
+        Rg.copy_size(net.get_output());
+        fill_normal(Rg, rnd, 1);
+        net.back_propagate_error(x, Rg);
+        const resizable_tensor trained = net.get_output();
+        const tensor& Pm = net.layer_details().get_layer_params();
+        const resizable_tensor G = net.get_parameter_gradient();
+        const resizable_tensor DX = net.get_final_data_gradient();
+        std::vector<double> p(Pm.host(), Pm.host() + Pm.size()), xd(x.host(), x.host() + x.size());
+        const std::vector<double> rd(Rg.host(), Rg.host() + Rg.size());
+        auto f = [&]() {
+            const auto out = mamba3_reference<E, H, P, N, R, S>(p, xd, B, T, pads);
+            double v = 0;
+            for (size_t i = 0; i < out.size(); ++i) v += out[i] * rd[i];
+            return v;
+        };
+        double forward = 0;
+        for (size_t i = 0; i < Rg.size(); ++i) forward += static_cast<double>(trained.host()[i]) * Rg.host()[i];
+        DLIB_TEST_MSG(std::abs(forward - f()) < 1e-4 * std::max(1.0, std::abs(forward)), forward << " " << f());
+        const double ep = linear_attention_gradient_error(p, G.host(), f, 1e-6);
+        const double ex = linear_attention_gradient_error(xd, DX.host(), f, 1e-6);
+        DLIB_TEST_MSG(ep < 1e-3 && ex < 1e-3, ep << " " << ex);
+        // Out of training the sequences go through tt::mamba3_step().
+        network_context::set_inference_mode(network_context::inference_mode::full);
+        net.forward(x);
+        const double gap = max(abs(mat(net.get_output()) - mat(trained)));
+        DLIB_TEST_MSG(gap < 1e-4 * std::max<double>(1.0, max(abs(mat(trained)))), gap);
+        network_context::set_inference_mode(network_context::inference_mode::training);
+        network_context::clear_padding();
+    }
+
+    void test_mamba3_kernels()
+    {
+        print_spinner();
+        // tt::mamba3_step() over a batch with checkpoints, against one sequence at a time, and its gradient.
+        const long B = 3, T = 11, H = 2, P = 5, N = 8, R = 2, S = 2, chunk = 4;
+        const long Z = H * S + H * P * N + H * R * N + H * P, C = (T + chunk - 1) / chunk;
+        dlib::rand rnd(31);
+        resizable_tensor in(B * T, H * (2 * P + 3)), dyn(B * T, 2 * R * N + S);
+        resizable_tensor norms(1, 2 * N), bias(1, 2 * H * R * N), misc(1, 2 * H), mxz(1, 2 * H * R * P), mo(1, H * R * P);
+        fill_normal(in, rnd, 0.7f);
+        fill_normal(dyn, rnd, 0.7f);
+        fill_normal(norms, rnd, 0.3f);
+        fill_normal(bias, rnd, 0.3f);
+        fill_normal(misc, rnd, 0.5f);
+        fill_normal(mxz, rnd, 0.5f);
+        fill_normal(mo, rnd, 0.5f);
+        for (size_t i = 0; i < norms.size(); ++i) norms.host()[i] += 1;
+        resizable_tensor out(B * T, H * P), state(B, Z), checkpoints;
+        state = 0;
+        tt::mamba3_step(out, state, checkpoints, chunk, in, dyn, norms, bias, misc, mxz, mo, 1e-5f);
+        DLIB_TEST(checkpoints.num_samples() == B && checkpoints.k() == C && checkpoints.nr() == 1 && checkpoints.nc() == Z);
+
+        // count rows of width values of t, from row first.
+        auto rows_of = [](const tensor& t, long first, long count, long width)
+        {
+            resizable_tensor r(count, width);
+            std::memcpy(r.host(), t.host() + first * width, sizeof(float) * r.size());
+            return r;
+        };
+        const long IN = H * (2 * P + 3), DY = 2 * R * N + S, OUT = H * P;
+        for (long b = 0; b < B; ++b)
+        {
+            // The whole sequence alone, and its first runs of tokens, from a state of zeros.
+            resizable_tensor in_b = rows_of(in, b * T, T, IN), dyn_b = rows_of(dyn, b * T, T, DY);
+            resizable_tensor out_b(T, H * P), state_b(1, Z);
+            state_b = 0;
+            tt::mamba3_step(out_b, state_b, in_b, dyn_b, norms, bias, misc, mxz, mo, 1e-5f);
+            DLIB_TEST(max(abs(mat(out_b) - mat(rows_of(out, b * T, T, OUT)))) < 1e-6);
+            DLIB_TEST(max(abs(mat(state_b) - mat(rows_of(state, b, 1, Z)))) < 1e-6);
+            for (long c = 0; c < C; ++c)
+            {
+                resizable_tensor kept = rows_of(checkpoints, b * C + c, 1, Z);
+                if (c == 0)
+                {
+                    DLIB_TEST(max(abs(mat(kept))) == 0);
+                    continue;
+                }
+                resizable_tensor part_out(c * chunk, H * P), part_state(1, Z);
+                part_state = 0;
+                tt::mamba3_step(part_out, part_state, rows_of(in_b, 0, c * chunk, IN), rows_of(dyn_b, 0, c * chunk, DY),
+                    norms, bias, misc, mxz, mo, 1e-5f);
+                DLIB_TEST(max(abs(mat(part_state) - mat(kept))) < 1e-6);
+            }
+        }
+
+        // The gradient: the kernels of the build against the loop of cpu_dlib.cpp.
+        resizable_tensor g(B * T, H * P);
+        fill_normal(g, rnd, 1.0f);
+        resizable_tensor in_grad, dyn_grad, norms_grad, bias_grad, misc_grad, mxz_grad, mo_grad;
+        in_grad.copy_size(in); dyn_grad.copy_size(dyn); norms_grad.copy_size(norms); bias_grad.copy_size(bias);
+        misc_grad.copy_size(misc); mxz_grad.copy_size(mxz); mo_grad.copy_size(mo);
+        tt::mamba3_step_gradient(in_grad, dyn_grad, norms_grad, bias_grad, misc_grad, mxz_grad, mo_grad, g, checkpoints,
+            chunk, in, dyn, norms, bias, misc, mxz, mo, 1e-5f);
+        resizable_tensor in_ref, dyn_ref, norms_ref, bias_ref, misc_ref, mxz_ref, mo_ref;
+        in_ref.copy_size(in); dyn_ref.copy_size(dyn); norms_ref.copy_size(norms); bias_ref.copy_size(bias);
+        misc_ref.copy_size(misc); mxz_ref.copy_size(mxz); mo_ref.copy_size(mo);
+        resizable_tensor out_ref(B * T, H * P), state_ref(B, Z), checkpoints_ref;
+        state_ref = 0;
+        cpu::mamba3_step(out_ref, state_ref, checkpoints_ref, chunk, in, dyn, norms, bias, misc, mxz, mo, 1e-5f);
+        DLIB_TEST(max(abs(mat(out_ref) - mat(out))) < 1e-4);
+        DLIB_TEST(max(abs(mat(checkpoints_ref) - mat(checkpoints))) < 1e-4);
+        cpu::mamba3_step_gradient(in_ref, dyn_ref, norms_ref, bias_ref, misc_ref, mxz_ref, mo_ref, g, checkpoints_ref,
+            chunk, in, dyn, norms, bias, misc, mxz, mo, 1e-5f);
+        auto close = [](const tensor& a, const tensor& b)
+        {
+            const double scale = std::max(1.0, static_cast<double>(max(abs(mat(b)))));
+            return max(abs(mat(a) - mat(b))) / scale < 1e-4;
+        };
+        DLIB_TEST(close(in_grad, in_ref));
+        DLIB_TEST(close(dyn_grad, dyn_ref));
+        DLIB_TEST(close(norms_grad, norms_ref));
+        DLIB_TEST(close(bias_grad, bias_ref));
+        DLIB_TEST(close(misc_grad, misc_ref));
+        DLIB_TEST(close(mxz_grad, mxz_ref));
+        DLIB_TEST(close(mo_grad, mo_ref));
+    }
+
+    void test_mamba3()
+    {
+        print_spinner();
+        check_mamba3_against_reference<6, 2, 3, 4, 2, 1>(2, 6, {}, 1, 4);
+        check_mamba3_against_reference<5, 1, 2, 6, 1, 3>(1, 9, {}, 2, 2);
+        check_mamba3_against_reference<4, 2, 2, 4, 1, 0>(1, 5, {}, 3, 32);
+        // The steps of the padding, garbage in the input, take no part in the output or the gradients.
+        check_mamba3_against_reference<6, 2, 3, 4, 2, 2>(2, 7, { 3, 0 }, 4, 3);
+        // A padded sequence gives, on its real steps, what the same steps give alone.
+        using layer_type = mamba3_<6, 2, 3, 4, 2, 2>;
+        using net_type = add_layer<layer_type, input_tensor>;
+        net_type net;
+        resizable_tensor x(1, 1, 7, 6), cropped(1, 1, 4, 6), staged, Rg(1, 1, 7, 6), Rc(1, 1, 4, 6);
+        dlib::rand rnd(5);
+        fill_normal(x, rnd, 1);
+        fill_normal(Rg, rnd, 1);
+        tt::copy_tensor(false, cropped, 0, 0, 0, x, 0, 3, 0, 1, 4, 6);
+        tt::copy_tensor(false, Rc, 0, 0, 0, Rg, 0, 3, 0, 1, 4, 6);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.forward(cropped);
+        fill_normal(net.layer_details().get_layer_params(), rnd, 0.5f);
+        net.forward(cropped);
+        net.back_propagate_error(cropped, Rc);
+        const resizable_tensor alone = net.get_output();
+        const resizable_tensor alone_grad = net.get_parameter_gradient();
+        network_context::set_padding_from_lengths({ 3 });
+        net.forward(x);
+        net.back_propagate_error(x, Rg);
+        double err = 0;
+        for (long t = 0; t < 7; ++t)
+            for (long c = 0; c < 6; ++c)
+                err = std::max<double>(err, std::abs(net.get_output().host()[t * 6 + c]
+                    - (t < 3 ? 0.0f : alone.host()[(t - 3) * 6 + c])));
+        DLIB_TEST_MSG(err < 1e-5, err);
+        const double gerr = max(abs(mat(net.get_parameter_gradient()) - mat(alone_grad)));
+        DLIB_TEST_MSG(gerr < 1e-4 * std::max<double>(1.0, max(abs(mat(alone_grad)))), gerr);
+        const resizable_tensor dx = net.get_final_data_gradient();
+        DLIB_TEST(max(abs(subm(mat(dx), 0, 0, 1, 18))) == 0);
+        network_context::set_inference_mode(network_context::inference_mode::full);
+        net.forward(x);
+        err = 0;
+        for (long t = 3; t < 7; ++t)
+            for (long c = 0; c < 6; ++c)
+                err = std::max<double>(err, std::abs(net.get_output().host()[t * 6 + c] - alone.host()[(t - 3) * 6 + c]));
+        DLIB_TEST_MSG(err < 1e-5, err);
+        network_context::clear_padding();
+
+        // The prefill of a part of a sequence then the incremental steps give the whole sequence.
+        resizable_tensor y(2, 1, 7, 6);
+        fill_normal(y, rnd, 1);
+        network_context::set_inference_mode(network_context::inference_mode::training);
+        net.forward(y);
+        const resizable_tensor whole = net.get_output();
+        network_context::set_inference_mode(network_context::inference_mode::prefill);
+        resizable_tensor part(2, 1, 4, 6);
+        tt::copy_tensor(false, part, 0, 0, 0, y, 0, 0, 0, 1, 4, 6);
+        net.forward(part);
+        err = 0;
+        for (long b = 0; b < 2; ++b)
+            for (long t = 0; t < 4; ++t)
+                for (long c = 0; c < 6; ++c)
+                    err = std::max<double>(err, std::abs(net.get_output().host()[(b * 4 + t) * 6 + c]
+                        - whole.host()[(b * 7 + t) * 6 + c]));
+        network_context::set_inference_mode(network_context::inference_mode::incremental);
+        for (long t = 4; t < 7; ++t)
+        {
+            resizable_tensor step(2, 1, 1, 6);
+            tt::copy_tensor(false, step, 0, 0, 0, y, 0, t, 0, 1, 1, 6);
+            net.forward(step);
+            for (long b = 0; b < 2; ++b)
+                for (long c = 0; c < 6; ++c)
+                    err = std::max<double>(err, std::abs(net.get_output().host()[b * 6 + c]
+                        - whole.host()[(b * 7 + t) * 6 + c]));
+        }
+        network_context::set_inference_mode(network_context::inference_mode::training);
+        DLIB_TEST_MSG(err < 1e-5, err);
+
+        // A layer reads back what it wrote, and refuses another geometry.
+        std::ostringstream out;
+        serialize(net, out);
+        net_type back;
+        std::istringstream in(out.str());
+        deserialize(back, in);
+        back.forward(y);
+        DLIB_TEST(max(abs(mat(back.get_output()) - mat(whole))) == 0);
+        mamba3_<6, 2, 3, 4, 2, 2> written;
+        mamba3_<6, 2, 3, 4, 1, 2> other;
+        std::ostringstream o2;
+        serialize(written, o2);
+        std::istringstream i2(o2.str());
+        bool refused = false;
+        try { deserialize(other, i2); } catch (serialization_error&) { refused = true; }
+        DLIB_TEST(refused);
+    }
+
+    // ------------------------------------------------------------------------------------
+
     template <typename SUBNET> using hyper_test_block = linear_no_bias<6, silu<linear_no_bias<6, SUBNET>>>;
 
     void test_hyper_connections()
@@ -7542,10 +7886,846 @@ void test_multm_prev()
         }
     }
 
+    // ------------------------------------------------------------------------------------
+
+    // The values of a tensor in double precision.
+    std::vector<double> doubles_of(const tensor& t)
+    {
+        return std::vector<double>(t.host(), t.host() + t.size());
+    }
+
+    // A tensor holding the values of a vector, in the shape asked for.
+    void assign_doubles(tensor& t, const std::vector<double>& v)
+    {
+        DLIB_CASSERT(t.size() == v.size());
+        float* p = t.host();
+        for (size_t i = 0; i < v.size(); ++i) p[i] = static_cast<float>(v[i]);
+    }
+
+    double dot_doubles(const std::vector<double>& a, const std::vector<double>& b)
+    {
+        double v = 0;
+        for (size_t i = 0; i < a.size(); ++i) v += a[i] * b[i];
+        return v;
+    }
+
+    // The rows of the geodesic update in double precision, as tt::geodesic_update() describes them.
+    std::vector<double> geodesic_reference(std::vector<double> x, const std::vector<double>& g, long nc, double scale,
+        double bias, long depth)
+    {
+        const double quarter = 0.78539816339744830962;
+        for (size_t r = 0; r < x.size() / nc; ++r)
+        {
+            double* xr = x.data() + r * nc;
+            const double* gr = g.data() + r * nc;
+            double xx = 0, xg = 0;
+            for (long i = 0; i < nc; ++i) { xx += xr[i] * xr[i]; xg += xr[i] * gr[i]; }
+            const double along = xg / std::max(xx, 1e-12);
+            double tt = 0;
+            for (long i = 0; i < nc; ++i) tt += (gr[i] - along * xr[i]) * (gr[i] - along * xr[i]);
+            const double norm = std::max(std::sqrt(tt), 1e-8), radius = std::max(std::sqrt(xx), 1e-6);
+            double theta = std::min(norm / radius, quarter);
+            theta = std::min((theta * scale + bias) / depth, quarter);
+            const double c = std::cos(theta), s = std::sin(theta) * radius / norm;
+            std::vector<double> o(nc);
+            for (long i = 0; i < nc; ++i) o[i] = xr[i] * c + (gr[i] - along * xr[i]) * s;
+            std::copy(o.begin(), o.end(), xr);
+        }
+        return x;
+    }
+
+    void test_hybrid_training_tools()
+    {
+        print_spinner();
+        dlib::rand rnd(31);
+        const double h = 1e-6;
+
+        // The geodesic update: its gradients against central differences, in double precision.
+        {
+            const long rows = 4, nc = 7;
+            resizable_tensor x(rows, 1, 1, nc), g(rows, 1, 1, nc), gi(rows, 1, 1, nc), dx(rows, 1, 1, nc), dg(rows, 1, 1, nc), p(2), dp(2);
+            fill_normal(x, rnd, 1);
+            fill_normal(g, rnd, 0.6f);
+            fill_normal(gi, rnd, 1);
+            p.host()[0] = 0.8f;
+            p.host()[1] = 0.05f;
+            dx = 0;
+            dg = 0;
+            tt::geodesic_update_gradient(dx, dg, dp, gi, x, g, p, 3);
+            std::vector<double> xd = doubles_of(x), gd = doubles_of(g), pd = doubles_of(p);
+            const std::vector<double> gid = doubles_of(gi);
+            auto f = [&]() { return dot_doubles(gid, geodesic_reference(xd, gd, nc, pd[0], pd[1], 3)); };
+            const double ex = linear_attention_gradient_error(xd, dx.host(), f, h);
+            const double eg = linear_attention_gradient_error(gd, dg.host(), f, h);
+            const double ep = linear_attention_gradient_error(pd, dp.host(), f, h);
+            DLIB_TEST_MSG(ex < 1e-3 && eg < 1e-3 && ep < 1e-3, ex << " " << eg << " " << ep);
+            // The form that reads its scale and bias from a tensor gives what the other gives.
+            resizable_tensor a = x, b = x;
+            tt::geodesic_update(a, g, p, 3);
+            tt::geodesic_update(b, g, p.host()[0], p.host()[1], 3);
+            DLIB_TEST(max(abs(mat(a) - mat(b))) < 1e-6);
+        }
+
+        // The tensor products of the keys and the values.
+        {
+            const long n = 3, heads = 2, rank = 3, w = 4;
+            resizable_tensor a(n, heads * rank), b(n, rank * w), out(n, heads * w), gi(n, heads * w), da, db;
+            fill_normal(a, rnd, 1);
+            fill_normal(b, rnd, 1);
+            fill_normal(gi, rnd, 1);
+            tt::tensor_products(out, a, b, heads, rank, 0.5f);
+            da.copy_size(a);
+            db.copy_size(b);
+            tt::tensor_products_gradient(da, db, gi, a, b, heads, rank, 0.5f);
+            std::vector<double> ad = doubles_of(a), bd = doubles_of(b);
+            const std::vector<double> gid = doubles_of(gi);
+            auto products = [&]() {
+                std::vector<double> o(n * heads * w, 0.0);
+                for (long r = 0; r < n; ++r)
+                    for (long hh = 0; hh < heads; ++hh)
+                        for (long e = 0; e < w; ++e)
+                            for (long j = 0; j < rank; ++j)
+                                o[(r * heads + hh) * w + e] += 0.5 * ad[(r * heads + hh) * rank + j] * bd[(r * rank + j) * w + e];
+                return o;
+            };
+            const std::vector<double> want = products();
+            double err = 0;
+            for (size_t i = 0; i < want.size(); ++i) err = std::max(err, std::abs(want[i] - out.host()[i]));
+            DLIB_TEST_MSG(err < 1e-5, err);
+            auto f = [&]() { return dot_doubles(gid, products()); };
+            DLIB_TEST(linear_attention_gradient_error(ad, da.host(), f, h) < 1e-3);
+            DLIB_TEST(linear_attention_gradient_error(bd, db.host(), f, h) < 1e-3);
+        }
+
+        // The token shift, with a padded sequence.
+        {
+            const long B = 2, T = 5, G = 2, w = 3;
+            resizable_tensor raw(B, 1, T, G * w), alpha(B, 1, T, G), starts(B), out, gi(B, 1, T, G * w), dr, da;
+            fill_normal(raw, rnd, 1);
+            fill_normal(gi, rnd, 1);
+            for (size_t i = 0; i < alpha.size(); ++i) alpha.host()[i] = rnd.get_random_float();
+            starts.host()[0] = 0;
+            starts.host()[1] = 2;
+            out.copy_size(raw);
+            tt::token_shift(out, raw, alpha, starts);
+            dr.copy_size(raw);
+            da.copy_size(alpha);
+            tt::token_shift_gradient(dr, da, gi, raw, alpha, starts);
+            std::vector<double> rd = doubles_of(raw), ad = doubles_of(alpha);
+            const std::vector<double> gid = doubles_of(gi);
+            auto shifted = [&]() {
+                std::vector<double> o = rd;
+                for (long b = 0; b < B; ++b)
+                    for (long t = static_cast<long>(starts.host()[b]) + 1; t < T; ++t)
+                        for (long hh = 0; hh < G; ++hh)
+                            for (long e = 0; e < w; ++e)
+                            {
+                                const double al = ad[(b * T + t) * G + hh];
+                                const size_t at = (b * T + t) * G * w + hh * w + e;
+                                o[at] = al * rd[at - G * w] + (1 - al) * rd[at];
+                            }
+                return o;
+            };
+            const std::vector<double> want = shifted();
+            double err = 0;
+            for (size_t i = 0; i < want.size(); ++i) err = std::max(err, std::abs(want[i] - out.host()[i]));
+            DLIB_TEST_MSG(err < 1e-6, err);
+            auto f = [&]() { return dot_doubles(gid, shifted()); };
+            DLIB_TEST(linear_attention_gradient_error(rd, dr.host(), f, h) < 1e-3);
+            DLIB_TEST(linear_attention_gradient_error(ad, da.host(), f, h) < 1e-3);
+        }
+
+        // The scale of the queries by a factor of their head and of their row.
+        {
+            const long B = 2, H = 3, T = 4, w = 2;
+            resizable_tensor src(B, H, T, w), hs(H), rs(B * T), dest, gi(B, H, T, w), ds, dh;
+            fill_normal(src, rnd, 1);
+            fill_normal(hs, rnd, 1);
+            fill_normal(rs, rnd, 1);
+            fill_normal(gi, rnd, 1);
+            dest.copy_size(src);
+            tt::scale_head_rows(dest, src, hs, rs);
+            ds.copy_size(src);
+            dh.copy_size(hs);
+            tt::scale_head_rows_gradient(ds, dh, gi, src, hs, rs);
+            std::vector<double> sd = doubles_of(src), hd = doubles_of(hs);
+            const std::vector<double> rd = doubles_of(rs), gid = doubles_of(gi);
+            auto scaled = [&]() {
+                std::vector<double> o(sd.size());
+                for (long b = 0; b < B; ++b)
+                    for (long hh = 0; hh < H; ++hh)
+                        for (long t = 0; t < T; ++t)
+                            for (long e = 0; e < w; ++e)
+                            {
+                                const size_t at = ((b * H + hh) * T + t) * w + e;
+                                o[at] = sd[at] * hd[hh] * rd[b * T + t];
+                            }
+                return o;
+            };
+            const std::vector<double> want = scaled();
+            double err = 0;
+            for (size_t i = 0; i < want.size(); ++i) err = std::max(err, std::abs(want[i] - dest.host()[i]));
+            DLIB_TEST_MSG(err < 1e-5, err);
+            auto f = [&]() { return dot_doubles(gid, scaled()); };
+            DLIB_TEST(linear_attention_gradient_error(sd, ds.host(), f, h) < 1e-3);
+            DLIB_TEST(linear_attention_gradient_error(hd, dh.host(), f, h) < 1e-3);
+            // In place, as the layers call it.
+            resizable_tensor inplace = src;
+            tt::scale_head_rows(inplace, inplace, hs, rs);
+            DLIB_TEST(max(abs(mat(inplace) - mat(dest))) < 1e-6);
+        }
+
+        // The differential heads: groups of three heads, the last one reading the noise.
+        {
+            const long B = 2, G = 2, group = 3, T = 3, w = 2;
+            resizable_tensor heads(B, G * group, T, w), lambda(B, 1, T, G), dest(B, G * (group - 1), T, w);
+            resizable_tensor gi(B, G * (group - 1), T, w), dhd, dl;
+            fill_normal(heads, rnd, 1);
+            fill_normal(gi, rnd, 1);
+            for (size_t i = 0; i < lambda.size(); ++i) lambda.host()[i] = rnd.get_random_float();
+            tt::differential_heads(dest, heads, lambda, group);
+            dhd.copy_size(heads);
+            dl.copy_size(lambda);
+            tt::differential_heads_gradient(dhd, dl, gi, heads, lambda, group);
+            std::vector<double> hd = doubles_of(heads), ld = doubles_of(lambda);
+            const std::vector<double> gid = doubles_of(gi);
+            auto differences = [&]() {
+                std::vector<double> o(B * G * (group - 1) * T * w);
+                for (long b = 0; b < B; ++b)
+                    for (long g = 0; g < G; ++g)
+                        for (long i = 0; i < group - 1; ++i)
+                            for (long t = 0; t < T; ++t)
+                                for (long e = 0; e < w; ++e)
+                                    o[(((b * G + g) * (group - 1) + i) * T + t) * w + e] =
+                                        hd[(((b * G + g) * group + i) * T + t) * w + e]
+                                        - ld[(b * T + t) * G + g] * hd[(((b * G + g) * group + group - 1) * T + t) * w + e];
+                return o;
+            };
+            const std::vector<double> want = differences();
+            double err = 0;
+            for (size_t i = 0; i < want.size(); ++i) err = std::max(err, std::abs(want[i] - dest.host()[i]));
+            DLIB_TEST_MSG(err < 1e-6, err);
+            auto f = [&]() { return dot_doubles(gid, differences()); };
+            DLIB_TEST(linear_attention_gradient_error(hd, dhd.host(), f, h) < 1e-3);
+            DLIB_TEST(linear_attention_gradient_error(ld, dl.host(), f, h) < 1e-3);
+        }
+
+        // The choice of the experts from their scores, its gradient, and the rows it moves.
+        {
+            const long n = 5, E = 6, K = 2;
+            resizable_tensor logits(n, E), scores, bias(E), picks(n * K), weights(n * K), picks2(n * K), weights2(n * K);
+            fill_normal(logits, rnd, 2);
+            fill_normal(bias, rnd, 0.1f);
+            scores.copy_size(logits);
+            tt::sigmoid(scores, logits);
+            tt::expert_select(picks, weights, scores, bias, K, true, 1.5f);
+            tt::expert_routes(picks2, weights2, logits, bias, K, true, 1.5f);
+            DLIB_TEST(max(abs(mat(picks) - mat(picks2))) == 0);
+            DLIB_TEST(max(abs(mat(weights) - mat(weights2))) < 1e-6);
+            resizable_tensor gw(n * K), balance(E), ds;
+            fill_normal(gw, rnd, 1);
+            fill_normal(balance, rnd, 0.01f);
+            ds.copy_size(scores);
+            tt::expert_select_gradient(ds, gw, scores, picks, balance, true, 1.5f);
+            std::vector<double> sd = doubles_of(scores);
+            const std::vector<double> gwd = doubles_of(gw), bd = doubles_of(balance);
+            std::vector<int32_t> chosen(n * K);
+            std::memcpy(chosen.data(), picks.host(), sizeof(int32_t) * chosen.size());
+            // The choice held as it is, the weights and the balance as functions of the scores.
+            auto f = [&]() {
+                double v = 0;
+                for (long t = 0; t < n; ++t)
+                {
+                    double sum = 0;
+                    for (long k = 0; k < K; ++k) sum += sd[t * E + chosen[t * K + k]];
+                    for (long k = 0; k < K; ++k) v += gwd[t * K + k] * 1.5 * sd[t * E + chosen[t * K + k]] / (sum + 1e-20);
+                    for (long e = 0; e < E; ++e) v += bd[e] * sd[t * E + e];
+                }
+                return v;
+            };
+            DLIB_TEST(linear_attention_gradient_error(sd, ds.host(), f, h) < 1e-3);
+
+            const long w = 3;
+            resizable_tensor src(n, w), gathered(n * K, w), back(n, w), index(n * K);
+            fill_normal(src, rnd, 1);
+            for (long j = 0; j < n * K; ++j)
+            {
+                const int32_t r = static_cast<int32_t>((j * 3) % n);
+                std::memcpy(index.host() + j, &r, sizeof(r));
+            }
+            tt::gather_rows(gathered, src, index);
+            back = 0;
+            tt::scatter_add_rows(back, gathered, index);
+            double err = 0;
+            for (long j = 0; j < n * K; ++j)
+                for (long i = 0; i < w; ++i)
+                    err = std::max<double>(err, std::abs(gathered.host()[j * w + i] - src.host()[((j * 3) % n) * w + i]));
+            DLIB_TEST(err == 0);
+            for (long r = 0; r < n; ++r)
+            {
+                long count = 0;
+                for (long j = 0; j < n * K; ++j) count += (j * 3) % n == r;
+                for (long i = 0; i < w; ++i)
+                    err = std::max<double>(err, std::abs(back.host()[r * w + i] - count * src.host()[r * w + i]));
+            }
+            DLIB_TEST_MSG(err < 1e-6, err);
+
+            resizable_tensor mixed(n, w), gm(n, w), dsrc, dw;
+            fill_normal(gm, rnd, 1);
+            tt::mix_rows(mixed, gathered, weights, K);
+            dsrc.copy_size(gathered);
+            dw.copy_size(weights);
+            tt::mix_rows_gradient(dsrc, dw, gm, gathered, weights, K);
+            std::vector<double> srcd = doubles_of(gathered), wd = doubles_of(weights);
+            const std::vector<double> gmd = doubles_of(gm);
+            auto fm = [&]() {
+                double v = 0;
+                for (long t = 0; t < n; ++t)
+                    for (long i = 0; i < w; ++i)
+                        for (long k = 0; k < K; ++k) v += gmd[t * w + i] * wd[t * K + k] * srcd[(t * K + k) * w + i];
+                return v;
+            };
+            DLIB_TEST(linear_attention_gradient_error(srcd, dsrc.host(), fm, h) < 1e-3);
+            DLIB_TEST(linear_attention_gradient_error(wd, dw.host(), fm, h) < 1e-3);
+
+            resizable_tensor x(4, 5), y, gy(4, 5), dy(4, 5);
+            fill_normal(x, rnd, 1);
+            fill_normal(gy, rnd, 1);
+            y = x;
+            tt::squared_relu(y);
+            dy = 0;
+            tt::squared_relu_gradient(dy, y, gy);
+            std::vector<double> xd = doubles_of(x);
+            const std::vector<double> gyd = doubles_of(gy);
+            auto fr = [&]() {
+                double v = 0;
+                for (size_t i = 0; i < xd.size(); ++i) v += gyd[i] * (xd[i] > 0 ? xd[i] * xd[i] : 0.0);
+                return v;
+            };
+            DLIB_TEST(linear_attention_gradient_error(xd, dy.host(), fr, h) < 1e-3);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+
+    /* The output of routed experts in double precision, from their parameters, their selection
+       bias and their rows, with the mean scores of the experts when means is given. */
+    template <long d, long E, long K, long H, long L, bool sig, bool glu>
+    std::vector<double> experts_reference(const std::vector<double>& p, const std::vector<double>& sel,
+        const std::vector<double>& x, long n, bool normalize, double scale, std::vector<double>* means = nullptr)
+    {
+        const long D = L > 0 ? L : d;
+        const long per = (glu ? 3 : 2) * D * H;
+        const double* Wr = p.data();
+        const double* Wd = Wr + d * E;
+        const double* Wu = Wd + (L > 0 ? d * L : 0);
+        const double* ex = Wu + (L > 0 ? L * d : 0);
+        std::vector<double> out(n * d, 0.0);
+        if (means) means->assign(E, 0.0);
+        for (long t = 0; t < n; ++t)
+        {
+            const double* xr = x.data() + t * d;
+            std::vector<double> score(E, 0.0);
+            for (long e = 0; e < E; ++e)
+                for (long i = 0; i < d; ++i) score[e] += xr[i] * Wr[i * E + e];
+            if (sig)
+            {
+                for (long e = 0; e < E; ++e) score[e] = 1 / (1 + std::exp(-score[e]));
+            }
+            else
+            {
+                const double top = *std::max_element(score.begin(), score.end());
+                double sum = 0;
+                for (long e = 0; e < E; ++e) sum += (score[e] = std::exp(score[e] - top));
+                for (long e = 0; e < E; ++e) score[e] /= sum;
+            }
+            if (means) for (long e = 0; e < E; ++e) (*means)[e] += score[e] / n;
+            std::vector<long> order(E);
+            for (long e = 0; e < E; ++e) order[e] = e;
+            std::stable_sort(order.begin(), order.end(), [&](long a, long b) {
+                return score[a] + sel[a] > score[b] + sel[b];
+            });
+            double chosen = 0;
+            for (long k = 0; k < K; ++k) chosen += score[order[k]];
+            std::vector<double> in(D, 0.0), mixed(D, 0.0);
+            for (long j = 0; j < D; ++j)
+            {
+                if (L > 0) for (long i = 0; i < d; ++i) in[j] += xr[i] * Wd[i * L + j];
+                else in[j] = xr[j];
+            }
+            for (long k = 0; k < K; ++k)
+            {
+                const long e = order[k];
+                const double wgt = (normalize ? score[e] / (chosen + 1e-20) : score[e]) * scale;
+                const double* up = ex + e * per;
+                const double* gate = up + D * H;
+                const double* down = up + (glu ? 2 : 1) * D * H;
+                std::vector<double> hid(H, 0.0);
+                for (long c = 0; c < H; ++c)
+                {
+                    double u = 0, g = 0;
+                    for (long j = 0; j < D; ++j)
+                    {
+                        u += in[j] * up[j * H + c];
+                        if (glu) g += in[j] * gate[j * H + c];
+                    }
+                    hid[c] = glu ? g / (1 + std::exp(-g)) * u : (u > 0 ? u * u : 0.0);
+                }
+                for (long j = 0; j < D; ++j)
+                {
+                    double y = 0;
+                    for (long c = 0; c < H; ++c) y += hid[c] * down[c * D + j];
+                    mixed[j] += wgt * y;
+                }
+            }
+            for (long i = 0; i < d; ++i)
+            {
+                if (L > 0)
+                {
+                    double v = 0;
+                    for (long j = 0; j < L; ++j) v += mixed[j] * Wu[j * d + i];
+                    out[t * d + i] = v;
+                }
+                else out[t * d + i] = mixed[i];
+            }
+        }
+        return out;
+    }
+
+    template <long d, long E, long K, long H, long L, expert_gating gating, expert_activation activation>
+    void check_experts_against_reference(unsigned long seed, double balance_weight)
+    {
+        using layer_type = routed_experts_<d, E, K, H, L, gating, activation>;
+        using net_type = add_layer<layer_type, input_tensor>;
+        const bool sig = gating == expert_gating::sigmoid, glu = activation == expert_activation::swiglu;
+        net_type net;
+        const long B = 2, T = 4, n = B * T;
+        resizable_tensor x(B, 1, T, d), staged, Rg;
+        dlib::rand rnd(seed);
+        fill_normal(x, rnd, 1);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.forward(x);
+        fill_normal(net.layer_details().get_layer_params(), rnd, 0.6f);
+        fill_normal(net.layer_details().get_selection_bias(), rnd, 0.05f);
+        net.layer_details().set_weights_scale(1.3f);
+        net.layer_details().set_balance_loss_weight(balance_weight);
+        net.forward(x);
+        Rg.copy_size(net.get_output());
+        fill_normal(Rg, rnd, 1);
+        net.back_propagate_error(x, Rg);
+        const resizable_tensor out = net.get_output();
+        const resizable_tensor G = net.get_parameter_gradient();
+        const resizable_tensor DX = net.get_final_data_gradient();
+        std::vector<double> p = doubles_of(net.layer_details().get_layer_params()), xd = doubles_of(x);
+        const std::vector<double> sel = doubles_of(net.layer_details().get_selection_bias()), rd = doubles_of(Rg);
+        const std::vector<float> load = net.layer_details().get_load();
+        auto f = [&]() {
+            std::vector<double> means;
+            const auto o = experts_reference<d, E, K, H, L, sig, glu>(p, sel, xd, n, true, 1.3, &means);
+            double v = dot_doubles(o, rd);
+            for (long e = 0; e < E; ++e) v += balance_weight * E * load[e] * means[e];
+            return v;
+        };
+        const auto want = experts_reference<d, E, K, H, L, sig, glu>(p, sel, xd, n, true, 1.3);
+        double err = 0;
+        for (size_t i = 0; i < want.size(); ++i) err = std::max(err, std::abs(want[i] - out.host()[i]));
+        DLIB_TEST_MSG(err < 1e-4 * std::max(1.0, static_cast<double>(max(abs(mat(out))))), err);
+        const double ep = linear_attention_gradient_error(p, G.host(), f, 1e-6);
+        const double ex = linear_attention_gradient_error(xd, DX.host(), f, 1e-6);
+        DLIB_TEST_MSG(ep < 1e-3 && ex < 1e-3, ep << " " << ex);
+        if (balance_weight > 0)
+        {
+            double check = 0;
+            std::vector<double> means;
+            experts_reference<d, E, K, H, L, sig, glu>(p, sel, xd, n, true, 1.3, &means);
+            for (long e = 0; e < E; ++e) check += balance_weight * E * load[e] * means[e];
+            DLIB_TEST(std::abs(check - net.layer_details().get_balance_loss()) < 1e-4);
+        }
+    }
+
+    void test_routed_experts()
+    {
+        print_spinner();
+        check_experts_against_reference<5, 6, 2, 4, 3, expert_gating::sigmoid, expert_activation::squared_relu>(1, 0);
+        check_experts_against_reference<4, 5, 3, 3, 0, expert_gating::softmax, expert_activation::swiglu>(2, 0);
+        check_experts_against_reference<4, 7, 2, 3, 2, expert_gating::softmax, expert_activation::squared_relu>(3, 0.05);
+        check_experts_against_reference<6, 8, 1, 3, 0, expert_gating::sigmoid, expert_activation::swiglu>(4, 0.02);
+
+        // The balance without a loss: each backward pass moves the bias towards the mean load.
+        using layer_type = routed_experts_<4, 4, 1, 3, 0, expert_gating::sigmoid, expert_activation::squared_relu>;
+        add_layer<layer_type, input_tensor> net;
+        resizable_tensor x(2, 1, 6, 4), staged, gi;
+        dlib::rand rnd(9);
+        fill_normal(x, rnd, 1);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.layer_details().set_bias_update_rate(0.01);
+        net.forward(x);
+        const std::vector<float> load = net.layer_details().get_load();
+        const tensor& sel = net.layer_details().get_selection_bias();
+        DLIB_TEST(max(abs(mat(sel))) == 0);
+        gi.copy_size(net.get_output());
+        fill_normal(gi, rnd, 1);
+        net.back_propagate_error(x, gi);
+        for (long e = 0; e < 4; ++e)
+        {
+            const double expected = load[e] < 0.25f ? 0.01 : (load[e] > 0.25f ? -0.01 : 0.0);
+            DLIB_TEST_MSG(std::abs(sel.host()[e] - expected) < 1e-6, e << " " << load[e] << " " << sel.host()[e]);
+        }
+        // A forward pass alone, as in inference, leaves the bias where it is.
+        const resizable_tensor before = sel;
+        net.forward(x);
+        DLIB_TEST(max(abs(mat(sel) - mat(before))) == 0);
+
+        // Serialization keeps the parameters, the bias and the settings.
+        std::ostringstream sout;
+        serialize(net, sout);
+        add_layer<layer_type, input_tensor> net2;
+        std::istringstream sin(sout.str());
+        deserialize(net2, sin);
+        net.forward(x);
+        net2.forward(x);
+        DLIB_TEST(max(abs(mat(net.get_output()) - mat(net2.get_output()))) < 1e-6);
+        DLIB_TEST(net2.layer_details().get_bias_update_rate() == 0.01);
+    }
+
+    // ------------------------------------------------------------------------------------
+
+    /* The output of the differential attention of the olala family in double precision, from
+       its parameters, for B sequences of T tokens, the first pads[b] of sequence b padding.
+       Each quantity of a sequence is one buffer whose token t starts at t times its width. */
+    template <long d, long H, long KV, long hd, long R>
+    std::vector<double> differential_reference(const std::vector<double>& p, const std::vector<double>& x, long B,
+        long T, const std::vector<long>& pads, double eps, double scale, double cap, long window)
+    {
+        using layer_type = differential_attention_<d, H, KV, hd, R>;
+        const long G = H / KV, S = KV * (G - 1), Q = H * hd, KVD = KV * hd, OUT = S * hd;
+        auto row_times = [&](const double* row, size_t offset, long cols, long c) {
+            double v = 0;
+            for (long i = 0; i < d; ++i) v += row[i] * p[offset + i * cols + c];
+            return v;
+        };
+        auto sigmoid = [](double v) { return 1 / (1 + std::exp(-v)); };
+        // The hd values at v divided by their root mean square, times the weights at gamma, into o.
+        auto normed = [&](const double* v, size_t gamma, double* o) {
+            double ss = 0;
+            for (long e = 0; e < hd; ++e) ss += v[e] * v[e];
+            const double inv = 1 / std::sqrt(ss / hd + eps);
+            for (long e = 0; e < hd; ++e) o[e] = v[e] * inv * p[gamma + e];
+        };
+        std::vector<double> out(B * T * d, 0.0);
+        std::vector<double> q(T * Q), kr(T * KVD), vr(T * KVD), ak(T * KV), av(T * KV), kn(T * KVD), vs(T * KVD);
+        std::vector<double> k(KVD), qn(hd), s(T), ctx(Q), gated(OUT);
+        for (long b = 0; b < B; ++b)
+        {
+            const long pad = pads.empty() ? 0 : pads[b];
+            for (long t = 0; t < T; ++t)
+            {
+                const double* row = x.data() + (b * T + t) * d;
+                for (long c = 0; c < Q; ++c) q[t * Q + c] = row_times(row, layer_type::wq_offset(), Q, c);
+                for (long hh = 0; hh < KV; ++hh)
+                {
+                    ak[t * KV + hh] = sigmoid(row_times(row, layer_type::shift_k_offset(), KV, hh));
+                    av[t * KV + hh] = sigmoid(row_times(row, layer_type::shift_v_offset(), KV, hh));
+                    for (long e = 0; e < hd; ++e)
+                    {
+                        double kk = 0, vv = 0;
+                        for (long r = 0; r < R; ++r)
+                        {
+                            kk += row_times(row, layer_type::wa_k_offset(), KV * R, hh * R + r)
+                                * row_times(row, layer_type::wb_k_offset(), R * hd, r * hd + e);
+                            vv += row_times(row, layer_type::wa_v_offset(), KV * R, hh * R + r)
+                                * row_times(row, layer_type::wb_v_offset(), R * hd, r * hd + e);
+                        }
+                        kr[t * KVD + hh * hd + e] = kk / R;
+                        vr[t * KVD + hh * hd + e] = vv / R;
+                    }
+                }
+            }
+            for (long t = 0; t < T; ++t)
+            {
+                std::copy(kr.begin() + t * KVD, kr.begin() + (t + 1) * KVD, k.begin());
+                std::copy(vr.begin() + t * KVD, vr.begin() + (t + 1) * KVD, vs.begin() + t * KVD);
+                if (t > pad)
+                    for (long hh = 0; hh < KV; ++hh)
+                    {
+                        const double wk = ak[t * KV + hh], wv = av[t * KV + hh];
+                        for (long e = 0; e < hd; ++e)
+                        {
+                            const long c = hh * hd + e;
+                            k[c] = wk * kr[(t - 1) * KVD + c] + (1 - wk) * kr[t * KVD + c];
+                            vs[t * KVD + c] = wv * vr[(t - 1) * KVD + c] + (1 - wv) * vr[t * KVD + c];
+                        }
+                    }
+                for (long hh = 0; hh < KV; ++hh)
+                    normed(k.data() + hh * hd, layer_type::gamma_k_offset(), kn.data() + t * KVD + hh * hd);
+            }
+            for (long t = pad; t < T; ++t)
+            {
+                const double* row = x.data() + (b * T + t) * d;
+                const double reach = std::log(static_cast<double>(window > 0 ? std::min(t - pad + 1, window) : t - pad + 1));
+                std::fill(ctx.begin(), ctx.end(), 0.0);
+                for (long hh = 0; hh < H; ++hh)
+                {
+                    normed(q.data() + t * Q + hh * hd, layer_type::gamma_q_offset(), qn.data());
+                    for (long e = 0; e < hd; ++e) qn[e] *= p[layer_type::scaler_offset() + hh] * reach;
+                    const long kvh = hh / G;
+                    double top = -1e300;
+                    for (long j = pad; j <= t; ++j)
+                    {
+                        double v = 0;
+                        for (long e = 0; e < hd; ++e) v += qn[e] * kn[j * KVD + kvh * hd + e];
+                        v *= scale;
+                        if (cap > 0) v = cap * std::tanh(v / cap);
+                        s[j - pad] = v;
+                        top = std::max(top, v);
+                    }
+                    double sum = 0;
+                    for (long j = pad; j <= t; ++j) sum += (s[j - pad] = std::exp(s[j - pad] - top));
+                    for (long j = pad; j <= t; ++j)
+                        for (long e = 0; e < hd; ++e) ctx[hh * hd + e] += s[j - pad] / sum * vs[j * KVD + kvh * hd + e];
+                }
+                for (long g = 0; g < KV; ++g)
+                {
+                    const double lambda = sigmoid(row_times(row, layer_type::noise_offset(), KV, g));
+                    for (long i = 0; i < G - 1; ++i)
+                        for (long e = 0; e < hd; ++e)
+                        {
+                            const long c = (g * (G - 1) + i) * hd + e;
+                            const double diff = ctx[(g * G + i) * hd + e] - lambda * ctx[(g * G + G - 1) * hd + e];
+                            const double z = row_times(row, layer_type::gate_offset(), OUT, c);
+                            gated[c] = z * sigmoid(z) * diff;
+                        }
+                }
+                for (long i = 0; i < d; ++i)
+                {
+                    double v = 0;
+                    for (long c = 0; c < OUT; ++c) v += gated[c] * p[layer_type::wo_offset() + c * d + i];
+                    out[(b * T + t) * d + i] = v;
+                }
+            }
+        }
+        return out;
+    }
+
+    template <long d, long H, long KV, long hd, long R>
+    void check_differential_against_reference(long B, long T, const std::vector<long>& pads, unsigned long seed,
+        float cap, long window)
+    {
+        using layer_type = differential_attention_<d, H, KV, hd, R>;
+        using net_type = add_layer<layer_type, input_tensor>;
+        net_type net;
+        resizable_tensor x(B, 1, T, d), staged, Rg;
+        dlib::rand rnd(seed);
+        fill_normal(x, rnd, 1);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        if (!pads.empty()) network_context::set_padding_from_lengths(pads);
+        net.layer_details().set_softcap(cap);
+        net.layer_details().set_window(window);
+        net.forward(x);
+        fill_normal(net.layer_details().get_layer_params(), rnd, 0.5f);
+        net.forward(x);
+        Rg.copy_size(net.get_output());
+        fill_normal(Rg, rnd, 1);
+        net.back_propagate_error(x, Rg);
+        const resizable_tensor out = net.get_output();
+        const resizable_tensor Gp = net.get_parameter_gradient();
+        const resizable_tensor DX = net.get_final_data_gradient();
+        std::vector<double> p = doubles_of(net.layer_details().get_layer_params()), xd = doubles_of(x);
+        const std::vector<double> rd = doubles_of(Rg);
+        const double scale = net.layer_details().get_attention_scale();
+        auto f = [&]() {
+            return dot_doubles(rd, differential_reference<d, H, KV, hd, R>(p, xd, B, T, pads, 1e-6, scale, cap, window));
+        };
+        const auto want = differential_reference<d, H, KV, hd, R>(p, xd, B, T, pads, 1e-6, scale, cap, window);
+        double err = 0;
+        for (size_t i = 0; i < want.size(); ++i) err = std::max(err, std::abs(want[i] - out.host()[i]));
+        DLIB_TEST_MSG(err < 1e-4 * std::max(1.0, static_cast<double>(max(abs(mat(out))))), err);
+        const double ep = linear_attention_gradient_error(p, Gp.host(), f, 1e-6);
+        const double ex = linear_attention_gradient_error(xd, DX.host(), f, 1e-6);
+        DLIB_TEST_MSG(ep < 1e-3 && ex < 1e-3, ep << " " << ex);
+        network_context::clear_padding();
+    }
+
+    void test_differential_attention()
+    {
+        print_spinner();
+        check_differential_against_reference<6, 4, 2, 2, 2>(2, 5, {}, 1, 0, 0);
+        check_differential_against_reference<5, 6, 2, 4, 3>(1, 6, {}, 2, 1.5f, 0);
+        check_differential_against_reference<4, 3, 1, 2, 1>(2, 6, { 2, 0 }, 3, 2.0f, 3);
+
+        // A sequence read in pieces gives what it gives whole: the prefill, then one token at a time.
+        using layer_type = differential_attention_<6, 4, 2, 2, 2>;
+        add_layer<layer_type, input_tensor> net;
+        resizable_tensor x(1, 1, 7, 6), part(1, 1, 4, 6), token(1, 1, 1, 6), staged;
+        dlib::rand rnd(7);
+        fill_normal(x, rnd, 1);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.layer_details().set_softcap(3.0f);
+        net.forward(x);
+        fill_normal(net.layer_details().get_layer_params(), rnd, 0.5f);
+        network_context::set_inference_mode(network_context::inference_mode::full);
+        net.forward(x);
+        const resizable_tensor whole = net.get_output();
+        tt::copy_tensor(false, part, 0, 0, 0, x, 0, 0, 0, 1, 4, 6);
+        network_context::set_inference_mode(network_context::inference_mode::prefill);
+        net.forward(part);
+        double err = 0;
+        for (long t = 0; t < 4; ++t)
+            for (long c = 0; c < 6; ++c)
+                err = std::max<double>(err, std::abs(net.get_output().host()[t * 6 + c] - whole.host()[t * 6 + c]));
+        network_context::set_inference_mode(network_context::inference_mode::incremental);
+        for (long t = 4; t < 7; ++t)
+        {
+            tt::copy_tensor(false, token, 0, 0, 0, x, 0, t, 0, 1, 1, 6);
+            net.forward(token);
+            for (long c = 0; c < 6; ++c)
+                err = std::max<double>(err, std::abs(net.get_output().host()[c] - whole.host()[t * 6 + c]));
+        }
+        DLIB_TEST_MSG(err < 1e-5, err);
+        DLIB_TEST(net.layer_details().get_kv_cache_filled_len() == 7);
+        network_context::set_inference_mode(network_context::inference_mode::training);
+    }
+
+    // ------------------------------------------------------------------------------------
+
+    void test_geodesic_layer()
+    {
+        print_spinner();
+        /* The state x, tagged, and the output of its block, tanh(x): the gradient reaches x by
+           both paths, and the scale and the bias of the turn. */
+        using net_type = geodesic_update<2, tag1, htan<tag1<input_tensor>>>;
+        net_type net;
+        resizable_tensor x(2, 1, 3, 5), staged, Rg;
+        dlib::rand rnd(11);
+        fill_normal(x, rnd, 1);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.layer_details().set_scale_and_bias(0.9f, 0.03f);
+        net.forward(x);
+        Rg.copy_size(net.get_output());
+        fill_normal(Rg, rnd, 1);
+        net.back_propagate_error(x, Rg);
+        const resizable_tensor out = net.get_output();
+        const resizable_tensor Gp = net.get_parameter_gradient();
+        const resizable_tensor DX = net.get_final_data_gradient();
+        std::vector<double> xd = doubles_of(x), pd = { 0.9, 0.03 };
+        const std::vector<double> rd = doubles_of(Rg);
+        auto forward = [&]() {
+            std::vector<double> g(xd.size());
+            for (size_t i = 0; i < xd.size(); ++i) g[i] = std::tanh(xd[i]);
+            return geodesic_reference(xd, g, 5, pd[0], pd[1], 2);
+        };
+        auto f = [&]() { return dot_doubles(rd, forward()); };
+        const auto want = forward();
+        double err = 0;
+        for (size_t i = 0; i < want.size(); ++i) err = std::max(err, std::abs(want[i] - out.host()[i]));
+        DLIB_TEST_MSG(err < 1e-5, err);
+        const double ep = linear_attention_gradient_error(pd, Gp.host(), f, 1e-6);
+        const double ex = linear_attention_gradient_error(xd, DX.host(), f, 1e-6);
+        DLIB_TEST_MSG(ep < 1e-3 && ex < 1e-3, ep << " " << ex);
+        std::ostringstream sout;
+        serialize(net, sout);
+        net_type net2;
+        std::istringstream sin(sout.str());
+        deserialize(net2, sin);
+        DLIB_TEST(net2.layer_details().get_scale() == 0.9f && net2.layer_details().get_bias() == 0.03f);
+
+        squared_relu_ l;
+        auto res = test_layer(l);
+        DLIB_TEST_MSG(res, res);
+    }
+
+    // ------------------------------------------------------------------------------------
+
+    void test_olala_blocks()
+    {
+        print_spinner();
+        /* Two layers of the olala family, a Mamba-3 layer then a differential attention, each
+           with its experts: the whole stack trains, and its file gives back the same network. */
+        using namespace hybrid_transformer;
+        using net_type = geodesic_stack<2, 2, mamba3_mixer<8, 2, 4, 4, 1, 1>, differential_mixer<8, 4, 2, 4, 2>,
+            8, 4, 2, 6, 4, 10, input_tensor>;
+        net_type net;
+        resizable_tensor x(2, 1, 5, 8), staged, Rg;
+        dlib::rand rnd(13);
+        fill_normal(x, rnd, 1);
+        const std::vector<resizable_tensor> one(1, x);
+        net.to_tensor(one.begin(), one.end(), staged);
+        net.forward(x);
+        Rg.copy_size(net.get_output());
+        fill_normal(Rg, rnd, 1);
+        net.back_propagate_error(x, Rg);
+        const resizable_tensor out = net.get_output();
+        DLIB_TEST(is_finite(mat(out)));
+        DLIB_TEST(is_finite(mat(net.get_final_data_gradient())));
+        DLIB_TEST(max(abs(mat(net.get_final_data_gradient()))) > 0);
+        std::ostringstream sout;
+        serialize(net, sout);
+        net_type net2;
+        std::istringstream sin(sout.str());
+        deserialize(net2, sin);
+        net2.forward(x);
+        DLIB_TEST(max(abs(mat(net2.get_output()) - mat(out))) < 1e-5);
+
+        /* The feed-forward sublayer of the qwen4 family: the routed experts beside the shared expert
+           that its gate weighs. Its gradient matches central differences where the choices of the
+           router stay the same, and its file gives back the same sublayer. */
+        using moe_type = token_moe<8, 4, 2, 6, 10, input_tensor>;
+        moe_type moe;
+        resizable_tensor y(2, 1, 3, 8), staged2, G;
+        fill_normal(y, rnd, 1);
+        const std::vector<resizable_tensor> one2(1, y);
+        moe.to_tensor(one2.begin(), one2.end(), staged2);
+        moe.forward(y);
+        G.copy_size(moe.get_output());
+        fill_normal(G, rnd, 1);
+        moe.back_propagate_error(y, G);
+        const resizable_tensor moe_out = moe.get_output();
+        const resizable_tensor grad = moe.get_final_data_gradient();
+        DLIB_TEST(is_finite(mat(moe_out)) && is_finite(mat(grad)));
+        const std::vector<double> g = doubles_of(G);
+        const float eps = 1e-3f;
+        double worst = 0;
+        for (long i = 0; i < 8; ++i)
+        {
+            const long k = (i * 11) % static_cast<long>(y.size());
+            const float saved = y.host()[k];
+            y.host()[k] = saved + eps;
+            moe.forward(y);
+            const double up = dot_doubles(g, doubles_of(moe.get_output()));
+            y.host()[k] = saved - eps;
+            moe.forward(y);
+            const double down = dot_doubles(g, doubles_of(moe.get_output()));
+            y.host()[k] = saved;
+            const double numeric = (up - down) / (2 * eps);
+            worst = std::max(worst, std::abs(numeric - grad.host()[k]) / (1 + std::abs(numeric)));
+        }
+        DLIB_TEST_MSG(worst < 2e-2, worst);
+        std::ostringstream mout;
+        serialize(moe, mout);
+        moe_type moe2;
+        std::istringstream moe_in(mout.str());
+        deserialize(moe2, moe_in);
+        moe.forward(y);
+        moe2.forward(y);
+        DLIB_TEST(max(abs(mat(moe2.get_output()) - mat(moe.get_output()))) < 1e-5);
+    }
+
     void test_hybrid_layers()
     {
         test_linear_attention_operations();
         test_gated_deltanet();
+        test_mamba3();
+        test_mamba3_kernels();
+        test_hybrid_training_tools();
+        test_routed_experts();
+        test_differential_attention();
+        test_geodesic_layer();
+        test_olala_blocks();
         test_hyper_connections();
         test_ngram_embeddings();
         test_sigmoid_gate();

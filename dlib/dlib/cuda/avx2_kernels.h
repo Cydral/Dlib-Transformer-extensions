@@ -136,6 +136,37 @@ namespace dlib
                     - Calls over disjoint rows or columns of c, each with a work buffer of its
                       own, can run on different threads.
             !*/
+
+            void mamba3_channels (
+                size_t P,
+                size_t N,
+                size_t R,
+                float* s,
+                const float* k,
+                const float* k_before,
+                const float* q,
+                const float* now,
+                const float* before,
+                float alpha,
+                float* y
+            );
+            /*!
+                requires
+                    - 0 < R <= 8
+                    - s points to P rows of N values, the states of the P channels of a head;
+                      k, k_before and q to R rows of N values; now, before and y to P rows of
+                      R values.
+                    - y overlaps none of the other arrays.
+                ensures
+                    - One token through the channels of a head of a Mamba-3 layer, as
+                      cpu::mamba3_step() computes it: for each channel p and each n,
+                        s[p][n] = alpha*s[p][n] + sum over r of (before[p][r]*k_before[r][n]
+                                                                + now[p][r]*k[r][n])
+                      then y[p][r] receives the dot product of the new row s[p] with q[r].
+                      The sums run eight values of n at a time with fused multiply-adds, in
+                      another order than the loop of cpu_dlib.cpp, whose results they follow
+                      within the rounding of single precision.
+            !*/
         }
     }
 }

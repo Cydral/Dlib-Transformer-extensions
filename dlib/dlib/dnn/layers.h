@@ -7731,6 +7731,187 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    class squared_relu_
+    {
+    public:
+        squared_relu_()
+        {
+        }
+
+        template <typename SUBNET>
+        void setup (const SUBNET& /*sub*/)
+        {
+        }
+
+        void forward_inplace(const tensor& input, tensor& output)
+        {
+            if (!is_same_object(input, output))
+                memcpy(output, input);
+            tt::squared_relu(output);
+        }
+
+        void backward_inplace(
+            const tensor& computed_output,
+            const tensor& gradient_input,
+            tensor& data_grad,
+            tensor&
+        )
+        {
+            tt::squared_relu_gradient(data_grad, computed_output, gradient_input);
+        }
+
+        inline dpoint map_input_to_output (const dpoint& p) const { return p; }
+        inline dpoint map_output_to_input (const dpoint& p) const { return p; }
+
+        const tensor& get_layer_params() const { return params; }
+        tensor& get_layer_params() { return params; }
+
+        friend void serialize(const squared_relu_& /*item*/, std::ostream& out)
+        {
+            serialize("squared_relu_", out);
+        }
+
+        friend void deserialize(squared_relu_& /*item*/, std::istream& in)
+        {
+            std::string version;
+            deserialize(version, in);
+            if (version != "squared_relu_")
+                throw serialization_error("Unexpected version '"+version+"' found while deserializing dlib::squared_relu_.");
+        }
+
+        friend std::ostream& operator<<(std::ostream& out, const squared_relu_& /*item*/)
+        {
+            out << "squared_relu";
+            return out;
+        }
+
+        friend void to_xml(const squared_relu_& /*item*/, std::ostream& out)
+        {
+            out << "<squared_relu/>\n";
+        }
+
+    private:
+        resizable_tensor params;
+    };
+
+    template <typename SUBNET>
+    using squared_relu = add_layer<squared_relu_, SUBNET>;
+
+// ----------------------------------------------------------------------------------------
+
+    template <long DEPTH, template<typename> class tag>
+    class geodesic_update_
+    {
+        static_assert(DEPTH > 0, "DEPTH is the rank of the block, counted from 1");
+    public:
+        const static unsigned long id = tag_id<tag>::id;
+        static constexpr long depth = DEPTH;
+
+        geodesic_update_() : learning_rate_multiplier(1), weight_decay_multiplier(0)
+        {
+        }
+
+        double get_learning_rate_multiplier() const { return learning_rate_multiplier; }
+        double get_weight_decay_multiplier() const { return weight_decay_multiplier; }
+        void set_learning_rate_multiplier(double val) { learning_rate_multiplier = val; }
+        void set_weight_decay_multiplier(double val) { weight_decay_multiplier = val; }
+
+        float get_scale() const { return params.size() == 2 ? params.host()[0] : 1.0f; }
+        float get_bias() const { return params.size() == 2 ? params.host()[1] : 0.0f; }
+
+        // The scale and the bias of the turn, as a loader of trained weights sets them.
+        void set_scale_and_bias(float scale, float bias)
+        {
+            params.set_size(1, 2);
+            float* p = params.host();
+            p[0] = scale;
+            p[1] = bias;
+        }
+
+        template <typename SUBNET>
+        void setup (const SUBNET& /*sub*/)
+        {
+            if (params.size() == 2) return;
+            set_scale_and_bias(1.0f, 0.0f);
+        }
+
+        template <typename SUBNET>
+        void forward(const SUBNET& sub, resizable_tensor& output)
+        {
+            const tensor& g = sub.get_output();
+            const tensor& x = layer<tag>(sub).get_output();
+            DLIB_CASSERT(have_same_dimensions(x, g),
+                "geodesic_update: the tagged state and the output of the block must have the same shape");
+            output.copy_size(x);
+            memcpy(output, x);
+            tt::geodesic_update(output, g, params, DEPTH);
+        }
+
+        template <typename SUBNET>
+        void backward(const tensor& gradient_input, SUBNET& sub, tensor& params_grad)
+        {
+            const tensor& g = sub.get_output();
+            const tensor& x = layer<tag>(sub).get_output();
+            tt::geodesic_update_gradient(layer<tag>(sub).get_gradient_input(), sub.get_gradient_input(),
+                params_grad, gradient_input, x, g, params, DEPTH);
+        }
+
+        const tensor& get_layer_params() const { return params; }
+        tensor& get_layer_params() { return params; }
+
+        inline dpoint map_input_to_output (const dpoint& p) const { return p; }
+        inline dpoint map_output_to_input (const dpoint& p) const { return p; }
+
+        friend void serialize(const geodesic_update_& item, std::ostream& out)
+        {
+            serialize("geodesic_update_", out);
+            serialize(DEPTH, out);
+            serialize(item.params, out);
+            serialize(item.learning_rate_multiplier, out);
+            serialize(item.weight_decay_multiplier, out);
+        }
+
+        friend void deserialize(geodesic_update_& item, std::istream& in)
+        {
+            std::string version;
+            deserialize(version, in);
+            if (version != "geodesic_update_")
+                throw serialization_error("Unexpected version '"+version+"' found while deserializing dlib::geodesic_update_.");
+            long depth_read = 0;
+            deserialize(depth_read, in);
+            if (depth_read != DEPTH)
+                throw serialization_error("Wrong depth found while deserializing dlib::geodesic_update_");
+            deserialize(item.params, in);
+            deserialize(item.learning_rate_multiplier, in);
+            deserialize(item.weight_decay_multiplier, in);
+            if (item.params.size() != 0 && item.params.size() != 2)
+                throw serialization_error("Wrong parameters found while deserializing dlib::geodesic_update_");
+        }
+
+        friend std::ostream& operator<<(std::ostream& out, const geodesic_update_& item)
+        {
+            out << "geodesic_update" << id << " (depth=" << DEPTH << ", scale=" << item.get_scale()
+                << ", bias=" << item.get_bias() << ")";
+            return out;
+        }
+
+        friend void to_xml(const geodesic_update_& item, std::ostream& out)
+        {
+            out << "<geodesic_update tag='" << id << "' depth='" << DEPTH << "' scale='" << item.get_scale()
+                << "' bias='" << item.get_bias() << "'/>\n";
+        }
+
+    private:
+        double learning_rate_multiplier;
+        double weight_decay_multiplier;
+        resizable_tensor params;
+    };
+
+    template <long DEPTH, template<typename> class tag, typename SUBNET>
+    using geodesic_update = add_layer<geodesic_update_<DEPTH, tag>, SUBNET>;
+
+// ----------------------------------------------------------------------------------------
+
 }
 
 #endif // DLIB_DNn_LAYERS_H_

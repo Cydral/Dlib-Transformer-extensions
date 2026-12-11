@@ -4,6 +4,7 @@
 #define DLIB_TeNSOR_TOOLS_CPP_
 
 #include "tensor_tools.h"
+#include "avx2_kernels.h"
 #include "../string.h"
 #include <atomic>
 #include <limits>
@@ -2079,10 +2080,217 @@ namespace dlib { namespace tt
         const tensor& mo,
         float eps)
     {
+        resizable_tensor unused;
+        mamba3_step(out, state, unused, 0, in, dyn, norms, bias, misc, mxz, mo, eps);
+    }
+
+    void mamba3_step(
+        tensor& out,
+        tensor& state,
+        resizable_tensor& checkpoints,
+        long chunk,
+        const tensor& in,
+        const tensor& dyn,
+        const tensor& norms,
+        const tensor& bias,
+        const tensor& misc,
+        const tensor& mxz,
+        const tensor& mo,
+        float eps)
+    {
 #ifdef DLIB_USE_CUDA
-        cuda::mamba3_step(out, state, in, dyn, norms, bias, misc, mxz, mo, eps);
+        cuda::mamba3_step(out, state, checkpoints, chunk, in, dyn, norms, bias, misc, mxz, mo, eps);
 #else
-        cpu::mamba3_step(out, state, in, dyn, norms, bias, misc, mxz, mo, eps);
+        cpu::mamba3_step(out, state, checkpoints, chunk, in, dyn, norms, bias, misc, mxz, mo, eps,
+            avx2::is_available() ? &avx2::kernels::mamba3_channels : nullptr);
+#endif
+    }
+
+    void mamba3_step_gradient(
+        tensor& in_grad,
+        tensor& dyn_grad,
+        tensor& norms_grad,
+        tensor& bias_grad,
+        tensor& misc_grad,
+        tensor& mxz_grad,
+        tensor& mo_grad,
+        const tensor& gradient_input,
+        const tensor& checkpoints,
+        long chunk,
+        const tensor& in,
+        const tensor& dyn,
+        const tensor& norms,
+        const tensor& bias,
+        const tensor& misc,
+        const tensor& mxz,
+        const tensor& mo,
+        float eps)
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::mamba3_step_gradient(in_grad, dyn_grad, norms_grad, bias_grad, misc_grad, mxz_grad, mo_grad,
+            gradient_input, checkpoints, chunk, in, dyn, norms, bias, misc, mxz, mo, eps);
+#else
+        cpu::mamba3_step_gradient(in_grad, dyn_grad, norms_grad, bias_grad, misc_grad, mxz_grad, mo_grad,
+            gradient_input, checkpoints, chunk, in, dyn, norms, bias, misc, mxz, mo, eps,
+            avx2::is_available() ? &avx2::kernels::mamba3_channels : nullptr);
+#endif
+    }
+
+// ----------------------------------------------------------------------------------------
+
+    void geodesic_update(
+        tensor& x,
+        const tensor& g,
+        const tensor& params,
+        long depth
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::geodesic_update(x, g, params, depth);
+#else
+        cpu::geodesic_update(x, g, params, depth);
+#endif
+    }
+
+    void geodesic_update_gradient(
+        tensor& x_grad,
+        tensor& g_grad,
+        tensor& params_grad,
+        const tensor& gradient_input,
+        const tensor& x,
+        const tensor& g,
+        const tensor& params,
+        long depth
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::geodesic_update_gradient(x_grad, g_grad, params_grad, gradient_input, x, g, params, depth);
+#else
+        cpu::geodesic_update_gradient(x_grad, g_grad, params_grad, gradient_input, x, g, params, depth);
+#endif
+    }
+
+    void tensor_products(
+        tensor& out,
+        const tensor& a,
+        const tensor& b,
+        long heads,
+        long rank,
+        float scale
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::tensor_products(out, a, b, heads, rank, scale);
+#else
+        cpu::tensor_products(out, a, b, heads, rank, scale);
+#endif
+    }
+
+    void tensor_products_gradient(
+        tensor& a_grad,
+        tensor& b_grad,
+        const tensor& gradient_input,
+        const tensor& a,
+        const tensor& b,
+        long heads,
+        long rank,
+        float scale
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::tensor_products_gradient(a_grad, b_grad, gradient_input, a, b, heads, rank, scale);
+#else
+        cpu::tensor_products_gradient(a_grad, b_grad, gradient_input, a, b, heads, rank, scale);
+#endif
+    }
+
+    void token_shift(
+        tensor& out,
+        const tensor& raw,
+        const tensor& alpha,
+        const tensor& starts
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::token_shift(out, raw, alpha, starts);
+#else
+        cpu::token_shift(out, raw, alpha, starts);
+#endif
+    }
+
+    void token_shift_gradient(
+        tensor& raw_grad,
+        tensor& alpha_grad,
+        const tensor& gradient_input,
+        const tensor& raw,
+        const tensor& alpha,
+        const tensor& starts
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::token_shift_gradient(raw_grad, alpha_grad, gradient_input, raw, alpha, starts);
+#else
+        cpu::token_shift_gradient(raw_grad, alpha_grad, gradient_input, raw, alpha, starts);
+#endif
+    }
+
+    void scale_head_rows(
+        tensor& dest,
+        const tensor& src,
+        const tensor& head_scale,
+        const tensor& row_scale
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::scale_head_rows(dest, src, head_scale, row_scale);
+#else
+        cpu::scale_head_rows(dest, src, head_scale, row_scale);
+#endif
+    }
+
+    void scale_head_rows_gradient(
+        tensor& src_grad,
+        tensor& head_scale_grad,
+        const tensor& gradient_input,
+        const tensor& src,
+        const tensor& head_scale,
+        const tensor& row_scale
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::scale_head_rows_gradient(src_grad, head_scale_grad, gradient_input, src, head_scale, row_scale);
+#else
+        cpu::scale_head_rows_gradient(src_grad, head_scale_grad, gradient_input, src, head_scale, row_scale);
+#endif
+    }
+
+    void differential_heads(
+        tensor& dest,
+        const tensor& heads,
+        const tensor& lambda,
+        long group
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::differential_heads(dest, heads, lambda, group);
+#else
+        cpu::differential_heads(dest, heads, lambda, group);
+#endif
+    }
+
+    void differential_heads_gradient(
+        tensor& heads_grad,
+        tensor& lambda_grad,
+        const tensor& gradient_input,
+        const tensor& heads,
+        const tensor& lambda,
+        long group
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::differential_heads_gradient(heads_grad, lambda_grad, gradient_input, heads, lambda, group);
+#else
+        cpu::differential_heads_gradient(heads_grad, lambda_grad, gradient_input, heads, lambda, group);
 #endif
     }
 
@@ -2613,6 +2821,95 @@ namespace dlib { namespace tt
         cuda::mix_rows(dest, src, weights, per_row);
 #else
         cpu::mix_rows(dest, src, weights, per_row);
+#endif
+    }
+
+    void expert_select(
+        tensor& picks,
+        tensor& weights,
+        const tensor& scores,
+        const tensor& bias,
+        long top_k,
+        bool normalize,
+        float scale
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::expert_select(picks, weights, scores, bias, top_k, normalize, scale);
+#else
+        cpu::expert_select(picks, weights, scores, bias, top_k, normalize, scale);
+#endif
+    }
+
+    void expert_select_gradient(
+        tensor& scores_grad,
+        const tensor& weights_grad,
+        const tensor& scores,
+        const tensor& picks,
+        const tensor& balance,
+        bool normalize,
+        float scale
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::expert_select_gradient(scores_grad, weights_grad, scores, picks, balance, normalize, scale);
+#else
+        cpu::expert_select_gradient(scores_grad, weights_grad, scores, picks, balance, normalize, scale);
+#endif
+    }
+
+    void gather_rows(
+        tensor& dest,
+        const tensor& src,
+        const tensor& index
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::gather_rows(dest, src, index);
+#else
+        cpu::gather_rows(dest, src, index);
+#endif
+    }
+
+    void scatter_add_rows(
+        tensor& dest,
+        const tensor& src,
+        const tensor& index
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::scatter_add_rows(dest, src, index);
+#else
+        cpu::scatter_add_rows(dest, src, index);
+#endif
+    }
+
+    void mix_rows_gradient(
+        tensor& src_grad,
+        tensor& weights_grad,
+        const tensor& gradient_input,
+        const tensor& src,
+        const tensor& weights,
+        long per_row
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::mix_rows_gradient(src_grad, weights_grad, gradient_input, src, weights, per_row);
+#else
+        cpu::mix_rows_gradient(src_grad, weights_grad, gradient_input, src, weights, per_row);
+#endif
+    }
+
+    void squared_relu_gradient(
+        tensor& grad,
+        const tensor& dest,
+        const tensor& gradient_input
+    )
+    {
+#ifdef DLIB_USE_CUDA
+        cuda::squared_relu_gradient(grad, dest, gradient_input);
+#else
+        cpu::squared_relu_gradient(grad, dest, gradient_input);
 #endif
     }
 

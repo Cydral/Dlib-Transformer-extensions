@@ -4144,6 +4144,787 @@ namespace dlib
 
     // ------------------------------------------------------------------------------------
 
+        void geodesic_update(
+            tensor& x,
+            const tensor& g,
+            const tensor& params,
+            long depth
+        )
+        {
+            DLIB_CASSERT(params.size() == 2);
+            const float* p = params.host();
+            geodesic_update(x, g, p[0], p[1], depth);
+        }
+
+        void geodesic_update_gradient(
+            tensor& x_grad,
+            tensor& g_grad,
+            tensor& params_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& g,
+            const tensor& params,
+            long depth
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(x, g) && have_same_dimensions(x, gradient_input));
+            DLIB_CASSERT(have_same_dimensions(x, x_grad) && have_same_dimensions(x, g_grad));
+            DLIB_CASSERT(params.size() == 2 && params_grad.size() == 2 && depth > 0);
+            const float scale = params.host()[0];
+            const float bias = params.host()[1];
+            DLIB_CASSERT(!is_same_object(x_grad, g_grad) && !is_same_object(x_grad, params_grad)
+                && !is_same_object(g_grad, params_grad));
+            float* pg = params_grad.host();
+            pg[0] = 0;
+            pg[1] = 0;
+            if (x.size() == 0) return;
+            const long nc = x.nc();
+            const long rows = static_cast<long>(x.size()) / nc;
+            const double quarter = 0.78539816339744830962;
+            const float* xp = x.host();
+            const float* gp = g.host();
+            const float* gi = gradient_input.host();
+            float* dxp = x_grad.host();
+            float* dgp = g_grad.host();
+            double d_scale = 0, d_bias = 0;
+            for (long r = 0; r < rows; ++r)
+            {
+                const float* xr = xp + r * nc;
+                const float* gr = gp + r * nc;
+                const float* go = gi + r * nc;
+                float* dx = dxp + r * nc;
+                float* dg = dgp + r * nc;
+                // The forward pass again: the part of g along x, the tangent part t, and the angle.
+                double xx = 0, xg = 0;
+                for (long i = 0; i < nc; ++i)
+                {
+                    xx += static_cast<double>(xr[i]) * xr[i];
+                    xg += static_cast<double>(xr[i]) * gr[i];
+                }
+                const double den = std::max(xx, 1e-12);
+                const double along = xg / den;
+                double tt = 0, tx = 0, ox = 0, ot = 0;
+                for (long i = 0; i < nc; ++i)
+                {
+                    const double t = gr[i] - along * xr[i];
+                    tt += t * t;
+                    tx += t * xr[i];
+                    ox += static_cast<double>(go[i]) * xr[i];
+                    ot += static_cast<double>(go[i]) * t;
+                }
+                const double tlen = std::sqrt(tt);
+                const double norm = std::max(tlen, 1e-8);
+                const double xlen = std::sqrt(xx);
+                const double radius = std::max(xlen, 1e-6);
+                const double theta0 = std::min(norm / radius, quarter);
+                const double theta1 = (theta0 * scale + bias) / static_cast<double>(depth);
+                const double theta = std::min(theta1, quarter);
+                const double c = std::cos(theta), s = std::sin(theta);
+                // The output is x*c + t*radius*s/norm.
+                double d_theta = -s * ox + c * radius / norm * ot;
+                double d_radius = s / norm * ot;
+                double d_norm = -radius * s / (norm * norm) * ot;
+                const double k_t = radius * s / norm;
+                if (theta1 < quarter)
+                {
+                    d_scale += d_theta * theta0 / static_cast<double>(depth);
+                    d_bias += d_theta / static_cast<double>(depth);
+                    const double d_theta0 = d_theta * scale / static_cast<double>(depth);
+                    if (norm / radius < quarter)
+                    {
+                        d_norm += d_theta0 / radius;
+                        d_radius -= d_theta0 * norm / (radius * radius);
+                    }
+                }
+                const double k_len = tlen > 1e-8 ? d_norm / tlen : 0.0;
+                // dt = go*k_t + t*k_len; then t = g - along*x.
+                const double d_along = -(k_t * ox + k_len * tx);
+                const double d_xg = d_along / den;
+                const double d_xx = xx > 1e-12 ? -d_along * xg / (den * den) : 0.0;
+                const double k_x = xlen > 1e-6 ? d_radius / xlen : 0.0;
+                for (long i = 0; i < nc; ++i)
+                {
+                    const double t = gr[i] - along * xr[i];
+                    const double dt = go[i] * k_t + t * k_len;
+                    dx[i] += static_cast<float>(go[i] * c - along * dt + d_xg * gr[i] + 2 * d_xx * xr[i]
+                        + k_x * xr[i]);
+                    dg[i] += static_cast<float>(dt + d_xg * xr[i]);
+                }
+            }
+            pg[0] = static_cast<float>(d_scale);
+            pg[1] = static_cast<float>(d_bias);
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        void tensor_products(
+            tensor& out,
+            const tensor& a,
+            const tensor& b,
+            long heads,
+            long rank,
+            float scale
+        )
+        {
+            DLIB_CASSERT(heads > 0 && rank > 0 && a.size() % static_cast<size_t>(heads * rank) == 0);
+            const long n = static_cast<long>(a.size()) / (heads * rank);
+            DLIB_CASSERT(n > 0 && b.size() % static_cast<size_t>(n * rank) == 0);
+            const long w = static_cast<long>(b.size()) / (n * rank);
+            DLIB_CASSERT(out.size() == static_cast<size_t>(n * heads * w));
+            DLIB_CASSERT(!is_same_object(out, a) && !is_same_object(out, b));
+            const float* ap = a.host();
+            const float* bp = b.host();
+            float* op = out.host_write_only();
+            parallel_for(0, n, [&](long r)
+            {
+                const float* ar = ap + r * heads * rank;
+                const float* br = bp + r * rank * w;
+                float* orow = op + r * heads * w;
+                for (long h = 0; h < heads; ++h)
+                    for (long e = 0; e < w; ++e)
+                    {
+                        float sum = 0;
+                        for (long j = 0; j < rank; ++j) sum += ar[h * rank + j] * br[j * w + e];
+                        orow[h * w + e] = scale * sum;
+                    }
+            });
+        }
+
+        void tensor_products_gradient(
+            tensor& a_grad,
+            tensor& b_grad,
+            const tensor& gradient_input,
+            const tensor& a,
+            const tensor& b,
+            long heads,
+            long rank,
+            float scale
+        )
+        {
+            DLIB_CASSERT(heads > 0 && rank > 0 && a.size() % static_cast<size_t>(heads * rank) == 0);
+            const long n = static_cast<long>(a.size()) / (heads * rank);
+            DLIB_CASSERT(n > 0 && b.size() % static_cast<size_t>(n * rank) == 0);
+            const long w = static_cast<long>(b.size()) / (n * rank);
+            DLIB_CASSERT(gradient_input.size() == static_cast<size_t>(n * heads * w));
+            DLIB_CASSERT(have_same_dimensions(a_grad, a) && have_same_dimensions(b_grad, b));
+            DLIB_CASSERT(!is_same_object(a_grad, b_grad));
+            const float* ap = a.host();
+            const float* bp = b.host();
+            const float* gp = gradient_input.host();
+            float* dap = a_grad.host_write_only();
+            float* dbp = b_grad.host_write_only();
+            parallel_for(0, n, [&](long r)
+            {
+                const float* ar = ap + r * heads * rank;
+                const float* br = bp + r * rank * w;
+                const float* gr = gp + r * heads * w;
+                float* da = dap + r * heads * rank;
+                float* db = dbp + r * rank * w;
+                for (long h = 0; h < heads; ++h)
+                    for (long j = 0; j < rank; ++j)
+                    {
+                        float sum = 0;
+                        for (long e = 0; e < w; ++e) sum += gr[h * w + e] * br[j * w + e];
+                        da[h * rank + j] = scale * sum;
+                    }
+                for (long j = 0; j < rank; ++j)
+                    for (long e = 0; e < w; ++e)
+                    {
+                        float sum = 0;
+                        for (long h = 0; h < heads; ++h) sum += ar[h * rank + j] * gr[h * w + e];
+                        db[j * w + e] = scale * sum;
+                    }
+            });
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        namespace
+        {
+            // The first token of each sequence of a token shift, read from the values of starts.
+            std::vector<long> shift_starts(const tensor& starts, long T)
+            {
+                std::vector<long> first(starts.size());
+                const float* s = starts.host();
+                for (size_t b = 0; b < starts.size(); ++b)
+                {
+                    const long v = static_cast<long>(std::lround(s[b]));
+                    DLIB_CASSERT(v >= 0 && v <= T, "a start of a token shift lies outside its sequence");
+                    first[b] = v;
+                }
+                return first;
+            }
+        }
+
+        void token_shift(
+            tensor& out,
+            const tensor& raw,
+            const tensor& alpha,
+            const tensor& starts
+        )
+        {
+            const long B = raw.num_samples(), T = raw.nr(), C = raw.nc(), G = alpha.nc();
+            DLIB_CASSERT(raw.k() == 1 && alpha.num_samples() == B && alpha.k() == 1 && alpha.nr() == T);
+            DLIB_CASSERT(G > 0 && C % G == 0 && starts.size() == static_cast<size_t>(B));
+            DLIB_CASSERT(have_same_dimensions(out, raw) && !is_same_object(out, raw)
+                && !is_same_object(out, alpha) && !is_same_object(out, starts));
+            const long w = C / G;
+            const std::vector<long> first = shift_starts(starts, T);
+            const float* rp = raw.host();
+            const float* ap = alpha.host();
+            float* op = out.host_write_only();
+            for (long b = 0; b < B; ++b)
+                for (long t = 0; t < T; ++t)
+                {
+                    const float* now = rp + (b * T + t) * C;
+                    float* o = op + (b * T + t) * C;
+                    if (t <= first[static_cast<size_t>(b)])
+                    {
+                        std::memcpy(o, now, sizeof(float) * static_cast<size_t>(C));
+                        continue;
+                    }
+                    const float* before = now - C;
+                    const float* al = ap + (b * T + t) * G;
+                    for (long h = 0; h < G; ++h)
+                        for (long e = 0; e < w; ++e)
+                            o[h * w + e] = al[h] * before[h * w + e] + (1 - al[h]) * now[h * w + e];
+                }
+        }
+
+        void token_shift_gradient(
+            tensor& raw_grad,
+            tensor& alpha_grad,
+            const tensor& gradient_input,
+            const tensor& raw,
+            const tensor& alpha,
+            const tensor& starts
+        )
+        {
+            const long B = raw.num_samples(), T = raw.nr(), C = raw.nc(), G = alpha.nc();
+            DLIB_CASSERT(raw.k() == 1 && alpha.num_samples() == B && alpha.k() == 1 && alpha.nr() == T);
+            DLIB_CASSERT(G > 0 && C % G == 0 && starts.size() == static_cast<size_t>(B));
+            DLIB_CASSERT(gradient_input.size() == raw.size());
+            DLIB_CASSERT(have_same_dimensions(raw_grad, raw) && have_same_dimensions(alpha_grad, alpha));
+            DLIB_CASSERT(!is_same_object(raw_grad, alpha_grad));
+            const long w = C / G;
+            const std::vector<long> first = shift_starts(starts, T);
+            const float* rp = raw.host();
+            const float* ap = alpha.host();
+            const float* gp = gradient_input.host();
+            float* drp = raw_grad.host_write_only();
+            float* dap = alpha_grad.host_write_only();
+            for (long b = 0; b < B; ++b)
+            {
+                const long f = first[static_cast<size_t>(b)];
+                for (long t = 0; t < T; ++t)
+                {
+                    const float* go = gp + (b * T + t) * C;
+                    const float* al = ap + (b * T + t) * G;
+                    float* dr = drp + (b * T + t) * C;
+                    float* da = dap + (b * T + t) * G;
+                    for (long h = 0; h < G; ++h)
+                    {
+                        const float keep = t > f ? 1 - al[h] : 1.0f;
+                        for (long e = 0; e < w; ++e) dr[h * w + e] = keep * go[h * w + e];
+                    }
+                    // The token after this one leans on it.
+                    if (t + 1 < T && t + 1 > f)
+                    {
+                        const float* gn = go + C;
+                        const float* an = al + G;
+                        for (long h = 0; h < G; ++h)
+                            for (long e = 0; e < w; ++e) dr[h * w + e] += an[h] * gn[h * w + e];
+                    }
+                    for (long h = 0; h < G; ++h)
+                    {
+                        float sum = 0;
+                        if (t > f)
+                        {
+                            const float* now = rp + (b * T + t) * C;
+                            const float* before = now - C;
+                            for (long e = 0; e < w; ++e) sum += go[h * w + e] * (before[h * w + e] - now[h * w + e]);
+                        }
+                        da[h] = sum;
+                    }
+                }
+            }
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        void scale_head_rows(
+            tensor& dest,
+            const tensor& src,
+            const tensor& head_scale,
+            const tensor& row_scale
+        )
+        {
+            const long B = src.num_samples(), H = src.k(), T = src.nr(), w = src.nc();
+            DLIB_CASSERT(have_same_dimensions(dest, src));
+            DLIB_CASSERT(head_scale.size() == static_cast<size_t>(H) && row_scale.size() == static_cast<size_t>(B * T));
+            const float* sp = src.host();
+            const float* hs = head_scale.host();
+            const float* rs = row_scale.host();
+            float* dp = is_same_object(dest, src) ? dest.host() : dest.host_write_only();
+            for (long b = 0; b < B; ++b)
+                for (long h = 0; h < H; ++h)
+                    for (long t = 0; t < T; ++t)
+                    {
+                        const float f = hs[h] * rs[b * T + t];
+                        const long at = ((b * H + h) * T + t) * w;
+                        for (long e = 0; e < w; ++e) dp[at + e] = sp[at + e] * f;
+                    }
+        }
+
+        void scale_head_rows_gradient(
+            tensor& src_grad,
+            tensor& head_scale_grad,
+            const tensor& gradient_input,
+            const tensor& src,
+            const tensor& head_scale,
+            const tensor& row_scale
+        )
+        {
+            const long B = src.num_samples(), H = src.k(), T = src.nr(), w = src.nc();
+            DLIB_CASSERT(head_scale.size() == static_cast<size_t>(H) && row_scale.size() == static_cast<size_t>(B * T));
+            DLIB_CASSERT(gradient_input.size() == src.size());
+            DLIB_CASSERT(have_same_dimensions(src_grad, src) && have_same_dimensions(head_scale_grad, head_scale));
+            DLIB_CASSERT(!is_same_object(src_grad, head_scale_grad));
+            const float* sp = src.host();
+            const float* hs = head_scale.host();
+            const float* rs = row_scale.host();
+            const float* gp = gradient_input.host();
+            float* dp = src_grad.host_write_only();
+            float* dh = head_scale_grad.host_write_only();
+            for (long h = 0; h < H; ++h)
+            {
+                double sum = 0;
+                for (long b = 0; b < B; ++b)
+                    for (long t = 0; t < T; ++t)
+                    {
+                        const long at = ((b * H + h) * T + t) * w;
+                        const float r = rs[b * T + t];
+                        double row = 0;
+                        for (long e = 0; e < w; ++e)
+                        {
+                            dp[at + e] = gp[at + e] * hs[h] * r;
+                            row += static_cast<double>(gp[at + e]) * sp[at + e];
+                        }
+                        sum += row * r;
+                    }
+                dh[h] = static_cast<float>(sum);
+            }
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        void differential_heads(
+            tensor& dest,
+            const tensor& heads,
+            const tensor& lambda,
+            long group
+        )
+        {
+            const long B = heads.num_samples(), T = heads.nr(), w = heads.nc();
+            DLIB_CASSERT(group >= 2 && heads.k() % group == 0);
+            const long G = heads.k() / group, S = group - 1;
+            DLIB_CASSERT(lambda.num_samples() == B && lambda.k() == 1 && lambda.nr() == T && lambda.nc() == G);
+            DLIB_CASSERT(dest.num_samples() == B && dest.k() == G * S && dest.nr() == T && dest.nc() == w);
+            DLIB_CASSERT(!is_same_object(dest, heads) && !is_same_object(dest, lambda));
+            const float* hp = heads.host();
+            const float* lp = lambda.host();
+            float* dp = dest.host_write_only();
+            for (long b = 0; b < B; ++b)
+                for (long g = 0; g < G; ++g)
+                    for (long t = 0; t < T; ++t)
+                    {
+                        const float l = lp[(b * T + t) * G + g];
+                        const float* noise = hp + ((b * G * group + g * group + S) * T + t) * w;
+                        for (long i = 0; i < S; ++i)
+                        {
+                            const float* sig = hp + ((b * G * group + g * group + i) * T + t) * w;
+                            float* o = dp + ((b * G * S + g * S + i) * T + t) * w;
+                            for (long e = 0; e < w; ++e) o[e] = sig[e] - l * noise[e];
+                        }
+                    }
+        }
+
+        void differential_heads_gradient(
+            tensor& heads_grad,
+            tensor& lambda_grad,
+            const tensor& gradient_input,
+            const tensor& heads,
+            const tensor& lambda,
+            long group
+        )
+        {
+            const long B = heads.num_samples(), T = heads.nr(), w = heads.nc();
+            DLIB_CASSERT(group >= 2 && heads.k() % group == 0);
+            const long G = heads.k() / group, S = group - 1;
+            DLIB_CASSERT(lambda.num_samples() == B && lambda.k() == 1 && lambda.nr() == T && lambda.nc() == G);
+            DLIB_CASSERT(gradient_input.size() == static_cast<size_t>(B * G * S * T * w));
+            DLIB_CASSERT(have_same_dimensions(heads_grad, heads) && have_same_dimensions(lambda_grad, lambda));
+            DLIB_CASSERT(!is_same_object(heads_grad, lambda_grad));
+            const float* hp = heads.host();
+            const float* lp = lambda.host();
+            const float* gp = gradient_input.host();
+            float* dh = heads_grad.host_write_only();
+            float* dl = lambda_grad.host_write_only();
+            for (long b = 0; b < B; ++b)
+                for (long g = 0; g < G; ++g)
+                    for (long t = 0; t < T; ++t)
+                    {
+                        const float l = lp[(b * T + t) * G + g];
+                        const float* noise = hp + ((b * G * group + g * group + S) * T + t) * w;
+                        float* dnoise = dh + ((b * G * group + g * group + S) * T + t) * w;
+                        for (long e = 0; e < w; ++e) dnoise[e] = 0;
+                        float sum = 0;
+                        for (long i = 0; i < S; ++i)
+                        {
+                            const float* go = gp + ((b * G * S + g * S + i) * T + t) * w;
+                            float* dsig = dh + ((b * G * group + g * group + i) * T + t) * w;
+                            for (long e = 0; e < w; ++e)
+                            {
+                                dsig[e] = go[e];
+                                dnoise[e] -= l * go[e];
+                                sum += go[e] * noise[e];
+                            }
+                        }
+                        dl[(b * T + t) * G + g] = -sum;
+                    }
+        }
+
+    // ------------------------------------------------------------------------------------
+
+        namespace
+        {
+            /* The geometry of a call of the Mamba-3 functions: B sequences of T tokens, H heads of P
+               channels, states of N values, R inputs and outputs per state, S rotated pairs, Z values in
+               the state of a sequence. */
+            struct mamba3_sizes
+            {
+                long B, T, H, P, N, R, S, Z;
+            };
+
+            /* B is the number of sequences when given, otherwise the number of states state_values
+               holds. */
+            mamba3_sizes mamba3_geometry(
+                const tensor& in, const tensor& dyn, const tensor& norms, const tensor& bias, const tensor& misc,
+                const tensor& mxz, const tensor& mo, long state_values, long sequences)
+            {
+                mamba3_sizes z;
+                z.N = static_cast<long>(norms.size()) / 2;
+                z.H = static_cast<long>(misc.size()) / 2;
+                DLIB_CASSERT(z.N >= 2 && z.N % 2 == 0 && z.H > 0);
+                z.R = static_cast<long>(bias.size()) / (2 * z.N * z.H);
+                DLIB_CASSERT(z.R > 0);
+                z.P = static_cast<long>(mo.size()) / (z.H * z.R);
+                DLIB_CASSERT(z.P > 0);
+                DLIB_CASSERT(static_cast<long>(bias.size()) == 2 * z.H * z.R * z.N);
+                DLIB_CASSERT(static_cast<long>(mo.size()) == z.H * z.R * z.P);
+                DLIB_CASSERT(static_cast<long>(mxz.size()) == 2 * z.H * z.R * z.P);
+                const long head_inputs = 2 * z.P + 3;
+                const long tokens = static_cast<long>(in.size()) / (z.H * head_inputs);
+                DLIB_CASSERT(tokens > 0 && static_cast<long>(in.size()) == tokens * z.H * head_inputs);
+                DLIB_CASSERT(static_cast<long>(dyn.size()) % tokens == 0);
+                z.S = static_cast<long>(dyn.size()) / tokens - 2 * z.R * z.N;
+                DLIB_CASSERT(z.S >= 0 && z.S <= z.N / 2);
+                z.Z = z.H * z.S + z.H * z.P * z.N + z.H * z.R * z.N + z.H * z.P;
+                z.B = sequences > 0 ? sequences : state_values / z.Z;
+                DLIB_CASSERT(z.B > 0 && (sequences > 0 || state_values == z.B * z.Z),
+                    "the state holds the states of whole sequences");
+                DLIB_CASSERT(tokens % z.B == 0);
+                z.T = tokens / z.B;
+                return z;
+            }
+
+            inline double mamba3_softplus(double x) { return x > 20.0 ? x : std::log1p(std::exp(x)); }
+            inline double mamba3_sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+            /* What the backward pass reads of a token of a head: step, decay, trapezoid weight, alpha,
+               beta, gamma, then its angles and its rotated input and output rows. */
+            inline long mamba3_kept(const mamba3_sizes& z) { return 6 + z.S + 2 * z.R * z.N; }
+
+            /* The rows of dyn of tokens [first, first + count) divided by their root mean square, the
+               scale of each row, and the turn of each angle for a step of one: the heads share them. */
+            void mamba3_rows(
+                const mamba3_sizes& z, const float* dy, float eps, long first, long count,
+                float* unit, float* scales, double* turn)
+            {
+                const double pi = 3.14159265358979323846;
+                const long row_values = 2 * z.R * z.N;
+                for (long i = 0; i < count; ++i)
+                {
+                    const float* token = dy + (first + i) * (row_values + z.S);
+                    for (long j = 0; j < 2 * z.R; ++j)
+                    {
+                        const float* row = token + j * z.N;
+                        float ss = 0;
+                        for (long n = 0; n < z.N; ++n) ss += row[n] * row[n];
+                        const float scale = 1.0f / std::sqrt(ss / z.N + eps);
+                        float* to = unit + i * row_values + j * z.N;
+                        for (long n = 0; n < z.N; ++n) to[n] = row[n] * scale;
+                        if (scales) scales[i * 2 * z.R + j] = scale;
+                    }
+                    for (long a = 0; a < z.S; ++a)
+                        turn[i * z.S + a] = std::tanh(static_cast<double>(token[row_values + a])) * pi;
+                }
+            }
+
+            // The constants of one head, and the buffers of a thread that runs its tokens.
+            struct mamba3_head
+            {
+                const float* gam;
+                const float* bias_k;
+                const float* bias_q;
+                const float* mx;
+                const float* mz;
+                const float* mout;
+                float step_bias;
+                float skip;
+                std::vector<float> k, q, cs, sn, now, before, y;
+            };
+
+            void mamba3_head_setup(
+                mamba3_head& c, const mamba3_sizes& z, long h, const float* gam, const float* bs, const float* ms,
+                const float* mxzp, const float* mop)
+            {
+                c.gam = gam;
+                c.bias_k = bs + h * 2 * z.R * z.N;
+                c.bias_q = c.bias_k + z.R * z.N;
+                c.mx = mxzp + h * 2 * z.R * z.P;
+                c.mz = c.mx + z.R * z.P;
+                c.mout = mop + h * z.R * z.P;
+                c.step_bias = ms[h];
+                c.skip = ms[z.H + h];
+                c.k.resize(static_cast<size_t>(z.R * z.N));
+                c.q.resize(static_cast<size_t>(z.R * z.N));
+                c.cs.resize(static_cast<size_t>(z.S));
+                c.sn.resize(static_cast<size_t>(z.S));
+                c.now.resize(static_cast<size_t>(z.P * z.R));
+                c.before.resize(static_cast<size_t>(z.P * z.R));
+                c.y.resize(static_cast<size_t>(z.P * z.R));
+            }
+
+            /* Tokens [t0, t1) of a sequence through head h, from the state of the head (angle, s,
+               k_before, x_before), which they update.  in_seq holds the inputs of the sequence; unit and
+               turn the shared rows of these tokens, token t at index t - t0.  out_seq receives the
+               outputs when not null; kept the values mamba3_kept() names, and states the states of the
+               channels after each token, token t at index t - t0 + 1, when not null. */
+            void mamba3_head_tokens(
+                const mamba3_sizes& z, long h, mamba3_head& c, long t0, long t1, const float* in_seq,
+                const float* unit, const double* turn, float* angle, float* s, float* k_before, float* x_before,
+                float* out_seq, float* kept, float* states, cpu::mamba3_channels_kernel channels)
+            {
+                const double pi = 3.14159265358979323846;
+                const long N = z.N, R = z.R, P = z.P, S = z.S, half = z.N / 2;
+                const long row_values = 2 * R * N, KEPT = mamba3_kept(z);
+                const bool fast = channels != nullptr && R <= 8;
+                for (long t = t0; t < t1; ++t)
+                {
+                    const long i = t - t0;
+                    const float* head = in_seq + (t * z.H + h) * (2 * P + 3);
+                    const float* gate = head;
+                    const float* x = head + P;
+                    const double step = mamba3_softplus(static_cast<double>(head[2 * P]) + c.step_bias);
+                    const double decay = std::min(-mamba3_softplus(static_cast<double>(head[2 * P + 1])), -1e-4);
+                    const double w = mamba3_sigmoid(static_cast<double>(head[2 * P + 2]));
+                    const double kept_part = std::exp(decay * step);
+                    const float alpha = static_cast<float>(kept_part);
+                    const float beta = static_cast<float>((1.0 - w) * step * kept_part);
+                    const float gamma = static_cast<float>(w * step);
+
+                    // The angles of the head, kept within one turn; the rotations read them as the state holds them.
+                    for (long a = 0; a < S; ++a)
+                    {
+                        double sum = angle[a] + turn[i * S + a] * step;
+                        sum -= 2 * pi * std::floor((sum + pi) / (2 * pi));
+                        angle[a] = static_cast<float>(sum);
+                        c.cs[static_cast<size_t>(a)] = std::cos(angle[a]);
+                        c.sn[static_cast<size_t>(a)] = std::sin(angle[a]);
+                    }
+                    // The input and output rows of the states of the head: weights, biases, then the rotation.
+                    const float* rows = unit + i * row_values;
+                    float* k = c.k.data();
+                    float* q = c.q.data();
+                    for (long r = 0; r < R; ++r)
+                    {
+                        float* kr = k + r * N;
+                        float* qr = q + r * N;
+                        for (long n = 0; n < N; ++n)
+                        {
+                            kr[n] = rows[r * N + n] * c.gam[n] + c.bias_k[r * N + n];
+                            qr[n] = rows[(R + r) * N + n] * c.gam[N + n] + c.bias_q[r * N + n];
+                        }
+                        for (long a = 0; a < S; ++a)
+                        {
+                            const float cs = c.cs[static_cast<size_t>(a)], sn = c.sn[static_cast<size_t>(a)];
+                            const float ka = kr[a], kb = kr[a + half];
+                            kr[a] = ka * cs - kb * sn;
+                            kr[a + half] = ka * sn + kb * cs;
+                            const float qa = qr[a], qb = qr[a + half];
+                            qr[a] = qa * cs - qb * sn;
+                            qr[a + half] = qa * sn + qb * cs;
+                        }
+                    }
+                    // The states of the channels take their inputs by the trapezoid rule and give their outputs.
+                    for (long p = 0; p < P; ++p)
+                    {
+                        for (long r = 0; r < R; ++r)
+                        {
+                            c.now[static_cast<size_t>(p * R + r)] = gamma * x[p] * c.mx[r * P + p];
+                            c.before[static_cast<size_t>(p * R + r)] = beta * x_before[p] * c.mx[r * P + p];
+                        }
+                    }
+                    if (fast)
+                    {
+                        channels(static_cast<size_t>(P), static_cast<size_t>(N), static_cast<size_t>(R), s, k, k_before,
+                            q, c.now.data(), c.before.data(), alpha, c.y.data());
+                    }
+                    else
+                    {
+                        for (long p = 0; p < P; ++p)
+                        {
+                            const float* now = c.now.data() + p * R;
+                            const float* before = c.before.data() + p * R;
+                            float* y = c.y.data() + p * R;
+                            for (long r = 0; r < R; ++r) y[r] = 0;
+                            float* sp = s + p * N;
+                            for (long n = 0; n < N; ++n)
+                            {
+                                float v = alpha * sp[n];
+                                for (long r = 0; r < R; ++r) v += before[r] * k_before[r * N + n] + now[r] * k[r * N + n];
+                                sp[n] = v;
+                                for (long r = 0; r < R; ++r) y[r] += v * q[r * N + n];
+                            }
+                        }
+                    }
+                    if (out_seq)
+                    {
+                        float* o = out_seq + (t * z.H + h) * P;
+                        for (long p = 0; p < P; ++p)
+                        {
+                            float sum = 0;
+                            for (long r = 0; r < R; ++r)
+                            {
+                                const float g = gate[p] * c.mz[r * P + p];
+                                const float v = c.y[static_cast<size_t>(p * R + r)] + c.skip * x[p] * c.mx[r * P + p];
+                                sum += g / (1.0f + std::exp(-g)) * v * c.mout[r * P + p];
+                            }
+                            o[p] = sum;
+                        }
+                    }
+                    if (kept)
+                    {
+                        float* kt = kept + i * KEPT;
+                        kt[0] = static_cast<float>(step);
+                        kt[1] = static_cast<float>(decay);
+                        kt[2] = static_cast<float>(w);
+                        kt[3] = alpha;
+                        kt[4] = beta;
+                        kt[5] = gamma;
+                        std::memcpy(kt + 6, angle, sizeof(float) * static_cast<size_t>(S));
+                        std::memcpy(kt + 6 + S, k, sizeof(float) * static_cast<size_t>(R * N));
+                        std::memcpy(kt + 6 + S + R * N, q, sizeof(float) * static_cast<size_t>(R * N));
+                    }
+                    if (states)
+                        std::memcpy(states + (i + 1) * P * N, s, sizeof(float) * static_cast<size_t>(P * N));
+                    // What the next token reads of this one.
+                    std::memcpy(k_before, k, sizeof(float) * static_cast<size_t>(R * N));
+                    std::memcpy(x_before, x, sizeof(float) * static_cast<size_t>(P));
+                }
+            }
+
+            // The parts of head h in a state of a sequence.
+            struct mamba3_head_state
+            {
+                float* angle;
+                float* s;
+                float* k_before;
+                float* x_before;
+            };
+
+            inline mamba3_head_state mamba3_state_of(const mamba3_sizes& z, float* st, long h)
+            {
+                mamba3_head_state v;
+                v.angle = st + h * z.S;
+                v.s = st + z.H * z.S + h * z.P * z.N;
+                v.k_before = st + z.H * z.S + z.H * z.P * z.N + h * z.R * z.N;
+                v.x_before = st + z.H * z.S + z.H * z.P * z.N + z.H * z.R * z.N + h * z.P;
+                return v;
+            }
+
+            inline void mamba3_copy_head(const mamba3_sizes& z, const float* from, float* to, long h)
+            {
+                const mamba3_head_state a = mamba3_state_of(z, const_cast<float*>(from), h);
+                const mamba3_head_state b = mamba3_state_of(z, to, h);
+                std::memcpy(b.angle, a.angle, sizeof(float) * static_cast<size_t>(z.S));
+                std::memcpy(b.s, a.s, sizeof(float) * static_cast<size_t>(z.P * z.N));
+                std::memcpy(b.k_before, a.k_before, sizeof(float) * static_cast<size_t>(z.R * z.N));
+                std::memcpy(b.x_before, a.x_before, sizeof(float) * static_cast<size_t>(z.P));
+            }
+        }
+
+        void mamba3_step(
+            tensor& out,
+            tensor& state,
+            resizable_tensor& checkpoints,
+            long chunk,
+            const tensor& in,
+            const tensor& dyn,
+            const tensor& norms,
+            const tensor& bias,
+            const tensor& misc,
+            const tensor& mxz,
+            const tensor& mo,
+            float eps,
+            mamba3_channels_kernel channels
+        )
+        {
+            DLIB_CASSERT(chunk >= 0);
+            const mamba3_sizes z = mamba3_geometry(in, dyn, norms, bias, misc, mxz, mo,
+                static_cast<long>(state.size()), 0);
+            DLIB_CASSERT(static_cast<long>(out.size()) == z.B * z.T * z.H * z.P);
+            const long C = chunk > 0 ? (z.T + chunk - 1) / chunk : 0;
+            if (chunk > 0) checkpoints.set_size(z.B, C, 1, z.Z);
+
+            const long row_values = 2 * z.R * z.N, tokens = z.B * z.T;
+            std::vector<float> unit(static_cast<size_t>(tokens * row_values));
+            std::vector<double> turn(static_cast<size_t>(tokens * z.S));
+            mamba3_rows(z, dyn.host(), eps, 0, tokens, unit.data(), nullptr, turn.data());
+
+            const float* inp = in.host();
+            const float* gam = norms.host();
+            const float* bs = bias.host();
+            const float* ms = misc.host();
+            const float* mxzp = mxz.host();
+            const float* mop = mo.host();
+            float* st = state.host();
+            float* op = out.host_write_only();
+            float* cp = chunk > 0 ? checkpoints.host_write_only() : nullptr;
+
+            // The heads of the sequences are independent of one another; each takes its tokens in their order.
+            parallel_for(0, z.B * z.H, [&](long job)
+            {
+                const long b = job / z.H, h = job % z.H;
+                mamba3_head c;
+                mamba3_head_setup(c, z, h, gam, bs, ms, mxzp, mop);
+                float* sb = st + b * z.Z;
+                const mamba3_head_state v = mamba3_state_of(z, sb, h);
+                const float* in_seq = inp + b * z.T * z.H * (2 * z.P + 3);
+                float* out_seq = op + b * z.T * z.H * z.P;
+                const long run = chunk > 0 ? chunk : z.T;
+                for (long t0 = 0; t0 < z.T; t0 += run)
+                {
+                    const long t1 = std::min(z.T, t0 + run);
+                    if (cp) mamba3_copy_head(z, sb, cp + (b * C + t0 / chunk) * z.Z, h);
+                    mamba3_head_tokens(z, h, c, t0, t1, in_seq, unit.data() + (b * z.T + t0) * row_values,
+                        turn.data() + (b * z.T + t0) * z.S, v.angle, v.s, v.k_before, v.x_before, out_seq,
+                        nullptr, nullptr, channels);
+                }
+            });
+        }
+
         void mamba3_step(
             tensor& out,
             tensor& state,
@@ -4154,155 +4935,310 @@ namespace dlib
             const tensor& misc,
             const tensor& mxz,
             const tensor& mo,
-            float eps
+            float eps,
+            mamba3_channels_kernel channels
         )
         {
-            const long N = static_cast<long>(norms.size()) / 2;
-            const long H = static_cast<long>(misc.size()) / 2;
-            DLIB_CASSERT(N >= 2 && N % 2 == 0 && H > 0);
-            const long R = static_cast<long>(bias.size()) / (2 * N * H);
-            DLIB_CASSERT(R > 0);
-            const long P = static_cast<long>(mo.size()) / (H * R);
-            DLIB_CASSERT(P > 0);
-            const long T = static_cast<long>(in.size()) / (H * (2 * P + 3));
-            DLIB_CASSERT(T > 0 && static_cast<long>(dyn.size()) % T == 0);
-            const long S = static_cast<long>(dyn.size()) / T - 2 * R * N;
-            DLIB_CASSERT(S >= 0 && S <= N / 2);
-            DLIB_CASSERT(static_cast<long>(bias.size()) == 2 * H * R * N && static_cast<long>(mo.size()) == H * R * P);
-            DLIB_CASSERT(static_cast<long>(mxz.size()) == 2 * H * R * P);
-            DLIB_CASSERT(static_cast<long>(in.size()) == T * H * (2 * P + 3));
-            DLIB_CASSERT(static_cast<long>(out.size()) == T * H * P);
-            DLIB_CASSERT(static_cast<long>(state.size()) == H * S + H * P * N + H * R * N + H * P);
+            resizable_tensor unused;
+            mamba3_step(out, state, unused, 0, in, dyn, norms, bias, misc, mxz, mo, eps, channels);
+        }
+
+        void mamba3_step_gradient(
+            tensor& in_grad,
+            tensor& dyn_grad,
+            tensor& norms_grad,
+            tensor& bias_grad,
+            tensor& misc_grad,
+            tensor& mxz_grad,
+            tensor& mo_grad,
+            const tensor& gradient_input,
+            const tensor& checkpoints,
+            long chunk,
+            const tensor& in,
+            const tensor& dyn,
+            const tensor& norms,
+            const tensor& bias,
+            const tensor& misc,
+            const tensor& mxz,
+            const tensor& mo,
+            float eps,
+            mamba3_channels_kernel channels
+        )
+        {
+            DLIB_CASSERT(chunk > 0);
+            const mamba3_sizes z = mamba3_geometry(in, dyn, norms, bias, misc, mxz, mo, 0,
+                checkpoints.num_samples());
+            const long B = z.B, T = z.T, H = z.H, P = z.P, N = z.N, R = z.R, S = z.S;
+            const long C = (T + chunk - 1) / chunk;
+            DLIB_CASSERT(checkpoints.k() == C && checkpoints.nr() == 1 && checkpoints.nc() == z.Z);
+            DLIB_CASSERT(static_cast<long>(gradient_input.size()) == B * T * H * P);
+            DLIB_CASSERT(in_grad.size() == in.size() && dyn_grad.size() == dyn.size());
+            DLIB_CASSERT(norms_grad.size() == norms.size() && bias_grad.size() == bias.size());
+            DLIB_CASSERT(misc_grad.size() == misc.size() && mxz_grad.size() == mxz.size() && mo_grad.size() == mo.size());
 
             const double pi = 3.14159265358979323846;
+            const long row_values = 2 * R * N, KEPT = mamba3_kept(z), head_inputs = 2 * P + 3;
             const float* inp = in.host();
             const float* dy = dyn.host();
+            const float* gi = gradient_input.host();
+            const float* cps = checkpoints.host();
             const float* gam = norms.host();
             const float* bs = bias.host();
             const float* ms = misc.host();
             const float* mxzp = mxz.host();
             const float* mop = mo.host();
-            float* st = state.host();
-            float* op = out.host_write_only();
-            auto softplus = [](double x) { return x > 20.0 ? x : std::log1p(std::exp(x)); };
+            float* gin_all = in_grad.host_write_only();
+            float* gdyn_all = dyn_grad.host_write_only();
+            // The gradients of the constants, one set per sequence, summed at the end.
+            const long constants = 2 * N + 2 * H * R * N + 2 * H + 3 * H * R * P;
+            std::vector<float> partial(static_cast<size_t>(B * constants), 0.0f);
 
-            /* The inputs and the outputs of the states of each token, normalized, and the turn
-               of each of its angles for a step of one: the heads share them. */
-            const long row_values = 2 * R * N;
-            std::vector<float> normed(static_cast<size_t>(T * row_values));
-            std::vector<double> turn(static_cast<size_t>(T * S));
-            for (long t = 0; t < T; ++t)
+            parallel_for(0, B, [&](long b)
             {
-                const float* token = dy + t * (row_values + S);
-                for (long j = 0; j < 2 * R; ++j)
+                float* pg = partial.data() + b * constants;
+                float* g_norms = pg;
+                float* g_bias = g_norms + 2 * N;
+                float* g_misc = g_bias + 2 * H * R * N;
+                float* g_mxz = g_misc + 2 * H;
+                float* g_mo = g_mxz + 2 * H * R * P;
+                const float* in_seq = inp + b * T * H * head_inputs;
+                float* gin_seq = gin_all + b * T * H * head_inputs;
+                std::fill(gin_seq, gin_seq + T * H * head_inputs, 0.0f);
+
+                std::vector<float> unit(static_cast<size_t>(T * row_values)), scales(static_cast<size_t>(T * 2 * R));
+                std::vector<double> turn(static_cast<size_t>(T * S));
+                mamba3_rows(z, dy, eps, b * T, T, unit.data(), scales.data(), turn.data());
+                // The gradient of the rows of unit (summed over the heads) and of the turns of each token.
+                std::vector<float> d_rows(static_cast<size_t>(T * row_values), 0.0f), d_turn(static_cast<size_t>(T * S), 0.0f);
+
+                std::vector<float> start(static_cast<size_t>(z.Z));
+                std::vector<float> kept(static_cast<size_t>(chunk * KEPT));
+                std::vector<float> states(static_cast<size_t>((chunk + 1) * P * N));
+                std::vector<float> kb0(static_cast<size_t>(R * N)), xb0(static_cast<size_t>(P));
+                std::vector<float> ds(static_cast<size_t>(P * N)), dk(static_cast<size_t>(R * N)), dq(static_cast<size_t>(R * N));
+                std::vector<float> dk_carry(static_cast<size_t>(R * N)), dx_carry(static_cast<size_t>(P));
+                std::vector<float> dangle(static_cast<size_t>(S));
+                mamba3_head c;
+                for (long h = 0; h < H; ++h)
                 {
-                    const float* row = token + j * N;
-                    const float* g = gam + (j < R ? 0 : N);
-                    float ss = 0;
-                    for (long n = 0; n < N; ++n) ss += row[n] * row[n];
-                    const float scale = 1.0f / std::sqrt(ss / N + eps);
-                    float* to = normed.data() + t * row_values + j * N;
-                    for (long n = 0; n < N; ++n) to[n] = row[n] * scale * g[n];
-                }
-                for (long i = 0; i < S; ++i)
-                    turn[static_cast<size_t>(t * S + i)] = std::tanh(static_cast<double>(token[row_values + i])) * pi;
-            }
+                    mamba3_head_setup(c, z, h, gam, bs, ms, mxzp, mop);
+                    const float* mx = c.mx;
+                    const float* mz = c.mz;
+                    const float* mout = c.mout;
+                    const float skip = c.skip;
+                    float* g_mx = g_mxz + h * 2 * R * P;
+                    float* g_mz = g_mx + R * P;
+                    float* g_mout = g_mo + h * R * P;
+                    float* g_bias_k = g_bias + h * 2 * R * N;
+                    float* g_bias_q = g_bias_k + R * N;
+                    std::fill(ds.begin(), ds.end(), 0.0f);
+                    std::fill(dk_carry.begin(), dk_carry.end(), 0.0f);
+                    std::fill(dx_carry.begin(), dx_carry.end(), 0.0f);
+                    std::fill(dangle.begin(), dangle.end(), 0.0f);
+                    auto inputs_of = [&](long t) { return in_seq + (t * H + h) * head_inputs; };
+                    for (long cc = C - 1; cc >= 0; --cc)
+                    {
+                        const long t0 = cc * chunk, t1 = std::min(T, t0 + chunk);
+                        // The tokens of the run again, from its checkpoint: states[i] holds s after token t0 + i - 1.
+                        std::memcpy(start.data(), cps + (b * C + cc) * z.Z, sizeof(float) * static_cast<size_t>(z.Z));
+                        const mamba3_head_state v = mamba3_state_of(z, start.data(), h);
+                        std::memcpy(states.data(), v.s, sizeof(float) * static_cast<size_t>(P * N));
+                        std::memcpy(kb0.data(), v.k_before, sizeof(float) * static_cast<size_t>(R * N));
+                        std::memcpy(xb0.data(), v.x_before, sizeof(float) * static_cast<size_t>(P));
+                        mamba3_head_tokens(z, h, c, t0, t1, in_seq, unit.data() + t0 * row_values, turn.data() + t0 * S,
+                            v.angle, v.s, v.k_before, v.x_before, nullptr, kept.data(), states.data(), channels);
 
-            // The heads are independent of one another; each takes the tokens in their order.
-            parallel_for(0, H, [&](long h)
-            {
-                float* angle = st + h * S;
-                float* channels = st + H * S + h * P * N;
-                float* k_before = st + H * S + H * P * N + h * R * N;
-                float* x_before = st + H * S + H * P * N + H * R * N + h * P;
-                const float* bias_k = bs + h * 2 * R * N;
-                const float* bias_q = bias_k + R * N;
-                const float* mx = mxzp + h * 2 * R * P;
-                const float* mz = mx + R * P;
-                const float* mout = mop + h * R * P;
-                const float skip = ms[H + h];
-                std::vector<float> k(static_cast<size_t>(R * N)), q(static_cast<size_t>(R * N));
-                std::vector<float> cs(static_cast<size_t>(S)), sn(static_cast<size_t>(S));
-                std::vector<float> now(static_cast<size_t>(R)), before(static_cast<size_t>(R));
-                std::vector<float> y(static_cast<size_t>(R));
+                        for (long t = t1 - 1; t >= t0; --t)
+                        {
+                            const float* kt = kept.data() + (t - t0) * KEPT;
+                            const float* head = inputs_of(t);
+                            const float* zg = head;
+                            const float* x = head + P;
+                            const float* xb = t > t0 ? inputs_of(t - 1) + P : xb0.data();
+                            const float* k = kt + 6 + S;
+                            const float* q = k + R * N;
+                            const float* kb = t > t0 ? kept.data() + (t - t0 - 1) * KEPT + 6 + S : kb0.data();
+                            const float alpha = kt[3], beta = kt[4], gamma = kt[5];
+                            const float* s_now = states.data() + (t - t0 + 1) * P * N;
+                            const float* s_before = states.data() + (t - t0) * P * N;
+                            float* gin = gin_seq + (t * H + h) * head_inputs;
+                            const float* gout = gi + ((b * T + t) * H + h) * P;
+                            // What token t + 1 sent back to the input rows and the inputs of this one.
+                            std::copy(dk_carry.begin(), dk_carry.end(), dk.begin());
+                            std::fill(dq.begin(), dq.end(), 0.0f);
+                            for (long p = 0; p < P; ++p) gin[P + p] += dx_carry[static_cast<size_t>(p)];
+                            std::fill(dk_carry.begin(), dk_carry.end(), 0.0f);
+                            std::fill(dx_carry.begin(), dx_carry.end(), 0.0f);
+                            double d_alpha = 0, d_beta = 0, d_gamma = 0;
+                            for (long p = 0; p < P; ++p)
+                            {
+                                const float* sp = s_now + p * N;
+                                float* dsp = ds.data() + p * N;
+                                // The output of the channel.
+                                for (long r = 0; r < R; ++r)
+                                {
+                                    const float* qr = q + r * N;
+                                    float yr = 0;
+                                    for (long n = 0; n < N; ++n) yr += sp[n] * qr[n];
+                                    const float m_x = mx[r * P + p];
+                                    const float g = zg[p] * mz[r * P + p];
+                                    const float sg = 1.0f / (1.0f + std::exp(-g));
+                                    const float silu = g * sg;
+                                    const float o = yr + skip * x[p] * m_x;
+                                    const float go = gout[p];
+                                    const float d_o = go * silu * mout[r * P + p];
+                                    g_mout[r * P + p] += go * silu * o;
+                                    const float d_gate = go * o * mout[r * P + p] * sg * (1.0f + g * (1.0f - sg));
+                                    gin[p] += d_gate * mz[r * P + p];
+                                    g_mz[r * P + p] += d_gate * zg[p];
+                                    g_misc[H + h] += d_o * x[p] * m_x;
+                                    gin[P + p] += d_o * skip * m_x;
+                                    g_mx[r * P + p] += d_o * skip * x[p];
+                                    float* dqr = dq.data() + r * N;
+                                    for (long n = 0; n < N; ++n)
+                                    {
+                                        dsp[n] += d_o * qr[n];
+                                        dqr[n] += d_o * sp[n];
+                                    }
+                                }
+                                // The state update of the channel.
+                                const float* sb = s_before + p * N;
+                                double dot_before_state = 0;
+                                for (long n = 0; n < N; ++n) dot_before_state += dsp[n] * sb[n];
+                                d_alpha += dot_before_state;
+                                for (long r = 0; r < R; ++r)
+                                {
+                                    const float* kr = k + r * N;
+                                    const float* kbr = kb + r * N;
+                                    float dot_now = 0, dot_before = 0;
+                                    for (long n = 0; n < N; ++n) { dot_now += dsp[n] * kr[n]; dot_before += dsp[n] * kbr[n]; }
+                                    const float m_x = mx[r * P + p];
+                                    d_gamma += x[p] * m_x * dot_now;
+                                    d_beta += xb[p] * m_x * dot_before;
+                                    gin[P + p] += gamma * m_x * dot_now;
+                                    dx_carry[static_cast<size_t>(p)] += beta * m_x * dot_before;
+                                    g_mx[r * P + p] += gamma * x[p] * dot_now + beta * xb[p] * dot_before;
+                                    float* dkr = dk.data() + r * N;
+                                    float* dkc = dk_carry.data() + r * N;
+                                    const float a_now = gamma * x[p] * m_x, a_before = beta * xb[p] * m_x;
+                                    for (long n = 0; n < N; ++n) { dkr[n] += a_now * dsp[n]; dkc[n] += a_before * dsp[n]; }
+                                }
+                                // What s_{t-1} receives.
+                                for (long n = 0; n < N; ++n) dsp[n] *= alpha;
+                            }
+                            // The first token of a sequence reads the state it started from, a constant.
+                            if (t == 0)
+                            {
+                                std::fill(dk_carry.begin(), dk_carry.end(), 0.0f);
+                                std::fill(dx_carry.begin(), dx_carry.end(), 0.0f);
+                            }
+
+                            // The rotations: back to the rows before them, and to the angles.
+                            const float* ang = kt + 6;
+                            double d_step_angles = 0;
+                            for (long a = 0; a < S; ++a)
+                            {
+                                const float cs = std::cos(ang[a]), sn = std::sin(ang[a]);
+                                float d_phi = dangle[static_cast<size_t>(a)];
+                                for (long r = 0; r < R; ++r)
+                                {
+                                    for (int which = 0; which < 2; ++which)
+                                    {
+                                        const float* vv = (which == 0 ? k : q) + r * N;
+                                        float* dv = (which == 0 ? dk.data() : dq.data()) + r * N;
+                                        const float da = dv[a], db = dv[a + N / 2];
+                                        d_phi += -da * vv[a + N / 2] + db * vv[a];
+                                        dv[a] = da * cs + db * sn;
+                                        dv[a + N / 2] = -da * sn + db * cs;
+                                    }
+                                }
+                                // angle_t = angle_{t-1} + turn_t dt_t, whatever multiple of a turn it lost.
+                                d_turn[static_cast<size_t>(t * S + a)] += kt[0] * d_phi;
+                                d_step_angles += turn[static_cast<size_t>(t * S + a)] * d_phi;
+                                dangle[static_cast<size_t>(a)] = d_phi;
+                            }
+                            // The rows before their biases and weights: the biases of the head, the shared
+                            // weights, and the rows of unit, summed over the heads.
+                            const float* nr = unit.data() + t * row_values;
+                            for (long r = 0; r < R; ++r)
+                            {
+                                for (long n = 0; n < N; ++n)
+                                {
+                                    const float dkh = dk[static_cast<size_t>(r * N + n)], dqh = dq[static_cast<size_t>(r * N + n)];
+                                    g_bias_k[r * N + n] += dkh;
+                                    g_bias_q[r * N + n] += dqh;
+                                    g_norms[n] += dkh * nr[r * N + n];
+                                    g_norms[N + n] += dqh * nr[(R + r) * N + n];
+                                    d_rows[static_cast<size_t>(t * row_values + r * N + n)] += dkh * gam[n];
+                                    d_rows[static_cast<size_t>(t * row_values + (R + r) * N + n)] += dqh * gam[N + n];
+                                }
+                            }
+                            // alpha = exp(A dt), beta = (1 - w) dt alpha, gamma = w dt.
+                            const double step = kt[0], decay = kt[1], w = kt[2];
+                            const double d_w = -step * alpha * d_beta + step * d_gamma;
+                            double d_step = (1 - w) * alpha * d_beta + w * d_gamma;
+                            d_alpha += (1 - w) * step * d_beta;
+                            const double d_decay = alpha * step * d_alpha;
+                            d_step += alpha * decay * d_alpha;
+                            // dt = softplus(raw + bias), A = min(-softplus(raw), -1e-4), w = sigmoid(raw).
+                            const double raw_step = static_cast<double>(head[2 * P]) + c.step_bias;
+                            const double d_raw_step = (d_step + d_step_angles) * mamba3_sigmoid(raw_step);
+                            gin[2 * P] = static_cast<float>(d_raw_step);
+                            g_misc[h] += static_cast<float>(d_raw_step);
+                            const double raw_decay = head[2 * P + 1];
+                            gin[2 * P + 1] = -mamba3_softplus(raw_decay) < -1e-4 ?
+                                static_cast<float>(-d_decay * mamba3_sigmoid(raw_decay)) : 0.0f;
+                            gin[2 * P + 2] = static_cast<float>(d_w * w * (1 - w));
+                        }
+                    }
+                }
+                // The normalization of the rows, and the turns.
+                float* gd = gdyn_all + b * T * (row_values + S);
                 for (long t = 0; t < T; ++t)
                 {
-                    const float* head = inp + (t * H + h) * (2 * P + 3);
-                    const float* z = head;
-                    const float* x = head + P;
-                    const double step = softplus(static_cast<double>(head[2 * P]) + ms[h]);
-                    const double decay = std::min(-softplus(static_cast<double>(head[2 * P + 1])), -1e-4);
-                    const double trapezoid = 1.0 / (1.0 + std::exp(-static_cast<double>(head[2 * P + 2])));
-                    const double kept = std::exp(decay * step);
-                    const float alpha = static_cast<float>(kept);
-                    const float beta = static_cast<float>((1.0 - trapezoid) * step * kept);
-                    const float gamma = static_cast<float>(trapezoid * step);
-
-                    // The angles of the head, kept within one turn; the rotations read them as the state holds them.
-                    for (long i = 0; i < S; ++i)
+                    for (long j = 0; j < 2 * R; ++j)
                     {
-                        double sum = angle[i] + turn[static_cast<size_t>(t * S + i)] * step;
-                        sum -= 2 * pi * std::floor((sum + pi) / (2 * pi));
-                        angle[i] = static_cast<float>(sum);
-                        cs[static_cast<size_t>(i)] = std::cos(angle[i]);
-                        sn[static_cast<size_t>(i)] = std::sin(angle[i]);
-                    }
-                    // The inputs and the outputs of the states of the head: their biases, then the rotation.
-                    const float* rows = normed.data() + t * row_values;
-                    for (long r = 0; r < R; ++r)
-                    {
-                        float* kr = k.data() + r * N;
-                        float* qr = q.data() + r * N;
+                        const float scale = scales[static_cast<size_t>(t * 2 * R + j)];
+                        const float* nu = unit.data() + t * row_values + j * N;
+                        const float* dnu = d_rows.data() + t * row_values + j * N;
+                        float dot = 0;
+                        for (long n = 0; n < N; ++n) dot += dnu[n] * nu[n];
                         for (long n = 0; n < N; ++n)
-                        {
-                            kr[n] = rows[r * N + n] + bias_k[r * N + n];
-                            qr[n] = rows[(R + r) * N + n] + bias_q[r * N + n];
-                        }
-                        for (long i = 0; i < S; ++i)
-                        {
-                            const float c = cs[static_cast<size_t>(i)], s = sn[static_cast<size_t>(i)];
-                            const float a = kr[i], b = kr[i + N / 2];
-                            kr[i] = a * c - b * s;
-                            kr[i + N / 2] = a * s + b * c;
-                            const float u = qr[i], v = qr[i + N / 2];
-                            qr[i] = u * c - v * s;
-                            qr[i + N / 2] = u * s + v * c;
-                        }
+                            gd[t * (row_values + S) + j * N + n] = scale * (dnu[n] - nu[n] * dot / N);
                     }
-                    for (long p = 0; p < P; ++p)
+                    for (long a = 0; a < S; ++a)
                     {
-                        for (long r = 0; r < R; ++r)
-                        {
-                            now[static_cast<size_t>(r)] = gamma * x[p] * mx[r * P + p];
-                            before[static_cast<size_t>(r)] = beta * x_before[p] * mx[r * P + p];
-                            y[static_cast<size_t>(r)] = 0;
-                        }
-                        // The state of the channel takes its inputs by the trapezoid rule and gives its outputs.
-                        float* s = channels + p * N;
-                        for (long n = 0; n < N; ++n)
-                        {
-                            float v = alpha * s[n];
-                            for (long r = 0; r < R; ++r)
-                                v += before[static_cast<size_t>(r)] * k_before[r * N + n]
-                                    + now[static_cast<size_t>(r)] * k[static_cast<size_t>(r * N + n)];
-                            s[n] = v;
-                            for (long r = 0; r < R; ++r)
-                                y[static_cast<size_t>(r)] += v * q[static_cast<size_t>(r * N + n)];
-                        }
-                        float sum = 0;
-                        for (long r = 0; r < R; ++r)
-                        {
-                            const float gate = z[p] * mz[r * P + p];
-                            const float o = y[static_cast<size_t>(r)] + skip * x[p] * mx[r * P + p];
-                            sum += gate / (1.0f + std::exp(-gate)) * o * mout[r * P + p];
-                        }
-                        op[(t * H + h) * P + p] = sum;
+                        const double th = turn[static_cast<size_t>(t * S + a)] / pi;
+                        gd[t * (row_values + S) + row_values + a] =
+                            static_cast<float>(d_turn[static_cast<size_t>(t * S + a)] * pi * (1 - th * th));
                     }
-                    // What the next token reads of this one.
-                    std::memcpy(k_before, k.data(), sizeof(float) * static_cast<size_t>(R * N));
-                    std::memcpy(x_before, x, sizeof(float) * static_cast<size_t>(P));
                 }
             });
+
+            // The sums over the sequences.
+            float* gn = norms_grad.host_write_only();
+            float* gb = bias_grad.host_write_only();
+            float* gm = misc_grad.host_write_only();
+            float* gx = mxz_grad.host_write_only();
+            float* go = mo_grad.host_write_only();
+            std::fill(gn, gn + 2 * N, 0.0f);
+            std::fill(gb, gb + 2 * H * R * N, 0.0f);
+            std::fill(gm, gm + 2 * H, 0.0f);
+            std::fill(gx, gx + 2 * H * R * P, 0.0f);
+            std::fill(go, go + H * R * P, 0.0f);
+            for (long b = 0; b < B; ++b)
+            {
+                const float* pg = partial.data() + b * constants;
+                for (long i = 0; i < 2 * N; ++i) gn[i] += pg[i];
+                pg += 2 * N;
+                for (long i = 0; i < 2 * H * R * N; ++i) gb[i] += pg[i];
+                pg += 2 * H * R * N;
+                for (long i = 0; i < 2 * H; ++i) gm[i] += pg[i];
+                pg += 2 * H;
+                for (long i = 0; i < 2 * H * R * P; ++i) gx[i] += pg[i];
+                pg += 2 * H * R * P;
+                for (long i = 0; i < H * R * P; ++i) go[i] += pg[i];
+            }
         }
 
     // ------------------------------------------------------------------------------------

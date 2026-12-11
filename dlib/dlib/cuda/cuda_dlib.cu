@@ -4274,8 +4274,14 @@ namespace dlib
         const int geodesic_threads = 256;
 
         __global__ void _cuda_geodesic_update(
-            float* x, const float* g, long nc, float scale, float bias, float depth)
+            float* x, const float* g, long nc, float scale, float bias, float depth, const float* sb)
         {
+            // The scale and the bias of a trained layer are read on the device.
+            if (sb)
+            {
+                scale = sb[0];
+                bias = sb[1];
+            }
             /* One block per row.  Each thread adds its share of the sums of the row, in double
                precision, the block adds the shares in an order that never changes, and each
                thread then writes its values of the row. */
@@ -4360,13 +4366,579 @@ namespace dlib
             if (x.size() == 0) return;
             const size_t rows = x.size() / static_cast<size_t>(x.nc());
             _cuda_geodesic_update<<<static_cast<unsigned int>(rows), geodesic_threads>>>(
-                x.device(), g.device(), x.nc(), scale, bias, static_cast<float>(depth));
+                x.device(), g.device(), x.nc(), scale, bias, static_cast<float>(depth), nullptr);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+        void geodesic_update(
+            tensor& x,
+            const tensor& g,
+            const tensor& params,
+            long depth
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(x, g));
+            DLIB_CASSERT(params.size() == 2 && depth > 0);
+            DLIB_CASSERT(!is_same_object(x, g) && !is_same_object(x, params));
+            if (x.size() == 0) return;
+            const size_t rows = x.size() / static_cast<size_t>(x.nc());
+            _cuda_geodesic_update<<<static_cast<unsigned int>(rows), geodesic_threads>>>(
+                x.device(), g.device(), x.nc(), 1.0f, 0.0f, static_cast<float>(depth), params.device());
             CHECK_CUDA(cudaGetLastError());
         }
 
     // ----------------------------------------------------------------------------------------
 
-        /* What the kernel of the Mamba-3 layers holds: the inputs and outputs of a state, the
+        /* The backward pass of _cuda_geodesic_update(): one block per row, its sums in double
+           precision added in an order that never changes, then each thread writes its values of the
+           gradients.  The gradients of scale and bias of each row are added to dparams. */
+        __global__ void _cuda_geodesic_update_gradient(
+            float* dx, float* dg, float* dparams, const float* gi, const float* x, const float* g, long nc,
+            const float* sb, float depth)
+        {
+            const float scale = sb[0];
+            const float bias = sb[1];
+            __shared__ double sum_a[geodesic_threads];
+            __shared__ double sum_b[geodesic_threads];
+            __shared__ double sum_c[geodesic_threads];
+            __shared__ double sum_d[geodesic_threads];
+            // along, cos, the factor of the output on t, the factor of t in its gradient, and those of x and g.
+            __shared__ double k[8];
+            const size_t first = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(nc);
+            const float* xr = x + first;
+            const float* gr = g + first;
+            const float* go = gi + first;
+            float* dxr = dx + first;
+            float* dgr = dg + first;
+            const int t = threadIdx.x;
+            double xx = 0, xg = 0;
+            for (long i = t; i < nc; i += geodesic_threads)
+            {
+                xx += (double)xr[i] * xr[i];
+                xg += (double)xr[i] * gr[i];
+            }
+            sum_a[t] = xx;
+            sum_b[t] = xg;
+            __syncthreads();
+            for (int width = geodesic_threads / 2; width > 0; width /= 2)
+            {
+                if (t < width)
+                {
+                    sum_a[t] += sum_a[t + width];
+                    sum_b[t] += sum_b[t + width];
+                }
+                __syncthreads();
+            }
+            const double all_xx = sum_a[0];
+            const double all_xg = sum_b[0];
+            const double den = all_xx > 1e-12 ? all_xx : 1e-12;
+            const double along = all_xg / den;
+            __syncthreads();
+            double tt = 0, tx = 0, ox = 0, ot = 0;
+            for (long i = t; i < nc; i += geodesic_threads)
+            {
+                const double v = gr[i] - along * xr[i];
+                tt += v * v;
+                tx += v * xr[i];
+                ox += (double)go[i] * xr[i];
+                ot += (double)go[i] * v;
+            }
+            sum_a[t] = tt;
+            sum_b[t] = tx;
+            sum_c[t] = ox;
+            sum_d[t] = ot;
+            __syncthreads();
+            for (int width = geodesic_threads / 2; width > 0; width /= 2)
+            {
+                if (t < width)
+                {
+                    sum_a[t] += sum_a[t + width];
+                    sum_b[t] += sum_b[t + width];
+                    sum_c[t] += sum_c[t + width];
+                    sum_d[t] += sum_d[t + width];
+                }
+                __syncthreads();
+            }
+            if (t == 0)
+            {
+                const double quarter = 0.78539816339744830962;
+                const double tlen = ::sqrt(sum_a[0]);
+                const double norm = tlen > 1e-8 ? tlen : 1e-8;
+                const double xlen = ::sqrt(all_xx);
+                const double radius = xlen > 1e-6 ? xlen : 1e-6;
+                double theta0 = norm / radius;
+                if (theta0 > quarter) theta0 = quarter;
+                const double theta1 = (theta0 * scale + bias) / depth;
+                const double theta = theta1 < quarter ? theta1 : quarter;
+                const double c = ::cos(theta), s = ::sin(theta);
+                const double o_x = sum_c[0], o_t = sum_d[0];
+                const double d_theta = -s * o_x + c * radius / norm * o_t;
+                double d_radius = s / norm * o_t;
+                double d_norm = -radius * s / (norm * norm) * o_t;
+                double d_scale = 0, d_bias = 0;
+                if (theta1 < quarter)
+                {
+                    d_scale = d_theta * theta0 / depth;
+                    d_bias = d_theta / depth;
+                    const double d_theta0 = d_theta * scale / depth;
+                    if (norm / radius < quarter)
+                    {
+                        d_norm += d_theta0 / radius;
+                        d_radius -= d_theta0 * norm / (radius * radius);
+                    }
+                }
+                const double k_t = radius * s / norm;
+                const double k_len = tlen > 1e-8 ? d_norm / tlen : 0.0;
+                const double d_along = -(k_t * o_x + k_len * sum_b[0]);
+                k[0] = along;
+                k[1] = c;
+                k[2] = k_t;
+                k[3] = k_len;
+                k[4] = d_along / den;
+                k[5] = all_xx > 1e-12 ? -d_along * all_xg / (den * den) : 0.0;
+                k[6] = xlen > 1e-6 ? d_radius / xlen : 0.0;
+                atomicAdd(dparams, (float)d_scale);
+                atomicAdd(dparams + 1, (float)d_bias);
+            }
+            __syncthreads();
+            const double a = k[0], c = k[1], k_t = k[2], k_len = k[3], d_xg = k[4], d_xx = k[5], k_x = k[6];
+            for (long i = t; i < nc; i += geodesic_threads)
+            {
+                const double v = gr[i] - a * xr[i];
+                const double dt = go[i] * k_t + v * k_len;
+                dxr[i] += (float)(go[i] * c - a * dt + d_xg * gr[i] + 2 * d_xx * xr[i] + k_x * xr[i]);
+                dgr[i] += (float)(dt + d_xg * xr[i]);
+            }
+        }
+
+        void geodesic_update_gradient(
+            tensor& x_grad,
+            tensor& g_grad,
+            tensor& params_grad,
+            const tensor& gradient_input,
+            const tensor& x,
+            const tensor& g,
+            const tensor& params,
+            long depth
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(x, g) && have_same_dimensions(x, gradient_input));
+            DLIB_CASSERT(have_same_dimensions(x, x_grad) && have_same_dimensions(x, g_grad));
+            DLIB_CASSERT(params.size() == 2 && params_grad.size() == 2 && depth > 0);
+            DLIB_CASSERT(!is_same_object(x_grad, g_grad) && !is_same_object(x_grad, params_grad)
+                && !is_same_object(g_grad, params_grad));
+            params_grad = 0;
+            if (x.size() == 0) return;
+            const size_t rows = x.size() / static_cast<size_t>(x.nc());
+            _cuda_geodesic_update_gradient<<<static_cast<unsigned int>(rows), geodesic_threads>>>(
+                x_grad.device(), g_grad.device(), params_grad.device(), gradient_input.device(), x.device(),
+                g.device(), x.nc(), params.device(), static_cast<float>(depth));
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        __global__ void _cuda_tensor_products(float* out, const float* a, const float* b, long heads, long rank,
+            long w, float scale, size_t n)
+        {
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t e = i % w;
+                const size_t h = (i / w) % heads;
+                const size_t r = i / (w * heads);
+                const float* ar = a + (r * heads + h) * rank;
+                const float* br = b + r * rank * w + e;
+                float sum = 0;
+                for (long j = 0; j < rank; ++j) sum += ar[j] * br[j * w];
+                out[i] = scale * sum;
+            }
+        }
+
+        __global__ void _cuda_tensor_products_grad_a(float* da, const float* gi, const float* b, long heads,
+            long rank, long w, float scale, size_t n)
+        {
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t j = i % rank;
+                const size_t h = (i / rank) % heads;
+                const size_t r = i / (rank * heads);
+                const float* gr = gi + (r * heads + h) * w;
+                const float* br = b + (r * rank + j) * w;
+                float sum = 0;
+                for (long e = 0; e < w; ++e) sum += gr[e] * br[e];
+                da[i] = scale * sum;
+            }
+        }
+
+        __global__ void _cuda_tensor_products_grad_b(float* db, const float* gi, const float* a, long heads,
+            long rank, long w, float scale, size_t n)
+        {
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t e = i % w;
+                const size_t j = (i / w) % rank;
+                const size_t r = i / (w * rank);
+                float sum = 0;
+                for (long h = 0; h < heads; ++h) sum += a[(r * heads + h) * rank + j] * gi[(r * heads + h) * w + e];
+                db[i] = scale * sum;
+            }
+        }
+
+        void tensor_products(
+            tensor& out,
+            const tensor& a,
+            const tensor& b,
+            long heads,
+            long rank,
+            float scale
+        )
+        {
+            DLIB_CASSERT(heads > 0 && rank > 0 && a.size() % static_cast<size_t>(heads * rank) == 0);
+            const long n = static_cast<long>(a.size()) / (heads * rank);
+            DLIB_CASSERT(n > 0 && b.size() % static_cast<size_t>(n * rank) == 0);
+            const long w = static_cast<long>(b.size()) / (n * rank);
+            DLIB_CASSERT(out.size() == static_cast<size_t>(n * heads * w));
+            DLIB_CASSERT(!is_same_object(out, a) && !is_same_object(out, b));
+            launch_kernel(_cuda_tensor_products, max_jobs(out.size()), out.device_write_only(), a.device(),
+                b.device(), heads, rank, w, scale, out.size());
+        }
+
+        void tensor_products_gradient(
+            tensor& a_grad,
+            tensor& b_grad,
+            const tensor& gradient_input,
+            const tensor& a,
+            const tensor& b,
+            long heads,
+            long rank,
+            float scale
+        )
+        {
+            DLIB_CASSERT(heads > 0 && rank > 0 && a.size() % static_cast<size_t>(heads * rank) == 0);
+            const long n = static_cast<long>(a.size()) / (heads * rank);
+            DLIB_CASSERT(n > 0 && b.size() % static_cast<size_t>(n * rank) == 0);
+            const long w = static_cast<long>(b.size()) / (n * rank);
+            DLIB_CASSERT(gradient_input.size() == static_cast<size_t>(n * heads * w));
+            DLIB_CASSERT(have_same_dimensions(a_grad, a) && have_same_dimensions(b_grad, b));
+            DLIB_CASSERT(!is_same_object(a_grad, b_grad));
+            launch_kernel(_cuda_tensor_products_grad_a, max_jobs(a.size()), a_grad.device_write_only(),
+                gradient_input.device(), b.device(), heads, rank, w, scale, a.size());
+            launch_kernel(_cuda_tensor_products_grad_b, max_jobs(b.size()), b_grad.device_write_only(),
+                gradient_input.device(), a.device(), heads, rank, w, scale, b.size());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        __global__ void _cuda_token_shift(float* out, const float* raw, const float* alpha, const float* starts,
+            long T, long C, long G, size_t n)
+        {
+            const long w = C / G;
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t c = i % C;
+                const size_t t = (i / C) % T;
+                const size_t b = i / (C * T);
+                const long first = __float2int_rn(starts[b]);
+                if (static_cast<long>(t) <= first)
+                {
+                    out[i] = raw[i];
+                }
+                else
+                {
+                    const float al = alpha[(b * T + t) * G + c / w];
+                    out[i] = al * raw[i - C] + (1 - al) * raw[i];
+                }
+            }
+        }
+
+        __global__ void _cuda_token_shift_grad_raw(float* dr, const float* gi, const float* alpha,
+            const float* starts, long T, long C, long G, size_t n)
+        {
+            const long w = C / G;
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t c = i % C;
+                const size_t t = (i / C) % T;
+                const size_t b = i / (C * T);
+                const long first = __float2int_rn(starts[b]);
+                const size_t h = c / w;
+                float v = static_cast<long>(t) > first ? (1 - alpha[(b * T + t) * G + h]) * gi[i] : gi[i];
+                if (static_cast<long>(t) + 1 < T && static_cast<long>(t) + 1 > first)
+                    v += alpha[(b * T + t + 1) * G + h] * gi[i + C];
+                dr[i] = v;
+            }
+        }
+
+        __global__ void _cuda_token_shift_grad_alpha(float* da, const float* gi, const float* raw,
+            const float* starts, long T, long C, long G, size_t n)
+        {
+            const long w = C / G;
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t h = i % G;
+                const size_t t = (i / G) % T;
+                const size_t b = i / (G * T);
+                const long first = __float2int_rn(starts[b]);
+                float sum = 0;
+                if (static_cast<long>(t) > first)
+                {
+                    const float* now = raw + (b * T + t) * C + h * w;
+                    const float* go = gi + (b * T + t) * C + h * w;
+                    for (long e = 0; e < w; ++e) sum += go[e] * (now[e - C] - now[e]);
+                }
+                da[i] = sum;
+            }
+        }
+
+        namespace
+        {
+            // The starts of a token shift, checked on the host, where the layers write them.
+            void check_shift_starts(const tensor& starts, long T)
+            {
+                const float* s = starts.host();
+                for (size_t b = 0; b < starts.size(); ++b)
+                {
+                    const long v = static_cast<long>(std::lround(s[b]));
+                    DLIB_CASSERT(v >= 0 && v <= T, "a start of a token shift lies outside its sequence");
+                }
+            }
+        }
+
+        void token_shift(
+            tensor& out,
+            const tensor& raw,
+            const tensor& alpha,
+            const tensor& starts
+        )
+        {
+            const long B = raw.num_samples(), T = raw.nr(), C = raw.nc(), G = alpha.nc();
+            DLIB_CASSERT(raw.k() == 1 && alpha.num_samples() == B && alpha.k() == 1 && alpha.nr() == T);
+            DLIB_CASSERT(G > 0 && C % G == 0 && starts.size() == static_cast<size_t>(B));
+            DLIB_CASSERT(have_same_dimensions(out, raw) && !is_same_object(out, raw)
+                && !is_same_object(out, alpha) && !is_same_object(out, starts));
+            if (raw.size() == 0) return;
+            check_shift_starts(starts, T);
+            launch_kernel(_cuda_token_shift, max_jobs(raw.size()), out.device_write_only(), raw.device(),
+                alpha.device(), starts.device(), T, C, G, raw.size());
+        }
+
+        void token_shift_gradient(
+            tensor& raw_grad,
+            tensor& alpha_grad,
+            const tensor& gradient_input,
+            const tensor& raw,
+            const tensor& alpha,
+            const tensor& starts
+        )
+        {
+            const long B = raw.num_samples(), T = raw.nr(), C = raw.nc(), G = alpha.nc();
+            DLIB_CASSERT(raw.k() == 1 && alpha.num_samples() == B && alpha.k() == 1 && alpha.nr() == T);
+            DLIB_CASSERT(G > 0 && C % G == 0 && starts.size() == static_cast<size_t>(B));
+            DLIB_CASSERT(gradient_input.size() == raw.size());
+            DLIB_CASSERT(have_same_dimensions(raw_grad, raw) && have_same_dimensions(alpha_grad, alpha));
+            DLIB_CASSERT(!is_same_object(raw_grad, alpha_grad));
+            if (raw.size() == 0) return;
+            check_shift_starts(starts, T);
+            launch_kernel(_cuda_token_shift_grad_raw, max_jobs(raw.size()), raw_grad.device_write_only(),
+                gradient_input.device(), alpha.device(), starts.device(), T, C, G, raw.size());
+            launch_kernel(_cuda_token_shift_grad_alpha, max_jobs(alpha.size()), alpha_grad.device_write_only(),
+                gradient_input.device(), raw.device(), starts.device(), T, C, G, alpha.size());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        __global__ void _cuda_scale_head_rows(float* d, const float* s, const float* hs, const float* rs, long H,
+            long T, long w, size_t n)
+        {
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t t = (i / w) % T;
+                const size_t h = (i / (w * T)) % H;
+                const size_t b = i / (w * T * H);
+                d[i] = s[i] * hs[h] * rs[b * T + t];
+            }
+        }
+
+        // The threads of a block of _cuda_scale_head_rows_grad_heads(), a power of two.
+        const int head_scale_threads = 256;
+
+        // One block per head: the gradient of its factor, summed over its rows.
+        __global__ void _cuda_scale_head_rows_grad_heads(float* dh, const float* gi, const float* s,
+            const float* rs, long B, long H, long T, long w)
+        {
+            __shared__ float part[head_scale_threads];
+            const size_t h = blockIdx.x;
+            const size_t per_head = static_cast<size_t>(T) * static_cast<size_t>(w);
+            float sum = 0;
+            for (size_t k = threadIdx.x; k < static_cast<size_t>(B) * per_head; k += head_scale_threads)
+            {
+                const size_t b = k / per_head;
+                const size_t rest = k - b * per_head;
+                const size_t at = (b * H + h) * per_head + rest;
+                sum += gi[at] * s[at] * rs[b * T + rest / w];
+            }
+            part[threadIdx.x] = sum;
+            __syncthreads();
+            for (int width = head_scale_threads / 2; width > 0; width /= 2)
+            {
+                if (static_cast<int>(threadIdx.x) < width) part[threadIdx.x] += part[threadIdx.x + width];
+                __syncthreads();
+            }
+            if (threadIdx.x == 0) dh[h] = part[0];
+        }
+
+        void scale_head_rows(
+            tensor& dest,
+            const tensor& src,
+            const tensor& head_scale,
+            const tensor& row_scale
+        )
+        {
+            const long B = src.num_samples(), H = src.k(), T = src.nr(), w = src.nc();
+            DLIB_CASSERT(have_same_dimensions(dest, src));
+            DLIB_CASSERT(head_scale.size() == static_cast<size_t>(H) && row_scale.size() == static_cast<size_t>(B * T));
+            if (src.size() == 0) return;
+            float* d = is_same_object(dest, src) ? dest.device() : dest.device_write_only();
+            launch_kernel(_cuda_scale_head_rows, max_jobs(src.size()), d, src.device(), head_scale.device(),
+                row_scale.device(), H, T, w, src.size());
+        }
+
+        void scale_head_rows_gradient(
+            tensor& src_grad,
+            tensor& head_scale_grad,
+            const tensor& gradient_input,
+            const tensor& src,
+            const tensor& head_scale,
+            const tensor& row_scale
+        )
+        {
+            const long B = src.num_samples(), H = src.k(), T = src.nr(), w = src.nc();
+            DLIB_CASSERT(head_scale.size() == static_cast<size_t>(H) && row_scale.size() == static_cast<size_t>(B * T));
+            DLIB_CASSERT(gradient_input.size() == src.size());
+            DLIB_CASSERT(have_same_dimensions(src_grad, src) && have_same_dimensions(head_scale_grad, head_scale));
+            DLIB_CASSERT(!is_same_object(src_grad, head_scale_grad));
+            if (src.size() == 0)
+            {
+                head_scale_grad = 0;
+                return;
+            }
+            launch_kernel(_cuda_scale_head_rows, max_jobs(src.size()), src_grad.device_write_only(),
+                gradient_input.device(), head_scale.device(), row_scale.device(), H, T, w, src.size());
+            _cuda_scale_head_rows_grad_heads<<<static_cast<unsigned int>(H), head_scale_threads>>>(
+                head_scale_grad.device_write_only(), gradient_input.device(), src.device(), row_scale.device(),
+                B, H, T, w);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        __global__ void _cuda_differential_heads(float* d, const float* heads, const float* lambda, long G,
+            long group, long T, long w, size_t n)
+        {
+            const long S = group - 1;
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t e = i % w;
+                const size_t t = (i / w) % T;
+                const size_t k = (i / (w * T)) % (G * S);
+                const size_t b = i / (w * T * G * S);
+                const size_t g = k / S, s = k % S;
+                const float l = lambda[(b * T + t) * G + g];
+                const size_t sig = ((b * G * group + g * group + s) * T + t) * w + e;
+                const size_t noise = ((b * G * group + g * group + S) * T + t) * w + e;
+                d[i] = heads[sig] - l * heads[noise];
+            }
+        }
+
+        __global__ void _cuda_differential_heads_grad_heads(float* dh, const float* gi, const float* lambda,
+            long G, long group, long T, long w, size_t n)
+        {
+            const long S = group - 1;
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t e = i % w;
+                const size_t t = (i / w) % T;
+                const size_t k = (i / (w * T)) % (G * group);
+                const size_t b = i / (w * T * G * group);
+                const size_t g = k / group, s = k % group;
+                if (static_cast<long>(s) < S)
+                {
+                    dh[i] = gi[((b * G * S + g * S + s) * T + t) * w + e];
+                }
+                else
+                {
+                    float sum = 0;
+                    for (long j = 0; j < S; ++j) sum += gi[((b * G * S + g * S + j) * T + t) * w + e];
+                    dh[i] = -lambda[(b * T + t) * G + g] * sum;
+                }
+            }
+        }
+
+        __global__ void _cuda_differential_heads_grad_lambda(float* dl, const float* gi, const float* heads,
+            long G, long group, long T, long w, size_t n)
+        {
+            const long S = group - 1;
+            for (auto i : grid_stride_range(0, n))
+            {
+                const size_t g = i % G;
+                const size_t t = (i / G) % T;
+                const size_t b = i / (G * T);
+                const float* noise = heads + ((b * G * group + g * group + S) * T + t) * w;
+                float sum = 0;
+                for (long j = 0; j < S; ++j)
+                {
+                    const float* go = gi + ((b * G * S + g * S + j) * T + t) * w;
+                    for (long e = 0; e < w; ++e) sum += go[e] * noise[e];
+                }
+                dl[i] = -sum;
+            }
+        }
+
+        void differential_heads(
+            tensor& dest,
+            const tensor& heads,
+            const tensor& lambda,
+            long group
+        )
+        {
+            const long B = heads.num_samples(), T = heads.nr(), w = heads.nc();
+            DLIB_CASSERT(group >= 2 && heads.k() % group == 0);
+            const long G = heads.k() / group, S = group - 1;
+            DLIB_CASSERT(lambda.num_samples() == B && lambda.k() == 1 && lambda.nr() == T && lambda.nc() == G);
+            DLIB_CASSERT(dest.num_samples() == B && dest.k() == G * S && dest.nr() == T && dest.nc() == w);
+            DLIB_CASSERT(!is_same_object(dest, heads) && !is_same_object(dest, lambda));
+            if (dest.size() == 0) return;
+            launch_kernel(_cuda_differential_heads, max_jobs(dest.size()), dest.device_write_only(), heads.device(),
+                lambda.device(), G, group, T, w, dest.size());
+        }
+
+        void differential_heads_gradient(
+            tensor& heads_grad,
+            tensor& lambda_grad,
+            const tensor& gradient_input,
+            const tensor& heads,
+            const tensor& lambda,
+            long group
+        )
+        {
+            const long B = heads.num_samples(), T = heads.nr(), w = heads.nc();
+            DLIB_CASSERT(group >= 2 && heads.k() % group == 0);
+            const long G = heads.k() / group, S = group - 1;
+            DLIB_CASSERT(lambda.num_samples() == B && lambda.k() == 1 && lambda.nr() == T && lambda.nc() == G);
+            DLIB_CASSERT(gradient_input.size() == static_cast<size_t>(B * G * S * T * w));
+            DLIB_CASSERT(have_same_dimensions(heads_grad, heads) && have_same_dimensions(lambda_grad, lambda));
+            DLIB_CASSERT(!is_same_object(heads_grad, lambda_grad));
+            if (heads.size() == 0) return;
+            launch_kernel(_cuda_differential_heads_grad_heads, max_jobs(heads.size()), heads_grad.device_write_only(),
+                gradient_input.device(), lambda.device(), G, group, T, w, heads.size());
+            launch_kernel(_cuda_differential_heads_grad_lambda, max_jobs(lambda.size()),
+                lambda_grad.device_write_only(), gradient_input.device(), heads.device(), G, group, T, w,
+                lambda.size());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
+        /* What the kernels of the Mamba-3 layers hold: the inputs and outputs of a state, the
            rotated pairs of a row, the channels of a head, and the values of the shared memory
            of a block (45 KB of the 48 KB a block has without asking for more). */
         const long mamba3_max_rank = 8;
@@ -4381,17 +4953,24 @@ namespace dlib
             return x > 20.0 ? x : ::log1p(::exp(x));
         }
 
-        /* The tokens of a sequence through a Mamba-3 layer, in one launch: one block per head,
-           one thread per channel, the tokens one after the other.  For each token the block
-           computes the scales of the rows of dyn and the angles of its head, then the input and
-           output rows of its states, then its channels.  The rows stay in the shared memory of
-           the block: the input rows of a token are those the next token reads as the previous
-           ones, the two tables changing places at each token, and the state takes them back
-           once, after the last token. */
+        __device__ inline double cuda_mamba3_sigmoid(double x)
+        {
+            return 1.0 / (1.0 + ::exp(-x));
+        }
+
+        /* The tokens of B sequences through a Mamba-3 layer, in one launch: one block per head
+           and sequence, one thread per channel, the tokens one after the other.  For each token
+           the block computes the scales of the rows of dyn and the angles of its head, then the
+           input and output rows of its states, then its channels.  The rows stay in the shared
+           memory of the block: the input rows of a token are those the next token reads as the
+           previous ones, the two tables changing places at each token, and the state takes them
+           back once, after the last token.  With chunk > 0, the state of the head goes to
+           checkpoints at the start of every run of chunk tokens; each thread copies the values
+           it wrote itself, so that the copy needs no barrier. */
         __global__ void _cuda_mamba3_steps(
-            float* out, float* state, const float* in, const float* dyn, const float* norms,
+            float* out, float* state, float* checkpoints, const float* in, const float* dyn, const float* norms,
             const float* bias, const float* misc, const float* mxz, const float* mo,
-            long T, long H, long P, long N, long R, long S, float eps)
+            long T, long H, long P, long N, long R, long S, long chunk, float eps)
         {
             extern __shared__ float shared[];
             float* scale = shared;
@@ -4402,10 +4981,17 @@ namespace dlib
             float* k_before = k + R * N;
 
             const long h = blockIdx.x;
+            const long b = blockIdx.y;
             const long tid = threadIdx.x;
             const long threads = blockDim.x;
             const long half = N / 2;
+            const long Z = H * S + H * P * N + H * R * N + H * P;
+            const long C = chunk > 0 ? (T + chunk - 1) / chunk : 0;
             const double pi = 3.14159265358979323846;
+            out += b * T * H * P;
+            state += b * Z;
+            in += b * T * H * (2 * P + 3);
+            dyn += b * T * (2 * R * N + S);
             float* angle = state + h * S;
             float* channels = state + H * S + h * P * N;
             float* kept_rows = state + H * S + H * P * N + h * R * N;
@@ -4422,6 +5008,17 @@ namespace dlib
 
             for (long t = 0; t < T; ++t)
             {
+                if (chunk > 0 && t % chunk == 0)
+                {
+                    float* cp = checkpoints + (b * C + t / chunk) * Z;
+                    for (long a = tid; a < S; a += threads) cp[h * S + a] = angle[a];
+                    for (long i = tid; i < R * N; i += threads) cp[H * S + H * P * N + h * R * N + i] = k_before[i];
+                    if (tid < P)
+                    {
+                        for (long n = 0; n < N; ++n) cp[H * S + h * P * N + tid * N + n] = channels[tid * N + n];
+                        cp[H * S + H * P * N + H * R * N + h * P + tid] = x_before;
+                    }
+                }
                 const float* head = in + (t * H + h) * (2 * P + 3);
                 const float* d = dyn + t * (2 * R * N + S);
                 const double step = cuda_mamba3_softplus((double)head[2 * P] + misc[h]);
@@ -4467,11 +5064,11 @@ namespace dlib
                     }
                     else
                     {
-                        const long b = a + half;
+                        const long o = a + half;
                         const float ku = row_k[a] * scale_k * norms[a] + bk[a];
-                        const float kv = row_k[b] * scale_k * norms[b] + bk[b];
+                        const float kv = row_k[o] * scale_k * norms[o] + bk[o];
                         const float qu = row_q[a] * scale_q * norms[N + a] + bq[a];
-                        const float qv = row_q[b] * scale_q * norms[N + b] + bq[b];
+                        const float qv = row_q[o] * scale_q * norms[N + o] + bq[o];
                         k[i] = n < half ? ku * cs[a] - kv * sn[a] : ku * sn[a] + kv * cs[a];
                         q[i] = n < half ? qu * cs[a] - qv * sn[a] : qu * sn[a] + qv * cs[a];
                     }
@@ -4486,7 +5083,7 @@ namespace dlib
                     const float x = head[P + p];
                     double decay = -cuda_mamba3_softplus((double)head[2 * P + 1]);
                     if (decay > -1e-4) decay = -1e-4;
-                    const double trapezoid = 1.0 / (1.0 + ::exp(-(double)head[2 * P + 2]));
+                    const double trapezoid = cuda_mamba3_sigmoid((double)head[2 * P + 2]);
                     const double kept = ::exp(decay * step);
                     const float alpha = (float)kept;
                     const float beta = (float)((1.0 - trapezoid) * step * kept);
@@ -4526,6 +5123,476 @@ namespace dlib
             if (tid < P) kept_inputs[tid] = x_before;
         }
 
+        /* The gradient of the above, one block per head and sequence, one thread per channel.
+           The runs of chunk tokens are taken from the last: each is computed again from its
+           checkpoint, its states and what each of its tokens read kept in the scratch of the
+           block, then gone through back in time.  Per token the threads of the channels give the
+           gradient of the outputs and of the state update, then threads over the rows sum what the
+           channels send to the input and output rows, then the rotations, the biases, the weights
+           of the normalization and the rows of dyn take theirs.  The rows of dyn and their turns
+           are shared by the heads: their gradient is added atomically, as are the gradients of the
+           constants at the end. */
+        __global__ void _cuda_mamba3_steps_gradient(
+            float* in_grad, float* dyn_grad, float* norms_grad, float* bias_grad, float* misc_grad, float* mxz_grad,
+            float* mo_grad, float* scratch, const float* gradient_input, const float* checkpoints, const float* in,
+            const float* dyn, const float* norms, const float* bias, const float* misc, const float* mxz,
+            const float* mo, long T, long H, long P, long N, long R, long S, long chunk, float eps)
+        {
+            extern __shared__ float shared[];
+            const long RN = R * N;
+            float* scale = shared;                // 2R
+            float* cs = scale + 2 * R;            // S
+            float* sn = cs + S;                   // S
+            float* ang = sn + S;                  // S, the angles of the run computed again
+            float* dangle = ang + S;              // S
+            float* k_tab = dangle + S;            // RN
+            float* kb_tab = k_tab + RN;           // RN
+            float* q_tab = kb_tab + RN;           // RN
+            float* unit = q_tab + RN;             // 2RN, the rows of dyn over their root mean square
+            float* dunit = unit + 2 * RN;         // 2RN
+            float* dk = dunit + 2 * RN;           // RN
+            float* dq = dk + RN;                  // RN
+            float* dk_carry = dq + RN;            // RN
+            float* acc_bias = dk_carry + RN;      // 2RN
+            float* acc_norms = acc_bias + 2 * RN; // 2N
+            float* d_o = acc_norms + 2 * N;       // P R
+            float* a_now = d_o + P * R;           // P R
+            float* a_before = a_now + P * R;      // P R
+            float* rowdot = a_before + P * R;     // 2R
+            float* red = rowdot + 2 * R;          // 4: d_alpha, d_beta, d_gamma, d_step from the angles
+
+            const long h = blockIdx.x;
+            const long b = blockIdx.y;
+            const long tid = threadIdx.x;
+            const long threads = blockDim.x;
+            const long half = N / 2;
+            const long Z = H * S + H * P * N + H * R * N + H * P;
+            const long C = (T + chunk - 1) / chunk;
+            const long KEPT = 6 + S + 2 * RN;
+            const long head_inputs = 2 * P + 3;
+            const long dyn_row = 2 * RN + S;
+            const double pi = 3.14159265358979323846;
+
+            float* states = scratch + (b * H + h) * ((chunk + 1) * P * N + chunk * KEPT + P * N + RN);
+            float* kept = states + (chunk + 1) * P * N;
+            float* ds = kept + chunk * KEPT;
+            float* kb0 = ds + P * N;
+
+            in += b * T * H * head_inputs;
+            in_grad += b * T * H * head_inputs;
+            dyn += b * T * dyn_row;
+            dyn_grad += b * T * dyn_row;
+            gradient_input += b * T * H * P;
+            const float* bias_k = bias + h * 2 * RN;
+            const float* bias_q = bias_k + RN;
+            const float* mx = mxz + h * 2 * R * P;
+            const float* mz = mx + R * P;
+            const float* mout = mo + h * R * P;
+            const float skip = misc[H + h];
+
+            for (long i = tid; i < RN; i += threads) { dk_carry[i] = 0; }
+            for (long i = tid; i < 2 * RN; i += threads) acc_bias[i] = 0;
+            for (long i = tid; i < 2 * N; i += threads) acc_norms[i] = 0;
+            for (long a = tid; a < S; a += threads) dangle[a] = 0;
+            if (tid < P)
+                for (long n = 0; n < N; ++n) ds[tid * N + n] = 0;
+            float dx_carry = 0, g_skip = 0, g_step_bias = 0;
+            float g_mx[mamba3_max_rank], g_mz[mamba3_max_rank], g_mo[mamba3_max_rank];
+            for (long r = 0; r < R; ++r) { g_mx[r] = 0; g_mz[r] = 0; g_mo[r] = 0; }
+
+            for (long c = C - 1; c >= 0; --c)
+            {
+                const long t0 = c * chunk;
+                const long t1 = t0 + chunk < T ? t0 + chunk : T;
+                // The run again, from its checkpoint: states[i] holds s after token t0 + i - 1.
+                const float* cp = checkpoints + (b * C + c) * Z;
+                for (long a = tid; a < S; a += threads) ang[a] = cp[h * S + a];
+                for (long i = tid; i < RN; i += threads)
+                {
+                    kb_tab[i] = cp[H * S + H * P * N + h * RN + i];
+                    kb0[i] = kb_tab[i];
+                }
+                float x_run = 0, xb0 = 0;
+                if (tid < P)
+                {
+                    for (long n = 0; n < N; ++n) states[tid * N + n] = cp[H * S + h * P * N + tid * N + n];
+                    xb0 = cp[H * S + H * P * N + H * R * N + h * P + tid];
+                    x_run = xb0;
+                }
+                for (long t = t0; t < t1; ++t)
+                {
+                    const long i_t = t - t0;
+                    const float* head = in + (t * H + h) * head_inputs;
+                    const float* d = dyn + t * dyn_row;
+                    const double step = cuda_mamba3_softplus((double)head[2 * P] + misc[h]);
+                    for (long j = tid; j < 2 * R; j += threads)
+                    {
+                        const float* row = d + j * N;
+                        float ss = 0;
+                        for (long n = 0; n < N; ++n) ss += row[n] * row[n];
+                        scale[j] = 1.0f / std::sqrt(ss / N + eps);
+                    }
+                    for (long a = tid; a < S; a += threads)
+                    {
+                        double sum = ang[a] + ::tanh((double)d[2 * RN + a]) * pi * step;
+                        sum -= 2 * pi * ::floor((sum + pi) / (2 * pi));
+                        const float turned = (float)sum;
+                        ang[a] = turned;
+                        cs[a] = ::cosf(turned);
+                        sn[a] = ::sinf(turned);
+                        kept[i_t * KEPT + 6 + a] = turned;
+                    }
+                    __syncthreads();
+                    for (long i = tid; i < RN; i += threads)
+                    {
+                        const long r = i / N;
+                        const long n = i % N;
+                        const float* row_k = d + r * N;
+                        const float* row_q = d + (R + r) * N;
+                        const long a = n < S ? n : (n >= half && n < half + S ? n - half : -1);
+                        float kv, qv;
+                        if (a < 0)
+                        {
+                            kv = row_k[n] * scale[r] * norms[n] + bias_k[r * N + n];
+                            qv = row_q[n] * scale[R + r] * norms[N + n] + bias_q[r * N + n];
+                        }
+                        else
+                        {
+                            const long o = a + half;
+                            const float ku = row_k[a] * scale[r] * norms[a] + bias_k[r * N + a];
+                            const float kw = row_k[o] * scale[r] * norms[o] + bias_k[r * N + o];
+                            const float qu = row_q[a] * scale[R + r] * norms[N + a] + bias_q[r * N + a];
+                            const float qw = row_q[o] * scale[R + r] * norms[N + o] + bias_q[r * N + o];
+                            kv = n < half ? ku * cs[a] - kw * sn[a] : ku * sn[a] + kw * cs[a];
+                            qv = n < half ? qu * cs[a] - qw * sn[a] : qu * sn[a] + qw * cs[a];
+                        }
+                        k_tab[i] = kv;
+                        q_tab[i] = qv;
+                        kept[i_t * KEPT + 6 + S + i] = kv;
+                        kept[i_t * KEPT + 6 + S + RN + i] = qv;
+                    }
+                    __syncthreads();
+                    if (tid < P)
+                    {
+                        const long p = tid;
+                        const float x = head[P + p];
+                        double decay = -cuda_mamba3_softplus((double)head[2 * P + 1]);
+                        if (decay > -1e-4) decay = -1e-4;
+                        const double w = cuda_mamba3_sigmoid((double)head[2 * P + 2]);
+                        const double kp = ::exp(decay * step);
+                        const float alpha = (float)kp;
+                        const float beta = (float)((1.0 - w) * step * kp);
+                        const float gamma = (float)(w * step);
+                        if (p == 0)
+                        {
+                            float* kt = kept + i_t * KEPT;
+                            kt[0] = (float)step;
+                            kt[1] = (float)decay;
+                            kt[2] = (float)w;
+                            kt[3] = alpha;
+                            kt[4] = beta;
+                            kt[5] = gamma;
+                        }
+                        const float* s0 = states + i_t * P * N + p * N;
+                        float* s1 = states + (i_t + 1) * P * N + p * N;
+                        for (long n = 0; n < N; ++n)
+                        {
+                            float v = alpha * s0[n];
+                            for (long r = 0; r < R; ++r)
+                                v += beta * x_run * mx[r * P + p] * kb_tab[r * N + n] + gamma * x * mx[r * P + p] * k_tab[r * N + n];
+                            s1[n] = v;
+                        }
+                        x_run = x;
+                    }
+                    __syncthreads();
+                    for (long i = tid; i < RN; i += threads) kb_tab[i] = k_tab[i];
+                    __syncthreads();
+                }
+
+                for (long t = t1 - 1; t >= t0; --t)
+                {
+                    const long i_t = t - t0;
+                    const float* kt = kept + i_t * KEPT;
+                    const float* head = in + (t * H + h) * head_inputs;
+                    const float* d = dyn + t * dyn_row;
+                    float* gin = in_grad + (t * H + h) * head_inputs;
+                    const float step = kt[0], decay = kt[1], w = kt[2], alpha = kt[3], beta = kt[4], gamma = kt[5];
+
+                    // What this token read: its rows, those of the token before, its angles and its rows of dyn.
+                    if (tid < 4) red[tid] = 0;
+                    for (long i = tid; i < RN; i += threads)
+                    {
+                        k_tab[i] = kt[6 + S + i];
+                        q_tab[i] = kt[6 + S + RN + i];
+                        kb_tab[i] = t > t0 ? kt[6 + S + i - KEPT] : kb0[i];
+                        dk[i] = dk_carry[i];
+                        dq[i] = 0;
+                    }
+                    for (long a = tid; a < S; a += threads)
+                    {
+                        cs[a] = ::cosf(kt[6 + a]);
+                        sn[a] = ::sinf(kt[6 + a]);
+                    }
+                    for (long j = tid; j < 2 * R; j += threads)
+                    {
+                        const float* row = d + j * N;
+                        float ss = 0;
+                        for (long n = 0; n < N; ++n) ss += row[n] * row[n];
+                        scale[j] = 1.0f / std::sqrt(ss / N + eps);
+                    }
+                    __syncthreads();
+                    for (long i = tid; i < 2 * RN; i += threads) unit[i] = d[i] * scale[i / N];
+
+                    // The channels: the gradient of the output and of the state update.
+                    if (tid < P)
+                    {
+                        const long p = tid;
+                        const float zg = head[p];
+                        const float x = head[P + p];
+                        const float xb = t > t0 ? in[((t - 1) * H + h) * head_inputs + P + p] : xb0;
+                        const float g_out = gradient_input[(t * H + h) * P + p];
+                        const float* s_now = states + (i_t + 1) * P * N + p * N;
+                        const float* s_before = states + i_t * P * N + p * N;
+                        float* dsp = ds + p * N;
+                        float gz = 0, gx = dx_carry;
+                        for (long r = 0; r < R; ++r)
+                        {
+                            float yr = 0;
+                            for (long n = 0; n < N; ++n) yr += s_now[n] * q_tab[r * N + n];
+                            const float m_x = mx[r * P + p];
+                            const float g = zg * mz[r * P + p];
+                            const float sg = 1.0f / (1.0f + ::expf(-g));
+                            const float silu = g * sg;
+                            const float o = yr + skip * x * m_x;
+                            const float dor = g_out * silu * mout[r * P + p];
+                            g_mo[r] += g_out * silu * o;
+                            const float d_gate = g_out * o * mout[r * P + p] * sg * (1.0f + g * (1.0f - sg));
+                            gz += d_gate * mz[r * P + p];
+                            g_mz[r] += d_gate * zg;
+                            g_skip += dor * x * m_x;
+                            gx += dor * skip * m_x;
+                            g_mx[r] += dor * skip * x;
+                            d_o[p * R + r] = dor;
+                            for (long n = 0; n < N; ++n) dsp[n] += dor * q_tab[r * N + n];
+                        }
+                        float dot_state = 0;
+                        for (long n = 0; n < N; ++n) dot_state += dsp[n] * s_before[n];
+                        float part_beta = 0, part_gamma = 0, carry = 0;
+                        for (long r = 0; r < R; ++r)
+                        {
+                            float dot_now = 0, dot_before = 0;
+                            for (long n = 0; n < N; ++n)
+                            {
+                                dot_now += dsp[n] * k_tab[r * N + n];
+                                dot_before += dsp[n] * kb_tab[r * N + n];
+                            }
+                            const float m_x = mx[r * P + p];
+                            part_gamma += x * m_x * dot_now;
+                            part_beta += xb * m_x * dot_before;
+                            gx += gamma * m_x * dot_now;
+                            carry += beta * m_x * dot_before;
+                            g_mx[r] += gamma * x * dot_now + beta * xb * dot_before;
+                            a_now[p * R + r] = gamma * x * m_x;
+                            a_before[p * R + r] = beta * xb * m_x;
+                        }
+                        atomicAdd(&red[0], dot_state);
+                        atomicAdd(&red[1], part_beta);
+                        atomicAdd(&red[2], part_gamma);
+                        gin[p] = gz;
+                        gin[P + p] = gx;
+                        // The first token of a sequence reads the state it started from, a constant.
+                        dx_carry = t > 0 ? carry : 0.0f;
+                    }
+                    __syncthreads();
+
+                    // What the channels send to the input and output rows of the token, and of the token before.
+                    for (long i = tid; i < RN; i += threads)
+                    {
+                        const long r = i / N;
+                        const long n = i % N;
+                        float sq = 0, sk = 0, sc = 0;
+                        for (long p = 0; p < P; ++p)
+                        {
+                            const float dsv = ds[p * N + n];
+                            sq += d_o[p * R + r] * states[(i_t + 1) * P * N + p * N + n];
+                            sk += a_now[p * R + r] * dsv;
+                            sc += a_before[p * R + r] * dsv;
+                        }
+                        dq[i] = sq;
+                        dk[i] += sk;
+                        dk_carry[i] = t > 0 ? sc : 0.0f;
+                    }
+                    __syncthreads();
+
+                    // What s_{t-1} receives, and the rotations: back to the rows before them, and to the angles.
+                    if (tid < P)
+                        for (long n = 0; n < N; ++n) ds[tid * N + n] *= alpha;
+                    for (long a = tid; a < S; a += threads)
+                    {
+                        float d_phi = dangle[a];
+                        for (long r = 0; r < R; ++r)
+                        {
+                            const long ia = r * N + a, ib = r * N + a + half;
+                            const float ka = dk[ia], kb = dk[ib];
+                            d_phi += -ka * k_tab[ib] + kb * k_tab[ia];
+                            dk[ia] = ka * cs[a] + kb * sn[a];
+                            dk[ib] = -ka * sn[a] + kb * cs[a];
+                            const float qa = dq[ia], qb = dq[ib];
+                            d_phi += -qa * q_tab[ib] + qb * q_tab[ia];
+                            dq[ia] = qa * cs[a] + qb * sn[a];
+                            dq[ib] = -qa * sn[a] + qb * cs[a];
+                        }
+                        const double th = ::tanh((double)d[2 * RN + a]);
+                        atomicAdd(&dyn_grad[t * dyn_row + 2 * RN + a], (float)(step * d_phi * pi * (1.0 - th * th)));
+                        atomicAdd(&red[3], (float)(th * pi * d_phi));
+                        dangle[a] = d_phi;
+                    }
+                    __syncthreads();
+
+                    // The biases of the head, the weights of the normalization, and the rows of unit.
+                    for (long i = tid; i < RN; i += threads)
+                    {
+                        const long n = i % N;
+                        acc_bias[i] += dk[i];
+                        acc_bias[RN + i] += dq[i];
+                        dunit[i] = dk[i] * norms[n];
+                        dunit[RN + i] = dq[i] * norms[N + n];
+                    }
+                    for (long n = tid; n < N; n += threads)
+                    {
+                        float gk = 0, gq = 0;
+                        for (long r = 0; r < R; ++r)
+                        {
+                            gk += dk[r * N + n] * unit[r * N + n];
+                            gq += dq[r * N + n] * unit[(R + r) * N + n];
+                        }
+                        acc_norms[n] += gk;
+                        acc_norms[N + n] += gq;
+                    }
+                    if (tid == 0)
+                    {
+                        // alpha = exp(A dt), beta = (1 - w) dt alpha, gamma = w dt.
+                        double d_alpha = red[0];
+                        const double d_beta = red[1], d_gamma = red[2];
+                        const double d_w = -(double)step * alpha * d_beta + (double)step * d_gamma;
+                        double d_step = (1 - (double)w) * alpha * d_beta + (double)w * d_gamma;
+                        d_alpha += (1 - (double)w) * step * d_beta;
+                        const double d_decay = (double)alpha * step * d_alpha;
+                        d_step += (double)alpha * decay * d_alpha;
+                        // dt = softplus(raw + bias), A = min(-softplus(raw), -1e-4), w = sigmoid(raw).
+                        const double raw_step = (double)head[2 * P] + misc[h];
+                        const double d_raw_step = (d_step + red[3]) * cuda_mamba3_sigmoid(raw_step);
+                        gin[2 * P] = (float)d_raw_step;
+                        g_step_bias += (float)d_raw_step;
+                        const double raw_decay = head[2 * P + 1];
+                        gin[2 * P + 1] = -cuda_mamba3_softplus(raw_decay) < -1e-4 ?
+                            (float)(-d_decay * cuda_mamba3_sigmoid(raw_decay)) : 0.0f;
+                        gin[2 * P + 2] = (float)(d_w * w * (1 - w));
+                    }
+                    __syncthreads();
+                    for (long j = tid; j < 2 * R; j += threads)
+                    {
+                        float dot = 0;
+                        for (long n = 0; n < N; ++n) dot += dunit[j * N + n] * unit[j * N + n];
+                        rowdot[j] = dot;
+                    }
+                    __syncthreads();
+                    for (long i = tid; i < 2 * RN; i += threads)
+                    {
+                        const long j = i / N;
+                        atomicAdd(&dyn_grad[t * dyn_row + i], scale[j] * (dunit[i] - unit[i] * rowdot[j] / N));
+                    }
+                    __syncthreads();
+                }
+            }
+
+            // The constants: the sums of the block join those of the other blocks.
+            for (long i = tid; i < 2 * RN; i += threads) atomicAdd(&bias_grad[h * 2 * RN + i], acc_bias[i]);
+            for (long i = tid; i < 2 * N; i += threads) atomicAdd(&norms_grad[i], acc_norms[i]);
+            if (tid < P)
+            {
+                for (long r = 0; r < R; ++r)
+                {
+                    atomicAdd(&mxz_grad[h * 2 * R * P + r * P + tid], g_mx[r]);
+                    atomicAdd(&mxz_grad[h * 2 * R * P + R * P + r * P + tid], g_mz[r]);
+                    atomicAdd(&mo_grad[h * R * P + r * P + tid], g_mo[r]);
+                }
+                atomicAdd(&misc_grad[H + h], g_skip);
+            }
+            if (tid == 0) atomicAdd(&misc_grad[h], g_step_bias);
+        }
+
+        namespace
+        {
+            struct mamba3_sizes
+            {
+                long B, T, H, P, N, R, S, Z;
+            };
+
+            // B is the number of sequences when given, otherwise the number of states state_values holds.
+            mamba3_sizes mamba3_geometry(
+                const tensor& in, const tensor& dyn, const tensor& norms, const tensor& bias, const tensor& misc,
+                const tensor& mxz, const tensor& mo, long state_values, long sequences)
+            {
+                mamba3_sizes z;
+                z.N = static_cast<long>(norms.size()) / 2;
+                z.H = static_cast<long>(misc.size()) / 2;
+                DLIB_CASSERT(z.N >= 2 && z.N % 2 == 0 && z.H > 0);
+                z.R = static_cast<long>(bias.size()) / (2 * z.N * z.H);
+                DLIB_CASSERT(z.R > 0 && z.R <= mamba3_max_rank);
+                z.P = static_cast<long>(mo.size()) / (z.H * z.R);
+                DLIB_CASSERT(z.P > 0 && z.P <= mamba3_max_channels);
+                DLIB_CASSERT(static_cast<long>(bias.size()) == 2 * z.H * z.R * z.N);
+                DLIB_CASSERT(static_cast<long>(mo.size()) == z.H * z.R * z.P);
+                DLIB_CASSERT(static_cast<long>(mxz.size()) == 2 * z.H * z.R * z.P);
+                const long head_inputs = 2 * z.P + 3;
+                const long tokens = static_cast<long>(in.size()) / (z.H * head_inputs);
+                DLIB_CASSERT(tokens > 0 && static_cast<long>(in.size()) == tokens * z.H * head_inputs);
+                DLIB_CASSERT(static_cast<long>(dyn.size()) % tokens == 0);
+                z.S = static_cast<long>(dyn.size()) / tokens - 2 * z.R * z.N;
+                DLIB_CASSERT(z.S >= 0 && z.S <= z.N / 2 && z.S <= mamba3_max_angles);
+                z.Z = z.H * z.S + z.H * z.P * z.N + z.H * z.R * z.N + z.H * z.P;
+                z.B = sequences > 0 ? sequences : state_values / z.Z;
+                DLIB_CASSERT(z.B > 0 && (sequences > 0 || state_values == z.B * z.Z),
+                    "the state holds the states of whole sequences");
+                DLIB_CASSERT(tokens % z.B == 0);
+                z.T = tokens / z.B;
+                return z;
+            }
+        }
+
+        void mamba3_step(
+            tensor& out,
+            tensor& state,
+            resizable_tensor& checkpoints,
+            long chunk,
+            const tensor& in,
+            const tensor& dyn,
+            const tensor& norms,
+            const tensor& bias,
+            const tensor& misc,
+            const tensor& mxz,
+            const tensor& mo,
+            float eps
+        )
+        {
+            DLIB_CASSERT(chunk >= 0);
+            const mamba3_sizes z = mamba3_geometry(in, dyn, norms, bias, misc, mxz, mo,
+                static_cast<long>(state.size()), 0);
+            DLIB_CASSERT(static_cast<long>(out.size()) == z.B * z.T * z.H * z.P);
+            const long values = 2 * z.R + 2 * z.S + 3 * z.R * z.N;
+            DLIB_CASSERT(values <= mamba3_max_shared);
+            if (chunk > 0) checkpoints.set_size(z.B, (z.T + chunk - 1) / chunk, 1, z.Z);
+
+            const long threads = z.P < mamba3_min_threads ? mamba3_min_threads : z.P;
+            const dim3 blocks(static_cast<unsigned int>(z.H), static_cast<unsigned int>(z.B));
+            _cuda_mamba3_steps<<<blocks, static_cast<unsigned int>(threads), static_cast<size_t>(values) * sizeof(float)>>>(
+                out.device(), state.device(), chunk > 0 ? checkpoints.device() : nullptr, in.device(), dyn.device(),
+                norms.device(), bias.device(), misc.device(), mxz.device(), mo.device(), z.T, z.H, z.P, z.N, z.R, z.S,
+                chunk, eps);
+            CHECK_CUDA(cudaGetLastError());
+        }
+
         void mamba3_step(
             tensor& out,
             tensor& state,
@@ -4539,30 +5606,63 @@ namespace dlib
             float eps
         )
         {
-            const long N = static_cast<long>(norms.size()) / 2;
-            const long H = static_cast<long>(misc.size()) / 2;
-            DLIB_CASSERT(N >= 2 && N % 2 == 0 && H > 0);
-            const long R = static_cast<long>(bias.size()) / (2 * N * H);
-            DLIB_CASSERT(R > 0 && R <= mamba3_max_rank);
-            const long P = static_cast<long>(mo.size()) / (H * R);
-            DLIB_CASSERT(P > 0 && P <= mamba3_max_channels);
-            const long T = static_cast<long>(in.size()) / (H * (2 * P + 3));
-            DLIB_CASSERT(T > 0 && static_cast<long>(dyn.size()) % T == 0);
-            const long S = static_cast<long>(dyn.size()) / T - 2 * R * N;
-            DLIB_CASSERT(S >= 0 && S <= N / 2 && S <= mamba3_max_angles);
-            DLIB_CASSERT(static_cast<long>(bias.size()) == 2 * H * R * N && static_cast<long>(mo.size()) == H * R * P);
-            DLIB_CASSERT(static_cast<long>(mxz.size()) == 2 * H * R * P);
-            DLIB_CASSERT(static_cast<long>(in.size()) == T * H * (2 * P + 3));
-            DLIB_CASSERT(static_cast<long>(out.size()) == T * H * P);
-            DLIB_CASSERT(static_cast<long>(state.size()) == H * S + H * P * N + H * R * N + H * P);
-            const long values = 2 * R + 2 * S + 3 * R * N;
+            resizable_tensor unused;
+            mamba3_step(out, state, unused, 0, in, dyn, norms, bias, misc, mxz, mo, eps);
+        }
+
+        void mamba3_step_gradient(
+            tensor& in_grad,
+            tensor& dyn_grad,
+            tensor& norms_grad,
+            tensor& bias_grad,
+            tensor& misc_grad,
+            tensor& mxz_grad,
+            tensor& mo_grad,
+            const tensor& gradient_input,
+            const tensor& checkpoints,
+            long chunk,
+            const tensor& in,
+            const tensor& dyn,
+            const tensor& norms,
+            const tensor& bias,
+            const tensor& misc,
+            const tensor& mxz,
+            const tensor& mo,
+            float eps
+        )
+        {
+            DLIB_CASSERT(chunk > 0);
+            const mamba3_sizes z = mamba3_geometry(in, dyn, norms, bias, misc, mxz, mo, 0,
+                checkpoints.num_samples());
+            const long C = (z.T + chunk - 1) / chunk;
+            DLIB_CASSERT(checkpoints.k() == C && checkpoints.nr() == 1 && checkpoints.nc() == z.Z);
+            DLIB_CASSERT(static_cast<long>(gradient_input.size()) == z.B * z.T * z.H * z.P);
+            DLIB_CASSERT(in_grad.size() == in.size() && dyn_grad.size() == dyn.size());
+            DLIB_CASSERT(norms_grad.size() == norms.size() && bias_grad.size() == bias.size());
+            DLIB_CASSERT(misc_grad.size() == misc.size() && mxz_grad.size() == mxz.size() && mo_grad.size() == mo.size());
+            const long RN = z.R * z.N;
+            const long values = 12 * RN + 3 * z.P * z.R + 4 * z.S + 2 * z.N + 4 * z.R + 4;
             DLIB_CASSERT(values <= mamba3_max_shared);
 
-            const long threads = P < mamba3_min_threads ? mamba3_min_threads : P;
-            _cuda_mamba3_steps<<<static_cast<unsigned int>(H), static_cast<unsigned int>(threads),
+            const long KEPT = 6 + z.S + 2 * RN;
+            const long per_block = (chunk + 1) * z.P * z.N + chunk * KEPT + z.P * z.N + RN;
+            resizable_tensor scratch;
+            scratch.set_size(z.B * z.H, per_block);
+            dyn_grad = 0;
+            norms_grad = 0;
+            bias_grad = 0;
+            misc_grad = 0;
+            mxz_grad = 0;
+            mo_grad = 0;
+
+            const long threads = z.P < mamba3_min_threads ? mamba3_min_threads : z.P;
+            const dim3 blocks(static_cast<unsigned int>(z.H), static_cast<unsigned int>(z.B));
+            _cuda_mamba3_steps_gradient<<<blocks, static_cast<unsigned int>(threads),
                 static_cast<size_t>(values) * sizeof(float)>>>(
-                out.device(), state.device(), in.device(), dyn.device(), norms.device(), bias.device(),
-                misc.device(), mxz.device(), mo.device(), T, H, P, N, R, S, eps);
+                in_grad.device(), dyn_grad.device(), norms_grad.device(), bias_grad.device(), misc_grad.device(),
+                mxz_grad.device(), mo_grad.device(), scratch.device(), gradient_input.device(), checkpoints.device(),
+                in.device(), dyn.device(), norms.device(), bias.device(), misc.device(), mxz.device(), mo.device(),
+                z.T, z.H, z.P, z.N, z.R, z.S, chunk, eps);
             CHECK_CUDA(cudaGetLastError());
         }
 

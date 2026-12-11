@@ -1013,6 +1013,151 @@ namespace dlib
 
     } // namespace fused_transformer
 
+    // ----------------------------------------------------------------------------------------
+
+    namespace hybrid_transformer
+    {
+        /*!
+            WHAT THIS NAMESPACE REPRESENTS
+                The blocks of the hybrid decoders of the qwen3-next and qwen4 families, as
+                pieces a model composes: a mixer and a gated feed-forward sublayer, each a
+                pre-norm residual sublayer of the residual stream (no hyper-connections; a
+                model that wants them wraps the same mixers in hyper_block, as
+                slm_hybrid_ex.cpp does).
+
+                A mixer is a struct whose member alias template apply<SUBNET> is the mixing
+                layer over SUBNET, so that a stack takes the mixer as one type argument:
+                    - attention_mixer<d_model, num_heads, num_kv_heads, head_dim, rotary_dim,
+                      causal = true>: gated_gqa_attention, the attention of the family (gate
+                      of the output, QK-Norm, rotary embedding on the first rotary_dim values
+                      of each head). Requires num_heads to be a multiple of num_kv_heads, and
+                      rotary_dim to be even and at most head_dim. With causal == false every
+                      position reads every other one, and the padding of network_context is
+                      not read: it serves sets of positions without padding, such as the
+                      query rows of a classifier.
+                    - delta_mixer<d_model, key_heads, key_dim, value_heads, value_dim>:
+                      gated_deltanet, the linear attention of the family, whose state
+                      forgets through a gate and writes through the delta rule.
+                    - mamba3_mixer<d_model, heads, channels, state, rank, rotated>: mamba3,
+                      the state space layer of the olala family (linear_attention.h), whose
+                      state of bounded size summarizes the sequence read so far.
+                    - differential_mixer<d_model, num_heads, num_kv_heads, head_dim,
+                      tpa_rank>: differential_attention, the attention of the olala family
+                      (differential_attention.h).
+                The causal mixers read the left padding of network_context: padded steps
+                take no part in the attention and leave the states of a delta network and
+                of a Mamba-3 layer at zero.
+
+                The layers of the olala family differ in two ways: no norm and no residual
+                sum, each sublayer turning the state on its sphere towards its output
+                (geodesic_update_), and experts routed per token in a latent space beside a
+                shared expert (latent_moe).  geodesic_block and geodesic_stack compose them;
+                the layout of olala, four Mamba-3 layers then one attention, is
+                geodesic_stack<n, 5, mamba3_mixer<...>, differential_mixer<...>, ...>, over
+                embeddings brought to the unit sphere.
+        !*/
+
+        template <long d_model, long hidden, typename SUBNET>
+        using gated_feed_forward = sigmoid_gate<tag3, linear_no_bias<d_model, mult_prev1<silu<
+            linear_no_bias<hidden, skip2<tag1<linear_no_bias<hidden, tag2<tag3<SUBNET>>>>>>>>>>;
+        /*!
+            ensures
+                - The shared expert of the qwen4 family: for an input x,
+                      sigmoid(x . w) * W3 (silu(x W1) * (x W2))
+                  with W1 and W2 of hidden outputs and W3 of d_model outputs, all without
+                  bias. Its tags (tag1, tag2 and tag3) are resolved inside the sublayer.
+        !*/
+
+        template <typename MIXER, long d_model, long ffn_hidden, typename SUBNET>
+        using block = add_prev4<gated_feed_forward<d_model, ffn_hidden, rms_norm<tag4<
+            add_prev4<typename MIXER::template apply<rms_norm<tag4<SUBNET>>>>>>>>;
+        /*!
+            ensures
+                - One layer: x + mixer(rms_norm(x)), then y + gated_feed_forward(rms_norm(y)).
+                  The output keeps the shape of the input, (N, 1, T, d_model).
+        !*/
+
+        template <long num_layers, typename MIXER, long d_model, long ffn_hidden, typename SUBNET>
+        using stack = /* num_layers instances of block<MIXER, d_model, ffn_hidden, ...> */;
+        /*!
+            requires
+                - num_layers >= 0
+            ensures
+                - num_layers blocks of the same mixer over SUBNET; with num_layers == 0 it is
+                  SUBNET itself, which lets a model insert a layer between two stacks.
+        !*/
+
+        template <long num_layers, long period, typename MIXER, typename OTHER_MIXER, long d_model,
+            long ffn_hidden, typename SUBNET>
+        using interleaved_stack = /* num_layers blocks */;
+        /*!
+            requires
+                - num_layers >= 0, period > 0
+            ensures
+                - num_layers blocks over SUBNET, the block of rank r counted from the bottom
+                  (r = 1 for the first) taking OTHER_MIXER when r is a multiple of period and
+                  MIXER otherwise. The layout of Qwen 4, three gated delta networks then one
+                  gated attention, is interleaved_stack<n, 4, delta_mixer<...>,
+                  attention_mixer<...>, ...>.
+        !*/
+
+        template <long d_model, long hidden, typename SUBNET>
+        using squared_feed_forward = linear_no_bias<d_model, squared_relu<linear_no_bias<hidden, SUBNET>>>;
+        /*!
+            ensures
+                - The shared expert of the olala family: max(x W1, 0)^2 W2, W1 of hidden
+                  outputs and W2 of d_model outputs, without bias.
+        !*/
+
+        template <long d_model, long num_experts, long top_k, long expert_hidden, long latent_dim,
+            long shared_hidden, typename SUBNET>
+        using latent_moe = /* latent_experts beside squared_feed_forward, their sum */;
+        /*!
+            ensures
+                - The feed-forward sublayer of the olala family: for an input x,
+                      latent_experts(x) + squared_feed_forward<d_model, shared_hidden>(x)
+                  (experts.h). Its tags (tag5 and tag6) are resolved inside the sublayer.
+        !*/
+
+        template <long d_model, long num_experts, long top_k, long expert_hidden, long shared_hidden,
+            typename SUBNET>
+        using token_moe = /* token_experts beside the gated shared expert, their sum */;
+        /*!
+            ensures
+                - The feed-forward sublayer of the qwen4 family: for an input x,
+                      token_experts(x) + sigmoid(x . w) * gated_feed_forward<d_model, shared_hidden>(x)
+                  (experts.h, sigmoid_gate_ in layers_abstract.h), w being the parameters of the
+                  gate. Its tags (tag1 to tag3, tag5 and tag6) are resolved inside the sublayer. A
+                  model sets the balance of its experts on the layer, as experts.h describes.
+        !*/
+
+        template <typename MIXER, long DEPTH, long d_model, long num_experts, long top_k, long expert_hidden,
+            long latent_dim, long shared_hidden, typename SUBNET>
+        using geodesic_block = /* one layer of the olala family */;
+        /*!
+            requires
+                - DEPTH > 0
+            ensures
+                - One layer of rank DEPTH: y = geodesic_update(x, mixer(x)), then
+                  geodesic_update(y, latent_moe(y)), both with the depth DEPTH. The output
+                  keeps the shape of the input, (N, 1, T, d_model). Its tag (tag7) is
+                  resolved inside the layer.
+        !*/
+
+        template <long num_layers, long period, typename MIXER, typename OTHER_MIXER, long d_model,
+            long num_experts, long top_k, long expert_hidden, long latent_dim, long shared_hidden, typename SUBNET>
+        using geodesic_stack = /* num_layers geodesic blocks */;
+        /*!
+            requires
+                - num_layers >= 0, period >= 0
+            ensures
+                - num_layers geodesic_block over SUBNET, the block of rank r counted from the
+                  bottom (r = 1 for the first) taking OTHER_MIXER when period > 0 and r is a
+                  multiple of period, MIXER otherwise, and r as its depth.
+        !*/
+
+    } // namespace hybrid_transformer
+
     // The chained GQA namespace is re-exported as the default GQA
     // implementation at the end of transformer.h:
     //   using namespace gqa_transformer;

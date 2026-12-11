@@ -5938,6 +5938,108 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    class squared_relu_
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                This is an implementation of the EXAMPLE_COMPUTATIONAL_LAYER_ interface
+                defined above.  In particular, it applies max(x, 0)^2 to each value of its
+                input (tt::squared_relu()), the activation of the experts and of the shared
+                expert of the hybrid decoders of the olala family.  It computes its gradient
+                from its output (tt::squared_relu_gradient()), and so runs in place.
+        !*/
+
+    public:
+
+        squared_relu_(
+        );
+
+        template <typename SUBNET> void setup (const SUBNET& sub);
+        void forward_inplace(const tensor& input, tensor& output);
+        void backward_inplace(const tensor& computed_output, const tensor& gradient_input, tensor& data_grad, tensor& params_grad);
+        dpoint map_input_to_output(dpoint p) const;
+        dpoint map_output_to_input(dpoint p) const;
+        const tensor& get_layer_params() const;
+        tensor& get_layer_params();
+        /*!
+            These functions are implemented as described in the EXAMPLE_COMPUTATIONAL_LAYER_
+            interface.
+        !*/
+    };
+
+    template <typename SUBNET>
+    using squared_relu = add_layer<squared_relu_, SUBNET>;
+
+// ----------------------------------------------------------------------------------------
+
+    template <
+        long DEPTH,
+        template<typename> class tag
+        >
+    class geodesic_update_
+    {
+        /*!
+            REQUIREMENTS ON TEMPLATE ARGUMENTS
+                - DEPTH > 0
+
+            WHAT THIS OBJECT REPRESENTS
+                This is an implementation of the EXAMPLE_COMPUTATIONAL_LAYER_ interface
+                defined above: the residual update of the hybrid decoders of the olala
+                family, which keep their hidden states on a sphere instead of normalizing
+                them.  It reads the state x, the output of the layer tagged with tag, and
+                the output g of its block, the subnetwork it sits on, of the same shape, and
+                outputs x turned on its sphere towards the part of g tangent to it, as
+                tt::geodesic_update() describes, with the scale and the bias of the layer,
+                its two parameters, and DEPTH, the rank of the block in the network,
+                counted from 1.  The gradient reaches both x and g
+                (tt::geodesic_update_gradient()), and the scale and the bias.
+
+                setup() sets the scale to 1 and the bias to 0, unless set_scale_and_bias()
+                gave them first.  The weight decay multiplier starts at 0: the decay would
+                draw the scale towards 0.
+        !*/
+
+    public:
+
+        geodesic_update_(
+        );
+        /*!
+            ensures
+                - #get_learning_rate_multiplier() == 1
+                - #get_weight_decay_multiplier() == 0
+        !*/
+
+        float get_scale() const;
+        float get_bias() const;
+        void set_scale_and_bias(float scale, float bias);
+        /*!
+            ensures
+                - The two parameters of the turn, as a loader of trained weights sets them.
+        !*/
+
+        double get_learning_rate_multiplier() const;
+        double get_weight_decay_multiplier() const;
+        void set_learning_rate_multiplier(double val);
+        void set_weight_decay_multiplier(double val);
+
+        template <typename SUBNET> void setup (const SUBNET& sub);
+        template <typename SUBNET> void forward(const SUBNET& sub, resizable_tensor& output);
+        template <typename SUBNET> void backward(const tensor& gradient_input, SUBNET& sub, tensor& params_grad);
+        dpoint map_input_to_output(dpoint p) const;
+        dpoint map_output_to_input(dpoint p) const;
+        const tensor& get_layer_params() const;
+        tensor& get_layer_params();
+        /*!
+            These functions are implemented as described in the EXAMPLE_COMPUTATIONAL_LAYER_
+            interface.
+        !*/
+    };
+
+    template <long DEPTH, template<typename> class tag, typename SUBNET>
+    using geodesic_update = add_layer<geodesic_update_<DEPTH, tag>, SUBNET>;
+
+// ----------------------------------------------------------------------------------------
+
 }
 
 #endif // DLIB_DNn_LAYERS_ABSTRACT_H_

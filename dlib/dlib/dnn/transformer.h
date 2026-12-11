@@ -7,6 +7,9 @@
 #include "network_context.h"
 #include "layers.h"
 #include "lora_adapter.h"
+#include "linear_attention.h"
+#include "experts.h"
+#include "differential_attention.h"
 #include "solvers.h"
 #include <cstring>
 #include <vector>
@@ -1927,6 +1930,152 @@ namespace dlib
         using transformer_stack = typename transformer_stack_impl<num_layers, ACT, DO, d_model, num_heads, SUBNET>::type;
 
     } // namespace fused_transformer
+
+    // ----------------------------------------------------------------------------------------
+
+    /* The blocks of the hybrid decoders of the qwen3-next and qwen4 families, as reusable
+       pieces: a mixer (gated attention or gated delta network) and a gated feed-forward
+       sublayer, each a pre-norm residual sublayer, stacked uniformly or with a mixer of
+       another kind every few layers. See transformer_abstract.h for the contract. */
+    namespace hybrid_transformer
+    {
+        /* The gated attention of the family: output gate, QK-Norm and partial rotary embedding.
+           causal == false lets every position read every other one, for a set of positions
+           with no order of reading, such as the query rows of a classifier. */
+        template <long d_model, long num_heads, long num_kv_heads, long head_dim, long rotary_dim, bool causal = true>
+        struct attention_mixer
+        {
+            static_assert(num_heads % num_kv_heads == 0, "num_heads must be a multiple of num_kv_heads");
+            static_assert(rotary_dim % 2 == 0 && rotary_dim <= head_dim, "rotary_dim must be even and fit in a head");
+            template <typename SUBNET>
+            using apply = gated_gqa_attention<d_model, num_heads, num_kv_heads, head_dim, rotary_dim, SUBNET,
+                true, causal>;
+        };
+
+        /* The Mamba-3 mixer of the olala family: a state space layer whose state, of bounded
+           size, summarizes the sequence read so far, trainable and runnable on its own. */
+        template <long d_model, long heads, long channels, long state, long rank, long rotated>
+        struct mamba3_mixer
+        {
+            template <typename SUBNET>
+            using apply = mamba3<d_model, heads, channels, state, rank, rotated, SUBNET>;
+        };
+
+        // The gated delta network of the family: a linear attention with a forgetting gate.
+        template <long d_model, long key_heads, long key_dim, long value_heads, long value_dim>
+        struct delta_mixer
+        {
+            template <typename SUBNET>
+            using apply = gated_deltanet<d_model, key_heads, key_dim, value_heads, value_dim, SUBNET>;
+        };
+
+        /* The shared expert of the family: a gated linear unit, silu(x W1) * (x W2) then W3,
+           weighed by sigmoid(x . w). Its tags (1, 2 and 3) stay inside the sublayer. */
+        template <long d_model, long hidden, typename SUBNET>
+        using gated_feed_forward = sigmoid_gate<tag3, linear_no_bias<d_model, mult_prev1<silu<
+            linear_no_bias<hidden, skip2<tag1<linear_no_bias<hidden, tag2<tag3<SUBNET>>>>>>>>>>;
+
+        // A layer: the mixer, then the gated feed-forward, each a pre-norm residual sublayer.
+        template <typename MIXER, long d_model, long ffn_hidden, typename SUBNET>
+        using block = add_prev4<gated_feed_forward<d_model, ffn_hidden, rms_norm<tag4<
+            add_prev4<typename MIXER::template apply<rms_norm<tag4<SUBNET>>>>>>>>;
+
+        /* The layers of rank 1 to remaining counted from the bottom, the layer of rank r taking
+           OTHER_MIXER when r is a multiple of period and MIXER otherwise. */
+        template <long remaining, long period, typename MIXER, typename OTHER_MIXER, long d_model,
+            long ffn_hidden, typename SUBNET>
+        struct stack_impl
+        {
+            using mixer = typename std::conditional<(period > 0 && remaining % period == 0),
+                OTHER_MIXER, MIXER>::type;
+            using type = block<mixer, d_model, ffn_hidden, typename stack_impl<remaining - 1, period,
+                MIXER, OTHER_MIXER, d_model, ffn_hidden, SUBNET>::type>;
+        };
+        template <long period, typename MIXER, typename OTHER_MIXER, long d_model, long ffn_hidden,
+            typename SUBNET>
+        struct stack_impl<0, period, MIXER, OTHER_MIXER, d_model, ffn_hidden, SUBNET>
+        {
+            using type = SUBNET;
+        };
+
+        // num_layers layers of the same mixer.
+        template <long num_layers, typename MIXER, long d_model, long ffn_hidden, typename SUBNET>
+        using stack = typename stack_impl<num_layers, 0, MIXER, MIXER, d_model, ffn_hidden, SUBNET>::type;
+
+        /* num_layers layers whose every period-th layer, counted from the bottom, takes
+           OTHER_MIXER: three gated delta networks then one gated attention, as in Qwen 4, is
+           interleaved_stack<num_layers, 4, delta_mixer<...>, attention_mixer<...>, ...>. */
+        template <long num_layers, long period, typename MIXER, typename OTHER_MIXER, long d_model,
+            long ffn_hidden, typename SUBNET>
+        using interleaved_stack = typename stack_impl<num_layers, period, MIXER, OTHER_MIXER, d_model,
+            ffn_hidden, SUBNET>::type;
+
+        /* The attention of the olala family: tensor products, token shift, normalized queries
+           and keys that the logarithm of the positions scales, differential heads and a gate. */
+        template <long d_model, long num_heads, long num_kv_heads, long head_dim, long tpa_rank>
+        struct differential_mixer
+        {
+            template <typename SUBNET>
+            using apply = differential_attention<d_model, num_heads, num_kv_heads, head_dim, tpa_rank, SUBNET>;
+        };
+
+        // The shared expert of the olala family: max(x W1, 0)^2, then W2.
+        template <long d_model, long hidden, typename SUBNET>
+        using squared_feed_forward = linear_no_bias<d_model, squared_relu<linear_no_bias<hidden, SUBNET>>>;
+
+        /* The feed-forward sublayer of the olala family: the routed experts, in their latent
+           space, beside the shared expert, both reading the state. Its tags (5 and 6) stay inside
+           the sublayer. */
+        template <long d_model, long num_experts, long top_k, long expert_hidden, long latent_dim,
+            long shared_hidden, typename SUBNET>
+        using latent_moe = add_prev6<squared_feed_forward<d_model, shared_hidden, skip5<tag6<latent_experts<
+            d_model, num_experts, top_k, expert_hidden, latent_dim, tag5<SUBNET>>>>>>;
+
+        /* The feed-forward sublayer of the qwen4 family: the routed experts beside the shared
+           expert that sigmoid(x . w) weighs. Its tags (1 to 3, 5 and 6) stay inside the sublayer. */
+        template <long d_model, long num_experts, long top_k, long expert_hidden, long shared_hidden,
+            typename SUBNET>
+        using token_moe = add_prev6<sigmoid_gate<tag5, gated_feed_forward<d_model, shared_hidden, skip5<tag6<
+            token_experts<d_model, num_experts, top_k, expert_hidden, tag5<SUBNET>>>>>>>;
+
+        /* A layer of the olala family, of rank DEPTH from 1: the mixer, then the experts, each
+           turning the state on its sphere towards its output (geodesic_update) where the other
+           families add it. The state is normalized by no layer. Its tag (7) stays inside the
+           layer. */
+        template <typename MIXER, long DEPTH, long d_model, long num_experts, long top_k, long expert_hidden,
+            long latent_dim, long shared_hidden, typename SUBNET>
+        using geodesic_block = geodesic_update<DEPTH, tag7, latent_moe<d_model, num_experts, top_k, expert_hidden,
+            latent_dim, shared_hidden, tag7<geodesic_update<DEPTH, tag7, typename MIXER::template apply<
+            tag7<SUBNET>>>>>>;
+
+        /* The layers of rank 1 to remaining of the olala family, the layer of rank r taking
+           OTHER_MIXER when r is a multiple of period and MIXER otherwise. */
+        template <long remaining, long period, typename MIXER, typename OTHER_MIXER, long d_model,
+            long num_experts, long top_k, long expert_hidden, long latent_dim, long shared_hidden, typename SUBNET>
+        struct geodesic_stack_impl
+        {
+            using mixer = typename std::conditional<(period > 0 && remaining % period == 0),
+                OTHER_MIXER, MIXER>::type;
+            using type = geodesic_block<mixer, remaining, d_model, num_experts, top_k, expert_hidden, latent_dim,
+                shared_hidden, typename geodesic_stack_impl<remaining - 1, period, MIXER, OTHER_MIXER, d_model,
+                num_experts, top_k, expert_hidden, latent_dim, shared_hidden, SUBNET>::type>;
+        };
+        template <long period, typename MIXER, typename OTHER_MIXER, long d_model, long num_experts, long top_k,
+            long expert_hidden, long latent_dim, long shared_hidden, typename SUBNET>
+        struct geodesic_stack_impl<0, period, MIXER, OTHER_MIXER, d_model, num_experts, top_k, expert_hidden,
+            latent_dim, shared_hidden, SUBNET>
+        {
+            using type = SUBNET;
+        };
+
+        /* num_layers layers of the olala family: four Mamba-3 layers then one differential
+           attention is geodesic_stack<num_layers, 5, mamba3_mixer<...>, differential_mixer<...>, ...>. */
+        template <long num_layers, long period, typename MIXER, typename OTHER_MIXER, long d_model,
+            long num_experts, long top_k, long expert_hidden, long latent_dim, long shared_hidden, typename SUBNET>
+        using geodesic_stack = typename geodesic_stack_impl<num_layers, period, MIXER, OTHER_MIXER, d_model,
+            num_experts, top_k, expert_hidden, latent_dim, shared_hidden, SUBNET>::type;
+
+    } // namespace hybrid_transformer
 
     // Default to canonical transformer implementation
     using namespace gqa_transformer;
