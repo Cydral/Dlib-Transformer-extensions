@@ -226,7 +226,9 @@ namespace dlib
         inline std::string read_version (std::istream& in, const std::string& name)
         {
             unsigned long size = 0;
-            deserialize(size, in);
+            /* Qualified: MSVC without /permissive- lets the friends deserialize() of the classes of dlib::impl,
+               such as those of shape_predictor.h, hide the overloads of dlib from an unqualified call. */
+            dlib::deserialize(size, in);
             if (size > 64)
                 throw serialization_error("Unexpected version found while deserializing dlib::" + name + ".");
             std::string version(size, '\0');
