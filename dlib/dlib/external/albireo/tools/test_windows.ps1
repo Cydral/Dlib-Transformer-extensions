@@ -33,6 +33,9 @@
     state, its models, its engines, each described within its time limit, with the devices they
     found, the models that came with it, a question and the vectors of two texts through the
     OpenAI interface, and a sentence read aloud through its speech route.
+    Each step that runs a test program writes its output in %TEMP%\albireo-tests, in a file
+    named after the step (service-files.log for the files of the service), which the next run of
+    the step replaces.
     The exit code is the number of failed steps.
 #>
 param(
@@ -60,7 +63,10 @@ function Add-Result([string]$step, [string]$result, [string]$detail, [double]$se
 
 # Runs a program, then checks that its output holds a pattern.
 function Invoke-Check([string]$step, [string]$pattern, [string]$program, [string[]]$arguments) {
+    # The log of a step holds its last run, whatever its result, so that no earlier failure stays behind.
+    $log = Join-Path $logs (($step -replace '[^A-Za-z0-9]+', '-') + ".log")
     if (-not (Test-Path $program)) {
+        Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
         Add-Result $step "SKIP" "no $program" 0
         return $null
     }
@@ -69,13 +75,12 @@ function Invoke-Check([string]$step, [string]$pattern, [string]$program, [string
     $code = $LASTEXITCODE
     $watch.Stop()
     $text = $output -join "`n"
+    Set-Content -Path $log -Value $text -Encoding UTF8
     $found = @($output | Where-Object { $_ -match $pattern })
     if ($code -eq 0 -and $found.Count -gt 0) {
         Add-Result $step "PASS" $found[0] $watch.Elapsed.TotalSeconds
     }
     else {
-        $log = Join-Path $logs (($step -replace '[^A-Za-z0-9]+', '-') + ".log")
-        Set-Content -Path $log -Value $text -Encoding UTF8
         Add-Result $step "FAIL" "exit $code, output in $log" $watch.Elapsed.TotalSeconds
     }
     return $text

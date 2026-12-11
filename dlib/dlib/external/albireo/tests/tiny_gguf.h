@@ -407,7 +407,7 @@ namespace albireo_test
             add("output_hc_norm.weight", { u(S) }, 1.0f, 0.2f, type_f32);
             add("output_hc_down.weight", { u(S), u(rank) }, 0.0f, 0.4f, type_bf16);
             add("output_hc_up.weight", { u(rank), u(S) }, 0.0f, 0.4f, type_bf16);
-            add("per_layer_token_embd.weight", { u(ple_dim), u(offsets.back() + sizes.back()) }, 0.0f, 0.8f, type_bf16);
+            add("per_layer_token_embd.weight", { u(ple_dim), offsets.back() + sizes.back() }, 0.0f, 0.8f, type_bf16);
             for (long l = 0; l < layers; ++l)
             {
                 const std::string p = "blk." + std::to_string(l) + ".";
