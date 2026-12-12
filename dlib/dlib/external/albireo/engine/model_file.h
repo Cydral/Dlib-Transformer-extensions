@@ -80,7 +80,9 @@ namespace albireo
                 host stores them, or lie beside it in the files of the same name with their
                 own numbers (name-00001-of-00003.gguf, name-00002-of-00003.gguf...).  Each
                 part ends where the data of its last tensor ends, and the tensors of all the
-                parts make up the model.
+                parts make up the model.  A model that llama.cpp merged from its parts back
+                into one file keeps the keys of the parts with split.count at 0, and opens as
+                a model in one piece.
         !*/
     public:
         explicit model_file(const std::string& utf8_path);

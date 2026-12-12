@@ -2831,7 +2831,9 @@ int main(int argc, char** argv)
                 {"model": "gpt-5.4-pro", "id": "pro", "status": "succeeded", "object": "deployment"},
                 {"model": "gpt-4.1-2025-04-14.ft-0123abcd", "id": "tuned", "status": "succeeded",
                     "object": "deployment"},
-                {"model": "DeepSeek-V4-Pro", "id": "v4", "status": "succeeded", "object": "deployment"}],
+                {"model": "DeepSeek-V4-Pro", "id": "v4", "status": "succeeded", "object": "deployment"},
+                {"model": "mistral-large-4-latest", "id": "large", "status": "succeeded", "object": "deployment"},
+                {"model": "mistral-medium-3-5", "id": "medium", "status": "succeeded", "object": "deployment"}],
                 "object": "list"})", "application/json");
         });
         relay_server.Post("/openai/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
@@ -3746,7 +3748,8 @@ int main(int argc, char** argv)
             };
             const json astra = deployment("astra-prod"), deepseek = deployment("deepseek");
             const json sonnet = deployment("sonnet"), tuned = deployment("tuned"), v4 = deployment("v4");
-            check(deployments["ok"].as_bool(false) && names == "astra-prod deepseek sonnet tuned v4 "
+            const json large = deployment("large"), medium = deployment("medium");
+            check(deployments["ok"].as_bool(false) && names == "astra-prod deepseek sonnet tuned v4 large medium "
                 && astra["deployed"].as_string() == "gpt-6.2-astra" && astra["known"].as_bool(false)
                 && astra["name"].as_string() == "GPT-6.2 Astra" && astra["context"].as_int(0) == 922000
                 && astra["efforts"].size() == 5 && deepseek["known"].is_bool() && !deepseek["known"].as_bool(true)
@@ -3759,6 +3762,16 @@ int main(int argc, char** argv)
                 "the deployments of models of chat of a resource of Microsoft Foundry come with the traits of the "
                 "models known, a model fine-tuned with those of its base, without the models that the responses "
                 "serve alone (" + deployments.dump().substr(0, 400) + ")");
+            check(large["known"].as_bool(false) && large["name"].as_string() == "Mistral Large 4"
+                && large["thinking"].as_string() == "always" && large["efforts"].size() == 3
+                && large["efforts"][0].as_string() == "low" && large["default_effort"].as_string() == "high"
+                && large["context"].as_int(0) == 1000000 && large["max_output"].as_int(0) == 384000
+                && large["images"].as_bool(false) && medium["known"].as_bool(false)
+                && medium["name"].as_string() == "Mistral Medium 3.5" && medium["thinking"].as_string() == "toggle"
+                && medium["efforts"].size() == 0,
+                "Mistral Large 4 deployed under its name of the catalog of Foundry always reasons at low, medium or "
+                "high, high by default, and Mistral Medium 3.5 has its reasoning turned on or off (" + large.dump()
+                + " | " + medium.dump() + ")");
             albireo::relay_settings wrong = resource;
             wrong.secret = "wrong-foundry-key";
             const json refusal = relay.test(wrong);
@@ -3852,6 +3865,49 @@ int main(int argc, char** argv)
                 && !kept.contains("max_completion_tokens") && !kept.contains("reasoning_effort"),
                 "a deployment of a model of another publisher that reasons keeps the sampling of the request ("
                 + partner->error + " | " + kept.dump().substr(0, 300) + ")");
+
+            /*
+                The levels of the models of Mistral: Mistral Large 4 takes the level of the request,
+                its own default without one, and its lowest level, low, for a request that turns the
+                reasoning off; Mistral Medium 3.5 reasons at high when the reasoning is on, and takes
+                none when it is off.
+            */
+            auto mistral = [&](const std::string& deployed, const char* effort, int reasoning) {
+                set_relay([&](albireo::relay_settings& r) {
+                    r.provider = "foundry";
+                    r.url = "https://res-1.openai.azure.com";
+                    r.model = deployed;
+                    r.secret = foundry_key;
+                });
+                json q = json::object();
+                q["model"] = albireo::relay_model_id;
+                q["stream"] = true;
+                q["messages"] = json::parse_or_null("[{\"role\": \"user\", \"content\": \"Bonjour\"}]");
+                q["temperature"] = 0.7;
+                if (effort) q["reasoning_effort"] = effort;
+                if (reasoning >= 0) q["reasoning"] = reasoning == 1;
+                std::shared_ptr<answer> m;
+                int s = 0;
+                std::string c;
+                const bool ok = ask(q, m, s, c) && m->content == "Bonjour Foundry";
+                const json sent_body = seen().body;
+                return ok ? sent_body : json();
+            };
+            const json large_low = mistral("large", nullptr, 0), large_medium = mistral("large", "medium", 0);
+            const json large_default = mistral("large", nullptr, -1), large_on = mistral("large", nullptr, 1);
+            const json medium_off = mistral("medium", nullptr, 0), medium_on = mistral("medium", nullptr, 1);
+            const json medium_default = mistral("medium", nullptr, -1);
+            check(large_low["reasoning_effort"].as_string() == "low" && large_low["model"].as_string() == "large"
+                && large_low["temperature"].as_double(0) == 0.7
+                && large_medium["reasoning_effort"].as_string() == "medium"
+                && large_default.is_object() && !large_default.contains("reasoning_effort")
+                && large_on.is_object() && !large_on.contains("reasoning_effort")
+                && medium_off["reasoning_effort"].as_string() == "none"
+                && medium_on["reasoning_effort"].as_string() == "high"
+                && medium_default.is_object() && !medium_default.contains("reasoning_effort"),
+                "Mistral Large 4 takes the level of the request, its own default, and low when the reasoning is "
+                "turned off; Mistral Medium 3.5 reasons at high or takes none (" + large_low.dump().substr(0, 200)
+                + " | " + medium_off.dump().substr(0, 200) + ")");
 
             // A deployment of a model of Anthropic: the interface of the messages of the resource.
             set_relay([&](albireo::relay_settings& r) {

@@ -7,8 +7,8 @@
 // installer over an installation.
 #define ALBIREO_VERSION_MAJOR 1
 #define ALBIREO_VERSION_MINOR 1
-#define ALBIREO_VERSION_PATCH 5
-#define ALBIREO_VERSION "1.1.5"
+#define ALBIREO_VERSION_PATCH 6
+#define ALBIREO_VERSION "1.1.6"
 
 #define ALBIREO_PRODUCT_NAME "Albireo"
 // The edition of this version, shown beside its name by every program.

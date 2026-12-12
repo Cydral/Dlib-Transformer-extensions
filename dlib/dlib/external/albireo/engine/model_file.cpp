@@ -156,9 +156,11 @@ namespace albireo
         const uint64_t end = add_part(first, 0, 1, 1);
         const dlib::gguf_reader& g = *readers_.front();
         const int64_t count = g.get_int("split.count", 1);
-        if (count < 1 || count > 999) throw std::runtime_error("the model metadata holds an invalid split.count");
-        // A model in one file: the reader checked that each tensor lies within it.
-        if (count == 1) return;
+        if (count < 0 || count > 999) throw std::runtime_error("the model metadata holds an invalid split.count");
+        /* A model in one file, which includes a model that llama.cpp merged from its parts back
+           into one file: that file keeps the keys of the parts, with split.count at 0.  The
+           reader checked that each tensor lies within the file. */
+        if (count <= 1) return;
         if (g.get_int("split.no", 0) != 0)
             throw std::runtime_error(utf8_path + " is not the first part of the model it belongs to");
         const long parts = static_cast<long>(count);

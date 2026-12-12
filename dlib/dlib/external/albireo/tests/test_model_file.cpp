@@ -378,6 +378,19 @@ int main(int argc, char** argv)
         damaged("rows of 80 values in blocks of 32", b);
     }
 
+    // A model that llama.cpp merged from its parts back into one file, whose split.count is 0.
+    {
+        const tiny_gguf merged = albireo_test::tiny_gguf_writer().merged_split(true).build();
+        expect(merged.find("kv split.count") != nullptr, "no field kv split.count");
+        expect(merged.save(path, merged.bytes), "write the merged model");
+        const std::string r = load(path);
+        expect(r.empty(), "the model merged by llama.cpp does not load: " + r);
+        std::printf("  model merged by llama.cpp (split.count 0): %s\n",
+            r.empty() ? "loaded, one pass computed" : r.c_str());
+        damaged("a split.count of 1000", merged.with("kv split.count", 1000));
+        damaged("a file in one piece that declares two parts", merged.with("kv split.count", 2));
+    }
+
     std::remove(path.c_str());
     std::printf("  %ld damaged files refused, no allocation beyond %zu MB\n", cases, allocation_limit >> 20);
     large_file(model, folder);

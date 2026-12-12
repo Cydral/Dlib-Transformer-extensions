@@ -1011,7 +1011,9 @@ with the SHA-256 of the file they make, and the service writes them one after th
 file; the engine reads the parts of such a file, and the parts that lie in files of their own beside
 the first one (`name-00001-of-00003.gguf`, `name-00002-of-00003.gguf`...), whose first part the
 runtime library opens. An import reads a model in parts from one file that holds them in their
-order (`copy /b` on Windows), and refuses a part alone with the reason. The table of the per-layer
+order (`copy /b` on Windows), and refuses a part alone with the reason. A model that llama.cpp
+merged from its parts back into one file keeps the keys of the parts with `split.count` at 0, as
+Qwen2.5 Coder 7B of the catalog does, and opens as a model in one piece. The table of the per-layer
 embeddings holds 20.5 billion of the 55.5 billion parameters of the file; the active parameters of
 the catalog count of it the few rows a token reads. The projector of the images and the multi-token
 prediction layer that the authors publish in files of their own are not read.
@@ -1236,7 +1238,7 @@ works, an answer being written, a model that loads, a download or its start, the
 its frame at rest and its lit frame, whose stars sparkle, every 0.6 second; with the animations of
 Windows turned off (Settings, Accessibility, Visual effects), the lit frame stays without blinking.
 The icon reads the service every two seconds while something changes and every five seconds
-otherwise. Its tooltip always starts with the product and its version, "Albireo 1.1.5", then gives
+otherwise. Its tooltip always starts with the product and its version, "Albireo 1.1.6", then gives
 the engine of the inference that runs, with the device it computes on, its state and its speed
 ("engine CUDA · ready"), and an update ready. The names of the models stay in the windows, which
 take them from the catalog: the engine knows a model by the name written in its file. Every change
@@ -1352,7 +1354,9 @@ export once discussions or projects changed since the last export and that expor
 or, without any export yet, once the oldest of them is; "Export now" writes the file and "Later"
 postpones the reminder by a day. An imported file that holds every stored discussion and project
 counts as the export it is, the deletion of everything forgets the last export, and the Data tab
-tells the time of the last export.
+tells the time of the last export. A question that a suggestion of the home screen wrote, sent
+unchanged, carries `"origin": "suggestion"` in the export, so that the tools that read an export can
+leave these questions out without comparing their texts to the suggestions of a version.
 
 The fields where the user writes for the model, the composer, a question being edited, the global
 instructions of the settings, the instructions of a project and the memory, draw their markdown as
@@ -2065,7 +2069,7 @@ configures them and starts the new service. The installer of an update made out 
 steps in `<data>\logs\setup-progress.json` (the version, the version it replaces, the step `stop`,
 `copy` with its progress, `configure` or `start`, and the time of its last change), which it removes
 at its end. Meanwhile the icon blinks gray and lit, its tooltip names the step, "installing version
-1.1.5: copy of the programs, 45 %", and it gives no warning that the service does not answer: the
+1.1.6: copy of the programs, 45 %", and it gives no warning that the service does not answer: the
 warning comes once the steps stop changing for ten minutes, or once the update has ended without a
 service that answers. The entry of the menu that installs the update announces these minutes. Once
 the new service answers, the installer starts the icon of the new version in the session of each
@@ -2428,6 +2432,14 @@ what was given for each of them:
 | `copilot` | `https://api.githubcopilot.com`, or the base that the sign-in finds for the account | the token of the sign-in through GitHub, or a fine-grained token of GitHub (`Authorization: Bearer`) | the models of chat of the account, below |
 | `foundry` | an endpoint of a resource of Microsoft Foundry, `https://<resource>.openai.azure.com`, `https://<resource>.services.ai.azure.com` or `https://<resource>.cognitiveservices.azure.com`, or the root of a gateway | a key of the resource (`api-key`) | the deployments of the resource, below |
 
+An engine of the interface of OpenAI gives its reasoning in `reasoning_content` or `reasoning` and
+its answer in `content`, a string. The engines of Mistral that reason write a list of typed blocks
+there instead, in a stream as in an answer sent whole, and the relay reads both forms: a block
+`text` is a piece of the answer, a block `thinking`, a string or a list of blocks `text`, a piece
+of the reasoning, in the order of the list, and the list that ends the reasoning of a stream gives
+the end of the reasoning, then the beginning of the answer. A block of another type is left out.
+Pseudalis restores the values of these pieces as it restores those of the strings.
+
 Ollama ended its free plan on 31 August 2026: an account without subscription, Pay as you go, pays
 each request by its tokens with the credits it bought. The relay offers the models of the lowest
 prices per token of its table ([ollama.com/pricing](https://ollama.com/pricing)), under the names
@@ -2548,11 +2560,18 @@ GPT-5.6, GPT-5.5, GPT-5.4 and its mini and nano, GPT-5.2, GPT-5.1, GPT-5 and its
 o4-mini, o3, o3-mini, o1, GPT-4.1 and GPT-4o), each with the levels of effort of its page, the
 o-series and GPT-5 mini and nano taking `low`, `medium` and `high`; the models of DeepSeek, Moonshot
 AI, xAI, Meta, Microsoft and Mistral that Azure sells directly, with gpt-oss, which take no level of
-effort; and the models of Anthropic above. A model fine-tuned takes the traits of its base, its name
-read without its suffix `.ft-` and its version. A deployment of another model takes the context, the
-tokens of the answer, the images and the reasoning given on the page, as an `openai` engine does; a
-deployment named after its model, `gpt-6.1-terra` or `claude-sonnet-5-5` for instance, takes the
-traits and the interface of that model without the list. The deployments of the models of Anthropic
+effort, apart from Mistral Large 4 (`mistral-large-4`, `mistral-large-4-0` or
+`mistral-large-4-latest`), which always reasons, with the efforts `low`, `medium` and `high`, `high`
+by default, a context of 1000000 tokens, images and answers of 384000 tokens at most, the value
+given to the deployment of the tests, since Mistral and Microsoft publish no bound, and Mistral
+Medium 3.5, whose reasoning is turned on (`high`) or off (`none`), after the pages of Mistral
+([reasoning](https://docs.mistral.ai/inference/conversations/reasoning),
+[mistral-large-4-0](https://docs.mistral.ai/models/mistral-large-4-0)); and the models of Anthropic
+above. A model fine-tuned takes the traits of its base, its name read without its suffix `.ft-` and
+its version. A deployment of another model takes the context, the tokens of the answer, the images
+and the reasoning given on the page, as an `openai` engine does; a deployment named after its model,
+`gpt-6.1-terra` or `claude-sonnet-5-5` for instance, takes the traits and the interface of that
+model without the list. The deployments of the models of Anthropic
 answer through the interface of the messages of the resource,
 `https://<resource>.services.ai.azure.com/anthropic/v1/messages`, in the form the relay writes for
 Claude, with `anthropic-version: 2023-06-01`; the others through its chat completions,
@@ -2656,7 +2675,7 @@ substitutes.
 
 | Route | Answer |
 |-------|--------|
-| `POST /v1/chat/completions` with `"model": "albireo-relay"` | the answer of the external engine, whole or streamed, its reasoning in `reasoning_content`; `reasoning_effort` gives the level of effort among those of the model, `reasoning` turns on or off the reasoning of a model that takes no level; `"web_search": true` has Claude or a model of OpenAI search the web |
+| `POST /v1/chat/completions` with `"model": "albireo-relay"` | the answer of the external engine, whole or streamed, its reasoning in `reasoning_content`; `reasoning_effort` gives the level of effort among those of the model, `reasoning` turns on or off the reasoning of a model that takes no level, and `"reasoning": false` without a level gives a model that always reasons the lowest of its levels, `none` when it takes it; `"web_search": true` has Claude or a model of OpenAI search the web |
 | `GET /v1/models` | `albireo-relay` once the relay is ready, with its provider, its model, its inputs and its context |
 | `GET /albireo/v1/relay` | the providers, their models with their traits, the state of the relay and of Pseudalis, without address nor key |
 | `POST /albireo/v1/relay/test` | administration: the models of the provider that the given settings reach, the mask standing for the stored key under the same rule, with `url` when the interface answers at another base than the address typed, for `copilot` the traits of each model in `details` and the account of the token in `user`, and for `foundry` the deployments of the resource in `models` with the traits of their models in `details`, `deployed` naming the model of each one and `known` telling whether the relay knows it; a failure gives its `code` (`relay_http_key`, `relay_http_credit`, `relay_http_address`, `relay_unreachable`...), the HTTP status in `args.s` and the message of the engine in `detail` |
@@ -2699,15 +2718,16 @@ ready relay puts a padlock beside the Send button: closed while the discussion i
 computer, red and open, with the name of the external model, while its questions leave the computer.
 The discussion keeps its choice for the provider, the model, the address and the pseudonymization it
 was made for, another one since asking for a new click; the button of the reasoning becomes a menu
-of the levels of effort of the external model when it takes some, its default first; the Agent
-button is disabled, and the Web button searches the web through Claude or a model of OpenAI, off
-while the relay pseudonymizes, a choice that holds for the model it was made for, so that a relay
-that lapses hands no search of the web to a model of the computer. An answer of the relay shows the
-name of the external model below it from its first moment, as the answers of the models of the
-computer show theirs. The images go to the external model when it reads them and the
-pseudonymization is off; otherwise the model of the computer that reads images, the one of the
-general function first, describes each of them, its text copied in full, and the description takes
-its place, kept for the next turns of the discussion.
+of the levels of effort of the external model when it takes some, its default first, the questions
+then giving the level chosen and no reasoning to turn on or off, so that the default of the menu
+stays the default of the model; the Agent button is disabled, and the Web button searches the web
+through Claude or a model of OpenAI, off while the relay pseudonymizes, a choice that holds for the
+model it was made for, so that a relay that lapses hands no search of the web to a model of the
+computer. An answer of the relay shows the name of the external model below it from its first
+moment, as the answers of the models of the computer show theirs. The images go to the external
+model when it reads them and the pseudonymization is off; otherwise the model of the computer that
+reads images, the one of the general function first, describes each of them, its text copied in
+full, and the description takes its place, kept for the next turns of the discussion.
 
 ### Pseudonymization through Pseudalis
 

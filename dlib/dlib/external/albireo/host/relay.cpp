@@ -147,8 +147,13 @@ namespace albireo
 
         /*
             The models of the other publishers that Microsoft Foundry sells directly, with the
-            traits of its catalog (December 2026): those that reason there take no level of effort,
-            and their requests keep their sampling and max_tokens.
+            traits of its catalog (December 2026), whose requests keep their sampling and
+            max_tokens.  Those that reason take no level of effort, apart from the models of
+            Mistral (docs.mistral.ai): Mistral Large 4, under the names of Mistral and of the
+            catalog of Foundry, always reasons, takes low, medium and high, high by default, and
+            refuses none; Mistral and Microsoft publish no bound of its answer, which takes the
+            384000 tokens given to the deployment of the tests.  Mistral Medium 3.5 takes the
+            levels high and none, so that its reasoning turns on at high and off at none (toggle).
         */
         const known_model foundry_partner_models[] = {
             { "deepseek-v4-pro", "DeepSeek V4 Pro", 1000000, 384000, false, "always", "", "" },
@@ -167,7 +172,11 @@ namespace albireo
                 "" },
             { "llama-3.3-70b-instruct", "Llama 3.3 70B", 128000, 8192, false, "none", "", "" },
             { "mai-thinking-1", "MAI-Thinking-1", 256000, 64000, false, "always", "", "" },
-            { "mistral-medium-3-5", "Mistral Medium 3.5", 128000, 128000, true, "none", "", "" },
+            { "mistral-large-4", "Mistral Large 4", 1000000, 384000, true, "always", "low medium high", "high" },
+            { "mistral-large-4-0", "Mistral Large 4", 1000000, 384000, true, "always", "low medium high", "high" },
+            { "mistral-large-4-latest", "Mistral Large 4", 1000000, 384000, true, "always", "low medium high",
+                "high" },
+            { "mistral-medium-3-5", "Mistral Medium 3.5", 128000, 128000, true, "toggle", "", "" },
             { "gpt-oss-120b", "gpt-oss-120b", 131072, 131072, false, "always", "", "" },
             { "gpt-oss-20b", "gpt-oss-20b", 131072, 131072, false, "always", "", "" },
         };
@@ -288,6 +297,14 @@ namespace albireo
         bool has_effort(const relay_model& m, const std::string& level)
         {
             return std::find(m.efforts.begin(), m.efforts.end(), level) != m.efforts.end();
+        }
+
+        // The lowest of the levels of effort that m takes, from none to max, empty when it takes none of them.
+        std::string lowest_effort(const relay_model& m)
+        {
+            for (const char* level : { "none", "minimal", "low", "medium", "high", "xhigh", "max" })
+                if (has_effort(m, level)) return level;
+            return std::string();
         }
 
         /*
@@ -1619,8 +1636,13 @@ namespace albireo
                 const long long n = request[k].as_int(0);
                 if (n > 0) body[k] = std::min<long long>(n, m.max_output > 0 ? m.max_output : n);
             }
+            /*
+                A model whose reasoning turns on and off takes the level none to turn it off: those of
+                the cloud of Ollama, and Mistral Medium 3.5 on Microsoft Foundry.
+            */
             if (!effort.empty()) body["reasoning_effort"] = effort;
-            else if (reasoning_off && r.provider == "ollama") body["reasoning_effort"] = "none";
+            else if (reasoning_off && (r.provider == "ollama" || r.provider == "foundry"))
+                body["reasoning_effort"] = "none";
             return body;
         }
 
@@ -1832,6 +1854,40 @@ namespace albireo
             if (stop == "max_tokens" || stop == "model_context_window_exceeded") return "length";
             if (stop == "refusal") return "content_filter";
             return "stop";
+        }
+
+        /*
+            The content of a message or of a delta of the interface of OpenAI, given to emit: a
+            string is a piece of the answer.  The engines of Mistral that reason write a list of
+            typed blocks instead, in their answers sent whole and in their streams, where the list
+            that ends the reasoning also holds the first piece of the answer: a block "text" is a
+            piece of the answer, a block "thinking" a piece of the reasoning, its field thinking
+            being a string or a list of blocks "text" whose texts follow each other.  The pieces
+            go in the order of the list, and a block of another type is left out.
+        */
+        template <typename EMIT>
+        void read_content(const json& content, EMIT&& emit)
+        {
+            if (content.is_string())
+            {
+                emit(ALBIREO_EVENT_CONTENT, content.as_string());
+                return;
+            }
+            for (const json& block : content.elements())
+            {
+                const std::string type = block["type"].as_string();
+                if (type == "text")
+                {
+                    emit(ALBIREO_EVENT_CONTENT, block["text"].as_string());
+                }
+                else if (type == "thinking")
+                {
+                    const json& thought = block["thinking"];
+                    if (thought.is_string()) emit(ALBIREO_EVENT_REASONING, thought.as_string());
+                    for (const json& part : thought.elements())
+                        if (part["type"].as_string() == "text") emit(ALBIREO_EVENT_REASONING, part["text"].as_string());
+                }
+            }
         }
 
         class responses_reader
@@ -2854,6 +2910,12 @@ namespace albireo
             if (on.as_bool()) effort = "high";
             else reasoning_off = true;
         }
+        /*
+            A model that reasons before every answer turns its reasoning down to the lowest level it
+            takes, none when it takes it, for a request that turns the reasoning off without a level:
+            the request keeps one meaning whatever the model.
+        */
+        if (effort.empty() && m.thinking == "always" && on.is_bool() && !on.as_bool()) effort = lowest_effort(m);
         // The interface of the request: the one of the provider, or the one GitHub Copilot serves the model through.
         const bool claude = r.provider == "claude" || endpoint == "/v1/messages" || foundry_messages;
         const bool chatgpt = r.provider == "chatgpt" || endpoint == "/responses";
@@ -3060,7 +3122,7 @@ namespace albireo
             const json& d = choice["delta"];
             if (d["reasoning_content"].is_string()) emit(ALBIREO_EVENT_REASONING, d["reasoning_content"].as_string());
             else if (d["reasoning"].is_string()) emit(ALBIREO_EVENT_REASONING, d["reasoning"].as_string());
-            if (d["content"].is_string()) emit(ALBIREO_EVENT_CONTENT, d["content"].as_string());
+            read_content(d["content"], emit);
             if (choice["finish_reason"].is_string())
             {
                 const std::string f = choice["finish_reason"].as_string();
@@ -3239,7 +3301,7 @@ namespace albireo
                     emit(ALBIREO_EVENT_REASONING, msg["reasoning_content"].as_string());
                 else if (msg["reasoning"].is_string())
                     emit(ALBIREO_EVENT_REASONING, msg["reasoning"].as_string());
-                if (msg["content"].is_string()) emit(ALBIREO_EVENT_CONTENT, msg["content"].as_string());
+                read_content(msg["content"], emit);
                 const std::string f = choice["finish_reason"].as_string();
                 finish = f == "length" || f == "content_filter" ? f : "stop";
                 prompt_tokens = a["usage"]["prompt_tokens"].as_int(0);

@@ -10,7 +10,8 @@
     reasoning a request switches, or the one given to build()), and weights in single
     precision drawn from a fixed sequence.  The file computes nothing meaningful, and loads
     and runs as a published model does.  experts() gives each layer a mixture of experts in
-    place of its feed-forward block (the qwen3moe architecture).
+    place of its feed-forward block (the qwen3moe architecture).  merged_split() adds the
+    keys that llama.cpp leaves in a model it merged from its parts back into one file.
 
     Every field of the header is recorded with its offset, its size and a label, so that a
     test can damage one field at a time and check that the loader refuses the file.
@@ -105,6 +106,17 @@ namespace albireo_test
         {
             experts_ = count;
             experts_used_ = used;
+            return *this;
+        }
+
+        /*
+            The keys that llama.cpp leaves in a model it merged from its parts back into one
+            file, as in Qwen2.5 Coder 7B of Qwen: split.no and split.count at 0 in 16 bits, and
+            split.tensors.count in 32 bits.
+        */
+        tiny_gguf_writer& merged_split(bool on)
+        {
+            merged_ = on;
             return *this;
         }
 
@@ -224,6 +236,12 @@ namespace albireo_test
             kv_u64("tokenizer.ggml.bos_token_id", 256); ++kv;
             kv_u64("tokenizer.ggml.add_bos_token", 0); ++kv;
             kv_str("tokenizer.chat_template", chat_template); ++kv;
+            if (merged_)
+            {
+                kv_u16("split.no", 0); ++kv;
+                kv_u16("split.count", 0); ++kv;
+                kv_i32("split.tensors.count", static_cast<int32_t>(list.size())); ++kv;
+            }
             for (size_t i = 0; i < 8; ++i) out_.bytes[kv_count_at + i] = static_cast<unsigned char>(kv >> (8 * i));
 
             write_tensors(list);
@@ -558,6 +576,7 @@ namespace albireo_test
         long experts_used_ = 0;
         long latent_ = 16;
         bool compact_ = false;
+        bool merged_ = false;
 
         // The types of the tensors, numbered as GGUF numbers them.
         static const uint32_t type_f32 = 0;
@@ -789,6 +808,19 @@ namespace albireo_test
             key(k, 10);
             field("kv " + k, 8);
             u64(v);
+        }
+        void kv_u16(const std::string& k, uint16_t v)
+        {
+            key(k, 2);
+            field("kv " + k, 2);
+            out_.bytes.push_back(static_cast<unsigned char>(v & 0xFF));
+            out_.bytes.push_back(static_cast<unsigned char>(v >> 8));
+        }
+        void kv_i32(const std::string& k, int32_t v)
+        {
+            key(k, 5);
+            field("kv " + k, 4);
+            u32(static_cast<uint32_t>(v));
         }
         void kv_f32(const std::string& k, float v)
         {

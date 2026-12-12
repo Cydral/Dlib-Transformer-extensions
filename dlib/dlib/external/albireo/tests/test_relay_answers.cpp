@@ -21,7 +21,10 @@
     or as its tag for the check of what left; the instruction on the tags leaves at the end of the
     system message with the tags, and never with the substitutes alone, whose answers give the tags
     made up as their text too; without the pseudonymization, the answer comes as the engine wrote
-    it.  The log of each answer counts the tags given as their text and names no value.
+    it.  The log of each answer counts the tags given as their text and names no value.  The
+    engines of Mistral that reason write lists of typed blocks, in a stream, where the list that
+    ends the reasoning holds the first piece of the answer, as in an answer sent whole: the relay
+    gives the whole answer and the whole reasoning, with or without the pseudonymization.
 */
 
 #include <atomic>
@@ -177,12 +180,40 @@ namespace
         check(ok, "without the pseudonymization the answer comes as it was written");
     }
 
-    // A local server that answers as Pseudalis and as an engine of the interface of OpenAI.
+    /*
+        A local server that answers as Pseudalis and as an engine of the interface of OpenAI, whose
+        answer takes one of three forms: "strings", a stream of strings; "blocks", the stream of an
+        engine of Mistral that reasons, lists of typed blocks up to the list that ends the reasoning
+        and holds the first piece of the answer, then strings; "whole", the answer of such an engine
+        sent whole, its content a list of blocks.
+    */
     struct relay_mock
     {
         std::mutex m;
         json body;
+        std::string shape = "strings";
     };
+
+    // A block of an answer of an engine of Mistral: "text", or "thinking" whose texts are a list of blocks or a string.
+    json mistral_block(const char* type, const std::string& text, bool listed = true)
+    {
+        json b = json::object();
+        b["type"] = type;
+        if (std::string(type) == "thinking" && listed)
+        {
+            json part = json::object();
+            part["type"] = "text";
+            part["text"] = text;
+            json parts = json::array();
+            parts.push_back(part);
+            b["thinking"] = parts;
+        }
+        else
+        {
+            b[type] = text;
+        }
+        return b;
+    }
 
     void serve(httplib::Server& server, relay_mock& mock)
     {
@@ -251,21 +282,74 @@ namespace
             res.set_content("{\"object\": \"list\", \"data\": [{\"id\": \"local-test\"}]}", "application/json");
         });
         server.Post("/v1/chat/completions", [&mock](const httplib::Request& req, httplib::Response& res) {
+            std::string shape;
             {
                 std::lock_guard<std::mutex> lock(mock.m);
                 mock.body = json::parse_or_null(req.body);
+                shape = mock.shape;
             }
-            auto event = [](const char* field, const std::string& text) {
+            auto event = [](const char* field, const json& value) {
                 json d = json::object(), c = json::object(), e = json::object();
-                d[field] = text;
+                d[field] = value;
                 c["delta"] = d;
                 e["choices"] = json::array();
                 e["choices"].push_back(c);
                 return "data: " + e.dump() + "\n\n";
             };
+            const size_t reasonings = sizeof(reasoning_chunks) / sizeof(reasoning_chunks[0]);
+            const size_t answers = sizeof(answer_chunks) / sizeof(answer_chunks[0]);
+            if (shape == "whole")
+            {
+                // The reasoning in a list of two blocks, a block of another type, then the answer in two blocks.
+                json thought = mistral_block("thinking", reasoning_chunks[0]);
+                thought["thinking"].push_back(mistral_block("text", reasoning_chunks[1]));
+                json other = json::object();
+                other["type"] = "reference";
+                other["reference_ids"] = json::array();
+                json content = json::array();
+                content.push_back(thought);
+                content.push_back(other);
+                content.push_back(mistral_block("text", answer_chunks[0]));
+                content.push_back(mistral_block("text", joined(answer_chunks + 1, answers - 1)));
+                json msg = json::object(), c = json::object(), a = json::object(), usage = json::object();
+                msg["role"] = "assistant";
+                msg["content"] = content;
+                c["message"] = msg;
+                c["finish_reason"] = "stop";
+                a["choices"] = json::array();
+                a["choices"].push_back(c);
+                usage["prompt_tokens"] = 40;
+                usage["completion_tokens"] = 20;
+                a["usage"] = usage;
+                res.set_content(a.dump(), "application/json");
+                return;
+            }
             std::string sse;
-            for (const char* r : reasoning_chunks) sse += event("reasoning", r);
-            for (const char* t : answer_chunks) sse += event("content", t);
+            if (shape == "blocks")
+            {
+                /*
+                    The reasoning in lists of one block, its texts a list then a string, the list that ends
+                    it holding a block of another type and the first piece of the answer, then strings.
+                */
+                for (size_t i = 0; i + 1 < reasonings; ++i)
+                {
+                    json list = json::array();
+                    list.push_back(mistral_block("thinking", reasoning_chunks[i]));
+                    sse += event("content", list);
+                }
+                json last_thought = json::array(), other = json::object();
+                other["type"] = "reference";
+                last_thought.push_back(mistral_block("thinking", reasoning_chunks[reasonings - 1], false));
+                last_thought.push_back(other);
+                last_thought.push_back(mistral_block("text", answer_chunks[0]));
+                sse += event("content", last_thought);
+                for (size_t i = 1; i < answers; ++i) sse += event("content", answer_chunks[i]);
+            }
+            else
+            {
+                for (const char* r : reasoning_chunks) sse += event("reasoning", r);
+                for (const char* t : answer_chunks) sse += event("content", t);
+            }
             json c = json::object(), e = json::object(), usage = json::object(), last = json::object();
             c["delta"] = json::object();
             c["finish_reason"] = "stop";
@@ -422,6 +506,34 @@ namespace
             && sent().dump().find("Some values") == std::string::npos
             && last_relay_line().find("given as text") == std::string::npos,
             "without the pseudonymization the answer comes as the engine wrote it (" + a->content + ")");
+
+        /*
+            The engines of Mistral that reason: the stream of their lists of typed blocks, then of
+            strings, and their answer sent whole, a list of blocks, give the whole answer and the
+            whole reasoning, the values back through Pseudalis as with the strings.
+        */
+        auto set_shape = [&](const char* shape) {
+            std::lock_guard<std::mutex> lock(mock.m);
+            mock.shape = shape;
+        };
+        for (const char* shape : { "blocks", "whole" })
+        {
+            const std::string form = std::string(shape) == "blocks" ? "a stream of typed blocks"
+                : "an answer sent whole as a list of typed blocks";
+            set_shape(shape);
+            set_relay(true, true, false);
+            answered = ask(a);
+            check(answered && a->error.empty()
+                && a->content == "Pour WDAC, voyez AppLocker et WDAC chez Jean Dupont."
+                && a->reasoning == "Le WDAC et Intune.", form + " gives the whole answer and its reasoning, the "
+                "values back (" + a->content + " | " + a->reasoning + " | " + a->error + ")");
+            set_relay(false, false, false);
+            answered = ask(a);
+            check(answered && a->error.empty() && a->content == engine_answer && a->reasoning == engine_reasoning,
+                form + " without the pseudonymization gives the answer and the reasoning as the engine wrote them ("
+                + a->content + " | " + a->reasoning + ")");
+        }
+        set_shape("strings");
 
         relay.stop();
         albireo::pseudalis_client::endpoint_for_tests("");

@@ -4111,6 +4111,13 @@ function drawMain() {
   scrollToEnd(true);
 }
 
+/*
+    The suggestion of the home screen last put in the composer, with its discussion: a question sent as the suggestion
+    wrote it carries origin 'suggestion', which the export keeps, so that the tools that read an export can tell the
+    questions the user wrote from these.
+*/
+let suggested = null;
+
 function renderWelcome() {
   const c = state.current;
   const name = state.settings.userName ? ', ' + state.settings.userName : '';
@@ -4119,7 +4126,13 @@ function renderWelcome() {
   for (let i = 1; i <= 4; ++i) {
     const [title, prompt] = t('suggest_' + c.role + '_' + i).split('|');
     suggestions.append(h('div', {
-      class: 'suggestion', onclick: () => { ui.input.value = prompt; autoGrow(); saveDraft(true); ui.input.focus(); }
+      class: 'suggestion', onclick: () => {
+        ui.input.value = prompt;
+        suggested = { chat: c.id, text: prompt.trim() };
+        autoGrow();
+        saveDraft(true);
+        ui.input.focus();
+      }
     }, h('b', null, title), h('span', null, prompt)));
   }
   const p = c.projectId ? projectById(c.projectId) : null;
@@ -4409,7 +4422,7 @@ async function replayQuestion(c, m) {
     return;
   }
   await sendMessage(m.content || '', (m.attachments || []).map((a) => Object.assign({}, a))
-    .concat(pictures.map((img) => Object.assign({ kind: 'image' }, img))));
+    .concat(pictures.map((img) => Object.assign({ kind: 'image' }, img))), m.origin);
 }
 
 // Why a question with n images cannot be asked again: the places left for images in the context.
@@ -4581,7 +4594,8 @@ function editMessage(c, m, index, el) {
           c.contextStart = 0;
           c.summary = null;
         }
-        await sendMessage(text, attachments);
+        // A question of a suggestion keeps its origin while its text stays the one the suggestion wrote.
+        await sendMessage(text, attachments, text === m.content ? m.origin : '');
       }
     }, t('send'))));
   box.addEventListener('dragover', (e) => e.preventDefault());
@@ -5297,7 +5311,9 @@ async function onSend() {
   // The draft leaves with its question: the discussion, created by it or not, goes on with an empty composer.
   clearTimeout(draftTimer);
   forgetDraft(draftKey(state.current));
-  await sendMessage(text, attachments);
+  const origin = suggested && suggested.chat === state.current.id && suggested.text === text ? 'suggestion' : '';
+  suggested = null;
+  await sendMessage(text, attachments, origin);
 }
 
 /*
@@ -5356,7 +5372,8 @@ function lastDay(c) {
   return c.day || '';
 }
 
-async function sendMessage(text, attachments) {
+// Asks text in the discussion shown; origin 'suggestion' marks a question a suggestion of the home screen wrote.
+async function sendMessage(text, attachments, origin) {
   const c = state.current;
   if (generations.has(c.id) || answeredElsewhere(c)) return;
   const abort = beginTurn(c);
@@ -5364,6 +5381,7 @@ async function sendMessage(text, attachments) {
   const m = {
     id: store.uid(), role: 'user', content: text, attachments: all.filter((a) => a.kind !== 'image'), created: Date.now()
   };
+  if (origin === 'suggestion') m.origin = origin;
   const pictures = all.filter((a) => a.kind === 'image').map(imageRecord);
   if (pictures.length) m.images = pictures;
   // The update of the memory gives way to the question, and comes back once the user is quiet.
@@ -6437,8 +6455,15 @@ async function runTurn(c, abort, turn) {
         turn.promptTokens = fitted.tokens;
       }
       const body = { model: 'albireo-' + role, messages: fitted.messages, reasoning };
-      // The level of effort of an external model chosen for the discussion, and its own search of the web.
-      if (caps.relay && caps.efforts.includes(c.effort)) body.reasoning_effort = c.effort;
+      /*
+          The level of effort of an external model that takes them, chosen for the discussion, and its own search of
+          the web.  Such a model has no reasoning to turn on or off: the request leaves the reasoning out, which the
+          relay would read as the lowest level, so that the default of the menu stays the default of the model.
+      */
+      if (caps.relay && caps.efforts.length) {
+        delete body.reasoning;
+        if (caps.efforts.includes(c.effort)) body.reasoning_effort = c.effort;
+      }
       if (caps.relay && webChosen(c) && !relayWebUnavailable(caps)) body.web_search = true;
       if (stepTools) body.tools = stepTools;
       if (state.settings.temperature != null) body.temperature = state.settings.temperature;
