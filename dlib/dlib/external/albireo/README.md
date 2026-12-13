@@ -1238,7 +1238,7 @@ works, an answer being written, a model that loads, a download or its start, the
 its frame at rest and its lit frame, whose stars sparkle, every 0.6 second; with the animations of
 Windows turned off (Settings, Accessibility, Visual effects), the lit frame stays without blinking.
 The icon reads the service every two seconds while something changes and every five seconds
-otherwise. Its tooltip always starts with the product and its version, "Albireo 1.1.6", then gives
+otherwise. Its tooltip always starts with the product and its version, "Albireo 1.1.7", then gives
 the engine of the inference that runs, with the device it computes on, its state and its speed
 ("engine CUDA · ready"), and an update ready. The names of the models stay in the windows, which
 take them from the catalog: the engine knows a model by the name written in its file. Every change
@@ -2069,7 +2069,7 @@ configures them and starts the new service. The installer of an update made out 
 steps in `<data>\logs\setup-progress.json` (the version, the version it replaces, the step `stop`,
 `copy` with its progress, `configure` or `start`, and the time of its last change), which it removes
 at its end. Meanwhile the icon blinks gray and lit, its tooltip names the step, "installing version
-1.1.6: copy of the programs, 45 %", and it gives no warning that the service does not answer: the
+1.1.7: copy of the programs, 45 %", and it gives no warning that the service does not answer: the
 warning comes once the steps stop changing for ten minutes, or once the update has ended without a
 service that answers. The entry of the menu that installs the update announces these minutes. Once
 the new service answers, the installer starts the icon of the new version in the session of each

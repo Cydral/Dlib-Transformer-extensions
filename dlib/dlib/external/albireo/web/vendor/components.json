@@ -18,7 +18,7 @@
     {
       "id": "dompurify",
       "name": "DOMPurify",
-      "version": "3.4.17",
+      "version": "3.5.1",
       "package": "dompurify",
       "license": "(MPL-2.0 OR Apache-2.0)",
       "license_name": "Apache License 2.0 or Mozilla Public License 2.0",

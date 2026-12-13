@@ -6,7 +6,7 @@
 # their npm packages, and writes the versions installed into web/vendor/components.json:
 #
 #   tools/update_web_vendor.sh <marked> <dompurify> <highlight.js> <katex> <pdfjs-dist> <swagger-ui-dist>
-#   tools/update_web_vendor.sh 18.1.1 3.4.17 11.12.0 0.19.0 6.4.299 5.33.2
+#   tools/update_web_vendor.sh 18.1.1 3.5.1 11.12.0 0.19.0 6.4.299 5.33.2
 #
 # The web application runs without network: the local service serves every library it uses
 # from web/vendor and web/docs, each folder with the license of its component.  The packages

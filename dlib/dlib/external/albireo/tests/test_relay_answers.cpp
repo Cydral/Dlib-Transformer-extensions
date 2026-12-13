@@ -535,6 +535,18 @@ namespace
         }
         set_shape("strings");
 
+        // Messages whose contents the relay leaves out are refused before any request leaves.
+        {
+            const json kept = request;
+            request["messages"] = json::parse_or_null("[{\"role\": \"user\", \"content\": 42}, "
+                "{\"role\": \"critic\", \"content\": \"Bonjour\"}]");
+            const std::string before = sent().dump();
+            answered = ask(a);
+            check(!answered && a->error.find("no text or image") != std::string::npos && sent().dump() == before,
+                "messages without a text or an image the relay sends are refused (" + a->error + ")");
+            request = kept;
+        }
+
         relay.stop();
         albireo::pseudalis_client::endpoint_for_tests("");
         server.stop();

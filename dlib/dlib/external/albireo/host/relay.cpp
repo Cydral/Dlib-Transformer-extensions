@@ -2416,6 +2416,9 @@ namespace albireo
             return refuse(400, "invalid_value", "only one choice per request (n = 1) is supported");
         if (!request["messages"].is_array() || request["messages"].size() == 0)
             return refuse(400, "invalid_value", "messages must be a non-empty array");
+        // Messages of roles or contents the relay leaves out would reach the external engine as an empty list.
+        if (messages_of(request).empty())
+            return refuse(400, "invalid_value", "the messages hold no text or image that the relay sends");
         for (const json& m : request["messages"].elements())
             for (const json& c : m["content"].elements())
                 if (c["type"].as_string() == "input_audio")
