@@ -141,7 +141,8 @@ namespace window_model
         // what to send.
         std::string refusal;
         std::string row;                 // the row a refusal names, whose hint gives its bounds; empty for none
-        // A key of a text to tell beside what is sent ("assign_first", "inventory_asked", "folders_saved"), or empty.
+        // A key of a text to tell beside what is sent ("assign_first", "collection_started", "folders_saved"), or
+        // empty.
         std::string note;
     };
 
@@ -151,10 +152,10 @@ namespace window_model
               "save_policy" (the families of documents among its rows), "save_folders" (the folders of the account
               of the window, D20), "create", "new_version", "accept", "assign", "exclude", "readmit", "assign_teacher",
               "pause", "resume", "destroy_schema", "save_computer", "generate", "stop_generation",
-              "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "inventory", "save"
-              (the relay, whose grant is sent only when one is typed), "remove_grant", "lead", "relinquish",
-              "follow", "enable", "disable", "selftest", "save_resources", "check_updates", "apply_update" and
-              "download_update";
+              "clear_generation", "show_key", "dissolve", "purge", "export", "join", "leave", "collection_start" and
+              "collection_stop" (0.11.0), "save" (the relay, whose grant is sent only when one is typed),
+              "remove_grant", "lead", "relinquish", "follow", "enable", "disable", "selftest", "save_resources",
+              "check_updates", "apply_update" and "download_update";
               status is the last answer of the service, null while the service does not answer.
             - An action that does not apply to what the page holds returns no request and the key of the reason;
               an unknown action returns neither.
@@ -168,9 +169,11 @@ namespace window_model
               language l, before a change that moves data or trust off this computer (0.9.0): joining the session of
               its master, following a master, leading the infrastructure or no longer leading it, another address of
               the relay, a policy that gives more of the documents of this computer (policy_widenings(), 0.10.0),
-              another import folder, an export, and a computer that takes part on its own again in the sessions of its
-              master (0.10.0). Returns "" for any other change. action is the action of the window, requests the
-              requests its change sends, status the state of the service before the change.
+              another import folder, an export, a computer that takes part on its own again in the sessions of its
+              master (0.10.0), and a new session or a version whose students receive the documents of a folder of
+              this computer, or whose tokenizer learns on one (0.11.0). Returns "" for any other change. action is
+              the action of the window, requests the requests its change sends, status the state of the service
+              before the change.
     !*/
     std::string sensitive_sentence(const std::string& action, const json& requests, const json& status, language l);
 

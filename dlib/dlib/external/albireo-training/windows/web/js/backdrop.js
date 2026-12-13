@@ -2,9 +2,9 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 
 /*
-  The drawing behind the rail and the pages of the window, in thin lines of the current color, which the style sheet
-  makes faint: a large wheel with cogs, a smaller one beside it, and documents and folders that come to the wheel
-  along threads. Every shape is computed here; nothing comes from the page or the service.
+  The drawing of the rail of the window, under its sections (0.11.0), in thin lines of the current color, which the
+  style sheet makes faint: a large wheel with cogs, a smaller one beside it, and papers and a folder that come to the
+  large wheel along threads. Every shape is computed here; nothing comes from the page or the service.
 */
 
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -58,21 +58,20 @@ function thread(x, y, tx, ty, bend) {
 }
 
 /*
-  The drawing of the window, from its foot and its left edge, scaled to fit: documents and folders under the rail and
-  at the start of the pages, which come along threads to two wheels in the middle of the pages. An SVG of strokes
-  only, which takes the color of its holder.
+  The drawing of the rail under its title and its sections (0.11.0), scaled to the room they leave and set on the foot
+  of that room: documents and a folder that come along threads to a large wheel, a smaller one beside it. An SVG of
+  strokes only, which takes the color of its holder.
 */
 export function backdrop() {
-  return '<svg viewBox="0 0 1200 800" preserveAspectRatio="xMinYMax meet" fill="none" stroke="currentColor" ' +
+  return '<svg viewBox="0 0 252 420" preserveAspectRatio="xMidYMax meet" fill="none" stroke="currentColor" ' +
     'stroke-width="2" stroke-linejoin="round" stroke-linecap="round" focusable="false">' +
-    '<path d="' + gear(820, 540, 250, 218, 16) + '"/>' +
-    '<circle cx="820" cy="540" r="150"/><circle cx="820" cy="540" r="56"/><circle cx="820" cy="540" r="18"/>' +
-    '<path d="' + gear(1060, 250, 104, 88, 10) + '"/>' +
-    '<circle cx="1060" cy="250" r="40"/><circle cx="1060" cy="250" r="12"/>' +
-    thread(150, 170, 610, 430, -60) + thread(80, 430, 580, 520, 40) + thread(340, 640, 600, 610, 30) +
-    thread(440, 110, 680, 340, -40) + thread(220, 330, 590, 470, -20) +
-    paper(90, 120, -14) + paper(390, 60, 9) + paper(160, 290, 6) + paper(280, 600, -8) +
-    folder(10, 400, -6) + folder(480, 200, 12) +
-    '<path class="thread" d="M0,760 C240,690 440,780 680,720"/>' +
-    '<path class="thread" d="M0,620 C140,560 300,640 440,600"/></svg>';
+    '<path d="' + gear(150, 318, 80, 68, 14) + '"/>' +
+    '<circle cx="150" cy="318" r="48"/><circle cx="150" cy="318" r="18"/><circle cx="150" cy="318" r="6"/>' +
+    '<path d="' + gear(58, 232, 34, 28, 9) + '"/>' +
+    '<circle cx="58" cy="232" r="13"/><circle cx="58" cy="232" r="4"/>' +
+    thread(47, 80, 118, 250, 20) + thread(171, 64, 150, 236, -24) + thread(113, 144, 132, 240, 10) +
+    thread(211, 174, 196, 254, 12) +
+    paper(26, 24, -10) + paper(150, 8, 9) + paper(190, 118, 7) + folder(84, 96, -6) +
+    '<path class="thread" d="M0,404 C70,380 150,420 252,392"/>' +
+    '<path class="thread" d="M0,372 C40,350 90,380 130,366"/></svg>';
 }

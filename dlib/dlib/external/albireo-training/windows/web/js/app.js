@@ -2473,7 +2473,7 @@ function dispatch(message) {
   }
 }
 
-// The drawing behind the rail and the pages, made once.
+// The drawing of the rail under its title and its sections, made once (0.11.0).
 $('backdrop').innerHTML = backdrop();
 
 if (bridge) {

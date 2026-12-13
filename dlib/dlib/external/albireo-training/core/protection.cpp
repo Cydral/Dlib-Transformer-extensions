@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cwchar>
 #include <map>
+#include <set>
 #include "schema.h"
 
 namespace albireo
@@ -120,7 +121,7 @@ namespace training
         strict_object o(value, "resources");
         s.enabled = o.boolean("enabled", s.enabled);
         s.wait_idle = o.boolean("wait_idle", s.wait_idle);
-        s.idle_minutes = o.number("idle_minutes", 1, 240, s.idle_minutes);
+        s.idle_minutes = o.number("idle_minutes", 0, 240, s.idle_minutes);
         s.pause_on_busy_display = o.boolean("pause_on_busy_display", s.pause_on_busy_display);
         s.battery_above_80 = o.boolean("battery_above_80", s.battery_above_80);
         s.albireo_quiet_seconds = o.number("albireo_quiet_seconds", 10, 3600, s.albireo_quiet_seconds);
@@ -147,6 +148,8 @@ namespace training
         s.download_bytes_per_second = o.number("download_bytes_per_second", 1e4, 1e10,
             s.download_bytes_per_second);
         s.inventory_minutes = o.number("inventory_minutes", 5, 1440, s.inventory_minutes);
+        s.collection_cpu_percent = static_cast<int>(o.integer("collection_cpu_percent", 5, 100,
+            s.collection_cpu_percent));
         if (o.has("schedule"))
         {
             const json& list = o.array("schedule", 28);
@@ -200,6 +203,7 @@ namespace training
         j["upload_bytes_per_second"] = upload_bytes_per_second;
         j["download_bytes_per_second"] = download_bytes_per_second;
         j["inventory_minutes"] = inventory_minutes;
+        j["collection_cpu_percent"] = static_cast<long long>(collection_cpu_percent);
         json windows = json::array();
         for (const auto& w : schedule)
         {
@@ -339,15 +343,15 @@ namespace training
         }
         else if (r.other_gpu_recent >= s_.other_gpu_active)
             gpu_active_at_ = now;
-        // Without waiting for the idle computer, a card pauses the computation only while other programs use it, over
-        // the last minute: a use of a few seconds pauses nothing.
-        const bool card = s_.wait_idle ? now - gpu_active_at_ < s_.idle_minutes * 60 :
+        // Without waiting for the idle computer, or with an idle delay of 0 minutes (0.11.0), a card pauses the
+        // computation only while other programs use it, over the last minute: a use of a few seconds pauses nothing.
+        const bool card = s_.wait_idle && s_.idle_minutes > 0 ? now - gpu_active_at_ < s_.idle_minutes * 60 :
             r.other_gpu_share >= s_.other_gpu_active;
         if (card) add(why, "gpu_active");
         if (s_.pause_on_busy_display && r.busy_display) add(why, "busy_display");
         // An open session whose agent gives no report: its input and its display unknown, the computation waits as it
-        // would for either.
-        const bool agent = r.agent_missing && (s_.wait_idle || s_.pause_on_busy_display);
+        // would for either, an input pausing nothing with an idle delay of 0 minutes (0.11.0).
+        const bool agent = r.agent_missing && ((s_.wait_idle && s_.idle_minutes > 0) || s_.pause_on_busy_display);
         if (agent) add(why, "agent_missing");
 
         // Power.
@@ -511,6 +515,49 @@ namespace training
         intensity_ = target < intensity_ ? target : std::min(target, intensity_ + 0.05 * dt);
         d.intensity = computing_ ? intensity_ : 0.0;
         return d;
+    }
+
+    std::vector<std::string> collection_holds(const protection_decision& d)
+    {
+        // The rules that keep the hardware and the disk: the collection of the documents runs in the background
+        // under every other rule (0.11.0).
+        static const std::set<std::string> holding = {"disabled", "cpu_heat", "gpu_heat", "disk_reserve",
+            "battery_saver"};
+        std::vector<std::string> out;
+        for (const std::string& w : d.reasons)
+            if (holding.count(w) > 0)
+                out.push_back(w);
+        return out;
+    }
+
+    double collection_spacing(int failures)
+    {
+        if (failures <= 0)
+            return 0;
+        return std::min(900.0, 60.0 * static_cast<double>(1 << std::min(failures - 1, 4)));
+    }
+
+    bool collection_starts(bool asked, bool fresh, bool cut, int failures, long long age, double period,
+        double waited)
+    {
+        // No corpus open (a subscription that starts again), or a session that reads no document of this computer.
+        if (age == -2 || age == 0)
+            return false;
+        const bool due = asked || fresh || cut || failures > 0 || age < 0 || static_cast<double>(age) > period;
+        return due && (asked || waited >= collection_spacing(failures));
+    }
+
+    std::string collection_state(bool on, bool running, bool held, bool subscribed, int failures)
+    {
+        if (!on)
+            return "stopped";
+        if (running)
+            return "running";
+        if (held)
+            return "paused";
+        if (!subscribed)
+            return "idle";
+        return failures > 0 ? "failed" : "waiting";
     }
 
     double rate_limiter::delay_for(uint64_t bytes, double now)

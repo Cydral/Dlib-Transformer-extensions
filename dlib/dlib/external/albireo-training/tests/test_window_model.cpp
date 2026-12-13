@@ -265,13 +265,16 @@ namespace
         /*
             Every name the service gives a family of texts has its text: the reasons of a pause, the reductions of the
             intensity, the sensors without reading, the steps of a generation, the checks of the updates, the ends of
-            a session, the families of documents, the states of the pool, the reasons of a teacher unavailable and
-            those of a dialogue refused.
+            a session, the families of documents, the states of the pool, the reasons of a teacher unavailable, those
+            of a dialogue refused, and those that set documents aside (0.11.0).
         */
         const std::vector<std::pair<std::string, std::vector<std::string>>> families = {
-            {"pause_", {"user_active", "gpu_active", "busy_display", "agent_missing", "on_battery", "battery_saver",
-                "albireo_busy", "other_programs", "memory", "gpu_heat", "cpu_heat", "rest", "disk_reserve",
-                "schedule"}},
+            {"pause_", {"disabled", "user_active", "gpu_active", "busy_display", "agent_missing", "on_battery",
+                "battery_saver", "albireo_busy", "other_programs", "memory", "gpu_heat", "cpu_heat", "rest",
+                "disk_reserve", "schedule"}},
+            {"aside_", {"language", "length", "letters", "repetition", "duplicate", "pseudonymization", "budget",
+                "unreadable", "protected", "format", "empty", "too_large", "too_old", "sensitive", "extension",
+                "encrypted", "family"}},
             {"reduced_", {"host_work", "other_programs", "cpu_warm", "gpu_warm", "memory_low"}},
             {"sensor_", {"input", "gpu_engines", "albireo", "processor_load", "memory", "gpu_temperature",
                 "cpu_temperature", "disk"}},
@@ -459,7 +462,8 @@ namespace
                 "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher", "no_pending",
                 "foundation_needs_documents", "bad_text_tasks", "preferences_need_samples",
                 "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder", "assign_first",
-                "resource_bounds", "no_update", "teacher_schema", "inventory_asked"})
+                "resource_bounds", "no_update", "teacher_schema", "collection_started", "collection_stopped",
+                "tokenizer_folder_unused"})
             if (!known.count(k))
                 unnamed += std::string(" ") + k;
         check(unnamed.empty(), "every reason a request gives is named by a text" + unnamed);
@@ -928,11 +932,19 @@ namespace
         check(first(r)["type"].as_string() == "relay" &&
             first(r)["settings"]["url"].as_string() == "https://example.org/api/", "the relay goes trimmed");
         bool plain = true;
-        for (const char* a : {"stop_generation", "clear_generation", "show_key", "leave", "inventory", "lead", "join",
+        for (const char* a : {"stop_generation", "clear_generation", "show_key", "leave", "lead", "join",
                  "pause", "resume", "dissolve", "purge"})
             plain = plain && requests_of(a, form(), json::object()).requests.size() == 1;
         check(plain && requests_of("nothing", form(), json::object()).requests.size() == 0 &&
             requests_of("nothing", form(), json::object()).refusal.empty(), "each other action sends its request");
+        // The collection of the documents is started and stopped by one request (0.11.0).
+        const action_requests started = requests_of("collection_start", form(), json::object());
+        const action_requests stopped = requests_of("collection_stop", form(), json::object());
+        check(first(started)["type"].as_string() == "collection" && first(started)["run"].as_bool(false) &&
+            started.note == "collection_started" && first(stopped)["type"].as_string() == "collection" &&
+            !first(stopped)["run"].as_bool(true) && stopped.note == "collection_stopped" &&
+            requests_of("inventory", form(), json::object()).requests.size() == 0,
+            "the collection of the documents is started and stopped by one request, which says what follows");
     }
 
     // The value of the fact of a card that the label names, "?" for none.
@@ -1006,6 +1018,10 @@ namespace
             requests_of("save_resources", activity, none).refusal == "no_service",
             "the rules of the activity go over the settings of the service, its schedule kept, and none without them");
         activity.fields["idle_minutes"] = "0";
+        const action_requests none_waited = requests_of("save_resources", activity, status);
+        check(none_waited.refusal.empty() && first(none_waited)["settings"]["idle_minutes"].as_double(-1) == 0,
+            "an idle time of 0 minutes is taken (0.11.0)");
+        activity.fields["idle_minutes"] = "-1";
         const action_requests low = requests_of("save_resources", activity, status);
         check(low.refusal == "resource_bounds" && low.row == "idle_minutes" && low.requests.size() == 0,
             "a rule out of its bounds is refused, its row named");
@@ -1251,7 +1267,7 @@ namespace
         // Each row says what guides its filling: the bounds of a number, those of a rule of the activity in the
         // unit of its row, the form of a text, the values to tick and the most items of a list.
         const json& rows_of = layout["rows"];
-        check(rows_of["idle_minutes"]["guide"]["min"].as_double() == 1 &&
+        check(rows_of["idle_minutes"]["guide"]["min"].as_double() == 0 &&
             rows_of["idle_minutes"]["guide"]["max"].as_double() == 240 &&
             rows_of["memory_floor"]["guide"]["min"].as_double() == 5 &&
             rows_of["memory_floor"]["guide"]["max"].as_double() == 90 &&
@@ -1318,6 +1334,8 @@ namespace
             "budget": 10737418240, "reserve": -1, "relay": {"url": "https://relay.example/api/"},
             "policy": {"pseudonymize": true, "max_file_mb": 64,
                 "families": ["text", "pdf", "spreadsheets_of_tomorrow"]},
+            "collection": {"on": true, "state": "waiting", "holds": [], "listed": 0, "examined": 0, "used": -1,
+                "added": 0, "excluded": 0, "started_at": 0, "ended_at": 0, "reasons": {}},
             "roles": {"role": {"master": true, "fingerprint": "0123456789abcdef0123456789abcdef"},
                 "installations": {"master": "0f0e0d0c0b0a09080706050403020100"},
                 "student": {"title": "Astro", "accepted": true, "round": 4, "corpus_documents": -1,
@@ -1455,7 +1473,8 @@ namespace
         const json& a = st["actions"];
         check(!a["enable"].as_bool(true) && a["disable"].as_bool(false) && a["pause"].as_bool(false) &&
             !a["resume"].as_bool(true) && !a["purge"].as_bool(true) && a["leave"].as_bool(false) &&
-            a["inventory"].as_bool(false) && !a["join"].as_bool(true) && a["apply_update"].as_bool(false) &&
+            a["collection_stop"].as_bool(false) && !a["collection_start"].as_bool(true) && !a["join"].as_bool(true) &&
+            a["apply_update"].as_bool(false) &&
             !a["download_update"].as_bool(true) && a["show_key"].as_bool(false) &&
             a["copy_installation"].as_bool(false), "the actions that apply to the state, the others held back");
         const json french = state_json(s, view_choices(), language::french);
@@ -1629,6 +1648,286 @@ namespace
             "a service that does not answer is said so, with no reading, no value and no action");
     }
 
+    // The tone of the fact of a card that the label names, "?" for none.
+    std::string tone_of(const json& card, const std::string& label)
+    {
+        for (const json& f : card["facts"].elements())
+            if (f["label"].as_string() == label)
+                return f["tone"].as_string();
+        return "?";
+    }
+
+    /*
+        The collection of the documents in the background (0.11.0): its state on the card of the corpus and on the card
+        of the subscription, the documents a pass under way kept so far, those a whole pass set aside by their reasons,
+        a session that reads no document of the computer, its two buttons in one place, the members of a session
+        against those an iteration waits for, and the folder of the tokenizer of a new session of a Cygnus.
+    */
+    void collection_of_the_documents()
+    {
+        const language en = language::english;
+        const std::string collecting = text("fact_inventory", en);
+        const std::string documents = text("fact_documents", en);
+        const auto shown = [&](const json& status) { return state_json(status, view_choices(), en); };
+        json s = sample_status();
+        s["collection"]["next_in"] = 541;
+        json st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == say("collection_state_waiting", en, {{"{m}", "10"}}) &&
+            fact_of(st["cards"]["card_subscription"], collecting) == say("collection_state_waiting", en,
+            {{"{m}", "10"}}), "the collection waits for its next pass, in minutes rounded up, on both cards");
+        s["collection"]["state"] = "running";
+        s["collection"]["listed"] = 0;
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == text("collection_state_listing", en) &&
+            tone_of(st["cards"]["card_corpus"], collecting) == "info" &&
+            fact_of(st["cards"]["card_corpus"], documents) == text("documents_not_counted", en),
+            "a pass that lists its files says so, the documents not counted yet");
+        s["collection"]["listed"] = 120;
+        s["collection"]["examined"] = 40;
+        s["collection"]["used"] = 12;
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == say("collection_state_running", en,
+            {{"{e}", "40"}, {"{n}", "120"}}) && fact_of(st["cards"]["card_corpus"], documents) == "12" &&
+            fact_of(st["cards"]["card_subscription"], documents) == "12" &&
+            st["actions"]["collection_stop"].as_bool(false) && !st["actions"]["collection_start"].as_bool(true),
+            "a pass under way says how far it went, and the documents it kept so far count at once");
+        s["collection"]["state"] = "paused";
+        s["collection"]["holds"] = json::parse_or_null(R"(["cpu_heat", "disk_reserve"])");
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == say("collection_state_paused", en,
+            {{"{r}", text("pause_cpu_heat", en) + ", " + text("pause_disk_reserve", en)}}) &&
+            tone_of(st["cards"]["card_corpus"], collecting) == "caution" &&
+            fact_of(st["cards"]["card_corpus"], documents) == "12",
+            "a pause of the collection names its reasons, the documents its pass kept counting still");
+        // The component turned off pauses the collection, and so does a worker the service cannot confine.
+        s["collection"]["holds"] = json::parse_or_null(R"(["disabled"])");
+        s["switched_on"] = false;
+        st = shown(s);
+        const bool off = fact_of(st["cards"]["card_corpus"], collecting) == say("collection_state_paused", en,
+            {{"{r}", text("pause_disabled", en)}});
+        s["switched_on"] = true;
+        s["confined"] = false;
+        st = shown(s);
+        const bool unconfined = fact_of(st["cards"]["card_corpus"], collecting) == say("collection_state_paused", en,
+            {{"{r}", text("hero_unconfined", en)}});
+        s["workspace_problem"] = "the volume of the workspace is missing";
+        st = shown(s);
+        const bool closed = fact_of(st["cards"]["card_corpus"], collecting) == say("collection_state_paused", en,
+            {{"{r}", text("hero_workspace_closed", en)}});
+        // An update cut short, which the service tells with the problem of the workspace, names the update.
+        s["update_interrupted"] = "0.11.1";
+        s["workspace_problem"] = "the update to version 0.11.1 was cut before its end";
+        st = shown(s);
+        check(off && unconfined && closed && fact_of(st["cards"]["card_corpus"], collecting) ==
+            say("collection_state_paused", en, {{"{r}", text("hero_update_cut", en)}}),
+            "the component turned off, or held off for a worker the service cannot confine, a workspace that did not "
+            "open or an update cut short, pauses the collection under that name");
+        s.erase("update_interrupted");
+        s.erase("workspace_problem");
+        s["switched_on"] = true;
+        s["confined"] = true;
+        s["collection"]["state"] = "waiting";
+        s["collection"]["holds"] = json::array();
+        s["collection"]["no_user"] = true;
+        st = shown(s);
+        const bool waits = fact_of(st["cards"]["card_corpus"], collecting) == text("collection_state_no_user", en);
+        // A pass taken again after a failure waits for that user as well, tried only then.
+        s["collection"]["state"] = "failed";
+        s["collection"]["error"] = "no console session with a profile";
+        st = shown(s);
+        check(waits && fact_of(st["cards"]["card_corpus"], collecting) == text("collection_state_no_user", en) &&
+            fact_of(st["cards"]["card_subscription"], collecting) == text("collection_state_no_user", en),
+            "a pass due waits for a user at the console, after a failure as well, which the collection says");
+        s["collection"].erase("no_user");
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == say("collection_state_failed", en,
+            {{"{e}", "no console session with a profile"}}) &&
+            tone_of(st["cards"]["card_corpus"], collecting) == "critical", "a failure says its words");
+        s["collection"]["state"] = "stopped";
+        s["collection"]["on"] = false;
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == text("collection_state_stopped", en) &&
+            st["actions"]["collection_start"].as_bool(false) && !st["actions"]["collection_stop"].as_bool(true),
+            "a collection its administrator stopped offers its start alone");
+        // The documents a whole pass set aside, the files that are no documents left out, three reasons named.
+        s = sample_status();
+        s["collection"]["reasons"] = json::parse_or_null(R"({"type": 500, "hidden": 3, "language": 8, "length": 4,
+            "duplicate": 1, "pseudonymization": 2})");
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], text("fact_set_aside", en)) == "15 (" + text("aside_language", en) +
+            " 8, " + text("aside_length", en) + " 4, " + text("aside_pseudonymization", en) + " 2)",
+            "the documents a pass set aside are counted by their reasons, the files that are no documents left out");
+        // A session that reads no document of this computer, and one on the data of its master, set aside none.
+        s = sample_status();
+        s["roles"]["student"]["local_documents"] = false;
+        s["collection"]["reasons"] = json::parse_or_null(R"({"language": 8})");
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], documents) == text("documents_none_read", en) &&
+            fact_of(st["cards"]["card_corpus"], collecting) == text("collection_state_none_needed", en) &&
+            fact_of(st["cards"]["card_corpus"], text("fact_set_aside", en)) == "?",
+            "a session that reads no document of this computer says so, its collection without object");
+        s = sample_status();
+        s["roles"]["student"]["master_data"] = true;
+        s["roles"]["student"]["corpus_documents"] = 2;
+        s["collection"]["used"] = 40;
+        s["collection"]["reasons"] = json::parse_or_null(R"({"language": 8})");
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == text("collection_state_none_needed", en) &&
+            fact_of(st["cards"]["card_corpus"], documents) == "2" &&
+            fact_of(st["cards"]["card_corpus"], text("fact_set_aside", en)) == "?",
+            "a session on the data of its master counts its share, its collection without object");
+        s = sample_status();
+        s["roles"].erase("student");
+        s["collection"]["state"] = "idle";
+        st = shown(s);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == text("collection_state_idle", en) &&
+            st["cards"]["card_corpus"]["note"].as_string() == text("corpus_none", en) &&
+            st["actions"]["collection_stop"].as_bool(false),
+            "without a subscription, the collection waits for one, on and stoppable");
+        // Roles the service keeps off take no pass until they run, which the card of the corpus says (0.11.0).
+        json kept_off = sample_status();
+        kept_off.erase("roles");
+        kept_off["workspace_problem"] = "the identifier of the workspace cannot be read now";
+        kept_off["collection"]["state"] = "idle";
+        st = shown(kept_off);
+        check(fact_of(st["cards"]["card_corpus"], collecting) == text("roles_stopped_note", en) &&
+            tone_of(st["cards"]["card_corpus"], collecting) == "caution" &&
+            st["cards"]["card_corpus"]["note"].as_string() == text("roles_stopped_note", en),
+            "roles the service keeps off say so on the card of the corpus, rather than a subscription awaited");
+        // The two actions of the collection share one place, on the page of the documents alone.
+        bool paired = false, documents_page = true;
+        for (const auto& pair : action_pairs())
+            paired = paired || (pair.first == "collection_start" && pair.second == "collection_stop");
+        for (const action_spec& a : actions())
+        {
+            const std::string label = a.label;
+            if (label == "collection_start" || label == "collection_stop" || label == "inventory")
+                documents_page = documents_page && label != "inventory" && a.where == page::documents &&
+                    std::string(a.card) == "card_corpus";
+        }
+        std::string why;
+        json run = json::object(), halt = json::object();
+        run["type"] = "collection";
+        run["run"] = true;
+        halt["type"] = "collection";
+        halt["run"] = false;
+        check(paired && documents_page && staged_values_fit("collection_start", run, std::string(), why) &&
+            !staged_values_fit("collection_start", halt, std::string(), why) &&
+            staged_values_fit("collection_stop", halt, std::string(), why) &&
+            !staged_values_fit("collection_stop", run, std::string(), why),
+            "the collection starts and stops from one place of the page of the documents, each action with its value");
+        // The members of a session against those an iteration waits for.
+        s = sample_status();
+        s["roles"]["master"]["members"] = 1;
+        s["roles"]["master"]["min_students"] = 2;
+        st = shown(s);
+        const json& current = st["cards"]["card_current_session"];
+        const bool short_of = fact_of(current, text("fact_students", en)) == say("students_of_least", en,
+            {{"{n}", "1"}, {"{m}", "2"}}) && tone_of(current, text("fact_students", en)) == "caution" &&
+            current["note"].as_string() == say("session_least_note", en, {{"{m}", "2"}});
+        s["roles"]["master"]["members"] = 0;
+        s["roles"]["master"]["min_students"] = 1;
+        st = shown(s);
+        const bool one = st["cards"]["card_current_session"]["note"].as_string() == text("session_least_note_one", en);
+        s["roles"]["master"]["members"] = 2;
+        s["roles"]["master"]["min_students"] = 2;
+        st = shown(s);
+        check(short_of && one && fact_of(st["cards"]["card_current_session"], text("fact_students", en)) ==
+            say("students_of_least", en, {{"{n}", "2"}, {"{m}", "2"}}) &&
+            !st["cards"]["card_current_session"].contains("note"),
+            "the members of a session go beside those an iteration waits for, a session short of them saying so");
+    }
+
+    // The folder the tokenizer of a new session of a Cygnus learns on (0.11.0).
+    void folder_of_the_tokenizer()
+    {
+        const language en = language::english;
+        json status = json::object();
+        form f = master_form();
+        f.fields["objective"] = "foundation";
+        f.fields["students_write"] = "no";
+        f.fields["start_from"] = "";
+        f.fields["tokenizer_folder"] = " C:\\Corpus ";
+        action_requests r = requests_of("create", f, status);
+        check(r.refusal.empty() && first(r)["master"]["tokenizer_folder"].as_string() == "C:\\Corpus" &&
+            !first(r)["master"].contains("data_folder") &&
+            confirmation_sentence("create", r.requests, status, en) == say("short_create_tokenizer", en,
+            {{"{p}", "C:\\Corpus"}}) + " " + text("short_continue", en),
+            "a foundation of a Cygnus goes with the folder of its tokenizer, which its confirmation names");
+        f.fields["data_folder"] = "D:\\Data";
+        r = requests_of("create", f, status);
+        check(confirmation_sentence("create", r.requests, status, en) == say("short_create_data", en,
+            {{"{p}", "D:\\Data"}}) + " " + say("short_create_tokenizer", en, {{"{p}", "C:\\Corpus"}}) + " " +
+            text("short_continue", en), "the confirmation names the folder of the data its students receive");
+        f.fields["data_folder"] = "";
+        f.fields["architecture"] = "cygnus-test";
+        r = requests_of("create", f, status);
+        const bool bytes = r.refusal == "tokenizer_folder_unused" && r.row == "tokenizer_folder";
+        f.fields["architecture"] = "cygnus-s";
+        f.fields["start_from"] = "C:\\x.bin";
+        r = requests_of("create", f, status);
+        const bool taken_up = r.refusal == "tokenizer_folder_unused";
+        f.fields["start_from"] = "";
+        f.schema = "s1";
+        json pooled = json::parse_or_null(R"({"roles": {"schemas": [{"session": "s1"}]}})");
+        r = requests_of("new_version", f, pooled);
+        check(bytes && taken_up && r.refusal.empty() && !first(r)["master"].contains("tokenizer_folder"),
+            "Cygnus-Test and an export taken up train no tokenizer, and a version keeps that of its schema");
+        f.schema.clear();
+        f.fields["objective"] = "adapters";
+        f.fields["base_model"] = "model-x";
+        r = requests_of("create", f, status);
+        check(r.refusal == "tokenizer_folder_unused" && r.row == "tokenizer_folder",
+            "a session of adapters trains no tokenizer either");
+        /*
+            A session whose students write their texts: the folder of the data of its master serves only to train its
+            tokenizer, which its confirmation says, a version reading it for nothing; with the folder of the tokenizer
+            as well, the window refuses the session.
+        */
+        form w = master_form();
+        w.fields["start_from"] = "";
+        w.fields["data_folder"] = "D:\\Data";
+        r = requests_of("create", w, status);
+        const bool trains = r.refusal.empty() && confirmation_sentence("create", r.requests, status, en) ==
+            say("short_create_tokenizer", en, {{"{p}", "D:\\Data"}}) + " " + text("short_continue", en);
+        w.schema = "s1";
+        r = requests_of("new_version", w, pooled);
+        const bool unread = r.refusal.empty() && sensitive_sentence("new_version", r.requests, pooled, en).empty();
+        w.schema.clear();
+        // Adapters, an export taken up and Cygnus-Test train no tokenizer: nothing reads the folder of the data.
+        form none = w;
+        none.fields["objective"] = "adapters";
+        none.fields["base_model"] = "model-x";
+        // Built, and read by nothing: a form the window refused would say nothing either.
+        const auto unsaid = [&](const form& g) {
+            const action_requests q = requests_of("create", g, status);
+            return q.refusal.empty() && q.requests.size() == 1 &&
+                sensitive_sentence("create", q.requests, status, en).empty();
+        };
+        bool unread_elsewhere = unsaid(none);
+        none = w;
+        none.fields["start_from"] = "C:\\x.bin";
+        unread_elsewhere = unread_elsewhere && unsaid(none);
+        none = w;
+        none.fields["architecture"] = "cygnus-test";
+        unread_elsewhere = unread_elsewhere && unsaid(none);
+        // A version whose students do not write brings the data of the folder to them.
+        form given = master_form();
+        given.fields["students_write"] = "no";
+        given.fields["start_from"] = "";
+        given.fields["data_folder"] = "D:\\Data";
+        given.schema = "s1";
+        r = requests_of("new_version", given, pooled);
+        const bool brought = r.refusal.empty() && sensitive_sentence("new_version", r.requests, pooled, en) ==
+            say("short_create_data", en, {{"{p}", "D:\\Data"}}) + " " + text("short_continue", en);
+        w.fields["tokenizer_folder"] = "C:\\Corpus";
+        r = requests_of("create", w, status);
+        check(trains && unread && unread_elsewhere && brought && r.refusal == "tokenizer_folder_with_data" &&
+            r.row == "tokenizer_folder",
+            "the data of the master of a session whose students write serve only to train its tokenizer, never beside "
+            "the folder of the tokenizer, and a session that trains none reads them for nothing");
+    }
+
     void rules_of_the_activity()
     {
         const json current = json::parse_or_null(R"({"enabled": true, "idle_minutes": 5, "memory_floor": 0.2,
@@ -1643,7 +1942,7 @@ namespace
             r["cpu_cap_percent"].is_integer() && r["cpu_cap_percent"].as_int() == 70 && r["enabled"].as_bool(false) &&
             r["schedule"].size() == 1, "the rows go into the settings in their units, a comma read as a point and "
             "spaces left out, the other settings kept");
-        const std::vector<std::pair<std::string, std::string>> refused = {{"idle_minutes", "0"},
+        const std::vector<std::pair<std::string, std::string>> refused = {{"idle_minutes", "-1"},
             {"memory_floor", "95"}, {"cpu_cap_percent", "70.5"}, {"wait_idle", "perhaps"}, {"rest_minutes", "x"},
             {"upload_bytes_per_second", "5"}};
         for (const auto& bad : refused)
@@ -2176,6 +2475,8 @@ int main()
         refusals_and_confirmations();
         tiers_and_confirmations();
         state_of_the_view();
+        collection_of_the_documents();
+        folder_of_the_tokenizer();
         rules_of_the_activity();
         engines_and_defaults();
         waiting_in_the_pool();

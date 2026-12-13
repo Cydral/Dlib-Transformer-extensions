@@ -182,6 +182,8 @@ namespace training
 
         void put_document(const document_record& d);
         std::vector<document_record> documents(const std::string& session);
+        // Whether the corpus of session holds a document in use, read without its entries (0.11.0).
+        bool holds_documents(const std::string& session);
         void forget_document(const std::string& session, const std::string& id);
         void erase_documents(const std::string& session);
 

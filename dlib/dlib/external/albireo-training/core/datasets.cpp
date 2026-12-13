@@ -33,6 +33,11 @@ namespace training
         return "corpus " + std::to_string(corpus_processing_version) + "; pseudalis " + pseudalis_version;
     }
 
+    bool waits_first_inventory(const json& d, bool holds_documents)
+    {
+        return holds_documents || d["inventoried_at"].as_int(0) > 0;
+    }
+
     dataset_registry::dataset_registry(json& registry) : registry_(registry)
     {
         if (!registry_.is_object())

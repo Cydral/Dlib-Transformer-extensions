@@ -531,6 +531,12 @@ namespace training
         virtual double evaluation_loss() = 0;
         virtual double tokens_per_step() = 0;
         /*
+            Called before the training of a round starts from its state (0.11.0): a trainable whose data grew since
+            it last took them takes them here, never within the computation of a round, so that a round trains and
+            is evaluated on the data it started with. Does nothing by default.
+        */
+        virtual void begin_computation() {}
+        /*
             The blocks of the layout that the next steps train, one entry per block, every other block left
             as it is by the optimizer, its decay included; an empty selection trains them all. A trainable
             that trains its parameters together refuses a selection that leaves a block out.
@@ -939,6 +945,8 @@ namespace training
         !*/
         bool move(const std::string& key_id, const std::string& session);
         size_t members() const { return members_.size(); }
+        // The members a round waits for before it starts (session_settings::min_students), which the window shows.
+        long long min_students() const { return settings_.min_students; }
 
         /*!
             ensures

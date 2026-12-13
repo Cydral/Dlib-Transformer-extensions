@@ -228,16 +228,41 @@ namespace training
         std::string train_session_tokenizer(const std::vector<std::string>& common,
             const std::vector<std::string>& documents, long vocabulary)
         {
-            // The text of the dialogues written beforehand, then of the documents, read in place up to 64 MiB.
+            /*
+                The text of the dialogues written beforehand, then of the documents, up to 64 MiB, in one buffer sized
+                once, so that no growth leaves a copy behind, each piece and the buffer wiped on every way out (0.11.0).
+                The copies the training of the tokenizer makes are its own, and so are those plain_text() makes to
+                decode a dialogue, which no reading of the dialogues wipes either.
+            */
             const size_t most = 64u << 20;
+            /*
+                The room of every append: the texts whole, or 64 MiB and the longest text, the one appended last
+                starting below 64 MiB. A dialogue that plain_text() shortens leaves room for texts beyond those whose
+                own sizes reach 64 MiB, so that no bound in their order holds them all.
+            */
+            size_t room = 0, longest = 0;
+            for (const std::vector<std::string>* part : {&common, &documents})
+                for (const std::string& d : *part)
+                {
+                    longest = std::max(longest, d.size() + 1);
+                    room += d.size() + 1;
+                }
             std::string text;
+            struct wiped
+            {
+                std::string& t;
+                ~wiped() { wipe_secret(t); }
+            } wipe_text{text};
+            text.reserve(std::min(room, most + longest));
             for (const std::vector<std::string>* part : {&common, &documents})
                 for (const std::string& d : *part)
                 {
                     if (text.size() >= most)
                         break;
-                    text += plain_text(d);
+                    std::string piece = plain_text(d);
+                    text += piece;
                     text += '\n';
+                    wipe_secret(piece);
                 }
             dlib::bpe_tokenizer t;
             t.train(text, static_cast<size_t>(vocabulary), most, false);
@@ -550,7 +575,7 @@ namespace training
     master_request master_request::from_json(const json& value)
     {
         master_request r;
-        strict_object o(value, "master", 25);
+        strict_object o(value, "master", 26);
         r.title = o.text("title", 200, r.title);
         if (o.has("architecture"))
             r.architecture = o.token("architecture", 32, "-");
@@ -567,6 +592,12 @@ namespace training
             r.data_folder = o.text("data_folder", 1024, std::string());
             if (r.data_folder.empty() || r.data_folder.find('\0') != std::string::npos)
                 throw schema_error("master.data_folder: a folder is expected");
+        }
+        if (o.has("tokenizer_folder"))
+        {
+            r.tokenizer_folder = o.text("tokenizer_folder", 1024, std::string());
+            if (r.tokenizer_folder.empty() || r.tokenizer_folder.find('\0') != std::string::npos)
+                throw schema_error("master.tokenizer_folder: a folder is expected");
         }
         r.data_shares = o.integer("data_shares", 0, 100000, r.data_shares);
         r.objective = o.choice("objective", {"foundation", "distillation", "fine_tuning"}, r.objective);
@@ -1885,6 +1916,10 @@ namespace training
                 throw std::runtime_error("this schema is destroyed");
             if (!req.start_from.empty())
                 throw std::runtime_error("a version starts from the state its schema reached, and takes up no export");
+            // Refused before the former version pauses: a version keeps the tokenizer of its schema (0.11.0).
+            if (!req.tokenizer_folder.empty())
+                throw std::runtime_error("a version of a schema keeps the tokenizer of its schema: no folder trains "
+                    "another one");
             // The architecture, or the model of a session of adapters, stays that of the schema: the state goes on.
             if (m.contains("base_model"))
             {
@@ -2356,6 +2391,18 @@ namespace training
         // An architecture of more than 256 tokens learns with the tokenizer of the session, which the master trains
         // on its data, or which the export it takes up carries; a container carries its own.
         const bool needs_tokenizer = arch && arch->vocabulary != 256;
+        // The folder the tokenizer of the session learns on (0.11.0) serves an architecture that has one to train.
+        if (!req.tokenizer_folder.empty() && !needs_tokenizer)
+            throw std::runtime_error(low_rank ? "a session of adapters learns with the tokenizer of its model: no "
+                "folder trains it" : "the architecture " + req.architecture + " learns on bytes: no folder trains a "
+                "tokenizer for it");
+        if (!req.tokenizer_folder.empty() && (from_state || !req.start_from.empty()))
+            throw std::runtime_error("a version of a schema, or a session that takes up an export, keeps the tokenizer "
+                "of its parameters: no folder trains another one");
+        // The data of the master of a session whose students write their texts serve only to train its tokenizer.
+        if (!req.tokenizer_folder.empty() && at_students && !req.data_folder.empty())
+            throw std::runtime_error("the students of this session write their texts, and the folder of its data "
+                "would serve only to train its tokenizer: the folder of the tokenizer takes its place");
         /*
             The container of a session of adapters: the model of Albireo named, read where Albireo installed
             it and named by the digest of its bytes, which the students find on their own computers, and the
@@ -2466,7 +2513,17 @@ namespace training
                     throw std::runtime_error("the pool of this master holds " + std::to_string(max_pool_sessions) +
                         " sessions, as many as the relay opens for it: purge one first");
             }
-            std::vector<std::string> documents, common;
+            std::vector<std::string> documents, common, tokenizer_texts;
+            // The texts of the folder of the tokenizer wiped on every way out, whatever ends the session here (0.11.0).
+            struct wiped
+            {
+                std::vector<std::string>& texts;
+                ~wiped()
+                {
+                    for (std::string& t : texts)
+                        wipe_secret(t);
+                }
+            } wipe_tokenizer_texts{tokenizer_texts};
             if (!req.data_folder.empty() && (!at_students || trains_tokenizer))
             {
                 if (!services_.master_documents)
@@ -2475,14 +2532,35 @@ namespace training
                 if (documents.empty())
                     throw std::runtime_error("the folder of the data of the master gives no document");
             }
+            // A session on the dialogues of its master checks they can be read before the folder of its tokenizer is.
+            if (generated)
+            {
+                if (!services_.generated_documents)
+                    throw std::runtime_error("the generation of dialogues is not available on this computer");
+                check_generated_bytes();
+            }
+            /*
+                The texts the tokenizer learns on alone (0.11.0), read as the data of a master is read: none of them
+                reaches the students, nor any share.
+            */
+            if (!req.tokenizer_folder.empty())
+            {
+                if (!services_.master_documents)
+                    throw std::runtime_error("the documents of this computer are not available for the tokenizer");
+                tokenizer_texts = services_.master_documents(req.tokenizer_folder);
+                if (tokenizer_texts.empty())
+                    throw std::runtime_error("the folder of the tokenizer gives no document under the policy of this "
+                        "computer");
+            }
             if (at_students && trains_tokenizer)
             {
                 /*
                     The tokenizer of the session learns on texts of the kind its students write: the dialogues the
                     generation of this computer wrote, when it wrote any, and those written beforehand of the
-                    languages of the session, beside the documents of the folder; none reaches the students.
+                    languages of the session, beside the documents of the folder; none reaches the students. The
+                    folder of the tokenizer, when given, takes the place of the dialogues of the generation (0.11.0).
                 */
-                if (services_.generated_documents)
+                if (services_.generated_documents && tokenizer_texts.empty())
                 {
                     check_generated_bytes();
                     std::vector<std::string> dialogues = services_.generated_documents();
@@ -2492,10 +2570,10 @@ namespace training
                 for (const std::string& language : req.generation.languages)
                     for (const canonical_dialogue& d : canonical_dialogues(language))
                         common.push_back(encode_dialogue({{"question", d.question}, {"answer", d.answer}}));
-                if (documents.empty())
+                if (documents.empty() && tokenizer_texts.empty())
                     throw std::runtime_error("the architecture " + req.architecture + " learns with the tokenizer of "
-                        "the session, which its master trains on texts of this computer: generate dialogues here "
-                        "first, or choose the folder of its data");
+                        "the session, which its master trains on texts of this computer: choose the folder of its "
+                        "tokenizer, generate dialogues here first, or choose the folder of its data");
             }
             if (generated)
             {
@@ -2522,11 +2600,12 @@ namespace training
             }
             else if (needs_tokenizer)
             {
-                if (documents.empty())
+                if (documents.empty() && tokenizer_texts.empty())
                     throw std::runtime_error("the architecture " + req.architecture + " learns with the tokenizer "
-                        "of the session, which its master trains on its data: choose the folder of its data, or a "
-                        "distillation on dialogues");
-                tokenizer = train_session_tokenizer(common, documents, arch->vocabulary);
+                        "of the session, which its master trains on texts of this computer: choose the folder of its "
+                        "tokenizer, the folder of its data, or a distillation on dialogues");
+                tokenizer = train_session_tokenizer(common, tokenizer_texts.empty() ? documents : tokenizer_texts,
+                    arch->vocabulary);
             }
             if (!documents.empty() && !at_students)
                 shares = split_documents(std::move(documents),
@@ -3593,6 +3672,7 @@ namespace training
         }
         ss.store = store.get();
         ss.corpus_revision = [corpus] { return corpus->revision(); };
+        ss.corpus_additions = [corpus] { return corpus->additions(); };
         /*
             The corpus of the subscription takes at most the budget of the workspace less what its checkpoints need
             (0.10.0), on the parameters the join counts, those of the adapters of a fine tuning or of the architecture:
@@ -4455,15 +4535,26 @@ namespace training
             p.corpus_fingerprint(), processing(), services_.clock());
         subscription["area"] = area;
         /*
-            What the last inventory of a dataset taken back found, which the window shows; the worker waits for the
-            first inventory of the subscription, which takes out what left the folders since, or what another account
-            gave (student_corpus::taken_back()).
+            A dataset taken back: the worker waits for the first inventory of the subscription, which takes out what
+            left the folders since, or what another account gave (student_corpus::taken_back()), whether an inventory
+            of it ended or a pass cut short or failed alone kept its documents (0.11.0); what its last inventory found
+            is what the window shows.
         */
         const json& d = sets.find(area);
-        if (d["inventoried_at"].as_int(0) > 0)
+        // A journal that cannot tell counts as one that holds documents: the worker waits, the safe side.
+        bool holds = true;
+        try
+        {
+            holds = services_.j->holds_documents(area);
+        }
+        catch (const std::exception&)
+        {
+        }
+        if (waits_first_inventory(d, holds))
         {
             subscription["taken_back"] = true;
-            subscription["corpus_documents"] = d["documents"].as_int(0);
+            if (d["inventoried_at"].as_int(0) > 0)
+                subscription["corpus_documents"] = d["documents"].as_int(0);
         }
     }
 
@@ -4767,8 +4858,8 @@ namespace training
         try
         {
             // The generation of the dialogues ends at its next question, its teacher given back, outside the lock its
-            // thread writes its events under; the inventory under way ends at its next document, and a feed that
-            // waits for it with it; then the runner stops, and the corpus is left by every inventory before it goes.
+            // thread writes its events under; the inventory under way ends at its next document; then the runner
+            // stops, and the corpus is left by every inventory before it goes.
             if (generation)
                 generation->stop();
             generation.reset();
@@ -4980,7 +5071,8 @@ namespace training
 
     bool training_host::update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
         const corpus_builder::pseudonymizer& pseudo, const std::string& writer, const corpus_builder::readiness& ready,
-        corpus_builder::counts* counts, const document_folders* folders, unsigned long long serial)
+        corpus_builder::counts* counts, const document_folders* folders, unsigned long long serial,
+        const corpus_builder::progress& progress)
     {
         std::shared_ptr<student_corpus> corpus;
         std::string session;
@@ -4996,14 +5088,35 @@ namespace training
         }
         // The inventory runs outside the lock of the host, under the one of the corpus.
         corpus_builder::counts n;
+        /*
+            A student whose runner waits takes the documents of a share as it comes (0.11.0): the runner is woken
+            without waiting for the lock of the host, as a worker that computes anew wakes it (worker_ready()).
+        */
+        unsigned long told = corpus->additions();
+        bool early = corpus->early();
+        const corpus_builder::progress woken = [&](const corpus_builder::counts& c) {
+            if (progress)
+                progress(c);
+            const unsigned long now = corpus->additions();
+            const bool now_early = corpus->early();
+            if (now != told || now_early != early)
+            {
+                told = now;
+                early = now_early;
+                worker_ready();
+            }
+        };
         try
         {
-            n = corpus->update(walk, services_.clock(), read, pseudo, writer, ready, folders);
+            n = corpus->update(walk, services_.clock(), read, pseudo, writer, ready, folders, woken);
         }
         catch (const std::exception&)
         {
             if (corpus->cancelled())
                 return false;
+            // A first inventory cut short or failed gives the worker the documents it kept (student_corpus::early()).
+            if (corpus->early() != early)
+                worker_ready();
             throw;
         }
         if (counts)
@@ -5076,6 +5189,16 @@ namespace training
         if (corpus_at_ == 0)
             return -1;
         return services_.clock() - corpus_at_;
+    }
+
+    std::string training_host::corpus_area()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const json& kept = record_;
+        if (!corpus_ || !kept.contains("student"))
+            return std::string();
+        const json& s = kept["student"];
+        return s["area"].str(s["session"].as_string());
     }
 
     void training_host::close_master(const std::string& session)
@@ -5756,6 +5879,8 @@ namespace training
                 o["end_reason"] = s.end_reason;
                 o["rounds"] = s.rounds;
                 o["members"] = static_cast<long long>(s.members);
+                // The members a round waits for, which the window shows beside the members (0.11.0).
+                o["min_students"] = s.min_students;
                 o["queued"] = static_cast<long long>(s.queued);
                 o["orders"] = static_cast<long long>(s.orders);
                 o["digest"] = s.digest;
@@ -5901,12 +6026,18 @@ namespace training
                 o["base_model"] = s["description"]["base_model"]["id"].as_string();
             o["corpus_documents"] = s["corpus_documents"].as_int(-1);
             o["corpus_at"] = s["corpus_at"].as_int(0);
+            // A dataset taken back, whose worker received none of its documents before the first inventory of the
+            // subscription ended (D15).
+            o["taken_back"] = s["taken_back"].as_bool(false);
             // A session on the data of its master: the documents of its share, once it came.
             if (corpus_ && corpus_->policy().master_data)
             {
                 o["master_data"] = true;
                 o["corpus_documents"] = static_cast<long long>(corpus_->documents());
             }
+            // A session that reads no document of this computer, which the window says rather than a count (0.11.0).
+            else if (corpus_ && !corpus_->policy().local_documents)
+                o["local_documents"] = false;
             o["leaving"] = s.contains("leaving");
             if (s.contains("ended"))
                 o["ending"] = s["ended"].as_string();

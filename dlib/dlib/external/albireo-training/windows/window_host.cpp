@@ -64,6 +64,11 @@ namespace window_host
         const UINT dialog_message = WM_APP + 23;
         // WebView2 starts again once after its browser ended, outside the event that said so.
         const UINT restart_message = WM_APP + 24;
+        /*
+            A change of an administrator ended (0.11.0): the window takes the foreground back, which its elevated
+            program let it take, and the page the keyboard, after the prompt of Windows and the dialog of that program.
+        */
+        const UINT regain_message = WM_APP + 25;
         // The start of WebView2 again, two seconds after its browser ended, so that the former browser lets its
         // profile go.
         const UINT_PTR restart_timer = 1;
@@ -828,6 +833,9 @@ namespace window_host
             json replies;
             std::string detail;
             const consent c = through_administrator(id, action, requests, replies, detail);
+            // Whatever came of it, the window takes the foreground and the keyboard back (0.11.0).
+            if (state && state->hwnd)
+                PostMessageW(state->hwnd, regain_message, 0, 0);
             if (c == consent::declined)
             {
                 // The administrator answered No to the short confirmation of the elevated program (0.9.0).
@@ -2043,6 +2051,16 @@ namespace window_host
                     if (state && state->controller)
                         state->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                     return 0;
+                case regain_message:
+                    // A window left minimized stays so; otherwise it comes to the front with the keyboard of its page.
+                    if (!IsIconic(h))
+                    {
+                        if (GetForegroundWindow() != h)
+                            SetForegroundWindow(h);
+                        if (state && state->controller)
+                            state->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                    return 0;
                 case WM_PAINT:
                     paint_failure(h);
                     return 0;
@@ -2449,8 +2467,46 @@ namespace window_host
                 return 1;
             // The reply read through a constant view, which adds no member it lacks.
             const json& given = taken;
+            /*
+                The process of the window that staged the change takes the foreground back, which this program lets it
+                take as the change ends, whatever came of it, before the service hears of that end, so that the window
+                that reads the end may take it (0.11.0): after the prompt of Windows and the dialog of this program,
+                the window and its page get the keyboard again. The process is the one the service named while it ran,
+                the installed program that staged the change; a process that took its identifier since then gets the
+                foreground only if it shows a top-level window of the class of the component on this desktop. The
+                check needs no right on a process of another account.
+            */
+            class foreground_back
+            {
+            public:
+                explicit foreground_back(long long process) : process_(process) {}
+                ~foreground_back() { allow(); }
+                void allow()
+                {
+                    if (done_)
+                        return;
+                    done_ = true;
+                    if (process_ <= 0 || process_ > 0xFFFFFFFFLL)
+                        return;
+                    const DWORD id = static_cast<DWORD>(process_);
+                    bool ours = false;
+                    for (HWND w = nullptr; !ours && (w = FindWindowExW(nullptr, w, user_class, nullptr)) != nullptr;)
+                    {
+                        DWORD owner = 0;
+                        GetWindowThreadProcessId(w, &owner);
+                        ours = owner == id;
+                    }
+                    if (ours)
+                        AllowSetForegroundWindow(id);
+                }
+
+            private:
+                long long process_;
+                bool done_ = false;
+            } back(given["window"].as_int(0));
             // What the service ends the change with, and why it was declined.
             const auto end = [&](bool declined, const json& replies, const std::string& reason) {
+                back.allow();
                 json done = json::object(), reply;
                 done["type"] = "staged_done";
                 done["id"] = name;
@@ -2590,7 +2646,6 @@ namespace window_host
                 texts = texts_of(true);
             end(false, texts, std::string());
             return 0;
-            return 0;
         }
 
         /*
@@ -2721,8 +2776,8 @@ namespace window_host
         wc.lpszClassName = user_class;
         RegisterClassW(&wc);
         /*
-            Made on the screen of the pointer, whose scale it takes, then set to 80 % of the width and 70 % of the
-            height of that screen (0.9.0), centered on its work area, the least size of the window kept; the place and
+            Made on the screen of the pointer, whose scale it takes, then set to 90 % of the width and 80 % of the
+            height of that screen (0.11.0), centered on its work area, the least size of the window kept; the place and
             the size the window had at its last close come back instead, Windows bringing onto a screen a place out of
             them.
         */
@@ -2765,8 +2820,8 @@ namespace window_host
             const int work_width = work.right - work.left, work_height = work.bottom - work.top;
             const int screen_width = static_cast<int>(screen.right - screen.left);
             const int screen_height = static_cast<int>(screen.bottom - screen.top);
-            const int width = std::min(work_width, std::max(screen_width * 8 / 10, MulDiv(940, dpi, 96)));
-            const int height = std::min(work_height, std::max(screen_height * 7 / 10, MulDiv(620, dpi, 96)));
+            const int width = std::min(work_width, std::max(screen_width * 9 / 10, MulDiv(940, dpi, 96)));
+            const int height = std::min(work_height, std::max(screen_height * 8 / 10, MulDiv(620, dpi, 96)));
             SetWindowPos(ws.hwnd, nullptr, work.left + (work_width - width) / 2, work.top + (work_height - height) / 2,
                 width, height, SWP_NOZORDER | SWP_NOACTIVATE);
         }

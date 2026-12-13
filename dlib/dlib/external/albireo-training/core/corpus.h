@@ -3,9 +3,11 @@
 #ifndef ALBIREO_TRAINING_CORE_CORPUS_H_
 #define ALBIREO_TRAINING_CORE_CORPUS_H_
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "inventory.h"
@@ -138,13 +140,26 @@ namespace training
 
         struct counts
         {
-            size_t used = 0;          // in the corpus after the inventory
+            size_t used = 0;          // in the corpus after the inventory, or so far while it runs
             size_t added = 0;         // read and kept by this inventory
             size_t excluded = 0;      // considered and set aside by this inventory
             size_t unchanged = 0;
             size_t removed = 0;       // left the corpus
+            // Kept again under the pseudonymization of another provenance, its import folder moved (0.11.0).
+            size_t replaced = 0;
             std::map<std::string, size_t> reasons;
+            // While the inventory runs (0.11.0): the files its walk gave, those decided so far, unchanged ones
+            // included, the sealed bytes it wrote into the corpus and those the corpus holds.
+            size_t listed = 0;
+            size_t examined = 0;
+            long long added_bytes = 0;
+            long long corpus_bytes = 0;
+            long long document_bytes = 0;   // those of the documents alone, the stores of the session left out
+            // The files of the walk set aside now, by reason, those it left unchanged included (0.11.0).
+            std::map<std::string, size_t> aside;
         };
+        // Told the counts of the inventory under way after its walk and after each file it decided (0.11.0).
+        using progress = std::function<void(const counts&)>;
 
         // Visits the files of an inventory: walk_inventory() in process, a collector in production.
         using visitor = std::function<bool(const file_facts&, const std::string& reason)>;
@@ -160,16 +175,24 @@ namespace training
                   writer pseudonymized is read again. While ready answers false, a document to
                   pseudonymize is set aside unread (pseudonymization), and read at a later
                   inventory.
-                - A walk that throws ends the inventory before any document is decided; a reader
-                  that throws inventory_stopped ends it at that document, the documents decided
-                  before it keeping their decision: in both cases no document leaves the corpus
-                  for not being listed, and the exception reaches the caller. stopped, when given,
-                  is asked before each document: true ends the inventory there as a reader that
-                  throws inventory_stopped does (0.10.0).
+                - A walk that throws ends the inventory before any document is decided, and no
+                  document leaves the corpus for not being listed. Once the walk returned, the
+                  documents it no longer lists leave the corpus before any reading (0.11.0). A
+                  reader that throws inventory_stopped ends the inventory at that document, the
+                  documents decided before it keeping their decision, and the exception reaches
+                  the caller. stopped, when given, is asked before each document: true ends the
+                  inventory there as a reader that throws inventory_stopped does (0.10.0).
+                - A document set aside as the duplicate of a document that left the corpus is read
+                  again (0.11.0).
                 - A file of the corpus that the workspace cannot remove (held by another process)
                   never ends the inventory: its document leaves the corpus, its file still named
                   by the registry, and each later inventory removes the file once it can, as it
                   removes a file of the corpus that no document names.
+                - Each change of a document, its former file removed, its new file written and its
+                  entry recorded, runs under the lock set_commit_lock() gives (0.11.0): a reader that
+                  takes that lock sees every document whole, while the reading of the files, their
+                  checks and their pseudonymization run outside it. The progress set_progress() gives
+                  is told after the walk and after each file decided, outside that lock.
         !*/
         counts update(const walker& walk, int64_t now, const reader& read, const pseudonymizer& pseudo,
             const std::string& writer = std::string(), const readiness& ready = readiness(),
@@ -191,9 +214,13 @@ namespace training
             folders_ = folders;
             folders_set_ = true;
         }
-        // The bytes of the workspace the corpus may hold, 0 for the budget of the workspace alone.
+        // The bytes of the workspace the corpus may hold, 0 for the budget of the workspace alone; set from any thread.
         void set_share(long long bytes) { share_ = bytes; }
         long long share() const { return share_; }
+        // The lock of the changes of the documents, none by default, and the progress of an update (0.11.0); set before
+        // any update().
+        void set_commit_lock(std::mutex* m) { commit_ = m; }
+        void set_progress(progress p) { progress_ = std::move(p); }
 
         // The entries of the documents the session considered, unsealed.
         std::vector<document_entry> entries();
@@ -224,7 +251,9 @@ namespace training
         effective_policy policy_;
         document_folders folders_;
         bool folders_set_ = false;
-        long long share_ = 0;
+        std::atomic<long long> share_{0};
+        std::mutex* commit_ = nullptr;
+        progress progress_;
     };
 
     // The documents of a sealed corpus file, as read_document_corpus() gives them.

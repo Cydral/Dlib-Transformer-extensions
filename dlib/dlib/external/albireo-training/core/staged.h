@@ -47,6 +47,8 @@ namespace training
             {"assign", {{"master_assign", "master_accept"}, 64}},
             {"assign_teacher", {{"master_teacher"}, 1}},
             {"clear_generation", {{"distillation_clear"}, 1}},
+            {"collection_start", {{"collection"}, 1}},
+            {"collection_stop", {{"collection"}, 1}},
             {"create", {{"master_create"}, 1}},
             {"destroy_schema", {{"master_destroy"}, 1}},
             {"disable", {{"enable"}, 1}},
@@ -58,7 +60,6 @@ namespace training
             {"follow", {{"master_pin"}, 1}},
             {"forget_former", {{"former_folders_clear"}, 1}},
             {"generate", {{"distillation_start"}, 1}},
-            {"inventory", {{"inventory"}, 1}},
             {"join", {{"student_join"}, 1}},
             {"lead", {{"master_become"}, 1}},
             {"leave", {{"student_leave"}, 1}},
@@ -86,9 +87,10 @@ namespace training
     /*!
         ensures
             - Returns whether the values of request fit its action, beyond its type, for the actions that share a type
-              of request: "enable" turns the component on and "disable" turns it off, "remove_grant" removes the
-              grant of the relay at the address the service holds (relay_url) and changes nothing else, and "save"
-              never removes the grant. why says what does not fit.
+              of request: "enable" turns the component on and "disable" turns it off, "collection_start" starts the
+              collection of the documents and "collection_stop" stops it (0.11.0), "remove_grant" removes the grant
+              of the relay at the address the service holds (relay_url) and changes nothing else, and "save" never
+              removes the grant. why says what does not fit.
     !*/
     inline bool staged_values_fit(const std::string& action, const json& request, const std::string& relay_url,
         std::string& why)
@@ -98,6 +100,12 @@ namespace training
         {
             if (!request["on"].is_bool() || request["on"].as_bool() != (action == "enable"))
                 why = "request.on: " + std::string(action == "enable" ? "true" : "false") + " expected for " + action;
+        }
+        else if (action == "collection_start" || action == "collection_stop")
+        {
+            if (!request["run"].is_bool() || request["run"].as_bool() != (action == "collection_start"))
+                why = "request.run: " + std::string(action == "collection_start" ? "true" : "false") +
+                    " expected for " + action;
         }
         else if (action == "remove_grant")
         {

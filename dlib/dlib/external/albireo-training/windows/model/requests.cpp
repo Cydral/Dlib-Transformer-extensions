@@ -357,6 +357,32 @@ namespace window_model
             return text("short_relinquish", l);
         if (action == "export")
             return say("short_export", l, {{"{p}", plain_direction(q["folder"].as_string())}});
+        /*
+            A session that takes documents of this computer off it (0.11.0): the folder of its data, which its
+            students receive, and the folder its tokenizer learns on, whose tokenizer they receive. The folder of the
+            data of a session whose students write their texts serves only to train its tokenizer, which only a new
+            session of Cygnus-S or Cygnus-M that takes up no export trains; for adapters, an export taken up,
+            Cygnus-Test or a version, nothing reads it.
+        */
+        if (action == "create" || action == "new_version")
+        {
+            const json& m = q["master"];
+            const std::string data = m["data_folder"].as_string();
+            const std::string tokenizer = m["tokenizer_folder"].as_string();
+            const bool writes = m["teachers"].size() > 0;
+            const bool trains = action == "create" && !m.contains("base_model") &&
+                m["start_from"].as_string().empty() && m["architecture"].as_string() != "cygnus-test";
+            std::string said;
+            if (!data.empty() && !writes)
+                said = say("short_create_data", l, {{"{p}", plain_direction(data)}});
+            else if (!data.empty() && trains)
+                said = say("short_create_tokenizer", l, {{"{p}", plain_direction(data)}});
+            if (!tokenizer.empty())
+                said += (said.empty() ? "" : " ") + say("short_create_tokenizer", l,
+                    {{"{p}", plain_direction(tokenizer)}});
+            if (!said.empty())
+                return said + " " + text("short_continue", l);
+        }
         if (action == "save" && q["type"].as_string() == "relay")
         {
             // Another address of the relay; a grant entered alone over the same address asks nothing more.
@@ -569,6 +595,19 @@ namespace window_model
             m["objective"] = objective == "adapters" ? std::string("fine_tuning") : objective;
             if (!folder.empty())
                 m["data_folder"] = folder;
+            /*
+                The documents of this computer the tokenizer of a new session of a Cygnus learns on (0.11.0), which
+                stay on it; a version keeps the tokenizer of its schema, and a model of Albireo or an export taken up
+                the tokenizer of its own.
+            */
+            const std::string tokenizer_folder = action == "create" ? trimmed(f.field("tokenizer_folder")) :
+                std::string();
+            if (!tokenizer_folder.empty())
+            {
+                if (objective == "adapters" || !trimmed(f.field("start_from")).empty() || architecture == "cygnus-test")
+                    return refused_row("tokenizer_folder_unused", "tokenizer_folder");
+                m["tokenizer_folder"] = tokenizer_folder;
+            }
             // A version goes on from the state of its schema: the export a new session takes up is read for it alone.
             const std::string taken_up = action == "create" ? trimmed(f.field("start_from")) : std::string();
             if (!taken_up.empty())
@@ -592,6 +631,9 @@ namespace window_model
             const bool students_write = typed_choice(f.field("students_write")) == "yes";
             const bool documents = typed_choice(f.field("students_documents")) == "yes";
             const bool texts = objective == "foundation";
+            // The folder of the data of a session whose students write serves only to train its tokenizer (0.11.0).
+            if (students_write && !folder.empty() && !tokenizer_folder.empty())
+                return refused_row("tokenizer_folder_with_data", "tokenizer_folder");
             if (documents && !students_write)
                 return refused("documents_need_students");
             if (texts && students_write && !documents)
@@ -855,6 +897,15 @@ namespace window_model
             q["on"] = action == "enable";
             return one(q);
         }
+        // The collection of the documents in the background (0.11.0): a start takes a pass at once.
+        if (action == "collection_start" || action == "collection_stop")
+        {
+            q["type"] = "collection";
+            q["run"] = action == "collection_start";
+            action_requests r = one(q);
+            r.note = action == "collection_start" ? "collection_started" : "collection_stopped";
+            return r;
+        }
         if (action == "save_resources")
         {
             // The settings the service gives are the ground of the rows: the rules no row shows, the schedule, keep
@@ -897,19 +948,14 @@ namespace window_model
         // The actions that send their request alone.
         static const std::map<std::string, std::string> plain = {{"stop_generation", "distillation_stop"},
             {"clear_generation", "distillation_clear"}, {"show_key", "master_key"}, {"leave", "student_leave"},
-            {"inventory", "inventory"}, {"lead", "master_become"}, {"relinquish", "master_relinquish"},
-            {"selftest", "selftest"},
+            {"lead", "master_become"}, {"relinquish", "master_relinquish"}, {"selftest", "selftest"},
             {"purge_datasets", "student_datasets_purge"}, {"forget_former", "former_folders_clear"},
             {"check_updates", "update_check"}, {"purge_journal", "journal_purge"}};
         const auto at = plain.find(action);
         if (at == plain.end())
             return action_requests();
         q["type"] = at->second;
-        action_requests r = one(q);
-        // The inventory asked waits for the rules of the activity, which the service follows.
-        if (action == "inventory")
-            r.note = "inventory_asked";
-        return r;
+        return one(q);
     }
 }
 }

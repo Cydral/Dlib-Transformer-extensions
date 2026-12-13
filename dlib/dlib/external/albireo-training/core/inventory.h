@@ -23,7 +23,7 @@ namespace albireo
 namespace training
 {
     // Thrown by the visitor of a walk or by the reader of an inventory to stop it at once: the documents decided
-    // so far keep their decision, and no document leaves the corpus for not being listed (corpus_builder).
+    // so far keep their decision, and a walk stopped removes no document for not being listed (corpus_builder).
     class inventory_stopped : public std::runtime_error
     {
     public:

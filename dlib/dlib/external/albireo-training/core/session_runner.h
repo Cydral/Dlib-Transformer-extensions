@@ -41,16 +41,20 @@ namespace training
                 sure that the worker of the current generation holds the model, built on the corpus
                 of the current revision (revision(), when given): if not, feed() gives it the
                 tokenizer and the corpus (send_tokenizer(), send_text()), which replace what it held,
-                and the model is built anew. Every call throws worker_failure while no worker answers,
-                and a call that needs the parameters throws it, transient, until they are set on a
-                model built anew.
+                and the model is built anew. The texts added to the corpus (additions(), when given,
+                0.11.0) reach the worker in the same way, but at the start of a computation alone
+                (begin_computation()), so that a round under way keeps the texts it started with;
+                a revision that grows, a text leaving the corpus, feeds it at the next call. Every
+                call throws worker_failure while no worker answers, and a call that needs the
+                parameters throws it, transient, until they are set on a model built anew.
         !*/
     public:
         // adapters: the plan of a session of adapters, whose container the feed names; null for an architecture.
         worker_trainable(worker_client& client, const std::atomic<unsigned long>& generation,
             std::function<void(worker_client&)> feed, const std::string& architecture_id,
             const training_options& options, std::function<unsigned long()> revision = nullptr,
-            std::shared_ptr<const adapter_settings> adapters = nullptr);
+            std::shared_ptr<const adapter_settings> adapters = nullptr,
+            std::function<unsigned long()> additions = nullptr);
 
         // Loads the model on the worker of the current generation if it does not hold it yet.
         void ensure();
@@ -62,6 +66,8 @@ namespace training
         double train_steps(long long count, long long curvature_every, std::vector<float>* squares) override;
         double evaluation_loss() override;
         double tokens_per_step() override;
+        // The texts added since the last feed reach the worker at the next call (0.11.0).
+        void begin_computation() override;
         // Kept here and given to the model of every worker, so that a worker started again trains the same blocks.
         void select_blocks(const std::vector<bool>& trained) override;
 
@@ -75,9 +81,11 @@ namespace training
         training_options options_;
         std::function<unsigned long()> revision_;
         std::shared_ptr<const adapter_settings> adapters_;
+        std::function<unsigned long()> additions_;
         std::unique_ptr<remote_trainable> remote_;
         std::vector<bool> trained_;     // the blocks the steps train, empty for all of them
-        unsigned long loaded_ = 0, fed_ = 0;
+        unsigned long loaded_ = 0, fed_ = 0, fed_additions_ = 0;
+        bool renew_ = false;    // the texts added since the last feed are due at the next call
         dlib::parameter_layout layout_;
         bool built_ = false;
         bool primed_ = false;   // the parameters were set on the worker of this generation
@@ -100,9 +108,12 @@ namespace training
         double retry_ceiling_seconds = 1800;   // largest bound of the backoff
         // Where the engine keeps its checkpoint, before anything it decides leaves (restore()).
         checkpoint_store* store = nullptr;
-        // The revision of the corpus, which grows when an inventory changes it: the worker then receives it
-        // again (worker_trainable). Empty for a corpus that never changes.
+        // The revision of the corpus, which grows when a text leaves it: the worker then receives it again
+        // (worker_trainable). Empty for a corpus that never changes.
         std::function<unsigned long()> corpus_revision;
+        // The texts added to the corpus, a count that grows with them (0.11.0): the worker receives the corpus
+        // again before the next round computes. Empty for a corpus that never grows.
+        std::function<unsigned long()> corpus_additions;
         // The session brings the data of its master; the bytes of the share the student takes, 0 to refuse it;
         // and what receives the share when it comes, and again when the engine is restored with it.
         bool master_data = false;
@@ -298,6 +309,7 @@ namespace training
             std::string end_reason;
             long long rounds = 0;              // rounds decided
             size_t members = 0;
+            long long min_students = 0;        // the members a round waits for (0.11.0)
             // The pool of the session, for the window that lists it and revokes one of its members.
             std::vector<master_engine::member_state> pool;
             std::vector<subscription_request> pending;

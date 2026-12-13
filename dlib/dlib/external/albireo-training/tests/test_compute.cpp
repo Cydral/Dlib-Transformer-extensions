@@ -638,6 +638,53 @@ namespace
             "a worker started anew between two requests gives no parameters before they are set again");
     }
 
+    void additions_between_rounds(const std::string& program)
+    {
+        /*
+            The texts added to the corpus while a round computes reach the worker before the next round (0.11.0),
+            the round under way keeping its own, and a text that leaves the corpus feeds the worker again at the next
+            call, the round taken again from its state.
+        */
+        restartable_worker w(program);
+        w.start();
+        const std::string text = repeated(
+            "Shall I compare thee to a summer's day? Thou art more lovely and more temperate. ", 30);
+        std::atomic<unsigned long> revision{0}, additions{0};
+        std::atomic<int> feeds{0};
+        training_options o;
+        worker_trainable t(w.client, w.generation, [text, &feeds](worker_client& c) {
+            send_tokenizer(c, "bytes", std::string());
+            send_text(c, text);
+            ++feeds;
+        }, "cygnus-test", o, [&revision] { return revision.load(); }, nullptr,
+            [&additions] { return additions.load(); });
+        auto local = make_trainable("cygnus-test", std::vector<std::vector<int>>(1, bytes_of(text)), o);
+        std::vector<float> state;
+        local->get_parameters(state);
+        t.begin_computation();
+        t.set_parameters(state);
+        t.train_steps(2, 1, nullptr);
+        ++additions;
+        std::vector<float> trained;
+        t.get_parameters(trained);
+        const bool kept = feeds == 1 && trained != state;
+        t.begin_computation();
+        t.set_parameters(state);
+        const bool taken = feeds == 2;
+        t.begin_computation();
+        t.set_parameters(state);
+        const bool once = feeds == 2;
+        t.train_steps(1, 1, nullptr);
+        ++revision;
+        bool refused = false;
+        std::vector<float> after;
+        try { t.get_parameters(after); }
+        catch (const worker_failure& e) { refused = e.transient(); }
+        check(kept && taken && once && refused && feeds == 3,
+            "texts added during a round reach the worker before the next round alone, and a text that leaves feeds it "
+            "at the next call (" + std::to_string(feeds.load()) + " feeds)");
+    }
+
     void runners(const std::string& program)
     {
         const char* const sentences[2] = {
@@ -1118,6 +1165,7 @@ int main(int argc, char** argv)
         tokenizer_of_a_session(program);
         session(program);
         reload_between_requests(program);
+        additions_between_rounds(program);
         runners(program);
         selected_blocks(program, scratch);
         dialogue_examples(program, scratch);

@@ -332,22 +332,21 @@
                           "Cancella i dialoghi",
                           "Borrar los di\xC3\xA1logos"}},
     {"join", {"Join", "Rejoindre", "Beitreten", "Partecipa", "Unirse"}},
-    {"inventory", {"Collect the data",
-                   "Collecter les donn\xC3\xA9" "es",
-                   "Daten sammeln",
-                   "Raccogli i dati",
-                   "Recopilar los datos"}},
+    {"collection_start", {"Start the collection",
+                          "Lancer la collecte",
+                          "Sammlung starten",
+                          "Avvia la raccolta",
+                          "Iniciar la recopilaci\xC3\xB3n"}},
+    {"collection_stop", {"Stop the collection",
+                         "Arr\xC3\xAAter la collecte",
+                         "Sammlung beenden",
+                         "Interrompi la raccolta",
+                         "Detener la recopilaci\xC3\xB3n"}},
     {"purge_datasets", {"Purge the kept corpora",
                         "Purger les corpus conserv\xC3\xA9s",
                         "Aufbewahrte Korpora l\xC3\xB6schen",
                         "Elimina i corpus conservati",
                         "Purgar los corpus conservados"}},
-    {"inventory_asked", {"Data collection starts as soon as the rules of the activity allow it.",
-                         "La collecte des donn\xC3\xA9" "es d\xC3\xA9marre d\xC3\xA8s que les r\xC3\xA8gles de "
-                         "l'activit\xC3\xA9 le permettent.",
-                         "Die Datensammlung beginnt, sobald die Regeln der Aktivit\xC3\xA4t es erlauben.",
-                         "La raccolta dei dati inizia non appena le regole dell'attivit\xC3\xA0 lo consentono.",
-                         "La recopilaci\xC3\xB3n de datos comienza en cuanto las reglas de la actividad lo permiten."}},
     {"folders_saved", {"Your folders are saved; the next data collection takes them into account.",
                        "Vos dossiers sont enregistr\xC3\xA9s ; la prochaine collecte des donn\xC3\xA9" "es les prend "
                        "en compte.",
@@ -356,6 +355,19 @@
                        "Le vostre cartelle sono salvate; la prossima raccolta dei dati ne tiene conto.",
                        "Sus carpetas se han guardado; la pr\xC3\xB3xima recopilaci\xC3\xB3n de datos las tiene en "
                        "cuenta."}},
+    {"collection_started", {"The collection of the documents runs in the background from now on.",
+                            "La collecte des documents tourne d\xC3\xA9sormais en t\xC3\xA2" "che de fond.",
+                            "Die Dokumentensammlung l\xC3\xA4uft ab jetzt im Hintergrund.",
+                            "La raccolta dei documenti ora \xC3\xA8 in corso in background.",
+                            "La recopilaci\xC3\xB3n de documentos se ejecuta ahora en segundo plano."}},
+    {"collection_stopped", {"The collection of the documents is stopped; the corpus keeps what it collected.",
+                            "La collecte des documents est arr\xC3\xAAt\xC3\xA9" "e ; le corpus garde ce qu'elle a "
+                            "collect\xC3\xA9.",
+                            "Die Dokumentensammlung ist beendet; der Korpus beh\xC3\xA4lt, was sie gesammelt hat.",
+                            "La raccolta dei documenti \xC3\xA8 interrotta; il corpus conserva ci\xC3\xB2 che ha "
+                            "raccolto.",
+                            "La recopilaci\xC3\xB3n de documentos est\xC3\xA1 detenida; el corpus conserva lo que "
+                            "recopil\xC3\xB3."}},
     {"leave", {"Leave", "Quitter", "Verlassen", "Abbandona", "Abandonar"}},
     {"save_computer", {"Save", "Enregistrer", "Speichern", "Salva", "Guardar"}},
     {"save_policy", {"Save the policy",
@@ -694,6 +706,54 @@
                          "\xC3\xA8 vuoto, il modello viene addestrato da zero.",
                          "El archivo parameters.bin de una sesi\xC3\xB3n exportada con la misma arquitectura; si "
                          "est\xC3\xA1 vac\xC3\xADo, el modelo se entrena desde cero."}},
+    {"tokenizer_folder", {"Corpus of the tokenizer",
+                          "Corpus du tokeniseur",
+                          "Korpus des Tokenizers",
+                          "Corpus del tokenizzatore",
+                          "Corpus del tokenizador"}},
+    {"tokenizer_folder_hint", {"Documents of this computer on which the master trains the tokenizer of a new Cygnus-S "
+                               "or Cygnus-M session; their texts stay on this computer, the tokenizer alone goes to "
+                               "the students.",
+                               "Documents de ce poste sur lesquels le ma\xC3\xAEtre entra\xC3\xAEne le tokeniseur "
+                               "d'une nouvelle session Cygnus-S ou Cygnus-M ; leurs textes restent sur ce poste, seul "
+                               "le tokeniseur part aux \xC3\xA9l\xC3\xA8ves.",
+                               "Dokumente dieses Rechners, auf denen der Master den Tokenizer einer neuen Cygnus-S- "
+                               "oder Cygnus-M-Sitzung trainiert; ihre Texte bleiben auf diesem Rechner, nur der "
+                               "Tokenizer geht an die Sch\xC3\xBCler.",
+                               "Documenti di questo computer su cui il maestro addestra il tokenizzatore di una nuova "
+                               "sessione Cygnus-S o Cygnus-M; i loro testi restano su questo computer, solo il "
+                               "tokenizzatore va agli allievi.",
+                               "Documentos de este equipo con los que el maestro entrena el tokenizador de una nueva "
+                               "sesi\xC3\xB3n Cygnus-S o Cygnus-M; sus textos se quedan en este equipo, solo el "
+                               "tokenizador va a los alumnos."}},
+    {"tokenizer_folder_unused", {"A session of adapters, one that takes up an export, or one of Cygnus-Test trains no "
+                                 "tokenizer: leave this folder empty.",
+                                 "Une session d'adaptateurs, une session qui reprend un export ou une session "
+                                 "Cygnus-Test n'entra\xC3\xAEne aucun tokeniseur : laissez ce dossier vide.",
+                                 "Eine Sitzung mit Adaptern, eine Sitzung, die einen Export \xC3\xBC" "bernimmt, oder "
+                                 "eine Cygnus-Test-Sitzung trainiert keinen Tokenizer: Lassen Sie diesen Ordner leer.",
+                                 "Una sessione di adattatori, una sessione che riprende un'esportazione o una "
+                                 "sessione Cygnus-Test non addestra alcun tokenizzatore: lasciate vuota questa "
+                                 "cartella.",
+                                 "Una sesi\xC3\xB3n de adaptadores, una sesi\xC3\xB3n que retoma una "
+                                 "exportaci\xC3\xB3n o una sesi\xC3\xB3n Cygnus-Test no entrena ning\xC3\xBAn "
+                                 "tokenizador: deje vac\xC3\xAD" "a esta carpeta."}},
+    {"tokenizer_folder_with_data", {"When the students write the dialogues, the data of the master serve only to "
+                                    "train the tokenizer: give either the data of the master or the corpus of the "
+                                    "tokenizer, not both.",
+                                    "Quand les \xC3\xA9l\xC3\xA8ves r\xC3\xA9" "digent les dialogues, les "
+                                    "donn\xC3\xA9" "es du ma\xC3\xAEtre ne servent qu'\xC3\xA0 entra\xC3\xAEner le "
+                                    "tokeniseur : indiquez les donn\xC3\xA9" "es du ma\xC3\xAEtre ou le corpus du "
+                                    "tokeniseur, pas les deux.",
+                                    "Wenn die Sch\xC3\xBCler die Dialoge schreiben, dienen die Daten des Masters nur "
+                                    "dem Training des Tokenizers: Geben Sie die Daten des Masters oder den Korpus des "
+                                    "Tokenizers an, nicht beides.",
+                                    "Quando gli allievi scrivono i dialoghi, i dati del maestro servono solo ad "
+                                    "addestrare il tokenizzatore: indicate i dati del maestro o il corpus del "
+                                    "tokenizzatore, non entrambi.",
+                                    "Cuando los alumnos escriben los di\xC3\xA1logos, los datos del maestro solo "
+                                    "sirven para entrenar el tokenizador: indique los datos del maestro o el corpus "
+                                    "del tokenizador, no ambos."}},
     {"base_model", {"Albireo model to adapt",
                     "Mod\xC3\xA8le d'Albireo \xC3\xA0 adapter",
                     "Anzupassendes Albireo-Modell",
@@ -787,6 +847,23 @@
                            "computer.",
                            "Por debajo de este n\xC3\xBAmero, la iteraci\xC3\xB3n queda en espera; 1 para una "
                            "sesi\xC3\xB3n con un solo equipo."}},
+    {"students_of_least", {"{n} ({m} required)",
+                           "{n} ({m} requis)",
+                           "{n} ({m} erforderlich)",
+                           "{n} (minimo {m})",
+                           "{n} (m\xC3\xADnimo {m})"}},
+    {"session_least_note", {"The iterations start once {m} students are members.",
+                            "Les it\xC3\xA9rations d\xC3\xA9marrent d\xC3\xA8s que {m} \xC3\xA9l\xC3\xA8ves sont "
+                            "membres.",
+                            "Die Iterationen beginnen, sobald {m} Sch\xC3\xBCler Mitglieder sind.",
+                            "Le iterazioni iniziano quando {m} allievi sono membri.",
+                            "Las iteraciones empiezan en cuanto {m} alumnos son miembros."}},
+    {"session_least_note_one", {"The iterations start once one student is a member.",
+                                "Les it\xC3\xA9rations d\xC3\xA9marrent d\xC3\xA8s qu'un \xC3\xA9l\xC3\xA8ve est "
+                                "membre.",
+                                "Die Iterationen beginnen, sobald ein Sch\xC3\xBCler Mitglied ist.",
+                                "Le iterazioni iniziano quando un allievo \xC3\xA8 membro.",
+                                "Las iteraciones empiezan en cuanto un alumno es miembro."}},
     {"secure_aggregation", {"Secure aggregation",
                             "Agr\xC3\xA9gation s\xC3\xA9" "curis\xC3\xA9" "e",
                             "Sichere Aggregation",
@@ -1247,11 +1324,12 @@
                       "Leerlauf vor dem Rechnen",
                       "Inattivit\xC3\xA0 prima del calcolo",
                       "Inactividad antes de calcular"}},
-    {"idle_minutes_hint", {"Minutes without keyboard or mouse activity (from 1 to 240).",
-                           "Minutes sans activit\xC3\xA9 du clavier ni de la souris (de 1 \xC3\xA0 240).",
-                           "Minuten ohne Tastatur- oder Mausaktivit\xC3\xA4t (von 1 bis 240).",
-                           "Minuti senza attivit\xC3\xA0 di tastiera e mouse (da 1 a 240).",
-                           "Minutos sin actividad del teclado ni del rat\xC3\xB3n (de 1 a 240)."}},
+    {"idle_minutes_hint", {"Minutes without keyboard or mouse activity (from 0 to 240); 0 waits for none.",
+                           "Minutes sans activit\xC3\xA9 du clavier ni de la souris (de 0 \xC3\xA0 240) ; 0 n'en "
+                           "attend aucune.",
+                           "Minuten ohne Tastatur- oder Mausaktivit\xC3\xA4t (von 0 bis 240); 0 wartet nicht.",
+                           "Minuti senza attivit\xC3\xA0 di tastiera e mouse (da 0 a 240); 0 non attende.",
+                           "Minutos sin actividad del teclado ni del rat\xC3\xB3n (de 0 a 240); 0 no espera."}},
     {"pause_on_busy_display", {"Pause in full screen",
                                "Pause en plein \xC3\xA9" "cran",
                                "Pause im Vollbildmodus",
@@ -1556,19 +1634,38 @@
                            "Suche nach neuen Dokumenten alle",
                            "Ricerca di nuovi documenti ogni",
                            "B\xC3\xBAsqueda de nuevos documentos cada"}},
-    {"inventory_minutes_hint", {"Minutes between two searches of the documents while the computer computes; a change "
-                                "of the folders or of the policy starts one at once (from 5 to 1440).",
-                                "Minutes entre deux recherches des documents pendant le calcul ; un changement des "
-                                "dossiers ou de la politique en d\xC3\xA9" "clenche une aussit\xC3\xB4t (de 5 "
-                                "\xC3\xA0 1440).",
-                                "Minuten zwischen zwei Suchen nach Dokumenten w\xC3\xA4hrend der Berechnung; eine "
-                                "\xC3\x84nderung der Ordner oder der Richtlinie l\xC3\xB6st sofort eine aus (von 5 "
-                                "bis 1440).",
-                                "Minuti tra due ricerche dei documenti durante il calcolo; una modifica delle "
-                                "cartelle o della politica ne avvia subito una (da 5 a 1440).",
-                                "Minutos entre dos b\xC3\xBAsquedas de documentos durante el c\xC3\xA1lculo; un "
-                                "cambio de las carpetas o de la pol\xC3\xADtica inicia una de inmediato (de 5 a "
-                                "1440)."}},
+    {"inventory_minutes_hint", {"Minutes between two passes of the collection of the documents; a change of the "
+                                "folders or of the policy starts one at once (from 5 to 1440).",
+                                "Minutes entre deux passages de la collecte des documents ; un changement des "
+                                "dossiers ou de la politique en lance un aussit\xC3\xB4t (de 5 \xC3\xA0 1440).",
+                                "Minuten zwischen zwei Durchl\xC3\xA4ufen der Dokumentensammlung; eine "
+                                "\xC3\x84nderung der Ordner oder der Richtlinie startet sofort einen (von 5 bis "
+                                "1440).",
+                                "Minuti tra due passaggi della raccolta dei documenti; una modifica delle cartelle o "
+                                "della politica ne avvia subito uno (da 5 a 1440).",
+                                "Minutos entre dos pasadas de la recopilaci\xC3\xB3n de documentos; un cambio de las "
+                                "carpetas o de la pol\xC3\xADtica inicia una de inmediato (de 5 a 1440)."}},
+    {"collection_cpu_percent", {"Processor share of the collection",
+                                "Part du processeur pour la collecte",
+                                "Prozessoranteil der Sammlung",
+                                "Quota del processore per la raccolta",
+                                "Parte del procesador para la recopilaci\xC3\xB3n"}},
+    {"collection_cpu_percent_hint", {"Cap of the processors for the collection of the documents (from 5 to 100) while "
+                                     "the computation does not run; while it runs, the collection takes the cap of "
+                                     "the computation.",
+                                     "Plafond des processeurs pour la collecte des documents (de 5 \xC3\xA0 100) "
+                                     "quand le calcul ne tourne pas ; pendant le calcul, la collecte prend le plafond "
+                                     "du calcul.",
+                                     "Obergrenze der Prozessoren f\xC3\xBCr die Dokumentensammlung (von 5 bis 100), "
+                                     "solange keine Berechnung l\xC3\xA4uft; w\xC3\xA4hrend der Berechnung gilt deren "
+                                     "Obergrenze.",
+                                     "Limite dei processori per la raccolta dei documenti (da 5 a 100) quando il "
+                                     "calcolo non \xC3\xA8 in corso; durante il calcolo, la raccolta prende il limite "
+                                     "del calcolo.",
+                                     "L\xC3\xADmite de los procesadores para la recopilaci\xC3\xB3n de documentos (de "
+                                     "5 a 100) cuando el c\xC3\xA1lculo no est\xC3\xA1 en curso; durante el "
+                                     "c\xC3\xA1lculo, la recopilaci\xC3\xB3n toma el l\xC3\xADmite del "
+                                     "c\xC3\xA1lculo."}},
     {"keep_worker_seconds", {"Worker kept during a pause",
                              "Processus conserv\xC3\xA9 pendant une pause",
                              "Prozess w\xC3\xA4hrend einer Pause beibehalten",
@@ -2072,7 +2169,62 @@
                         "Datensammlung",
                         "Raccolta dei dati",
                         "Recopilaci\xC3\xB3n de datos"}},
-    {"inventory_running", {"In progress", "En cours", "L\xC3\xA4uft", "In corso", "En curso"}},
+    {"collection_state_listing", {"In progress: listing the files",
+                                  "En cours : recherche des fichiers",
+                                  "L\xC3\xA4uft: Dateien werden gesucht",
+                                  "In corso: ricerca dei file",
+                                  "En curso: b\xC3\xBAsqueda de archivos"}},
+    {"collection_state_running", {"In progress: {e} of {n} files examined",
+                                  "En cours : {e} fichiers examin\xC3\xA9s sur {n}",
+                                  "L\xC3\xA4uft: {e} von {n} Dateien gepr\xC3\xBC" "ft",
+                                  "In corso: {e} file esaminati su {n}",
+                                  "En curso: {e} de {n} archivos examinados"}},
+    {"collection_state_paused", {"Paused: {r}", "En pause : {r}", "Pausiert: {r}", "In pausa: {r}", "En pausa: {r}"}},
+    {"collection_state_failed", {"Failed, tried again shortly: {e}",
+                                 "En \xC3\xA9" "chec, nouvel essai sous peu : {e}",
+                                 "Fehlgeschlagen, neuer Versuch in K\xC3\xBCrze: {e}",
+                                 "Non riuscita, nuovo tentativo a breve: {e}",
+                                 "Fallida, nuevo intento en breve: {e}"}},
+    {"collection_state_stopped", {"Stopped by an administrator",
+                                  "Arr\xC3\xAAt\xC3\xA9" "e par un administrateur",
+                                  "Von einem Administrator beendet",
+                                  "Interrotta da un amministratore",
+                                  "Detenida por un administrador"}},
+    {"collection_state_idle", {"Active, waiting for a subscription",
+                               "Active, en attente d'un abonnement",
+                               "Aktiv, wartet auf ein Abonnement",
+                               "Attiva, in attesa di un'iscrizione",
+                               "Activa, a la espera de una suscripci\xC3\xB3n"}},
+    {"collection_state_no_user", {"Active, waiting for a user signed in at this computer itself, not through Remote "
+                                  "Desktop",
+                                  "Active, en attente d'une session ouverte sur ce poste m\xC3\xAAme, hors Bureau "
+                                  "\xC3\xA0 distance",
+                                  "Aktiv, wartet auf eine Anmeldung direkt an diesem Rechner, nicht \xC3\xBC" "ber "
+                                  "Remotedesktop",
+                                  "Attiva, in attesa di un accesso direttamente su questo computer, non tramite "
+                                  "Desktop remoto",
+                                  "Activa, a la espera de un inicio de sesi\xC3\xB3n en este mismo equipo, no por "
+                                  "Escritorio remoto"}},
+    {"collection_state_waiting", {"Active, next pass in {m} min",
+                                  "Active, prochain passage dans {m} min",
+                                  "Aktiv, n\xC3\xA4" "chster Durchlauf in {m} Min.",
+                                  "Attiva, prossimo passaggio tra {m} min",
+                                  "Activa, pr\xC3\xB3xima pasada en {m} min"}},
+    {"collection_state_due", {"Active, a pass starts shortly",
+                              "Active, un passage d\xC3\xA9marre sous peu",
+                              "Aktiv, ein Durchlauf beginnt in K\xC3\xBCrze",
+                              "Attiva, un passaggio inizia a breve",
+                              "Activa, una pasada empieza en breve"}},
+    {"collection_state_none_needed", {"Active, without object for this session",
+                                      "Active, sans objet pour cette session",
+                                      "Aktiv, f\xC3\xBCr diese Sitzung ohne Gegenstand",
+                                      "Attiva, senza oggetto per questa sessione",
+                                      "Activa, sin objeto para esta sesi\xC3\xB3n"}},
+    {"fact_set_aside", {"Documents set aside",
+                        "Documents \xC3\xA9" "cart\xC3\xA9s",
+                        "Ausgeschlossene Dokumente",
+                        "Documenti esclusi",
+                        "Documentos descartados"}},
     {"fact_privacy", {"Protected participation used",
                       "Participation prot\xC3\xA9g\xC3\xA9" "e utilis\xC3\xA9" "e",
                       "Genutzte gesch\xC3\xBCtzte Teilnahme",
@@ -2375,16 +2527,18 @@
                             "bei.",
                             "Partecipate alla sessione del maestro con il pulsante Partecipa.",
                             "\xC3\x9Anase a la sesi\xC3\xB3n del maestro con el bot\xC3\xB3n Unirse."}},
-    {"subscription_joined", {"The request is sent as soon as the corpus of this computer contains documents: Data "
-                             "\xE2\x80\xBA Documents, then Collect the data.",
-                             "La demande est transmise d\xC3\xA8s que le corpus de ce poste contient des documents : "
-                             "Donn\xC3\xA9" "es \xE2\x80\xBA Documents, puis Collecter les donn\xC3\xA9" "es.",
+    {"subscription_joined", {"The request is sent as soon as the corpus of this computer contains documents, which "
+                             "the collection gathers in the background (Data \xE2\x80\xBA Documents).",
+                             "La demande est transmise d\xC3\xA8s que le corpus de ce poste contient des documents, "
+                             "que la collecte rassemble en t\xC3\xA2" "che de fond (Donn\xC3\xA9" "es \xE2\x80\xBA "
+                             "Documents).",
                              "Die Anfrage wird \xC3\xBC" "bermittelt, sobald der Korpus dieses Rechners Dokumente "
-                             "enth\xC3\xA4lt: Daten \xE2\x80\xBA Dokumente, dann Daten sammeln.",
+                             "enth\xC3\xA4lt, die die Sammlung im Hintergrund zusammentr\xC3\xA4gt (Daten "
+                             "\xE2\x80\xBA Dokumente).",
                              "La richiesta viene trasmessa non appena il corpus di questo computer contiene "
-                             "documenti: Dati \xE2\x80\xBA Documenti, poi Raccogli i dati.",
-                             "La solicitud se transmite en cuanto el corpus de este equipo contiene documentos: "
-                             "Datos \xE2\x80\xBA Documentos y luego Recopilar los datos."}},
+                             "documenti, che la raccolta riunisce in background (Dati \xE2\x80\xBA Documenti).",
+                             "La solicitud se transmite en cuanto el corpus de este equipo contiene documentos, que "
+                             "la recopilaci\xC3\xB3n re\xC3\xBAne en segundo plano (Datos \xE2\x80\xBA Documentos)."}},
     {"subscription_waiting", {"Request sent: this computer is waiting for the master to accept it.",
                               "Demande envoy\xC3\xA9" "e : ce poste attend d'\xC3\xAAtre accept\xC3\xA9 par le "
                               "ma\xC3\xAEtre.",
@@ -2923,6 +3077,27 @@
                       "Das Modell der Sitzung wird nach {p} geschrieben. Fortfahren?",
                       "Il modello della sessione viene scritto in {p}. Continuare?",
                       "El modelo de la sesi\xC3\xB3n se escribe en {p}. \xC2\xBF" "Continuar?"}},
+    {"short_create_data", {"The session brings the documents of the folder {p} to its students, under the policy of "
+                           "this computer.",
+                           "La session apporte \xC3\xA0 ses \xC3\xA9l\xC3\xA8ves les documents du dossier {p}, sous "
+                           "la politique de ce poste.",
+                           "Die Sitzung bringt ihren Sch\xC3\xBClern die Dokumente des Ordners {p}, nach der "
+                           "Richtlinie dieses Rechners.",
+                           "La sessione porta ai suoi allievi i documenti della cartella {p}, secondo la politica di "
+                           "questo computer.",
+                           "La sesi\xC3\xB3n lleva a sus alumnos los documentos de la carpeta {p}, seg\xC3\xBAn la "
+                           "pol\xC3\xADtica de este equipo."}},
+    {"short_create_tokenizer", {"The session trains its tokenizer on the documents of the folder {p}; the tokenizer "
+                                "goes to its students, the texts stay on this computer.",
+                                "La session entra\xC3\xAEne son tokeniseur sur les documents du dossier {p} ; le "
+                                "tokeniseur part \xC3\xA0 ses \xC3\xA9l\xC3\xA8ves, les textes restent sur ce poste.",
+                                "Die Sitzung trainiert ihren Tokenizer auf den Dokumenten des Ordners {p}; der "
+                                "Tokenizer geht an ihre Sch\xC3\xBCler, die Texte bleiben auf diesem Rechner.",
+                                "La sessione addestra il suo tokenizzatore sui documenti della cartella {p}; il "
+                                "tokenizzatore va ai suoi allievi, i testi restano su questo computer.",
+                                "La sesi\xC3\xB3n entrena su tokenizador con los documentos de la carpeta {p}; el "
+                                "tokenizador va a sus alumnos, los textos se quedan en este equipo."}},
+    {"short_continue", {"Continue?", "Continuer\xC2\xA0?", "Fortfahren?", "Continuare?", "\xC2\xBF" "Continuar?"}},
     {"short_relay", {"The exchanges of this computer go through the relay {h} from now on. Continue?",
                      "Les \xC3\xA9" "changes de ce poste passent d\xC3\xA9sormais par le relais {h}. "
                      "Continuer\xC2\xA0?",
@@ -3373,11 +3548,58 @@
                            "Der Rechner wird benutzt",
                            "Il computer \xC3\xA8 in uso",
                            "El equipo est\xC3\xA1 en uso"}},
+    {"pause_disabled", {"Component turned off",
+                        "Composant d\xC3\xA9sactiv\xC3\xA9",
+                        "Komponente ausgeschaltet",
+                        "Componente disattivato",
+                        "Componente desactivado"}},
     {"documents_not_counted", {"Not counted yet",
                                "Pas encore compt\xC3\xA9s",
                                "Noch nicht gez\xC3\xA4hlt",
                                "Non ancora contati",
                                "A\xC3\xBAn no contados"}},
+    {"documents_none_read", {"None: the session reads no document of this computer",
+                             "Aucun : la session ne lit pas les documents de ce poste",
+                             "Keine: Die Sitzung liest keine Dokumente dieses Rechners",
+                             "Nessuno: la sessione non legge i documenti di questo computer",
+                             "Ninguno: la sesi\xC3\xB3n no lee los documentos de este equipo"}},
+    {"aside_language", {"language", "langue", "Sprache", "lingua", "idioma"}},
+    {"aside_length", {"length", "longueur", "L\xC3\xA4nge", "lunghezza", "longitud"}},
+    {"aside_letters", {"too few letters",
+                       "trop peu de lettres",
+                       "zu wenige Buchstaben",
+                       "troppo poche lettere",
+                       "demasiado pocas letras"}},
+    {"aside_repetition", {"repetitions", "r\xC3\xA9p\xC3\xA9titions", "Wiederholungen", "ripetizioni", "repeticiones"}},
+    {"aside_duplicate", {"duplicate", "doublon", "Duplikat", "duplicato", "duplicado"}},
+    {"aside_pseudonymization", {"Pseudalis unavailable",
+                                "Pseudalis indisponible",
+                                "Pseudalis nicht verf\xC3\xBCgbar",
+                                "Pseudalis non disponibile",
+                                "Pseudalis no disponible"}},
+    {"aside_budget", {"workspace full",
+                      "espace de travail plein",
+                      "Arbeitsbereich voll",
+                      "spazio di lavoro pieno",
+                      "espacio de trabajo lleno"}},
+    {"aside_unreadable", {"unreadable", "illisible", "unlesbar", "illeggibile", "ilegible"}},
+    {"aside_protected", {"protected", "prot\xC3\xA9g\xC3\xA9", "gesch\xC3\xBCtzt", "protetto", "protegido"}},
+    {"aside_format", {"format", "format", "Format", "formato", "formato"}},
+    {"aside_empty", {"empty", "vide", "leer", "vuoto", "vac\xC3\xADo"}},
+    {"aside_too_large", {"too large", "trop volumineux", "zu gro\xC3\x9F", "troppo grande", "demasiado grande"}},
+    {"aside_too_old", {"too old", "trop ancien", "zu alt", "troppo vecchio", "demasiado antiguo"}},
+    {"aside_sensitive", {"sensitive", "sensible", "sensibel", "sensibile", "sensible"}},
+    {"aside_extension", {"extension excluded",
+                         "extension exclue",
+                         "Endung ausgeschlossen",
+                         "estensione esclusa",
+                         "extensi\xC3\xB3n excluida"}},
+    {"aside_encrypted", {"encrypted", "chiffr\xC3\xA9", "verschl\xC3\xBCsselt", "cifrato", "cifrado"}},
+    {"aside_family", {"family not chosen",
+                      "famille non retenue",
+                      "Familie nicht gew\xC3\xA4hlt",
+                      "famiglia non scelta",
+                      "familia no elegida"}},
     {"datasets_words", {"{n} ({s})",
                         "{n} ({s})",
                         "{n} ({s})",

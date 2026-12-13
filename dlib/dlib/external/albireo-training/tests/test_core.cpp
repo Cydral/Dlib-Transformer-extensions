@@ -929,6 +929,20 @@ namespace
             d.used = true;
             j.put_document(d);
         }
+        // An area holds documents in use while one of them is used, whatever the documents set aside (0.11.0).
+        {
+            document_record aside;
+            aside.session = "s10";
+            aside.id = "1";
+            aside.entry = "x";
+            j.put_document(aside);
+            const bool aside_only = !j.holds_documents("s10");
+            aside.used = true;
+            j.put_document(aside);
+            check(j.holds_documents("s9") && aside_only && j.holds_documents("s10") && !j.holds_documents("s11"),
+                "an area holds documents while one of them is in its corpus, those set aside counting for nothing");
+            j.erase_documents("s10");
+        }
         j.erase_documents("s9");
         j.compact();
         {
@@ -1195,6 +1209,17 @@ namespace
         check(first.size() == 32 && held && second == first && record["datasets"][first]["documents"].as_int() == 3 &&
               record["datasets"][first]["held"].as_string() == "s2",
             "a dataset stays for the next session of its schema, with what its inventory found");
+        // A dataset taken back keeps its worker waiting for a first inventory, whether one of it ended or a pass cut
+        // short alone kept its documents; a dataset that holds none and was never inventoried keeps it from nothing.
+        {
+            json fresh = json::object();
+            dataset_registry sets(fresh);
+            const std::string area = sets.assign("s6", master, lineage, 0, rules, corpus, "p1", t0 + 35);
+            check(waits_first_inventory(record["datasets"][first], false) &&
+                  waits_first_inventory(sets.find(area), true) && !waits_first_inventory(sets.find(area), false),
+                "a subscription that takes back a dataset with documents waits for its first inventory, whatever the "
+                "inventories of its former one");
+        }
         {
             dataset_registry sets(record["datasets"]);
             const std::string another = sets.assign("s3", master, lineage, 0, rules, std::string(64, 'd'), "p1",

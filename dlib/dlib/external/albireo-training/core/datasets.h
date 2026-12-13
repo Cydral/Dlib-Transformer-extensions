@@ -40,6 +40,14 @@ namespace training
     */
     std::string corpus_processing(const std::string& pseudalis_version);
 
+    /*
+        Whether a subscription that takes the dataset d of the registry back gives its worker none of its documents
+        before its own first inventory ended (D15): an inventory of the dataset ended, or the dataset holds documents
+        in its corpus (holds_documents), which a pass cut short or failed may have kept for folders or an account that
+        changed since (0.11.0).
+    */
+    bool waits_first_inventory(const json& d, bool holds_documents);
+
     class dataset_registry
     {
         /*!

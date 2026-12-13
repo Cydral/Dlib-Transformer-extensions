@@ -503,6 +503,9 @@ namespace training
         std::set<std::string> seen;
         // The bytes the corpus holds, against its share of the workspace.
         long long corpus_bytes = 0;
+        // The bytes of the documents alone, beside the stores of a session under corpus/ (0.11.0).
+        long long document_bytes = 0;
+        const std::string documents_at = "corpus/" + session_ + "/";
         const auto stored = [this](const std::string& id) {
             file_entry f;
             return j_.find_file(corpus_path(id), f) ? std::max(f.planned, f.size) : 0LL;
@@ -513,6 +516,9 @@ namespace training
             if (f.path.compare(0, 7, "corpus/") == 0)
             {
                 corpus_bytes += std::max(f.planned, f.size);
+                if (f.path.compare(0, documents_at.size(), documents_at) == 0 &&
+                        f.path.find('/', documents_at.size()) == std::string::npos)
+                    document_bytes += std::max(f.planned, f.size);
                 registered.insert(f.path);
                 if (f.complete)
                     held.insert(f.path);
@@ -525,6 +531,7 @@ namespace training
                 const long long left = stored(id);
                 drop(id, true);
                 corpus_bytes -= left;
+                document_bytes -= left;
                 registered.erase(corpus_path(id));
                 return true;
             }
@@ -540,6 +547,70 @@ namespace training
             listed.emplace_back(f, why);
             return true;
         });
+        /*
+            The changes of a document run under the lock of the changes (set_commit_lock(), 0.11.0), and the progress
+            is told outside it: what the corpus holds so far, which a reader of the corpus may take meanwhile.
+        */
+        const auto commit = [this] {
+            return commit_ ? std::unique_lock<std::mutex>(*commit_) : std::unique_lock<std::mutex>();
+        };
+        for (const auto& k : known)
+            if (k.second.used) ++c.used;
+        c.listed = listed.size();
+        const auto tell = [&] {
+            c.corpus_bytes = corpus_bytes;
+            c.document_bytes = document_bytes;
+            if (progress_)
+                progress_(c);
+        };
+        /*
+            The documents the walk no longer lists leave the corpus before any reading (0.11.0): the walk is whole once
+            it returned, so that a stop during the reading keeps their removal, and a reader of the corpus loses them
+            at once rather than at the end of a long reading; their texts no longer count as the originals of the
+            duplicates the reading finds. One whose file the workspace cannot remove stays recorded out of the corpus,
+            so that the next inventory tries again.
+        */
+        std::set<std::string> listed_ids;
+        for (const auto& item : listed)
+            listed_ids.insert(document_id(item.first.path));
+        for (const auto& k : known)
+        {
+            if (listed_ids.count(k.first)) continue;
+            const auto e = entries.find(k.first);
+            const std::unique_lock<std::mutex> changing = commit();
+            if (k.second.used)
+            {
+                ++c.removed;
+                --c.used;
+                if (e != entries.end())
+                {
+                    const auto same = fingerprints.find(e->second.fingerprint);
+                    if (same != fingerprints.end() && same->second == k.first)
+                        fingerprints.erase(same);
+                }
+            }
+            if (!(k.second.used || registered.count(corpus_path(k.first))) || drop_file(k.first))
+            {
+                j_.forget_document(session_, k.first);
+                continue;
+            }
+            if (e != entries.end())
+            {
+                document_entry kept = e->second;
+                kept.decision = "excluded";
+                kept.reason = "budget";
+                record(k.first, kept, now);
+            }
+            else if (k.second.used)
+            {
+                // An entry that does not open keeps its sealed form, out of the corpus all the same.
+                document_record r = k.second;
+                r.used = false;
+                r.updated = now;
+                j_.put_document(r);
+            }
+        }
+        tell();
 
         for (const auto& item : listed)
         {
@@ -549,7 +620,12 @@ namespace training
             const file_facts& f = item.first;
             const std::string& why = item.second;
             const std::string id = document_id(f.path);
-            if (!seen.insert(id).second) continue;
+            ++c.examined;
+            if (!seen.insert(id).second)
+            {
+                tell();
+                continue;
+            }
             const auto k = known.find(id);
             const auto old = entries.find(id);
             const bool was_used = k != known.end() && k->second.used;
@@ -569,11 +645,18 @@ namespace training
             const std::string origin = imported ? "import" : "computer";
             const bool moved = old != entries.end() && (old->second.origin.empty() ? std::string("computer") :
                 old->second.origin) != origin;
+            // A duplicate whose original left the corpus is read again, to take its place (0.11.0).
+            const bool orphan = old != entries.end() && old->second.decision == "excluded" &&
+                old->second.reason == "duplicate" && !old->second.fingerprint.empty() &&
+                fingerprints.count(old->second.fingerprint) == 0;
             if (old != entries.end() && old->second.size == f.size && old->second.modified == f.modified &&
                 old->second.path == f.path && (why.empty() || old->second.decision == "excluded") && !passing &&
-                !lost && !stale && !moved)
+                !lost && !stale && !moved && !orphan)
             {
                 ++c.unchanged;
+                if (old->second.decision == "excluded")
+                    ++c.aside[old->second.reason];
+                tell();
                 continue;
             }
             document_entry e;
@@ -598,7 +681,8 @@ namespace training
                 }
                 catch (const inventory_stopped&)
                 {
-                    // The inventory stops here: what it decided stays, nothing leaves the corpus.
+                    // The inventory stops here: what it decided stays, the documents the walk no longer listed having
+                    // left before the reading.
                     throw;
                 }
                 catch (...)
@@ -629,103 +713,100 @@ namespace training
                 reason = "pseudonymization";
                 e.writer.clear();
             }
-            // The file the registry names for the document, whole or cut short, goes first: the registry names a
-            // path once. A file the workspace cannot remove (held by another process) keeps the document out of the
-            // corpus, its file still named, so that the next inventory tries again; the inventory never stops on it.
-            if (was_used || stale)
+            // The sealed text of a document kept, made before the lock of the changes.
+            const std::string sealed = reason.empty() ? seal_corpus_document(data_key_, session_, id, text) :
+                std::string();
             {
-                if (!drop_file(id) && reason.empty())
-                    reason = "budget";
-                if (was_used && old != entries.end()) fingerprints.erase(old->second.fingerprint);
-            }
-            if (reason.empty())
-            {
-                const std::string sealed = seal_corpus_document(data_key_, session_, id, text);
-                if (share_ > 0 && corpus_bytes + static_cast<long long>(sealed.size()) > share_)
+                const std::unique_lock<std::mutex> changing = commit();
+                // The file the registry names for the document, whole or cut short, goes first: the registry names a
+                // path once. A file the workspace cannot remove (held by another process) keeps the document out of
+                // the corpus, its file still named, so that the next inventory tries again; the inventory never
+                // stops on it.
+                if (was_used || stale)
                 {
-                    reason = "budget";
+                    if (!drop_file(id) && reason.empty())
+                        reason = "budget";
+                    if (was_used && old != entries.end()) fingerprints.erase(old->second.fingerprint);
+                }
+                if (reason.empty())
+                {
+                    const long long share = share_.load();
+                    if (share > 0 && corpus_bytes + static_cast<long long>(sealed.size()) > share)
+                    {
+                        reason = "budget";
+                    }
+                    else
+                    {
+                        try
+                        {
+                            ws_.write_file(session_, corpus_path(id), sealed);
+                            corpus_bytes += static_cast<long long>(sealed.size());
+                            document_bytes += static_cast<long long>(sealed.size());
+                            c.added_bytes += static_cast<long long>(sealed.size());
+                        }
+                        catch (const workspace_error&)
+                        {
+                            // A write that failed once its entry was made leaves that entry, which the share counts
+                            // and the next inventory removes.
+                            const long long left = stored(id);
+                            corpus_bytes += left;
+                            document_bytes += left;
+                            if (left > 0) registered.insert(corpus_path(id));
+                            reason = "budget";
+                        }
+                    }
+                }
+                if (reason.empty())
+                {
+                    e.decision = "used";
+                    fingerprints[e.fingerprint] = id;
+                    ++c.added;
+                    if (!was_used) ++c.used;
+                    // Kept again under the pseudonymization of another provenance: its former text, perhaps in clear,
+                    // leaves what the worker holds at its next call once the revision grew (student_corpus::step()).
+                    if (was_used && moved)
+                        ++c.replaced;
                 }
                 else
                 {
-                    try
+                    e.decision = "excluded";
+                    e.reason = reason;
+                    ++c.excluded;
+                    ++c.reasons[reason];
+                    ++c.aside[reason];
+                    if (was_used)
                     {
-                        ws_.write_file(session_, corpus_path(id), sealed);
-                        corpus_bytes += static_cast<long long>(sealed.size());
-                    }
-                    catch (const workspace_error&)
-                    {
-                        // A write that failed once its entry was made leaves that entry, which the share counts
-                        // and the next inventory removes.
-                        const long long left = stored(id);
-                        corpus_bytes += left;
-                        if (left > 0) registered.insert(corpus_path(id));
-                        reason = "budget";
+                        ++c.removed;
+                        --c.used;
                     }
                 }
+                // A document set aside again as it was (unread while Pseudalis is away) costs the journal no write.
+                const bool same = old != entries.end() && old->second.decision == e.decision &&
+                    old->second.reason == e.reason && old->second.path == e.path && old->second.size == e.size &&
+                    old->second.modified == e.modified && old->second.origin == e.origin &&
+                    old->second.language == e.language && old->second.fingerprint == e.fingerprint &&
+                    old->second.characters == e.characters && old->second.secrets == e.secrets &&
+                    old->second.writer == e.writer;
+                if (!same) record(id, e, now);
             }
-            if (reason.empty())
-            {
-                e.decision = "used";
-                fingerprints[e.fingerprint] = id;
-                ++c.added;
-            }
-            else
-            {
-                e.decision = "excluded";
-                e.reason = reason;
-                ++c.excluded;
-                ++c.reasons[reason];
-                if (was_used) ++c.removed;
-            }
-            // A document set aside again as it was (unread while Pseudalis is away) costs the journal no write.
-            const bool same = old != entries.end() && old->second.decision == e.decision &&
-                old->second.reason == e.reason && old->second.path == e.path && old->second.size == e.size &&
-                old->second.modified == e.modified && old->second.origin == e.origin &&
-                old->second.language == e.language && old->second.fingerprint == e.fingerprint &&
-                old->second.characters == e.characters && old->second.secrets == e.secrets &&
-                old->second.writer == e.writer;
-            if (!same) record(id, e, now);
+            tell();
         }
 
-        // The documents no longer listed leave the corpus; one whose file the workspace cannot remove stays recorded
-        // out of the corpus, so that the next inventory tries again.
-        for (const auto& k : known)
-        {
-            if (seen.count(k.first)) continue;
-            if (k.second.used)
-                ++c.removed;
-            if (!(k.second.used || registered.count(corpus_path(k.first))) || drop_file(k.first))
-            {
-                j_.forget_document(session_, k.first);
-                continue;
-            }
-            const auto e = entries.find(k.first);
-            if (e != entries.end())
-            {
-                document_entry kept = e->second;
-                kept.decision = "excluded";
-                kept.reason = "budget";
-                record(k.first, kept, now);
-            }
-            else if (k.second.used)
-            {
-                // An entry that does not open keeps its sealed form, out of the corpus all the same.
-                document_record r = k.second;
-                r.used = false;
-                r.updated = now;
-                j_.put_document(r);
-            }
-        }
         // A file of the corpus that no document names (a stop between its write and its record) goes too, or at a
         // later inventory when the workspace cannot remove it yet.
         for (const std::string& path : std::set<std::string>(registered))
         {
             const std::string id = path.substr(path.find_last_of('/') + 1);
             if (path == corpus_path(id) && !seen.count(id) && !known.count(id))
+            {
+                const std::unique_lock<std::mutex> changing = commit();
                 drop_file(id);
+            }
         }
+        c.used = 0;
         for (const auto& r : j_.documents(session_))
             if (r.used) ++c.used;
+        tell();
         return c;
     }
 

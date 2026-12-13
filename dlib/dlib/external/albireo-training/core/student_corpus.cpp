@@ -3,6 +3,7 @@
 #include "student_corpus.h"
 
 #include <algorithm>
+#include <chrono>
 #include <random>
 
 #include "../../albireo/host/certificates.h"
@@ -24,6 +25,8 @@ namespace training
         builder_.reset(new corpus_builder(j, ws, session, data_key_, journal_key,
             intersect(local, rules)));
         wipe_secret(journal_key);
+        // Each change of a document under the lock of the readings (0.11.0): the corpus stays open during an inventory.
+        builder_->set_commit_lock(&m_);
         if (builder_->policy().generated)
         {
             tag_key_ = hkdf_sha256(data_key_, session, "albireo-training teacher tags", 32);
@@ -64,6 +67,13 @@ namespace training
                 unchecked_ = true;
             }
         }
+        /*
+            A corpus that holds documents already, which an earlier start of the same subscription kept before its
+            first inventory ended (a pass cut short or failed), gives them to the worker as that pass did (0.11.0). A
+            dataset a new subscription takes back with documents is marked taken back whatever its inventories
+            (training_host::assign_dataset()), and waits for its first inventory all the same (feed()).
+        */
+        early_ = !builder_->corpus_files().empty();
     }
 
     std::set<std::string> student_corpus::source_keys()
@@ -160,11 +170,121 @@ namespace training
         return dropped > 0;
     }
 
+    bool student_corpus::refresh_sources(bool feeding)
+    {
+        /*
+            The keys read under the lock of the changes, so that no document is seen between its removal and its
+            writing, and set under the lock of the keys taken first, so that no other refresh sets older keys after
+            newer ones (0.11.0).
+        */
+        std::lock_guard<std::mutex> store_lock(store_m_);
+        sources_stale_ = false;
+        std::set<std::string> keys;
+        try
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            keys = source_keys();
+        }
+        catch (...)
+        {
+            sources_stale_ = true;
+            throw;
+        }
+        bool left = false;
+        for (const std::string& key : sources_)
+            left = left || keys.count(key) == 0;
+        sources_ = keys;
+        if (unchecked_ || left)
+        {
+            unchecked_ = true;
+            /*
+                A document that left: the worker receives the store again, through for_each_current() and the keys of
+                now, even when the workspace could not remove a batch on it. The counts of the store leave such a
+                batch out once its rewrite stands beside it, so that the generation writes again what the worker no
+                longer receives; a batch without a rewrite counts until it can be removed.
+            */
+            if (!compare_store(feeding) && left)
+            {
+                // A feed gives the store as the keys of now leave it: no revision grows for it.
+                if (!feeding)
+                    ++revision_;
+                if (unchecked_)
+                    rewrite_ = true;
+            }
+        }
+        return left;
+    }
+
+    void student_corpus::step(const corpus_builder::counts& c)
+    {
+        const bool counted = !builder_->policy().generated || mixes();
+        const bool written = builder_->policy().generated_documents;
+        step_held_ = c.document_bytes;
+        /*
+            A document that left the corpus, or that the inventory kept again under the pseudonymization of another
+            provenance, leaves what the worker receives at its next call, with the dialogues written on it: the
+            revision grows for the first at once, then once a minute at most while the inventory runs, and at its
+            end, so that the worker is not fed again at each document; the keys of the store are read again at the
+            next feed, share or end of the inventory (sources_stale_), so that a removal costs no reading of the whole
+            corpus.
+        */
+        if (c.removed != step_removed_ || c.replaced != step_replaced_)
+        {
+            step_removed_ = c.removed;
+            step_replaced_ = c.replaced;
+            if (counted || written)
+                left_ = true;
+            if (written)
+                sources_stale_ = true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (left_ && (!left_told_ || now - left_at_ >= std::chrono::seconds(60)))
+        {
+            ++revision_;
+            left_ = false;
+            left_told_ = true;
+            left_at_ = now;
+        }
+        // The first share of documents held, those an earlier inventory kept included: the worker may train on them.
+        if (c.document_bytes >= share_step_)
+            early_ = true;
+        /*
+            The documents an inventory added so far reach the worker before its next round (0.11.0): a first share,
+            then a quarter of the corpus as it stood at the last step, at least, so that a long inventory feeds the
+            worker again now and then and not at each document.
+        */
+        const long long needed = std::max(share_step_, step_corpus_ / 4);
+        if (c.added_bytes - step_bytes_ < needed)
+            return;
+        step_bytes_ = c.added_bytes;
+        step_corpus_ = c.corpus_bytes;
+        step_added_ = c.added;
+        early_ = true;
+        if (counted)
+            ++additions_;
+        if (builder_->policy().generated_documents)
+        {
+            /*
+                A refresh that saw documents leave, or took dialogues out of the store, grew the revision: a removal
+                this inventory told before waits no more, the minute starting again; the first removal still grows
+                the revision at once.
+            */
+            const unsigned long before = revision_;
+            refresh_sources();
+            if (revision_ != before && left_told_)
+            {
+                left_ = false;
+                left_at_ = now;
+            }
+        }
+    }
+
     corpus_builder::counts student_corpus::update(const corpus_builder::walker& walk, int64_t now,
         const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo, const std::string& writer,
-        const corpus_builder::readiness& ready, const document_folders* folders)
+        const corpus_builder::readiness& ready, const document_folders* folders,
+        const corpus_builder::progress& progress)
     {
-        std::lock_guard<std::mutex> lock(m_);
+        std::lock_guard<std::mutex> pass(pass_m_);
         if (cancelled_)
             throw std::runtime_error("the subscription ended: no inventory");
         // The folders of the account whose documents this inventory reads (D20).
@@ -175,12 +295,15 @@ namespace training
             return corpus_builder::counts();
         // Once cancelled, the walk or the reading stops at once, nothing more read or pseudonymized: the purge
         // erases what the inventory decided.
+        // The builder writes nothing before its walk returned: a failure of the walk leaves the corpus as it was.
+        bool walked = false;
         const corpus_builder::walker cancellable_walk = [&](const corpus_builder::visitor& visit) {
             walk([&](const file_facts& f, const std::string& why) {
                 if (cancelled_)
                     throw inventory_stopped("the subscription ended");
                 return visit(f, why);
             });
+            walked = true;
         };
         /*
             A reading the cancel cut short (its collector ended by the service, 0.10.0) stops the inventory as well,
@@ -220,43 +343,86 @@ namespace training
                 throw inventory_stopped("the subscription ended");
             return !ready || ready();
         };
-        const corpus_builder::counts c = builder_->update(cancellable_walk, now, cancellable_read,
-            pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready,
-            [this] { return cancelled_.load(); });
-        // The worker of a session whose students write their dialogues receives the dialogues alone: a document
-        // added or removed changes nothing it was given, unless it receives the documents as well (D18).
-        if ((c.added > 0 || c.removed > 0) && (!builder_->policy().generated || mixes()))
+        // The inventory under way, which the steps follow as its documents come (step()).
+        struct running
+        {
+            std::atomic<bool>& flag;
+            corpus_builder& builder;
+            explicit running(std::atomic<bool>& f, corpus_builder& b) : flag(f), builder(b) { flag = true; }
+            ~running()
+            {
+                builder.set_progress(corpus_builder::progress());
+                flag = false;
+            }
+        } under_way(passing_, *builder_);
+        step_bytes_ = 0;
+        step_corpus_ = -1;
+        step_held_ = 0;
+        step_added_ = 0;
+        step_removed_ = 0;
+        step_replaced_ = 0;
+        left_ = false;
+        left_told_ = false;
+        builder_->set_progress([this, &progress](const corpus_builder::counts& now_counts) {
+            // The corpus as the walk left it, the documents it no longer lists removed, which the first step measures
+            // its quarter on.
+            if (step_corpus_ < 0)
+                step_corpus_ = now_counts.corpus_bytes;
+            step(now_counts);
+            if (progress)
+                progress(now_counts);
+        });
+        corpus_builder::counts c;
+        try
+        {
+            c = builder_->update(cancellable_walk, now, cancellable_read,
+                pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready,
+                [this] { return cancelled_.load(); });
+        }
+        catch (const inventory_stopped&)
+        {
+            /*
+                A first inventory cut short leaves the worker the documents it kept (0.11.0): the worker trains on
+                them until a later inventory adds more, rather than wait for one that a stop of the collection may
+                keep from coming. A corpus taken back still waits for its first whole inventory (feed()).
+            */
+            if (step_held_ > 0)
+                early_ = true;
+            // A stop comes after the step that told what left: what left leaves what the worker receives.
+            if (left_)
+                ++revision_;
+            throw;
+        }
+        catch (...)
+        {
+            /*
+                A failure once the walk returned may come after a document left the corpus and before a step told it,
+                a removal written and the journal failing then: the worker receives the corpus again at its next call
+                whatever left. A walk that failed changed nothing.
+            */
+            if (step_held_ > 0)
+                early_ = true;
+            if (walked)
+                ++revision_;
+            throw;
+        }
+        /*
+            The worker of a session whose students write their dialogues receives the dialogues alone: a document
+            added changes nothing it was given, unless it receives the documents as well (D18), and one that left takes
+            the dialogues written on it away (D30). What a step of this inventory told the worker already counts no
+            more: the documents that left since make the revision grow, those added since the additions.
+        */
+        if (left_)
             ++revision_;
+        if ((!builder_->policy().generated || mixes()) && c.added != step_added_)
+            ++additions_;
         /*
             The dialogues written on a document that left the corpus, or that the inventory read again, leave the
             store with it (D30): the worker receives the others again, and the generation writes anew what they
             held.
         */
         if (builder_->policy().generated_documents)
-        {
-            const std::set<std::string> keys = source_keys();
-            std::lock_guard<std::mutex> store_lock(store_m_);
-            bool left = false;
-            for (const std::string& key : sources_)
-                left = left || keys.count(key) == 0;
-            sources_ = keys;
-            if (unchecked_ || left)
-            {
-                unchecked_ = true;
-                /*
-                    A document that left: the worker receives the store again, through for_each_current() and the
-                    keys of now, even when the workspace could not remove a batch on it. The counts of the store
-                    leave such a batch out once its rewrite stands beside it, so that the generation writes again
-                    what the worker no longer receives; a batch without a rewrite counts until it can be removed.
-                */
-                if (!compare_store(false) && left)
-                {
-                    ++revision_;
-                    if (unchecked_)
-                        rewrite_ = true;
-                }
-            }
-        }
+            refresh_sources();
         inventoried_ = true;
         return c;
     }
@@ -274,13 +440,13 @@ namespace training
         if (taken_back_ && !inventoried_)
             return false;
         /*
-            An inventory holds the lock of the corpus for its whole run: the texts are then not known yet and are
-            asked again later, so that neither the generation nor a stop of the subscription waits for it here.
+            The documents the corpus holds now, those an inventory under way kept so far included (0.11.0): the lock
+            of the changes is held for one document at a time, never for a whole inventory.
         */
         std::vector<std::string> files;
         {
-            std::unique_lock<std::mutex> lock(m_, std::try_to_lock);
-            if (!lock.owns_lock() || cancelled_)
+            std::lock_guard<std::mutex> lock(m_);
+            if (cancelled_)
                 return false;
             files = builder_->corpus_files(languages);
             if (files.empty() || !texts)
@@ -297,13 +463,15 @@ namespace training
         // passages across the corpus.
         std::shuffle(files.begin(), files.end(), std::mt19937_64(std::random_device()()));
         size_t bytes = 0;
+        // The documents given and their keys, which the dialogues on their passages stand on (add_dialogues()).
+        std::vector<std::pair<std::string, std::string>> given;
         for (const std::string& path : files)
         {
             std::vector<std::string> read;
             file_entry entry;
             {
-                std::unique_lock<std::mutex> lock(m_, std::try_to_lock);
-                if (!lock.owns_lock() || cancelled_)
+                std::lock_guard<std::mutex> lock(m_);
+                if (cancelled_)
                 {
                     drop();
                     return false;
@@ -318,6 +486,8 @@ namespace training
             const auto from = [&] {
                 if (sources)
                     sources->push_back(entry.sha256);
+                if (given.empty() || given.back().first != path)
+                    given.emplace_back(path, entry.sha256);
             };
             bool full = false;
             for (std::string& text : read)
@@ -347,6 +517,24 @@ namespace training
             }
             if (full)
                 break;
+        }
+        /*
+            The documents given join the keys the dialogues may stand on (0.11.0), those an inventory under way kept
+            since the keys were last read included, while the corpus still holds them as they were read: the lock of
+            the keys taken before that of the changes, as refresh_sources() takes them, so that no refresh reads or
+            applies the keys between that check and the insertion. A document that leaves later takes the dialogues
+            written on it out of the store at the next refresh.
+        */
+        if (!given.empty())
+        {
+            std::lock_guard<std::mutex> store_lock(store_m_);
+            std::lock_guard<std::mutex> lock(m_);
+            for (const auto& g : given)
+            {
+                file_entry entry;
+                if (!g.second.empty() && j_.find_file(g.first, entry) && entry.complete && entry.sha256 == g.second)
+                    sources_.insert(g.second);
+            }
         }
         return true;
     }
@@ -436,7 +624,8 @@ namespace training
         /*
             The dialogues this computer wrote for the session, and those written beforehand: the store reads a batch
             at a time, its files written whole before the journal names them, so that a batch the generation writes
-            meanwhile is given or not, never in part, and the revision that grows with it feeds the worker again.
+            meanwhile is given or not, never in part, and the additions that grow with it feed the worker again before
+            its next round (0.11.0).
         */
         if (dialogues_ && !mixes())
         {
@@ -452,6 +641,9 @@ namespace training
             std::set<std::string> current;
             if (documents)
             {
+                // A document that left since the keys were read: the dialogues on it leave before this feed.
+                if (sources_stale_)
+                    refresh_sources(true);
                 std::lock_guard<std::mutex> store_lock(store_m_);
                 compare_store(true);
                 current = sources_;
@@ -488,8 +680,8 @@ namespace training
             return;
         }
         // The list of the documents under the lock, then each document read under it in turn: the requests to the
-        // worker, which may wait while it is paused, hold no lock, and an inventory meanwhile changes the revision,
-        // which feeds the worker again.
+        // worker, which may wait while it is paused, hold no lock, and an inventory meanwhile changes the revision
+        // or the additions, which feed the worker again.
         std::vector<std::string> files;
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -501,6 +693,11 @@ namespace training
             throw worker_failure("the corpus of the session holds no document yet");
         if (taken_back_ && !inventoried_)
             throw worker_failure("the corpus taken back from an earlier session waits for its first inventory");
+        // A first inventory gives the worker its documents at its end, once the corpus holds a first share, or once
+        // it was cut short or failed with documents kept (0.11.0).
+        if (!inventoried_ && !early_)
+            throw worker_failure("the worker waits for the first inventory of the documents of this computer, or for a "
+                "first share of them");
         send_tokenizer(client, kind, serialized, examples);
         long long given = 0;
         for (const std::string& path : files)
@@ -536,6 +733,8 @@ namespace training
             of a session.
         */
         std::set<std::string> current;
+        if (sources_stale_)
+            refresh_sources(true);
         {
             std::lock_guard<std::mutex> store_lock(store_m_);
             compare_store(true);

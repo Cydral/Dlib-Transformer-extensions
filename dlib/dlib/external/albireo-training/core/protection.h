@@ -97,6 +97,8 @@ namespace training
         // every other rule holding (full screen, battery, Albireo, load, memory, temperatures, rest, disk reserve,
         // schedule).
         bool wait_idle = true;
+        // Minutes without an input before the computation starts, 0 for none (0.11.0): a card that other programs
+        // use then pauses the computation while they use it, as without waiting for the idle computer.
         double idle_minutes = 5;
         bool pause_on_busy_display = true;
         bool battery_above_80 = false;       // computes on battery above 80 % when set
@@ -122,8 +124,12 @@ namespace training
         double keep_worker_seconds = 30;
         double upload_bytes_per_second = 4e6;
         double download_bytes_per_second = 16e6;
-        // Minutes between two inventories of the documents of a subscription while the computer computes (0.10.0).
+        // Minutes between two inventories of the documents of a subscription (0.10.0), whose collection runs in the
+        // background (0.11.0).
         double inventory_minutes = 30;
+        // The cap of the processors of the collector of the documents while the computation does not run (0.11.0);
+        // while it runs, the collector takes the cap of the computation.
+        int collection_cpu_percent = 25;
         std::vector<schedule_window> schedule;   // empty: every hour
 
         static resource_settings from_json(const json& value);
@@ -244,6 +250,45 @@ namespace training
         double resume_at = 0;          // earliest time of a resumption, when paused
     };
 
+    /*!
+        ensures
+            - Returns the reasons of d that pause the collection of the documents of a subscription (0.11.0), in the
+              order of d: the component turned off, a processor or a card too hot, the reserve of the disk reached,
+              the battery saver of Windows. The collection runs in the background: the presence of the user, a card
+              in use, a full screen, the load of other programs, the memory, Albireo, the rest, the schedule and the
+              battery alone never pause it.
+    !*/
+    std::vector<std::string> collection_holds(const protection_decision& d);
+
+    /*!
+        ensures
+            - Returns the seconds the collection waits before a pass after failures passes failed in a row (0.11.0):
+              none without a failure, then 1, 2, 4 and 8 minutes, then 15.
+    !*/
+    double collection_spacing(int failures);
+
+    /*!
+        ensures
+            - Returns whether the collection starts a pass now (0.11.0). asked: a pass was asked since the last one
+              started (the window, a join, a change of the policy or of the folders); fresh: no pass ran since the
+              start of the service; cut: the last pass was cut short; failures: the passes that failed in a row; age:
+              the seconds since the last whole pass of the corpus of the subscription, -1 for a corpus never
+              collected, 0 or -2 for a corpus that takes no pass (training_host::corpus_age()); period: the seconds
+              of inventory_minutes; waited: the seconds since the last pass started or failed.
+            - A pass is due when asked, fresh, cut, after a failure, for a corpus never collected or older than the
+              period; a pass asked starts at once, any other once the spacing of the failures passed.
+    !*/
+    bool collection_starts(bool asked, bool fresh, bool cut, int failures, long long age, double period,
+        double waited);
+
+    /*!
+        ensures
+            - Returns the state of the collection the status gives (0.11.0): "stopped" by its administrator,
+              "running", "paused" while a reason of collection_holds() holds it, "idle" without a subscription,
+              "failed" after a pass that failed, or "waiting" for its next pass.
+    !*/
+    std::string collection_state(bool on, bool running, bool held, bool subscribed, int failures);
+
     class protection_engine
     {
         /*!
@@ -252,8 +297,9 @@ namespace training
                 for resume_hold_seconds, the first time included. A use of a card by other
                 programs that reaches other_gpu_active over 5 s holds the computation back as an
                 input does, until idle_minutes passed since the last one; without waiting for the
-                idle computer (wait_idle), an input holds nothing back and a card holds it back
-                while its use by other programs over the last minute reaches other_gpu_active. A pause keeps the worker
+                idle computer (wait_idle), or with an idle delay of 0 minutes (0.11.0), an input holds
+                nothing back and a card holds it back while its use by other programs over the last
+                minute reaches other_gpu_active. A pause keeps the worker
                 in memory for keep_worker_seconds; a pause that comes from the user, from a card in
                 use, from a session without its agent or from Albireo releases it at once, with the
                 cap of the job brought to 1 %, so
@@ -270,8 +316,8 @@ namespace training
                 min_intensity. It lowers at once and rises by 0.05 a second at most.
 
                 An open session whose agent gives no report holds the computation back as an input or
-                a full screen would, while the settings wait for the idle computer or pause for a full
-                screen (agent_missing).
+                a full screen would, while the settings wait for the idle computer with an idle delay
+                above 0 minutes, or pause for a full screen (agent_missing).
 
                 Reasons: "disabled", "user_active", "gpu_active", "busy_display", "agent_missing",
                 "on_battery", "battery_saver", "albireo_busy", "other_programs", "memory", "gpu_heat",

@@ -20,11 +20,11 @@
 # engine it loads at its start, a library built for the processors of its variant (core/engine_api.h).
 
 cmake_minimum_required(VERSION 3.18)
-project(albireo_training VERSION 0.10.0 LANGUAGES C CXX)
+project(albireo_training VERSION 0.11.0 LANGUAGES C CXX)
 
 # The version of project() and those of common/version.h and of the manifests of the programs must agree: each
-# delivery moves it (0.8.0 for the twenty-first, 0.9.0 for the twenty-second, 0.10.0 for the twenty-third), so that the
-# installer, the icon and the service name the one installed.
+# delivery moves it (0.8.0 for the twenty-first, 0.9.0 for the twenty-second, 0.10.0 for the twenty-third, 0.11.0 for
+# the twenty-fourth), so that the installer, the icon and the service name the one installed.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/common/version.h" version_lines REGEX "^#define ALBIREO_TRAINING_VERSION")
 string(REGEX MATCH "#define ALBIREO_TRAINING_VERSION +\"([0-9.]+)\"" found "${version_lines}")
 if (NOT CMAKE_MATCH_1 STREQUAL PROJECT_VERSION)

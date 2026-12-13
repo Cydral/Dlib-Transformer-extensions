@@ -242,8 +242,8 @@ namespace training
         */
         std::function<void()> end_inventory;
         // The documents of a folder of the master computer, as texts read and pseudonymized as the local policy
-        // asks, for a session that brings the data of its master; empty when
-        // this computer offers none.
+        // asks, for a session that brings the data of its master or trains its tokenizer on a folder (0.11.0);
+        // empty when this computer offers none.
         std::function<std::vector<std::string>(const std::string& folder)> master_documents;
         /*
             Reads the export a new session takes up (master_request::start_from) through no link of its way, from
@@ -301,6 +301,15 @@ namespace training
         // train on, and the students read none of their own. Empty for a session on the documents of its
         // students.
         std::string data_folder;
+        /*
+            A folder of documents of this computer that the tokenizer of the session learns on (0.11.0), for an
+            architecture of more than 256 tokens whose session trains its tokenizer: read as the data of a master
+            is read, under the local policy of this computer and pseudonymized as it asks, its texts stay on this
+            computer, the tokenizer alone reaching the students with the description of the session, so that a
+            foundation on the documents of its students opens without data of its master and without dialogues of
+            the teachers of Albireo. Empty: the tokenizer learns on the data or the dialogues of the session.
+        */
+        std::string tokenizer_folder;
         long long data_shares = 0;                 // 0: as many as min_students, within the documents
         // "foundation", or "distillation": the session then brings the dialogues that the generation of this
         // computer wrote with the generative models of Albireo (generated_documents of the services), beside
@@ -540,7 +549,9 @@ namespace training
         // Why the subscription under way would leave its session under policy (policy_fit()), empty when it would
         // stay or none runs: the window says it before the policy is saved (0.10.0).
         std::string subscription_unfit(const local_policy& policy);
-        // A worker computes anew: the student runner steps at once instead of waiting for its backoff (0.10.0).
+        // A worker computes anew (0.10.0), a share of documents came or the corpus opened to a first inventory under
+        // way, cut short or failed (0.11.0): the student runner steps at once instead of waiting for its backoff, at
+        // the next tick when the lock of the host is held now.
         void worker_ready();
         /*
             How the storage of this computer stands (storage_state() of protection.h: ok, low or full), which the
@@ -565,16 +576,21 @@ namespace training
                   session asks; returns false when no subscription needs it.
                 - folders, when given, are those of the account whose documents walk reads (D20): its
                   import folder decides the provenance of each document.
-                - The worker receives the corpus at its next start or at its first request.
+                - The worker receives the corpus at its next start or at its first request, and, while the
+                  inventory runs, each share of documents it adds before its next round, a document that leaves
+                  at its next call, once a minute at most (student_corpus, 0.11.0); a share, or a first inventory
+                  cut short or failed, wakes a runner that waits.
                 - serial, when not 0, names the corpus that corpus_policy() gave the policy of (0.10.0): a corpus
                   the subscription replaced since, its policy or its dataset changed, takes no inventory walked under
                   the former policy, and false is returned.
+                - progress, when given, is told the counts of the inventory as it runs (0.11.0), on the thread of
+                  the inventory, under no lock of the host.
         !*/
         bool update_corpus(const corpus_builder::walker& walk, const corpus_builder::reader& read,
             const corpus_builder::pseudonymizer& pseudo, const std::string& writer = std::string(),
             const corpus_builder::readiness& ready = corpus_builder::readiness(),
             corpus_builder::counts* counts = nullptr, const document_folders* folders = nullptr,
-            unsigned long long serial = 0);
+            unsigned long long serial = 0, const corpus_builder::progress& progress = corpus_builder::progress());
         // The policy the inventory of the subscription applies, and the area of its corpus (its dataset, or the
         // session for a subscription of an earlier release); false when there is no subscription, or one that
         // reads no document of this computer (a session on the data of its master). serial, when given, receives
@@ -584,6 +600,9 @@ namespace training
         // (no subscription, or one that starts again: an inventory waits for it, 0.10.0), 0 for a subscription that
         // reads no document of this computer.
         long long corpus_age();
+        // The dataset of the corpus of the subscription, its area, which the counts of the collection belong to;
+        // empty without a corpus open (0.11.0).
+        std::string corpus_area();
 
         // Done by the service every few seconds: purges the subscriptions that ended, creates on the relay a
         // session whose creation it did not answer, closes on the relay the sessions that ended.

@@ -980,6 +980,15 @@ namespace training
         return out;
     }
 
+    bool journal::holds_documents(const std::string& session)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "SELECT 1 FROM documents WHERE session = ? AND used <> 0 LIMIT 1");
+        st.bind(1, session);
+        st.exec();
+        return st.move_next();
+    }
+
     void journal::forget_document(const std::string& session, const std::string& id)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);

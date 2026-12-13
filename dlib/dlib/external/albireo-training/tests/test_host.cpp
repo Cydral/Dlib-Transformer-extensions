@@ -54,8 +54,10 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -740,6 +742,291 @@ namespace
         check(after.removed == 2 && dropped && rewritten && on_harbour == 0 && released == prepared,
               "the dialogues written on documents that leave the corpus leave with them, and the teacher writes "
               "them again on the documents that stay (" + std::to_string(prepared.load()) + " preparations)");
+    }
+
+    /*
+        The corpus of a subscription stays open while an inventory runs (0.11.0): what the inventory kept so far is
+        read at once, the additions grow as each share of documents comes and once more at its end for what came
+        after the last share, which the worker takes before its next round, and the progress tells how far it went;
+        an inventory that changes nothing makes nothing grow, and a document that leaves makes the revision grow at
+        once, which feeds the worker at its next call. The worker takes the documents of a first inventory at its
+        end, once the corpus holds a first share, or once it was cut short, a corpus taken back waiting for its end;
+        the documents an inventory kept so far give their passages to the generation, whose dialogues on them the
+        store takes.
+    */
+    void check_corpus_during_inventory(const std::string& root)
+    {
+        const std::string folder = join_path(root, "open-corpus");
+        make_dirs(join_path(folder, "state"));
+        make_dirs(join_path(folder, "documents"));
+        // Five documents of the same length, each told apart.
+        const auto write_report = [&](int d) {
+            std::string body = "Report " + std::to_string(d) + " of the harbour. ";
+            for (int k = 0; k < 10; ++k)
+                body += "The trawlers come back with the night catch, and the auction hall fills with buyers " +
+                    std::to_string(d * 100 + k) + ". ";
+            write_file_atomic(join_path(folder, "documents/report-" + std::to_string(d) + ".txt"), body);
+        };
+        for (int d = 0; d < 5; ++d)
+            write_report(d);
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(join_path(folder, "workspace"), install);
+        journal j(join_path(folder, "state/training.db"));
+        workspace ws(join_path(folder, "workspace"), install, j, 1LL << 30);
+        local_policy policy;
+        policy.pseudonymize = false;
+        document_folders mine;
+        mine.included_folders = {join_path(folder, "documents")};
+        inventory_scope scope;
+        scope.roots = mine.included_folders;
+        // An inventory whose reading of rank held waits until the test lets it go, or stops there.
+        std::mutex gate_m;
+        std::condition_variable gate_cv;
+        bool open = false;
+        int held = 4;
+        bool stop_there = false;
+        std::atomic<int> readings{0};
+        const auto inventory_of = [&](const std::shared_ptr<student_corpus>& corpus,
+                                      const corpus_builder::progress& told) {
+            const effective_policy effective = with_folders(corpus->policy(), mine);
+            return corpus->update(
+                [&](const corpus_builder::visitor& visit) { walk_inventory(scope, effective, now_unix(), visit); },
+                now_unix(),
+                [&](const file_facts& f) {
+                    if (++readings == held)
+                    {
+                        if (stop_there)
+                            throw inventory_stopped("the collection stops");
+                        std::unique_lock<std::mutex> lock(gate_m);
+                        gate_cv.wait(lock, [&] { return open; });
+                    }
+                    std::string bytes;
+                    read_file(f.path, bytes);
+                    return extract_text(bytes, family_of(f.path));
+                },
+                nullptr, std::string(), corpus_builder::readiness(), &mine, told);
+        };
+        const auto reset = [&](int at, bool stop) {
+            std::lock_guard<std::mutex> lock(gate_m);
+            open = false;
+            held = at;
+            stop_there = stop;
+            readings = 0;
+        };
+        const auto let_go = [&] {
+            std::lock_guard<std::mutex> lock(gate_m);
+            open = true;
+            gate_cv.notify_all();
+        };
+        const auto waits_until = [](const std::function<bool()>& done) {
+            for (int k = 0; k < 600 && !done(); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            return done();
+        };
+        // What a feed says before it sends anything: the worker of the test takes no request.
+        worker_client none([](const std::vector<std::string>&) { return false; });
+        const auto fed = [&](const std::shared_ptr<student_corpus>& corpus) {
+            try
+            {
+                corpus->feed(none, "cygnus-test");
+            }
+            catch (const worker_failure& e)
+            {
+                return std::string(e.what());
+            }
+            return std::string("fed");
+        };
+        const auto waiting = [](const std::string& said) {
+            return said.find("waits for the first") != std::string::npos;
+        };
+        master_rules rules;
+        const std::shared_ptr<student_corpus> corpus = std::make_shared<student_corpus>(j, ws, to_hex(random_bytes(16)),
+            random_bytes(32), policy, rules);
+        // A share of two documents of sealed text, about, so that the additions grow within the inventory.
+        corpus->set_share_step(1800);
+        std::vector<corpus_builder::counts> told;
+        reset(4, false);
+        std::thread pass([&] {
+            inventory_of(corpus, [&](const corpus_builder::counts& c) { told.push_back(c); });
+        });
+        const bool blocked = waits_until([&] { return readings.load() >= 4; });
+        // Read while the inventory waits, on another thread, so that a lock held for its whole run fails the check
+        // rather than the test.
+        std::future<size_t> counted = std::async(std::launch::async, [&] { return corpus->documents(); });
+        const bool read_at_once = counted.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+        const size_t during = read_at_once ? counted.get() : 0;
+        const unsigned long additions_during = corpus->additions();
+        const bool running = corpus->inventory_running();
+        const bool open_early = !waiting(fed(corpus));
+        let_go();
+        pass.join();
+        const unsigned long additions_after = corpus->additions();
+        bool counted_progress = !told.empty() && told.front().listed == 5 && told.front().examined == 0;
+        for (const corpus_builder::counts& c : told)
+            counted_progress = counted_progress && c.listed == 5 && c.examined <= 5;
+        counted_progress = counted_progress && told.back().examined == 5 && told.back().used == 5;
+        // Five documents and shares of two: the last document comes after the last share, at the end.
+        check(blocked && read_at_once && during == 3 && running && open_early && additions_during >= 1 &&
+              additions_after >= additions_during + 2 && corpus->revision() == 0 && !corpus->inventory_running() &&
+              corpus->documents() == 5 && counted_progress,
+            "the corpus stays open while an inventory runs: what it kept so far is read at once, the additions grow "
+            "with each share of documents and at its end, and the progress tells how far it went (" +
+            std::to_string(during) + " documents read during it, additions " + std::to_string(additions_during) +
+            " then " + std::to_string(additions_after) + ")");
+        reset(0, false);
+        inventory_of(corpus, nullptr);
+        const bool still = corpus->additions() == additions_after && corpus->revision() == 0;
+        // A document that leaves grows the revision at the step that removes it, before the inventory ends.
+        std::remove(join_path(folder, "documents/report-4.txt").c_str());
+        unsigned long revision_at_removal = 0;
+        size_t examined_at_removal = 99;
+        inventory_of(corpus, [&](const corpus_builder::counts& c) {
+            if (c.removed == 1 && revision_at_removal == 0)
+            {
+                revision_at_removal = corpus->revision();
+                examined_at_removal = c.examined;
+            }
+        });
+        check(still && revision_at_removal == 1 && examined_at_removal == 0 && corpus->revision() == 1 &&
+              corpus->additions() == additions_after && corpus->documents() == 4,
+            "an inventory that changes nothing makes nothing grow, and a document that leaves makes the revision "
+            "grow alone, at once, before any reading");
+        /*
+            Two documents leave one inventory, one deleted before the reading, one set aside by it as the duplicate
+            of another: the first grows the revision at once, the second within the minute waits for the end.
+        */
+        std::remove(join_path(folder, "documents/report-3.txt").c_str());
+        {
+            // The words of report-1 in a file of another size, which the inventory reads again.
+            std::string twin;
+            read_file(join_path(folder, "documents/report-1.txt"), twin);
+            write_file_atomic(join_path(folder, "documents/report-2.txt"), twin + "\n\n");
+        }
+        unsigned long revision_at_first = 0, revision_at_second = 0;
+        inventory_of(corpus, [&](const corpus_builder::counts& c) {
+            if (c.removed == 1)
+                revision_at_first = corpus->revision();
+            if (c.removed == 2)
+                revision_at_second = corpus->revision();
+        });
+        check(revision_at_first == 2 && revision_at_second == 2 && corpus->revision() == 3 &&
+              corpus->documents() == 2,
+            "of the documents that leave one inventory, the first grows the revision at once and the next ones once "
+            "a minute at most, the end of the inventory telling what remains (" + std::to_string(revision_at_first) +
+            ", " + std::to_string(revision_at_second) + ", " + std::to_string(corpus->revision()) + ")");
+        /*
+            An inventory that fails once its walk returned feeds the worker again at its next call, whatever it
+            removed before its failure; a walk that fails changes nothing.
+        */
+        const unsigned long before_failure = corpus->revision();
+        bool walk_failed = false;
+        try
+        {
+            corpus->update([](const corpus_builder::visitor&) { throw std::runtime_error("the folders are gone"); },
+                now_unix(), [](const file_facts&) { return extraction(); }, nullptr, std::string(),
+                corpus_builder::readiness(), &mine);
+        }
+        catch (const std::runtime_error& e)
+        {
+            walk_failed = std::string(e.what()) == "the folders are gone";
+        }
+        const bool walk_kept = corpus->revision() == before_failure;
+        bool failed = false;
+        try
+        {
+            inventory_of(corpus, [](const corpus_builder::counts&) { throw std::runtime_error("the journal fails"); });
+        }
+        catch (const std::runtime_error& e)
+        {
+            failed = std::string(e.what()) == "the journal fails";
+        }
+        check(walk_failed && walk_kept && failed && corpus->revision() == before_failure + 1 &&
+              corpus->documents() == 2,
+            "an inventory that fails once its walk returned makes the revision grow, whatever it removed before its "
+            "failure, and a walk that fails changes nothing");
+        // The documents as the next corpora read them: four, each told apart.
+        write_report(2);
+        write_report(3);
+        // A first inventory: the worker waits for its first share, takes the documents of one cut short, and a
+        // corpus taken back waits for the end of its first inventory.
+        const std::shared_ptr<student_corpus> slow = std::make_shared<student_corpus>(j, ws, to_hex(random_bytes(16)),
+            random_bytes(32), policy, rules);
+        slow->set_share_step(1 << 20);
+        reset(2, false);
+        std::thread first([&] { inventory_of(slow, nullptr); });
+        const bool slow_blocked = waits_until([&] { return readings.load() >= 2; });
+        const bool waits = waiting(fed(slow));
+        let_go();
+        first.join();
+        const bool ended = !waiting(fed(slow));
+        const std::string cut_session = to_hex(random_bytes(16)), cut_secret = random_bytes(32);
+        const std::shared_ptr<student_corpus> cut = std::make_shared<student_corpus>(j, ws, cut_session, cut_secret,
+            policy, rules);
+        cut->set_share_step(1 << 20);
+        reset(3, true);
+        bool stopped = false;
+        try { inventory_of(cut, nullptr); }
+        catch (const inventory_stopped&) { stopped = true; }
+        const bool cut_fed = stopped && cut->documents() == 2 && !waiting(fed(cut));
+        /*
+            The same subscription after a restart of the service: its corpus opens on the documents the pass cut
+            short kept and gives them as that pass did; taken back by a new subscription, the same documents wait for
+            its first inventory (training_host::assign_dataset()).
+        */
+        const auto reopened = std::make_shared<student_corpus>(j, ws, cut_session, cut_secret, policy, rules);
+        const bool reopened_fed = reopened->early() && !waiting(fed(reopened));
+        const auto retaken = std::make_shared<student_corpus>(j, ws, cut_session, cut_secret, policy, rules);
+        retaken->taken_back();
+        const bool retaken_waits = retaken->early() && fed(retaken).find("taken back") != std::string::npos;
+        const std::shared_ptr<student_corpus> back = std::make_shared<student_corpus>(j, ws, to_hex(random_bytes(16)),
+            random_bytes(32), policy, rules);
+        back->set_share_step(1);
+        back->taken_back();
+        reset(3, true);
+        try { inventory_of(back, nullptr); }
+        catch (const inventory_stopped&) {}
+        const bool back_waits = back->early() && fed(back).find("taken back") != std::string::npos;
+        check(slow_blocked && waits && ended && cut_fed && back_waits && reopened_fed && retaken_waits,
+            "the worker waits for the first share of a first inventory, takes its documents at its end, once it "
+            "was cut short or after a restart that follows, and a corpus taken back waits for the end of its first "
+            "inventory");
+        /*
+            The passages of the documents an inventory kept so far reach the generation of a session whose students
+            write on their documents, and the store takes the dialogues written on them.
+        */
+        master_rules writing;
+        writing.generated = true;
+        writing.generated_documents = true;
+        const std::shared_ptr<student_corpus> written = std::make_shared<student_corpus>(j, ws,
+            to_hex(random_bytes(16)), random_bytes(32), policy, writing);
+        reset(4, false);
+        std::thread second([&] { inventory_of(written, nullptr); });
+        const bool second_blocked = waits_until([&] { return readings.load() >= 4; });
+        std::vector<std::string> texts, sources;
+        std::future<bool> looked = std::async(std::launch::async, [&] {
+            return written->passages(&texts, 8u << 20, {"en"}, &sources);
+        });
+        const bool answered = looked.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+        const bool known = answered && looked.get();
+        const bool taken = known && !sources.empty() &&
+            written->add_dialogues({"A dialogue on the harbour."}, written->teacher_tag("teacher-a"), {sources[0]});
+        let_go();
+        second.join();
+        check(second_blocked && answered && known && texts.size() == 3 && taken,
+            "the documents an inventory kept so far give their passages while it runs, and the dialogues written on "
+            "them enter the store (" + std::to_string(texts.size()) + ")");
+        // A document that leaves the corpus of a session whose students write on their documents grows its revision.
+        const unsigned long written_before = written->revision();
+        std::remove(join_path(folder, "documents/report-0.txt").c_str());
+        reset(0, false);
+        unsigned long written_at_removal = 0;
+        const corpus_builder::counts left_written = inventory_of(written, [&](const corpus_builder::counts& c) {
+            if (c.removed == 1 && written_at_removal == 0)
+                written_at_removal = written->revision();
+        });
+        check(left_written.removed == 1 && written_at_removal > written_before,
+            "a document that leaves the corpus of a session whose students write on their documents makes its "
+            "revision grow at the step that removes it (D30)");
     }
 
     /*
@@ -1781,7 +2068,9 @@ namespace
         window.join();
         master.purge_delay_ms = 0;
         bool gone = true;
-        for (const json& s : master.host->status()["schemas"].elements())
+        // The status is kept while its list is read: a range over a part of a temporary would outlive it.
+        const json after_refusal = master.host->status();
+        for (const json& s : after_refusal["schemas"].elements())
             gone = gone && s["schema"].as_string() != "Refused schema";
         check(refused && gone && during < 500, "a session the relay refuses for its grant goes, its files purged "
             "outside the lock while the status answers (" + std::to_string(during) + " ms)");
@@ -1818,6 +2107,65 @@ namespace
         check_flow_protocol(fake);
         check_flow_ticks(root, fake);
     }
+
+    /*
+        One computer alone (0.11.0): it leads its infrastructure and takes part in its own session as its only
+        student, as the window does it, the master deciding on the request of its own computer.
+    */
+    void check_single_computer(const std::string& root, const std::string& relay, const std::string& worker)
+    {
+        computer solo(root, "solo", worker, relay, texts[0]);
+        std::vector<computer*> all = {&solo};
+        solo.host->become_master();
+        master_request r;
+        r.title = "Session of one computer";
+        r.architecture = "cygnus-test";
+        r.automatic = false;
+        r.rounds = 3;
+        r.inner_steps = 4;
+        r.round_seconds = 90;
+        r.min_students = 1;
+        const std::string session = solo.host->create_session(r)["session"].as_string();
+        student_request join;
+        join.offer.memory_mb = 4096;
+        join.offer.tokens_per_second = 100;
+        std::string joined;
+        try
+        {
+            joined = solo.host->join_session(join)["session"].as_string();
+        }
+        catch (const std::exception& e)
+        {
+            std::printf("     join: %s\n", e.what());
+        }
+        const json before = solo.host->status()["student"];
+        const corpus_builder::counts counts = solo.inventory();
+        const json after = solo.host->status()["student"];
+        check(joined == session && before["corpus_documents"].as_int(0) == -1 && counts.used == 3 &&
+              after["corpus_documents"].as_int(-1) == 3,
+            "a computer that leads its infrastructure joins its own session, and its inventory counts its documents (" +
+            std::to_string(counts.used) + ")");
+        std::string key;
+        const bool waiting = wait_until([&] {
+            const json st = solo.host->status();
+            for (const json& p : st["master"]["pending"].elements())
+                key = p["key"].as_string();
+            return !key.empty();
+        }, 120, all);
+        if (waiting)
+            solo.host->accept(key);
+        const bool closed = wait_until([&] {
+            const json st = solo.host->status();
+            return st["master"]["closed"].as_bool(false) && !st.contains("student");
+        }, 900, all);
+        const json st = solo.host->status();
+        if (!closed)
+            std::printf("     master: %s\n     student: %s\n", st["master"].dump().substr(0, 1500).c_str(),
+                st["student"].dump().substr(0, 1500).c_str());
+        check(waiting && closed && st["master"]["rounds"].as_int(0) >= 3 &&
+              st["last_student"]["end_reason"].as_string() == "objective_reached",
+            "its master accepts it, and the session reaches its last round with that computer as its only student");
+    }
 }
 
 int main(int argc, char** argv)
@@ -1847,8 +2195,22 @@ int main(int argc, char** argv)
             const std::string scratch = join_path(argv[2], "host-" + to_hex(random_bytes(4)));
             check_student_generation(scratch);
             check_student_passages(scratch);
+            check_corpus_during_inventory(scratch);
             check_student_restarts(scratch);
             check_quotas();
+        }
+        catch (const std::exception& e)
+        {
+            check(false, std::string("exception: ") + e.what());
+        }
+        std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 5 && std::string(argv[1]) == "single")
+    {
+        try
+        {
+            check_single_computer(join_path(argv[4], "host-" + to_hex(random_bytes(4))), argv[2], argv[3]);
         }
         catch (const std::exception& e)
         {
@@ -1868,8 +2230,10 @@ int main(int argc, char** argv)
     {
         check_student_generation(root);
         check_student_passages(root);
+        check_corpus_during_inventory(root);
         check_student_restarts(root);
         check_quotas();
+        check_single_computer(root, relay, worker);
         computer master(root, "master", std::string(), relay, std::string());
         computer first(root, "first", worker, relay, texts[0]);
         computer second(root, "second", worker, relay, texts[1]);
@@ -2373,6 +2737,22 @@ int main(int argc, char** argv)
             master_request tuned = pooled;
             tuned.objective = "fine_tuning";
             tuned.title = "Default schema, fine tuning";
+            // A version keeps the tokenizer of its schema: a folder for another one is refused before the former
+            // version pauses (0.11.0).
+            master_request trained = tuned;
+            trained.tokenizer_folder = join_path(master.folder, "data");
+            bool folder_refused = false;
+            try { master.host->new_version(def, trained); }
+            catch (const std::runtime_error& e)
+            {
+                folder_refused = std::string(e.what()).find("keeps the tokenizer of its schema") != std::string::npos;
+            }
+            /*
+                The message is thrown before the version marks or pauses the former one, which the order of
+                new_version() shows; the schema, which the test paused above, keeps its state.
+            */
+            check(folder_refused && digest_of(def) == reached,
+                "a version that names a folder for its tokenizer is refused, its schema keeping its state");
             const std::string v2 = master.host->new_version(def, tuned)["session"].as_string();
             const std::string after_version = digest_of(def);
             std::string v2_digest;
@@ -2765,6 +3145,78 @@ int main(int argc, char** argv)
               open_last2["digest"].as_string() == open_last1["digest"].as_string(),
             "the session on the data of its master reaches its last round, and both students end on its state");
         master.host->purge_master();
+
+        /*
+            A session whose students read their own documents, of an architecture that learns with a tokenizer, has
+            its master train the tokenizer on a folder of this computer (0.11.0), with neither the data of the
+            master nor dialogues, nothing of Albireo serving it: without the folder the session is refused for its
+            tokenizer, with it the session goes past its tokenizer, to the room of its checkpoints that the workspace
+            of the test does not leave to an architecture of this size. A folder that gives no document, and one
+            given to an architecture of bytes, are refused.
+        */
+        {
+            const std::string tokenizer_folder = join_path(master.folder, "tokenizer");
+            const std::string empty_folder = join_path(master.folder, "tokenizer-empty");
+            make_dirs(tokenizer_folder);
+            make_dirs(empty_folder);
+            for (int d = 0; d < 3; ++d)
+                write_file_atomic(join_path(tokenizer_folder, "data-" + std::to_string(d) + ".txt"),
+                    std::string(texts[d % 2]) + " " + texts[(d + 1) % 2]);
+            const auto refusal = [&](const master_request& asked) {
+                try
+                {
+                    master.host->create_session(asked);
+                }
+                catch (const std::runtime_error& e)
+                {
+                    return std::string(e.what());
+                }
+                return std::string();
+            };
+            master_request foundation = r;
+            foundation.title = "Foundation of the test of the hosts";
+            foundation.architecture = "cygnus-s";
+            const std::string without = refusal(foundation);
+            foundation.tokenizer_folder = empty_folder;
+            const std::string empty = refusal(foundation);
+            foundation.tokenizer_folder = tokenizer_folder;
+            const std::string with = refusal(foundation);
+            master_request bytes = r;
+            bytes.title = "Bytes of the test of the hosts";
+            bytes.tokenizer_folder = tokenizer_folder;
+            const std::string on_bytes = refusal(bytes);
+            master_request exported = foundation;
+            exported.objective = "fine_tuning";
+            exported.start_from = join_path(master.folder, "export.bin");
+            const std::string on_export = refusal(exported);
+            master_request adapted = r;
+            adapted.title = "Adapters of the test of the hosts";
+            adapted.objective = "fine_tuning";
+            adapted.base_model = "test-model";
+            adapted.adapters.rank = 4;
+            adapted.tokenizer_folder = tokenizer_folder;
+            const std::string on_adapters = refusal(adapted);
+            master_request taught = foundation;
+            taught.objective = "distillation";
+            taught.teachers = {{"teacher-a", 1}};
+            taught.teacher_rule = "draw";
+            taught.generation.dialogues = 10;
+            taught.generation.languages = {"en"};
+            taught.generation.max_answer_tokens = 128;
+            taught.data_folder = tokenizer_folder;
+            const std::string on_data = refusal(taught);
+            check(without.find("choose the folder of its tokenizer") != std::string::npos &&
+                  empty.find("the folder of the tokenizer gives no document") != std::string::npos &&
+                  with.find("the workspace leaves") != std::string::npos &&
+                  on_bytes.find("learns on bytes") != std::string::npos &&
+                  on_export.find("keeps the tokenizer of its parameters") != std::string::npos &&
+                  on_adapters.find("learns with the tokenizer of its model") != std::string::npos &&
+                  on_data.find("the folder of the tokenizer takes its place") != std::string::npos &&
+                  !master.host->status().contains("master"),
+                "a foundation of an architecture with a tokenizer trains it on the folder its master designates, "
+                "without Albireo, and a folder empty, given to an architecture of bytes, to adapters, beside an "
+                "export taken up or the data of the master of students that write, is refused (" + with + ")");
+        }
 
         /*
             A session of adapters fine-tunes a model of Albireo, the container of the test: its master opens it
@@ -3422,6 +3874,28 @@ int main(int argc, char** argv)
         check(held_back.find("still holds files") != std::string::npos && !third.host->status().contains("student"),
             "a subscription to the same session waits until no program holds the files its former one left");
         hold_file(third, session2, true, held);
+        /*
+            The record forgets what the inventories of the kept dataset found, as when passes cut short or failed
+            alone kept its documents (0.11.0): the subscription below takes it back all the same, its worker waiting
+            for its first inventory.
+        */
+        {
+            const std::string record_path = join_path(third.folder, "state/host.record");
+            third.host.reset();
+            std::string sealed_record;
+            read_file(record_path, sealed_record, 1 << 26);
+            json record = json::parse_or_null(sealed_record.size() > 7 ? sealed_record.substr(7) : std::string());
+            std::vector<std::string> areas;
+            for (const auto& d : record["datasets"].items())
+                areas.push_back(d.first);
+            for (const std::string& a : areas)
+            {
+                record["datasets"][a].erase("inventoried_at");
+                record["datasets"][a].erase("documents");
+            }
+            write_file_atomic(record_path, "sealed:" + record.dump());
+            third.start(relay);
+        }
         // The third student subscribes again, then uninstalls: its unsubscription reaches the relay. Its new
         // subscription takes back the corpus its former one read (D15), the files left by the former one purged.
         const long long sets_before = third.host->status()["datasets"]["kept"].as_int(0);
@@ -3431,8 +3905,9 @@ int main(int argc, char** argv)
             "the subscription to the same session purges first the files the former one left");
         const json rejoined = third.host->status();
         check(sets_before >= 1 && rejoined["datasets"]["kept"].as_int(0) == sets_before &&
-              rejoined["student"]["corpus_documents"].as_int(-1) > 0,
-            "a subscription to the same schema takes back the corpus its former subscription read");
+              rejoined["student"]["corpus_documents"].as_int(0) == -1 && rejoined["student"]["taken_back"].as_bool(),
+            "a subscription to the same schema takes back the corpus its former subscription read, no inventory of "
+            "it recorded, its worker waiting for its first inventory");
         third.inventory();
         const bool again_subscribed = wait_until([&] {
             return third.host->status()["student"]["subscribed"].as_bool(false) &&

@@ -198,11 +198,141 @@ namespace window_model
                 badge = text("badge_running", l), tone = "good";
         }
 
-        // The documents of the corpus of a student, or that its inventory has not counted them yet.
-        std::string documents_words(const json& student, language l)
+        // Whether the subscription reads documents of this computer, neither the data of its master nor none.
+        bool reads_documents(const json& student)
         {
-            const long long n = student["corpus_documents"].as_int(-1);
+            return !student["master_data"].as_bool(false) &&
+                !(student["local_documents"].is_bool() && !student["local_documents"].as_bool(true));
+        }
+
+        /*
+            The documents of the corpus of a student, or that its inventory has not counted them yet: those the passes
+            of the collection kept so far, a pass under way or cut short included (0.11.0), and none for a session
+            that reads no document of this computer.
+        */
+        std::string documents_words(const json& s, const json& student, language l)
+        {
+            if (student["local_documents"].is_bool() && !student["local_documents"].as_bool(true))
+                return text("documents_none_read", l);
+            long long n = student["corpus_documents"].as_int(-1);
+            if (reads_documents(student) && s["collection"]["used"].as_int(-1) >= 0)
+                n = s["collection"]["used"].as_int(-1);
             return n < 0 ? text("documents_not_counted", l) : count(n);
+        }
+
+        // Whether the collection of the documents runs a pass now (0.11.0).
+        bool collecting(const json& s)
+        {
+            return s["collection"]["state"].as_string() == "running";
+        }
+
+        // What a card that reads the roles says while the status holds none (defined with those cards, below).
+        std::string without_roles(const json& s, language l);
+
+        /*
+            Where the collection of the documents stands (0.11.0), in words with their tone: a pass under way and how
+            far it went, a pause and its reasons, a failure and its words, a stop of its administrator, a pass that
+            waits for a user at the console, roles that do not run, or its next pass; a session that reads no
+            document of this computer leaves it without object.
+        */
+        void collection_words(const json& s, const json& student, language l, std::string& words, const char*& tone)
+        {
+            const json& c = s["collection"];
+            const std::string state = c["state"].as_string();
+            tone = "";
+            if (!c.is_object())
+            {
+                words = or_dash(std::string());
+                return;
+            }
+            if (state == "stopped")
+            {
+                words = text("collection_state_stopped", l);
+                tone = "caution";
+            }
+            else if (student.is_object() && !reads_documents(student))
+                words = text("collection_state_none_needed", l);
+            else if (state == "running")
+            {
+                const long long listed = c["listed"].as_int(0);
+                words = listed <= 0 ? text("collection_state_listing", l) : say("collection_state_running", l,
+                    {{"{e}", count(c["examined"].as_int(0))}, {"{n}", count(listed)}});
+                tone = "info";
+            }
+            else if (state == "paused")
+            {
+                /*
+                    The component switched on that holds as one turned off says why, as the Overview does: an update
+                    cut short, a workspace that did not open, or a worker the service cannot confine.
+                */
+                std::string off = text("pause_disabled", l);
+                if (s["switched_on"].as_bool(false))
+                {
+                    if (!s["update_interrupted"].as_string().empty())
+                        off = text("hero_update_cut", l);
+                    else if (!s["workspace_problem"].as_string().empty())
+                        off = text("hero_workspace_closed", l);
+                    else if (!s["confined"].as_bool(true))
+                        off = text("hero_unconfined", l);
+                }
+                std::string reasons;
+                for (const json& r : c["holds"].elements())
+                    reasons += (reasons.empty() ? "" : ", ") + (r.as_string() == "disabled" ? off :
+                        named("pause_", r.as_string(), l));
+                words = say("collection_state_paused", l, {{"{r}", or_dash(reasons)}});
+                tone = "caution";
+            }
+            // A pass due, after a failure or not, waits for a user at the console, and is tried only then (0.11.0).
+            else if (c["no_user"].as_bool(false))
+                words = text("collection_state_no_user", l);
+            else if (state == "failed")
+            {
+                words = say("collection_state_failed", l, {{"{e}", or_dash(c["error"].as_string())}});
+                tone = "critical";
+            }
+            // Roles that do not run take no pass, as the overview says why (0.11.0): no subscription is awaited.
+            else if (state == "idle" && !roles_of(s).is_object())
+            {
+                words = without_roles(s, l);
+                if (words == text("roles_stopped_note", l))
+                    tone = "caution";
+            }
+            else if (state == "idle")
+                words = text("collection_state_idle", l);
+            else if (c.contains("next_in") && c["next_in"].as_int(0) > 0)
+                words = say("collection_state_waiting", l, {{"{m}",
+                    count((c["next_in"].as_int(0) + 59) / 60)}});
+            else
+                words = text("collection_state_due", l);
+        }
+
+        /*
+            The documents the last whole pass of the collection set aside, by their reasons (0.11.0): the files that
+            are no documents (another type, hidden, of the system, a link, not downloaded) count for nothing, and the
+            three reasons that set aside the most are named.
+        */
+        std::string aside_words(const json& s, language l, long long& total)
+        {
+            static const std::set<std::string> no_document = {"type", "hidden", "system", "link", "on_demand",
+                "not_regular"};
+            std::vector<std::pair<long long, std::string>> by_count;
+            total = 0;
+            for (const auto& kv : s["collection"]["reasons"].items())
+            {
+                if (no_document.count(kv.first) > 0 || kv.second.as_int(0) <= 0)
+                    continue;
+                total += kv.second.as_int(0);
+                by_count.emplace_back(kv.second.as_int(0), kv.first);
+            }
+            std::sort(by_count.begin(), by_count.end(), [](const std::pair<long long, std::string>& a,
+                    const std::pair<long long, std::string>& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            std::string named_reasons;
+            for (size_t k = 0; k < by_count.size() && k < 3; ++k)
+                named_reasons += (named_reasons.empty() ? "" : ", ") + named("aside_", by_count[k].second, l) + " " +
+                    count(by_count[k].first);
+            return total == 0 ? count(0) : count(total) + " (" + named_reasons + ")";
         }
 
         // The last loss a round of the master validated, a negative value for none.
@@ -223,8 +353,7 @@ namespace window_model
         bool works(const json& s)
         {
             const json& roles = roles_of(s);
-            if (roles["student"].is_object() || s["student_teacher"].as_bool(false) ||
-                    s["inventory_running"].as_bool(false))
+            if (roles["student"].is_object() || s["student_teacher"].as_bool(false) || collecting(s))
                 return true;
             static const std::set<std::string> running = {"preparing", "reading", "downloading", "loading",
                 "generating"};
@@ -505,7 +634,7 @@ namespace window_model
                 c.badge = text("role_student", l), c.badge_tone = "student";
                 c.add(text("fact_session", l), or_dash(st["title"].as_string()));
                 c.add(text("fact_iteration", l), count(st["round"].as_int(0)));
-                c.add(text("fact_documents", l), documents_words(st, l));
+                c.add(text("fact_documents", l), documents_words(s, st, l));
                 return c;
             }
             c.note = text(service_answers(s) ? "no_session_yet" : "hero_no_service", l);
@@ -597,7 +726,11 @@ namespace window_model
             const long long rounds = m["rounds"].as_int(0), planned = m["rounds_planned"].as_int(0);
             c.add(text("fact_iteration", l), say("iteration_of", l, {{"{r}", count(rounds)}, {"{n}", count(planned)}}),
                 "", planned > 0 ? static_cast<double>(rounds) / planned : -1);
-            c.add(text("fact_students", l), count(m["members"].as_int(0)));
+            // The members beside those an iteration waits for (0.11.0), a session short of them saying so.
+            const long long members = m["members"].as_int(0), least = m["min_students"].as_int(0);
+            const bool short_of = least > 0 && members < least;
+            c.add(text("fact_students", l), least > 0 ? say("students_of_least", l, {{"{n}", count(members)},
+                {"{m}", count(least)}}) : count(members), short_of ? "caution" : "");
             const long long pending = m["pending_count"].as_int(static_cast<long long>(m["pending"].size()));
             c.add(text("fact_pending", l), count(pending), pending > 0 ? "info" : "");
             if (m["secure_aggregation"].as_bool(false))
@@ -629,6 +762,12 @@ namespace window_model
                 c.note = text("session_trouble_note", l);
                 c.note_tone = "caution";
                 c.detail = m["last_error"].as_string();
+            }
+            else if (short_of && !m["paused"].as_bool(false))
+            {
+                c.note = least == 1 ? text("session_least_note_one", l) :
+                    say("session_least_note", l, {{"{m}", count(least)}});
+                c.note_tone = "info";
             }
             return c;
         }
@@ -684,7 +823,14 @@ namespace window_model
                 c.note = text("subscription_joined", l);
                 c.note_tone = "info";
             }
-            c.add(text("fact_documents", l), documents_words(st, l));
+            c.add(text("fact_documents", l), documents_words(s, st, l));
+            // Where the collection of its documents stands, which the page Documents starts and stops (0.11.0).
+            {
+                std::string words;
+                const char* tone = "";
+                collection_words(s, st, l, words, tone);
+                c.add(text("fact_inventory", l), words, tone);
+            }
             if (st.contains("local_loss"))
                 c.add(text("fact_local_loss", l), decimal(st["local_loss"].as_double(0), 4, l));
             if (st.contains("base_model"))
@@ -791,17 +937,29 @@ namespace window_model
                     "datasets_words", l, {{"{n}", count(kept["kept"].as_int(0))},
                     {"{s}", mib(static_cast<double>(kept["bytes"].as_int(0)), l)},
                     {"{w}", count(kept["waiting"].as_int(0))}}));
+            // The collection of the documents in the background (0.11.0): where it stands, with or without a
+            // subscription, and the documents its last whole pass set aside.
+            if (s["collection"].is_object())
+            {
+                std::string words;
+                const char* tone = "";
+                collection_words(s, st, l, words, tone);
+                c.add(text("fact_inventory", l), words, tone);
+            }
             if (st.is_object())
             {
-                c.add(text("fact_documents", l), documents_words(st, l));
-                if (s["inventory_running"].as_bool(false))
-                    c.add(text("fact_inventory", l), text("inventory_running", l), "info");
+                c.add(text("fact_documents", l), documents_words(s, st, l));
+                long long aside = 0;
+                const std::string words = aside_words(s, l, aside);
+                if (aside > 0 && reads_documents(st))
+                    c.add(text("fact_set_aside", l), words);
                 c.note = text("policy_live", l);
                 c.note_tone = "dim";
             }
             else
             {
-                c.note = text("corpus_none", l);
+                // Without roles, what keeps them from running rather than a subscription awaited (0.11.0).
+                c.note = roles_of(s).is_object() ? text("corpus_none", l) : without_roles(s, l);
                 c.note_tone = "dim";
             }
             return c;
@@ -1404,7 +1562,7 @@ namespace window_model
         {
             static const std::vector<resource_row> list = {
                 {"wait_idle", 0, 1, 1, true, false},
-                {"idle_minutes", 1, 240, 1, false, false},
+                {"idle_minutes", 0, 240, 1, false, false},
                 {"pause_on_busy_display", 0, 1, 1, true, false},
                 {"battery_above_80", 0, 1, 1, true, false},
                 {"albireo_quiet_seconds", 10, 3600, 1, false, false},
@@ -1422,6 +1580,7 @@ namespace window_model
                 {"upload_bytes_per_second", 1e4, 1e10, 0.001, false, false},
                 {"download_bytes_per_second", 1e4, 1e10, 0.001, false, false},
                 {"inventory_minutes", 5, 1440, 1, false, false},
+                {"collection_cpu_percent", 5, 100, 1, false, true},
                 {"other_cpu_limit", 0.05, 1, 100, false, false},
                 {"other_gpu_active", 0.05, 1, 100, false, false},
                 {"headroom_margin", 0, 0.5, 100, false, false},
@@ -1590,7 +1749,9 @@ namespace window_model
             const bool infrastructure = role.is_object() && !role["fingerprint"].as_string().empty();
             a["join"] = answers && roles.is_object() && !st.is_object() && infrastructure;
             a["leave"] = st.is_object() && !st["leaving"].as_bool(false);
-            a["inventory"] = st.is_object() && !s["inventory_running"].as_bool(false);
+            // The collection of the documents, started or stopped from its card alone (0.11.0).
+            a["collection_start"] = answers && s["collection"].is_object() && !s["collection"]["on"].as_bool(true);
+            a["collection_stop"] = answers && s["collection"]["on"].as_bool(false);
             /*
                 A generation of dialogues runs alone (0.9.0): it starts while none runs and while the subscription of
                 this computer does not write the dialogues of its master, stops while it runs, and its dialogues are

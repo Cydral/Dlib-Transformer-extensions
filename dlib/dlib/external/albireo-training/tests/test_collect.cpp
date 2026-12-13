@@ -201,6 +201,93 @@ namespace
                 "default");
         }
         {
+            /*
+                An idle delay of 0 minutes (0.11.0): an input holds nothing back, the hold of a minute alone delays the
+                start, and a card pauses the computation while other programs use it over the last minute.
+            */
+            resource_settings at_once = s;
+            at_once.idle_minutes = 0;
+            protection_engine z(at_once);
+            host_readings u = calm(0);
+            u.idle_seconds = 0.5;
+            d = z.update(u);
+            check(!d.compute && d.reasons.empty() && d.resume_at == 60,
+                "an idle delay of 0 minutes holds no input back, the hold of 60 s alone delaying the start");
+            u.time = 60;
+            d = z.update(u);
+            check(d.compute, "and the computation starts while the computer is in use");
+            u.time = 60.5;
+            u.other_gpu_recent = 0.9;
+            d = z.update(u);
+            const bool brief = d.compute;
+            u.time = 61;
+            u.other_gpu_share = 0.6;
+            d = z.update(u);
+            check(brief && !d.compute && has(d.reasons, "gpu_active"),
+                "a card that other programs use over the last minute pauses it, a use of a few seconds none");
+            json zero = at_once.to_json();
+            bool refused = false;
+            zero["idle_minutes"] = -1;
+            try { resource_settings::from_json(zero); }
+            catch (const std::exception&) { refused = true; }
+            check(resource_settings::from_json(at_once.to_json()).idle_minutes == 0 && refused,
+                "an idle delay of 0 minutes goes through JSON, below none");
+        }
+        {
+            // The collection of the documents in the background (0.11.0): the rules that keep the hardware and the
+            // disk alone pause it, and its cap goes through JSON within its bounds.
+            protection_decision held;
+            held.reasons = {"user_active", "gpu_active", "busy_display", "agent_missing", "on_battery",
+                "battery_saver", "albireo_busy", "other_programs", "memory", "gpu_heat", "cpu_heat", "rest",
+                "disk_reserve", "schedule", "disabled"};
+            const std::vector<std::string> holds = collection_holds(held);
+            protection_decision calm_decision;
+            calm_decision.reasons = {"user_active", "on_battery", "other_programs", "memory", "rest", "schedule"};
+            resource_settings capped = s;
+            capped.collection_cpu_percent = 40;
+            json low = capped.to_json();
+            low["collection_cpu_percent"] = 4;
+            bool refused = false;
+            try { resource_settings::from_json(low); }
+            catch (const std::exception&) { refused = true; }
+            check(holds == std::vector<std::string>({"battery_saver", "gpu_heat", "cpu_heat", "disk_reserve",
+                "disabled"}) && collection_holds(calm_decision).empty() &&
+                resource_settings::from_json(capped.to_json()).collection_cpu_percent == 40 && refused &&
+                resource_settings().collection_cpu_percent == 25,
+                "the heat, the reserve of the disk, the battery saver and the component turned off alone pause the "
+                "collection, whose cap of 25 % by default goes through JSON from 5 %");
+            /*
+                When the collection takes a pass (0.11.0): a pass asked at once, a pass due for its age, a corpus
+                never collected, the start of the service, a pass cut short or one that failed once the spacing of
+                the failures passed, none for a corpus that takes none.
+            */
+            const double spaced[] = {0, 60, 120, 240, 480, 900, 900};
+            bool spacing = true;
+            for (int f = 0; f <= 6; ++f)
+                spacing = spacing && collection_spacing(f) == spaced[f];
+            const bool due = collection_starts(false, false, false, 0, 1801, 1800, 0) &&
+                !collection_starts(false, false, false, 0, 600, 1800, 1e6) &&
+                collection_starts(false, false, false, 0, -1, 1800, 0) &&
+                collection_starts(false, true, false, 0, 600, 1800, 0) &&
+                collection_starts(false, false, true, 0, 600, 1800, 0) &&
+                collection_starts(true, false, false, 0, 600, 1800, 0);
+            const bool failing = !collection_starts(false, false, false, 2, 600, 1800, 119) &&
+                collection_starts(false, false, false, 2, 600, 1800, 120) &&
+                collection_starts(true, false, false, 5, 600, 1800, 0) &&
+                !collection_starts(false, false, false, 1, 1801, 1800, 30);
+            const bool nothing = !collection_starts(true, true, true, 0, 0, 1800, 1e6) &&
+                !collection_starts(true, true, true, 0, -2, 1800, 1e6);
+            const bool states = collection_state(false, true, true, true, 1) == "stopped" &&
+                collection_state(true, true, true, false, 1) == "running" &&
+                collection_state(true, false, true, false, 1) == "paused" &&
+                collection_state(true, false, false, false, 1) == "idle" &&
+                collection_state(true, false, false, true, 1) == "failed" &&
+                collection_state(true, false, false, true, 0) == "waiting";
+            check(spacing && due && failing && nothing && states,
+                "the collection takes a pass when asked at once, for its age, its first, the start of the service, a "
+                "pass cut short or one that failed once spaced, none for a corpus without one, and says its state");
+        }
+        {
             // An open session whose agent gives no report: its input and its display unknown, the computation waits
             // as for either, the worker released, while the settings wait for the idle computer or pause for a full
             // screen, and under a reason of its own.
@@ -223,6 +310,12 @@ namespace
             protection_engine free_screen(in_use);
             check(!has(free_screen.update(u).reasons, "agent_missing"), "and nothing once neither an input nor a full "
                 "screen pauses the computation");
+            resource_settings at_once = s;
+            at_once.idle_minutes = 0;
+            at_once.pause_on_busy_display = false;
+            protection_engine zero(at_once);
+            check(!has(zero.update(u).reasons, "agent_missing"), "nor with an idle delay of 0 minutes, an input "
+                "pausing nothing then (0.11.0)");
         }
 
         // Busy display: the worker stays 30 s in memory, then is released.
@@ -877,7 +970,8 @@ namespace
         check(n.added == 1 && n.removed == 1 && n.used == 3 && reads == 1,
             "a changed document is read again and a deleted one leaves the corpus");
 
-        // An inventory stopped in its walk, or at the reading of a document, removes no document from the corpus.
+        // An inventory stopped in its walk removes no document from the corpus, and one stopped at the reading of a
+        // document none of those it lists.
         size_t listed = 0;
         bool stopped = false;
         try
@@ -906,15 +1000,55 @@ namespace
         {
             stopped = true;
         }
-        check(stopped && c.corpus_files().size() == 3, "an inventory stopped at a reading removes no document");
+        check(stopped && c.corpus_files().size() == 3,
+            "an inventory stopped at a reading removes none of the documents it lists");
         reads = 0;
         n = c.update(scope, now_unix(), read, nullptr);
         check(n.added == 1 && n.removed == 0 && n.used == 3 && reads == 1,
             "the next inventory reads what the stopped one left (" + std::to_string(n.added) + " added, " +
             std::to_string(n.removed) + " removed, " + std::to_string(reads) + " read)");
 
+        /*
+            Once its walk returned, an inventory removes the documents it no longer lists before any reading
+            (0.11.0): a reading stopped keeps their removal, and a duplicate whose original left takes its place at
+            the next inventory.
+        */
+        write_bytes(join_path(root, "copy.txt"), std::string(english) + " It was extended twice.");
+        n = c.update(scope, now_unix(), read, nullptr);
+        const bool copied = n.reasons["duplicate"] == 1 && n.used == 3;
+        std::remove(join_path(root, "c.txt").c_str());
+        write_bytes(join_path(root, "n.txt"), std::string(english) + " It was noted once more.");
+        stopped = false;
+        corpus_builder::counts removed_first;
+        c.set_progress([&](const corpus_builder::counts& told) {
+            if (told.examined == 0)
+                removed_first = told;
+        });
+        try
+        {
+            c.update(scope, now_unix(), [](const file_facts&) -> extraction { throw inventory_stopped("stop"); },
+                nullptr);
+        }
+        catch (const inventory_stopped&)
+        {
+            stopped = true;
+        }
+        c.set_progress(corpus_builder::progress());
+        const bool gone = stopped && removed_first.removed == 1 && c.corpus_files().size() == 2;
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        const bool taken = n.added == 2 && n.used == 4 && reads == 2;
+        // The corpus as it was, for the checks that follow.
+        std::remove(join_path(root, "copy.txt").c_str());
+        std::remove(join_path(root, "n.txt").c_str());
+        write_bytes(join_path(root, "c.txt"), std::string(english) + " It was extended twice.");
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(copied && gone && taken && n.used == 3 && c.corpus_files().size() == 3,
+            "a document deleted leaves the corpus before the reading, a reading stopped keeping it out, and its "
+            "duplicate takes its place at the next inventory");
+
         // A document out of the corpus whose entry the registry still names (a write cut short): the next inventory
-        // writes it all the same and goes on to its end, where a document deleted meanwhile leaves the corpus.
+        // writes it all the same and goes on to its end, a document deleted meanwhile having left before its reading.
         write_bytes(join_path(root, "n.txt"), std::string(english) + " It was noted twice.");
         n = c.update(scope, now_unix(), read, nullptr);
         std::string noted;
@@ -1045,7 +1179,7 @@ namespace
         bool second = true;
         for (const auto& e : q.entries())
             if (e.decision == "used") second = second && e.writer == "second";
-        check(kept && n.added == 3 && rewritten == 3 && second,
+        check(kept && n.added == 3 && rewritten == 3 && second && n.replaced == 0,
             "the documents another writer pseudonymized are read again, the others kept");
 
         // The import folder of the user, outside the walk of the computer, with its own pseudonymization:
@@ -1099,6 +1233,7 @@ namespace
         inventory_scope wide = scope;
         wide.roots.push_back(imports);
         n = m.update(wide, now_unix(), read, boards);
+        const size_t replaced_moving = n.replaced;
         size_t moved = 0, boarded = 0;
         for (const auto& e : m.entries())
             moved += e.origin == "computer" && e.decision == "used" && e.path.find("notes.txt") != std::string::npos;
@@ -1113,6 +1248,7 @@ namespace
         back.import_folder = imports;
         m.set_folders(back);
         n = m.update(both, now_unix(), read, boards);
+        const size_t replaced_back = n.replaced;
         size_t returned = 0, raw_again = 0;
         for (const auto& e : m.entries())
             returned += e.origin == "import" && e.decision == "used" ? 1 : 0;
@@ -1123,9 +1259,10 @@ namespace
                 raw_again += d.find("kept its notes apart") != std::string::npos &&
                     d.find("committee") != std::string::npos ? 1 : 0;
         }
-        check(moved == 1 && boarded == 1 && returned == 1 && raw_again == 1 && n.used == 4,
+        check(moved == 1 && boarded == 1 && returned == 1 && raw_again == 1 && n.used == 4 && replaced_moving == 1 &&
+            replaced_back == 1,
             "a document whose import folder an account drops is read again as one of the computer, pseudonymized, "
-            "and back, read again with its own words");
+            "and back, read again with its own words, each time replaced");
 
         // The share of the workspace: a corpus that would exceed it sets its documents aside, read again once
         // the share has room.

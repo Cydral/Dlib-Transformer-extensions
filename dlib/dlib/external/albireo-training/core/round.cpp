@@ -5316,6 +5316,8 @@ namespace training
             }
             try
             {
+                // The data that came since the last round reach the model now, before its computation (0.11.0).
+                model_.begin_computation();
                 model_.set_parameters(state_);
                 // The blocks this round trains: the factor of the round when the adapters aggregate exactly.
                 const std::vector<bool> trained = settings_.trained_blocks(e.body["group"].as_int(0),

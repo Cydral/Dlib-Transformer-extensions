@@ -94,6 +94,8 @@ namespace window_model
             {page::session, "objective", "foundation", row_kind::choice, "card_new_session", "",
                 "foundation;distillation;fine_tuning;adapters"},
             {page::session, "start_from", "", row_kind::file, "card_new_session", "", "", true},
+            // The documents of this computer the tokenizer of a Cygnus session learns on, which stay on it (0.11.0).
+            {page::session, "tokenizer_folder", "", row_kind::folder, "card_new_session", "", "", true},
             // A session of adapters: the model of Albireo it adapts, among those Albireo installed, and their rank.
             {page::session, "base_model", "-", row_kind::choice, "card_new_session", "", "-"},
             {page::session, "adapter_rank", "16", row_kind::number, "card_new_session"},
@@ -175,8 +177,10 @@ namespace window_model
             {page::activity, "rest_minutes", "5", row_kind::number, "card_cycle", "unit_minutes"},
             {page::activity, "upload_bytes_per_second", "4000", row_kind::number, "card_cycle", "unit_kbps"},
             {page::activity, "download_bytes_per_second", "16000", row_kind::number, "card_cycle", "unit_kbps"},
-            // How often an inventory looks for new documents while the computer computes (0.10.0).
+            // How often the collection looks for new documents (0.10.0), in the background, and the share of the
+            // processors it takes while the computer does not compute (0.11.0).
             {page::activity, "inventory_minutes", "30", row_kind::number, "card_cycle", "unit_minutes"},
+            {page::activity, "collection_cpu_percent", "25", row_kind::number, "card_cycle", "unit_percent"},
             {page::activity, "other_cpu_limit", "30", row_kind::number, "card_advanced", "unit_percent"},
             {page::activity, "other_gpu_active", "30", row_kind::number, "card_advanced", "unit_percent"},
             {page::activity, "headroom_margin", "8", row_kind::number, "card_advanced", "unit_percent"},
@@ -306,14 +310,15 @@ namespace window_model
             {page::distillation, "clear_generation", "card_dialogues", st::danger, r::local,
                 "confirm_clear_generation"},
             {page::computer, "join", "card_subscription", st::primary},
-            {page::computer, "inventory", "card_subscription", st::standard, r::local},
             {page::computer, "leave", "card_subscription", st::danger, r::local, "confirm_leave"},
             // The settings save themselves once their rows change (0.9.0): these actions show no button.
             {page::computer, "save_computer", "card_computer", st::primary, r::local, "", true},
             {page::documents, "save_folders", "card_folders", st::primary, r::anyone, "", true},
             // The folders of the policy of an earlier delivery, which an administrator forgets for every account.
             {page::documents, "forget_former", "card_folders", st::danger},
-            {page::documents, "inventory", "card_corpus", st::standard, r::local},
+            // The collection of the documents in the background (0.11.0): one place, its two actions sharing it.
+            {page::documents, "collection_start", "card_corpus", st::primary, r::local},
+            {page::documents, "collection_stop", "card_corpus", st::standard, r::local},
             {page::documents, "purge_datasets", "card_corpus", st::danger, r::local, "confirm_purge_datasets"},
             // The events of the journal erased (0.10.0), the event that tells it opening the list again.
             {page::journal, "purge_journal", "card_journal", st::danger, r::local, "confirm_purge_journal"},
@@ -351,7 +356,8 @@ namespace window_model
     {
         static const std::vector<std::pair<std::string, std::string>> pairs = {{"enable", "disable"},
             {"pause", "resume"}, {"dissolve", "purge"}, {"create", "new_version"}, {"join", "leave"},
-            {"generate", "stop_generation"}, {"lead", "relinquish"}, {"apply_update", "download_update"}};
+            {"generate", "stop_generation"}, {"lead", "relinquish"}, {"apply_update", "download_update"},
+            {"collection_start", "collection_stop"}};
         return pairs;
     }
 
@@ -362,7 +368,8 @@ namespace window_model
                 "teacher_generation", "teacher_documents", "refused_licenses", "daily_transfer_mb", "protection"}},
             {"save_folders", {"included_folders", "excluded_folders", "import_folder"}},
             {"create", {"schema_name", "title", "architecture", "objective", "data_folder", "base_model",
-                "adapter_rank", "adapter_exact", "start_from", "rounds", "round_minutes", "min_students",
+                "adapter_rank", "adapter_exact", "start_from", "tokenizer_folder", "rounds", "round_minutes",
+                "min_students",
                 "secure_aggregation", "min_contribution", "students_write", "students_documents", "teacher_rule",
                 "teachers", "tasks", "languages", "dialogues", "samples", "preferences", "synthetic_share"}},
             {"new_version", {"title", "architecture", "objective", "data_folder", "base_model", "adapter_rank",

@@ -37,7 +37,9 @@
                                           "master_teacher", "master_key", "master_become",
                                           "master_relinquish", "master_pin",
                                           "student_join", "student_leave", "student_computer",
-                                          "student_datasets_purge", "inventory"), generates the
+                                          "student_datasets_purge", "collection", the start or the
+                                          stop of the collection of the documents, and "inventory",
+                                          a start of the window of 0.10.0), generates the
                                           dialogues of a distillation
                                           ("distillation_start", "distillation_stop",
                                           "distillation_clear") or purges before an uninstallation
@@ -51,13 +53,19 @@
     starts only while a subscription runs, with the engine of the accelerator of the settings or, for
     the automatic one, the engine of a graphics processor of NVIDIA, then the most capable engine
     that the processor runs (choose_engine()); the
-    collector of the console session takes the inventory
-    of the documents of its account, in the folders that account saved (those of the policy of an
-    earlier delivery when it saved none, its profile otherwise), for
-    the corpus of the subscription, every hour at most while the
-    computer computes, or at once when the window asks for it or a student joins, while the computer
-    computes or the presence of the user alone holds the computation back, pseudonymized by Pseudalis
-    as the policy of the session asks. A master that
+    collector of the console session collects the documents of its account, in the folders that
+    account saved (those of the policy of an earlier delivery when it saved none, its profile
+    otherwise), for the corpus of the subscription, in the background (0.11.0): on by default, from
+    the start of the service and from the joining of a student until its administrator stops it
+    ("collection"), a pass at once, then every inventory_minutes of the rules of the activity, and at
+    once after a change of the policy, of the folders of the account or of the session, which ends
+    the pass under way; under the cap of its own rule while the computer does not compute,
+    pseudonymized by Pseudalis as the policy of the session asks. The component turned off, or held
+    off while its worker cannot be confined, its workspace cannot be made usable or an update was cut
+    short, the heat, the reserve of the disk and the battery saver alone pause it
+    (collection_holds()), its next pass starting once they clear; the presence of the user and every
+    other rule of the computation leave it running, and a pass due waits for a user at the console,
+    whose documents it reads. A master that
     brings its data has the collector of the console session read the folder that the account of that
     session chose (master_data(), D21), under the local policy and pseudonymized as it asks, in an area
     of the workspace emptied before and after, and at the start of the service; a stop or an
@@ -67,7 +75,8 @@
     administrator is staged by the program of the component beside the service alone. The uninstallation ends both
     roles, gives their ends a minute to reach the relay, then purges here the checkpoints, the
     workspace, the corpora of Pseudalis, the journal and the folder of the state before it answers;
-    a component turned off contacts no relay and purges at once. The dialogues of a distillation are
+    a component turned off, or whose roles do not run (roles that cannot start, or a workspace that
+    failed a step once open), contacts no relay and purges at once. The dialogues of a distillation are
     written by the generative models of the Albireo of this computer, through its local interface, on
     a thread of their own that a stop of the service or the uninstallation ends first; the store keeps
     them sealed in an area of the workspace, without the name of a teacher (core/distillation.h).
@@ -367,6 +376,8 @@ namespace
         relay_settings relay;   // the address of the relay and the grant of its operator for a master
         local_policy policy;    // the documents the subscriptions may use
         std::string accelerator = "auto";   // the engine of the worker (accelerator_choice())
+        // Whether the documents of the subscription are collected in the background (0.11.0), on by default.
+        bool collection = true;
         /*
             The folders of the accounts (D20): by the SID of each, the folders its window saved, which the inventory
             of the console session takes for its account; max_accounts at most, each kept as the file holds it and
@@ -423,6 +434,7 @@ namespace
             try
             {
                 s.enabled = j["enabled"].as_bool();
+                s.collection = j["collection"].as_bool(true);
                 if (j.contains("resources")) s.resources = resource_settings::from_json(j["resources"]);
                 s.workspace = j["workspace"].as_string();
                 if (j.contains("relay")) s.relay = relay_settings::from_json(j["relay"]);
@@ -489,6 +501,7 @@ namespace
             j["relay"] = relay.to_json();
             j["policy"] = policy.to_json();
             j["accelerator"] = accelerator;
+            j["collection"] = collection;
             j["accounts"] = accounts;
             // The defaults the thresholds took (0.9.0): those of a former version are raised once at the next start.
             j["defaults_version"] = 2LL;
@@ -1157,7 +1170,8 @@ namespace
         // Under m_: when each account last saved its folders, and when a save last asked for an inventory (D20).
         std::map<std::string, double> folders_saved_at_;
         double folders_asked_at_ = -1e9;
-        double folders_ask_due_ = 0;            // an inventory asked by a save within five minutes of the last one
+        double folders_ask_due_ = 0;            // a pass asked by a save within ten seconds of the last one
+        static constexpr double folders_ask_seconds = 10;
         // What the folders of the account sid are now (folders_of()), which a change staged for it names. The caller
         // holds m_.
         std::string folders_base(const std::string& sid);
@@ -1365,16 +1379,44 @@ namespace
         void end_collector();
         std::thread corpus_thread_;
         std::atomic<bool> corpus_running_{false};
-        // The inventories asked (by the window, or by a student that joins), counted, and the count the thread of the
-        // roles took or dropped: a request made after the roles were read is never dropped on their account.
+        /*
+            The passes of the collection asked (a student that joins, a change of the policy or of the folders of an
+            account, a start of the collection by its administrator), counted, and the count the thread of the roles
+            took or dropped: a request made after the roles were read is never dropped on their account. A pass asked
+            while another runs ends that one, the next starting at once with the parameters of now (0.11.0).
+        */
         std::atomic<unsigned long long> corpus_asks_{0};
         unsigned long long corpus_served_ = 0;
-        // The presence of the user alone holds the computation back (the last decision of the protection).
-        std::atomic<bool> held_by_user_{false};
-        double corpus_tried_ = -1e9;           // the last start of an inventory, on the thread of the roles
+        double corpus_tried_ = -1e9;           // the last start or failure of a pass, on the thread of the roles
         std::atomic<bool> corpus_stop_{false};
-        // Whether the inventory under way was asked from the window, which the presence of the user lets run.
-        std::atomic<bool> corpus_asked_{false};
+        /*
+            The collection of the documents in the background (0.11.0): the reasons of the protection that pause it
+            now (collection_holds()) and the error of the last pass that could not run, under m_; how the last pass
+            ended (corpus_outcome_: 1 at its end, 2 cut short by a pause, a change or a stop, 3 failed), a pass cut
+            short being taken up as soon as it may and the failures in a row spacing the next ones from one to fifteen
+            minutes; the progress of the pass under way, the reasons of the documents its last whole pass set aside
+            (under m_), and the cap of the processors of its collector now.
+        */
+        std::vector<std::string> collection_holds_;
+        std::string corpus_error_;
+        json corpus_reasons_ = json::object();
+        std::atomic<int> corpus_outcome_{0};
+        std::atomic<int> corpus_failures_{0};
+        // No pass ran since the start of the service; the last pass was cut short: on the thread of the roles.
+        bool corpus_fresh_ = true;
+        bool corpus_cut_ = false;
+        // The dataset the counts belong to, on the thread of the roles; a pass due waits for a user at the console.
+        std::string collection_area_;
+        std::atomic<bool> corpus_no_user_{false};
+        std::atomic<long long> corpus_listed_{0}, corpus_examined_{0}, corpus_used_{-1}, corpus_added_{0},
+            corpus_excluded_{0}, corpus_started_{0}, corpus_ended_{0};
+        std::atomic<int> collection_cap_{25};
+        // Starts, stops or takes up the pass of the collection, on the thread of the roles (0.11.0).
+        void collection_tick(const std::shared_ptr<training_host>& h);
+        // Joins the thread of the pass that ended and takes how it ended, on the thread of the roles (0.11.0).
+        void join_collection();
+        // The collection as the status shows it (0.11.0).
+        json collection_status();
 
         /*
             The generation of the dialogues of a distillation (core/distillation.h), on a thread of its own: the
@@ -4751,6 +4793,13 @@ namespace
     {
         if (host() || !ws_)
             return;
+        {
+            // A workspace that failed a step of its opening keeps the roles off until the next start of the service,
+            // as the log of the service and the window tell (0.11.0).
+            std::lock_guard<std::mutex> lock(m_);
+            if (!workspace_problem_.empty())
+                return;
+        }
         master_data_stop_ = false;
         try
         {
@@ -4858,8 +4907,8 @@ namespace
         stop_master_data();
         end_collector();
         stop_ticks();
-        if (corpus_thread_.joinable())
-            corpus_thread_.join();
+        // A pass the stop cut short is taken up by the next host as soon as it may (0.11.0).
+        join_collection();
         corpus_stop_ = false;
         std::shared_ptr<training_host> h;
         {
@@ -4949,7 +4998,7 @@ namespace
         // Every two seconds: the roles follow the switch of the component (off, it reads nothing and contacts no
         // relay), the sessions that ended are purged or closed, the window gets their state, and the inventory of
         // the subscription starts when it is due. A failure that repeats from look to look is logged once (0.2.0).
-        std::string last_failure;
+        std::string last_failure, last_collection_failure;
         while (!stop)
         {
             if (uninstalling_)
@@ -4961,8 +5010,7 @@ namespace
                 corpus_stop_ = true;
                 end_master_data();
                 end_collector();
-                if (corpus_thread_.joinable())
-                    corpus_thread_.join();
+                join_collection();
                 corpus_stop_ = false;
                 roles_parked_ = true;
                 roles_pause();
@@ -5021,7 +5069,7 @@ namespace
                 std::lock_guard<std::mutex> lock(m_);
                 roles_problem_.clear();
             }
-            // An inventory a save of folders asked within five minutes of the last one, once they passed.
+            // A pass a save of folders asked within ten seconds of the last one, once they passed (0.11.0).
             {
                 std::lock_guard<std::mutex> lock(m_);
                 if (folders_ask_due_ > 0 && now() >= folders_ask_due_)
@@ -5055,38 +5103,27 @@ namespace
                 }
                 student_active_ = roles.contains("student");
                 /*
-                    The inventory: asked from the window, by a student that joins, a change of the folders or of the
-                    policy, at once while the computer computes or nothing but the presence of the user holds the
-                    computation back, the administrator being at the computer; never taken, or older than the period
-                    of the rules of the activity (30 minutes by default, 0.10.0), while the computer computes, that
-                    period or a quarter of an hour at most after the last attempt, so that a collector that cannot
-                    start (no console session) is not started again every two seconds; never during an
-                    uninstallation, nor while the subscription has no corpus open (one starting again), the request
-                    waiting for it. A request made before roles without a subscription were read is dropped.
+                    The collection of the documents of the subscription (0.11.0), in the background: a request made
+                    before roles without a subscription were read is dropped.
                 */
                 if (read && !student_active_)
                     corpus_served_ = asks;
-                const bool asked = corpus_asks_.load() != corpus_served_ && (computing_ || held_by_user_);
-                if (student_active_ && !corpus_running_ && (computing_ || asked) && !uninstalling_)
+                try
                 {
-                    const long long age = h->corpus_age();
-                    double period = 1800;
+                    collection_tick(h);
+                    last_collection_failure.clear();
+                }
+                catch (const std::exception& e)
+                {
+                    // A look of the collection that failed, memory short, is taken again at the next one, logged once.
+                    try
                     {
-                        std::lock_guard<std::mutex> lock(m_);
-                        period = settings_.resources.inventory_minutes * 60;
+                        if (e.what() != last_collection_failure)
+                            log_error(std::string("inventory: ") + e.what());
+                        last_collection_failure = e.what();
                     }
-                    if (age != -2 && (asked || ((age < 0 || age > period) &&
-                            now() - corpus_tried_ >= std::min(900.0, period))))
+                    catch (...)
                     {
-                        if (corpus_thread_.joinable())
-                            corpus_thread_.join();
-                        // A stop that an uninstallation left behind ends no later inventory.
-                        corpus_stop_ = false;
-                        corpus_served_ = corpus_asks_.load();
-                        corpus_tried_ = now();
-                        corpus_asked_ = asked;
-                        corpus_running_ = true;
-                        corpus_thread_ = std::thread([this, h] { corpus_inventory(h); });
                     }
                 }
             }
@@ -5437,6 +5474,172 @@ namespace
         return report;
     }
 
+    void training_service::join_collection()
+    {
+        if (!corpus_thread_.joinable())
+            return;
+        corpus_thread_.join();
+        /*
+            How the pass ended: a pass cut short is taken up as soon as it may, a failure spaces the next pass from its
+            time, a whole pass ends the failures; a pass whose corpus closed meanwhile tells nothing.
+        */
+        const int outcome = corpus_outcome_.exchange(0);
+        if (outcome == 0)
+            return;
+        corpus_cut_ = outcome == 2;
+        if (outcome == 1)
+            corpus_failures_ = 0;
+        if (outcome == 3)
+        {
+            ++corpus_failures_;
+            corpus_tried_ = now();
+        }
+    }
+
+    void training_service::collection_tick(const std::shared_ptr<training_host>& h)
+    {
+        /*
+            The collection of the documents of the subscription in the background (0.11.0): on unless its
+            administrator stopped it, it takes a pass at the start of the service, for a corpus never collected, one
+            older than the period of the rules of the activity, a pass asked, one cut short or one that failed, each
+            once the pauses of the collection (collection_holds()) cleared and, but for a pass asked, the spacing of
+            the failures passed (collection_starts()). A stop, a pause, a pass asked or the end of the subscription
+            ends the pass under way at its next document, what it decided staying.
+        */
+        bool on = true;
+        bool held = false;
+        double period = 1800;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            on = settings_.collection;
+            held = !collection_holds_.empty();
+            period = settings_.resources.inventory_minutes * 60;
+        }
+        const bool asked = corpus_asks_.load() != corpus_served_;
+        if (corpus_running_)
+        {
+            if (!corpus_stop_ && (!on || held || asked || !student_active_ || uninstalling_))
+            {
+                corpus_stop_ = true;
+                end_collector();
+            }
+            return;
+        }
+        join_collection();
+        /*
+            The counts of the collection are those of the dataset of the subscription: a subscription on another one,
+            whoever joined it (the window, the host on its own, a move by the master, a policy of other documents),
+            counts anew, its first pass asked at once.
+        */
+        const std::string area = h->corpus_area();
+        if (!area.empty() && area != collection_area_)
+        {
+            corpus_used_ = -1;
+            corpus_listed_ = 0;
+            corpus_examined_ = 0;
+            corpus_added_ = 0;
+            corpus_excluded_ = 0;
+            corpus_ended_ = 0;
+            corpus_failures_ = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                corpus_reasons_ = json::object();
+                corpus_error_.clear();
+            }
+            ++corpus_asks_;
+            // Recorded last: a look that failed before resets them again at the next one.
+            collection_area_ = area;
+        }
+        if (!on || held || !student_active_ || uninstalling_ ||
+                !collection_starts(corpus_asks_.load() != corpus_served_, corpus_fresh_, corpus_cut_,
+                    corpus_failures_.load(), h->corpus_age(), period, now() - corpus_tried_))
+        {
+            corpus_no_user_ = false;
+            return;
+        }
+        // No user at the console: the collection reads the documents of no account, and waits for one (0.11.0).
+        corpus_no_user_ = console_sid().empty();
+        if (corpus_no_user_)
+            return;
+        corpus_stop_ = false;
+        corpus_running_ = true;
+        const unsigned long long serving = corpus_asks_.load();
+        try
+        {
+            corpus_thread_ = std::thread([this, h] { corpus_inventory(h); });
+        }
+        catch (const std::exception& e)
+        {
+            // No thread now: the pass asked counts as served, and the failure spaces the next try, which stays due.
+            corpus_running_ = false;
+            corpus_served_ = serving;
+            ++corpus_failures_;
+            corpus_tried_ = now();
+            // Told when memory allows: what came of the pass is decided already.
+            try
+            {
+                const std::string why = std::string("the thread of a pass cannot start (") + e.what() + ")";
+                log_error("inventory: " + why);
+                std::lock_guard<std::mutex> lock(m_);
+                corpus_error_ = why;
+            }
+            catch (...)
+            {
+            }
+            return;
+        }
+        corpus_served_ = serving;
+        corpus_tried_ = now();
+        corpus_fresh_ = false;
+        corpus_cut_ = false;
+    }
+
+    json training_service::collection_status()
+    {
+        json c = json::object();
+        bool on = true;
+        std::vector<std::string> holds;
+        std::string error;
+        json reasons;
+        double period = 1800;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            on = settings_.collection;
+            holds = collection_holds_;
+            error = corpus_error_;
+            reasons = corpus_reasons_;
+            period = settings_.resources.inventory_minutes * 60;
+        }
+        // Stopped by its administrator, running, paused, idle without a subscription, failed, or waiting for its
+        // next pass (collection_state()).
+        c["on"] = on;
+        c["state"] = collection_state(on, corpus_running_.load(), !holds.empty(), student_active_.load(),
+            corpus_failures_.load());
+        // A pass due waits for a user at the console (0.11.0), one taken again after a failure as well.
+        const std::string state = c["state"].as_string();
+        if (corpus_no_user_ && (state == "waiting" || state == "failed"))
+            c["no_user"] = true;
+        json held = json::array();
+        for (const std::string& w : holds)
+            held.push_back(w);
+        c["holds"] = held;
+        c["listed"] = corpus_listed_.load();
+        c["examined"] = corpus_examined_.load();
+        c["used"] = corpus_used_.load();
+        c["added"] = corpus_added_.load();
+        c["excluded"] = corpus_excluded_.load();
+        c["started_at"] = corpus_started_.load();
+        const long long ended = corpus_ended_.load();
+        c["ended_at"] = ended;
+        // The seconds before the next pass, once a pass ended whole: the window has no clock of the service.
+        if (ended > 0)
+            c["next_in"] = std::max(0LL, ended + static_cast<long long>(period) - static_cast<long long>(now_unix()));
+        if (!error.empty())
+            c["error"] = error;
+        c["reasons"] = reasons;
+        return c;
+    }
+
     void training_service::corpus_inventory(std::shared_ptr<training_host> host)
     {
         // The collector of the console session reads the documents of its account: confined, without network,
@@ -5451,25 +5654,44 @@ namespace
             corpus_running_ = false;
             return;
         }
+        // The progress of this pass, which the status shows as it runs (0.11.0); the documents of the corpus stay
+        // those it held until the walk of this pass ends.
+        corpus_listed_ = 0;
+        corpus_examined_ = 0;
+        corpus_added_ = 0;
+        corpus_excluded_ = 0;
+        corpus_started_ = now_unix();
+        // A pass that could not run says why, the next one spaced; the error stays until a pass runs whole.
+        const auto failed = [this](const std::string& why) {
+            log_error("inventory: " + why);
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                corpus_error_ = why;
+            }
+            corpus_outcome_ = 3;
+            corpus_running_ = false;
+        };
         std::string profile, sid;
         win::job j;
         win::confined_process p;
         if (!start_collector(j, p, profile, sid, error))
         {
-            log_error("inventory: " + error);
-            corpus_running_ = false;
+            failed(error);
             return;
+        }
+        // The collector takes the cap of the collection, or that of the computation while it runs (0.11.0).
+        {
+            std::string cap_error;
+            j.set_cpu_cap(collection_cap_.load(), cap_error);
         }
         // The folders of the account of the console session (D20), whose documents the collector reads.
         document_folders folders;
         if (!console_folders(sid, folders))
         {
-            log_error("inventory: the folders of the account of the console session cannot be read; no document is "
-                "read");
             WaitForSingleObject(p.process, 0);
             j.terminate(1);
             p.close();
-            corpus_running_ = false;
+            failed("the folders of the account of the console session cannot be read; no document is read");
             return;
         }
         /*
@@ -5524,48 +5746,76 @@ namespace
                 fictive_settings_for(policy, computer_language()), &requests);
             const uint64_t max_bytes = static_cast<uint64_t>(policy.max_file_mb) << 20;
             corpus_builder::counts counts;
-            // A stop of the roles ends the walk or the reading at once: what the inventory decided stays, and no
-            // document leaves the corpus for not being listed.
+            /*
+                A stop of the collection, a pause, a change or a stop of the roles ends the walk or the reading at
+                once: what the inventory decided stays, a walk stopped removing no document for not being listed.
+            */
             const auto visitor = [&](const corpus_builder::visitor& visit) {
                 return [&](const file_facts& f, const std::string& why) {
                     if (corpus_stop_)
-                        throw inventory_stopped("the roles stop");
+                        throw inventory_stopped("the collection stops");
                     return visit(f, why);
                 };
             };
-            host->update_corpus(
+            // The progress of the pass, which the status shows as it runs (0.11.0).
+            const corpus_builder::progress told = [this](const corpus_builder::counts& c) {
+                corpus_listed_ = static_cast<long long>(c.listed);
+                corpus_examined_ = static_cast<long long>(c.examined);
+                corpus_used_ = static_cast<long long>(c.used);
+                corpus_added_ = static_cast<long long>(c.added);
+                corpus_excluded_ = static_cast<long long>(c.excluded);
+            };
+            // The walk of the folders of the account, then of its import folder.
+            const auto walk_folders = [&](const corpus_builder::visitor& visit) {
+                // The walk of the computer never enters the import folder, which has a walk of its own with the
+                // families the session allows there.
+                inventory_scope computer = scope;
+                if (!policy.import_folder.empty())
+                    computer.excluded.push_back(policy.import_folder);
+                size_t refused = collector.inventory(computer, policy, now_unix(), visitor(visit)).refused_roots;
+                // A stop between the two walks ends the inventory there: no document of the import folder
+                // leaves the corpus for not being listed.
+                if (corpus_stop_)
+                    throw inventory_stopped("the collection stops");
+                if (!policy.import_folder.empty())
+                {
+                    inventory_scope import = scope;
+                    import.roots = {policy.import_folder};
+                    // The import folder held as the roots are, by a folder it may hold under a short name.
+                    if (hold_unsure_roots(import, unsure) > 0)
+                        log_error("inventory: the import folder of the account reads nothing: a folder it "
+                            "excludes keeps a short name (8.3) that its collector could not write out");
+                    effective_policy p = policy;
+                    p.families = policy.import_families;
+                    refused += collector.inventory(import, p, now_unix(), visitor(visit)).refused_roots;
+                }
+                // A folder of the account that is missing, a link, reached through a link or on a drive that is
+                // not fixed reads nothing: said, its path aside.
+                if (refused > 0)
+                    log_error("inventory: " + std::to_string(refused) + " folder(s) of the account read nothing: "
+                        "missing, a link, reached through a link, or not on a fixed drive");
+            };
+            const bool taken = host->update_corpus(
                 [&](const corpus_builder::visitor& visit) {
-                    // The walk of the computer never enters the import folder, which has a walk of its own with
-                    // the families the session allows there.
-                    inventory_scope computer = scope;
-                    if (!policy.import_folder.empty())
-                        computer.excluded.push_back(policy.import_folder);
-                    size_t refused = collector.inventory(computer, policy, now_unix(), visitor(visit)).refused_roots;
-                    // A stop between the two walks ends the inventory there: no document of the import folder
-                    // leaves the corpus for not being listed.
-                    if (corpus_stop_)
-                        throw inventory_stopped("the roles stop");
-                    if (!policy.import_folder.empty())
+                    // A collector ended by the stop fails its walk: the inventory stops there, as at a reading.
+                    try
                     {
-                        inventory_scope import = scope;
-                        import.roots = {policy.import_folder};
-                        // The import folder held as the roots are, by a folder it may hold under a short name.
-                        if (hold_unsure_roots(import, unsure) > 0)
-                            log_error("inventory: the import folder of the account reads nothing: a folder it "
-                                "excludes keeps a short name (8.3) that its collector could not write out");
-                        effective_policy p = policy;
-                        p.families = policy.import_families;
-                        refused += collector.inventory(import, p, now_unix(), visitor(visit)).refused_roots;
+                        walk_folders(visit);
                     }
-                    // A folder of the account that is missing, a link, reached through a link or on a drive that is
-                    // not fixed reads nothing: said, its path aside.
-                    if (refused > 0)
-                        log_error("inventory: " + std::to_string(refused) + " folder(s) of the account read nothing: "
-                            "missing, a link, reached through a link, or not on a fixed drive");
+                    catch (const inventory_stopped&)
+                    {
+                        throw;
+                    }
+                    catch (const std::exception&)
+                    {
+                        if (corpus_stop_)
+                            throw inventory_stopped("the collection stops");
+                        throw;
+                    }
                 },
                 [&](const file_facts& f) {
                     if (corpus_stop_)
-                        throw inventory_stopped("the roles stop");
+                        throw inventory_stopped("the collection stops");
                     // A collector ended by the stop fails its reading: the document keeps its former decision.
                     try
                     {
@@ -5574,17 +5824,50 @@ namespace
                     catch (const std::exception&)
                     {
                         if (corpus_stop_)
-                            throw inventory_stopped("the roles stop");
+                            throw inventory_stopped("the collection stops");
                         throw;
                     }
                 },
-                pseudo.function(), pseudo.writer(), pseudo.readiness(), &counts, &folders, serial);
+                pseudo.function(), pseudo.writer(), pseudo.readiness(), &counts, &folders, serial, told);
             collector.quit();
-            log_info("inventory: " + std::to_string(counts.used) + " documents in the corpus");
+            if (taken)
+            {
+                // A whole pass: the files of the walk set aside now by reason, which the window shows, and no error.
+                json reasons = json::object();
+                for (const auto& kv : counts.aside)
+                    reasons[kv.first] = static_cast<long long>(kv.second);
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    corpus_reasons_ = reasons;
+                    corpus_error_.clear();
+                }
+                corpus_used_ = static_cast<long long>(counts.used);
+                corpus_ended_ = now_unix();
+                corpus_outcome_ = 1;
+                log_info("inventory: " + std::to_string(counts.used) + " documents in the corpus");
+            }
+        }
+        catch (const inventory_stopped& e)
+        {
+            // Cut short: the next pass takes it up as soon as it may, what this one decided staying.
+            corpus_outcome_ = 2;
+            log_info(std::string("inventory: stopped before its end (") + e.what() + "); the next pass takes it up");
         }
         catch (const std::exception& e)
         {
-            log_error(std::string("inventory: ") + e.what());
+            if (corpus_stop_)
+            {
+                corpus_outcome_ = 2;
+                log_info(std::string("inventory: stopped before its end (") + e.what() + "); the next pass takes it "
+                    "up");
+            }
+            else
+            {
+                log_error(std::string("inventory: ") + e.what());
+                std::lock_guard<std::mutex> lock(m_);
+                corpus_error_ = e.what();
+                corpus_outcome_ = 3;
+            }
         }
         WaitForSingleObject(p.process, 5000);
         j.terminate(1);
@@ -6711,12 +6994,6 @@ namespace
             h->leave(force);
             reply["ok"] = true;
         }
-        else if (type == "inventory")
-        {
-            o.done();
-            ++corpus_asks_;
-            reply["ok"] = true;
-        }
         return reply;
     }
 
@@ -7004,29 +7281,31 @@ namespace
                     manage_worker(d);
                     computing_ = d.compute;
                 }
-                // Whether the presence of the user alone holds the computation back, which an inventory the window asks
-                // for passes over.
-                bool by_user = !d.compute;
-                for (const auto& w : d.reasons)
-                    by_user = by_user && (w == "user_active" || w == "gpu_active" || w == "busy_display" ||
-                        w == "agent_missing");
-                held_by_user_ = by_user;
                 /*
-                    An inventory under way follows the rules of protection (0.2.0): a pause ends it, what it decided
-                    staying for the next one, except the presence of the user alone for an inventory the window asked
-                    for; while the computer computes, its collector takes the cap of the processors of the worker.
+                    The collection of the documents runs in the background (0.11.0): the component turned off, the
+                    heat, the reserve of the disk and the battery saver alone pause it (collection_holds()), a pass
+                    under way ending at once, what it decided staying for the next one, which starts once they
+                    clear. Its collector takes the cap of the processors of the worker while the computer computes,
+                    and the cap of the collection otherwise.
                 */
-                if (corpus_running_ && !corpus_stop_ && !d.compute && !(corpus_asked_ && by_user))
+                const std::vector<std::string> holds = collection_holds(d);
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    collection_holds_ = holds;
+                }
+                if (corpus_running_ && !corpus_stop_ && !holds.empty())
                 {
                     corpus_stop_ = true;
                     end_collector();
-                    log_info("inventory: stopped by the protection of the computer; it is taken again later");
+                    log_info("inventory: paused by the protection of the computer; it is taken up once the pause "
+                        "ends");
                 }
+                collection_cap_ = d.compute ? std::max(1, d.cpu_cap_percent) : applied.collection_cpu_percent;
                 {
                     std::lock_guard<std::mutex> lock(collector_m_);
                     std::string cap_error;
-                    if (collector_job_ && d.compute)
-                        collector_job_->set_cpu_cap(std::max(1, d.cpu_cap_percent), cap_error);
+                    if (collector_job_)
+                        collector_job_->set_cpu_cap(collection_cap_.load(), cap_error);
                 }
                 std::string reasons;
                 for (const auto& w : d.reasons) reasons += (reasons.empty() ? "" : ",") + w;
@@ -7138,7 +7417,8 @@ namespace
                     static_cast<unsigned long long>(budget.budget);
                 s["reserve"] = static_cast<unsigned long long>(budget.reserve);
                 s["resources"] = applied.to_json();
-                s["inventory_running"] = corpus_running_.load();
+                // The collection of the documents in the background (0.11.0), which moves by itself.
+                s["collection"] = collection_status();
                 // The subscription of this computer writes the dialogues of its master with Albireo: no generation of
                 // the master starts meanwhile (0.9.0, the buttons of the window).
                 s["student_teacher"] = student_teacher_.load();
@@ -7405,8 +7685,9 @@ namespace
     bool keeps_on_computer(const std::string& type)
     {
         static const std::set<std::string> kept = {"enable", "selftest", "resources", "policy", "inventory",
-            "student_leave", "student_datasets_purge", "student_computer", "distillation_start", "distillation_stop",
-            "distillation_clear", "master_pause", "master_resume", "master_key", "update_download", "journal_purge"};
+            "collection", "student_leave", "student_datasets_purge", "student_computer", "distillation_start",
+            "distillation_stop", "distillation_clear", "master_pause", "master_resume", "master_key", "update_download",
+            "journal_purge"};
         return kept.count(type) > 0;
     }
 
@@ -7797,21 +8078,23 @@ namespace
             (f.import_folder.empty() ? "no" : "an") + " import folder" +
             (rights.elevated ? ", which an administrator confirmed" : ""));
         /*
-            The inventory of the console session follows at once when its account changed its folders, the user
-            being at the computer, once in five minutes at most: a change within five minutes of the last one asks
-            for it once those five minutes passed (roles_loop()).
+            A pass of the collection follows at once when the account of the console session changed its folders,
+            the pass under way ending, once in ten seconds at most (0.11.0): the changes within ten seconds of the
+            last pass asked ask for one more once those seconds passed (roles_loop()), so that a row saved in steps
+            starts one pass at once, then one more each ten seconds while the saves go on, the last one on its final
+            folders.
         */
         if (sid == console_sid())
         {
             std::lock_guard<std::mutex> lock(m_);
-            if (t - folders_asked_at_ >= 300)
+            if (t - folders_asked_at_ >= folders_ask_seconds)
             {
                 folders_asked_at_ = t;
                 folders_ask_due_ = 0;
                 ++corpus_asks_;
             }
             else
-                folders_ask_due_ = folders_asked_at_ + 300;
+                folders_ask_due_ = folders_asked_at_ + folders_ask_seconds;
         }
         return reply;
     }
@@ -8213,15 +8496,17 @@ namespace
                 if (q["type"].as_string() == "relay")
                     q["base"] = sha256_hex(relay_url);
                 /*
-                    A data folder of a master is read as the account of the console session, which alone chooses it
-                    (D21): the collector checks it again when it reads it (master_data()).
+                    A data folder of a master, and the folder of the tokenizer of a session (0.11.0), are read as the
+                    account of the console session, which alone chooses them (D21): the collector checks it again when
+                    it reads them (master_data()).
                 */
                 const json& given = q;
                 const std::string& folder = given["type"].as_string() == "distillation_start" ?
                     given["data_folder"].as_string() : given["master"]["data_folder"].as_string();
-                if (!folder.empty() && (console.empty() || console != rights.sid))
-                    throw std::runtime_error("the data folder of a master is read as the account of the console "
-                        "session, which alone may choose it: no change is staged");
+                const std::string& tokenizer_folder = given["master"]["tokenizer_folder"].as_string();
+                if ((!folder.empty() || !tokenizer_folder.empty()) && (console.empty() || console != rights.sid))
+                    throw std::runtime_error("a folder of a master is read as the account of the console session, "
+                        "which alone may choose it: no change is staged");
                 // The requests that name a path name their change, whose account they act for (staged_actor()).
                 const std::string kind = given["type"].as_string();
                 if (kind == "master_export" || kind == "master_create" || kind == "master_version" ||
@@ -8331,6 +8616,15 @@ namespace
             reply["account"] = c.account;
             // The account that staged it, which answer() reads the folders of and keeps to itself.
             reply["sid"] = c.sid;
+            /*
+                The process of the window that staged it, the installed program (client_runs_installed_program()),
+                named by its identifier alone, and only while the process of that identifier and time of creation
+                runs (process_runs()): the elevated program lets it take the foreground back only once it finds a
+                window of the class of the component that process shows, so that a process that took its identifier
+                since then gets nothing unless it shows such a window too (0.11.0).
+            */
+            if (process_runs(c.window_pid, c.window_created))
+                reply["window"] = static_cast<long long>(c.window_pid);
             return reply;
         }
         if (type == "staged_begin")
@@ -8602,6 +8896,34 @@ namespace
             settings_changed_ = true;
             reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
         }
+        else if (type == "collection" || type == "inventory")
+        {
+            /*
+                The collection of the documents in the background (0.11.0): started, it takes a pass at once and
+                stays on until its administrator stops it; stopped, the pass under way ends at its next document,
+                what it decided staying. The request inventory of a window of 0.10.0 starts it.
+            */
+            const bool legacy = type == "inventory";
+            strict_object o(request, "request", legacy ? 1 : 2);
+            o.choice("type", {"collection", "inventory"});
+            const bool run = legacy || o.boolean("run");
+            o.done();
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                settings_.collection = run;
+                reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+            }
+            if (run)
+                ++corpus_asks_;
+            else if (corpus_running_ && !corpus_stop_)
+            {
+                corpus_stop_ = true;
+                end_collector();
+            }
+            log_info(std::string("inventory: the collection of the documents is ") + (run ? "started" : "stopped") +
+                " by an administrator of the computer");
+            wake_roles();
+        }
         else if (type == "accelerator")
         {
             // The engine of the worker (D16): a worker computing with another engine leaves its place at once, and the
@@ -8753,19 +9075,24 @@ namespace
             strict_object o(request, "request", 1);
             o.choice("type", {"former_folders_clear"});
             o.done();
-            std::lock_guard<std::mutex> lock(m_);
-            settings_.former = json();
-            settings_changed_ = true;
-            reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                settings_.former = json();
+                settings_changed_ = true;
+                reply["ok"] = settings_.save(join_path(folder_, "settings.json"));
+            }
             log_info("folders: an administrator forgot the folders of the former policy");
+            // The collection reads the folders of now at once, the pass under way ending (0.11.0).
+            ++corpus_asks_;
+            wake_roles();
         }
-        else if (type.compare(0, 7, "master_") == 0 || type.compare(0, 8, "student_") == 0 || type == "inventory")
+        else if (type.compare(0, 7, "master_") == 0 || type.compare(0, 8, "student_") == 0)
         {
             static const std::set<std::string> known = {"master_create", "master_accept", "master_decline",
                 "master_exclude", "master_readmit", "master_pause", "master_resume", "master_dissolve",
                 "master_export", "master_purge", "master_version", "master_assign", "master_destroy", "master_key",
                 "master_teacher", "master_become", "master_relinquish", "master_pin", "student_join", "student_leave",
-                "student_computer", "student_datasets_purge", "inventory"};
+                "student_computer", "student_datasets_purge"};
             if (!known.count(type))
                 throw schema_error("unknown request " + type);
             reply = role_request(type, request, rights, pipe);

@@ -1731,12 +1731,15 @@ namespace
         relay& inner_;
     };
 
-    // A worker that counts the trainings it runs.
+    /*
+        A worker that counts the trainings it runs, and those that no start of a computation preceded since the last
+        one (0.11.0): the data that came since the last round reach a trainable before the training of the next.
+    */
     class counting_student : public trainable
     {
     public:
         explicit counting_student(trainable& inner) : inner_(inner) {}
-        long long trainings = 0;
+        long long trainings = 0, begins = 0, unbegun = 0;
         dlib::parameter_layout layout() override { return inner_.layout(); }
         void get_parameters(std::vector<float>& out) override { inner_.get_parameters(out); }
         void set_parameters(const std::vector<float>& in) override { inner_.set_parameters(in); }
@@ -1744,7 +1747,16 @@ namespace
         double train_steps(long long count, long long every, std::vector<float>* squares) override
         {
             ++trainings;
+            if (!begun_)
+                ++unbegun;
+            begun_ = false;
             return inner_.train_steps(count, every, squares);
+        }
+        void begin_computation() override
+        {
+            ++begins;
+            begun_ = true;
+            inner_.begin_computation();
         }
         double evaluation_loss() override { return inner_.evaluation_loss(); }
         double tokens_per_step() override { return inner_.tokens_per_step(); }
@@ -1752,6 +1764,7 @@ namespace
 
     private:
         trainable& inner_;
+        bool begun_ = false;
     };
 
     /*
@@ -1905,12 +1918,16 @@ namespace
         bool same = true;
         for (auto& st : students)
             same = same && st->state() == master.state();
-        long long after = 0;
+        long long after = 0, unbegun = 0;
         for (auto& w : workers)
+        {
             after += w->trainings;
+            unbegun += w->unbegun;
+        }
         check(master.finished() && same && after > during && workers[3]->trainings > 0 && !threw,
             "the next day the students train the round again, the fourth receives its state, and all end on the "
             "state of their master");
+        check(unbegun == 0, "each training of a round starts a computation first, which takes the data that came");
     }
 
     /*

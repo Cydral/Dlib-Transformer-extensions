@@ -19,9 +19,11 @@ namespace training
 {
     worker_trainable::worker_trainable(worker_client& client, const std::atomic<unsigned long>& generation,
         std::function<void(worker_client&)> feed, const std::string& architecture_id, const training_options& options,
-        std::function<unsigned long()> revision, std::shared_ptr<const adapter_settings> adapters)
+        std::function<unsigned long()> revision, std::shared_ptr<const adapter_settings> adapters,
+        std::function<unsigned long()> additions)
         : client_(client), generation_(generation), feed_(std::move(feed)), architecture_(architecture_id),
-          options_(options), revision_(std::move(revision)), adapters_(std::move(adapters))
+          options_(options), revision_(std::move(revision)), adapters_(std::move(adapters)),
+          additions_(std::move(additions))
     {
     }
 
@@ -32,8 +34,10 @@ namespace training
         // worker that fails meanwhile fails the call, which comes back.
         const unsigned long generation = generation_.load();
         const unsigned long revision = revision_ ? revision_() : 0;
-        if (remote_ && loaded_ == generation && fed_ == revision)
+        if (remote_ && loaded_ == generation && fed_ == revision && !renew_)
             return;
+        // The count of the texts added, read before the feed: a text added meanwhile comes at a later feed.
+        const unsigned long additions = additions_ ? additions_() : 0;
         remote_.reset();
         primed_ = false;
         feed_(client_);
@@ -48,6 +52,15 @@ namespace training
         remote_ = std::move(fresh);
         loaded_ = generation;
         fed_ = revision;
+        fed_additions_ = additions;
+        renew_ = false;
+    }
+
+    void worker_trainable::begin_computation()
+    {
+        // The worker receives the texts added since its last feed at the next call, before the round computes.
+        if (additions_ && additions_() != fed_additions_)
+            renew_ = true;
     }
 
     void worker_trainable::select_blocks(const std::vector<bool>& trained)
@@ -115,7 +128,7 @@ namespace training
         std::function<void(worker_client&)> feed, const student_session& session, std::function<long long()> clock)
         : relay_(r), client_(client), session_(session), clock_(std::move(clock)),
           model_(client, generation, std::move(feed), session.architecture, session.training, session.corpus_revision,
-              session.adapters)
+              session.adapters, session.corpus_additions)
     {
     }
 
@@ -726,6 +739,7 @@ namespace training
         status_.end_reason = engine_->end_reason();
         status_.rounds = static_cast<long long>(history.size());
         status_.members = engine_->members();
+        status_.min_students = engine_->min_students();
         status_.pool = engine_->pool();
         status_.departures = engine_->departures();
         status_.contribution_bars = engine_->contribution_bars();

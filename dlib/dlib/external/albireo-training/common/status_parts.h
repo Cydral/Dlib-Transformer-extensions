@@ -11,12 +11,12 @@
 
 /*
     The status of the service by revision (0.10.0). The members that move by themselves (the decision of the
-    protection, the readings, the counts of a generation, the storage of the roles, the seconds before an engine set
-    aside is tried again, and what each caller sees of its own: its period of administration and the folders of its
-    account) go with every reading; the settled members, the roles and the models of Albireo among them, go when the
-    revision of the status moves. A reader names the revision it holds ("known"): the service answers the live
-    members alone while it holds ("unchanged"), the whole status with its revision otherwise. One list for the
-    service, the window and the icon, portable so that the tests check it.
+    protection, the readings, the collection of the documents (0.11.0), the counts of a generation, the storage of
+    the roles, the seconds before an engine set aside is tried again, and what each caller sees of its own: its
+    period of administration and the folders of its account) go with every reading; the settled members, the roles
+    and the models of Albireo among them, go when the revision of the status moves. A reader names the revision it
+    holds ("known"): the service answers the live members alone while it holds ("unchanged"), the whole status with
+    its revision otherwise. One list for the service, the window and the icon, portable so that the tests check it.
 */
 
 namespace albireo
@@ -27,7 +27,7 @@ namespace training
     inline const std::vector<std::string>& live_status_members()
     {
         static const std::vector<std::string> names = {"version", "compute", "keep_worker", "cpu_cap", "gpu_cap",
-            "intensity", "reduced", "reasons", "unavailable", "resume_in", "readings", "inventory_running",
+            "intensity", "reduced", "reasons", "unavailable", "resume_in", "readings", "collection",
             "student_teacher", "distillation", "storage", "engine_retry", "administration", "account"};
         return names;
     }

@@ -458,8 +458,8 @@ namespace training
                             return;
                         continue;
                     }
-                    // The texts, read now: an inventory that holds the corpus meanwhile gives the teacher back for a
-                    // minute.
+                    // The texts, read now, those an inventory under way kept so far included (0.11.0): a corpus
+                    // that gives none yet gives the teacher back for a minute.
                     if (on_documents && !passages_(&documents, &sources))
                     {
                         if (held_)
