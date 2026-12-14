@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
 # Keeps the two copies of the examples from drifting apart.

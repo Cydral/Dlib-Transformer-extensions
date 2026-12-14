@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 """
 Checks check_secrets.py on secrets planted in a scratch folder, drawn at random at each run so that

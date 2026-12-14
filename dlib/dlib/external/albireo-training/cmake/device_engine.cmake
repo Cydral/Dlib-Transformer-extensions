@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
 # The engine of a device (D17), which CMakeLists.txt includes in a tree of its own: albireo-training-engine-cuda, whose

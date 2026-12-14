@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 // The resources of @TRAINING_PROGRAM@.exe (generated from windows/program.rc.in for the service, the worker and
 // the collector): its manifest, whose code page UTF-8 makes the paths these programs open by narrow names (the

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 /*
     Checks the checkpoints of the engines, as a service that stops at any moment restores them:

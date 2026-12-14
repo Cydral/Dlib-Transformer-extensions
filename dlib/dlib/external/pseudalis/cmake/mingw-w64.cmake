@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
 # Cross compilation for 64-bit Windows with MinGW-w64 (POSIX thread model), from Linux:

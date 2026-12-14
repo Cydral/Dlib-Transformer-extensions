@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 """
 Generates dlib/tokenizer/hf_unicode.h, the Unicode character classes used by the
@@ -34,7 +34,7 @@ def main():
             entries.append((cp << 4) | c)
             prev = c
     out = sys.stdout
-    out.write("""// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+    out.write("""// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 #ifndef DLIB_HF_UNICODE_H_
 #define DLIB_HF_UNICODE_H_

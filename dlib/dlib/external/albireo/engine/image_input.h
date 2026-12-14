@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 #ifndef ALBIREO_ENGINE_IMAGE_INPUT_H_
 #define ALBIREO_ENGINE_IMAGE_INPUT_H_

@@ -1,5 +1,5 @@
 <?php
-// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 //
 // A model of private/training-relay.php, written once by the operator outside the root of the website

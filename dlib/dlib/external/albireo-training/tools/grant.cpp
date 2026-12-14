@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 /*
     albireo-training-grant: the grants of the operator of the relay, which let the master of an

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
 # Serves the relay on http://127.0.0.1:8099/api/training/v1/ (PORT changes the port) from a private

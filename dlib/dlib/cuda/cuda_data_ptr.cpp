@@ -1,4 +1,5 @@
-// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// Copyright (C) 2017  Davis E. King (davis@dlib.net)
+// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 #ifndef DLIB_DNN_CuDA_DATA_PTR_CPP_
 #define DLIB_DNN_CuDA_DATA_PTR_CPP_

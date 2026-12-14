@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
 # The SDK of WebView2 (the NuGet package Microsoft.Web.WebView2, under the BSD license of its LICENSE.txt), which the

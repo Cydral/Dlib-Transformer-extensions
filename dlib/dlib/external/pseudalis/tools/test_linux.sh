@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+# Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 # License: Boost Software License   See LICENSE.txt for the full license.
 #
 # Builds and tests Pseudalis on Linux, where the service carries its engine and its drive works

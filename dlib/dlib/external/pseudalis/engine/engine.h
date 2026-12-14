@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cydral Technology (cydraltechnology@gmail.com)
+// Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 #ifndef PSEUDALIS_ENGINE_ENGINE_H_
 #define PSEUDALIS_ENGINE_ENGINE_H_
