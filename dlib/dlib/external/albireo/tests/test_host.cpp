@@ -63,6 +63,12 @@
     found in the profiles of an account by the names of its origins and by what the application
     writes there, profile by profile, and deleted through no link: a link inside goes alone, and a
     link on the way from the folder of the account refuses the deletion.
+
+    A binary stream where text is read (1.1.9): a document whose strings, member names included,
+    hold bytes outside UTF-8 or a NUL character names the place of the first one, which the routes
+    refuse, the control characters of a text staying text; the log writes each message as one line,
+    its line ends, control characters, bytes outside UTF-8, C1 controls, separators and marks of
+    direction escaped.
 */
 
 #include <algorithm>
@@ -396,6 +402,41 @@ int main(int argc, char** argv)
     const std::string data = albireo::join_path(work, "data");
     albireo::set_data_dir(data);
     check(albireo::data_dir() == data, "the test works in a data folder of its own");
+
+    // A binary stream where text is read: the place of the first string that is no text, and the log (1.1.9).
+    {
+        const auto place = [](const std::string& text) {
+            json doc;
+            return json::parse(text, doc) ? doc.first_binary_string() : std::string("(not parsed)");
+        };
+        check(place("{\"a\": [1, {\"b\": \"ok\", \"c\": \"x\\u0000y\"}], \"d\": \"z\"}") == "a[1].c" &&
+            place("{\"m\": \"\xff\xfe\"}") == "m" && place("{\"m\": \"\xc0\x80\"}") == "m" &&
+            place("{\"m\": [\"\xed\xa0\x80\"]}") == "m[0]" && place("{\"x\\u0000\": 1}") == "(a member name)" &&
+            place("{\"t\": \"tab\\tline\\nesc\\u001b[31m \xc3\xa9 \xf0\x9f\x98\x80\"}").empty() &&
+            place("\"\\u0000\"") == "(the document)" && place("{\"m\": \"\xf4\x90\x80\x80\"}") == "m" &&
+            place("{\"m\": \"a\xe2\x82\"}") == "m" && place("{\"\": \"\\u0000\"}") == "\"\"" &&
+            place("{\"a\": 1, \"\": {\"b\": \"\\u0000\"}}") == "\"\".b",
+            "the first string that is no text is named by its place, and control characters stay text");
+        // The escapes of surrogates: a pair, a lone one as U+FFFD, and the escape after a lone one read on its own.
+        json pair;
+        check(place("{\"s\": \"\\ud83d\\ude00 \\ud800 \\udc00\"}").empty() &&
+            place("{\"s\": \"\\ud800\\u0000\"}") == "s" &&
+            json::parse("\"\\ud800\\u0041\\ud83d\\ude00\"", pair) &&
+            pair.as_string() == "\xef\xbf\xbd" "A\xf0\x9f\x98\x80",
+            "a pair of surrogates reads as its character, a lone one as U+FFFD, the escape after it on its own");
+        const std::string far =
+            place("{\"" + std::string(150, 'n') + "\": {\"" + std::string(150, 'm') + "\": \"\xff\"}}");
+        check(far.size() <= 200 && far.compare(0, 150, std::string(150, 'n')) == 0 &&
+            far.compare(far.size() - 3, 3, "...") == 0, "and a long place keeps its first 200 bytes: " + far);
+        const std::string logged = albireo::log_text(std::string("a\nb\rc\x1b[31md\0e\xff\tf ", 17) +
+            "\xe2\x80\xae \xc2\x85 \xe2\x80\xa8 \xc3\xa9");
+        check(logged == "a\\nb\\rc\\x1b[31md\\x00e\\xff\tf \\u202e \\u0085 \\u2028 \xc3\xa9",
+            "the log writes a message as one line, its controls, bytes outside UTF-8 and marks escaped: " + logged);
+        albireo::log_file::instance().write(albireo::log_level::error, "two\nlines\x1b]0;title\x07");
+        const std::deque<std::string> lines = albireo::log_file::instance().recent();
+        check(!lines.empty() && lines.back().find("two\\nlines\\x1b]0;title\\x07") != std::string::npos &&
+            lines.back().find('\n') == std::string::npos, "and keeps the line so");
+    }
     const std::string inbox = albireo::join_path(albireo::data_dir(), "import");
     albireo::make_dirs(inbox);
 
@@ -2164,6 +2205,7 @@ int main(int argc, char** argv)
             albireo::make_dirs(profiles);
             const std::string profiles_file = albireo::join_path(profiles, "settings.json");
             const std::string claude_key = "sk-ant-profile-1111", openai_key = "sk-oai-profile-2222";
+            // check_secrets: test value
             const std::string password = "basic-profile-3333";
             auto change = [](const albireo::relay_settings& from, const std::string& changes,
                 albireo::relay_settings& to) { return from.merge(json::parse_or_null(changes), to); };
@@ -3773,6 +3815,7 @@ int main(int argc, char** argv)
                 "high, high by default, and Mistral Medium 3.5 has its reasoning turned on or off (" + large.dump()
                 + " | " + medium.dump() + ")");
             albireo::relay_settings wrong = resource;
+            // check_secrets: test value
             wrong.secret = "wrong-foundry-key";
             const json refusal = relay.test(wrong);
             albireo::relay_settings elsewhere = resource;

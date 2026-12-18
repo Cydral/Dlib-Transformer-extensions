@@ -835,10 +835,10 @@ function setRowValue(ui, value) {
     if (!items.length) ui.list.appendChild(element('span', 'none', t('ui_no_license')));
     for (const item of items) {
       const chip = element('span', 'folder-chip tag');
-      chip.appendChild(element('span', '', item));
+      chip.appendChild(element('span', '', shown(item)));
       const remove = element('button');
       remove.title = t('ui_remove');
-      remove.setAttribute('aria-label', t('ui_remove') + ' ' + item);
+      remove.setAttribute('aria-label', t('ui_remove') + ' ' + shown(item));
       remove.appendChild(iconElement('close'));
       remove.addEventListener('click', () => {
         setRowValue(ui, items.filter((x) => x !== item).join('; '));
@@ -863,7 +863,7 @@ function setRowValue(ui, value) {
     const g = spec.guide || {};
     for (const item of items) {
       const chip = element('span', 'teacher-chip');
-      chip.appendChild(element('span', 'name', item.model));
+      chip.appendChild(element('span', 'name', shown(item.model)));
       const weight = element('input', 'weight');
       weight.type = 'number';
       weight.min = String(g.min || 1);
@@ -871,7 +871,7 @@ function setRowValue(ui, value) {
       weight.step = '1';
       weight.value = item.weight;
       weight.title = t('ui_weight');
-      weight.setAttribute('aria-label', t('ui_weight') + ' ' + item.model);
+      weight.setAttribute('aria-label', t('ui_weight') + ' ' + shown(item.model));
       weight.addEventListener('input', () => {
         item.weight = weight.value;
         write();
@@ -882,7 +882,7 @@ function setRowValue(ui, value) {
       chip.appendChild(stepper(weight, { min: g.min || 1, max: g.max || 100, step: 1 }));
       const remove = element('button');
       remove.title = t('ui_remove');
-      remove.setAttribute('aria-label', t('ui_remove') + ' ' + item.model);
+      remove.setAttribute('aria-label', t('ui_remove') + ' ' + shown(item.model));
       remove.appendChild(iconElement('close'));
       remove.addEventListener('click', () => {
         setRowValue(ui, items.filter((x) => x !== item).map((x) => x.model + ':' + x.weight).join('; '));
@@ -898,12 +898,12 @@ function setRowValue(ui, value) {
     if (!folders.length) ui.list.appendChild(element('span', 'none', t('ui_no_folder')));
     for (const folder of folders) {
       const chip = element('span', 'folder-chip');
-      const name = element('span', '', folder);
-      name.title = folder;
+      const name = element('span', '', shown(folder));
+      name.title = shown(folder);
       chip.appendChild(name);
       const remove = element('button');
       remove.title = t('ui_remove');
-      remove.setAttribute('aria-label', t('ui_remove') + ' ' + folder);
+      remove.setAttribute('aria-label', t('ui_remove') + ' ' + shown(folder));
       remove.appendChild(iconElement('close'));
       remove.addEventListener('click', () => {
         setRowValue(ui, folders.filter((f) => f !== folder).join('; '));
@@ -1224,9 +1224,10 @@ function ask(name) {
   // The rows it reads keep to their guides before any question is asked.
   if (!guidesHold(name)) return;
   const go = () => {
-    if (name === 'export') {
+    // An export and the file of the installation of the students go to a folder the account chooses.
+    if (name === 'export' || name === 'student_setup') {
       const id = nextId++;
-      pending.set(id, { exportFolder: true });
+      pending.set(id, { exportFolder: name });
       send({ type: 'pick', id, kind: 'folder', row: '', initial: '' });
       return;
     }
@@ -1426,7 +1427,7 @@ function picked(message) {
   pending.delete(message.id);
   if (!entry || !message.path) return;
   if (entry.exportFolder) {
-    run('export', { folder: message.path });
+    run(entry.exportFolder, { folder: message.path });
     return;
   }
   const ui = rowUi[entry.pick];
@@ -2476,6 +2477,30 @@ function dispatch(message) {
 // The drawing of the rail under its title and its sections, made once (0.11.0).
 $('backdrop').innerHTML = backdrop();
 
+/*
+  The texts of a message of the program, which may come from other computers (the names of sessions, of classes and
+  of computers, the refusals of a relay), with the controls of C1, the separators of lines and of paragraphs and the
+  marks that turn the direction of a text shown as \uHHHH, as the log writes them (0.19.0): such a mark would turn
+  what a name shows. The values of the fields and of the choices and the folder picked, under the members values
+  and path, stay as they came, since the page sends them back: their chips show them escaped, and their fields keep
+  the direction of their text. The other members the page sends back are identifiers of hexadecimal digits or of
+  words, which the escape leaves as they are.
+*/
+const turning = /[\u0080-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+const sentBack = new Set(['values', 'path']);
+function shown(value) {
+  if (typeof value === 'string') {
+    return value.replace(turning, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  }
+  if (Array.isArray(value)) return value.map(shown);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) out[k] = sentBack.has(k) ? value[k] : shown(value[k]);
+    return out;
+  }
+  return value;
+}
+
 if (bridge) {
   bridge.addEventListener('message', (e) => {
     let message = null;
@@ -2484,7 +2509,7 @@ if (bridge) {
     } catch (error) {
       return;
     }
-    if (message && typeof message === 'object') dispatch(message);
+    if (message && typeof message === 'object') dispatch(shown(message));
   });
 }
 document.addEventListener('contextmenu', (e) => {

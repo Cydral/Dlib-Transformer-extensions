@@ -65,7 +65,18 @@ export function extension(name) {
   return i < 0 ? '' : base.slice(i + 1);
 }
 
+// The encoding of UTF-16 that the byte order mark of bytes names, '' without one (UTF-32 names none here).
+function utf16Encoding(bytes) {
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0 && bytes[3] === 0) return '';
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+  return '';
+}
+
 function decodeText(bytes) {
+  // A byte order mark of UTF-16, which Notepad and Windows PowerShell write, names its encoding.
+  const utf16 = utf16Encoding(bytes);
+  if (utf16) return new TextDecoder(utf16).decode(bytes);
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch (e) {
@@ -896,7 +907,8 @@ export async function extractText(file) {
     return { text: r.text.slice(0, maxTextChars), format: 'PDF', pages: r.pages, unreadablePages: r.unreadablePages };
   } else if (ext === 'rtf') text = rtfText(decodeText(bytes));
   else if (ext === 'html' || ext === 'htm' || ext === 'xhtml') text = htmlText(decodeText(bytes));
-  else if (textExtensions.has(ext) || (file.type || '').startsWith('text/') || !looksBinary(bytes)) {
+  else if (textExtensions.has(ext) || (file.type || '').startsWith('text/') || utf16Encoding(bytes) ||
+    !looksBinary(bytes)) {
     text = decodeText(bytes);
     // A CSV keeps its rows; the separators other than the comma are read as they are.
     if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);

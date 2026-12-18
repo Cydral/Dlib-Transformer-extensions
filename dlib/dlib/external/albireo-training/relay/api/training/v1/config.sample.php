@@ -70,6 +70,10 @@ return [
     'owner_rate_per_minute' => 1200,
     // A shared base of the Startup offer of OVHcloud holds 1 GB; the owner of a session keeps a margin.
     'max_database_bytes' => 800 << 20,
+    // The messages the members a master has not answered keep together in the rows of its session, and those an
+    // installation keeps there over the sessions it is a member of (0.12.0).
+    'max_session_unheard_db_bytes' => 16 << 20,
+    'max_installation_db_bytes' => 16 << 20,
     // The storage folder shares the disk of the website.
     'min_free_disk' => 2 << 30,
     // The bytes of chunks an installation writes and reads in a day of UTC, the owner of an open session

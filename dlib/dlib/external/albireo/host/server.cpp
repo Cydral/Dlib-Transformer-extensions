@@ -240,6 +240,13 @@ namespace albireo
                 body = json::object();
                 return true;
             }
+            // A raw NUL character, which no JSON text holds, makes the body a binary stream (1.1.9).
+            if (req.body.find('\0') != std::string::npos)
+            {
+                send_error(res, 400, "invalid_request_error", "the body holds bytes that are not text: a NUL "
+                    "character", "binary_content", "(the document)");
+                return false;
+            }
             // The parser stops after max_body_values values: no document holds more.
             if (!reserve_values(std::min(value_bound(req.body), max_body_values + 1)))
             {
@@ -251,6 +258,19 @@ namespace albireo
             if (!json::parse(req.body, body, &error, 64, max_body_values) || !body.is_object())
             {
                 send_error(res, 400, "invalid_request_error", "the body is not a JSON object: " + error);
+                return false;
+            }
+            /*
+                A string that is no text, bytes outside UTF-8 or a NUL character, is a binary
+                stream where the routes read text: refused before it reaches the engine, a file
+                or a log (1.1.9).
+            */
+            const std::string place = body.first_binary_string();
+            if (!place.empty())
+            {
+                body = json();
+                send_error(res, 400, "invalid_request_error", "the body holds bytes that are not text at " + place
+                    + ": its strings are UTF-8 without NUL characters", "binary_content", place);
                 return false;
             }
             return true;
@@ -1215,6 +1235,98 @@ namespace albireo
             send_json(res, 200, out);
         }
 
+        /*
+            POST /albireo/v1/score: the log probability a language model gives each token of a text, after the tokens
+            before it, for a distillation that compares texts rather than vocabularies. The body names the model as a
+            completion does and gives either "messages", whose last message, of the assistant, is the answer scored
+            after the others rendered as for a request that asks for it, or "prompt", a text scored as it reads. The
+            answer is scored as the model writes it without a reasoning. The reply gives "bytes", the bytes each token
+            of the text writes, which together write it, and "logprobs", the natural log of the probability of each
+            token, null for the first token of a text that a model without an opening token reads first.
+        */
+        void handle_score(service& svc, const httplib::Request& req, httplib::Response& res)
+        {
+            json body;
+            if (!parse_body(req, res, body)) return;
+            /* The members are read through constant views: the other operator[] would add a member that is missing,
+               a "messages" of null that the engine would read as messages. */
+            const json& asked = body;
+            if (asked["model"].as_string() == relay_model_id)
+            {
+                send_error(res, 400, "invalid_request_error", "the relay scores no text: a model of this computer "
+                    "does", "model_not_supported");
+                return;
+            }
+            json request;
+            std::string error, model_name;
+            if (!engine_request(svc, body, request, error, model_name))
+            {
+                if (!model_name.empty()) send_error(res, 400, "invalid_request_error", error);
+                else if (!send_not_ready(svc, res, asked["model"].as_string()))
+                    send_error(res, 404, "invalid_request_error", error, "model_not_found");
+                return;
+            }
+            const json& given = request;
+            if (!given["messages"].is_array() && !given["prompt"].is_string())
+            {
+                send_error(res, 400, "invalid_request_error", "a text to score is given in messages or in prompt");
+                return;
+            }
+            request["score"] = true;
+            auto ch = std::make_shared<event_channel>();
+            uint64_t id = 0;
+            int code = ALBIREO_OK;
+            if (!svc.engine().submit(request, [ch](int kind, const std::string& data) { ch->push(kind, data); }, id,
+                    error, &code))
+            {
+                if (code == ALBIREO_E_BUSY)
+                {
+                    send_error(res, 503, "server_error", error, "engine_busy");
+                    res.set_header("Retry-After", "5");
+                    return;
+                }
+                const bool overflow = error.find("context") != std::string::npos;
+                send_error(res, 400, "invalid_request_error", error, overflow ? "context_length_exceeded" : "");
+                return;
+            }
+            body = json();
+            request = json();
+            release_values();
+            std::pair<int, std::string> e;
+            auto next_look = std::chrono::steady_clock::now();
+            const std::function<void()> cancel = [&svc, id]() { svc.engine().cancel(id); };
+            for (;;)
+            {
+                if (ch->pop(e, 1000) && (e.first == ALBIREO_EVENT_DONE || e.first == ALBIREO_EVENT_ERROR)) break;
+                if (end_abandoned(svc, req, res, cancel, next_look)) return;
+            }
+            json done = json::parse_or_null(e.second);
+            if (e.first == ALBIREO_EVENT_ERROR)
+            {
+                send_error(res, 500, "server_error", done["message"].as_string(), done["code"].as_string());
+                return;
+            }
+            // The tokens read count, as for a completion, whether the text was scored to its end or not.
+            const long long tokens = done["usage"]["prompt_tokens"].as_int(0);
+            svc.record_usage(static_cast<long>(tokens), 0);
+            if (done["finish_reason"].as_string() != "stop")
+            {
+                send_error(res, 503, "server_error", "the text was not scored to its end (" +
+                    done["finish_reason"].as_string() + ")", "not_scored");
+                return;
+            }
+            json out = json::object();
+            out["object"] = "albireo.score";
+            out["model"] = model_name;
+            out["bytes"] = std::move(done["bytes"]);
+            out["logprobs"] = std::move(done["logprobs"]);
+            json usage = json::object();
+            usage["prompt_tokens"] = tokens;
+            usage["total_tokens"] = tokens;
+            out["usage"] = usage;
+            send_json(res, 200, out);
+        }
+
         uint64_t content_length(const httplib::Request& req)
         {
             const std::string v = req.get_header_value("Content-Length");
@@ -1547,6 +1659,9 @@ namespace albireo
         srv.Post("/v1/embeddings", [s](const httplib::Request& req, httplib::Response& res) {
             handle_embeddings(*s, req, res);
         });
+        srv.Post("/albireo/v1/score", [s](const httplib::Request& req, httplib::Response& res) {
+            handle_score(*s, req, res);
+        });
         srv.Post("/v1/audio/speech", [s](const httplib::Request& req, httplib::Response& res) {
             handle_speech(*s, req, res);
         });
@@ -1844,6 +1959,14 @@ namespace albireo
             if (!admin(req, res)) return;
             const std::string name = file_name(req.get_param_value("name"));
             const uint64_t length = content_length(req);
+            // A name that is no text, bytes outside UTF-8 or a NUL character, is a binary stream (1.1.9).
+            if (!json::is_text(name))
+            {
+                res.set_header("Connection", "close");
+                send_error(res, 400, "invalid_request_error", "the file name holds bytes that are not text",
+                    "binary_content", "name");
+                return;
+            }
             if (name.empty() || length == 0 || req.has_header("Transfer-Encoding"))
             {
                 res.set_header("Connection", "close");

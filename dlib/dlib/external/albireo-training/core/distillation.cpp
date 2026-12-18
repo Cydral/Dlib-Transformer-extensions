@@ -2382,7 +2382,7 @@ namespace training
     distillation_settings distillation_settings::from_json(const json& value)
     {
         distillation_settings s;
-        strict_object o(value, "distillation", 12);
+        strict_object o(value, "distillation", 13);
         s.dialogues = o.integer("dialogues", 1, 200000, s.dialogues);
         if (o.has("languages"))
         {
@@ -2408,6 +2408,7 @@ namespace training
         s.documents = o.boolean("documents", false);
         s.samples = o.integer("samples", 1, 4, s.samples);
         s.preferences = o.boolean("preferences", false);
+        s.probabilities = o.boolean("probabilities", false);
         if (o.has("share"))
             s.share = o.number("share", 0.05, 0.5);
         o.done();
@@ -2417,6 +2418,9 @@ namespace training
         if (s.preferences && (s.samples < 2 || s.texts))
             throw schema_error("distillation.preferences: the pairs of preference come from two answers at least to a "
                 "question of a dialogue");
+        if (s.probabilities && s.texts)
+            throw schema_error("distillation.probabilities: the probabilities of the teachers go with the answers of "
+                "dialogues");
         return s;
     }
 
@@ -2441,12 +2445,34 @@ namespace training
             j["samples"] = samples;
         if (preferences)
             j["preferences"] = true;
+        if (probabilities)
+            j["probabilities"] = true;
         if (texts)
         {
             j["texts"] = true;
             j["share"] = share;
         }
         return j;
+    }
+
+    std::string check_scores(const teacher_scores& scores, const std::string& text)
+    {
+        if (!scores.ok)
+            return scores.error.empty() ? std::string("error") : scores.error;
+        if (scores.bytes.empty() || scores.bytes.size() != scores.log_probs.size() ||
+                scores.bytes.size() > max_scored_tokens)
+            return "count";
+        long long total = 0;
+        for (size_t k = 0; k < scores.bytes.size(); ++k)
+        {
+            if (scores.bytes[k] < 1 || scores.bytes[k] > 65535)
+                return "bytes";
+            const float lp = scores.log_probs[k];
+            if (!(lp <= 0.0f && lp > -1e30f))
+                return "value";
+            total += scores.bytes[k];
+        }
+        return total == static_cast<long long>(text.size()) ? std::string() : std::string("bytes");
     }
 
     json distillation_counts::to_json() const
@@ -2463,6 +2489,15 @@ namespace training
             by_task[kv.first] = kv.second;
         j["tasks"] = by_task;
         j["preferences"] = preferences;
+        // The probabilities of the answers (0.17.0), told when the generation asked for them.
+        if (scored > 0 || !unscored.empty())
+        {
+            j["scored"] = scored;
+            json u = json::object();
+            for (const auto& kv : unscored)
+                u[kv.first] = kv.second;
+            j["unscored"] = u;
+        }
         if (!error.empty())
             j["error"] = error;
         return j;
@@ -2504,8 +2539,9 @@ namespace training
             The passages (0.9.0): the paragraphs of each document (paragraphs_of()), gathered whole up to the size of a
             passage, a paragraph longer than a passage cut between its sentences, and a sentence longer than a passage
             cut at a space, a paragraph met already left out; kept in a language of the settings, of 120 characters at
-            least, when they hold text worth a question (worth_a_question()), name no model nor any maker of one, and
-            were not kept already, 20 000 passages at most. set_aside() counts what was left out, by reason.
+            least, or of half a passage when the passage is shorter than 240 characters, when they hold text worth a
+            question (worth_a_question()), name no model nor any maker of one, and were not kept already, 20 000
+            passages at most. set_aside() counts what was left out, by reason.
         */
         const size_t size = static_cast<size_t>(settings_.passage_chars);
         const size_t least = std::min<size_t>(120, size / 2);
@@ -2635,7 +2671,7 @@ namespace training
 
     void distillation_plan::generate(long long count, const teacher_function& ask, const std::function<bool()>& stop,
         const std::function<void(const std::string&)>& emit, distillation_counts& counts,
-        const std::function<void(const std::string&)>& preference)
+        const std::function<void(const std::string&)>& preference, const teacher_scoring& score)
     {
         if (settings_.languages.empty() || count <= 0)
             return;
@@ -3150,6 +3186,54 @@ namespace training
                 continue;
             }
             seen_.insert(fingerprint);
+            /*
+                The probabilities the teacher gives each answer of the dialogue (0.17.0), after the turns before it,
+                under the instructions of the Cygnus models, half of them for a conversation: those a distillation
+                teaches, whichever way the answer was written (through a pivot language for a paraphrase, with the
+                first exchange for the second answer of a conversation). A call of a tool, written again by the
+                component, has none.
+            */
+            if (settings_.probabilities && score && !settings_.texts && !tool && !scoring_unavailable_)
+            {
+                std::vector<dialogue_turn> turns;
+                if (decode_dialogue(document, turns))
+                {
+                    const std::string& with = task == "conversation" ? half_instructions : instructions;
+                    bool changed = false;
+                    for (size_t k = 1; k < turns.size() && !scoring_unavailable_; k += 2)
+                    {
+                        std::vector<dialogue_turn> before(turns.begin(),
+                            turns.begin() + static_cast<std::ptrdiff_t>(k));
+                        const teacher_scores scores = score(with, before, turns[k].text);
+                        for (dialogue_turn& t : before)
+                            wipe_text(t.text);
+                        const std::string unscored = check_scores(scores, turns[k].text);
+                        if (!unscored.empty())
+                        {
+                            ++counts.unscored[unscored == "unavailable" || unscored == "stopped" ? unscored :
+                                scores.ok ? std::string("scores") : std::string("error")];
+                            scoring_unavailable_ = unscored == "unavailable";
+                            if (unscored == "stopped")
+                                break;
+                            continue;
+                        }
+                        turns[k].scores = encode_teacher_scores(scores.bytes, scores.log_probs);
+                        changed = changed || !turns[k].scores.empty();
+                        ++counts.scored;
+                    }
+                    if (changed)
+                    {
+                        std::string scored = encode_dialogue(turns);
+                        if (!scored.empty())
+                        {
+                            wipe_text(document);
+                            document = std::move(scored);
+                        }
+                    }
+                    for (dialogue_turn& t : turns)
+                        wipe_text(t.text);
+                }
+            }
             last_origin_ = origin;
             last_mark_.task = task;
             last_mark_.language = answer_language;
@@ -3727,8 +3811,16 @@ namespace training
     std::set<std::string> dialogue_store::fingerprints(const std::set<std::string>& current)
     {
         std::set<std::string> out;
+        // A dialogue is known by its turns, the probabilities of its teacher left out (0.17.0), the copy wiped.
         for_each_marked(current, [&](std::string& dialogue, const example_mark&) {
-            out.insert(text_fingerprint(dialogue));
+            if (!carries_scores(dialogue))
+            {
+                out.insert(text_fingerprint(dialogue));
+                return true;
+            }
+            std::string plain = without_scores(dialogue);
+            out.insert(text_fingerprint(plain));
+            wipe_text(plain);
             return true;
         });
         return out;

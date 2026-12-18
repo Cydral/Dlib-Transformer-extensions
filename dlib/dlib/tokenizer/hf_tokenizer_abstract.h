@@ -137,7 +137,7 @@ namespace dlib
                 - #type() == data.family
                 - #size() == data.tokens.size()
                 - #bos_id(), #eos_id(), #unk_id(), #pad_id() reflect the corresponding
-                  fields of data.
+                  fields of data, an id that names no token of data.tokens giving -1.
                 - #add_bos_default() == data.add_bos and #add_eos_default() == data.add_eos.
         !*/
 

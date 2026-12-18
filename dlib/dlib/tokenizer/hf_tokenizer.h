@@ -544,7 +544,9 @@ namespace dlib
             token_types_.resize(n, TT_NORMAL);
             bpe_merges_ = data.merges;
 
-            bos_ = data.bos_id; eos_ = data.eos_id; unk_ = data.unk_id; pad_ = data.pad_id;
+            // A special id that names no token of the vocabulary names none (-1).
+            bos_ = token_or_none(data.bos_id, n); eos_ = token_or_none(data.eos_id, n);
+            unk_ = token_or_none(data.unk_id, n); pad_ = token_or_none(data.pad_id, n);
             add_bos_ = data.add_bos; add_eos_ = data.add_eos; add_space_prefix_ = data.add_space_prefix;
             pre_ = data.pretokenizer;
 
@@ -681,30 +683,51 @@ namespace dlib
 
         friend void deserialize(hf_tokenizer& t, std::istream& in)
         {
+            /* The fields are read into another tokenizer, which replaces t once all of them are
+               read and checked: a stream refused midway leaves t as it was. */
+            hf_tokenizer r;
             std::string version;
             dlib::deserialize(version, in);
             if (version != "hf_tokenizer")
                 throw serialization_error("hf_tokenizer: unexpected version '" + version + "'");
             int k = 0;
             dlib::deserialize(k, in);
-            t.kind_ = static_cast<kind>(k);
-            dlib::deserialize(t.id_to_token_, in);
-            dlib::deserialize(t.scores_, in);
-            dlib::deserialize(t.token_types_, in);
-            dlib::deserialize(t.bpe_merges_, in);
-            dlib::deserialize(t.bos_, in);
-            dlib::deserialize(t.eos_, in);
-            dlib::deserialize(t.unk_, in);
-            dlib::deserialize(t.pad_, in);
-            dlib::deserialize(t.add_bos_, in);
-            dlib::deserialize(t.add_eos_, in);
-            dlib::deserialize(t.add_space_prefix_, in);
-            dlib::deserialize(t.pre_, in);
-            dlib::deserialize(t.chat_template_, in);
-            t.finalize();
+            if (k != static_cast<int>(kind::spm) && k != static_cast<int>(kind::bpe))
+                throw serialization_error("hf_tokenizer: unknown kind " + std::to_string(k));
+            r.kind_ = static_cast<kind>(k);
+            dlib::deserialize(r.id_to_token_, in);
+            dlib::deserialize(r.scores_, in);
+            dlib::deserialize(r.token_types_, in);
+            dlib::deserialize(r.bpe_merges_, in);
+            dlib::deserialize(r.bos_, in);
+            dlib::deserialize(r.eos_, in);
+            dlib::deserialize(r.unk_, in);
+            dlib::deserialize(r.pad_, in);
+            /* load() gives a score and a type to each token: a stream that breaks this is refused,
+               so that no lookup reads beyond these tables. */
+            const size_t n = r.id_to_token_.size();
+            if (n > static_cast<size_t>(std::numeric_limits<int>::max()) || r.scores_.size() != n ||
+                r.token_types_.size() != n)
+                throw serialization_error("hf_tokenizer: tables of different sizes");
+            // A special id names a token of the vocabulary or none, as load() gives them.
+            r.bos_ = token_or_none(r.bos_, n); r.eos_ = token_or_none(r.eos_, n);
+            r.unk_ = token_or_none(r.unk_, n); r.pad_ = token_or_none(r.pad_, n);
+            dlib::deserialize(r.add_bos_, in);
+            dlib::deserialize(r.add_eos_, in);
+            dlib::deserialize(r.add_space_prefix_, in);
+            dlib::deserialize(r.pre_, in);
+            dlib::deserialize(r.chat_template_, in);
+            r.finalize();
+            t = std::move(r);
         }
 
     private:
+        // The id when it names a token of a vocabulary of n tokens, -1 otherwise.
+        static int token_or_none(int id, size_t n)
+        {
+            return id >= 0 && static_cast<size_t>(id) < n ? id : -1;
+        }
+
         /* Rebuild every lookup table derived from the serialized data. */
         void finalize()
         {

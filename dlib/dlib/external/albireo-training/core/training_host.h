@@ -73,6 +73,13 @@ namespace albireo
 {
 namespace training
 {
+    /*
+        What the window of a student tells of its teacher (D25): the model its engine gives, with the rule and the
+        count of the teachers of its session, and where the generation stands. A teacher the generation has not taken
+        yet has no state, nor any name, those of the former one left aside (0.11.0).
+    */
+    json student_teacher_view(const student_runner::status& engine, const student_generation::state& generation);
+
     // A relay that registers its installation when the relay says it does not know it, and asks again.
     class registering_relay : public relay
     {
@@ -215,6 +222,11 @@ namespace training
         std::function<void(const std::string& architecture, unsigned long seed, dlib::parameter_layout& layout,
             std::vector<float>& parameters)> initial_model;
         /*
+            The fingerprint this computer gives an architecture in place of architecture_fingerprint(), or "" for
+            that one: a test makes a computer of another release so. Unset in the service.
+        */
+        std::function<std::string(const std::string& architecture)> architecture_fingerprint;
+        /*
             The models of the Albireo of this computer that a session of adapters fine-tunes: the path of
             the container of the model of an identifier among those Albireo installed, for a master
             (base_model_path, which throws std::runtime_error with the reason otherwise), and the path of
@@ -274,6 +286,17 @@ namespace training
         std::function<std::string()> pseudalis_version;
         // Between two looks of a computer that takes part on its own for the open session of its master.
         long long availability_seconds = 300;
+        // The seconds a document of this computer stays unread after its last change (corpus_builder::set_settle(),
+        // 0.14.0): settle_seconds in the service, 0 in the tests that write their documents at once.
+        long long settle_seconds = 0;
+        // The similarity from which a document is a near duplicate (corpus_builder::set_near_duplicates(), 0.15.0):
+        // near_duplicate_similarity in the service, 0 in the tests that write variants of one text.
+        double near_duplicates = 0;
+        /*
+            The tokens the worker keeps at most for a subscription to the documents of this computer (0.15.0), 0 for
+            no bound: a corpus beyond it reaches the worker a slice at a time (student_corpus::set_token_budget()).
+        */
+        long long worker_tokens = 0;
         // The generative models of the Albireo of this computer, with which a student writes the dialogues of a
         // distillation whose teachers its master lists (D25); empty where Albireo is not, and such a session is
         // then refused.
@@ -366,6 +389,14 @@ namespace training
         */
         bool secure_aggregation = false;
         double secure_noise_limit = 13;
+        /*
+            The synchronization by fragments (0.16.0, session_settings::fragments): each round synchronizes one of
+            that many fragments of the parameters, from 1, every parameter at every round, to 64; the members keep
+            the share fragment_mixing of their own values as they merge a fragment. Not with the exact aggregation of
+            adapters.
+        */
+        long long fragments = 1;
+        double fragment_mixing = 0;
         /*
             The scoring of the contributions of the students (D31): a student whose score stays under this bound,
             from 0 to 0.9, once three rounds asked it for an update leaves the session, as inactive when its
@@ -502,6 +533,8 @@ namespace training
             kept out as it is: false then, nothing changed, when available would let it take part again.
         */
         bool set_computer(const std::string& name, bool available, bool may_widen = true);
+        // The same, the name of the computer kept as it is, the one Windows gives it for a computer never named.
+        bool set_available(bool available, bool may_widen = true);
         void pause_master(const std::string& session = std::string());
         void resume_master(const std::string& session = std::string());
         // Ends the session before its last round: every member stops and purges.
@@ -549,6 +582,46 @@ namespace training
         // Why the subscription under way would leave its session under policy (policy_fit()), empty when it would
         // stay or none runs: the window says it before the policy is saved (0.10.0).
         std::string subscription_unfit(const local_policy& policy);
+        /*
+            The configuration of the students of this master (0.14.0, managed_configuration). set_managed() keeps it in
+            the record of the roles under a revision above the former one and not below the time of now in seconds, so
+            that a revision grows across a new installation of the master too, c whole, a part it leaves out given no
+            more, and gives it to every session of the pool, whose members receive it sealed, each computer at its
+            admission as well; it returns the revision, and throws while this computer leads no infrastructure, or
+            schema_error when the configuration passes managed_configuration::max_bytes. managed() gives
+            {"revision", "configuration"}, null before any.
+        */
+        long long set_managed(const managed_configuration& c);
+        json managed();
+        /*
+            The configuration that the master this computer follows gives its students (0.14.0): the latest revision a
+            subscription received, from the master it joined under, kept in the record of the roles under the identity
+            this computer pinned, which the service applies to the settings of the computer while its administrator
+            lets it follow its master (managed_received(): {"identity", "revision", "configuration", "received_at"},
+            null when none came from the identity pinned, and on a computer that leads its infrastructure).
+            set_managed_state() tells the master where that configuration stands on this computer, through the reports
+            of the subscription under way and of each one that starts; it throws schema_error on a state out of the
+            schema of a report. A state told belongs to the master pinned: pinning another one forgets it.
+        */
+        json managed_received();
+        void set_managed_state(const json& state);
+        /*
+            The file a master gives the installation of its students (student_setup of identity.h, 0.14.0).
+            student_setup_file() writes it on the master, signed by its identity, with the configuration of its students
+            and relay when it is not the default address; it throws while this computer leads no infrastructure.
+            take_student_setup() takes it on a student: the computer follows that master, its identity pinned when the
+            computer follows none or another one (a successor of the master pinned is that master), takes part on its
+            own, and keeps its configuration as one a subscription received. It throws std::invalid_argument, nothing
+            changed, while the computer leads an infrastructure, or follows another master and holds a subscription,
+            and std::runtime_error when the record cannot be written, which a later start may take again.
+        */
+        std::string student_setup_file(const std::string& relay);
+        void take_student_setup(const student_setup& s);
+        // Whether this computer takes part on its own in the sessions of its master (set_computer()).
+        bool computer_available();
+        // The identity of the master whose configuration of the students applies to this computer: the one it pinned,
+        // none while it leads its infrastructure or follows no master (0.14.0).
+        std::string followed_master();
         // A worker computes anew (0.10.0), a share of documents came or the corpus opened to a first inventory under
         // way, cut short or failed (0.11.0): the student runner steps at once instead of waiting for its backoff, at
         // the next tick when the lock of the host is held now.
@@ -591,6 +664,16 @@ namespace training
             const corpus_builder::readiness& ready = corpus_builder::readiness(),
             corpus_builder::counts* counts = nullptr, const document_folders* folders = nullptr,
             unsigned long long serial = 0, const corpus_builder::progress& progress = corpus_builder::progress());
+        /*
+            The same with a resumable walk (0.15.0, corpus_builder::update()): an inventory stopped under digest is
+            taken again by the next one under the same digest, after the last file it sealed; "" seals nothing.
+        */
+        bool update_corpus(const corpus_builder::resumable_walker& walk, const std::string& digest,
+            const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo,
+            const std::string& writer = std::string(), const corpus_builder::readiness& ready =
+            corpus_builder::readiness(), corpus_builder::counts* counts = nullptr,
+            const document_folders* folders = nullptr, unsigned long long serial = 0,
+            const corpus_builder::progress& progress = corpus_builder::progress());
         // The policy the inventory of the subscription applies, and the area of its corpus (its dataset, or the
         // session for a subscription of an earlier release); false when there is no subscription, or one that
         // reads no document of this computer (a session on the data of its master). serial, when given, receives
@@ -616,6 +699,9 @@ namespace training
         */
         void tick_student();
         void tick_master();
+        // Keeps the configuration a subscription received from the master in force, a revision above the one kept
+        // (0.14.0); part of tick_student().
+        void follow_managed();
         /*
             The events of the roles, kept in the journal (0.10.0), its last events_kept: flush_events() writes there
             those told since its last call, in one transaction, which tick() and stop() do; clear_events() empties
@@ -751,6 +837,13 @@ namespace training
         void withdraw_master(const std::string& session);
         void start_student(bool resume);
         dlib::parameter_layout layout_of(const std::string& architecture);
+        /*
+            The layout of an architecture as layout_of() gives it, its network built outside the lock when the
+            caller holds none, the layout kept under it; and the fingerprint this release computes for the
+            architecture on that layout (architecture_fingerprint()).
+        */
+        dlib::parameter_layout local_layout(const std::string& architecture);
+        std::string local_architecture_fingerprint(const std::string& architecture);
         // The layout of the adapters of a subscription of adapters (its record), as the description of its session
         // gives it.
         dlib::parameter_layout adapter_layout_of(const json& subscription);
@@ -823,7 +916,8 @@ namespace training
         /*
             The generation of the dialogues of a subscription to a distillation whose students write them (D25),
             stopped with its runner and outside m_, its thread writing its events under m_. follow_generation()
-            gives it the teacher of the engine and gives the engine its state, at each tick.
+            gives it the teacher of the engine and gives the engine its state once it tells of that teacher, at each
+            tick.
         */
         std::unique_ptr<student_generation> generation_;
         void follow_generation();
@@ -857,6 +951,13 @@ namespace training
         bool finishing_ = false;   // under way outside the lock
         long long finish_retry_at_ = 0, restart_student_at_ = 0;
         /*
+            The count of the updates the runner of the student had sealed at the last event of tell_upload(), under m_,
+            reset when a runner starts (0.12.0): tell_upload() writes an event for the last update a runner sealed
+            since that event, at each tick and once a runner that leaves the host stopped.
+        */
+        unsigned long long upload_told_count_ = 0;
+        void tell_upload(const student_runner& runner);
+        /*
             The datasets kept between sessions (D15), in the record ("datasets", core/datasets.h).
             assign_dataset() gives a subscription about to be written its dataset, under m_, for a session that
             reads documents of this computer; release_dataset() keeps it once the subscription ended, or sets it to
@@ -884,7 +985,8 @@ namespace training
         bool events_closed_ = false;
         // One writing of the events at a time, so that they reach the journal in their order; taken before m_.
         std::mutex events_flush_m_;
-        void event(const std::string& what);
+        // Tells an event, kept as one line of text (albireo::log_text(), 0.19.0).
+        void event(const std::string& told);
     };
 }
 }

@@ -114,6 +114,7 @@ namespace training
         int (ALBIREO_TRAINING_ENGINE_CALL* api_version)(void) = nullptr;
         const char* (ALBIREO_TRAINING_ENGINE_CALL* engine_variant)(void) = nullptr;
         int (ALBIREO_TRAINING_ENGINE_CALL* open_device)(void) = nullptr;
+        long long (ALBIREO_TRAINING_ENGINE_CALL* device_memory)(void) = nullptr;
         const char* (ALBIREO_TRAINING_ENGINE_CALL* build)(void) = nullptr;
         albireo_training_engine* (ALBIREO_TRAINING_ENGINE_CALL* create)(void) = nullptr;
         void (ALBIREO_TRAINING_ENGINE_CALL* destroy)(albireo_training_engine*) = nullptr;

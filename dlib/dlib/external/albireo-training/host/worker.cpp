@@ -9,7 +9,9 @@
     the one of its argument or, without it, the most capable engine of the processor that the
     processor runs and that loads (core/engine_loader.h), opens its device, and reports it as its
     first frame:
-        {"type":"engine","variant":v,"build":b}
+        {"type":"engine","variant":v,"build":b[,"extended_memory":n]}
+                            n being the bytes of the card that the extended memory of the engine "cuda"
+                            manages, when it started (0.15.0);
                             or {"type":"engine","error":code,"message":m} before it ends with the
                             code 3, code being one of those of engine_library::load(), "arguments",
                             "device" (no device of the engine that the worker may use), "runtime"
@@ -86,6 +88,23 @@ namespace
         TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
 #endif
         _exit(code);
+    }
+
+    /*
+        The engine cuda starts the extended memory of its card as it opens its device (0.15.0), before its probe of the
+        card, which may still refuse it: the subsystem keeps a thread with an exit handler in the library of the
+        engine, and under Windows such a handler runs as the library is unloaded at the end of the process, once every
+        other thread was ended wherever it stood. A worker that loaded that engine therefore ends at once once its
+        frames are written (finish()), whatever its device answered, as it does after a failure; the driver releases
+        the card of a process that ends.
+    */
+    std::atomic<bool> extended_card(false);
+
+    int finish(int code)
+    {
+        if (extended_card)
+            end_now(code);
+        return code;
     }
 
     std::atomic<bool> computing(false);
@@ -343,6 +362,8 @@ int main(int argc, char** argv)
         else if (load_engine(wanted, code, error))
         {
             // The device of the engine before its session: a device the worker cannot use is refused at once.
+            if (engine.variant() == "cuda")
+                extended_card = true;
             const int device = engine.open_device();
             if (device == ALBIREO_TRAINING_ENGINE_DEVICE_READY)
             {
@@ -369,6 +390,9 @@ int main(int argc, char** argv)
         {
             m["variant"] = engine.variant();
             m["build"] = std::string(engine.build());
+            const long long extended = engine.device_memory();
+            if (extended > 0)
+                m["extended_memory"] = extended;
         }
         else
         {
@@ -377,9 +401,9 @@ int main(int argc, char** argv)
         }
         const bool told = send_frames(ch, std::vector<std::string>(1, m.dump()));
         if (!loaded)
-            return 3;
+            return finish(3);
         if (!told)
-            return 0;
+            return finish(0);
     }
     int code = 0;   // 2 once the main thread reads a command out of the protocol
     std::vector<std::thread> threads;
@@ -521,5 +545,5 @@ int main(int argc, char** argv)
     reporter.join();
     // The session goes with its memory; the library of the engine stays until the process ends (engine_loader.h).
     engine.destroy(session);
-    return code;
+    return finish(code);
 }

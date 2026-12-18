@@ -910,7 +910,7 @@ namespace albireo
             logits.clear();
             return;
         }
-        logits.resize(static_cast<size_t>(R * cfg_.vocab));
+        logits.resize(static_cast<size_t>(R) * static_cast<size_t>(cfg_.vocab));
         if (R > 0) product(output_, hidden_out_.data(), R, d, logits.data(), cfg_.vocab);
     }
 

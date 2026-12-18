@@ -12,9 +12,9 @@ namespace dlib
             A catalog of ready-to-instantiate decoder model structures. Each alias
             is a decoder_transformer_config matching a published open-weight model
             exactly: layer count, head geometry, embedding width, feed-forward
-            ratio and vocabulary. They are usable on their own, independently of
-            the GGUF import machinery, for training from scratch, fine-tuning, or
-            as the typed counterpart of an imported model:
+            ratio and vocabulary. These structures are usable on their own,
+            independently of the GGUF import machinery, for training from scratch,
+            fine-tuning, or as the typed counterpart of an imported model:
 
                 using net_type = tinyllama_1_1b::network_type<false>;
                 net_type net;
@@ -38,6 +38,11 @@ namespace dlib
             Compilation cost scales with the layer count (every block is a
             distinct type); the shape-dynamic runtime engine is the alternative
             when only inference is needed.
+
+            The catalog ends with Cygnus, the small language models of the
+            library, which it trains from scratch: cygnus_s and cygnus_m (below),
+            two hybrid_decoder_config whose repeated cycles of layers a compiler
+            builds once.
 
         CATALOG
             - tinyllama_1_1b : TinyLlama 1.1B (chat v1.0 and derivatives).
@@ -71,6 +76,67 @@ namespace dlib
                   d_model / heads) and per-head QK normalization.
                   RMSNorm eps 1e-6, RoPE theta 1e6.
     !*/
+
+// ----------------------------------------------------------------------------------------
+
+    struct cygnus_s : hybrid_decoder_config</*see the implementation header*/>
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                Cygnus-S, the dense size of the small language models of the library, sized
+                for processors: a hybrid_decoder_config (decoder_transformer_config_abstract.h)
+                of 24,576 tokens and 8 layers of width 384, three gated delta networks (3 key
+                heads and 6 value heads of 64 values) for one gated attention (6 query heads
+                on 2 key-value heads of 64, 32 values of each head rotated), squared ReLU
+                feed-forward sublayers of 1,536 hidden values, and a memory of the n-grams of 2
+                and 3 tokens above the first layer, 4 heads of about 16,384 rows of 64 values.
+                37,387,720 parameters.
+
+                slm_cygnus_foundation_ex and slm_cygnus_instruct_ex train it from scratch then
+                teach it to answer questions, and Albireo-Training trains it across computers
+                (architecture cygnus-s), from this one definition.
+
+            EXPORTED CONSTANTS
+                - WINDOW == 256: the length of the windows it is trained on, defined outside
+                  the class as the constants of hybrid_decoder_config are.
+
+            MEMBERS
+                - name() == "Cygnus-S"
+                - The constants, types and functions of hybrid_decoder_config.  A network of
+                  this type is configured once before its first pass:
+                      cygnus_s::network_type<true> net;
+                      cygnus_s::configure(net, tokenizer.get_special_token_id("</text>"));
+        !*/
+        static constexpr long WINDOW = 256;
+        static const char* name();
+    };
+
+    struct cygnus_m : hybrid_decoder_config</*see the implementation header*/>
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                Cygnus-M, the size of the small language models of the library sized for a
+                graphics card: the composition of cygnus_s at 16 layers of width 640, the
+                delta networks of 5 key heads and 10 value heads of 64 values, the attention
+                of 10 query heads on 2 key-value heads of 64, a mixture in place of the dense
+                feed-forward sublayer (8 SwiGLU experts of 640 hidden values, 2 chosen per
+                token by a softmax router, beside a shared expert of 1,280 hidden values that
+                sigmoid(w . x) weighs), and a memory of the n-grams of 4 heads of about 32,768
+                rows of 128 values.  271,080,176 parameters, 136,332,272 of which a token reads
+                (active_parameters()).  Albireo-Training trains it as the architecture
+                cygnus-m.
+
+            EXPORTED CONSTANTS
+                - WINDOW == 1024: the length of the windows it is trained on, defined outside
+                  the class.
+
+            MEMBERS
+                - name() == "Cygnus-M"
+                - The constants, types and functions of hybrid_decoder_config.
+        !*/
+        static constexpr long WINDOW = 1024;
+        static const char* name();
+    };
 }
 
 #endif // DLIB_DECODER_MODELS_ABSTRACT_H_

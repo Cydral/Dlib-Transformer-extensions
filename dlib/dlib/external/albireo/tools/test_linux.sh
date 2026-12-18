@@ -11,7 +11,8 @@
 # The service runs offline in a data folder of its own, on port 18443 (ALBIREO_TEST_PORT, the
 # eight ports after it for the local servers of test_host and the ninth for the one of
 # test_relay_answers), receives the model as the tray sends it,
-# refuses it by its path, answers a question through the OpenAI interface and stops.  The
+# refuses it by its path, answers a question through the OpenAI interface, refuses binary
+# streams where it reads text and stops.  The
 # first step checks the tools of the build with tools/prerequisites_linux.sh, which installs those
 # that are missing.  The exit code is the number of failed steps.
 
@@ -194,6 +195,11 @@ if [ -x "$SERVICE" ] && [ -f "$MODEL" ]; then
     step "service import refusal" '"code":"import_use_upload"' curl -sk --max-time 30 -X POST \
       -H "X-Albireo-Admin: $TOKEN" -H "Content-Type: application/json" -d "{\"path\": \"$MODEL\"}" \
       https://localhost:$PORT/albireo/v1/import
+    # A name that is not text, bytes outside UTF-8, is refused before the file is read (1.1.9).
+    printf 'GGUF' > "$WORK/tiny.bin"
+    step "service upload name refused" '"code":"binary_content"' curl -sk --max-time 30 -X POST \
+      -H "X-Albireo-Admin: $TOKEN" -H "Content-Type: application/octet-stream" -H "Expect:" -T "$WORK/tiny.bin" \
+      "https://localhost:$PORT/albireo/v1/models/upload?name=model%FF.gguf"
     step "service import" '"imported":\["' curl -sk --max-time 600 -X POST -H "X-Albireo-Admin: $TOKEN" \
       -H "Content-Type: application/octet-stream" -H "Expect:" -T "$MODEL" \
       "https://localhost:$PORT/albireo/v1/models/upload?name=$(basename "$MODEL")"
@@ -229,25 +235,45 @@ if [ -x "$SERVICE" ] && [ -f "$MODEL" ]; then
       -d '{"role": "drawing"}' "$MODELS_URL/$ID/deactivate"
     step "service function not text" 'role must be a string' curl -sk --max-time 5 -X POST "${ADMIN[@]}" \
       -d '{"role": 5}' "$MODELS_URL/$ID/deactivate"
+    # A binary stream where the routes read text (1.1.9): a NUL in a string, bytes outside UTF-8, a raw NUL.
+    step "service binary text" '"param":"messages\[0\]\.content"' curl -sk --max-time 5 \
+      https://localhost:$PORT/v1/chat/completions -H "Content-Type: application/json" \
+      -d '{"model": "albireo-general", "messages": [{"role": "user", "content": "a\u0000b"}]}'
+    printf '{"model": "albireo-general", "messages": [{"role": "user", "content": "\377\376"}]}' > "$WORK/outside.json"
+    step "service bytes outside UTF-8" '"code":"binary_content"' curl -sk --max-time 5 \
+      https://localhost:$PORT/v1/chat/completions -H "Content-Type: application/json" \
+      --data-binary @"$WORK/outside.json"
+    printf '{"model": "albireo-general", "messages": [{"role": "user", "content": "a\000b"}]}' > "$WORK/nul.json"
+    step "service raw NUL" '"param":"\(the document\)"' curl -sk --max-time 5 \
+      https://localhost:$PORT/v1/chat/completions -H "Content-Type: application/json" \
+      --data-binary @"$WORK/nul.json"
     step "service chat after" "Paris" curl -sk --max-time 300 https://localhost:$PORT/v1/chat/completions \
       -H "Content-Type: application/json" -d "$BODY"
+    # The scores of a text and of an answer through their route (1.1.8).
+    step "service score text" '"object":"albireo.score"' curl -sk --max-time 300 \
+      https://localhost:$PORT/albireo/v1/score -H "Content-Type: application/json" \
+      -d '{"model": "albireo-general", "prompt": "The capital of France is Paris."}'
+    SCORE="{\"model\": \"albireo-general\", \"messages\": [{\"role\": \"user\", \"content\": \"$QUESTION\"},"
+    SCORE="$SCORE {\"role\": \"assistant\", \"content\": \"The capital of France is Paris.\"}]}"
+    step "service score answer" '"object":"albireo.score"' curl -sk --max-time 300 \
+      https://localhost:$PORT/albireo/v1/score -H "Content-Type: application/json" -d "$SCORE"
     # The relay: its providers, a key kept out of settings.json and masked, and the offline mode, which refuses
     # a provider of the Internet.
     step "service relay providers" '"id":"claude"' curl -sk --max-time 5 https://localhost:$PORT/albireo/v1/relay
-    RELAY='{"relay": {"enabled": true, "provider": "claude", "model": "claude-opus-5-5", "secret": "sk-test-0000"}}'
+    RELAY='{"relay": {"enabled": true, "provider": "claude", "model": "claude-opus-5-5", "secret": "test0test0test0"}}'
     step "service relay settings" '"ok":true' curl -sk --max-time 10 -X PUT "${ADMIN[@]}" -d "$RELAY" \
       https://localhost:$PORT/albireo/v1/settings
     masked() {
-      if grep -q "sk-test-0000" "$HOME_DIR/settings.json"; then echo "the key is in settings.json"; return 1; fi
+      if grep -q "test0test0test0" "$HOME_DIR/settings.json"; then echo "the key is in settings.json"; return 1; fi
       curl -sk --max-time 5 -H "X-Albireo-Admin: $TOKEN" https://localhost:$PORT/albireo/v1/settings \
         | grep -o '"secret":"[^"]*"'
     }
-    step "service relay key masked" '"secret":"\*{8}"' masked
+    step "service relay key masked" '"secret":"\*\*\*\*\*\*\*\*"' masked
     # Another provider with a key of its own, then back to the first one with the mask of its key: the service keeps
     # both, out of settings.json, and refuses the mask for a provider that has no key.
     step "service relay OpenAI models" '"id":"gpt-6.2-astra"' curl -sk --max-time 5 \
       https://localhost:$PORT/albireo/v1/relay
-    OTHER='{"relay": {"provider": "chatgpt", "model": "gpt-6.2-sol", "secret": "sk-test-1111"}}'
+    OTHER='{"relay": {"provider": "chatgpt", "model": "gpt-6.2-sol", "secret": "test1test1test1"}}'
     step "service relay other provider" '"ok":true' curl -sk --max-time 10 -X PUT "${ADMIN[@]}" -d "$OTHER" \
       https://localhost:$PORT/albireo/v1/settings
     BACK='{"relay": {"provider": "claude", "secret": "********"}}'
@@ -255,7 +281,10 @@ if [ -x "$SERVICE" ] && [ -f "$MODEL" ]; then
       https://localhost:$PORT/albireo/v1/settings
     profiles() {
       local settings
-      if grep -q "sk-test-" "$HOME_DIR/settings.json"; then echo "a key is in settings.json"; return 1; fi
+      if grep -q -e "test0test0test0" -e "test1test1test1" "$HOME_DIR/settings.json"; then
+        echo "a key is in settings.json"
+        return 1
+      fi
       settings=$(curl -sk --max-time 5 -H "X-Albireo-Admin: $TOKEN" https://localhost:$PORT/albireo/v1/settings)
       case "$settings" in
         *'"provider":"claude"'*'"model":"claude-opus-5-5"'*'"saved":{"chatgpt":{'*'"model":"gpt-6.2-sol"'*) ;;

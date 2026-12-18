@@ -351,7 +351,8 @@ namespace dlib
         case ggml_type::F32:
         {
             if (raw.size() < n * 4) throw std::runtime_error("gguf_dequantize: short F32 buffer for '" + t.name + "'");
-            std::memcpy(out.data(), raw.data(), static_cast<size_t>(n) * 4);
+            if (n != 0)
+                std::memcpy(out.data(), raw.data(), static_cast<size_t>(n) * 4);
             break;
         }
         case ggml_type::F16:

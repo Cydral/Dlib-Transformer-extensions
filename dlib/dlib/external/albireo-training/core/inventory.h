@@ -41,6 +41,11 @@ namespace training
         bool encrypted = false;
         bool on_demand = false;    // offline, or recalled on open or on data access
         bool link = false;         // symbolic link or other reparse point
+        // Where the walk reached it (0.15.0): the rank of its root among those of the scope, and the walk of the
+        // inventory, numbered from 0 by a walker of several walks (the folders of the computer, then the import
+        // folder), so that an inventory resumes after the last file it listed.
+        size_t root = 0;
+        unsigned walk = 0;
     };
 
     // The family of the extension of path ("word", "pdf", "code"...), or "" when it has none.
@@ -75,6 +80,14 @@ namespace training
         std::vector<std::string> excluded;
         size_t max_depth = 64;
         size_t max_files = 2000000;
+        /*
+            Where a walk resumes (0.15.0): the rank in roots of the root of the last file a walk listed, and the path
+            of that file, "" for none. The walk lists then only what follows that file in its order: the roots before
+            that rank are not walked, though each still tells whether it reads nothing (refused_ranks), and within
+            that root the folders and files whose names come before the path are passed by.
+        */
+        size_t resume_root = 0;
+        std::string resume_path;
     };
 
     struct inventory_counts
@@ -84,12 +97,16 @@ namespace training
         size_t admitted = 0;
         size_t refused_folders = 0;   // excluded, hidden, system or links
         size_t refused_roots = 0;     // roots missing, links, reached through a link or on a drive that is not fixed
+        // The ranks in scope.roots of those roots and of the roots an exclusion covers (0.14.0), the first 256.
+        std::vector<size_t> refused_ranks;
     };
 
     /*!
         ensures
             - Walks the roots of scope depth first, in the order of the names, and calls visit
-              for every regular file reached with its facts and the reason admit_file() gives.
+              for every regular file reached with its facts, the rank of its root, and the reason
+              admit_file() gives; from scope.resume_root and after scope.resume_path when they
+              name the last file of a walk (0.15.0), which a path outside that root does not.
             - Never opens a file, never follows a link and never enters an excluded, hidden or
               system folder or one beyond max_depth; stops after max_files files or when visit
               returns false.

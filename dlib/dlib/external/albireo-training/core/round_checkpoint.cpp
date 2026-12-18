@@ -105,9 +105,13 @@ namespace training
             of a student, version 10 the teachers of a distillation whose students write their dialogues (D25),
             version 11 the scores of the contributions of the members and the members of the updates a round
             took, version 12 the members that sent an update of the round under way and the computers turned
-            away for harmful updates (D31); a record of an earlier version is read without them.
+            away for harmful updates (D31), version 13 the seeds of the attempts of secure aggregation whose input
+            a member released in its round (0.12.0), version 14 the configuration of the students of the master,
+            what each member last told of it, and on a student what it received and told of it (0.14.0), version 15
+            the synchronization by fragments of the settings and the state a member of such a session trains
+            (0.16.0); a record of an earlier version is read without them.
         */
-        const int record_version = 12;
+        const int record_version = 15;
         // The layout the records take, record_version unless a test asks for an earlier one.
         std::atomic<int> written_version(record_version);
 
@@ -210,6 +214,11 @@ namespace training
                 put(out, s.min_contribution);
                 put(out, s.contribution_rounds);
             }
+            if (written_version >= 15)
+            {
+                put(out, s.fragments);
+                put(out, s.fragment_mixing);
+            }
         }
 
         session_settings get_settings(std::istream& in, int version)
@@ -250,6 +259,11 @@ namespace training
             {
                 s.min_contribution = get<double>(in);
                 s.contribution_rounds = get<long long>(in);
+            }
+            if (version >= 15)
+            {
+                s.fragments = get<long long>(in);
+                s.fragment_mixing = get<double>(in);
             }
             s.check();
             return s;
@@ -701,6 +715,14 @@ namespace training
             put(out, sent_);
             put(out, contribution_bars_);
         }
+        // The configuration of the students, and what each member and each computer about to enter last told of it.
+        if (written_version >= 14)
+        {
+            put_json(out, managed_);
+            for (const auto* group : {&members_, &joining_})
+                for (const auto& m : *group)
+                    put_json(out, m.second.managed_report);
+        }
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -866,14 +888,25 @@ namespace training
                 throw schema_error("checkpoint: shares of data out of bounds");
             for (long long k = 0; k < shares; ++k)
             {
+                /*
+                    A document that is no text, which the share of a checkpoint of a former version may hold, is
+                    taken in its text form (0.19.0): the share then goes again, under its new digest, at its next
+                    sending.
+                */
                 data_share d;
-                d.documents = unpack_documents(store.get_part(get<std::string>(in)));
+                bool rewritten = false;
+                d.documents = unpack_documents(store.get_part(get<std::string>(in)), 10000000, true, &rewritten);
                 d.object_id = get<std::string>(in);
                 d.key = get<std::string>(in);
                 d.manifest = get_json(in);
                 d.posted_at = get<long long>(in);
                 d.former_id = get<std::string>(in);
                 d.digest = get<std::string>(in);
+                if (rewritten)
+                {
+                    d.digest = sha256_hex(pack_documents(d.documents));
+                    d.posted_at = -data_refresh_seconds - 1;
+                }
                 e->data_.push_back(std::move(d));
             }
             // The share of each member names one of the shares, or none.
@@ -1004,6 +1037,39 @@ namespace training
                 for (const auto& b : e->contribution_bars_)
                     e->barred_.insert(b.first);
             }
+            if (version >= 14)
+            {
+                const json managed = get_json(in);
+                /*
+                    As set_managed() checked it, so that no member receives what it would refuse; nothing is sent
+                    again. A configuration the schema of this release refuses is left out, whatever it held: the
+                    record of the host gives the configuration again (training_host::start_master_runner()), and the
+                    rest of the session reads on.
+                */
+                if (!managed.is_null())
+                {
+                    try
+                    {
+                        e->managed_ = checked_managed(managed);
+                    }
+                    catch (const schema_error&)
+                    {
+                        e->managed_ = json();
+                    }
+                }
+                /*
+                    What a member told is shown alone: a report out of the schema reads as none. The time of the last
+                    sending is not kept: the first report after the restore sets it (read_report()).
+                */
+                for (auto* group : {&e->members_, &e->joining_})
+                    for (auto& m : *group)
+                    {
+                        m.second.managed_report = get_json(in);
+                        if (!m.second.managed_report.is_null() && !managed_report_form(m.second.managed_report))
+                            m.second.managed_report = json();
+                        m.second.managed_sent_at = -1;
+                    }
+            }
             // The members of the updates a round took: one each, or none for a record that did not keep them.
             if (e->taken_members_.size() != e->taken_.size())
                 e->taken_members_.clear();
@@ -1030,7 +1096,8 @@ namespace training
                 from_bytes(curvature_plain, curvature);
             e->consolidator_.add(packed, 1.0, curvature, t.first);
         }
-        if (e->phase_ == phase::evaluations && !e->consolidator_.consolidate())
+        // The fragment of the round alone in a session by fragments, as the round consolidated it (0.16.0).
+        if (e->phase_ == phase::evaluations && !e->consolidator_.consolidate(e->fragment_selection()))
             throw schema_error("checkpoint: the updates of the round no longer consolidate");
         e->saved_ = true;
         e->saved_revision_ = e->outbox_.revision();
@@ -1131,6 +1198,25 @@ namespace training
         put_json(out, teacher_state_);
         put_json(out, teacher_told_);
         put(out, teacher_told_at_);
+        if (written_version >= 13)
+        {
+            put(out, secure_answered_round_);
+            put(out, std::vector<std::string>(secure_answered_.begin(), secure_answered_.end()));
+        }
+        // The configuration of the students its master gave, and where it stands on this computer.
+        if (written_version >= 14)
+        {
+            put_json(out, managed_body_);
+            put_json(out, managed_state_);
+            put_json(out, managed_told_);
+            put(out, managed_told_at_);
+        }
+        // The state a member of a session by fragments trains from round to round (0.16.0).
+        if (written_version >= 15)
+        {
+            put(out, write_part(store, parts, tag_, "own", own_rev_, [this] { return floats_to_bytes(own_); }));
+            put(out, own_rev_);
+        }
         outbox_.save(out, store, parts);
         put(out, std::string("end"));
         std::string record = out.str();
@@ -1254,7 +1340,9 @@ namespace training
             e->direction_rev_ = revisions[2];
             if (version >= 3)
             {
-                std::vector<std::string> documents = unpack_documents(store.get_part(get<std::string>(in)));
+                // A document that is no text, which a share of a former version may hold, is taken in its text form.
+                std::vector<std::string> documents = unpack_documents(store.get_part(get<std::string>(in)), 10000000,
+                    true);
                 if (!documents.empty())
                     e->data_ = std::make_shared<const std::vector<std::string>>(std::move(documents));
                 e->data_revision_ = get<unsigned long long>(in);
@@ -1298,11 +1386,68 @@ namespace training
                     if (!(j->is_null() || j->is_object()))
                         throw schema_error("checkpoint: a state of the generation out of its form");
             }
+            if (version >= 13)
+            {
+                e->secure_answered_round_ = get<long long>(in);
+                const std::vector<std::string> answered = get<std::vector<std::string>>(in);
+                if (answered.size() > 4096)
+                    throw schema_error("checkpoint: answered attempts out of bounds");
+                e->secure_answered_.insert(answered.begin(), answered.end());
+            }
+            if (version >= 14)
+            {
+                e->managed_body_ = get_json(in);
+                e->managed_state_ = get_json(in);
+                e->managed_told_ = get_json(in);
+                e->managed_told_at_ = get<long long>(in);
+                /*
+                    The configuration as the wire checked it when it came, and for this member; one the schema of this
+                    release refuses is left out, its master giving it again at the next revision or request of the
+                    state. A state out of the schema of a report reads as none, so that no report fails on it.
+                */
+                if (!e->managed_body_.is_null())
+                {
+                    bool fits = false;
+                    try
+                    {
+                        check_body("managed", e->managed_body_);
+                        fits = e->managed_body_["student"].as_string() == e->sign_.key_id();
+                    }
+                    catch (const schema_error&)
+                    {
+                    }
+                    if (!fits)
+                        e->managed_body_ = json();
+                }
+                for (json* j : {&e->managed_state_, &e->managed_told_})
+                    if (!j->is_null() && !managed_report_form(*j))
+                        *j = json();
+            }
+            if (version >= 15)
+            {
+                const std::string own = store.get_part(get<std::string>(in));
+                if (!own.empty())
+                    e->own_ = floats_from_bytes(own, e->layout_.size());
+                e->own_rev_ = get<unsigned long long>(in);
+            }
             e->outbox_.load(in, store);
             end_record(in);
         });
         if (e->have_state_ && e->state_.size() != e->layout_.size())
             throw schema_error("checkpoint: a state of another layout");
+        /*
+            A member of a session by fragments whose record kept no state of its own, written before it first trained,
+            takes the state of the session, as it would at a resynchronization (0.16.0); a record of an earlier
+            version holds no session by fragments, and an own state of another layout fails the restore.
+        */
+        if (e->settings_.fragments_of(e->layout_).count() > 1 && e->have_state_ &&
+                e->own_.size() != e->state_.size())
+        {
+            e->own_ = e->state_;
+            ++e->own_rev_;
+        }
+        else if (e->settings_.fragments_of(e->layout_).count() <= 1)
+            e->own_.clear();
         e->saved_ = true;
         e->saved_revision_ = e->outbox_.revision();
         return e;

@@ -2,6 +2,7 @@
 // License: Boost Software License   See LICENSE.txt for the full license.
 
 #include <dlib/cuda/avx2_dlib.h>
+#include <dlib/cuda/avx2_kernels.h>
 #include <dlib/cuda/cpu_dlib.h>
 #include <dlib/cuda/cpu_gguf.h>
 #include <dlib/cuda/gguf_blocks.h>
@@ -403,6 +404,82 @@ namespace
         DLIB_TEST_MSG(worst_error < 1e-5, "tt::gemm over the channels: " << worst_error);
     }
 
+    // The recurrence of the gated delta networks and its gradient, through the kernels and through the loops.
+    void test_gated_delta_rule (
+    )
+    {
+        dlib::rand rnd(19);
+        struct shape { long B, T, Hk, Dk, Hv, Dv, chunk; bool normalize; };
+        // The last shape keeps no checkpoint in its forward pass (chunk 0), its gradient taking chunks of four.
+        const shape shapes[] = { {2, 37, 2, 16, 4, 20, 8, true}, {1, 64, 1, 64, 2, 64, 16, false},
+            {2, 9, 3, 8, 3, 7, 4, true}, {1, 5, 1, 3, 2, 9, 5, false}, {1, 11, 1, 8, 1, 8, 0, true} };
+        for (const shape& z : shapes)
+        {
+            resizable_tensor qkv(z.B, 1, z.T, 2 * z.Hk * z.Dk + z.Hv * z.Dv), gates(z.B, 1, z.T, 2 * z.Hv);
+            float* in = qkv.host_write_only();
+            for (size_t i = 0; i < qkv.size(); ++i)
+                in[i] = static_cast<float>(rnd.get_random_gaussian());
+            // Keys of a norm near one without the normalization, so that the recurrence stays bounded.
+            if (!z.normalize)
+                for (long n = 0; n < z.B * z.T; ++n)
+                    for (long i = 0; i < z.Hk * z.Dk; ++i)
+                        in[n * qkv.nc() + z.Hk * z.Dk + i] /= std::sqrt(static_cast<float>(z.Dk));
+            float* g = gates.host_write_only();
+            for (long n = 0; n < z.B * z.T; ++n)
+                for (long h = 0; h < z.Hv; ++h)
+                {
+                    g[n * 2 * z.Hv + h] = static_cast<float>(-0.5 * rnd.get_random_double());
+                    g[n * 2 * z.Hv + z.Hv + h] = static_cast<float>(0.05 + 0.9 * rnd.get_random_double());
+                }
+            const float scale = 1.0f / std::sqrt(static_cast<float>(z.Dk));
+            resizable_tensor state_a(z.B, z.Hv, z.Dk, z.Dv), state_b;
+            float* sp = state_a.host_write_only();
+            for (size_t i = 0; i < state_a.size(); ++i)
+                sp[i] = static_cast<float>(0.1 * rnd.get_random_gaussian());
+            state_b = state_a;
+            resizable_tensor out_a, out_b, check_a, check_b;
+            cpu::gated_delta_rule(out_a, state_a, check_a, qkv, gates, z.Hk, z.Dk, z.Hv, scale, z.normalize, z.chunk);
+            cpu::gated_delta_rule(out_b, state_b, check_b, qkv, gates, z.Hk, z.Dk, z.Hv, scale, z.normalize, z.chunk,
+                &avx2::kernels::delta_rule_token);
+            DLIB_TEST_MSG(worst(out_a, out_b) < 1e-5 && worst(state_a, state_b) < 1e-5 &&
+                worst(check_a, check_b) < 1e-5, "gated_delta_rule, " << z.Dk << " x " << z.Dv << ": "
+                << worst(out_a, out_b) << " " << worst(state_a, state_b) << " " << worst(check_a, check_b));
+            resizable_tensor no_state;
+#if !defined(DLIB_USE_CUDA) && !defined(DLIB_USE_NPU)
+            // The tensor tools take the kernels on this processor; a build for a device computes there instead.
+            resizable_tensor out_t, check_t;
+            resizable_tensor out_c, check_c;
+            tt::gated_delta_rule(out_t, no_state, check_t, qkv, gates, z.Hk, z.Dk, z.Hv, scale, z.normalize,
+                z.chunk);
+            cpu::gated_delta_rule(out_c, no_state, check_c, qkv, gates, z.Hk, z.Dk, z.Hv, scale, z.normalize,
+                z.chunk, &avx2::kernels::delta_rule_token);
+            DLIB_TEST(max(abs(mat(out_t) - mat(out_c))) == 0);
+#endif
+            // The gradients, from the checkpoints of a pass without state.
+            resizable_tensor gi(z.B, 1, z.T, z.Hv * z.Dv);
+            float* gp = gi.host_write_only();
+            for (size_t i = 0; i < gi.size(); ++i)
+                gp[i] = static_cast<float>(rnd.get_random_gaussian());
+            resizable_tensor dqkv_a, dgates_a, dqkv_b, dgates_b;
+            dqkv_a.copy_size(qkv);
+            dgates_a.copy_size(gates);
+            dqkv_b.copy_size(qkv);
+            dgates_b.copy_size(gates);
+            dqkv_a = 0;
+            dqkv_b = 0;
+            const long chunk = z.chunk > 0 ? z.chunk : 4;
+            resizable_tensor out_g, check_g;
+            cpu::gated_delta_rule(out_g, no_state, check_g, qkv, gates, z.Hk, z.Dk, z.Hv, scale, z.normalize, chunk);
+            cpu::gated_delta_rule_gradient(dqkv_a, dgates_a, gi, qkv, gates, check_g, z.Hk, z.Dk, z.Hv, scale,
+                z.normalize, chunk);
+            cpu::gated_delta_rule_gradient(dqkv_b, dgates_b, gi, qkv, gates, check_g, z.Hk, z.Dk, z.Hv, scale,
+                z.normalize, chunk, &avx2::kernels::delta_rule_token, &avx2::kernels::delta_rule_token_gradient);
+            DLIB_TEST_MSG(worst(dqkv_a, dqkv_b) < 1e-4 && worst(dgates_a, dgates_b) < 1e-4,
+                "gated_delta_rule_gradient, " << z.Dk << " x " << z.Dv << ": " << worst(dqkv_a, dqkv_b) << " "
+                << worst(dgates_a, dgates_b));
+        }
+    }
+
     class avx2_tester : public tester
     {
     public:
@@ -436,6 +513,8 @@ namespace
             test_gemm();
             print_spinner();
             test_gemm_of_tensors();
+            print_spinner();
+            test_gated_delta_rule();
         }
     } a;
 

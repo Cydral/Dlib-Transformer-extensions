@@ -119,7 +119,9 @@ namespace dlib
         );
         /*!
             requires
-                - vocab_bound > eos_id, table_base > 1, layer_index >= 0
+                - vocab_bound > eos_id, 1 < table_base <= 2^24, 0 <= layer_index <= 4096: the
+                  bounds deserialize() takes, which keep the drawing of the tables of a layer
+                  read from a stream within those of the largest network
             ensures
                 - vocab_bound is larger than every token identifier the layer reads; eos_id is the
                   end of text that cuts the n-grams, -1 for none (the tokens before the start of a

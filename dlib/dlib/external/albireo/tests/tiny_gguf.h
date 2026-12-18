@@ -94,6 +94,17 @@ namespace albireo_test
             return *this;
         }
 
+        /*
+            The control tokens of the channels of Olala in the vocabulary, in the place of padding
+            tokens: with build_hybrid(), whose template names them, the model takes the channels
+            format.
+        */
+        tiny_gguf_writer& channel_tokens(bool on)
+        {
+            channel_tokens_ = on;
+            return *this;
+        }
+
         // Biases of the queries, keys and values in every layer, as the models of Qwen2 have.
         tiny_gguf_writer& biases(bool on)
         {
@@ -163,7 +174,7 @@ namespace albireo_test
             const std::string arch = experts_ > 0 ? "qwen3moe" : "qwen3";
             std::vector<std::string> tokens;
             std::vector<int32_t> types;
-            const long vocab = vocabulary(tokens, types);
+            const long vocab = vocabulary(tokens, types, channel_tokens_);
 
             std::vector<tensor> list;
             list.push_back({ "token_embd.weight", { uint64_t(d), uint64_t(vocab) } });
@@ -262,7 +273,7 @@ namespace albireo_test
             const std::string types = "MVMV";
             std::vector<std::string> tokens;
             std::vector<int32_t> token_types;
-            const long vocab = vocabulary(tokens, token_types);
+            const long vocab = vocabulary(tokens, token_types, channel_tokens_);
 
             auto u = [](long v) { return static_cast<uint64_t>(v); };
             std::vector<tensor> list;
@@ -412,7 +423,7 @@ namespace albireo_test
             const std::string types = "GAGA";
             std::vector<std::string> tokens;
             std::vector<int32_t> token_types;
-            const long vocab = vocabulary(tokens, token_types);
+            const long vocab = vocabulary(tokens, token_types, channel_tokens_);
 
             auto u = [](long v) { return static_cast<uint64_t>(v); };
             std::vector<tensor> list;
@@ -571,6 +582,7 @@ namespace albireo_test
         }
 
         long head_dim_ = 16;
+        bool channel_tokens_ = false;
         bool biases_ = false;
         long experts_ = 0;
         long experts_used_ = 0;
@@ -676,7 +688,7 @@ namespace albireo_test
         }
 
         // The byte-level vocabulary with its control tokens, padded to a multiple of 32; returns its size.
-        static long vocabulary(std::vector<std::string>& tokens, std::vector<int32_t>& types)
+        static long vocabulary(std::vector<std::string>& tokens, std::vector<int32_t>& types, bool channels)
         {
             tokens = byte_tokens();
             types.assign(tokens.size(), 1);
@@ -685,6 +697,12 @@ namespace albireo_test
                 "<think>", "</think>" };
             for (const char* t : control) { tokens.push_back(t); types.push_back(3); }
             for (const char* t : user_defined) { tokens.push_back(t); types.push_back(4); }
+            if (channels)
+                for (const char* t : { "<|channel_start|>", "<|channel_end|>", "<|content|>" })
+                {
+                    tokens.push_back(t);
+                    types.push_back(3);
+                }
             while (tokens.size() % 32 != 0)
             {
                 tokens.push_back("[PAD" + std::to_string(tokens.size()) + "]");

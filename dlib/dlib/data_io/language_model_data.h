@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <unordered_map>
 #include <unordered_set>
 #include "../unicode/unicode_text.h"
@@ -1558,6 +1559,374 @@ namespace dlib
         }
         flush();
     }
+
+    // ---------------------------------------------------------------------------------
+    // Near duplicates
+    // ---------------------------------------------------------------------------------
+
+    const std::size_t minhash_size = 64;
+
+    namespace impl
+    {
+        // The finalizer of splitmix64: a fixed mixing of the bits, the same on every platform.
+        inline std::uint64_t mix64(std::uint64_t x)
+        {
+            x += 0x9E3779B97F4A7C15ull;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            return x ^ (x >> 31);
+        }
+
+        // The hash functions of text_minhash(): an odd multiplier and an offset each, drawn once from fixed seeds.
+        struct minhash_functions
+        {
+            std::uint64_t a[minhash_size];
+            std::uint64_t b[minhash_size];
+            minhash_functions()
+            {
+                for (std::size_t i = 0; i < minhash_size; ++i)
+                {
+                    a[i] = mix64(2 * i + 1) | 1;
+                    b[i] = mix64(2 * i + 2);
+                }
+            }
+        };
+
+        inline const minhash_functions& minhash_table()
+        {
+            static const minhash_functions table;
+            return table;
+        }
+    }
+
+    inline std::vector<std::uint16_t> text_minhash(
+        const std::string& text,
+        std::size_t shingle = 5)
+    {
+        if (shingle == 0) shingle = 1;
+        // The words of the text, runs of letters and digits in lower case, each hashed once.
+        std::vector<std::uint64_t> words;
+        std::string word;
+        auto end_word = [&]() {
+            if (word.empty()) return;
+            words.push_back(impl::fnv1a(word));
+            word.clear();
+        };
+        std::size_t i = 0;
+        while (i < text.size())
+        {
+            const char32_t c = unicode_text::utf8_next(text, i);
+            if (unicode_text::is_letter(c))
+                unicode_text::utf8_append(word, impl::lower_letter(c));
+            else if (unicode_text::is_ascii_digit(c))
+                word += static_cast<char>(c);
+            else
+                end_word();
+        }
+        end_word();
+        std::vector<std::uint16_t> out(minhash_size, 0xFFFF);
+        if (words.empty()) return out;
+        const std::size_t k = std::min(shingle, words.size());
+        const impl::minhash_functions& f = impl::minhash_table();
+        // For each function, the smallest value it gives a sequence of words and that sequence.
+        std::uint64_t low[minhash_size], chosen[minhash_size];
+        for (std::size_t j = 0; j < minhash_size; ++j)
+        {
+            low[j] = ~0ull;
+            chosen[j] = 0;
+        }
+        for (std::size_t s = 0; s + k <= words.size(); ++s)
+        {
+            std::uint64_t h = 1469598103934665603ull;
+            for (std::size_t j = s; j < s + k; ++j) h = (h ^ words[j]) * 1099511628211ull;
+            h = impl::mix64(h);
+            for (std::size_t j = 0; j < minhash_size; ++j)
+            {
+                const std::uint64_t v = f.a[j] * h + f.b[j];
+                if (v < low[j])
+                {
+                    low[j] = v;
+                    chosen[j] = h;
+                }
+            }
+        }
+        // Sixteen bits of the sequence each function chose: two texts agree there when they hold that sequence.
+        for (std::size_t j = 0; j < minhash_size; ++j)
+            out[j] = static_cast<std::uint16_t>(chosen[j] >> 48);
+        return out;
+    }
+
+    inline double minhash_similarity(
+        const std::vector<std::uint16_t>& a,
+        const std::vector<std::uint16_t>& b)
+    {
+        if (a.empty() || a.size() != b.size()) return 0;
+        std::size_t same = 0;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            same += a[i] == b[i] ? 1 : 0;
+        return static_cast<double>(same) / static_cast<double>(a.size());
+    }
+
+    class near_duplicate_index
+    {
+    public:
+        explicit near_duplicate_index(
+            double threshold = 0.8) :
+            threshold_(std::min(1.0, std::max(0.0, threshold)))
+        {
+            needed_ = static_cast<std::size_t>(std::ceil(threshold_ * minhash_size - 1e-9));
+            cells_.assign(1024, cell());
+        }
+
+        near_duplicate_index(const near_duplicate_index&) = default;
+
+        // A copy that fails leaves the index assigned as it was.
+        near_duplicate_index& operator=(
+            const near_duplicate_index& other)
+        {
+            if (this != &other)
+            {
+                near_duplicate_index copy(other);
+                swap(copy);
+            }
+            return *this;
+        }
+
+        // A move leaves the index moved from empty, of the same threshold.
+        near_duplicate_index(
+            near_duplicate_index&& other) :
+            threshold_(other.threshold_), needed_(other.needed_)
+        {
+            swap(other);
+        }
+
+        near_duplicate_index& operator=(
+            near_duplicate_index&& other)
+        {
+            if (this != &other)
+            {
+                near_duplicate_index taken(std::move(other));
+                swap(taken);
+            }
+            return *this;
+        }
+
+        double threshold() const { return threshold_; }
+        std::size_t size() const { return slot_of_.size(); }
+        bool contains(unsigned long id) const { return slot_of_.count(id) != 0; }
+
+        void clear()
+        {
+            near_duplicate_index fresh(threshold_);
+            swap(fresh);
+        }
+
+        void add(
+            unsigned long id,
+            const std::vector<std::uint16_t>& signature)
+        {
+            if (signature.size() != minhash_size)
+                throw std::invalid_argument("near_duplicate_index::add: a signature of text_minhash() is expected");
+            if (cells_.empty())
+                cells_.assign(1024, cell());
+            /*
+                The slots of removed and replaced documents go once they outnumber the others, as remove() decides, and
+                the bound comes next, those slots given back if they make room: a refusal changes nothing.
+            */
+            if ((dead_ > 1024 && dead_ > slot_of_.size()) || (ids_.size() >= max_slots && dead_ > 0))
+                compact();
+            if (ids_.size() >= max_slots)
+                throw std::length_error("near_duplicate_index::add: too many documents");
+            // The table grown beforehand for the sixteen keys, so that linking them allocates nothing.
+            while (4 * (used_ + bands) > 3 * cells_.size())
+                grow();
+            const std::uint32_t slot = static_cast<std::uint32_t>(ids_.size());
+            const auto existing = slot_of_.find(id);
+            const bool had = existing != slot_of_.end();
+            const std::uint32_t former = had ? existing->second : 0;
+            try
+            {
+                ids_.push_back(id);
+                live_.push_back(true);
+                values_.insert(values_.end(), signature.begin(), signature.end());
+                next_.resize(next_.size() + bands, none);
+                slot_of_[id] = slot;
+            }
+            catch (...)
+            {
+                // A memory that lacked: the slot goes whole, the index as it was.
+                ids_.resize(slot);
+                live_.resize(slot);
+                values_.resize(static_cast<std::size_t>(slot) * minhash_size);
+                next_.resize(static_cast<std::size_t>(slot) * bands);
+                throw;
+            }
+            // The former signature of id leaves once nothing can fail any more.
+            if (had)
+            {
+                live_[former] = false;
+                ++dead_;
+            }
+            for (std::size_t b = 0; b < bands; ++b)
+                link(band_key(signature.data(), b), static_cast<std::uint32_t>(slot * bands + b));
+        }
+
+        bool remove(
+            unsigned long id)
+        {
+            const auto it = slot_of_.find(id);
+            if (it == slot_of_.end()) return false;
+            live_[it->second] = false;
+            slot_of_.erase(it);
+            ++dead_;
+            // The slots of the documents removed go once they outnumber the others.
+            if (dead_ > 1024 && dead_ > slot_of_.size()) compact();
+            return true;
+        }
+
+        bool find(
+            const std::vector<std::uint16_t>& signature,
+            unsigned long& id,
+            double* similarity = nullptr) const
+        {
+            if (signature.size() != minhash_size || cells_.empty()) return false;
+            std::vector<std::uint32_t> candidates;
+            if (needed_ + bands <= minhash_size)
+            {
+                // A threshold of 0.75 or less: a document may disagree once in every band and still pass it, so
+                // that every document held is compared.
+                for (std::size_t slot = 0; slot < ids_.size(); ++slot)
+                    if (live_[slot]) candidates.push_back(static_cast<std::uint32_t>(slot));
+            }
+            else
+            {
+                for (std::size_t b = 0; b < bands; ++b)
+                {
+                    const std::size_t c = locate(band_key(signature.data(), b));
+                    if (cells_[c].head == none) continue;
+                    for (std::uint32_t e = cells_[c].head; e != none; e = next_[e])
+                        if (e % bands == b && live_[e / bands])
+                            candidates.push_back(static_cast<std::uint32_t>(e / bands));
+                }
+            }
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+            std::size_t best = 0;
+            std::uint32_t chosen = none;
+            for (const std::uint32_t slot : candidates)
+            {
+                const std::uint16_t* v = &values_[static_cast<std::size_t>(slot) * minhash_size];
+                std::size_t same = 0;
+                for (std::size_t i = 0; i < minhash_size; ++i)
+                    same += v[i] == signature[i] ? 1 : 0;
+                // The most similar one, the earliest added among equals.
+                if (same >= needed_ && same > best)
+                {
+                    best = same;
+                    chosen = slot;
+                }
+            }
+            if (chosen == none) return false;
+            id = ids_[chosen];
+            if (similarity) *similarity = static_cast<double>(best) / minhash_size;
+            return true;
+        }
+
+    private:
+        // Sixteen bands of four values: two texts of a similarity of 0.8 share one with a probability above 0.999.
+        enum : std::size_t { bands = 16, rows = minhash_size / 16, max_slots = 0xFFFFFFFFu / 16 - 1 };
+        enum : std::uint32_t { none = 0xFFFFFFFFu };
+
+        struct cell
+        {
+            std::uint64_t key = 0;
+            std::uint32_t head = none;
+        };
+
+        static std::uint64_t band_key(
+            const std::uint16_t* values,
+            std::size_t band)
+        {
+            std::uint64_t k = 0;
+            for (std::size_t r = 0; r < rows; ++r)
+                k = (k << 16) | values[band * rows + r];
+            return impl::mix64(k ^ (static_cast<std::uint64_t>(band) << 58));
+        }
+
+        std::size_t locate(
+            std::uint64_t key) const
+        {
+            const std::size_t mask = cells_.size() - 1;
+            std::size_t c = static_cast<std::size_t>(key) & mask;
+            while (cells_[c].head != none && cells_[c].key != key)
+                c = (c + 1) & mask;
+            return c;
+        }
+
+        void link(
+            std::uint64_t key,
+            std::uint32_t entry)
+        {
+            std::size_t c = locate(key);
+            if (cells_[c].head == none)
+            {
+                // At most three cells in four taken, the table doubling beyond.
+                if (4 * (used_ + 1) > 3 * cells_.size())
+                {
+                    grow();
+                    c = locate(key);
+                }
+                cells_[c].key = key;
+                ++used_;
+            }
+            next_[entry] = cells_[c].head;
+            cells_[c].head = entry;
+        }
+
+        void grow()
+        {
+            std::vector<cell> old(2 * cells_.size(), cell());
+            old.swap(cells_);
+            for (const cell& c : old)
+                if (c.head != none) cells_[locate(c.key)] = c;
+        }
+
+        void compact()
+        {
+            near_duplicate_index fresh(threshold_);
+            for (std::size_t slot = 0; slot < ids_.size(); ++slot)
+                if (live_[slot])
+                    fresh.add(ids_[slot], std::vector<std::uint16_t>(values_.begin() + slot * minhash_size,
+                        values_.begin() + (slot + 1) * minhash_size));
+            swap(fresh);
+        }
+
+        void swap(
+            near_duplicate_index& other)
+        {
+            std::swap(threshold_, other.threshold_);
+            std::swap(needed_, other.needed_);
+            cells_.swap(other.cells_);
+            std::swap(used_, other.used_);
+            next_.swap(other.next_);
+            values_.swap(other.values_);
+            ids_.swap(other.ids_);
+            live_.swap(other.live_);
+            slot_of_.swap(other.slot_of_);
+            std::swap(dead_, other.dead_);
+        }
+
+        double threshold_ = 0.8;
+        std::size_t needed_ = 0;
+        std::vector<cell> cells_;
+        std::size_t used_ = 0;
+        std::vector<std::uint32_t> next_;
+        std::vector<std::uint16_t> values_;
+        std::vector<unsigned long> ids_;
+        std::vector<bool> live_;
+        std::unordered_map<unsigned long, std::uint32_t> slot_of_;
+        std::size_t dead_ = 0;
+    };
 
     // ---------------------------------------------------------------------------------
     // Fine-tuning datasets

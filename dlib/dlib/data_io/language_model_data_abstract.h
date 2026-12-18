@@ -681,6 +681,143 @@ namespace dlib
 
 // ----------------------------------------------------------------------------------------
 
+    const std::size_t minhash_size = 64;
+
+    std::vector<std::uint16_t> text_minhash(
+        const std::string& text,
+        std::size_t shingle = 5
+    );
+    /*!
+        requires
+            - text is UTF-8.
+        ensures
+            - Returns the MinHash signature of text, minhash_size values of 16 bits: the
+              words of text are its runs of letters and of the digits 0 to 9, letters in
+              lower case, and each value names the sequence of shingle consecutive words
+              (all the words when text holds fewer) that a hash function of its own ranks
+              first.
+            - Two texts agree on a value with the probability that a sequence of words
+              drawn from those of both texts belongs to each: minhash_similarity() of two
+              signatures estimates the Jaccard similarity of the sets of sequences of
+              their texts, with a standard error of 0.0625 at most for 64 values.
+            - The hash functions are fixed: the signature of a text is the same on every
+              platform and from one release to the next, so that signatures may be kept
+              and compared later.
+            - A text without words returns minhash_size values of 0xFFFF, so that any two
+              such texts have a similarity of 1: a caller that indexes texts sets aside those
+              without words first. shingle 0 counts as 1.
+            - The letters are those that the tables of unicode_text tell letters, which a
+              release that extends those tables extends as well; the digits are the ten of
+              ASCII.
+            - Runs in a time linear in the length of text: shingle hashes and 64 products
+              for each sequence of words.
+    !*/
+
+    double minhash_similarity(
+        const std::vector<std::uint16_t>& a,
+        const std::vector<std::uint16_t>& b
+    );
+    /*!
+        ensures
+            - Returns the share of the positions where a and b hold the same value, 0
+              when their sizes differ or are 0.
+    !*/
+
+    class near_duplicate_index
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                Documents held by their signatures (text_minhash()), so that those of a
+                similarity of threshold() or more to a signature are found. Above a
+                threshold of 0.75 a signature is not compared to every other: the 64
+                values of a signature form 16 bands of 4 (locality-sensitive hashing),
+                and only the documents that share a band with it are compared on their
+                whole signatures. Two texts of a similarity of 0.8 share a band with a
+                probability above 0.999, two of 0.5 with a probability of 0.64, those
+                last ones then set aside by the comparison. At 0.75 or below, find()
+                compares every document held.
+
+                Each document takes from 0.7 to 1 KB, more while the documents removed or
+                replaced wait for the compaction of their slots, which comes once they
+                outnumber the others and number more than 1,024. A move leaves the index
+                moved from empty, of the same threshold. The object is not thread safe.
+        !*/
+    public:
+        explicit near_duplicate_index(
+            double threshold = 0.8
+        );
+        /*!
+            ensures
+                - #threshold() == threshold, brought within [0, 1].
+                - #size() == 0.
+        !*/
+
+        double threshold() const;
+        std::size_t size() const;
+        /*!
+            ensures
+                - Returns the number of documents held.
+        !*/
+
+        bool contains(
+            unsigned long id
+        ) const;
+
+        void add(
+            unsigned long id,
+            const std::vector<std::uint16_t>& signature
+        );
+        /*!
+            requires
+                - signature.size() == minhash_size
+            ensures
+                - Holds the document id with signature, in place of its former signature
+                  when it held it already. The slots of the documents removed and replaced
+                  are compacted first once they outnumber the others.
+            throws
+                - std::invalid_argument when signature has another size, std::length_error
+                  beyond 268,435,454 documents, std::bad_alloc: the index then stays as it
+                  was.
+        !*/
+
+        bool remove(
+            unsigned long id
+        );
+        /*!
+            ensures
+                - Removes the document id; returns false when it was not held.
+            throws
+                - std::bad_alloc from the compaction of the slots, the document removed all
+                  the same.
+        !*/
+
+        bool find(
+            const std::vector<std::uint16_t>& signature,
+            unsigned long& id,
+            double* similarity = nullptr
+        ) const;
+        /*!
+            ensures
+                - Returns true when a document held agrees with signature on a share of
+                  its values of threshold() or more: #id is the one that agrees most,
+                  the earliest added among equals, and #*similarity, when given, that
+                  share. Above a threshold of 0.75, the documents compared are those that
+                  share a band with signature, all such documents among them; at 0.75 or
+                  below, a document may disagree once in every band, and every document
+                  held is compared.
+                - Returns false otherwise, and for a signature of another size.
+        !*/
+
+        void clear(
+        );
+        /*!
+            ensures
+                - #size() == 0, threshold() unchanged.
+        !*/
+    };
+
+// ----------------------------------------------------------------------------------------
+
     struct supervised_example
     {
         /*!

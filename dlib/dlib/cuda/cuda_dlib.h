@@ -1062,6 +1062,31 @@ namespace dlib
 
     // ----------------------------------------------------------------------------------------
 
+        void log_softmax_rows (
+            std::vector<float>& lse,
+            std::vector<float>& target_log_probs,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets
+        );
+
+        void add_softmax_rows_gradient (
+            tensor& grad,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            const std::vector<float>& lse,
+            const std::vector<float>& coefficients
+        );
+        /*!
+            The functions of the same names of tensor_tools.h, one block of threads a row: the
+            logits stay on the device, the rows, targets, log-sum-exps and coefficients going
+            to it and two values a row coming back.  The reductions of a row follow an order
+            that never changes, so that two calls give the same values.
+        !*/
+
+    // ----------------------------------------------------------------------------------------
+
         class compute_loss_cross_entropy_per_token
         {
             /*!

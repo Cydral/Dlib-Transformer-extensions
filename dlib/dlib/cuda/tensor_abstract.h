@@ -691,8 +691,6 @@ namespace dlib
             size_t offset = 0
         ) const;
         /*!
-            requires
-                - offset+size() <= t.size()
             ensures
                 - Returns a tensor that simply aliases the elements of t beginning with t's
                   offset'th element.  Specifically, this function returns an aliasing
@@ -705,6 +703,9 @@ namespace dlib
                     - T.host()   == t.host()+offset
                     - T.device() == t.device()+offset
                     - &T.annotation() == &t.annotation()
+            throws
+                - dlib::error if offset+size() > t.size(): a view beyond the tensor it views,
+                  which a layer read from damaged bytes may hold, is refused in every build.
         !*/
 
         alias_tensor_const_instance operator() (
@@ -712,11 +713,11 @@ namespace dlib
             size_t offset = 0
         ) const;
         /*!
-            requires
-                - offset+size() <= t.size()
             ensures
                 - This function is identical to the above version of operator() except that 
                   it takes and returns const tensors instead of non-const tensors.
+            throws
+                - dlib::error if offset+size() > t.size().
         !*/
     };
 

@@ -24,15 +24,18 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 #include <sstream>
+#include <dlib/data_io/distillation_traces.h>
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
 #include <sys/stat.h>
@@ -51,6 +54,10 @@
 #include "../core/round.h"
 #include "../core/schema.h"
 #include "../core/session_runner.h"
+#include "../core/journal.h"
+#include "../core/student_corpus.h"
+#include "../core/wire.h"
+#include "../core/workspace.h"
 #include "worker_process.h"
 
 using namespace albireo;
@@ -159,6 +166,130 @@ namespace
                 bpe.encode(turns[1].text).size());
             check(tokens == expected, "a dialogue takes the marks of the template of the Cygnus models around its "
                 "turns (" + std::to_string(tokens) + " tokens, " + std::to_string(expected) + " expected)");
+        }
+        /*
+            The probabilities of a teacher on the answers of a dialogue (0.17.0): the worker aligns them with the
+            tokens of the session into chunks, the dialogue taking the tokens it takes without them; scores that do
+            not write their answer give no chunk, the dialogue kept all the same. A session of bytes, which learns
+            the examples, holds chunks as well, and a model trains on the chunks of its windows.
+        */
+        {
+            dlib::bpe_tokenizer bpe;
+            bpe.train(text, 300, 0, false);
+            std::ostringstream out;
+            serialize(bpe, out);
+            send_tokenizer(c, "bpe", out.str());
+            const std::string question = "Shall I compare thee to a summer's day?";
+            const std::string answer = "Thou art more lovely and more temperate, rough winds do shake the buds.";
+            // The teacher writes the answer in pieces of three bytes, the last one shorter.
+            std::vector<int> bytes;
+            std::vector<float> values;
+            for (size_t at = 0; at < answer.size(); at += 3)
+            {
+                bytes.push_back(static_cast<int>(std::min<size_t>(3, answer.size() - at)));
+                values.push_back(-0.2f);
+            }
+            dialogue_turn q{"question", question}, a{"answer", answer};
+            const long long plain = send_text(c, encode_dialogue({q, a}));
+            a.scores = encode_teacher_scores(bytes, values);
+            long long chunks = -1;
+            const long long scored = send_text(c, encode_dialogue({q, a}), nullptr, &chunks);
+            check(scored - plain == plain && chunks > 0, "the scores of an answer give chunks, and no token (" +
+                std::to_string(chunks) + " chunks, " + std::to_string(scored - plain) + " tokens for " +
+                std::to_string(plain) + ")");
+            std::vector<int> longer = bytes;
+            longer.back() += 1;
+            a.scores = encode_teacher_scores(longer, values);
+            long long after = -1;
+            const long long kept = send_text(c, encode_dialogue({q, a}), nullptr, &after);
+            check(kept - scored == plain && after == chunks, "scores that do not write their answer give no chunk, "
+                "and the dialogue is kept");
+
+            send_tokenizer(c, "bytes", "", true);
+            a.scores = encode_teacher_scores(bytes, values);
+            long long held = 0;
+            for (int k = 0; k < 8; ++k)
+            {
+                dialogue_turn qk{"question", question + " Case " + std::to_string(k) + "."};
+                send_text(c, encode_dialogue({qk, a}), nullptr, &held);
+            }
+            training_options to;
+            to.held_out = 0.25;
+            remote_trainable with_chunks(c, "cygnus-test", to);
+            const double first = with_chunks.train_steps(4, 4, nullptr);
+            check(held > 0 && std::isfinite(first), "the examples of a session of bytes hold chunks, which a model "
+                "trains on (" + std::to_string(held) + " chunks, loss " + std::to_string(first) + ")");
+
+            /*
+                The chunks of each form, against those dlib::align_token_chunks() gives on the answer alone: a document
+                of bytes holds the chunks of each scored answer of a conversation behind the marks of its turns, as an
+                example of bytes and of the tokenizer of the session holds those of its answer.
+            */
+            std::vector<long> teacher_ends;
+            long at = 0;
+            for (int b : bytes)
+                teacher_ends.push_back(at += b);
+            const auto expected_chunks = [&](const std::vector<long>& session_ends) {
+                return static_cast<long long>(dlib::align_token_chunks(answer, teacher_ends, session_ends).size());
+            };
+            std::vector<long> byte_ends;
+            for (size_t k = 1; k <= answer.size(); ++k)
+                byte_ends.push_back(static_cast<long>(k));
+            std::vector<long> bpe_ends;
+            long bpe_at = 0;
+            for (int t : bpe.encode(answer))
+                bpe_ends.push_back(bpe_at += static_cast<long>(bpe.decode(t, true).size()));
+            const dialogue_turn follow{"question", "And then?"};
+            const std::vector<dialogue_turn> conversation = {q, a, follow, a};
+
+            send_tokenizer(c, "bytes", "", false);
+            long long held_bytes = -1;
+            send_text(c, encode_dialogue(conversation), nullptr, &held_bytes);
+            check(held_bytes == 2 * expected_chunks(byte_ends), "a document of bytes holds the chunks of each scored "
+                "answer of a conversation (" + std::to_string(held_bytes) + " for " +
+                std::to_string(2 * expected_chunks(byte_ends)) + ")");
+
+            send_tokenizer(c, "bpe", out.str(), false);
+            long long held_bpe = -1;
+            send_text(c, encode_dialogue(conversation), nullptr, &held_bpe);
+            check(held_bpe == 2 * expected_chunks(bpe_ends), "a document of the tokenizer of the session holds the "
+                "chunks of each scored answer of a conversation (" + std::to_string(held_bpe) + " for " +
+                std::to_string(2 * expected_chunks(bpe_ends)) + ")");
+
+            send_tokenizer(c, "bpe", out.str(), true);
+            long long held_example = -1;
+            send_text(c, encode_dialogue({q, a}), nullptr, &held_example);
+            check(held_example == expected_chunks(bpe_ends), "an example of the tokenizer of the session holds the "
+                "chunks of its answer (" + std::to_string(held_example) + " for " +
+                std::to_string(expected_chunks(bpe_ends)) + ")");
+
+            /*
+                The bound of the tokens of the worker counts the five bytes a token of a stream that holds chunks, two
+                and a half tokens more of 16 bits: in a bound of three dialogues of bytes, three scored dialogues are
+                kept without their chunks, which would not fit; in a bound of four, the first one keeps them, and
+                the second one, which would take seven, finds the stream full.
+            */
+            dialogue_turn bare = a;
+            bare.scores.clear();
+            const long long one = static_cast<long long>(encode_dialogue({q, bare}).size());
+            send_tokenizer(c, "bytes", "", false, 3 * one + 2);
+            bool full = false;
+            int kept_without = 0;
+            long long chunks_without = -1;
+            for (int k = 0; k < 3; ++k)
+            {
+                send_text(c, encode_dialogue({q, a}), &full, &chunks_without);
+                kept_without += full ? 0 : 1;
+            }
+            send_tokenizer(c, "bytes", "", false, 4 * one);
+            long long chunks_with = -1;
+            bool first_full = true, second_full = false;
+            send_text(c, encode_dialogue({q, a}), &first_full, &chunks_with);
+            send_text(c, encode_dialogue({q, a}), &second_full);
+            check(kept_without == 3 && chunks_without == 0 && !first_full && chunks_with > 0 && second_full,
+                "the bound of the tokens of the worker counts the bytes of the chunks (" +
+                std::to_string(kept_without) + " dialogues kept without chunks, then " + std::to_string(chunks_with) +
+                " chunks and a full stream)");
         }
         /*
             A dialogue of one exchange, in a session that learns examples (D30), is an example of the template of
@@ -685,6 +816,347 @@ namespace
             "at the next call (" + std::to_string(feeds.load()) + " feeds)");
     }
 
+    void appends_and_slices(const std::string& program)
+    {
+        /*
+            The bound of the tokens of the worker (0.15.0): a text beyond it is not kept and the answer says so; the
+            texts an inventory adds reach a model of the component without feeding it anew, and a corpus beyond the
+            bound comes a slice at a time: the steps tell the tokens they train, and the runner moves to the next
+            slice once the corpus says the count reached it.
+        */
+        restartable_worker w(program);
+        w.start();
+        const std::string text = repeated("Shall I compare thee to a summer's day? ", 25);
+        bool full_first = true, full_fourth = false;
+        long long held = 0;
+        {
+            worker_client& c = w.client;
+            send_tokenizer(c, "bytes", std::string(), false, 3 * static_cast<long long>(text.size()));
+            for (int k = 0; k < 3; ++k)
+                held = send_text(c, text, &full_first);
+            send_text(c, text, &full_fourth);
+        }
+        check(!full_first && full_fourth && held == 3 * static_cast<long long>(text.size()),
+            "a text beyond the bound of the tokens of the worker is not kept, and its answer says so");
+        std::atomic<unsigned long> additions{0};
+        std::atomic<int> feeds{0}, appends{0}, nexts{0};
+        std::atomic<bool> done{false};
+        double told = 0;
+        training_options o;
+        worker_trainable t(w.client, w.generation, [text, &feeds](worker_client& c) {
+            send_tokenizer(c, "bytes", std::string());
+            send_text(c, text);
+            ++feeds;
+        }, "cygnus-test", o, nullptr, nullptr, [&additions] { return additions.load(); },
+            [text, &appends](worker_client& c) {
+                send_text(c, repeated("But thy eternal summer shall not fade. ", 20));
+                ++appends;
+                return true;
+            }, [&done] { return done.load(); }, [&nexts, &done] { ++nexts; done = false; },
+            [&told](double tokens) { told += tokens; });
+        auto local = make_trainable("cygnus-test", std::vector<std::vector<int>>(1, bytes_of(text)), o);
+        std::vector<float> state;
+        local->get_parameters(state);
+        t.begin_computation();
+        t.set_parameters(state);
+        t.train_steps(2, 1, nullptr);
+        ++additions;
+        t.begin_computation();
+        std::vector<float> trained;
+        t.get_parameters(trained);
+        t.train_steps(1, 1, nullptr);
+        const bool appended = feeds == 1 && appends == 1 && trained != state;
+        // Three steps of a window each told; a slice the rounds trained over: the next round feeds the next one.
+        const bool counted = told == 3 * t.tokens_per_step() && nexts == 0;
+        done = true;
+        t.begin_computation();
+        t.set_parameters(state);
+        check(appended && counted && nexts == 1 && feeds == 2, "the texts an inventory adds grow the corpus of the "
+            "model of the worker without a new feed, and a slice the rounds trained over gives way to the next (" +
+            std::to_string(feeds.load()) + " feeds, " + std::to_string(appends.load()) + " appends)");
+    }
+
+    void write_bytes(const std::string& path, const std::string& data)
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << data;
+    }
+
+    void corpus_slices(const std::string& program, const std::string& work)
+    {
+        /*
+            The slices of a corpus beyond the bound of the worker (0.15.0): a feed gives the documents in the order of
+            their names from the first one of the current slice, the same slice again until the rounds move on, the
+            next slice beginning where the last feed stopped, which the journal keeps for a start of the service; a
+            first document that the bound alone cannot hold is passed by, and a document read again since it was
+            given feeds the worker anew.
+        */
+        const std::string root = join_path(work, "slices"), wsroot = join_path(work, "slices-ws");
+        make_dirs(root);
+        const auto text_of = [](int n, size_t bytes) {
+            std::string t;
+            while (t.size() < bytes)
+                t += "Document " + std::to_string(n) + " tells something of its own, line after line.\n";
+            return t;
+        };
+        // Six documents of about 300 to 800 bytes; a byte is a token for cygnus-test.
+        for (int n = 0; n < 6; ++n)
+            write_bytes(join_path(root, "d" + std::to_string(n) + ".txt"),
+                text_of(n, 300 + 100 * static_cast<size_t>(n)));
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(wsroot, install);
+        journal j(join_path(work, "slices-state/training.db"));
+        workspace ws(wsroot, install, j, 64 << 20);
+        const std::string session = new_identifier(), secret = random_bytes(32);
+        local_policy local;
+        local.pseudonymize = false;
+        const master_rules rules;
+        const effective_policy policy = intersect(local, rules);
+        const auto walk = [&](const corpus_builder::visitor& visit) {
+            inventory_scope scope;
+            scope.roots = {root};
+            walk_inventory(scope, policy, now_unix(), visit);
+        };
+        const corpus_builder::reader read = [](const file_facts& f) {
+            std::string bytes;
+            read_file(f.path, bytes);
+            return extract_text(bytes, family_of(f.path));
+        };
+        std::unique_ptr<student_corpus> corpus(new student_corpus(j, ws, session, secret, local, rules));
+        corpus->update(walk, now_unix(), read, nullptr);
+        restartable_worker w(program);
+        w.start();
+        // The corpus files in the order of their names, and the run of them that each slice gives from a start.
+        std::vector<std::string> files = corpus->corpus_files();
+        std::sort(files.begin(), files.end());
+        const auto starts_at = [&](const std::vector<std::string>& given) {
+            // The first file of a slice: the file of the run whose predecessor in the cycle is not given.
+            for (size_t k = 0; k < files.size(); ++k)
+                if (std::binary_search(given.begin(), given.end(), files[k]) &&
+                        !std::binary_search(given.begin(), given.end(), files[(k + files.size() - 1) % files.size()]))
+                    return k;
+            return files.size();
+        };
+        // A bound of about two documents of the six.
+        corpus->set_token_budget(1200);
+        corpus->feed(w.client, "cygnus-test");
+        const std::vector<std::string> first = corpus->given_files();
+        corpus->feed(w.client, "cygnus-test");
+        const bool same = corpus->sliced() && !first.empty() && corpus->given_files() == first &&
+            starts_at(first) == 0;
+        // Each next slice begins at the file after the last one the slice before gave, round the corpus.
+        std::vector<std::string> before = first;
+        std::set<std::string> covered(first.begin(), first.end());
+        bool follows = true;
+        for (int k = 0; k < 6; ++k)
+        {
+            const size_t end = (starts_at(before) + before.size()) % files.size();
+            corpus->next_slice();
+            corpus->feed(w.client, "cygnus-test");
+            const std::vector<std::string> now = corpus->given_files();
+            follows = follows && !now.empty() && starts_at(now) == end;
+            covered.insert(now.begin(), now.end());
+            before = now;
+        }
+        // The tokens the rounds train count for the slice the worker holds, a count the journal keeps.
+        corpus->count_trained(300);
+        corpus->count_trained(200);
+        bool counted = corpus->slice_trained() == 500 && !corpus->slice_done();
+        // A start of the service takes the slice it left, with the count of its tokens.
+        corpus.reset(new student_corpus(j, ws, session, secret, local, rules));
+        corpus->update(walk, now_unix(), read, nullptr);
+        corpus->set_token_budget(1200);
+        corpus->feed(w.client, "cygnus-test");
+        const bool kept = corpus->given_files() == before;
+        counted = counted && corpus->slice_trained() == 500;
+        corpus->count_trained(static_cast<double>(corpus->slice_tokens()));
+        counted = counted && corpus->slice_done();
+        corpus->next_slice();
+        counted = counted && corpus->slice_trained() == 0 && !corpus->slice_done();
+        check(same && follows && covered.size() == files.size() && kept, "a corpus beyond the bound of the worker "
+            "comes a slice at a time, the same one until the rounds move on, each next one from where the last "
+            "stopped, round the corpus, and a start of the service takes the slice it left");
+        // A first document that the bound alone cannot hold is passed by.
+        write_bytes(join_path(root, "a-large.txt"), text_of(9, 5000));
+        corpus->update(walk, now_unix(), read, nullptr);
+        files = corpus->corpus_files();
+        std::sort(files.begin(), files.end());
+        corpus->set_token_budget(1200);
+        bool passed_by = true;
+        for (size_t k = 0; k < files.size() && passed_by; ++k)
+        {
+            corpus->next_slice();
+            corpus->feed(w.client, "cygnus-test");
+            const std::vector<std::string> now = corpus->given_files();
+            passed_by = !now.empty() && corpus->slice_tokens() <= 1200;
+        }
+        corpus->count_trained(250);
+        bool anew = corpus->slice_trained() == 250;
+        std::remove(join_path(root, "a-large.txt").c_str());
+        // Without bound: a document added goes by an append, a document read again since it was given does not.
+        corpus->update(walk, now_unix(), read, nullptr);
+        corpus->set_token_budget(0);
+        corpus->feed(w.client, "cygnus-test");
+        // A corpus that fits the bound counts no token for a slice, and its feed sets the count back to 0.
+        anew = anew && corpus->slice_trained() == 0;
+        corpus->count_trained(100);
+        anew = anew && corpus->slice_trained() == 0 && !corpus->slice_done();
+        check(counted && anew, "the tokens the rounds train count for the slice the worker holds, across a start of "
+            "the service, anew at the next slice and once the corpus fits the bound");
+        write_bytes(join_path(root, "e-added.txt"), text_of(7, 400));
+        corpus->update(walk, now_unix(), read, nullptr);
+        const size_t held_before = corpus->given_files().size();
+        const bool appended = corpus->append(w.client) && corpus->given_files().size() == held_before + 1 &&
+            !corpus->sliced();
+        // Another size, the walk telling the change within the second of the former writing.
+        write_bytes(join_path(root, "d2.txt"), text_of(8, 900));
+        corpus->update(walk, now_unix(), read, nullptr);
+        const bool changed = !corpus->append(w.client);
+        check(passed_by && appended && changed, std::string("a document larger than the bound is passed by, and a "
+            "document read again since it was given feeds the worker anew rather than by an append") +
+            (passed_by && appended && changed ? "" : std::string(" (failed:") + (passed_by ? "" : " passed by") +
+            (appended ? "" : " appended") + (changed ? "" : " changed") + ")"));
+        /*
+            A document passed by stays out of the appends, which add the documents after it all the same: the other
+            documents, about 4,500 bytes with the one added, fit a bound of 6,000 once the slice begins at the
+            document of 9,000 bytes, passed by.
+        */
+        write_bytes(join_path(root, "a-huge.txt"), text_of(11, 9000));
+        corpus->update(walk, now_unix(), read, nullptr);
+        corpus->set_token_budget(6000);
+        corpus->feed(w.client, "cygnus-test");
+        for (int k = 0; k < 3 && corpus->sliced(); ++k)
+        {
+            corpus->next_slice();
+            corpus->feed(w.client, "cygnus-test");
+        }
+        const bool whole = !corpus->sliced();
+        write_bytes(join_path(root, "e-second.txt"), text_of(10, 300));
+        corpus->update(walk, now_unix(), read, nullptr);
+        const size_t held = corpus->given_files().size();
+        const bool after = corpus->append(w.client) && corpus->given_files().size() == held + 1 && !corpus->sliced();
+        /*
+            A feed that fails tells nothing of a former feed as held, and keeps the count of the slice it gives
+            again: before it reaches the worker, and at its first request to a worker killed between two feeds in
+            slices.
+        */
+        corpus->set_token_budget(1200);
+        corpus->feed(w.client, "cygnus-test");
+        corpus->count_trained(400);
+        bool forgotten = corpus->sliced() && corpus->slice_tokens() > 0 && !corpus->given_files().empty();
+        // A feed that fails before it reaches the worker forgets the former one all the same.
+        bool early = false;
+        try
+        {
+            corpus->feed(w.client, "no-such-architecture");
+        }
+        catch (const worker_failure&)
+        {
+            early = corpus->given_files().empty() && !corpus->sliced() && !corpus->slice_done() &&
+                corpus->slice_trained() == 400;
+        }
+        corpus->feed(w.client, "cygnus-test");
+        forgotten = forgotten && early && corpus->sliced();
+        w.kill();
+        try
+        {
+            corpus->feed(w.client, "cygnus-test");
+            forgotten = false;
+        }
+        catch (const worker_failure&)
+        {
+        }
+        forgotten = forgotten && corpus->given_files().empty() && !corpus->sliced() && corpus->slice_tokens() == 0 &&
+            !corpus->append(w.client) && corpus->slice_trained() == 400 && !corpus->slice_done();
+        w.start();
+        // A corpus whose every document passes the bound trains nothing, and the feed says why.
+        corpus->set_token_budget(100);
+        bool refused = false;
+        try
+        {
+            corpus->feed(w.client, "cygnus-test");
+        }
+        catch (const worker_failure& e)
+        {
+            refused = std::string(e.what()).find("every document") != std::string::npos;
+        }
+        // Nothing of the former feed stays told as held, and no append follows a refused feed.
+        refused = refused && corpus->given_files().empty() && !corpus->sliced() && corpus->slice_tokens() == 0 &&
+            !corpus->append(w.client);
+        check(whole && after && forgotten && refused, std::string("a document passed by stays out of the appends, "
+            "which add the documents after it, a feed that fails tells nothing of a former one as held and keeps the "
+            "count of its slice, and a corpus whose every document passes the bound feeds nothing") +
+            (whole && after && forgotten && refused ? "" : std::string(" (failed:") + (whole ? "" : " whole") +
+            (after ? "" : " after") +
+            (forgotten ? "" : " forgotten") + (refused ? "" : " refused") + ")"));
+    }
+
+    void corpus_chunks(const std::string& program, const std::string& work)
+    {
+        /*
+            The chunks of the probabilities of the teachers the worker holds once a feed of the dialogues of a student
+            or of the share of its master went whole (0.18.0), which the events of the student tell: none for
+            dialogues without scores, and none once a later feed fails, the count going to 0 as each feed starts.
+        */
+        const std::string wsroot = join_path(work, "chunks-ws");
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(wsroot, install);
+        journal j(join_path(work, "chunks-state/training.db"));
+        workspace ws(wsroot, install, j, 64 << 20);
+        master_rules rules;
+        rules.generated = true;
+        const std::string answer = "Thou art more lovely and more temperate: rough winds do shake the darling buds.";
+        std::vector<int> bytes;
+        std::vector<float> values;
+        for (size_t at = 0; at < answer.size(); at += 4)
+        {
+            bytes.push_back(static_cast<int>(std::min<size_t>(4, answer.size() - at)));
+            values.push_back(-0.5f);
+        }
+        long long after_failure = -1;
+        const auto fed_chunks = [&](bool scored, bool share) {
+            master_rules these = rules;
+            these.master_data = share;
+            std::unique_ptr<student_corpus> corpus(new student_corpus(j, ws, new_identifier(), random_bytes(32),
+                local_policy(), these));
+            std::vector<std::string> dialogues;
+            for (int k = 0; k < 3; ++k)
+            {
+                dialogue_turn q{"question", "Shall I compare thee to a summer's day, case " + std::to_string(k) + "?"};
+                dialogue_turn a{"answer", answer};
+                if (scored)
+                    a.scores = encode_teacher_scores(bytes, values);
+                dialogues.push_back(encode_dialogue({q, a}));
+            }
+            if (share)
+                corpus->set_master_data(std::make_shared<const std::vector<std::string>>(dialogues));
+            else
+                corpus->dialogues()->add(dialogues, "0123456789abcdef");
+            restartable_worker w(program);
+            w.start();
+            corpus->feed(w.client, "cygnus-test");
+            const long long held = corpus->fed_chunks();
+            if (scored && !share)
+            {
+                try
+                {
+                    corpus->feed(w.client, "no-such-architecture");
+                }
+                catch (const worker_failure&)
+                {
+                    after_failure = corpus->fed_chunks();
+                }
+            }
+            return held;
+        };
+        const long long with = fed_chunks(true, false), without = fed_chunks(false, false),
+            shared = fed_chunks(true, true);
+        check(with > 0 && without == 0 && shared == with && after_failure == 0, "a feed of the dialogues of a student "
+            "or of the share of its master keeps the chunks its worker holds (" + std::to_string(with) + " for three "
+            "scored answers, " + std::to_string(shared) + " from a share, " + std::to_string(without) +
+            " without scores, " + std::to_string(after_failure) + " after a feed that fails at its start)");
+    }
+
     void runners(const std::string& program)
     {
         const char* const sentences[2] = {
@@ -1166,6 +1638,19 @@ int main(int argc, char** argv)
         session(program);
         reload_between_requests(program);
         additions_between_rounds(program);
+        appends_and_slices(program);
+        {
+            const std::string work = join_path(scratch, "corpus-slices-" + to_hex(random_bytes(4)));
+            make_dirs(work);
+            corpus_slices(program, work);
+            remove_tree(work);
+        }
+        {
+            const std::string work = join_path(scratch, "corpus-chunks-" + to_hex(random_bytes(4)));
+            make_dirs(work);
+            corpus_chunks(program, work);
+            remove_tree(work);
+        }
         runners(program);
         selected_blocks(program, scratch);
         dialogue_examples(program, scratch);

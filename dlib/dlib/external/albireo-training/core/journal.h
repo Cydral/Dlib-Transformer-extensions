@@ -78,7 +78,8 @@ namespace training
         The version of the tables of the journal this program writes (PRAGMA user_version of training.db); a
         journal written before the versions counts as version 1. Version 2: the index of the intents done, the
         pages freed by a purge given back to the disk (auto_vacuum incremental). The events of the roles (0.10.0)
-        take a table that a journal of version 2 receives when it opens, which a former program leaves alone.
+        take a table that a journal of version 2 receives when it opens, which a former program leaves alone, and so
+        do the listings of the inventories under way (0.15.0).
     */
     const int journal_version = 2;
     // The migrations of the journal kept in the folder migration beside it, the last ones.
@@ -185,7 +186,20 @@ namespace training
         // Whether the corpus of session holds a document in use, read without its entries (0.11.0).
         bool holds_documents(const std::string& session);
         void forget_document(const std::string& session, const std::string& id);
+        // Removes the documents of session, the listing of its inventory under way and the slice its corpus feeds.
         void erase_documents(const std::string& session);
+
+        /*
+            The listing of the inventory under way of a session (0.15.0), which its corpus seals: part 0 its state,
+            the next parts its files in the order of the walk. put_walk() writes parts, and erase_walk() the parts
+            from part on, in one transaction each, so that a stop leaves the listing as it was before or after them.
+        */
+        void put_walk(const std::string& session, const std::vector<std::pair<long long, std::string>>& parts);
+        std::vector<std::pair<long long, std::string>> walk_parts(const std::string& session);
+        // One part, read alone (false when the listing holds none such), and the count of the parts.
+        bool walk_part(const std::string& session, long long part, std::string& data);
+        long long walk_part_count(const std::string& session);
+        void erase_walk(const std::string& session, long long from_part = 0);
 
         /*
             The events of the roles (0.10.0), which the window lists page by page. add_events() writes events, each

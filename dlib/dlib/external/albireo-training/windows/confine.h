@@ -20,8 +20,14 @@
           reading follows the rights of the account;
         - the worker runs under the token of LocalService, without privilege and with a low
           integrity, on a window station and a desktop of its own: it reaches neither the profiles
-          nor the documents of the accounts, and writes only into the workspace, which grants
-          LocalService and the low integrity;
+          nor the documents of the accounts, whose folders grant neither Users nor LocalService, and
+          writes only into the workspace, which grants LocalService and the low integrity, and into
+          what grants the low integrity, as its own profile may. It still reads what grants Users,
+          Authenticated Users, Everyone, SERVICE or LocalService their reading: the folders of the
+          programs, of the data of the computer and of the public profile, the files that other
+          services under LocalService keep, and the folders made at the root of a volume, which
+          inherit the reading of Users. A computer that joins sessions keeps there no document that
+          only some accounts may read;
         - each runs alone in a job without child process, killed when the job closes, with a
           memory bound and a hard cap of the processor, at a low priority with EcoQoS, without
           console;

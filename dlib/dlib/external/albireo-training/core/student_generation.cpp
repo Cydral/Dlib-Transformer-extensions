@@ -97,8 +97,12 @@ namespace training
                 }
                 catch (...)
                 {
-                    // An error the generation could not handle: the teacher goes back, and the generation starts again
-                    // ten minutes later, as after a failure.
+                    /*
+                        An error the generation could not handle: the teacher goes back, the log tells it, and the
+                        generation starts again ten minutes later, as after a failure, or once a new teacher comes, as
+                        a refusal waits for one (pause()); a second passes first in any case, so that an error that
+                        comes back at once never keeps the thread busy.
+                    */
                     try
                     {
                         if (held_)
@@ -108,10 +112,24 @@ namespace training
                     {
                     }
                     held_ = false;
+                    try
+                    {
+                        event_("student: the writing of the dialogues stopped on an error; it starts again in ten "
+                            "minutes, or with a new teacher of the session");
+                    }
+                    catch (...)
+                    {
+                    }
                     std::unique_lock<std::mutex> lock(m_);
                     state_.state = "unavailable";
                     state_.reason = "failed";
-                    if (cv_.wait_for(lock, std::chrono::seconds(first_backoff), [this] { return stop_; }))
+                    if (cv_.wait_for(lock, std::chrono::seconds(1), [this] { return stop_; }))
+                        return;
+                    // The teacher the state tells of, which this thread alone writes: the one the error came with, or
+                    // the former one when the error came before the pass took the teacher given, a new one then.
+                    cv_.wait_for(lock, std::chrono::seconds(first_backoff - 1),
+                        [this] { return stop_ || teacher_ != state_.teacher; });
+                    if (stop_)
                         return;
                 }
             }
@@ -275,7 +293,6 @@ namespace training
     void student_generation::run()
     {
         dialogue_store& store = *corpus_->dialogues();
-        std::random_device device;
         std::string last_model;
         for (;;)
         {
@@ -290,9 +307,11 @@ namespace training
                     return;
                 model = teacher_;
                 pass_revision = documents_revision_;
-                // A new teacher: what the former one was no longer describes this computer.
+                // A new teacher: what the former one was no longer describes this computer, and the state tells of
+                // the new one from here on.
                 if (model != last_model)
                 {
+                    state_.teacher = model;
                     state_.name.clear();
                     state_.publisher.clear();
                     state_.license.clear();
@@ -476,6 +495,8 @@ namespace training
                     if (!settings_.texts)
                         for (const std::string& language : settings_.languages)
                             store.ensure_canonical(language);
+                    // The source of the seed of the plan, made within the pass, which handles its errors.
+                    std::random_device device;
                     distillation_plan plan(settings_, documents, forbidden_names(names),
                         (static_cast<unsigned long>(device()) << 1) ^ static_cast<unsigned long>(device()),
                         corpus_->known_examples());
@@ -542,6 +563,12 @@ namespace training
                         for (;;)
                         {
                             teacher_answer a;
+                            // A teacher the scoring of an answer could not prepare again is asked nothing more.
+                            if (!again.empty())
+                            {
+                                a.error = "the teacher cannot write again (" + again + ")";
+                                return a;
+                            }
                             if (!wait_allowed(model, held_))
                             {
                                 a.error = "stopped";
@@ -571,6 +598,46 @@ namespace training
                             return a;
                         }
                     };
+                    /*
+                        The probabilities the teacher gives each answer it keeps, for a session that asks for them
+                        (0.17.0): asked as the answers, the teacher prepared again after a pause.
+                    */
+                    teacher_scoring score;
+                    if (settings_.probabilities && services_.score)
+                        score = [&](const std::string& instructions, const std::vector<dialogue_turn>& turns,
+                                    const std::string& answer) {
+                            for (;;)
+                            {
+                                teacher_scores out;
+                                if (!wait_allowed(model, held_))
+                                {
+                                    out.error = "stopped";
+                                    return out;
+                                }
+                                if (!held_)
+                                {
+                                    const local_policy now = policy_();
+                                    teacher_services::preparation q;
+                                    if (!now.teacher_generation)
+                                        q.reason = "policy";
+                                    else
+                                    {
+                                        held_ = true;
+                                        q = services_.prepare(model, now, moved);
+                                    }
+                                    if (!q.reason.empty())
+                                    {
+                                        again = q.reason;
+                                        out.error = "stopped";
+                                        return out;
+                                    }
+                                }
+                                out = services_.score(model, instructions, turns, answer, halted);
+                                if (!out.ok && paused() && !moved())
+                                    continue;
+                                return out;
+                            }
+                        };
                     // Batches of 25 dialogues, or of a 64th of the dialogues of a teacher: a few dozen files at most.
                     const size_t batch_size = static_cast<size_t>(std::max<long long>(25, settings_.dialogues / 64));
                     // The source of the dialogue emitted last: the key of its document, empty for none.
@@ -592,7 +659,7 @@ namespace training
                             pairs.push_back(pair);
                             pair_sources.push_back(origin_key());
                             pair_marks.push_back(plan.last_mark());
-                        });
+                        }, score);
                     flush();
                     if (held_)
                         release();
@@ -625,8 +692,14 @@ namespace training
                             return;
                         continue;
                     }
+                    // The probabilities of the answers of this pass, told when the session asks for them (0.17.0).
+                    std::string scored;
+                    if (settings_.probabilities)
+                        scored = counts.unscored.count("unavailable") ? std::string(", without probabilities: the "
+                            "Albireo of this computer gives none, version 1.1.8 or later does") : "; " +
+                            std::to_string(counts.scored) + " answers of this pass have their probabilities";
                     event_("student: the teacher of the session wrote " + std::to_string(written) +
-                        " dialogues for it");
+                        " dialogues for it" + scored);
                 }
                 refresh(true);
                 set_state("ready", "");

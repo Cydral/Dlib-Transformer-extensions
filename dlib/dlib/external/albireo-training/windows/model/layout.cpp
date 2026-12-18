@@ -43,6 +43,8 @@ namespace window_model
             {page::session, card_kind::form, "card_rounds", false, "clock"},
             {page::pool, card_kind::pool, "card_pool", true, "people"},
             {page::pool, card_kind::form, "card_teacher_assignment", false, "teacher"},
+            // The configuration this master gives its students, from the settings of this computer (0.14.0).
+            {page::pool, card_kind::form, "card_students_configuration", false, "tune"},
             {page::distillation, card_kind::form, "card_teachers", false, "teacher"},
             {page::distillation, card_kind::form, "card_dialogues", false, "chat"},
             {page::distillation, card_kind::generation, "card_generation", true, "spark"},
@@ -108,8 +110,13 @@ namespace window_model
             {page::session, "secure_aggregation", "no", row_kind::toggle, "card_rounds"},
             // The contribution, in percent, under which a student drawn three iterations leaves the session (D31).
             {page::session, "min_contribution", "0", row_kind::number, "card_rounds", "unit_percent"},
+            // The fragments of the model the iterations synchronize in turn, one at each iteration (0.16.0).
+            {page::session, "sync_fragments", "1", row_kind::number, "card_rounds"},
             // The teacher assigned to the computer chosen in the pool, which the schema shown lists (D25).
             {page::pool, "teacher_assigned", "", row_kind::choice, "card_teacher_assignment", "", ""},
+            // The parts of the settings of this computer that its students apply (0.14.0).
+            {page::pool, "managed_parts", "policy;folders;activity;collection;available", row_kind::options,
+                "card_students_configuration", "", "policy;folders;activity;collection;available"},
             // The generative models of Albireo, which the service lists: the one chosen joins the teachers.
             {page::distillation, "teacher_pick", "", row_kind::choice, "card_teachers", "", ""},
             {page::distillation, "teachers", "", row_kind::teachers, "card_teachers"},
@@ -132,10 +139,14 @@ namespace window_model
             */
             {page::distillation, "samples", "1", row_kind::number, "card_dialogues", "unit_answers"},
             {page::distillation, "preferences", "no", row_kind::toggle, "card_dialogues"},
+            // Whether the teachers give the probabilities of their answers, which the students learn from (0.17.0).
+            {page::distillation, "teacher_probabilities", "no", row_kind::toggle, "card_dialogues"},
             {page::distillation, "synthetic_share", "25", row_kind::number, "card_dialogues", "unit_percent"},
             // This computer as its master sees it, and whether it asks to join the sessions of its master on its own.
             {page::computer, "computer_name", "", row_kind::text, "card_computer"},
             {page::computer, "available", "yes", row_kind::toggle, "card_computer"},
+            // Whether this computer applies the configuration its master gives the students (0.14.0).
+            {page::computer, "managed_follow", "yes", row_kind::toggle, "card_computer"},
             // The folders of the account, saved without the rights of an administrator (D20).
             {page::documents, "included_folders", "", row_kind::folder, "card_folders"},
             {page::documents, "excluded_folders", "", row_kind::folder, "card_folders"},
@@ -222,6 +233,7 @@ namespace window_model
             number("round_minutes", 1, 43200);
             number("min_students", 1, 100000);
             number("min_contribution", 0, 90);
+            number("sync_fragments", 1, 64);
             number("dialogues", 10, 100000);
             number("samples", 1, 4);
             number("synthetic_share", 5, 50);
@@ -262,6 +274,7 @@ namespace window_model
             };
             items("languages", 5, 1, 0);
             items("tasks", 10, 0, 0);
+            items("managed_parts", 5, 1, 0);
             items("refused_licenses", 16, 0, 64);
             // The folders of an account, as the service takes them (core/policy.h, document_folders).
             items("included_folders", 64, 0, 0);
@@ -294,17 +307,26 @@ namespace window_model
             {page::overview, "selftest", "card_hero", st::standard, r::local},
             {page::session, "pause", "card_current_session", st::standard, r::local},
             {page::session, "resume", "card_current_session", st::standard, r::local},
-            {page::session, "export", "card_current_session"},
-            {page::session, "dissolve", "card_current_session", st::danger},
-            {page::session, "purge", "card_current_session", st::danger},
-            {page::session, "create", "card_new_session", st::primary},
-            {page::session, "new_version", "card_new_session"},
-            {page::session, "destroy_schema", "card_new_session", st::danger},
-            {page::pool, "accept", "card_pool", st::primary},
-            {page::pool, "assign", "card_pool"},
-            {page::pool, "readmit", "card_pool"},
-            {page::pool, "exclude", "card_pool", st::danger},
-            {page::pool, "assign_teacher", "card_teacher_assignment", st::primary},
+            /*
+                The actions of the master on its pool (0.14.0): an administrator of the computer that leads the
+                infrastructure makes them from its window without the prompt of Windows, a session that takes up an
+                export asking for it; those that end or remove ask their question in the page first.
+            */
+            {page::session, "export", "card_current_session", st::standard, r::local},
+            {page::session, "dissolve", "card_current_session", st::danger, r::local, "confirm_dissolve"},
+            {page::session, "purge", "card_current_session", st::danger, r::local, "confirm_purge"},
+            {page::session, "create", "card_new_session", st::primary, r::local},
+            {page::session, "new_version", "card_new_session", st::standard, r::local},
+            {page::session, "destroy_schema", "card_new_session", st::danger, r::local, "confirm_destroy_schema"},
+            {page::pool, "accept", "card_pool", st::primary, r::local},
+            {page::pool, "assign", "card_pool", st::standard, r::local},
+            {page::pool, "readmit", "card_pool", st::standard, r::local},
+            {page::pool, "exclude", "card_pool", st::danger, r::local, "confirm_exclude"},
+            {page::pool, "assign_teacher", "card_teacher_assignment", st::primary, r::local},
+            // The configuration of the students, and the file of their installation (0.14.0).
+            {page::pool, "give_configuration", "card_students_configuration", st::primary, r::local,
+                "confirm_give_configuration"},
+            {page::pool, "student_setup", "card_students_configuration", st::standard, r::local},
             {page::distillation, "generate", "card_dialogues", st::primary, r::local},
             {page::distillation, "stop_generation", "card_dialogues", st::standard, r::local},
             {page::distillation, "clear_generation", "card_dialogues", st::danger, r::local,
@@ -313,6 +335,7 @@ namespace window_model
             {page::computer, "leave", "card_subscription", st::danger, r::local, "confirm_leave"},
             // The settings save themselves once their rows change (0.9.0): these actions show no button.
             {page::computer, "save_computer", "card_computer", st::primary, r::local, "", true},
+            {page::computer, "save_managed_follow", "card_computer", st::primary, r::local, "", true},
             {page::documents, "save_folders", "card_folders", st::primary, r::anyone, "", true},
             // The folders of the policy of an earlier delivery, which an administrator forgets for every account.
             {page::documents, "forget_former", "card_folders", st::danger},
@@ -370,15 +393,19 @@ namespace window_model
             {"create", {"schema_name", "title", "architecture", "objective", "data_folder", "base_model",
                 "adapter_rank", "adapter_exact", "start_from", "tokenizer_folder", "rounds", "round_minutes",
                 "min_students",
-                "secure_aggregation", "min_contribution", "students_write", "students_documents", "teacher_rule",
-                "teachers", "tasks", "languages", "dialogues", "samples", "preferences", "synthetic_share"}},
+                "secure_aggregation", "min_contribution", "sync_fragments", "students_write", "students_documents",
+                "teacher_rule", "teachers", "tasks", "languages", "dialogues", "samples", "preferences",
+                "teacher_probabilities", "synthetic_share"}},
             {"new_version", {"title", "architecture", "objective", "data_folder", "base_model", "adapter_rank",
                 "adapter_exact", "reset_data", "rounds", "round_minutes", "min_students", "secure_aggregation",
-                "min_contribution", "students_write", "students_documents", "teacher_rule", "teachers", "tasks",
-                "languages", "dialogues", "samples", "preferences", "synthetic_share"}},
+                "min_contribution", "sync_fragments", "students_write", "students_documents", "teacher_rule",
+                "teachers", "tasks", "languages", "dialogues", "samples", "preferences", "teacher_probabilities",
+                "synthetic_share"}},
             {"generate", {"teachers", "architecture", "dialogues", "languages", "tasks", "data_folder", "samples",
-                "preferences"}},
+                "preferences", "teacher_probabilities"}},
             {"save_computer", {"computer_name", "available"}},
+            {"save_managed_follow", {"managed_follow"}},
+            {"give_configuration", {"managed_parts"}},
             {"save", {"relay_url", "grant"}},
             {"follow", {"master_fingerprint"}},
             {"assign_teacher", {"teacher_assigned"}},

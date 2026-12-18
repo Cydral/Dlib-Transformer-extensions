@@ -17,11 +17,15 @@
     and without any right to write. It is the only process that parses a document. The service
     sends it requests through its standard input and reads its answers on its standard output,
     each a frame of a channel:
-        {"type":"inventory","roots":[...],"excluded":[...],"policy":{...},"now":t}
-            -> {"type":"file",...} per file, then {"type":"end",...} with the counts;
-        {"type":"read","path":...,"family":...,"max_bytes":n}
+        {"type":"inventory","roots":[...],"excluded":[...],"policy":{...},"now":t[,"max_files":n]
+         [,"resume":{"root":r,"path":p}]}
+            -> {"type":"file",...,"root":r} per file, with the rank of its root, then {"type":"end",...} with the
+               counts; n files at most, and a walk that resumes (0.15.0) lists only what follows the file p of the
+               root of rank r;
+        {"type":"read","path":...,"family":...,"max_bytes":n[,"size":s,"modified":t]}
             -> {"type":"text","reason":...,"format":...,"bytes":n}, then the text in frames of
-               64 KiB at most;
+               64 KiB at most; the size and the time of writing the walk listed, when given, are
+               those the file must still hold, elsewhere than on Windows;
         {"type":"probe","write":[...],"read":[...],"connect":"host:port"}
             -> what the collector could do (core/probe.h), for the checks of the confinement;
         {"type":"long_paths","paths":[...]}
@@ -43,9 +47,14 @@ namespace training
         ensures
             - Reads the regular file path whole, without following a link at its last name and,
               on Windows, without recalling a file on demand: false, with the reason "link",
-              "on_demand", "not_regular", "too_large" or "unreadable", when it cannot.
+              "on_demand", "not_regular", "too_large" or "unreadable", when it cannot, and
+              "changing" when its size or its times moved during the reading (0.14.0), elsewhere
+              than on Windows when its size or its time of writing differ from those of walked,
+              and on Windows when another program holds it open for writing, so that no text cut
+              or mixed enters a corpus.
     !*/
-    bool read_document_bytes(const std::string& path, uint64_t max_bytes, std::string& bytes, std::string& reason);
+    bool read_document_bytes(const std::string& path, uint64_t max_bytes, std::string& bytes, std::string& reason,
+        const file_facts* walked = nullptr);
 
     // Answers the requests of the channel until it closes or receives "quit"; returns 0 then.
     int run_collector(channel& ch);

@@ -18,6 +18,7 @@
 #include <tuple>
 
 #include "../../albireo/host/crypto.h"
+#include "dialogue.h"
 
 namespace albireo
 {
@@ -274,6 +275,28 @@ namespace training
 
     namespace
     {
+        /*
+            The chunks of an object, each checked against its manifest as it arrives (0.12.0): a chunk of another
+            size than its place in the object, or that differs from its digest, stops the reading before the next
+            one is fetched, so that a sender that declares small chunks and stores large ones makes its reader
+            hold no more than one chunk beyond what the manifest bounds. Each chunk is its part of the object
+            and the tag of the AEAD that seals it.
+        */
+        std::vector<std::string> fetch_chunks(relay& from, const std::string& session, const object_manifest& m)
+        {
+            std::vector<std::string> chunks(m.chunks.size());
+            for (size_t i = 0; i < chunks.size(); ++i)
+            {
+                if (!from.get_chunk(session, m.object_id, i, chunks[i]))
+                    throw schema_error("chunk missing");
+                const long long start = static_cast<long long>(i) * m.chunk_size;
+                const long long part = std::min<long long>(m.chunk_size, std::max<long long>(0, m.size - start));
+                if (static_cast<long long>(chunks[i].size()) != part + 16 || to_hex(sha256(chunks[i])) != m.chunks[i])
+                    throw schema_error("object: chunk " + std::to_string(i) + " differs from its manifest");
+            }
+            return chunks;
+        }
+
         // A count rounded down to a power of two, 2^49 at most: within the bound of the schemas.
         long long magnitude(long long n)
         {
@@ -1112,6 +1135,11 @@ namespace training
                 s.secure_stage_seconds = t["secure"]["stage_seconds"].as_int();
                 s.secure_noise_limit = t["secure"]["noise_limit"].as_double();
             }
+            if (t.contains("fragments"))
+            {
+                s.fragments = t["fragments"]["count"].as_int();
+                s.fragment_mixing = t["fragments"]["mixing"].as_double();
+            }
         }
         if (body.contains("stop"))
         {
@@ -1143,6 +1171,29 @@ namespace training
         for (size_t b = 0; b < blocks; ++b)
             trained[b] = block_groups[b] == group;
         return trained;
+    }
+
+    dlib::parameter_fragments session_settings::fragments_of(const dlib::parameter_layout& layout) const
+    {
+        if (fragments <= 1 || layout.num_blocks() == 0)
+            return dlib::parameter_fragments();
+        return dlib::parameter_fragments(layout, static_cast<size_t>(fragments));
+    }
+
+    long long session_settings::round_fragment(const dlib::parameter_layout& layout, long long round) const
+    {
+        const dlib::parameter_fragments f = fragments_of(layout);
+        if (f.count() <= 1 || round < 0)
+            return 0;
+        return static_cast<long long>(f.scheduled(static_cast<dlib::uint64>(round)));
+    }
+
+    std::vector<bool> session_settings::fragment_blocks(const dlib::parameter_layout& layout, long long round) const
+    {
+        const dlib::parameter_fragments f = fragments_of(layout);
+        if (f.count() <= 1)
+            return std::vector<bool>(layout.num_blocks(), true);
+        return f.blocks(f.scheduled(static_cast<dlib::uint64>(std::max(0LL, round))));
     }
 
     std::vector<unsigned char> alternating_groups(const json& adapters)
@@ -1198,6 +1249,10 @@ namespace training
             fail("the exact aggregation of adapters takes no outer momentum");
         if (!block_groups.empty() && group_count() < 2)
             fail("the exact aggregation of adapters needs two groups of blocks");
+        if (fragments < 1 || fragments > 64) fail("fragments out of [1, 64]");
+        if (!(fragment_mixing >= 0 && fragment_mixing <= 1)) fail("fragment_mixing out of [0, 1]");
+        if (fragments > 1 && !block_groups.empty())
+            fail("the exact aggregation of adapters trains its groups in turn, which the fragments would cross");
         /*
             A sum that hides each update needs three members a round at least, and holds 255 at most. The
             clipping norm stays where the session opened it, since what each member answers on it is read only
@@ -1311,16 +1366,27 @@ namespace training
         {
             // The size of a share as its object holds it: its documents and the lengths that frame them.
             long long largest = 0;
+            bool scores = false;
             for (const data_share& share : data_)
             {
                 long long bytes = 0;
                 for (const std::string& document : share.documents)
+                {
                     bytes += 8 + static_cast<long long>(document.size());
+                    scores = scores || carries_scores(document);
+                }
                 largest = std::max(largest, bytes);
             }
             json data = json::object();
             data["shares"] = static_cast<long long>(data_.size());
             data["largest_mb"] = (largest + (1LL << 20) - 1) >> 20;
+            /*
+                Dialogues with the probabilities of their teachers (0.17.0): a member of an earlier release reads a
+                description with a member it does not know as out of form, and so leaves the session rather than learn
+                their scores as text.
+            */
+            if (scores)
+                data["scores"] = true;
             body["data"] = data;
         }
         if (d.base_model.is_object())
@@ -1367,6 +1433,13 @@ namespace training
             secure["stage_seconds"] = settings_.secure_stage_seconds;
             secure["noise_limit"] = settings_.secure_noise_limit;
             training["secure"] = secure;
+        }
+        if (settings_.fragments > 1)
+        {
+            json fragments = json::object();
+            fragments["count"] = settings_.fragments;
+            fragments["mixing"] = settings_.fragment_mixing;
+            training["fragments"] = fragments;
         }
         body["training"] = training;
         body["stop"] = settings_.stop.to_json(settings_.rounds);
@@ -1429,8 +1502,10 @@ namespace training
         if (std::find(directions_.begin(), directions_.end(), object_id) != directions_.end())
             return true;
         for (const admission& a : admissions_)
-            if (a.object_id == object_id)
+            if (a.object_id == object_id || (!a.tokenizer_object_id.empty() && a.tokenizer_object_id == object_id))
                 return true;
+        if (!secure_roster_object_.empty() && secure_roster_object_ == object_id)
+            return true;
         for (const data_share& d : data_)
             if (d.object_id == object_id || (!d.former_id.empty() && d.former_id == object_id))
                 return true;
@@ -1459,7 +1534,8 @@ namespace training
         return out;
     }
 
-    std::vector<std::string> unpack_documents(const std::string& bytes, size_t max_documents)
+    std::vector<std::string> unpack_documents(const std::string& bytes, size_t max_documents, bool as_text,
+        bool* rewritten)
     {
         std::vector<std::string> documents;
         size_t at = 0;
@@ -1474,6 +1550,15 @@ namespace training
             if (n > bytes.size() - at)
                 throw schema_error("a document longer than the bytes that hold it");
             documents.push_back(bytes.substr(at, static_cast<size_t>(n)));
+            // A document is text: a share that holds a binary stream comes from no collector, and is refused whole.
+            if (!utf8_text(documents.back()))
+            {
+                if (!as_text)
+                    throw schema_error("a document that is no text: bytes outside UTF-8 or a NUL character");
+                documents.back() = text_form(documents.back());
+                if (rewritten)
+                    *rewritten = true;
+            }
             at += static_cast<size_t>(n);
         }
         return documents;
@@ -1513,8 +1598,15 @@ namespace training
         if (started_ != 0 || !data_.empty())
             throw std::logic_error("master_engine: the data is given once, before the first step");
         for (const auto& share : shares)
+        {
             if (share.empty())
                 throw std::invalid_argument("master_engine: a share of data without documents");
+            // Each document is text, as each student checks it (unpack_documents(), 0.19.0).
+            for (const std::string& d : share)
+                if (!utf8_text(d))
+                    throw std::invalid_argument("master_engine: a document of the data that is no text: bytes "
+                        "outside UTF-8 or a NUL character");
+        }
         for (auto& share : shares)
         {
             data_share d;
@@ -1631,6 +1723,54 @@ namespace training
         send_to(id, m.agree_der, "teacher", body);
     }
 
+    void master_engine::send_managed(const std::string& id, member& m)
+    {
+        if (!managed_.is_object())
+            return;
+        json body = json::object();
+        body["student"] = id;
+        body["revision"] = managed_["revision"];
+        body["configuration"] = managed_["configuration"];
+        send_to(id, m.agree_der, "managed", body);
+        // Each sending counts for the resending a report may ask for (read_report()).
+        m.managed_sent_at = now_;
+    }
+
+    json master_engine::checked_managed(const json& managed)
+    {
+        strict_object o(managed, "managed", 2);
+        const long long revision = o.integer("revision", 1, 1LL << 53);
+        const json& configuration = o.raw("configuration");
+        o.done();
+        // The schema the members check, so that no member refuses what its master sends.
+        const managed_configuration c = managed_configuration::from_json(configuration);
+        json held = json::object();
+        held["revision"] = revision;
+        held["configuration"] = c.to_json();
+        return held;
+    }
+
+    void master_engine::set_managed(const json& managed)
+    {
+        const json held = checked_managed(managed);
+        if (managed_.is_object() && held["revision"].as_int() <= managed_["revision"].as_int())
+            return;
+        // Kept once it left for a member: a configuration no message could carry stays out, the former one held.
+        const json before = managed_;
+        managed_ = held;
+        try
+        {
+            // The members receive it now; a computer about to enter at its admission, with the state.
+            for (auto& m : members_)
+                send_managed(m.first, m.second);
+        }
+        catch (...)
+        {
+            managed_ = before;
+            throw;
+        }
+    }
+
     void master_engine::assign_teacher(const std::string& key_id, long long rank)
     {
         if (teacher_rule_ != "assigned")
@@ -1655,11 +1795,32 @@ namespace training
             send_teacher(key_id, *m);
     }
 
-    void master_engine::read_report(member& m, const json& body)
+    void master_engine::read_report(const std::string& id, member& m, const json& body)
     {
         // What a member tells of its generation, kept for the window of its master: nothing a round reads.
         if (body.contains("teacher") && !teachers_.empty())
             m.teacher_report = body["teacher"];
+        // And of the configuration of the students (0.14.0), which the wire checked.
+        if (body.contains("managed"))
+        {
+            m.managed_report = body["managed"];
+            /*
+                A computer that follows its master and applied an older revision than the one held may have lost the
+                message to the relay: it receives the revision again, once a day at most.
+            */
+            const json& told = m.managed_report;
+            /*
+                A master restored since the last sending, whose time it does not keep, counts it a day less an hour
+                before this report: a member that lags receives the revision within the hour, once per restore.
+            */
+            if (m.managed_sent_at < 0)
+                m.managed_sent_at = now_ - 86400 + 3600;
+            if (managed_.is_object() && told["follow"].as_bool(false) &&
+                    told["revision"].as_int(0) < managed_["revision"].as_int() && now_ - m.managed_sent_at >= 86400)
+            {
+                send_managed(id, m);
+            }
+        }
         // And of its storage (0.10.0), which the wire checked: the window of the master marks a computer short of
         // room.
         if (body.contains("storage"))
@@ -1720,6 +1881,15 @@ namespace training
         outbox_.deposit("s." + id, seal_for_key(blob, agree_der, session_));
     }
 
+    void master_engine::send_exclusion(const std::string& id, const std::string& agree_der, const json& body)
+    {
+        // A key whose agreement key is no point of P-256, which a request read before 0.12.0 could hold, leaves
+        // without the word: the decision on it holds all the same, rather than fail at each step.
+        if (!is_public_key(agree_der))
+            return;
+        send_to(id, agree_der, "exclusion", body);
+    }
+
     void master_engine::post_object(const std::string& kind, const std::string& data, json& manifest, std::string* id)
     {
         rekey();
@@ -1778,7 +1948,7 @@ namespace training
             if (pending_[i].key_id != key_id)
                 continue;
             // A request moved to another session of the pool is told where to go.
-            send_to(key_id, pending_[i].agree_der, "exclusion",
+            send_exclusion(key_id, pending_[i].agree_der,
                 exclusion_body(key_id, moved_to_.count(key_id) ? "moved" : "excluded"));
             moved_to_.erase(key_id);
             outbox_.leave(key_id);
@@ -1798,6 +1968,8 @@ namespace training
     */
     void master_engine::teacher_of(const member& from, member_state& to)
     {
+        // What its computer tells of the configuration of the students (0.14.0), beside its generation.
+        to.managed = from.managed_report;
         to.teacher = from.teacher;
         if (from.teacher_report.is_object())
         {
@@ -1886,7 +2058,7 @@ namespace training
         if (j != joining_.end())
         {
             // Not a member yet: it never held the content key, the epoch stays.
-            send_to(key_id, j->second.agree_der, "exclusion", exclusion_body(key_id, reason));
+            send_exclusion(key_id, j->second.agree_der, exclusion_body(key_id, reason));
             moved_to_.erase(key_id);
             outbox_.leave(key_id);
             remember_removed(key_id);
@@ -1912,7 +2084,7 @@ namespace training
             {
                 json body = exclusion_body(key_id, reason);
                 body["results"] = true;
-                send_to(key_id, m->second.agree_der, "exclusion", body);
+                send_exclusion(key_id, m->second.agree_der, body);
                 leaving_[key_id] = reason;
                 flush_quietly();
             }
@@ -1955,7 +2127,7 @@ namespace training
         if (it == members_.end())
             return;
         if (notify)
-            send_to(id, it->second.agree_der, "exclusion", exclusion_body(id, reason));
+            send_exclusion(id, it->second.agree_der, exclusion_body(id, reason));
         members_.erase(it);
         leaving_.erase(id);
         moved_to_.erase(id);
@@ -2246,7 +2418,10 @@ namespace training
             w.erase(std::remove(w.begin(), w.end(), id), w.end());
             if (w.empty())
             {
+                // The tokenizer posted beside that state goes with it (0.12.0), as when an admission gives way.
                 outbox_.drop_object(admissions_[i].object_id);
+                if (!admissions_[i].tokenizer_object_id.empty())
+                    outbox_.drop_object(admissions_[i].tokenizer_object_id);
                 admissions_.erase(admissions_.begin() + static_cast<std::ptrdiff_t>(i));
             }
             else
@@ -2258,6 +2433,20 @@ namespace training
     {
         // The members admitted at this boundary alone (announce_round(), 0.10.0).
         admitted_.clear();
+        // A key whose agreement key is no key of P-256, which a request read before 0.12.0 could hold, joins
+        // nothing: it leaves without a word, so that the others join at this boundary.
+        for (auto j = joining_.begin(); j != joining_.end();)
+        {
+            if (is_public_key(j->second.agree_der))
+            {
+                ++j;
+                continue;
+            }
+            refuse("a key whose agreement key is no key of P-256 does not join");
+            outbox_.leave(j->first);
+            remember_removed(j->first);
+            j = joining_.erase(j);
+        }
         if (joining_.empty() && resyncing_.empty())
             return;
         // The key a joining member receives is the one of the epoch the next contents go under.
@@ -2309,6 +2498,7 @@ namespace training
             m.heard_at = now_;
             send_data(j.first, m);
             send_teacher(j.first, m);
+            send_managed(j.first, m);
             members_[j.first] = m;
             a.waiting.push_back(j.first);
             admitted_.insert(j.first);
@@ -2340,6 +2530,7 @@ namespace training
             // A member that asks for the state again may have lost its share of the data too.
             send_data(id, it->second);
             send_teacher(id, it->second);
+            send_managed(id, it->second);
             it->second.resynced_at = now_;
             ++it->second.resyncs;
             if (std::find(a.waiting.begin(), a.waiting.end(), id) == a.waiting.end())
@@ -2408,6 +2599,10 @@ namespace training
             // The computer behind the request, which signs its keys: what the administrator decided for that
             // computer holds whatever key it subscribes with.
             const std::string identity_der = base64_decode(e.body["identity"]["key"].as_string());
+            // Keys that are no points of P-256 are refused here: every later word to the key would fail, and
+            // with it the decision of the administrator on the request (0.12.0).
+            if (!is_public_key(r.agree_der) || !is_public_key(identity_der))
+                throw schema_error("request of subscription whose keys are no keys of P-256");
             if (!verify(identity_der, subscription_attestation(session_, der, r.agree_der),
                     base64_decode(e.body["identity"]["signature"].as_string())))
                 throw schema_error("request of subscription whose identity does not sign its keys");
@@ -2420,7 +2615,7 @@ namespace training
             json body = json::object();
             body["student"] = id;
             body["reason"] = reason;
-            send_to(id, r.agree_der, "exclusion", body);
+            send_exclusion(id, r.agree_der, body);
             outbox_.leave(id);
             remember_removed(id);
         };
@@ -2481,7 +2676,7 @@ namespace training
             json body = json::object();
             body["student"] = former;
             body["reason"] = "student_left";
-            send_to(former, agree_der, "exclusion", body);
+            send_exclusion(former, agree_der, body);
             outbox_.leave(former);
             remember_removed(former);
         };
@@ -2615,7 +2810,7 @@ namespace training
                 else if (e.type == "resync")
                     resync(m->first);
                 else if (e.type == "report")
-                    read_report(m->second, e.body);
+                    read_report(m->first, m->second, e.body);
                 else if (e.type != "subscribe")
                     throw schema_error("unexpected " + e.type);
             }
@@ -2854,17 +3049,20 @@ namespace training
             body["cohort"] = cohort;
         }
         body["poll"] = poll_seconds();
-        // The factor of the adapters this round trains, when the session aggregates them exactly, with the norm of
-        // that factor when the norm follows the updates.
+        /*
+            The factor of the adapters this round trains, when the session aggregates them exactly, or the fragment it
+            synchronizes, in a session by fragments (0.16.0), with the norm of that part when the norm follows the
+            updates.
+        */
         if (!settings_.block_groups.empty())
-        {
             body["group"] = round_group();
-            if (settings_.clip_quantile > 0)
-            {
-                if (group_clip_norms_.size() != static_cast<size_t>(settings_.group_count()))
-                    group_clip_norms_.assign(static_cast<size_t>(settings_.group_count()), settings_.clip_norm);
-                settings_.clip_norm = group_clip_norms_[static_cast<size_t>(round_group())];
-            }
+        else if (part_count() > 1)
+            body["fragment"] = round_part();
+        if (part_count() > 1 && settings_.clip_quantile > 0)
+        {
+            if (group_clip_norms_.size() != static_cast<size_t>(part_count()))
+                group_clip_norms_.assign(static_cast<size_t>(part_count()), settings_.clip_norm);
+            settings_.clip_norm = group_clip_norms_[static_cast<size_t>(round_part())];
         }
         // The norm of this round, which the students clip their updates to; it moves with the rounds.
         if (settings_.clip_quantile > 0)
@@ -2906,7 +3104,7 @@ namespace training
             json body = json::object();
             body["student"] = id;
             body["reason"] = reason;
-            send_to(id, agree_der, "exclusion", body);
+            send_exclusion(id, agree_der, body);
             outbox_.leave(id);
             remember_removed(id);
         };
@@ -3019,7 +3217,7 @@ namespace training
             outbox_.drop_object(secure_roster_object_);
         json manifest;
         post_object("roster", roster.dump(), manifest, &secure_roster_object_);
-        const std::vector<bool> trained = settings_.trained_blocks(round_group(), layout_.blocks().size());
+        const std::vector<bool> trained = round_blocks();
         const sa::coordinates c = sa::coordinates_for(layout_.size(), settings_.uplink.keep_fraction, secure_attempt_);
         secure_stride_ = c.stride;
         secure_coordinates_ = secure_coordinates(layout_, trained, c.stride, c.offset);
@@ -3045,11 +3243,7 @@ namespace training
 
     std::string master_engine::read_masked(const object_manifest& m, const std::string& key)
     {
-        std::vector<std::string> chunks(m.chunks.size());
-        for (size_t i = 0; i < chunks.size(); ++i)
-            if (!relay_.get_chunk(session_, m.object_id, i, chunks[i]))
-                throw schema_error("chunk missing");
-        std::string plain = open_object(m, chunks, key);
+        std::string plain = open_object(m, fetch_chunks(relay_, session_, m), key);
         if (plain.size() != 4 * secure_coordinates_.size())
             throw schema_error("a masked input of another dimension than its round");
         return plain;
@@ -3096,6 +3290,34 @@ namespace training
             if (r.accepted && r.round != round_)
                 ++accepted;
         return accepted % settings_.group_count();
+    }
+
+    long long master_engine::round_part() const
+    {
+        if (!settings_.block_groups.empty())
+            return round_group();
+        return settings_.round_fragment(layout_, round_);
+    }
+
+    long long master_engine::part_count() const
+    {
+        if (!settings_.block_groups.empty())
+            return settings_.group_count();
+        return std::max<long long>(1, static_cast<long long>(settings_.fragments_of(layout_).count()));
+    }
+
+    std::vector<bool> master_engine::fragment_selection() const
+    {
+        if (!settings_.block_groups.empty() || part_count() <= 1)
+            return std::vector<bool>();
+        return round_blocks();
+    }
+
+    std::vector<bool> master_engine::round_blocks() const
+    {
+        if (!settings_.block_groups.empty())
+            return settings_.trained_blocks(round_group(), layout_.blocks().size());
+        return settings_.fragment_blocks(layout_, round_);
     }
 
     void master_engine::reject_round(const std::string& why)
@@ -3459,19 +3681,18 @@ namespace training
                 if (!unwrap_with(agree_, base64_decode(dm.wrapped_key),
                         "object\n" + session_ + "\n" + dm.object_id, key))
                     throw schema_error("object whose key this master cannot open");
-                std::vector<std::string> chunks(dm.chunks.size());
-                for (size_t i = 0; i < chunks.size(); ++i)
-                    if (!relay_.get_chunk(session_, dm.object_id, i, chunks[i]))
-                        throw schema_error("chunk missing");
                 dlib::compressed_delta packed;
-                const std::string delta_plain = open_object(dm, chunks, key);
+                const std::string delta_plain = open_object(dm, fetch_chunks(relay_, session_, dm), key);
                 read_serialized(delta_plain, packed);
                 if (packed.dimension() != layout_.size())
                     throw schema_error("update of another dimension");
-                // An exact aggregation takes the factor of its round alone: values of the other one are refused.
-                if (!settings_.block_groups.empty())
+                /*
+                    An exact aggregation takes the factor of its round alone, a session by fragments the fragment of
+                    its round (0.16.0): values of the other parts are refused.
+                */
+                if (part_count() > 1)
                 {
-                    const std::vector<bool> trained = settings_.trained_blocks(round_group(), layout_.blocks().size());
+                    const std::vector<bool> trained = round_blocks();
                     std::vector<float> values;
                     dlib::decode_delta(packed, values);
                     for (size_t b = 0; b < trained.size(); ++b)
@@ -3479,7 +3700,9 @@ namespace training
                         const dlib::parameter_block& block = layout_.blocks()[b];
                         for (size_t i = block.offset; !trained[b] && i < block.offset + block.size; ++i)
                             if (values[i] != 0)
-                                throw schema_error("an update that moves the factor its round does not train");
+                                throw schema_error(settings_.fragments > 1 ? "an update that moves a fragment its "
+                                    "round does not synchronize" : "an update that moves the factor its round does "
+                                    "not train");
                     }
                 }
                 dlib::curvature_summary curvature;
@@ -3494,11 +3717,7 @@ namespace training
                     if (!unwrap_with(agree_, base64_decode(cm.wrapped_key), "object\n" + session_ + "\n" + cm.object_id,
                             ckey))
                         throw schema_error("object whose key this master cannot open");
-                    std::vector<std::string> cchunks(cm.chunks.size());
-                    for (size_t i = 0; i < cchunks.size(); ++i)
-                        if (!relay_.get_chunk(session_, cm.object_id, i, cchunks[i]))
-                            throw schema_error("chunk missing");
-                    curvature_plain = open_object(cm, cchunks, ckey);
+                    curvature_plain = open_object(cm, fetch_chunks(relay_, session_, cm), ckey);
                     read_serialized(curvature_plain, curvature);
                     if (!curvature.matches(layout_))
                         throw schema_error("curvature of another layout");
@@ -3661,9 +3880,8 @@ namespace training
                 if (std::isfinite(target))
                     settings_.clip_norm = std::max(clip_norm_floor_, std::min(clip_norm_ceiling_, target));
             }
-            if (group_clip_norms_.size() == static_cast<size_t>(settings_.group_count()) &&
-                    !settings_.block_groups.empty())
-                group_clip_norms_[static_cast<size_t>(round_group())] = settings_.clip_norm;
+            if (part_count() > 1 && group_clip_norms_.size() == static_cast<size_t>(part_count()))
+                group_clip_norms_[static_cast<size_t>(round_part())] = settings_.clip_norm;
         }
         under_.clear();
         contributions_ += static_cast<long long>(heard_.size());
@@ -3692,7 +3910,8 @@ namespace training
             }
         }
         bool consolidated = false;
-        try { consolidated = !heard_.empty() && consolidator_.consolidate(); }
+        // A session by fragments consolidates the fragment of the round, with its own momentum (0.16.0).
+        try { consolidated = !heard_.empty() && consolidator_.consolidate(fragment_selection()); }
         catch (const std::exception& ex) { refuse(ex.what()); }
         if (!consolidated)
         {
@@ -3706,8 +3925,7 @@ namespace training
         {
             ++downlink_rev_;
             ++direction_rev_;
-            downlink_.encode(layout_, consolidator_.proposal(),
-                settings_.trained_blocks(round_group(), layout_.blocks().size()), packed);
+            downlink_.encode(layout_, consolidator_.proposal(), round_blocks(), packed);
             dlib::decode_delta(packed, direction_);
         }
         catch (const std::exception& ex)
@@ -3892,7 +4110,7 @@ namespace training
             ++state_rev_;
         }
         else
-            consolidator_.reject();
+            consolidator_.reject(fragment_selection());
         ++consolidator_rev_;
         taken_.clear();
         taken_members_.clear();
@@ -4154,7 +4372,9 @@ namespace training
     void student_engine::settle()
     {
         // An update stored whole is delivered; one withdrawn returns to the residual of the compression,
-        // so that the work of the round reaches a later one, and its round is evaluated by others only.
+        // so that the work of the round reaches a later one, and its round is evaluated by others only; in a
+        // session by fragments, while its round is under way, the fragment of the round goes back to the state
+        // of the session in the own state of the member, the residual alone holding that work (0.16.0).
         // An update whose message may have reached the relay, its answer lost, stays out of the residual:
         // its master may have taken it, and the student still evaluates its round when asked.
         std::vector<long long> sent, withdrawn, uncertain;
@@ -4179,6 +4399,26 @@ namespace training
             }
             uplink_.reinstate(it->second.second);
             ++uplink_rev_;
+            /*
+                A member of a session by fragments whose round is still under way sets its fragment back to the state
+                of the session in its own state (0.16.0): the work of the round then lives in the residual alone,
+                which the update of the round trained again, or a later update of the fragment, sends once. A round
+                decided already merged its fragment as a round delivered does.
+            */
+            if (settings_.fragments_of(layout_).count() > 1 && own_.size() == state_.size() &&
+                round_ == it->second.first)
+            {
+                const std::vector<bool> blocks = settings_.fragment_blocks(layout_, it->second.first);
+                for (size_t b = 0; b < blocks.size(); ++b)
+                    if (blocks[b])
+                    {
+                        const dlib::parameter_block& block = layout_.blocks()[b];
+                        std::copy(state_.begin() + static_cast<std::ptrdiff_t>(block.offset),
+                            state_.begin() + static_cast<std::ptrdiff_t>(block.offset + block.size),
+                            own_.begin() + static_cast<std::ptrdiff_t>(block.offset));
+                    }
+                ++own_rev_;
+            }
             withdrawn_round_ = it->second.first;
             refusals_.push_back("round " + std::to_string(it->second.first) +
                 ": the update could not be stored in time; its values return to the residual");
@@ -4384,11 +4624,7 @@ namespace training
             }
             throw;
         }
-        std::vector<std::string> chunks(m.chunks.size());
-        for (size_t i = 0; i < chunks.size(); ++i)
-            if (!relay_.get_chunk(session_, m.object_id, i, chunks[i]))
-                throw schema_error("chunk missing");
-        return open_object(m, chunks, key);
+        return open_object(m, fetch_chunks(relay_, session_, m), key);
     }
 
     json student_engine::seal_object_for_master(const std::string& kind, const std::string& data)
@@ -4408,6 +4644,9 @@ namespace training
         held = false;
         for (const auto& b : messages)
         {
+            // A member that left the session on a message reads none after it.
+            if (stopped_)
+                break;
             if (b.first <= after_own_)
                 continue;
             const long long previous_position = after_own_, previous_seq = master_seq_own_;
@@ -4465,6 +4704,8 @@ namespace training
                     on_data(e);
                 else if (e.type == "teacher")
                     on_teacher(e);
+                else if (e.type == "managed")
+                    on_managed(e);
                 else if (e.type == "secure_inbox")
                     on_secure_inbox(e);
                 else if (e.type == "exclusion")
@@ -4577,6 +4818,12 @@ namespace training
         }
         state_ = s;
         ++state_rev_;
+        // A member of a session by fragments starts its own state from the one of the session (0.16.0).
+        if (settings_.fragments_of(layout_).count() > 1)
+            own_ = s;
+        else
+            own_.clear();
+        ++own_rev_;
         round_ = e.body["round"].as_int();
         have_state_ = true;
         if (syncing_)
@@ -4610,6 +4857,13 @@ namespace training
         const std::string digest = e.body["digest"].as_string();
         if (data_ && digest == data_digest_)
             return;
+        // A share whose documents were refused, a document that is no text among them, is not fetched again
+        // (0.19.0): its digest names the same bytes.
+        if (!refused_data_digest_.empty() && digest == refused_data_digest_)
+        {
+            refusals_.push_back("the share of the master, whose documents were refused, is not fetched again");
+            return;
+        }
         // The documents of the share, within the bound of the policy and the lengths that frame them.
         const object_manifest m = object_manifest::from_json(e.body["object"], data_limit_, "object");
         if (m.kind != "corpus")
@@ -4626,7 +4880,22 @@ namespace training
         const std::string packed = fetch_object(m, key);
         if (sha256_hex(packed) != digest)
             throw schema_error("a share of data that differs from its digest");
-        std::vector<std::string> documents = unpack_documents(packed);
+        std::vector<std::string> documents;
+        try
+        {
+            documents = unpack_documents(packed);
+        }
+        catch (const schema_error&)
+        {
+            /*
+                The bytes are those the master sealed, their digest checked: a member that trains on the share of its
+                master alone leaves the session, which sends it no other share (0.19.0).
+            */
+            refused_data_digest_ = digest;
+            if (expects_data_)
+                unsubscribe("abandoned");
+            throw;
+        }
         if (documents.empty())
             throw schema_error("a share of data without documents");
         data_ = std::make_shared<const std::vector<std::string>>(std::move(documents));
@@ -4652,7 +4921,32 @@ namespace training
             body["teacher"] = teacher_state_;
             teacher_told_ = teacher_state_;
         }
+        if (managed_state_.is_object())
+        {
+            body["managed"] = managed_state_;
+            managed_told_ = managed_state_;
+        }
         return body;
+    }
+
+    void student_engine::on_managed(const envelope& e)
+    {
+        if (e.body["student"].as_string() != sign_.key_id())
+            throw schema_error("a configuration of another student");
+        // A revision this member holds already, sent again with the state, or an older one the relay gave late,
+        // changes nothing.
+        const json& held = managed_body_;
+        if (held.is_object() && e.body["revision"].as_int() <= held["revision"].as_int())
+            return;
+        managed_body_ = e.body;
+    }
+
+    void student_engine::set_managed_state(const json& state)
+    {
+        // The member as the wire reads it in a report, so that its master never refuses the report for it.
+        if (!managed_report_form(state))
+            throw schema_error("a state of the configuration of the students out of the schema of a report");
+        managed_state_ = state;
     }
 
     void student_engine::on_teacher(const envelope& e)
@@ -4852,15 +5146,27 @@ namespace training
         const bool storage_changed = !keys_.empty() && storage_ != storage_told_ &&
             (storage_rank(storage_) > storage_rank(storage_told_) || now_ - storage_told_at_ >= 600);
         /*
+            The configuration of the students (0.14.0): once the member is accepted, a new revision applied or a change
+            of whether the computer follows it leaves at once in a report of its own, any other change (what differs,
+            the folders that read nothing) ten minutes after the last such report at the soonest, besides the daily
+            report.
+        */
+        const json& managed_now = managed_state_;
+        const json& managed_before = managed_told_;
+        const bool managed_turn = managed_now["revision"].as_int() != managed_before["revision"].as_int() ||
+            managed_now["follow"].as_bool() != managed_before["follow"].as_bool();
+        const bool managed_changed = managed_state_.is_object() && managed_state_.dump() != managed_told_.dump() &&
+            !keys_.empty() && (managed_told_at_ == 0 || managed_turn || now_ - managed_told_at_ >= 600);
+        /*
             A member short of room reports every day whatever else it sent: a master started again, which keeps the
             storage of its members in memory alone, learns it within a day (0.10.0). So does a member restored until
             its first report: the state it restored, taken for told, may be one its master never read.
         */
         const long long heard_by_master = storage_ == "ok" && !unreported_ ? std::max(reported_at_, told_master_at_) :
             reported_at_;
-        if (reported_at_ == 0 && !teacher_changed && !storage_changed)
+        if (reported_at_ == 0 && !teacher_changed && !storage_changed && !managed_changed)
             reported_at_ = now_;
-        else if (now_ - heard_by_master >= lease_seconds || teacher_changed || storage_changed)
+        else if (now_ - heard_by_master >= lease_seconds || teacher_changed || storage_changed || managed_changed)
         {
             // The latest report replaces one still waiting: a relay that refuses for lack of room keeps
             // one report of each member.
@@ -4872,6 +5178,8 @@ namespace training
                 teacher_told_at_ = now_;
             if (storage_changed)
                 storage_told_at_ = now_;
+            if (managed_changed)
+                managed_told_at_ = now_;
         }
         // The messages of the box of this member come before those to all: one that waits for the quota of a later
         // day holds the rounds back with it.
@@ -5045,6 +5353,9 @@ namespace training
             o.done();
             if (agree.empty() || !seen.insert(id).second)
                 throw schema_error("roster: a member twice, or without its key");
+            // A key that is no point of P-256 would fail the agreement after the training (0.12.0).
+            if (!is_public_key(agree))
+                throw schema_error("roster: a key that is no point of P-256");
             if (id == sign_.key_id())
             {
                 if (agree != agree_.public_der())
@@ -5060,6 +5371,18 @@ namespace training
         // The coordinates follow from the seed of the attempt, and the bound may not hide the noise of this
         // member; a roster that names one key twice is refused (member_round).
         const std::string attempt = from_hex(s["seed"].as_string());
+        /*
+            An attempt of the round whose input this member released already: its pair seeds and the keys of its
+            boxes would serve twice (0.12.0). The seeds released are kept with the checkpoint; an attempt read again
+            before its release, after a stop of the worker, is trained again.
+        */
+        if (secure_answered_round_ != round_)
+        {
+            secure_answered_round_ = round_;
+            secure_answered_.clear();
+        }
+        if (secure_answered_.count(attempt))
+            throw schema_error("an attempt of the round whose input this member released already");
         const sa::coordinates c = sa::coordinates_for(layout_.size(), settings_.uplink.keep_fraction, attempt);
         if (s["stride"].as_int() != static_cast<long long>(c.stride) ||
                 s["offset"].as_int() != static_cast<long long>(c.offset))
@@ -5094,6 +5417,13 @@ namespace training
         };
     }
 
+    double student_engine::released_multiplier() const
+    {
+        if (!settings_.secure_aggregation)
+            return privacy_.noise_multiplier;
+        return privacy_.noise_multiplier / std::sqrt(static_cast<double>(secure_member_.threshold()));
+    }
+
     void student_engine::release_secure(const envelope& e, std::vector<float>& delta, const std::vector<bool>& trained)
     {
         namespace sa = secure_aggregation;
@@ -5101,6 +5431,26 @@ namespace training
         const sa::coordinates c = sa::coordinates_for(layout_.size(), settings_.uplink.keep_fraction,
             from_hex(s["seed"].as_string()));
         const std::vector<size_t> sent = secure_coordinates(layout_, trained, c.stride, c.offset);
+        /*
+            A value that is not finite anywhere in the update would turn the clipping off, or wait in the residual
+            for a later round: the release is refused and the residual cleared under a revision of its own, which
+            the checkpoint keeps, as the encoder of a plain update refuses such a value (0.12.0).
+        */
+        for (const float v : delta)
+            if (!std::isfinite(v))
+            {
+                secure_residual_.assign(delta.size(), 0.0f);
+                ++uplink_rev_;
+                throw schema_error("an update that holds a value that is not finite");
+            }
+        /*
+            The boxes of the shares of the self seed, the commitment to it and those to the seeds of the pairs,
+            before anything of the release changes: an agreement that fails leaves the residual and the budget as
+            they were.
+        */
+        const json boxes = ranked_json(secure_member_.boxes(agree_), "to", "box");
+        const std::string commit = base64_encode(secure_member_.commitment());
+        const json pairs = ranked_json(secure_member_.pair_commitments(agree_), "with", "commit");
         /*
             What a round released by every member: its update plus what the rounds before left out, on the
             coordinates of the round, clipped to the norm of the round. What the clipping took and the
@@ -5119,9 +5469,15 @@ namespace training
             norm += static_cast<double>(released[k]) * static_cast<double>(released[k]);
         }
         norm = std::sqrt(norm);
+        // A sum of squares beyond the range of a double: refused as a value that is not finite.
+        if (!std::isfinite(norm))
+        {
+            secure_residual_.assign(delta.size(), 0.0f);
+            ++uplink_rev_;
+            throw schema_error("an update that holds a value that is not finite");
+        }
         const double clip = norm > settings_.clip_norm ? settings_.clip_norm / norm : 1.0;
-        const double spread = std::sqrt(static_cast<double>(secure_member_.threshold()));
-        const double noise = privacy_.local_data ? privacy_.noise_multiplier * settings_.clip_norm / spread : 0.0;
+        const double noise = privacy_.local_data ? released_multiplier() * settings_.clip_norm : 0.0;
         for (size_t k = 0; k < sent.size(); ++k)
         {
             released[k] = static_cast<float>(released[k] * clip);
@@ -5130,16 +5486,24 @@ namespace training
                 released[k] += static_cast<float>(noise * noise_.get_random_gaussian());
         }
         ++uplink_rev_;
+        // The budget counts the noise this member adds itself: a master that also holds the other keys of its
+        // roster reads this input alone, with that noise (0.12.0).
         if (privacy_.local_data)
-            spent_.add_gaussian(privacy_.noise_multiplier);
+            spent_.add_gaussian(released_multiplier());
         secure_input_ = sa::encode(released, s["bound"].as_double(), secure_member_.members(), noise_);
-        // The boxes of the shares of the self seed, the commitment to it and those to the seeds of the pairs.
         json body = json::object();
         body["round"] = round_;
         body["attempt"] = secure_attempt_;
-        body["boxes"] = ranked_json(secure_member_.boxes(agree_), "to", "box");
-        body["commit"] = base64_encode(secure_member_.commitment());
-        body["pairs"] = ranked_json(secure_member_.pair_commitments(agree_), "with", "commit");
+        body["boxes"] = boxes;
+        body["commit"] = commit;
+        body["pairs"] = pairs;
+        // The seed of the attempt is answered: no roster of the round takes it again (join_secure()).
+        if (secure_answered_round_ != round_)
+        {
+            secure_answered_round_ = round_;
+            secure_answered_.clear();
+        }
+        secure_answered_.insert(from_hex(s["seed"].as_string()));
         send("secure_boxes", body);
     }
 
@@ -5172,6 +5536,12 @@ namespace training
             outbox_operation whole(outbox_, now_ + std::max<long long>(60, settings_.secure_stage_seconds));
             body["input"] = seal_object_for_master("masked", bytes_of(secure_member_.mask(agree_, secure_input_)));
             send("secure_input", body);
+            // The input of the secure aggregation stands for the update of the round, which no summary of curvature
+            // goes with (0.12.0).
+            ++upload_count_;
+            upload_round_ = round_;
+            upload_bytes_ = body["input"]["size"].as_int(0);
+            upload_curvature_bytes_ = 0;
         }
         secure_input_.clear();
     }
@@ -5266,6 +5636,12 @@ namespace training
             if (settings_.block_groups.empty() ? e.body.contains("group") :
                     !e.body["group"].is_integer() || e.body["group"].as_int() >= settings_.group_count())
                 throw schema_error("round of a factor of the adapters the session does not train");
+            // The fragment the round synchronizes, the one its number names in a session by fragments (0.16.0).
+            const bool by_fragments = settings_.fragments_of(layout_).count() > 1;
+            const bool named = by_fragments ? e.body["fragment"].is_integer() &&
+                e.body["fragment"].as_int() == settings_.round_fragment(layout_, round_) : !e.body.contains("fragment");
+            if (!named)
+                throw schema_error("round of a fragment that its number does not name");
             deadline_ = deadline;
             skipped_round_ = -1;
             // A round whose cohort leaves this member out: nothing to train or send before its end. A
@@ -5289,12 +5665,21 @@ namespace training
                 skipped_round_ = round_;
                 return;
             }
-            // What this round releases must fit the budget: the update and, on local documents, the vote of its
+            // A round of secure aggregation names its members: one that leaves this member out is left to them.
+            if (settings_.secure_aggregation != e.body.contains("secure"))
+                throw schema_error("a round whose secure aggregation differs from the one of the session");
+            if (settings_.secure_aggregation && !join_secure(e))
+            {
+                skipped_round_ = round_;
+                return;
+            }
+            // What this round releases must fit the budget: the update, with the noise this member adds itself,
+            // which a secure round spreads over its threshold (0.12.0), and, on local documents, the vote of its
             // evaluation; a student whose budget is bounded gives no answer on the clipping norm.
             if (privacy_.local_data && privacy_.max_epsilon > 0)
             {
                 dlib::privacy_accountant next = spent_;
-                next.add_gaussian(privacy_.noise_multiplier);
+                next.add_gaussian(released_multiplier());
                 if (!settings_.consolidation.step_multipliers.empty())
                     next.add_pure(privacy_.vote_epsilon);
                 if (next.epsilon(privacy_.delta) > privacy_.max_epsilon)
@@ -5306,14 +5691,6 @@ namespace training
                     return;
                 }
             }
-            // A round of secure aggregation names its members: one that leaves this member out is left to them.
-            if (settings_.secure_aggregation != e.body.contains("secure"))
-                throw schema_error("a round whose secure aggregation differs from the one of the session");
-            if (settings_.secure_aggregation && !join_secure(e))
-            {
-                skipped_round_ = round_;
-                return;
-            }
             try
             {
                 // The data that came since the last round reach the model now, before its computation (0.11.0).
@@ -5322,11 +5699,24 @@ namespace training
                 // The blocks this round trains: the factor of the round when the adapters aggregate exactly.
                 const std::vector<bool> trained = settings_.trained_blocks(e.body["group"].as_int(0),
                     layout_.blocks().size());
+                /*
+                    The blocks this round sends: the factor it trains, or in a session by fragments the fragment it
+                    synchronizes, the member training every block from the state of its own (0.16.0).
+                */
+                const bool by_fragments = settings_.fragments_of(layout_).count() > 1;
+                const std::vector<bool> sent = by_fragments ? settings_.fragment_blocks(layout_, round_) : trained;
+                if (by_fragments && own_.size() != state_.size())
+                {
+                    own_ = state_;
+                    ++own_rev_;
+                }
                 model_.select_blocks(trained);
                 // On the documents of the computer the loss at the state of the round stays here, for the
                 // window of the student alone; on the data of the master it goes with the update.
                 const double measured = model_.evaluation_loss();
                 const double before = privacy_.local_data ? 0.0 : measured;
+                if (by_fragments)
+                    model_.set_parameters(own_);
                 std::vector<float> squares(layout_.size(), 0.0f);
                 const long long steps = settings_.inner_steps;
                 model_.train_steps(steps, settings_.curvature_every, privacy_.local_data ? nullptr : &squares);
@@ -5335,14 +5725,35 @@ namespace training
                 std::vector<float> local;
                 model_.get_parameters(local);
                 std::vector<float> delta(local.size());
-                for (size_t i = 0; i < local.size(); ++i)
-                    delta[i] = state_[i] - local[i];
+                if (by_fragments)
+                {
+                    /*
+                        The outer gradient of the fragment of the round; the member keeps what it trained. A training
+                        that diverged anywhere leaves nothing of it: the member starts again from the state of the
+                        session, as a member without fragments does at each round, and the round fails.
+                    */
+                    for (float x : local)
+                        if (!std::isfinite(x))
+                        {
+                            own_ = state_;
+                            ++own_rev_;
+                            throw std::runtime_error("the training of the round diverged");
+                        }
+                    dlib::outer_delta(layout_, sent, state_, local, delta);
+                    own_ = local;
+                    ++own_rev_;
+                }
+                else
+                {
+                    for (size_t i = 0; i < local.size(); ++i)
+                        delta[i] = state_[i] - local[i];
+                }
                 if (settings_.secure_aggregation)
                 {
                     // The update goes through the secure aggregation: its master reads it only within the sum. A
                     // block the round leaves as it is keeps nothing for a later round, whatever the worker did.
-                    for (size_t b = 0; b < trained.size(); ++b)
-                        if (!trained[b])
+                    for (size_t b = 0; b < sent.size(); ++b)
+                        if (!sent[b])
                         {
                             const dlib::parameter_block& block = layout_.blocks()[b];
                             std::fill(delta.begin() + static_cast<std::ptrdiff_t>(block.offset),
@@ -5351,10 +5762,11 @@ namespace training
                     local_loss_ = measured;
                     local_round_ = round_;
                     trained_tokens_ += static_cast<long long>(tokens_per_step) * steps;
-                    release_secure(e, delta, trained);
+                    release_secure(e, delta, sent);
                     trained_round_ = round_;
                     withdrawn_round_ = -1;
-                    model_.set_parameters(state_);
+                    if (!by_fragments)
+                        model_.set_parameters(state_);
                     failed_rounds_ = 0;
                     return;
                 }
@@ -5362,14 +5774,15 @@ namespace training
                 // computer, the residual of the compression included, derives from the noisy update. A
                 // round that trains one factor releases that factor alone, its norm and its noise taken on it.
                 double norm = 0;
-                if (settings_.block_groups.empty())
+                if (settings_.block_groups.empty() && !by_fragments)
                     norm = dlib::privatize_delta(delta, settings_.clip_norm,
                         privacy_.local_data ? privacy_.noise_multiplier : 0.0, noise_);
                 else
                 {
+                    // The part the round sends alone, its norm and its noise taken on it.
                     std::vector<float> released;
-                    for (size_t b = 0; b < trained.size(); ++b)
-                        if (trained[b])
+                    for (size_t b = 0; b < sent.size(); ++b)
+                        if (sent[b])
                         {
                             const dlib::parameter_block& block = layout_.blocks()[b];
                             released.insert(released.end(), delta.begin() + static_cast<std::ptrdiff_t>(block.offset),
@@ -5379,8 +5792,8 @@ namespace training
                         privacy_.local_data ? privacy_.noise_multiplier : 0.0, noise_);
                     std::fill(delta.begin(), delta.end(), 0.0f);
                     size_t at = 0;
-                    for (size_t b = 0; b < trained.size(); ++b)
-                        if (trained[b])
+                    for (size_t b = 0; b < sent.size(); ++b)
+                        if (sent[b])
                         {
                             const dlib::parameter_block& block = layout_.blocks()[b];
                             std::copy(released.begin() + static_cast<std::ptrdiff_t>(at),
@@ -5417,7 +5830,7 @@ namespace training
                 local_round_ = round_;
                 trained_tokens_ += static_cast<long long>(tokens_per_step) * steps;
                 dlib::compressed_delta packed;
-                uplink_.encode(layout_, delta, trained, packed);
+                uplink_.encode(layout_, delta, sent, packed);
                 ++uplink_rev_;
                 json body = json::object();
                 body["round"] = round_;
@@ -5438,17 +5851,27 @@ namespace training
                     body["delta"] = seal_object_for_master("delta", serialized(packed));
                     if (!privacy_.local_data)
                     {
+                        // The curvature of the part the round sends alone in a session by fragments (0.16.0).
                         dlib::curvature_summary curvature;
-                        curvature.build(layout_, squares);
+                        if (by_fragments)
+                            curvature.build(layout_, squares, sent);
+                        else
+                            curvature.build(layout_, squares);
                         body["loss"] = sendable(before);
                         body["curvature"] = seal_object_for_master("curvature", serialized(curvature));
                     }
                     send("update", body);
                     unsent_[whole.id()] = std::make_pair(round_, packed);
+                    ++upload_count_;
+                    upload_round_ = round_;
+                    upload_bytes_ = body["delta"]["size"].as_int(0);
+                    upload_curvature_bytes_ = body.contains("curvature") ? body["curvature"]["size"].as_int(0) : 0;
                 }
                 trained_round_ = round_;
                 withdrawn_round_ = -1;
-                model_.set_parameters(state_);
+                // A member of a session by fragments keeps its own state in the model, until its next round.
+                if (!by_fragments)
+                    model_.set_parameters(state_);
             }
             catch (const unavailable& ex)
             {
@@ -5510,7 +5933,9 @@ namespace training
             model_.set_parameters(candidate);
             losses.push_back(sendable(model_.evaluation_loss()));
         }
-        model_.set_parameters(state_);
+        // The steps are measured on the state of the session; a member of a session by fragments goes back to its own.
+        model_.set_parameters(own_.size() == state_.size() && settings_.fragments_of(layout_).count() > 1 ? own_ :
+            state_);
         json body = json::object();
         body["round"] = round_;
         if (privacy_.local_data)
@@ -5606,6 +6031,16 @@ namespace training
         {
             ask_resync("the state kept differs from the one of the master");
             return;
+        }
+        /*
+            A member of a session by fragments merges the fragment of the round, moved or left as it was, into its
+            own state (0.16.0): the fragment is synchronized at every round that names it, whatever its decision.
+        */
+        if (settings_.fragments_of(layout_).count() > 1 && own_.size() == state_.size())
+        {
+            dlib::mix_parameters(layout_, settings_.fragment_blocks(layout_, round_), settings_.fragment_mixing,
+                state_, own_);
+            ++own_rev_;
         }
         ++round_;
     }

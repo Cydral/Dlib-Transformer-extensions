@@ -1042,14 +1042,14 @@ namespace albireo
                 const long R = static_cast<long>(batch.logit_rows.size());
                 const long d = cfg_.d_model;
                 const long V = cfg_.vocab;
-                hidden_out_.assign(static_cast<size_t>(R * d), 0.0f);
+                hidden_out_.assign(static_cast<size_t>(R) * static_cast<size_t>(d), 0.0f);
                 if (T == 0)
                 {
                     logits.clear();
                     return;
                 }
                 if (batch.hidden_only || cfg_.is_embedding()) logits.clear();
-                else logits.assign(static_cast<size_t>(R * V), 0.0f);
+                else logits.assign(static_cast<size_t>(R) * static_cast<size_t>(V), 0.0f);
                 const bool given = !batch.positions.empty();
                 if (given && static_cast<long>(batch.positions.size()) != T * forward_batch::position_components)
                     throw std::runtime_error("ov_graph: the batch gives positions for other tokens than its own");

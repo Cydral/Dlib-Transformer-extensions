@@ -16922,7 +16922,10 @@ inline bool ClientImpl::process_request(Stream &strm, Request &req,
   // Auto-add Expect: 100-continue for large bodies
   if (CPPHTTPLIB_EXPECT_100_THRESHOLD > 0 && !req.has_header("Expect")) {
     auto body_size = req.body.empty() ? req.content_length_ : req.body.size();
-    if (body_size >= CPPHTTPLIB_EXPECT_100_THRESHOLD) {
+    // The threshold read from a variable, so that a threshold of 0 raises no
+    // -Wtype-limits warning on the unsigned size.
+    const size_t threshold = CPPHTTPLIB_EXPECT_100_THRESHOLD;
+    if (body_size >= threshold) {
       req.set_header("Expect", "100-continue");
     }
   }

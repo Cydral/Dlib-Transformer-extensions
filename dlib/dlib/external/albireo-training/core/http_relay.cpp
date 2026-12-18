@@ -134,6 +134,39 @@ namespace training
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
 
+        /*
+            The code of a refusal of the relay, a short word the programs compare: lowercase letters, digits and
+            underscores, 64 at most; another, which no relay of Albireo-Training writes, is left empty (0.19.0).
+        */
+        std::string refusal_code(const json& value)
+        {
+            const std::string& code = value.as_string();
+            if (code.size() > 64)
+                return std::string();
+            for (const char c : code)
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+                    return std::string();
+            return code;
+        }
+
+        /*
+            The message of a refusal of the relay, which goes into the events and the log: 256 bytes at most, cut where
+            a character starts (0.19.0), so that a relay names its refusals without filling them.
+        */
+        std::string refusal_message(const json& refusal)
+        {
+            std::string m = refusal["message"].as_string();
+            if (m.size() > 256)
+            {
+                size_t cut = 253;
+                while (cut > 0 && (static_cast<unsigned char>(m[cut]) & 0xC0) == 0x80)
+                    --cut;
+                m.resize(cut);
+                m += "...";
+            }
+            return m;
+        }
+
         // httplib waits for a connection being opened before it stops it: the client is stopped from a thread of its
         // own, which keeps it alive, so that no caller waits.
         void stop_client(const std::shared_ptr<httplib::Client>& c)
@@ -379,7 +412,8 @@ namespace training
         if (!after.empty() && after.size() < 6 && after.find_first_not_of("0123456789") == std::string::npos)
             wait = std::max(1LL, std::min(3600LL, std::atoll(after.c_str())));
         const json refusal = r->status == 200 ? json() : json::parse_or_null(answer);
-        const std::string code = refusal["error"].as_string();
+        // The code of a refusal is a short word of the relay (refusal_code()), which reaches the events and the log.
+        const std::string code = refusal_code(refusal["error"]);
         {
             std::lock_guard<std::mutex> lock(blocked_m_);
             // The routes the relay names; an answer of the relay without them comes from a relay of an earlier
@@ -422,8 +456,7 @@ namespace training
         }
         // A 304 answers a request that named the revision it holds alone.
         if (r->status != 200 && !(status_out && (r->status == 404 || (r->status == 304 && !if_none_match.empty()))))
-            throw relay_failure(r->status, code, "the relay refused " + route + ": " + refusal["message"].as_string(),
-                wait);
+            throw relay_failure(r->status, code, "the relay refused " + route + ": " + refusal_message(refusal), wait);
         return answer;
     }
 
@@ -504,8 +537,8 @@ namespace training
         if (status != 200)
         {
             const json e = json::parse_or_null(text);
-            throw relay_failure(status, e["error"].as_string(), "the relay refused the directory: " +
-                e["message"].as_string());
+            throw relay_failure(status, refusal_code(e["error"]), "the relay refused the directory: " +
+                refusal_message(e));
         }
         const json j = json::parse_or_null(text);
         if (!j.is_object())
@@ -758,7 +791,7 @@ namespace training
             const bool refused = b.contains("refused");
             // The first box refused is the refusal of the poll, as collect() would throw it.
             if (refused && i == 0)
-                throw relay_failure(403, b["refused"].as_string(), "the relay refused the box " + q.boxes[i].first);
+                throw relay_failure(403, refusal_code(b["refused"]), "the relay refused the box " + q.boxes[i].first);
             a.messages.push_back(refused ? std::vector<std::pair<long long, std::string>>() :
                 messages_of(b["messages"], q.boxes[i].second));
             a.refused.push_back(refused);

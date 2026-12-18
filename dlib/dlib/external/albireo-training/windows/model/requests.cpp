@@ -214,6 +214,16 @@ namespace window_model
             const std::string storage = who["storage"].as_string();
             if (storage == "low" || storage == "full")
                 e.storage = storage;
+            const json& managed = who["managed"];
+            if (managed.is_object())
+            {
+                e.managed = true;
+                e.managed_follow = managed["follow"].as_bool(true);
+                e.managed_revision = std::max<long long>(0, managed["revision"].as_int(0));
+                e.managed_deviations = static_cast<long long>(managed["deviations"].size());
+                e.managed_unread = static_cast<long long>(managed["unread"].size()) +
+                    (managed["import_unread"].as_bool(false) ? 1 : 0);
+            }
             const json& contribution = who["contribution"];
             e.drawn = std::max<long long>(0, contribution["drawn"].as_int(0));
             if (e.drawn > 0)
@@ -355,8 +365,13 @@ namespace window_model
             return text("short_lead", l);
         if (action == "relinquish")
             return text("short_relinquish", l);
+        // An export, of the first tier since 0.14.0, said when the consent of an administrator is asked for it.
         if (action == "export")
-            return say("short_export", l, {{"{p}", plain_direction(q["folder"].as_string())}});
+            return q["folder"].as_string().empty() ? std::string() :
+                say("short_export", l, {{"{p}", plain_direction(q["folder"].as_string())}});
+        // A computer that follows its master again applies the configuration its master gives (0.14.0).
+        if (action == "save_managed_follow" && q["follow"].as_bool(false))
+            return text("short_managed_follow", l);
         /*
             A session that takes documents of this computer off it (0.11.0): the folder of its data, which its
             students receive, and the folder its tokenizer learns on, whose tokenizer they receive. The folder of the
@@ -434,22 +449,28 @@ namespace window_model
         const std::string sensitive = sensitive_sentence(action, requests, status, l);
         if (!sensitive.empty())
             return sensitive;
-        // The changes of an administrator that move no data off this computer, said by what they do to the
-        // infrastructure: a statement of the page followed by the question, or a question of their own.
-        static const std::map<std::string, const char*> said = {{"dissolve", "confirm_dissolve"},
-            {"purge", "confirm_purge"}, {"destroy_schema", "confirm_destroy_schema"}, {"exclude", "confirm_exclude"},
-            {"remove_grant", "confirm_remove_grant"}, {"forget_former", "confirm_forget_former"},
-            {"accept", "short_accept"}, {"assign", "short_assign"}, {"readmit", "short_readmit"},
-            {"assign_teacher", "short_assign_teacher"}, {"create", "short_create"},
-            {"new_version", "short_new_version"}, {"apply_update", "short_apply_update"}, {"save", "short_grant"}};
+        /*
+            The changes of an administrator that move no data off this computer, said by what they do to the
+            infrastructure: a statement of the page followed by the question, or a question of their own. The actions
+            of the master on its pool are of the first tier since 0.14.0, the page asking its question before those
+            that end or remove, and the elevated program says nothing more of them to an account that is no
+            administrator, as of every change of that tier: a session or a version asks the consent of an
+            administrator from a window without elevation when it takes up an export, which the service reads, said
+            here, or a folder of this computer, which sensitive_sentence() says.
+        */
+        static const std::map<std::string, const char*> said = {{"remove_grant", "confirm_remove_grant"},
+            {"forget_former", "confirm_forget_former"}, {"apply_update", "short_apply_update"},
+            {"save", "short_grant"}};
+        if (action == "create" || action == "new_version")
+        {
+            const json& q = requests.is_array() && requests.size() > 0 ? requests.elements()[0] : json();
+            return q["master"]["start_from"].as_string().empty() ? std::string() :
+                text(action == "create" ? "short_create" : "short_new_version", l);
+        }
         const auto found = said.find(action);
         if (found == said.end())
             return std::string();
         std::string key = found->second;
-        // Several computers excluded at once are said with their count (0.10.0).
-        if (action == "exclude" && requests.size() > 1)
-            return say("short_confirm", l, {{"{w}", say("confirm_exclude_many", l,
-                {{"{n}", std::to_string(requests.size())}})}});
         return key.compare(0, 8, "confirm_") == 0 ? say("short_confirm", l, {{"{w}", text(key, l)}}) : text(key, l);
     }
 
@@ -566,7 +587,7 @@ namespace window_model
             if (action == "create" && pooled && (f.schema != new_schema || schema_name.empty()))
                 return refused("schema_pick_new");
             if (const char* row = not_whole(f, {"rounds", "round_minutes", "min_students", "min_contribution",
-                    "adapter_rank", "dialogues", "samples", "synthetic_share"}))
+                    "sync_fragments", "adapter_rank", "dialogues", "samples", "synthetic_share"}))
                 return refused_row("whole_number", row);
             json m = json::object();
             if (action == "create" && !schema_name.empty())
@@ -618,6 +639,11 @@ namespace window_model
             m["secure_aggregation"] = typed_choice(f.field("secure_aggregation")) == "yes";
             // The contribution under which a student leaves the session, given in percent (D31).
             m["min_contribution"] = static_cast<double>(clamped(f.number("min_contribution", 0), 0, 90)) / 100.0;
+            // The fragments of the model the iterations synchronize in turn (0.16.0), one for the exact aggregation.
+            const long long fragments = clamped(f.number("sync_fragments", 1), 1, 64);
+            if (fragments > 1 && objective == "adapters" && typed_choice(f.field("adapter_exact")) != "no")
+                return refused_row("fragments_with_exact", "sync_fragments");
+            m["fragments"] = fragments;
             m["inner_steps"] = 20;
             /*
                 A distillation whose students write their dialogues with the teachers of the page, each student
@@ -652,6 +678,13 @@ namespace window_model
                 const bool preferences = typed_choice(f.field("preferences")) == "yes";
                 if (preferences && (samples < 2 || texts))
                     return refused("preferences_need_samples");
+                // The probabilities of the teachers go with the answers of dialogues, which adapters learn without
+                // them (0.17.0).
+                const bool probabilities = typed_choice(f.field("teacher_probabilities")) == "yes";
+                if (probabilities && texts)
+                    return refused_row("probabilities_need_dialogues", "teacher_probabilities");
+                if (probabilities && objective == "adapters")
+                    return refused_row("probabilities_without_adapters", "teacher_probabilities");
                 json generation = json::object(), languages = json::array();
                 generation["dialogues"] = clamped(f.number("dialogues", 500), 10, 100000);
                 for (const std::string& language : typed_list(f.field("languages")))
@@ -674,6 +707,8 @@ namespace window_model
                     generation["samples"] = samples;
                 if (preferences)
                     generation["preferences"] = true;
+                if (probabilities)
+                    generation["probabilities"] = true;
                 // The share of the texts in what the students of a foundation learn, given in percent.
                 if (texts)
                 {
@@ -852,12 +887,43 @@ namespace window_model
                 settings["samples"] = samples;
             if (preferences)
                 settings["preferences"] = true;
+            // The probabilities of the teachers, given with the answers they write (0.17.0).
+            if (typed_choice(f.field("teacher_probabilities")) == "yes")
+                settings["probabilities"] = true;
             q["type"] = "distillation_start";
             q["settings"] = settings;
             q["teachers"] = teachers;
             const std::string folder = trimmed(f.field("data_folder"));
             if (!folder.empty())
                 q["data_folder"] = folder;
+            return one(q);
+        }
+        // The configuration of the students, from the parts of the settings of this computer ticked (0.14.0).
+        if (action == "give_configuration")
+        {
+            json parts = json::array();
+            for (const std::string& part : typed_list(f.field("managed_parts")))
+                if (part == "policy" || part == "folders" || part == "activity" || part == "collection" ||
+                        part == "available")
+                    parts.push_back(part);
+            if (parts.size() == 0)
+                return refused("managed_parts_none");
+            q["type"] = "managed_save";
+            q["parts"] = parts;
+            return one(q);
+        }
+        // The file of the installation of the students, written in the folder chosen by the window (0.14.0).
+        if (action == "student_setup")
+        {
+            if (f.folder.empty())
+                return refused("pick_folder_setup");
+            q["type"] = "master_student_setup";
+            return one(q);
+        }
+        if (action == "save_managed_follow")
+        {
+            q["type"] = "managed_follow";
+            q["follow"] = typed_choice(f.field("managed_follow")) != "no";
             return one(q);
         }
         if (action == "export")

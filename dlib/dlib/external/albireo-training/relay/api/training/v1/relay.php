@@ -118,6 +118,8 @@ final class training_relay
             'database_slack' => 128 << 20,     // what information_schema may give beyond the bound
             'max_member_db_bytes' => 8 << 20,  // messages a member keeps in the rows of a session
             'max_owner_db_bytes' => 256 << 20, // messages and description the owner keeps there
+            'max_session_unheard_db_bytes' => 16 << 20, // messages of the members its master has not answered
+            'max_installation_db_bytes' => 16 << 20,    // messages an installation keeps as a member (0.12.0)
             'lock_wait_seconds' => 20,         // four runs of a transaction stay within the limits of PHP
             'full_retry_seconds' => 120,       // pause given with a quota of a session or an installation
             'relay_retry_seconds' => 600,      // pause given when the relay, its disk or its database is full
@@ -460,11 +462,45 @@ final class training_relay
         return strlen($s) === $length && ctype_xdigit($s) && strtolower($s) === $s;
     }
 
+    // The body of the request, read by spool() before the base was opened.
+    private static $spooled = null;
+
+    /*
+        Reads the body of a request that carries one before the relay opens its base (0.12.0): a client that sends
+        its body slowly holds the slot of the gate its request took, never a connection to the base. The body is
+        read up to the largest bound of the routes; body() checks the bound of its route.
+    */
+    public static function spool(string $method, array $cfg): void
+    {
+        self::$spooled = null;
+        if ($method === 'GET') {
+            return;
+        }
+        $most = max(1 << 20, (int)($cfg['max_chunk'] ?? (8 << 20) + 4096), (int)($cfg['max_batch'] ?? 4 << 20),
+            (int)($cfg['max_message'] ?? 1 << 20));
+        $in = fopen('php://input', 'rb');
+        $data = $in === false ? false : stream_get_contents($in, $most + 1);
+        if ($in !== false) {
+            fclose($in);
+        }
+        if ($data === false) {
+            throw new relay_error(400, 'body', 'the body cannot be read');
+        }
+        if (strlen($data) > $most) {
+            throw new relay_error(413, 'too_large', 'the body exceeds ' . $most . ' bytes');
+        }
+        self::$spooled = $data;
+    }
+
     private function body(int $max): string
     {
-        $in = fopen('php://input', 'rb');
-        $data = stream_get_contents($in, $max + 1);
-        fclose($in);
+        if (self::$spooled !== null) {
+            $data = self::$spooled;
+        } else {
+            $in = fopen('php://input', 'rb');
+            $data = stream_get_contents($in, $max + 1);
+            fclose($in);
+        }
         if ($data === false) {
             throw new relay_error(400, 'body', 'the body cannot be read');
         }
@@ -686,7 +722,10 @@ final class training_relay
         max_owner_db_bytes, and the relay as a whole max_database_bytes, the owner of the session given
         database_owner_margin more, so that its master still writes when the members are refused. These
         totals are exact: the quota of a shared base counts what it stores, which information_schema gives
-        late.
+        late. The members of a session whose master has answered none of their keys, which anyone holding the
+        lookup of the session can be, keep at most max_session_unheard_db_bytes there together, and an
+        installation at most max_installation_db_bytes in the sessions it writes to as a member (0.12.0): keys of
+        no standing take neither the base nor the room of the members their master answered.
         The rows of the usage and of the totals are written first, which locks them alone, then read: a
         refusal rolls the transaction back. Every transaction takes the session, the usage and the totals
         in that order and locks no row it has not written; the sums over the rows of a total are reads
@@ -718,6 +757,25 @@ final class training_relay
             if ((int)$d->fetchColumn() > (int)$this->cfg[$owner ? 'max_owner_db_bytes' : 'max_member_db_bytes']) {
                 throw new relay_error(507, 'message_quota', 'this installation holds its messages in the session',
                     (int)$this->cfg['full_retry_seconds']);
+            }
+            if (!$owner && $this->heard_keys($s['id'], $who) === 0) {
+                $m = $this->db->prepare('SELECT COALESCE(SUM(u.db_bytes), 0) FROM tr_usage u WHERE u.session = ? '
+                    . 'AND u.installation <> ? AND NOT EXISTS (SELECT 1 FROM tr_members m WHERE m.session = u.session '
+                    . 'AND m.installation = u.installation AND m.heard = 1)');
+                $m->execute([$s['id'], $s['owner']]);
+                if ((int)$m->fetchColumn() > (int)$this->cfg['max_session_unheard_db_bytes']) {
+                    throw new relay_error(507, 'message_quota', 'the members their master has not answered hold their '
+                        . 'messages in the session', (int)$this->cfg['full_retry_seconds']);
+                }
+            }
+            if (!$owner) {
+                $i = $this->db->prepare('SELECT COALESCE(SUM(u.db_bytes), 0) FROM tr_usage u '
+                    . 'JOIN tr_sessions t ON t.id = u.session WHERE u.installation = ? AND t.owner <> u.installation');
+                $i->execute([$who]);
+                if ((int)$i->fetchColumn() > (int)$this->cfg['max_installation_db_bytes']) {
+                    throw new relay_error(507, 'message_quota', 'this installation holds its messages in its sessions',
+                        (int)$this->cfg['full_retry_seconds']);
+                }
             }
             $limit = (int)$this->cfg['max_database_bytes'];
             if ($limit > 0 && $this->database_total() > $limit + ($owner ? (int)$this->cfg['database_owner_margin'] : 0)) {
@@ -1179,7 +1237,8 @@ final class training_relay
                     . 'alone');
             }
         }
-        $this->check_database(strlen($description), false);
+        // A session is created by its owner, whom the margin of the owners covers when members fill the base.
+        $this->check_database(strlen($description), true);
         // The master may name its session, so that its signed description can name it too.
         $id = $j['id'] ?? null;
         if ($id === null) {
@@ -1228,7 +1287,7 @@ final class training_relay
 
     private static function base64url_decode(string $s)
     {
-        if ($s === '' || !preg_match('/^[A-Za-z0-9_-]+$/', $s)) {
+        if ($s === '' || !preg_match('/^[A-Za-z0-9_-]+\z/', $s)) {
             return false;
         }
         return base64_decode(strtr($s, '-_', '+/') . str_repeat('=', (4 - strlen($s) % 4) % 4), true);
@@ -1672,7 +1731,7 @@ final class training_relay
     // where its exclusion waits, and nothing else.
     private function box_rights(array $s, string $me, string $box, bool $write): void
     {
-        if ($box !== 'all' && $box !== 'master' && !preg_match('/^s\.[0-9a-f]{32}$/', $box)) {
+        if ($box !== 'all' && $box !== 'master' && !preg_match('/^s\.[0-9a-f]{32}\z/', $box)) {
             throw new relay_error(400, 'box', 'a box is all, master or s.<key>');
         }
         $owner = $s['owner'] === $me;
@@ -1697,7 +1756,7 @@ final class training_relay
         if ($box === 'master') {
             return $owner;
         }
-        if (preg_match('/^s\.([0-9a-f]{32})$/', $box, $m)) {
+        if (preg_match('/^s\.([0-9a-f]{32})\z/', $box, $m)) {
             return in_array($m[1], $keys, true) || (!$owner && $this->removed_holder($s['id'], $m[1], $me));
         }
         return false;
@@ -2056,7 +2115,7 @@ final class training_relay
         $owner = $s['owner'] === $me;
         if ($box === 'all' || $box === 'master') {
             $ok = $owner;
-        } elseif (preg_match('/^s\.([0-9a-f]{32})$/', $box, $m)) {
+        } elseif (preg_match('/^s\.([0-9a-f]{32})\z/', $box, $m)) {
             $ok = $owner || in_array($m[1], $this->member_keys($id, $me), true) || $this->removed_holder($id, $m[1], $me);
         } else {
             throw new relay_error(400, 'box', 'a box is all, master or s.<key>');
@@ -2118,7 +2177,7 @@ final class training_relay
             }
             $box = substr($data, $at, $length);
             $at += $length;
-            if ($box !== 'all' && !preg_match('/^s\.[0-9a-f]{32}$/', $box)) {
+            if ($box !== 'all' && !preg_match('/^s\.[0-9a-f]{32}\z/', $box)) {
                 throw new relay_error(400, 'box', 'the owner deposits in all and in the boxes of its students');
             }
             $size = unpack('N', substr($data, $at, 4))[1];
@@ -2323,20 +2382,23 @@ final class training_relay
         if (!$this->participant($s, $me)) {
             throw new relay_error(403, 'session', 'this installation takes no part in the session');
         }
-        // The objects of the owner go to every member, the object of a member to the owner alone: no member,
-        // its uploader included, reads it back, so that a session is no store and no drop for anyone.
-        $u = $this->db->prepare('SELECT uploader FROM tr_objects WHERE session = ? AND id = ?');
-        $u->execute([$id, $object]);
-        $uploader = $u->fetchColumn();
-        if ($uploader !== false && $uploader !== $s['owner'] && $s['owner'] !== $me) {
-            throw new relay_error(403, 'object', 'the object of a member goes to the owner of the session alone');
-        }
-        $q = $this->db->prepare('SELECT bytes FROM tr_chunks WHERE session = ? AND object = ? AND idx = ?');
+        /*
+            The objects of the owner go to every member, the object of a member to the owner alone: no member,
+            its uploader included, reads it back, so that a session is no store and no drop for anyone. The chunk
+            and the uploader of its object are read in one statement (0.12.0): a chunk whose object a transaction
+            commits between two reads is never served without its uploader checked.
+        */
+        $q = $this->db->prepare('SELECT c.bytes, o.uploader FROM tr_chunks c JOIN tr_objects o '
+            . 'ON o.session = c.session AND o.id = c.object WHERE c.session = ? AND c.object = ? AND c.idx = ?');
         $q->execute([$id, $object, $n]);
-        $bytes = $q->fetchColumn();
-        if ($bytes === false) {
+        $row = $q->fetch();
+        if (!$row) {
             throw new relay_error(404, 'chunk', 'no such chunk');
         }
+        if ($row['uploader'] !== $s['owner'] && $s['owner'] !== $me) {
+            throw new relay_error(403, 'object', 'the object of a member goes to the owner of the session alone');
+        }
+        $bytes = $row['bytes'];
         $day = $this->transfer($me, (int)$bytes, $s['owner'] === $me);
         $data = @file_get_contents($this->chunk_path($id, $object, $n));
         if ($data === false) {
@@ -2483,6 +2545,24 @@ final class training_relay_gate
     }
 
     /*
+        Refuses as no route a route that holds an escape or a byte outside the printable ASCII (0.19.0), whether the
+        gate is on or not: PHP decodes the escapes of a path, and a server may cut the path it gives at a NUL byte so
+        decoded, which would make another route of it. The route the relay reads ends the path of the request as it
+        came, the part where the relay is installed, which may hold escapes and letters of any language, left aside;
+        a route that does not end it was decoded.
+    */
+    private static function printable_route(string $path): void
+    {
+        $uri = (string)($_SERVER['REQUEST_URI'] ?? '');
+        $query = strpos($uri, '?');
+        $raw = $query === false ? $uri : substr($uri, 0, $query);
+        if (strpos($path, '%') !== false || preg_match('/[^\x21-\x7e]/', $path) ||
+            ($uri !== '' && $path !== '' && substr($raw, -strlen($path)) !== $path)) {
+            throw new relay_error(404, 'route', 'no such route');
+        }
+    }
+
+    /*
         Checks a request before the relay opens its database, and takes the slot it runs in; throws the refusal of
         the relay, with the pause before a new attempt where waiting lifts it. The path is the route as the relay
         reads it.
@@ -2490,6 +2570,7 @@ final class training_relay_gate
     public function admit(string $method, string $path): void
     {
         if ($this->dir === '') {
+            self::printable_route($path);
             return;
         }
         $now = time();
@@ -2510,6 +2591,7 @@ final class training_relay_gate
             return null;
         });
         try {
+            self::printable_route($path);
             $route = $this->route($method, $path);
             $hex64 = function ($s): bool {
                 return is_string($s) && strlen($s) === 64 && ctype_xdigit($s) && strtolower($s) === $s;
@@ -2589,7 +2671,9 @@ final class training_relay_gate
 
     /*
         Whether a refusal of the relay is one that no program of Albireo-Training draws: a request out of form. An
-        installation the relay forgot (401 unknown), or banned, and a transport out of HTTPS are no such refusal.
+        installation the relay forgot (401 unknown), or banned, and a transport out of HTTPS are no such refusal: the
+        students behind one address all draw 401 unknown once the relay forgot them, and none of them closes the
+        address. Tokens the relay does not know stay within the requests and the slots of their address.
     */
     public static function out_of_form(relay_error $e): bool
     {
@@ -2677,12 +2761,13 @@ final class training_relay_gate
     /*
         Takes one of the slots of the requests that run at once, among those of the address of the client, which
         its key draws: none free answers that the relay is busy, with a short pause. A file system without locks
-        takes no slot.
+        takes no slot. The slot covers the whole request, the reading of its body and the sending of its answer
+        included, so that slow clients hold a bounded number of the processes of PHP.
     */
     private function take_slot(): void
     {
         $all = (int)$this->cfg['gate_concurrent'];
-        if ($all <= 0) {
+        if ($this->dir === '' || $all <= 0) {
             return;
         }
         $mine = max(1, min($all, (int)$this->cfg['gate_concurrent_per_address']));
@@ -2708,6 +2793,7 @@ final class training_relay_gate
         }
         throw new relay_error(503, 'busy', 'the relay is busy', random_int(2, 10), 'address');
     }
+
 
     /*
         Runs f on the counter of the address, under the lock of its file, and writes it back; throws what f
@@ -2841,12 +2927,16 @@ function training_relay_main(array $cfg): void
         }
         // What a flood would send is refused here, before the database is reached.
         $gate->admit($method, (string)$path);
+        training_relay::spool($method, $cfg);
         $relay = new training_relay($cfg);
         $out = $relay->handle($method, $path);
         if (isset($out['__not_modified'])) {
             http_response_code(304);
             return;
         }
+        // The connection to the base closes before the answer is sent (0.12.0): a client that reads it slowly holds
+        // its slot alone.
+        $relay = null;
         if (isset($out['__binary'])) {
             header('Content-Type: application/octet-stream');
             header('Content-Disposition: attachment');

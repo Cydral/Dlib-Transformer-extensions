@@ -55,6 +55,16 @@ namespace training
     // The reasons a student gives for a teacher it cannot use (D25), in the report it sends its master.
     const std::vector<std::string>& teacher_unavailable_reasons();
 
+    /*
+        The names a student gives its master of what it holds otherwise than the configuration of the students of
+        that master (managed_configuration::deviations(), 0.14.0): "policy.<member>" and "resources.<member>" for each
+        member those objects write, "folders", "collection" and "available".
+    */
+    const std::vector<std::string>& managed_deviation_names();
+
+    // Whether state is the "managed" member of a report as check_body() reads it.
+    bool managed_report_form(const json& state);
+
     /*!
         requires
             - body is the body of a "teacher" message as the wire checked it, or null.

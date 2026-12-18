@@ -25,6 +25,7 @@
 
 import * as store from './store.js';
 import { terms } from './documents.js';
+import { serviceBody } from './api.js';
 
 export const passageChars = 1200;
 export const overlapChars = 240;
@@ -82,7 +83,7 @@ function decodeVector(base64) {
 async function embed(texts, signal) {
   const r = await fetch('/v1/embeddings', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-    body: JSON.stringify({ model: model.id, input: texts, encoding_format: 'base64' })
+    body: serviceBody({ model: model.id, input: texts, encoding_format: 'base64' })
   });
   if (!r.ok) {
     let message = r.status + ' ' + r.statusText;

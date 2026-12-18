@@ -351,7 +351,14 @@ namespace dlib
         std::istream& in
     );   
     /*!
-        provides deserialization support 
+        provides deserialization support.  The array read back has the elements it was
+        written with, and the room (max_size()) it was written with up to 64 MiB of
+        elements beyond them.  An array whose elements take more than 64 MiB, read from
+        a stream that cannot tell how many bytes it holds, grows with the elements that
+        come and has the room of its elements alone (max_size() == size()).  Elements
+        that cannot move (no move construction or no move assignment), which resize()
+        cannot take to a larger room, are read from such a stream within 64 MiB of them,
+        and a larger array of them is refused with a serialization_error.
     !*/
 
 }

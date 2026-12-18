@@ -21,6 +21,7 @@
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/certificates.h"
 #include "../../albireo/host/http_fetch.h"
+#include "schema.h"
 
 namespace albireo
 {
@@ -453,10 +454,16 @@ namespace training
             r.error = "the results of Pseudalis do not match the texts";
             return r;
         }
+        /*
+            Each result is a text, as a document of the corpus (utf8_text(), 0.19.0): a result that holds a NUL
+            character or bytes outside UTF-8 is taken in its text form, each of them written U+FFFD (text_form()),
+            so that the document and those after it go on.
+        */
         for (size_t k = 0; k < texts.size(); ++k)
         {
             wipe_secret(texts[k].text);
-            texts[k].text = results[k]["text"].str();
+            const std::string& written = results[k]["text"].as_string();
+            texts[k].text = utf8_text(written) ? written : text_form(written);
         }
         return r;
     }

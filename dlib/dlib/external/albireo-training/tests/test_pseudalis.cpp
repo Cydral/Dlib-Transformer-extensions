@@ -178,6 +178,9 @@ namespace
                 documents.insert(t["document"].str());
                 for (size_t at = text.find("Jean Dupont"); at != std::string::npos; at = text.find("Jean Dupont"))
                     text.replace(at, 11, names[id]);
+                // A result that is no text, as a changed Pseudalis could give it back (0.19.0).
+                for (size_t at = text.find("[binary]"); at != std::string::npos; at = text.find("[binary]"))
+                    text.replace(at, 8, std::string("a\0b\xff", 4));
                 json one = json::object();
                 one["ref"] = t["ref"].str();
                 one["text"] = text;
@@ -384,6 +387,11 @@ namespace
         r = c.write(id, texts);
         check(r.ok && texts[0].text == "Lucien Morel signs." && texts[1].text == "Nothing personal.",
             "a batch is written with the fictive values of its corpus");
+        texts[1].text = "Some [binary] here.";
+        r = c.write(id, texts);
+        check(r.ok && texts[1].text == "Some a\xef\xbf\xbd" "b\xef\xbf\xbd here.",
+            "a result of Pseudalis that is no text is taken in its text form");
+        texts[1].text = "Nothing personal.";
 
         f.busy = 2;
         texts[0].text = "Jean Dupont again.";

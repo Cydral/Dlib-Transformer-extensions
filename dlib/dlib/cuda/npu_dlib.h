@@ -570,6 +570,25 @@ namespace dlib
                       smoothing and z-loss, into loss, and its gradient into grad.
         !*/
 
+        bool log_softmax_rows (std::vector<float>& lse, std::vector<float>& target_log_probs,
+            const tensor& logits, const std::vector<long>& rows, const std::vector<unsigned long>& targets);
+        bool add_softmax_rows_gradient (tensor& grad, const tensor& logits, const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets, const std::vector<float>& lse,
+            const std::vector<float>& coefficients);
+        /*!
+            requires
+                - The requirements of the functions of the same names of tensor_tools.h.
+            ensures
+                - if (it returns true) then
+                    - computes what the functions of the same names of tensor_tools.h compute:
+                      the device reduces the rows listed, or gives the softmax of each one times
+                      its coefficient, and the host finishes the log-sum-exp and the log
+                      probability of the target, or subtracts the coefficient at the target.
+                - Both run in single precision only (operations of the class exact): a
+                  coefficient near 1/rows times a probability falls below what half precision
+                  holds, and the scores of a text add up the log-sum-exp of thousands of rows.
+        !*/
+
         bool mean_squared_per_pixel (const tensor& output,
             const std::function<void(float*)>& fill_targets, tensor& grad, double& loss);
         /*!

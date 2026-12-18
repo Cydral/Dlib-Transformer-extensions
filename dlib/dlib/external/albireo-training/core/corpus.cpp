@@ -3,6 +3,7 @@
 #include "corpus.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <set>
 #include <sstream>
@@ -133,7 +134,73 @@ namespace training
             return out;
         }
 
+        // The signature of a text as an entry keeps it (0.15.0): its 64 values of 16 bits in hexadecimal.
+        std::string signature_text(const std::vector<uint16_t>& values)
+        {
+            static const char* const digits = "0123456789abcdef";
+            std::string out;
+            out.reserve(4 * values.size());
+            for (const uint16_t v : values)
+                for (int shift = 12; shift >= 0; shift -= 4)
+                    out += digits[(v >> shift) & 15];
+            return out;
+        }
+
+        bool signature_values(const std::string& text, std::vector<uint16_t>& values)
+        {
+            if (text.size() != 4 * dlib::minhash_size)
+                return false;
+            values.assign(dlib::minhash_size, 0);
+            for (size_t i = 0; i < text.size(); ++i)
+            {
+                const char c = text[i];
+                const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                if (d < 0)
+                    return false;
+                values[i / 4] = static_cast<uint16_t>((values[i / 4] << 4) | d);
+            }
+            return true;
+        }
+
         const char* const corpus_magic = "ATC1";
+        const char* const walk_magic = "ATW1";
+
+        // A file of a listing (0.15.0): its path, size, time of writing, attributes, reason, root and walk.
+        json listing_json(const file_facts& f, const std::string& reason)
+        {
+            json a = json::array();
+            a.push_back(f.path);
+            a.push_back(static_cast<unsigned long long>(f.size));
+            a.push_back(static_cast<long long>(f.modified));
+            a.push_back(static_cast<long long>((f.hidden ? 1 : 0) | (f.system ? 2 : 0) | (f.encrypted ? 4 : 0) |
+                (f.on_demand ? 8 : 0) | (f.link ? 16 : 0)));
+            a.push_back(reason);
+            a.push_back(static_cast<unsigned long long>(f.root));
+            a.push_back(static_cast<unsigned long long>(f.walk));
+            return a;
+        }
+
+        bool listing_of(const json& a, file_facts& f, std::string& reason)
+        {
+            if (!a.is_array() || a.size() != 7 || !a[0].is_string() || !a[1].is_number() || !a[2].is_number() ||
+                    !a[3].is_number() || !a[4].is_string() || !a[5].is_number() || !a[6].is_number() ||
+                    a[1].as_double() < 0 || a[5].as_double() < 0 || a[5].as_double() > 255 || a[6].as_double() < 0 ||
+                    a[6].as_double() > 15)
+                return false;
+            f.path = a[0].as_string();
+            f.size = static_cast<uint64_t>(a[1].as_int());
+            f.modified = a[2].as_int();
+            const long long flags = a[3].as_int();
+            f.hidden = (flags & 1) != 0;
+            f.system = (flags & 2) != 0;
+            f.encrypted = (flags & 4) != 0;
+            f.on_demand = (flags & 8) != 0;
+            f.link = (flags & 16) != 0;
+            reason = a[4].as_string();
+            f.root = static_cast<size_t>(a[5].as_int());
+            f.walk = static_cast<unsigned>(a[6].as_int());
+            return !f.path.empty() && reason.size() <= 32;
+        }
         const char* const entry_magic = "ATD1";
 
         std::string corpus_key(const std::string& data_key)
@@ -371,6 +438,12 @@ namespace training
             j["origin"] = origin;
         if (!writer.empty())
             j["writer"] = writer;
+        if (!signature.empty())
+            j["signature"] = signature;
+        if (!original.empty())
+            j["original"] = original;
+        if (!original_text.empty())
+            j["original_text"] = original_text;
         return j;
     }
 
@@ -391,6 +464,12 @@ namespace training
             e.origin = o.choice("origin", {"computer", "import"});
         if (o.has("writer"))
             e.writer = o.token("writer", 128);
+        if (o.has("signature"))
+            e.signature = o.hex("signature", 2 * dlib::minhash_size);
+        if (o.has("original"))
+            e.original = o.hex("original", 32);
+        if (o.has("original_text"))
+            e.original_text = o.token("original_text", 64);
         o.done();
         return e;
     }
@@ -401,6 +480,40 @@ namespace training
     {
         entry_key_ = hkdf_sha256(journal_key, session, "albireo-training document entry", 32);
         id_key_ = hkdf_sha256(journal_key, session, "albireo-training document id", 32);
+        walk_key_ = hkdf_sha256(journal_key, session, "albireo-training walk listing", 32);
+    }
+
+    std::string corpus_builder::seal_walk(long long part, const std::string& listing, const std::string& text) const
+    {
+        const std::string nonce = random_bytes(12);
+        const std::string aad = std::string(walk_magic) + "\n" + session_ + "\n" + std::to_string(part) + "\n" +
+            listing;
+        return walk_magic + nonce + aead_seal(walk_key_, nonce, aad, text);
+    }
+
+    bool corpus_builder::open_walk(long long part, const std::string& listing, const std::string& sealed,
+        std::string& text) const
+    {
+        if (sealed.size() < 4 + 12 + 16 || sealed.compare(0, 4, walk_magic) != 0) return false;
+        const std::string aad = std::string(walk_magic) + "\n" + session_ + "\n" + std::to_string(part) + "\n" +
+            listing;
+        return aead_open(walk_key_, sealed.substr(4, 12), aad, sealed.substr(16), text);
+    }
+
+    std::string walk_digest(const inventory_scope& scope, const effective_policy& policy)
+    {
+        json j = json::object();
+        json roots = json::array(), excluded = json::array();
+        for (const std::string& r : scope.roots)
+            roots.push_back(r);
+        for (const std::string& e : scope.excluded)
+            excluded.push_back(e);
+        j["roots"] = roots;
+        j["excluded"] = excluded;
+        j["max_depth"] = static_cast<unsigned long long>(scope.max_depth);
+        j["max_files"] = static_cast<unsigned long long>(scope.max_files);
+        j["policy"] = policy.to_json();
+        return to_hex(sha256("albireo-training walk\n" + j.dump()));
     }
 
     std::string corpus_builder::document_id(const std::string& path) const
@@ -484,15 +597,35 @@ namespace training
         const pseudonymizer& pseudo, const std::string& writer, const readiness& ready,
         const std::function<bool()>& stopped)
     {
+        return run([&walk](const walk_mark&, const visitor& visit) { walk(visit); }, std::string(), now, read, pseudo,
+            writer, ready, stopped);
+    }
+
+    corpus_builder::counts corpus_builder::update(const resumable_walker& walk, const std::string& digest, int64_t now,
+        const reader& read, const pseudonymizer& pseudo, const std::string& writer, const readiness& ready,
+        const std::function<bool()>& stopped)
+    {
+        // A digest that names nothing still keeps the listing apart from those of the other walkers.
+        return run(walk, "resumable\n" + digest, now, read, pseudo, writer, ready, stopped);
+    }
+
+    corpus_builder::counts corpus_builder::run(const resumable_walker& walk, const std::string& digest, int64_t now,
+        const reader& read, const pseudonymizer& pseudo, const std::string& writer, const readiness& ready,
+        const std::function<bool()>& stopped)
+    {
         // The policy with the folders of the account whose documents this update reads (set_folders()).
         const effective_policy walked = walked_policy();
+        const bool resumable = !digest.empty();
         counts c;
         std::map<std::string, document_record> known;
         std::map<std::string, document_entry> entries;
         std::map<std::string, std::string> fingerprints;   // of the documents in the corpus
+        std::set<std::string> in_corpus;                    // the documents in the corpus (0.15.0)
         for (const auto& r : j_.documents(session_))
         {
             known[r.id] = r;
+            if (r.used)
+                in_corpus.insert(r.id);
             document_entry e;
             if (open_entry(r.id, r.entry, e))
             {
@@ -543,10 +676,133 @@ namespace training
 
         // The inventory first, then the reading: a collector answers one request at a time.
         std::vector<std::pair<file_facts, std::string>> listed;
-        walk([&](const file_facts& f, const std::string& why) {
-            listed.emplace_back(f, why);
-            return true;
-        });
+        /*
+            The listing of an inventory under way (0.15.0): a resumable walk takes the listing a stopped inventory of
+            the same digest sealed, within walk_resume_seconds and three resumptions, and walks only after its last
+            file, or decides from the files it counted decided once its walk was done. Any other listing goes.
+        */
+        json state = json::object();
+        bool walked_before = false;
+        size_t decided_before = 0;
+        long long parts = 0;
+        {
+            // The parts read one at a time; a walker that does not resume only learns whether any are left.
+            const long long held_parts = j_.walk_part_count(session_);
+            bool taken = false;
+            std::string sealed, text;
+            if (resumable && held_parts > 0 && j_.walk_part(session_, 0, sealed) &&
+                    open_walk(0, std::string(), sealed, text))
+            {
+                try
+                {
+                    const json held = parse_canonical(text, 1 << 16);
+                    const long long started = held["started"].as_int(0);
+                    const std::string listing = held["listing"].as_string();
+                    parts = held["parts"].as_int(0);
+                    taken = held["digest"].as_string() == digest && now - started < walk_resume_seconds &&
+                        started - now < walk_resume_seconds && held["resumes"].as_int(0) < 3 && parts >= 0 &&
+                        parts + 1 == held_parts && listing.size() == 32;
+                    for (long long k = 1; taken && k <= parts; ++k)
+                    {
+                        std::string files;
+                        taken = j_.walk_part(session_, k, sealed) && open_walk(k, listing, sealed, files);
+                        if (!taken)
+                            break;
+                        const json list = parse_canonical(files, 160u << 20, 3,
+                            8 * std::max(part_files_, walk_part_files) + 8);
+                        for (const json& a : list.elements())
+                        {
+                            file_facts f;
+                            std::string why;
+                            taken = taken && listing_of(a, f, why);
+                            if (taken)
+                                listed.emplace_back(f, why);
+                        }
+                        wipe_text(files);
+                    }
+                    if (taken && static_cast<size_t>(held["files"].as_int(-1)) == listed.size())
+                    {
+                        state = held;
+                        walked_before = held["walked"].as_bool(false);
+                        decided_before = std::min(listed.size(), static_cast<size_t>(held["decided"].as_int(0)));
+                        state["resumes"] = held["resumes"].as_int(0) + 1;
+                        // Counted at once: a resumption that fails over and over gives way to a new walk.
+                        j_.put_walk(session_, {{0, seal_walk(0, std::string(), state.dump())}});
+                    }
+                    else
+                    {
+                        taken = false;
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    taken = false;
+                }
+                wipe_text(text);
+            }
+            if (!taken)
+            {
+                listed.clear();
+                parts = 0;
+                if (held_parts > 0)
+                    j_.erase_walk(session_);
+                state = json::object();
+                state["digest"] = digest;
+                // The random name of the listing, which binds its parts together.
+                state["listing"] = to_hex(random_bytes(16));
+                state["started"] = static_cast<long long>(now);
+                state["walked"] = false;
+                state["files"] = 0;
+                state["parts"] = 0;
+                state["decided"] = 0;
+                state["resumes"] = 0;
+            }
+        }
+        // A listing taken up, which the progress tells from the end of the walk on.
+        c.resumed = listed.size();
+        c.resumed_walked = walked_before;
+        // The files listed since the last part sealed go as one more part, with the state, in one transaction.
+        size_t sealed_files = listed.size();
+        const auto seal_part = [&](bool whole) {
+            std::vector<std::pair<long long, std::string>> out;
+            if (listed.size() > sealed_files)
+            {
+                json files = json::array();
+                for (size_t k = sealed_files; k < listed.size(); ++k)
+                    files.push_back(listing_json(listed[k].first, listed[k].second));
+                ++parts;
+                std::string text = files.dump();
+                out.emplace_back(parts, seal_walk(parts, state["listing"].as_string(), text));
+                wipe_text(text);
+            }
+            state["files"] = static_cast<unsigned long long>(listed.size());
+            state["parts"] = parts;
+            state["walked"] = whole;
+            out.emplace_back(0, seal_walk(0, std::string(), state.dump()));
+            j_.put_walk(session_, out);
+            sealed_files = listed.size();
+        };
+        if (!walked_before)
+        {
+            walk_mark from;
+            if (!listed.empty())
+            {
+                from.walk = listed.back().first.walk;
+                from.root = listed.back().first.root;
+                from.path = listed.back().first.path;
+                from.listed = listed.size();
+                for (const auto& item : listed)
+                    from.walk_listed += item.first.walk == from.walk ? 1 : 0;
+            }
+            walk(from, [&](const file_facts& f, const std::string& why) {
+                listed.emplace_back(f, why);
+                if (resumable && listed.size() - sealed_files >= part_files_)
+                    seal_part(false);
+                return true;
+            });
+            if (resumable)
+                seal_part(true);
+        }
         /*
             The changes of a document run under the lock of the changes (set_commit_lock(), 0.11.0), and the progress
             is told outside it: what the corpus holds so far, which a reader of the corpus may take meanwhile.
@@ -563,6 +819,16 @@ namespace training
             if (progress_)
                 progress_(c);
         };
+        /*
+            A listing taken up whose walk had ended says so before its removals, which a reader of the corpus then
+            counts as those of a whole walk even when one of them fails (0.15.0); that report tells nothing else.
+        */
+        if (walked_before)
+        {
+            c.before_removals = true;
+            tell();
+            c.before_removals = false;
+        }
         /*
             The documents the walk no longer lists leave the corpus before any reading (0.11.0): the walk is whole once
             it returned, so that a stop during the reading keeps their removal, and a reader of the corpus loses them
@@ -582,6 +848,7 @@ namespace training
             {
                 ++c.removed;
                 --c.used;
+                in_corpus.erase(k.first);
                 if (e != entries.end())
                 {
                     const auto same = fingerprints.find(e->second.fingerprint);
@@ -612,8 +879,119 @@ namespace training
         }
         tell();
 
-        for (const auto& item : listed)
+        /*
+            The near duplicates (0.15.0): the documents of the corpus by their signatures, numbered in the index, so
+            that a document read whose text resembles one of them stays out of the corpus.
+        */
+        dlib::near_duplicate_index resembling(near_ > 0 ? near_ : 1.0);
+        std::vector<std::string> near_ids;
+        // The fingerprint of the text of each document of the index, which the entry of its near duplicates keeps.
+        std::vector<std::string> near_texts;
+        std::map<std::string, unsigned long> near_numbers;
+        const auto near_number = [&](const std::string& id, const std::string& fingerprint) {
+            const auto it = near_numbers.find(id);
+            if (it != near_numbers.end())
+            {
+                near_texts[it->second] = fingerprint;
+                return it->second;
+            }
+            near_ids.push_back(id);
+            near_texts.push_back(fingerprint);
+            return near_numbers[id] = static_cast<unsigned long>(near_ids.size() - 1);
+        };
+        for (const std::string& id : in_corpus)
         {
+            const auto e = entries.find(id);
+            std::vector<uint16_t> values;
+            if (near_ > 0 && e != entries.end() && signature_values(e->second.signature, values))
+                resembling.add(near_number(id, e->second.fingerprint), values);
+        }
+        /*
+            A document of the corpus kept from an earlier release, without signature, takes it from its sealed text: it
+            stays in the corpus with it, or leaves it as the near duplicate of a document of the corpus (true then). A
+            text that cannot be read now, or a file that the workspace cannot remove, waits for the next inventory.
+        */
+        const auto sign_kept = [&](const std::string& id, const document_entry& kept) {
+            std::vector<std::string> texts;
+            try
+            {
+                const long long bytes = stored(id);
+                if (bytes <= 0)
+                    return false;
+                texts = corpus_documents(data_key_, session_, id, ws_.read_file(corpus_path(id), bytes));
+            }
+            catch (const std::exception&)
+            {
+                return false;
+            }
+            std::vector<uint16_t> values;
+            if (texts.size() == 1)
+                values = dlib::text_minhash(texts[0]);
+            for (std::string& t : texts)
+                wipe_text(t);
+            if (values.empty())
+                return false;
+            document_entry e = kept;
+            unsigned long other = 0;
+            const std::unique_lock<std::mutex> changing = commit();
+            if (resembling.find(values, other) && near_ids[other] != id)
+            {
+                if (!drop_file(id))
+                    return false;
+                e.decision = "excluded";
+                e.reason = "near_duplicate";
+                e.original = near_ids[other];
+                e.original_text = near_texts[other];
+                e.signature.clear();
+                --c.used;
+                ++c.removed;
+                ++c.excluded;
+                ++c.reasons[e.reason];
+                ++c.aside[e.reason];
+                in_corpus.erase(id);
+                const auto same = fingerprints.find(kept.fingerprint);
+                if (same != fingerprints.end() && same->second == id)
+                    fingerprints.erase(same);
+                record(id, e, now);
+                return true;
+            }
+            e.signature = signature_text(values);
+            resembling.add(near_number(id, kept.fingerprint), values);
+            record(id, e, now);
+            return false;
+        };
+
+        /*
+            The count of the files decided, which a resumable inventory seals once a minute at most and each
+            walk_part_files files (0.15.0): a resumption decides from there, what was decided before it standing.
+        */
+        std::chrono::steady_clock::time_point counted_at = std::chrono::steady_clock::now();
+        size_t counted = decided_before;
+        const auto count_decided = [&](size_t decided) {
+            if (!resumable || decided == counted || (decided - counted < part_files_ &&
+                    std::chrono::steady_clock::now() - counted_at < std::chrono::seconds(60)))
+                return;
+            state["decided"] = static_cast<unsigned long long>(decided);
+            j_.put_walk(session_, {{0, seal_walk(0, std::string(), state.dump())}});
+            counted = decided;
+            counted_at = std::chrono::steady_clock::now();
+        };
+        for (size_t at = 0; at < listed.size(); ++at)
+        {
+            const auto& item = listed[at];
+            // The files a stopped inventory decided keep their decisions, those set aside counted as such.
+            if (at < decided_before)
+            {
+                const std::string id = document_id(item.first.path);
+                ++c.examined;
+                const auto old = entries.find(id);
+                if (seen.insert(id).second && old != entries.end() && old->second.decision == "excluded")
+                    ++c.aside[old->second.reason];
+                if (at + 1 == decided_before)
+                    tell();
+                continue;
+            }
+            count_decided(at);
             // A stop ends the inventory at this document, as a reader that stops does (0.10.0).
             if (stopped && stopped())
                 throw inventory_stopped("the inventory stops");
@@ -632,7 +1010,8 @@ namespace training
             // A document set aside for a reason that passes (Pseudalis away, the workspace full) is read again,
             // and so is one that another writer pseudonymized.
             const bool passing = old != entries.end() && ((old->second.decision == "excluded" &&
-                (old->second.reason == "pseudonymization" || old->second.reason == "budget")) ||
+                (old->second.reason == "pseudonymization" || old->second.reason == "budget" ||
+                 old->second.reason == "recent" || old->second.reason == "changing")) ||
                 (old->second.decision == "used" && !writer.empty() && !old->second.writer.empty() &&
                  old->second.writer != writer));
             // A document of the corpus whose file the workspace no longer holds whole (a purge of its area, a write
@@ -649,16 +1028,38 @@ namespace training
             const bool orphan = old != entries.end() && old->second.decision == "excluded" &&
                 old->second.reason == "duplicate" && !old->second.fingerprint.empty() &&
                 fingerprints.count(old->second.fingerprint) == 0;
+            /*
+                So is a near duplicate whose document left the corpus, or holds another text than the one it was
+                compared with (read again since, a text that may no longer resemble it), and any once the near
+                duplicates are kept (0.15.0). A document read again later in the same inventory as its near duplicate
+                is found at the next one.
+            */
+            const bool near_orphan = old != entries.end() && old->second.decision == "excluded" &&
+                old->second.reason == "near_duplicate" && (near_ <= 0 || in_corpus.count(old->second.original) == 0 ||
+                [&] {
+                    const auto same = fingerprints.find(old->second.original_text);
+                    return same == fingerprints.end() || same->second != old->second.original;
+                }());
             if (old != entries.end() && old->second.size == f.size && old->second.modified == f.modified &&
                 old->second.path == f.path && (why.empty() || old->second.decision == "excluded") && !passing &&
-                !lost && !stale && !moved && !orphan)
+                !lost && !stale && !moved && !orphan && !near_orphan)
             {
+                // A document of the corpus kept from an earlier release takes its signature (0.15.0).
+                if (near_ > 0 && old->second.decision == "used" && old->second.signature.empty() &&
+                        sign_kept(id, old->second))
+                {
+                    tell();
+                    continue;
+                }
                 ++c.unchanged;
                 if (old->second.decision == "excluded")
                     ++c.aside[old->second.reason];
                 tell();
                 continue;
             }
+            // A document of the corpus read again no longer counts among the texts a document read may resemble.
+            if (was_used && near_numbers.count(id))
+                resembling.remove(near_numbers[id]);
             document_entry e;
             e.path = f.path;
             e.size = f.size;
@@ -668,6 +1069,9 @@ namespace training
             // follows its own, a document of the computer the stricter of the computer and the master.
             const bool pseudonymized = imported ? walked.import_pseudonymize : walked.pseudonymize;
             std::string reason = why;
+            // A document a program wrote a moment ago waits until its writing settled (0.14.0).
+            if (reason.empty() && settle_ > 0 && now - f.modified < settle_ && f.modified <= now + settle_)
+                reason = "recent";
             // A document to pseudonymize waits unread while the pseudonymizer does not work (Pseudalis away).
             if (reason.empty() && pseudonymized && ready && !ready()) reason = "pseudonymization";
             std::string text;
@@ -712,6 +1116,23 @@ namespace training
             {
                 reason = "pseudonymization";
                 e.writer.clear();
+            }
+            // The near duplicates, on the text the corpus would hold (0.15.0).
+            std::vector<uint16_t> values;
+            if (reason.empty() && near_ > 0)
+            {
+                values = dlib::text_minhash(text);
+                unsigned long other = 0;
+                if (resembling.find(values, other))
+                {
+                    reason = "near_duplicate";
+                    e.original = near_ids[other];
+                    e.original_text = near_texts[other];
+                }
+                else
+                {
+                    e.signature = signature_text(values);
+                }
             }
             // The sealed text of a document kept, made before the lock of the changes.
             const std::string sealed = reason.empty() ? seal_corpus_document(data_key_, session_, id, text) :
@@ -760,6 +1181,9 @@ namespace training
                 {
                     e.decision = "used";
                     fingerprints[e.fingerprint] = id;
+                    in_corpus.insert(id);
+                    if (!values.empty())
+                        resembling.add(near_number(id, e.fingerprint), values);
                     ++c.added;
                     if (!was_used) ++c.used;
                     // Kept again under the pseudonymization of another provenance: its former text, perhaps in clear,
@@ -771,6 +1195,8 @@ namespace training
                 {
                     e.decision = "excluded";
                     e.reason = reason;
+                    e.signature.clear();
+                    in_corpus.erase(id);
                     ++c.excluded;
                     ++c.reasons[reason];
                     ++c.aside[reason];
@@ -786,12 +1212,16 @@ namespace training
                     old->second.modified == e.modified && old->second.origin == e.origin &&
                     old->second.language == e.language && old->second.fingerprint == e.fingerprint &&
                     old->second.characters == e.characters && old->second.secrets == e.secrets &&
-                    old->second.writer == e.writer;
+                    old->second.writer == e.writer && old->second.signature == e.signature &&
+                    old->second.original == e.original && old->second.original_text == e.original_text;
                 if (!same) record(id, e, now);
             }
             tell();
         }
 
+        // The inventory ended: its listing goes (0.15.0).
+        if (resumable)
+            j_.erase_walk(session_);
         // A file of the corpus that no document names (a stop between its write and its record) goes too, or at a
         // later inventory when the workspace cannot remove it yet.
         for (const std::string& path : std::set<std::string>(registered))

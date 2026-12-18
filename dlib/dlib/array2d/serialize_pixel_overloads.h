@@ -5,6 +5,7 @@
 
 #include "array2d_kernel.h"
 #include "../pixel.h"
+#include <limits>
 
 namespace dlib
 {
@@ -18,6 +19,48 @@ namespace dlib
         instead of one pixel at a time (this avoids a lot of function call overhead
         inside the iostreams).
     */
+
+// ----------------------------------------------------------------------------------------
+
+    namespace impl
+    {
+        /*
+            The pixels of an array2d as the overloads below read them, in one block: the sizes a
+            stream declares are checked before their memory is taken (impl::matrix_dimensions(),
+            impl::read_into()), the memory of a large array from a stream that cannot tell its
+            size is taken once half of its pixels came, and a stream that ends before the pixels
+            is refused. The sizes are read by dlib::deserialize(), which no friend function of
+            this namespace hides.
+        */
+        template <
+            typename pixel_type,
+            typename mem_manager
+            >
+        void read_pixels (
+            array2d<pixel_type,mem_manager>& item,
+            std::istream& in
+        )
+        {
+            long nr, nc;
+            dlib::deserialize(nr,in);
+            dlib::deserialize(nc,in);
+
+            // this is the newer serialization format, the older one writing the columns first
+            if (!matrix_dimensions(nr, nc, "a dlib::array2d"))
+                std::swap(nr,nc);
+
+            const uint64 count = static_cast<uint64>(nr) * static_cast<uint64>(nc);
+            if (count > std::numeric_limits<std::size_t>::max() / sizeof(pixel_type))
+                throw serialization_error("Error while deserializing a dlib::array2d.  Size too large");
+            const bool whole = read_into(count * sizeof(pixel_type), in, [&]() -> char*
+            {
+                item.set_size(nr,nc);
+                return item.size() == 0 ? nullptr : reinterpret_cast<char*>(&item[0][0]);
+            });
+            if (!whole)
+                throw serialization_error("Error while deserializing a dlib::array2d.  The stream ends first");
+        }
+    }
 
 // ----------------------------------------------------------------------------------------
 
@@ -61,25 +104,7 @@ namespace dlib
         {
             COMPILE_TIME_ASSERT(sizeof(rgb_pixel) == 3);
 
-            long nr, nc;
-            deserialize(nr,in);
-            deserialize(nc,in);
-
-            // this is the newer serialization format
-            if (nr < 0 || nc < 0)
-            {
-                nr *= -1;
-                nc *= -1;
-            }
-            else
-            {
-                std::swap(nr,nc);
-            }
-
-            item.set_size(nr,nc);
-
-            if (item.size() != 0)
-                in.read((char*)&item[0][0], sizeof(rgb_pixel)*item.size());
+            impl::read_pixels(item, in);
         }
         catch (serialization_error& e)
         { 
@@ -130,26 +155,7 @@ namespace dlib
         {
             COMPILE_TIME_ASSERT(sizeof(bgr_pixel) == 3);
 
-            long nr, nc;
-            deserialize(nr,in);
-            deserialize(nc,in);
-
-            // this is the newer serialization format
-            if (nr < 0 || nc < 0)
-            {
-                nr *= -1;
-                nc *= -1;
-            }
-            else
-            {
-                std::swap(nr,nc);
-            }
-
-
-            item.set_size(nr,nc);
-
-            if (item.size() != 0)
-                in.read((char*)&item[0][0], sizeof(bgr_pixel)*item.size());
+            impl::read_pixels(item, in);
         }
         catch (serialization_error& e)
         { 
@@ -200,26 +206,7 @@ namespace dlib
         {
             COMPILE_TIME_ASSERT(sizeof(hsi_pixel) == 3);
 
-            long nr, nc;
-            deserialize(nr,in);
-            deserialize(nc,in);
-
-            // this is the newer serialization format
-            if (nr < 0 || nc < 0)
-            {
-                nr *= -1;
-                nc *= -1;
-            }
-            else
-            {
-                std::swap(nr,nc);
-            }
-
-
-            item.set_size(nr,nc);
-
-            if (item.size() != 0)
-                in.read((char*)&item[0][0], sizeof(hsi_pixel)*item.size());
+            impl::read_pixels(item, in);
         }
         catch (serialization_error& e)
         { 
@@ -270,26 +257,7 @@ namespace dlib
         {
             COMPILE_TIME_ASSERT(sizeof(rgb_alpha_pixel) == 4);
 
-            long nr, nc;
-            deserialize(nr,in);
-            deserialize(nc,in);
-
-            // this is the newer serialization format
-            if (nr < 0 || nc < 0)
-            {
-                nr *= -1;
-                nc *= -1;
-            }
-            else
-            {
-                std::swap(nr,nc);
-            }
-
-
-            item.set_size(nr,nc);
-
-            if (item.size() != 0)
-                in.read((char*)&item[0][0], sizeof(rgb_alpha_pixel)*item.size());
+            impl::read_pixels(item, in);
         }
         catch (serialization_error& e)
         { 
@@ -336,25 +304,7 @@ namespace dlib
     {
         try
         {
-            long nr, nc;
-            deserialize(nr,in);
-            deserialize(nc,in);
-            // this is the newer serialization format
-            if (nr < 0 || nc < 0)
-            {
-                nr *= -1;
-                nc *= -1;
-            }
-            else
-            {
-                std::swap(nr,nc);
-            }
-
-
-            item.set_size(nr,nc);
-
-            if (item.size() != 0)
-                in.read((char*)&item[0][0], sizeof(unsigned char)*item.size());
+            impl::read_pixels(item, in);
         }
         catch (serialization_error& e)
         { 

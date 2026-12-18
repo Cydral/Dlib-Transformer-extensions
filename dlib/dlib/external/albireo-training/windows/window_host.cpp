@@ -552,7 +552,8 @@ namespace window_host
         }
 
         // What came of the requests of an action, as the page shows it, from the replies of the service.
-        json outcome_of(long long id, const json& requests, const json& replies, const std::string& note)
+        json outcome_of(long long id, const json& requests, const json& replies, const std::string& note,
+            const std::string& folder = std::string())
         {
             std::string said, detail;
             bool ok = true;
@@ -585,6 +586,29 @@ namespace window_host
                     ok = false;
                     detail = t("settings_unsaved");
                     break;
+                }
+                /*
+                    The file of the installation of the students (0.14.0), which the window writes in the folder its
+                    account chose, under the name of its infrastructure, the one of an earlier file of the same
+                    infrastructure replaced: the service, which runs as the system, writes in no folder of an account.
+                */
+                if (type == "master_student_setup")
+                {
+                    const std::string file = reply["file"].as_string();
+                    // The name the service gives, of the infrastructure, or the plain one.
+                    std::string name = reply["name"].as_string();
+                    const std::string head = "albireo-training-student-";
+                    bool named = name.size() == head.size() + 16 + 5 && name.compare(0, head.size(), head) == 0 &&
+                        name.compare(name.size() - 5, 5, ".json") == 0;
+                    for (size_t k = head.size(); named && k < head.size() + 16; ++k)
+                        named = (name[k] >= '0' && name[k] <= '9') || (name[k] >= 'a' && name[k] <= 'f');
+                    if (!named)
+                        name = "albireo-training-student.json";
+                    const std::string path = folder.empty() ? std::string() : join_path(folder, name);
+                    const bool written = !file.empty() && !path.empty() && write_file_atomic(path, file);
+                    json answer = result(id, written, t(written ? "student_setup_written" : "student_setup_unwritten"));
+                    answer["detail"] = path;
+                    return answer;
                 }
                 if (type == "selftest")
                 {
@@ -828,7 +852,8 @@ namespace window_host
         }
 
         // A change that an administrator confirms, on the thread of the changes, and what came of it for the page.
-        void consent_and_answer(long long id, const std::string& action, const json& requests, const std::string& note)
+        void consent_and_answer(long long id, const std::string& action, const json& requests, const std::string& note,
+            const std::string& folder = std::string())
         {
             json replies;
             std::string detail;
@@ -859,7 +884,7 @@ namespace window_host
                 refresh_status();
                 return;
             }
-            post_to_page(outcome_of(id, requests, replies, note).dump());
+            post_to_page(outcome_of(id, requests, replies, note, folder).dump());
             // The state the change made shows at once.
             refresh_status();
         }
@@ -1028,7 +1053,7 @@ namespace window_host
                 }
             if (administrator_only)
             {
-                consent_and_answer(id, action, requests, a.note);
+                consent_and_answer(id, action, requests, a.note, f.folder);
                 return;
             }
             json replies;
@@ -1050,10 +1075,11 @@ namespace window_host
                 for (size_t k = replies.size() - 1; k < requests.size(); ++k)
                     rest.push_back(requests[k]);
                 const std::string note = a.note;
-                queue_change([id, action, rest, note] { consent_and_answer(id, action, rest, note); });
+                const std::string folder = f.folder;
+                queue_change([id, action, rest, note, folder] { consent_and_answer(id, action, rest, note, folder); });
                 return;
             }
-            post_to_page(outcome_of(id, requests, replies, a.note).dump());
+            post_to_page(outcome_of(id, requests, replies, a.note, f.folder).dump());
             // The state the action changed shows at once.
             refresh_status();
         }

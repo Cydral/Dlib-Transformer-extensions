@@ -33,14 +33,21 @@
 
         tokenizer   "kind": "bytes", each byte of the text a token, for the architectures of 256
                     tokens, or "bpe" with the frames of a dlib::bpe_tokenizer that the master of
-                    the session serialized; a new tokenizer forgets the documents kept;
+                    the session serialized; a new tokenizer forgets the documents kept; "max_tokens",
+                    when given, bounds the tokens the worker keeps (0.15.0);
         text        the frames of a document of the corpus, pseudonymized already: the worker
-                    tokenizes it and keeps its tokens, and the answer gives the tokens kept; a
-                    dialogue (dialogue.h) takes, with a tokenizer "bpe", the special tokens of the
-                    template of the Cygnus models around its turns, and keeps its bytes otherwise;
+                    tokenizes it and keeps its tokens in its token_corpus (token_corpus.h), and the
+                    answer gives the tokens kept, with "full": true when the text would pass the
+                    bound and is not kept; a dialogue (dialogue.h) takes, with a tokenizer "bpe",
+                    the special tokens of the template of the Cygnus models around its turns, and
+                    keeps its bytes otherwise; after the load, a text grows the corpus that the
+                    model reads, for its next steps (0.15.0), and is refused for a model that
+                    copied its windows (the adapters of a container);
         load        the architecture and the training options: the worker builds the trainable on
-                    the documents kept, then forgets them; the answer gives the shapes of the
-                    blocks of the layout and the tokens of a step;
+                    the documents kept, which an architecture of the component reads as it builds
+                    its batches and the adapters of a container copy, the corpus forgotten then;
+                    the answer gives the shapes of the blocks of the layout and the tokens of a
+                    step;
         set         the parameters ("count" floats);
         get         the parameters, in the frames of the answer;
         train       "steps" steps, the squares of the gradients added at the steps whose index is
@@ -147,8 +154,15 @@ namespace training
         out (D30), as they always are for a container, and any other dialogue is left out.
     */
     void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized,
-        bool examples = false);
-    long long send_text(worker_client& client, const std::string& text);
+        bool examples = false, long long max_tokens = 0);
+    /*
+        full, when given, receives whether the worker kept no more of the text, the tokens it holds reaching the bound
+        that the tokenizer gave it (0.15.0): the text is then not kept, and the tokens returned are those held. chunks,
+        when given, receives the chunks of the teachers the worker holds (0.17.0), aligned from the scores of the
+        answers of the dialogues on the tokens of the session.
+    */
+    long long send_text(worker_client& client, const std::string& text, bool* full = nullptr,
+        long long* chunks = nullptr);
 
     class remote_trainable : public trainable
     {

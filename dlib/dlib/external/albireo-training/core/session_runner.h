@@ -37,16 +37,21 @@ namespace training
     {
         /*!
             WHAT THIS OBJECT REPRESENTS
-                The trainable of a session on the worker of the moment. Before each call it makes
-                sure that the worker of the current generation holds the model, built on the corpus
-                of the current revision (revision(), when given): if not, feed() gives it the
-                tokenizer and the corpus (send_tokenizer(), send_text()), which replace what it held,
-                and the model is built anew. The texts added to the corpus (additions(), when given,
-                0.11.0) reach the worker in the same way, but at the start of a computation alone
-                (begin_computation()), so that a round under way keeps the texts it started with;
-                a revision that grows, a text leaving the corpus, feeds it at the next call. Every
-                call throws worker_failure while no worker answers, and a call that needs the
-                parameters throws it, transient, until they are set on a model built anew.
+                The trainable of a session on the worker of the moment. Before each call it makes sure
+                that the worker of the current generation holds the model, built on the corpus of the
+                current revision (revision(), when given): if not, feed() gives it the tokenizer and
+                the corpus (send_tokenizer(), send_text()), which replace what it held, and the model
+                is built anew. The texts added to the corpus (additions(), when given, 0.11.0) reach
+                the worker in the same way, but at the start of a computation alone
+                (begin_computation()), so that a round under way keeps the texts it started with; a
+                revision that grows, a text leaving the corpus, feeds it at the next call. The texts
+                added reach a model that reads its corpus without building it anew (append(), 0.15.0),
+                and a corpus larger than the bound of the worker comes a slice at a time: the steps
+                tell the tokens they train (trained()), which the corpus counts for its slice, and the
+                next slice comes (next_slice()) at the start of a computation once the count reached
+                the tokens of the slice (slice_done()). Every call throws worker_failure while no
+                worker answers, and a call that needs the parameters throws it, transient, until they
+                are set on a model built anew.
         !*/
     public:
         // adapters: the plan of a session of adapters, whose container the feed names; null for an architecture.
@@ -54,7 +59,9 @@ namespace training
             std::function<void(worker_client&)> feed, const std::string& architecture_id,
             const training_options& options, std::function<unsigned long()> revision = nullptr,
             std::shared_ptr<const adapter_settings> adapters = nullptr,
-            std::function<unsigned long()> additions = nullptr);
+            std::function<unsigned long()> additions = nullptr,
+            std::function<bool(worker_client&)> append = nullptr, std::function<bool()> slice_done = nullptr,
+            std::function<void()> next_slice = nullptr, std::function<void(double)> trained = nullptr);
 
         // Loads the model on the worker of the current generation if it does not hold it yet.
         void ensure();
@@ -82,6 +89,10 @@ namespace training
         std::function<unsigned long()> revision_;
         std::shared_ptr<const adapter_settings> adapters_;
         std::function<unsigned long()> additions_;
+        std::function<bool(worker_client&)> append_;
+        std::function<bool()> slice_done_;
+        std::function<void()> next_slice_;
+        std::function<void(double)> trained_tokens_;
         std::unique_ptr<remote_trainable> remote_;
         std::vector<bool> trained_;     // the blocks the steps train, empty for all of them
         unsigned long loaded_ = 0, fed_ = 0, fed_additions_ = 0;
@@ -114,6 +125,16 @@ namespace training
         // The texts added to the corpus, a count that grows with them (0.11.0): the worker receives the corpus
         // again before the next round computes. Empty for a corpus that never grows.
         std::function<unsigned long()> corpus_additions;
+        /*
+            The texts added, given to the worker after its load without building its model anew, true when they
+            went (0.15.0); the tokens the steps trained, which the corpus counts for the slice the worker holds;
+            whether the count reached the tokens of that slice, false when the worker holds the whole corpus; and
+            the move to the next slice, which the next feed gives. Empty for a corpus that does neither.
+        */
+        std::function<bool(worker_client&)> corpus_append;
+        std::function<void(double)> corpus_trained;
+        std::function<bool()> corpus_slice_done;
+        std::function<void()> corpus_next_slice;
         // The session brings the data of its master; the bytes of the share the student takes, 0 to refuse it;
         // and what receives the share when it comes, and again when the engine is restored with it.
         bool master_data = false;
@@ -168,6 +189,10 @@ namespace training
         // Where the generation of the dialogues of a distillation stands on this computer, which a report tells the
         // master at the next step (student_engine::set_teacher_state()); a change wakes the thread.
         void set_teacher_state(const std::string& state, const std::string& reason, long long dialogues);
+        // Where the configuration of the students its master gives stands on this computer, which a report tells the
+        // master (student_engine::set_managed_state(), 0.14.0); a change wakes the thread. A state out of its schema
+        // throws schema_error and changes nothing.
+        void set_managed_state(const json& state);
         // Leaves the session at the next step of the thread: the master receives the reason, the relay
         // forgets the membership, and the runner ends once that has left. A subscription that never left
         // this computer ends at once.
@@ -203,6 +228,16 @@ namespace training
             long long teacher_revision = 0;
             std::string teacher_rule;
             long long teacher_count = 0;
+            // The body of the last "managed" message of the master (student_engine::managed_body(), 0.14.0), null
+            // before one: the host applies its configuration.
+            json managed;
+            // The last update sealed for the master: its round (-1 before the first), its bytes and those of its
+            // summary of curvature, and the count of the updates sealed (student_engine::upload_count()), for the
+            // journal of the host (0.12.0).
+            unsigned long long upload_count = 0;
+            long long upload_round = -1;
+            long long upload_bytes = 0;
+            long long upload_curvature_bytes = 0;
         };
         status snapshot() const;
         /*
@@ -238,6 +273,9 @@ namespace training
         std::string teacher_state_, teacher_reason_;
         long long teacher_dialogues_ = 0;
         bool teacher_changed_ = false;
+        // The state of the configuration of the students for the engine, and whether it changed since it took it.
+        json managed_state_;
+        bool managed_changed_ = false;
         status status_;
     };
 
@@ -299,6 +337,9 @@ namespace training
         // Gives a member the teacher of that rank of the list of the session, -1 for the draw again
         // (master_engine::assign_teacher()).
         void assign_teacher(const std::string& key_id, long long rank);
+        // Gives the members the configuration of the students of the master (master_engine::set_managed(), 0.14.0):
+        // {"revision": r, "configuration": c}, which waits in the decisions until a checkpoint holds it.
+        void set_managed(const json& managed);
 
         struct status
         {

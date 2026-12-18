@@ -24,6 +24,66 @@ namespace training
         return value;
     }
 
+    bool utf8_text(const std::string& text)
+    {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(text.data());
+        const size_t n = text.size();
+        for (size_t i = 0; i < n;)
+        {
+            const unsigned char c = p[i];
+            if (c < 0x80)
+            {
+                if (c == 0)
+                    return false;
+                ++i;
+                continue;
+            }
+            size_t len = 0;
+            unsigned long cp = 0;
+            if ((c & 0xe0) == 0xc0) { len = 2; cp = c & 0x1f; }
+            else if ((c & 0xf0) == 0xe0) { len = 3; cp = c & 0x0f; }
+            else if ((c & 0xf8) == 0xf0) { len = 4; cp = c & 0x07; }
+            else return false;
+            if (i + len > n)
+                return false;
+            for (size_t k = 1; k < len; ++k)
+            {
+                const unsigned char t = p[i + k];
+                if ((t & 0xc0) != 0x80)
+                    return false;
+                cp = (cp << 6) | (t & 0x3f);
+            }
+            if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) ||
+                cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+                return false;
+            i += len;
+        }
+        return true;
+    }
+
+    std::string text_form(const std::string& bytes)
+    {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
+        const size_t n = bytes.size();
+        std::string out;
+        out.reserve(n);
+        for (size_t i = 0; i < n;)
+        {
+            const size_t len = p[i] == 0 ? 0 : json::utf8_sequence_length(p + i, n - i);
+            if (len == 0)
+            {
+                out += "\xef\xbf\xbd";
+                ++i;
+            }
+            else
+            {
+                out.append(bytes, i, len);
+                i += len;
+            }
+        }
+        return out;
+    }
+
     bool clean_text(const std::string& text, bool allow_line_ends)
     {
         const size_t n = text.size();
@@ -241,7 +301,23 @@ namespace training
     {
         for (const auto& kv : value_->items())
             if (read_.count(kv.first) == 0)
-                throw schema_error((path_.empty() ? kv.first : path_ + "." + kv.first) + ": unknown member");
+            {
+                /*
+                    The name of the member comes from the sender, a member of a session or a worker: the error, which
+                    the journal and the window show, names it in 64 printable characters of ASCII at most (0.12.0).
+                */
+                std::string named;
+                for (char ch : kv.first)
+                {
+                    if (named.size() >= 64)
+                    {
+                        named += "...";
+                        break;
+                    }
+                    named += ch >= 0x20 && ch < 0x7f ? ch : '?';
+                }
+                throw schema_error((path_.empty() ? named : path_ + "." + named) + ": unknown member");
+            }
     }
 
 }

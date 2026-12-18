@@ -34,8 +34,8 @@ namespace dlib
                     - last == a pointer to the last element in the data array
                     - data == pointer to an array of nc_*nr_ T objects 
                 - else
-                    - nc_ == 0
-                    - nr_ == 0
+                    - nc_*nr_ == 0 (rows without columns, or columns without rows, hold
+                      no memory)
                     - data == 0
                     - last == 0
 
@@ -240,16 +240,15 @@ namespace dlib
         void clear (
         )
         {
+            // An array of no element may still have rows or columns, which clear() resets as well.
             if (data != 0)
-            {
                 pool.deallocate_array(data);
-                nc_ = 0;
-                nr_ = 0;
-                data = 0;
-                at_start_ = true;
-                cur = 0;
-                last = 0;
-            }
+            nc_ = 0;
+            nr_ = 0;
+            data = 0;
+            at_start_ = true;
+            cur = 0;
+            last = 0;
         }
 
         void set_size (
@@ -417,21 +416,26 @@ namespace dlib
             deserialize(nr,in);
             deserialize(nc,in);
 
-            // this is the newer serialization format
-            if (nr < 0 || nc < 0)
-            {
-                nr *= -1;
-                nc *= -1;
-            }
-            else
-            {
+            // this is the newer serialization format, the older one writing the columns first
+            // (impl::matrix_dimensions())
+            if (!impl::matrix_dimensions(nr, nc, "a dlib::array2d"))
                 std::swap(nr,nc);
-            }
 
-            item.set_size(nr,nc);
-
-            while (item.move_next())
-                deserialize(item.element(),in); 
+            /*
+                A size the stream declares is checked before its memory is taken, each element taking a
+                byte at least (impl::stage_elements()); from a stream that cannot tell how many bytes it
+                holds, the memory of a large array is taken once half of its elements came
+                (impl::read_elements()).
+            */
+            const uint64 count = static_cast<uint64>(nr) * static_cast<uint64>(nc);
+            impl::read_elements<T>(count, impl::stage_elements(count, sizeof(T), 1, in, "a dlib::array2d"),
+                [&]() { item.set_size(nr,nc); },
+                [&]() -> T&
+                {
+                    item.move_next();
+                    return item.element();
+                },
+                [&in](T& element) { deserialize(element,in); });
             item.reset();
         }
         catch (serialization_error& e)
@@ -489,7 +493,9 @@ namespace dlib
         // now setup this object to have the new size
         try
         {
-            if (nr_ > 0)
+            // An array of no element, rows of no column included, holds no memory and enumerates nothing.
+            last = 0;
+            if (nr_ > 0 && nc_ > 0)
             {
                 data = pool.allocate_array(nr_*nc_);
                 last = data + nr_*nc_ - 1;

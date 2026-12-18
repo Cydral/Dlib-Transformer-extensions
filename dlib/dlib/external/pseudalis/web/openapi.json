@@ -2,8 +2,8 @@
  "openapi": "3.0.3",
  "info": {
   "title": "Pseudalis interface",
-  "version": "1.1.2",
-  "description": "The local interface of Pseudalis, on this computer only (https://localhost:8444 by default). The files travel as they are, in the body of the requests. No account is needed; the operations of administration take the token of the data folder (%ProgramData%\\Pseudalis\\admin.token) in the X-Pseudalis-Admin header, which this page fills in by itself when the icon of Pseudalis opens it (Interface documentation), and which Authorize sets otherwise. A request gives the length of its body (Content-Length): a body sent in chunks is refused (411).",
+  "version": "1.1.3",
+  "description": "The local interface of Pseudalis, on this computer only (https://localhost:8444 by default). The files travel as they are, in the body of the requests. No account is needed; the operations of administration take the token of the data folder (%ProgramData%\\Pseudalis\\admin.token) in the X-Pseudalis-Admin header, which this page fills in by itself when the icon of Pseudalis opens it (Interface documentation), and which Authorize sets otherwise. A request gives the length of its body (Content-Length): a body sent in chunks is refused (411). A string of a JSON body, a member name included, that holds bytes outside UTF-8 or a NUL character is a binary stream where text is read: the request is refused with 400 and the code binary_content, its message naming the place of the string, 200 bytes at most; so is a line of the stream of a corpus that holds one. The escape of a lone surrogate reads as U+FFFD. A body is UTF-8: Windows PowerShell 5.1 sends a string body in ISO-8859-1 unless its type names charset=utf-8.",
   "contact": {
    "name": "Cydral Technology",
    "email": "contact@cydral-technology.eu",
@@ -1937,7 +1937,7 @@
      "Corpora"
     ],
     "summary": "Write a stream of texts of a corpus",
-    "description": "The same writing for large volumes: one JSON object per line in the body (application/x-ndjson), as the items of /v1/corpus/{id}/texts, and one result per line in the answer, in the order of the texts. The texts are written by batches of 256 texts or 4 MiB; the results wait in a file of the data folder, which only SYSTEM and the administrators open, and leave with the answer, the file removed then. The body gives its length, up to the largest file of the settings; a line that is not a JSON object stops the stream (400, code corpus_line). X-Pseudalis-Texts gives the number of texts written.",
+    "description": "The same writing for large volumes: one JSON object per line in the body (application/x-ndjson), as the items of /v1/corpus/{id}/texts, and one result per line in the answer, in the order of the texts. The texts are written by batches of 256 texts or 4 MiB; the results wait in a file of the data folder, which only SYSTEM and the administrators open, and leave with the answer, the file removed then. The body gives its length, up to the largest file of the settings; a line that is not a JSON object stops the stream (400, code corpus_line), and so does a line that holds a NUL character or a string that is not text (400, code binary_content, the place of the string in the message, (the document) for a raw NUL). X-Pseudalis-Texts gives the number of texts written.",
     "security": [
      {
       "admin": []

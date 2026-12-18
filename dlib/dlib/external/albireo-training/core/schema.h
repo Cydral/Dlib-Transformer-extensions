@@ -51,6 +51,8 @@ namespace training
     public:
         // Throws schema_error when value is no object or holds more than max_members members.
         strict_object(const json& value, const std::string& path, size_t max_members = 64);
+        // The object keeps the address of value, which a temporary would leave behind.
+        strict_object(json&& value, const std::string& path, size_t max_members = 64) = delete;
 
         bool has(const char* name) const;
 
@@ -107,6 +109,16 @@ namespace training
 
     // Whether text is valid UTF-8 holding no control character other than the tab and line ends.
     bool clean_text(const std::string& text, bool allow_line_ends);
+
+    /*
+        Whether text is UTF-8 holding no NUL character, its other control characters kept: the rule of the text of a
+        document, which a binary stream fails (0.19.0). The collector sets aside a text that fails it, and a student
+        refuses a share of its master that holds one.
+    */
+    bool utf8_text(const std::string& text);
+
+    // The text form of bytes: each NUL character and each byte outside UTF-8 written as U+FFFD, the rest as it is.
+    std::string text_form(const std::string& bytes);
 
     // The tokenizer of a session carries at most this many bytes, as dlib::serialize() writes a dlib::bpe_tokenizer:
     // far more than the merges of the largest vocabulary of the architectures take, and few enough that a forged one

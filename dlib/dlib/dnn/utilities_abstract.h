@@ -336,6 +336,146 @@ namespace dlib
         the vector or whose size differs from their shape.
     !*/
 
+    enum class fragment_pattern
+    {
+        /*!
+            WHAT THIS ENUM REPRESENTS
+                How parameter_fragments deals the units of a layout to its fragments.
+
+            VALUES
+                strided    - unit u goes to fragment u % count, so that each fragment
+                             holds units spread over the depth of the network;
+                sequential - the units go in runs, the first ones to fragment 0, the
+                             next ones to fragment 1, and so on.
+        !*/
+        strided,
+        sequential
+    };
+
+    class parameter_fragments
+    {
+        /*!
+            WHAT THIS OBJECT REPRESENTS
+                A partition of the blocks of a parameter_layout into fragments, which a
+                streaming federation synchronizes one at a time (Streaming DiLoCo,
+                Douillard et al., 2025): the replicas train every parameter, and each
+                outer step consolidates and exchanges the parameters of one fragment
+                alone, the fragment scheduled() names, so that what an outer step
+                exchanges falls, on average over count() steps, with the number of
+                fragments, while each fragment is still synchronized every count() outer
+                steps.
+
+                The blocks are grouped into units of consecutive blocks, units_per_fragment
+                units for each fragment, which stand for the layers of the network: each
+                unit takes its first block, then each next block that leaves it no farther
+                from an equal share of the values not yet in a unit, one block left at
+                least for each unit after it, and the last unit takes the blocks left; the
+                share leaves out the blocks larger than the mean of a unit that come later,
+                an embedding for instance, each counted for a unit of its own. The units
+                hold nearly equal numbers of values where the blocks are small against a
+                unit, and a fragment that holds a large block holds more values than the
+                others. The units are dealt to the
+                fragments by the pattern, strided by default, which the authors found
+                slightly better and which spreads the layers of each fragment over the
+                depth of the network.
+
+                Every replica derives the same fragments from the same layout and the
+                same arguments.
+        !*/
+
+    public:
+        parameter_fragments (
+        );
+        /*!
+            ensures
+                - #count() == 0 and #num_blocks() == 0.
+        !*/
+
+        parameter_fragments (
+            const parameter_layout& layout,
+            size_t count,
+            fragment_pattern pattern = fragment_pattern::strided,
+            size_t units_per_fragment = 4
+        );
+        /*!
+            requires
+                - layout.num_blocks() > 0
+                - count > 0 && units_per_fragment > 0
+            ensures
+                - #count() == min(count, layout.num_blocks()): each fragment holds one block
+                  at least.
+                - #num_blocks() == layout.num_blocks().
+                - Splits the blocks into min(layout.num_blocks(), #count()*units_per_fragment)
+                  units of consecutive blocks as described above, and deals them as pattern
+                  says.
+        !*/
+
+        size_t count () const;
+        size_t num_blocks () const;
+
+        size_t fragment_of (
+            size_t block
+        ) const;
+        /*!
+            requires
+                - block < num_blocks()
+            ensures
+                - returns the fragment that holds the block.
+        !*/
+
+        std::vector<bool> blocks (
+            size_t fragment
+        ) const;
+        /*!
+            requires
+                - fragment < count()
+            ensures
+                - returns num_blocks() entries, true for the blocks of fragment: the selection
+                  that delta_encoder::encode(), delta_consolidator::consolidate(),
+                  outer_delta() and mix_parameters() take.
+        !*/
+
+        size_t size (
+            size_t fragment
+        ) const;
+        /*!
+            requires
+                - fragment < count()
+            ensures
+                - returns the number of values the blocks of fragment hold.
+        !*/
+
+        size_t scheduled (
+            uint64 step
+        ) const;
+        /*!
+            requires
+                - count() > 0
+            ensures
+                - returns step % count(): the fragment that outer step step synchronizes, each
+                  fragment in turn.
+        !*/
+
+        bool matches (
+            const parameter_layout& layout
+        ) const;
+        /*!
+            ensures
+                - returns true when the fragments cover layout block for block: as many blocks,
+                  and fragments of the sizes they were built with.
+        !*/
+
+        bool operator== (const parameter_fragments& other) const;
+        bool operator!= (const parameter_fragments& other) const;
+    };
+
+    void serialize (const parameter_fragments& item, std::ostream& out);
+    void deserialize (parameter_fragments& item, std::istream& in);
+    /*!
+        provides serialization support. deserialize() reads a default object back as such,
+        and refuses a block of no fragment, an empty fragment and more fragments than blocks.
+    !*/
+
     uint64 parameter_digest (
         const std::vector<float>& values
     );
@@ -675,6 +815,22 @@ namespace dlib
                 - #*this summarizes diagonal block by block, negative values read as zero.
         !*/
 
+        void build (
+            const parameter_layout& layout,
+            const std::vector<float>& diagonal,
+            const std::vector<bool>& blocks
+        );
+        /*!
+            requires
+                - diagonal.size() == layout.size()
+                - blocks.empty() || blocks.size() == layout.num_blocks()
+            ensures
+                - as build() above for the blocks whose entry of blocks is true, all of them when
+                  blocks is empty; the other blocks keep no table, and their expansion reads as
+                  ones: a replica of a streaming federation sends the curvature of the fragment
+                  of its round alone, whose blocks are the only ones the consolidation reads.
+        !*/
+
         bool matches (const parameter_layout& layout) const;
         /*!
             ensures
@@ -692,7 +848,7 @@ namespace dlib
             ensures
                 - writes the estimate of every value of the block, divided by its mean
                   over the block, so that the values average to one; a block whose
-                  statistic is zero everywhere reads as ones.
+                  statistic is zero everywhere, or that the summary left out, reads as ones.
         !*/
 
         void expand_normalized (
@@ -835,6 +991,49 @@ namespace dlib
               last bit, which parameter_digest() reveals).
     !*/
 
+    void outer_delta (
+        const parameter_layout& layout,
+        const std::vector<bool>& blocks,
+        const std::vector<float>& reference,
+        const std::vector<float>& local,
+        std::vector<float>& delta
+    );
+    /*!
+        requires
+            - reference.size() == layout.size() && local.size() == layout.size()
+            - blocks.empty() || blocks.size() == layout.num_blocks()
+        ensures
+            - #delta.size() == layout.size()
+            - #delta holds reference - local on the blocks selected, all of them when blocks
+              is empty, and zeros elsewhere: the outer gradient of a fragment that a replica
+              of a streaming federation sends, the difference between the state of that
+              fragment the federation last agreed on and the state its own training reached.
+              Encoded with the same selection (delta_encoder::encode()), it leaves the
+              residual of the other blocks as it was.
+    !*/
+
+    void mix_parameters (
+        const parameter_layout& layout,
+        const std::vector<bool>& blocks,
+        double alpha,
+        const std::vector<float>& shared,
+        std::vector<float>& local
+    );
+    /*!
+        requires
+            - shared.size() == layout.size() && local.size() == layout.size()
+            - blocks.empty() || blocks.size() == layout.num_blocks()
+            - 0 <= alpha <= 1
+        ensures
+            - Each value of the blocks selected of local, all of them when blocks is empty,
+              becomes alpha*local + (1 - alpha)*shared, and the other values stay as they
+              are: a replica of a streaming federation merges the fragment the federation
+              just synchronized. alpha 0 takes the shared values exactly, alpha 1 keeps its
+              own; values between keep part of what the replica trained while the fragment
+              was exchanged, 0.5 in Streaming DiLoCo when the training goes on during the
+              exchange.
+    !*/
+
     class delta_consolidator
     {
         /*!
@@ -906,6 +1105,12 @@ namespace dlib
 
                 The momentum persists across rounds and is serialized with the layout,
                 the options and the round counter, so a master can stop and resume.
+
+                A streaming federation consolidates one fragment at each round
+                (parameter_fragments): consolidate(blocks) runs the stages on the blocks of
+                the fragment alone, the proposal is zero on every other block, and their
+                momentum stays as it is, so that each fragment keeps its own outer state
+                across the rounds that synchronize the others.
         !*/
 
     public:
@@ -955,6 +1160,24 @@ namespace dlib
         bool consolidate ();
         /*!
             ensures
+                - returns consolidate(std::vector<bool>()).
+        !*/
+
+        bool consolidate (
+            const std::vector<bool>& blocks
+        );
+        /*!
+            requires
+                - blocks.empty() || blocks.size() == layout().num_blocks()
+            ensures
+                - Consolidates the blocks whose entry of blocks is true, all of them when
+                  blocks is empty, as described below: the stages read those blocks alone,
+                  #proposal() is zero on every other block, and the momentum of the other
+                  blocks takes no part in the round, commit() and reject() leaving it as it
+                  is. A selection takes the updates computed from the state of the current
+                  round alone, whatever options().max_staleness says: in a streaming
+                  federation, a late update trained another fragment, and would count as a
+                  zero update on the blocks selected.
                 - turns the recorded updates into #proposal() and returns true, or returns
                   false when none of them is recent enough or when the sums of the updates
                   overflow the range of a float, which only updates of that order of
@@ -1027,8 +1250,20 @@ namespace dlib
         void reject ();
         /*!
             ensures
-                - the proposal is discarded, the momentum is multiplied by the outer
-                  momentum, the contributions are cleared and #round() == round() + 1.
+                - reject(the selection of the last consolidate() of the round), every block
+                  when the round consolidated nothing.
+        !*/
+
+        void reject (
+            const std::vector<bool>& blocks
+        );
+        /*!
+            requires
+                - blocks.empty() || blocks.size() == layout().num_blocks()
+            ensures
+                - the proposal is discarded, the momentum of the blocks selected, all of them
+                  when blocks is empty, is multiplied by the outer momentum, the contributions
+                  are cleared and #round() == round() + 1.
         !*/
     };
 

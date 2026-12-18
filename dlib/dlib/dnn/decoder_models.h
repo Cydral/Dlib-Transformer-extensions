@@ -4,9 +4,9 @@
 //
 // Each alias below is a complete, named network structure matching a published
 // open-weight model exactly: layer count, head geometry, embedding width, feed-forward
-// ratio and vocabulary. They are usable on their own, independently of the GGUF import
-// machinery, for training from scratch, fine-tuning, or as the typed counterpart of an
-// imported model:
+// ratio and vocabulary. These structures are usable on their own, independently of the
+// GGUF import machinery, for training from scratch, fine-tuning, or as the typed
+// counterpart of an imported model:
 //
 //     using net_type = tinyllama_1_1b::network_type<false>;
 //     net_type net;
@@ -20,6 +20,10 @@
 // Compilation cost scales with the layer count (every block is a distinct type); the
 // runtime engine (runtime_transformer.h) is the shape-dynamic alternative when only
 // inference is needed.
+//
+// The catalog ends with Cygnus, the small language models of the library, which it trains
+// from scratch: two hybrid_decoder_config (decoder_transformer_config.h) whose repeated
+// cycles of layers a compiler builds once.
 
 #ifndef DLIB_DECODER_MODELS_H_
 #define DLIB_DECODER_MODELS_H_
@@ -73,6 +77,79 @@ namespace dlib
     using qwen3_0_6b = decoder_transformer_config<
         /*vocab*/151936, /*layers*/28, /*heads*/16, /*kv_heads*/8,
         /*d_model*/1024, /*ffn*/3, 1, /*head_dim*/128, /*qk_norm*/true>;
+
+// ----------------------------------------------------------------------------------------
+
+    /* Cygnus, the small language models of the library, trained from scratch with a byte-pair
+       tokenizer of 24,576 tokens, by slm_cygnus_foundation_ex then slm_cygnus_instruct_ex, or
+       across the computers of Albireo-Training. Both sizes share one composition
+       (hybrid_decoder_config):
+         - three gated delta networks for one gated attention, from the bottom: the delta networks
+           hold what the sequence wrote so far in a state of bounded size, written by the delta
+           rule and forgotten through a gate, the attention layers recall any token of the window,
+           with the normalization of their queries and keys, a rotary embedding on half of each
+           head and a gate on their output;
+         - a memory of the n-grams of 2 and 3 tokens above the first layer, a hashed table whose
+           rows a token reads without any product;
+         - squared ReLU feed-forward sublayers for the dense size, experts chosen token by token
+           beside a shared expert for the larger one;
+         - pre-norm residual sublayers, a final RMSNorm and a bias-free output projection.
+       WINDOW is the length of the windows each size is trained on. Before its first pass, a
+       network is configured with configure(net, id of the end of text of the tokenizer). */
+
+    namespace impl
+    {
+        namespace cygnus
+        {
+            // Cygnus-S: the delta networks hold 3 key heads and 6 value heads of 64 values each.
+            using s_delta = hybrid_transformer::delta_mixer</*d_model*/384, /*key heads*/3, /*key dim*/64,
+                /*value heads*/6, /*value dim*/64>;
+            using s_attention = hybrid_transformer::attention_mixer</*d_model*/384, /*heads*/6, /*kv heads*/2,
+                /*head_dim*/64, /*rotated values*/32>;
+            // Cygnus-M: 5 key heads and 10 value heads of 64 values each.
+            using m_delta = hybrid_transformer::delta_mixer</*d_model*/640, /*key heads*/5, /*key dim*/64,
+                /*value heads*/10, /*value dim*/64>;
+            using m_attention = hybrid_transformer::attention_mixer</*d_model*/640, /*heads*/10, /*kv heads*/2,
+                /*head_dim*/64, /*rotated values*/32>;
+
+            // The length of the windows a size is trained on, defined outside the class so that a
+            // reference to it, such as an argument of std::min, links in C++14.
+            template <long window>
+            struct trained_window
+            {
+                static constexpr long WINDOW = window;
+            };
+            template <long window>
+            constexpr long trained_window<window>::WINDOW;
+        }
+    }
+
+    // Cygnus-S, dense, for processors.
+    struct cygnus_s : hybrid_decoder_config<
+        /*vocab*/24576, /*layers*/8, /*d_model*/384,
+        hybrid_decoder::mixer_cycle<impl::cygnus::s_delta, impl::cygnus::s_delta, impl::cygnus::s_delta,
+            impl::cygnus::s_attention>,
+        hybrid_decoder::squared_relu_ffn</*d_model*/384, /*hidden*/1536>,
+        hybrid_decoder::ngram_memory</*n*/3, /*heads per n*/2, /*head_dim*/64, /*taps*/4, /*above layer*/1,
+            /*rows per head*/16384>>,
+        impl::cygnus::trained_window<256>
+    {
+        static const char* name() { return "Cygnus-S"; }
+    };
+
+    // Cygnus-M, experts chosen token by token, for graphics cards.
+    struct cygnus_m : hybrid_decoder_config<
+        /*vocab*/24576, /*layers*/16, /*d_model*/640,
+        hybrid_decoder::mixer_cycle<impl::cygnus::m_delta, impl::cygnus::m_delta, impl::cygnus::m_delta,
+            impl::cygnus::m_attention>,
+        hybrid_decoder::token_experts_ffn</*d_model*/640, /*experts*/8, /*chosen*/2, /*expert hidden*/640,
+            /*shared hidden*/1280>,
+        hybrid_decoder::ngram_memory</*n*/3, /*heads per n*/2, /*head_dim*/128, /*taps*/4, /*above layer*/1,
+            /*rows per head*/32768>>,
+        impl::cygnus::trained_window<1024>
+    {
+        static const char* name() { return "Cygnus-M"; }
+    };
 }
 
 #endif // DLIB_DECODER_MODELS_H_

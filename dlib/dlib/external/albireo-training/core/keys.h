@@ -124,6 +124,9 @@ namespace training
 
     std::string key_id_of(const std::string& public_der);
 
+    // Whether public_der is a public key of P-256 whose point lies on the curve (0.12.0).
+    bool is_public_key(const std::string& public_der);
+
     // Whether signature is the ECDSA signature of data by the key of public_der.
     bool verify(const std::string& public_der, const std::string& data, const std::string& signature);
 

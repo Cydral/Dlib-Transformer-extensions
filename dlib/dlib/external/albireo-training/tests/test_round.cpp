@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -34,6 +35,7 @@
 
 #include "../../albireo/host/crypto.h"
 #include "../core/checkpoint_store.h"
+#include "../core/dialogue.h"
 #include "../core/keys.h"
 #include "../core/policy.h"
 #include "../core/round.h"
@@ -338,6 +340,13 @@ namespace
                 now += 60;
         }
         check(master.finished() && master.history().size() == 6, "the session of the master runs its rounds");
+        // The count of the updates a student seals, and the bytes of the last one and of its summary of curvature,
+        // on the data of its master (0.12.0); a request declined seals none.
+        check(first->upload_count() >= 6 && first->upload_round() >= 1 && first->upload_bytes() > 0 &&
+              first->upload_curvature_bytes() > 0 && weak->upload_count() == 0 && weak->upload_round() == -1 &&
+              weak->upload_bytes() == 0 && weak->upload_curvature_bytes() == 0,
+            "a student counts the updates it seals and keeps the bytes of the last one and of its summary of "
+            "curvature, a declined one none");
         check(weak->stopped() && weak->end_reason() == "excluded" && !weak->accepted(),
             "a request below the requirements is declined");
         check(first->state() == master.state() && late->state() == master.state() && late->accepted(),
@@ -882,10 +891,217 @@ namespace
         std::string written;
     };
 
+    /*
+        A session by fragments (0.16.0): each round synchronizes one fragment of the parameters, the next round the
+        next one; the members end on the state of the master, keep states of their own that differ from it, and the
+        relay carries fewer bytes than for the same session that synchronizes every parameter at every round. A
+        member taken up from its checkpoint keeps its own state, and a member whose program counts other fragments,
+        which sends values out of the fragment of its round, is refused.
+    */
+    struct fragments_result
+    {
+        bool finished = false, same_state = true, own_states = true, own_kept = true, outside_refused = false;
+        bool described = false, last_synced = true, last_mixed = true, other_fragment_refused = false;
+        size_t bytes = 0, master_refusals = 0;
+        double loss = 0;
+    };
+
+    // The second member counts changed_fragments fragments in place of those of the session when above 0.
+    fragments_result fragments_run(long long fragments, double mixing, long long changed_fragments = 0)
+    {
+        const std::string whole = std::string(texts[0]) + " " + texts[1] + " " + texts[2];
+        watching_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.uplink.bits = 8;
+        settings.uplink.keep_fraction = 1;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 6;
+        settings.rounds = 9;
+        settings.min_students = 2;
+        settings.round_seconds = 600;
+        settings.fragments = fragments;
+        settings.fragment_mixing = mixing;
+        settings.consolidation.outer_momentum = 0.5;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        std::vector<float> initial;
+        cygnus_student seed_model(whole, 123);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        master.set_data(split_documents({texts[0], std::string(texts[1]) + " " + texts[2]}, 2));
+        // The students read the settings from the description their master signed, the fragments among them.
+        const key_pair identity = key_pair::generate();
+        master.set_identity(identity.private_pem());
+        const identity_state pinned = follow_acts(fingerprint_of(identity.public_der()), std::vector<std::string>());
+        session_description d;
+        d.title = "Session by fragments";
+        const session_settings read = session_settings::from_description(open_description(master.description(d),
+            session, pinned).body);
+        fragments_result r;
+        r.described = read.fragments == settings.fragments && read.fragment_mixing == settings.fragment_mixing;
+        student_privacy privacy;
+        privacy.local_data = false;
+        subscription_offer offer;
+        offer.memory_mb = 4096;
+        offer.tokens_per_second = 100;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        std::vector<std::unique_ptr<student_engine>> students;
+        memory_checkpoint_store store;
+        for (int k = 0; k < 2; ++k)
+        {
+            session_settings own_settings = read;
+            if (k == 1 && changed_fragments > 0)
+                own_settings.fragments = changed_fragments;
+            models.emplace_back(new cygnus_student(std::string(), 61 + k));
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models.back(), seed_model.layout(), own_settings, privacy, 31 + k));
+            cygnus_student& m = *models.back();
+            students.back()->set_data_limit(1 << 20);
+            students.back()->set_expects_data(true);
+            students.back()->set_data_receiver([&m](student_engine::documents_ptr share) {
+                std::string text;
+                for (const std::string& document : *share)
+                    text += document + "\n";
+                m.set_text(text);
+            });
+            students.back()->subscribe(offer);
+        }
+        long long now = 1000;
+        bool restored = false;
+        // The own state of each member before the last step that changed it: before its last merge, at the end.
+        std::vector<std::vector<float>> before_last(students.size());
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (size_t k = 0; k < students.size(); ++k)
+            {
+                const std::vector<float> own = students[k]->own_state();
+                moved = students[k]->step(now) || moved;
+                if (students[k]->own_state() != own)
+                    before_last[k] = own;
+            }
+            // Halfway, the first member stops and is taken up from its checkpoint, its own state with it.
+            if (!restored && master.history().size() == 5)
+            {
+                restored = true;
+                const std::vector<float> own = students[0]->own_state();
+                students[0]->checkpoint(store);
+                std::unique_ptr<student_engine> again = student_engine::restore(relay, *models[0], store);
+                r.own_kept = again->own_state() == own;
+                cygnus_student& m = *models[0];
+                again->set_data_receiver([&m](student_engine::documents_ptr share) {
+                    std::string text;
+                    for (const std::string& document : *share)
+                        text += document + "\n";
+                    m.set_text(text);
+                });
+                students[0] = std::move(again);
+            }
+            if (!moved)
+                now += 60;
+        }
+        r.finished = master.finished();
+        // The fragment of the last round, which each member merged into its own state at its decision.
+        const dlib::parameter_layout layout = seed_model.layout();
+        const std::vector<bool> last = settings.fragment_blocks(layout,
+            master.history().empty() ? 0 : master.history().back().round);
+        for (size_t k = 0; k < students.size(); ++k)
+        {
+            const std::unique_ptr<student_engine>& s = students[k];
+            r.same_state = r.same_state && s->state() == master.state();
+            r.own_states = r.own_states && (fragments > 1 ? s->own_state().size() == master.state().size() &&
+                s->own_state() != master.state() : s->own_state().empty());
+            if (fragments > 1 && s->own_state().size() == master.state().size())
+                for (size_t b = 0; b < last.size(); ++b)
+                {
+                    const dlib::parameter_block block = layout.blocks()[b];
+                    for (size_t i = block.offset; last[b] && i < block.offset + block.size; ++i)
+                    {
+                        r.last_synced = r.last_synced && s->own_state()[i] == master.state()[i];
+                        const double merged = before_last[k].size() == master.state().size() ?
+                            mixing * before_last[k][i] + (1 - mixing) * master.state()[i] : NAN;
+                        r.last_mixed = r.last_mixed && std::abs(s->own_state()[i] - merged) <=
+                            1e-6 * (1 + std::abs(merged));
+                    }
+                }
+            for (const std::string& why : s->refusals())
+                r.other_fragment_refused = r.other_fragment_refused ||
+                    why.find("round of a fragment that its number does not name") != std::string::npos;
+        }
+        r.bytes = relay.written.size();
+        r.master_refusals = master.refusals().size();
+        for (const std::string& why : master.refusals())
+            r.outside_refused = r.outside_refused ||
+                why.find("an update that moves a fragment its round does not synchronize") != std::string::npos;
+        cygnus_student consolidated(whole, 789);
+        consolidated.set_parameters(master.state());
+        r.loss = consolidated.evaluation_loss();
+        return r;
+    }
+
+    void fragments_session()
+    {
+        const fragments_result plain = fragments_run(1, 0);
+        const fragments_result streamed = fragments_run(3, 0);
+        const fragments_result mixed = fragments_run(3, 0.5);
+        check(plain.finished && streamed.finished && mixed.finished && plain.same_state && streamed.same_state &&
+            mixed.same_state && plain.own_states && streamed.own_states && mixed.own_states && streamed.own_kept &&
+            mixed.own_kept && streamed.master_refusals == 0 && mixed.master_refusals == 0 &&
+            std::isfinite(streamed.loss) && streamed.bytes < plain.bytes && streamed.described && mixed.described,
+            "a session by fragments ends on the state of its master, its members keeping "
+            "states of their own across a checkpoint, with fewer bytes on the relay (" +
+            std::to_string(streamed.bytes) + " against " + std::to_string(plain.bytes) + ", losses " +
+            std::to_string(streamed.loss) + " and " + std::to_string(plain.loss) + ")");
+        // A member merges the fragment of a round whole without mixing, and keeps half of its own values with it.
+        check(streamed.last_synced && !mixed.last_synced && streamed.last_mixed && mixed.last_mixed,
+            "a member takes the fragment its round synchronized, and keeps its own share of it as the mixing asks");
+        // A member that counts two fragments in a session of four sends half the model at the rounds it reads as its
+        // own, a fragment of four never holding the fragment of two of the same number.
+        const fragments_result changed = fragments_run(4, 0, 2);
+        check(changed.outside_refused && !plain.outside_refused && !streamed.outside_refused &&
+            changed.other_fragment_refused && !streamed.other_fragment_refused,
+            "a member that sends values out of the fragment of its round is refused, and a member refuses a round "
+            "whose command names another fragment than its number");
+    }
+
     // A session on the data of its master: each student receives a share of its own, sealed for it, trains
     // on it alone, and the session reaches its last round; the relay holds none of the texts in clear.
     void master_data_session()
     {
+        /*
+            A share holds text alone (0.19.0): a document of bytes outside UTF-8 or holding a NUL character, which no
+            collector gives, refuses the share whole; the other control characters of a text stay, as in a document
+            of a computer.
+        */
+        {
+            const std::vector<std::string> fine = {"a text\fwith a page", "\xc3\xa9t\xc3\xa9", "dialogue\x1e\x1f"};
+            bool whole = unpack_documents(pack_documents(fine)) == fine;
+            bool refused = true;
+            for (const std::string& bad : {std::string("a\0b", 3), std::string("\xff\xfe"), std::string("\xc0\x80"),
+                    std::string("\xed\xa0\x80"), std::string("\xf4\x90\x80\x80")})
+            {
+                try
+                {
+                    unpack_documents(pack_documents({"a text", bad}));
+                    refused = false;
+                }
+                catch (const schema_error&)
+                {
+                }
+            }
+            check(whole && refused, "a share holds text: a document of bytes outside UTF-8 or with a NUL refuses it");
+            // A checkpoint of a former version gives such a document in its text form (as_text).
+            bool rewritten = false, untouched = false;
+            const std::vector<std::string> former = unpack_documents(pack_documents({"a text", std::string("a\0b", 3),
+                std::string("\xff")}), 10, true, &rewritten);
+            unpack_documents(pack_documents(fine), 10, true, &untouched);
+            check(rewritten && !untouched && former.size() == 3 && former[0] == "a text" &&
+                former[1] == "a\xef\xbf\xbd" "b" && former[2] == "\xef\xbf\xbd",
+                "a share of a former checkpoint takes a document that is no text in its text form");
+        }
         watching_relay relay;
         const std::string session = new_identifier();
         session_settings settings;
@@ -907,6 +1123,90 @@ namespace
         check(shares.size() == 2 && shares[0].size() == 1 && shares[1].size() == 2 &&
               split_documents(documents, 5).size() == 3 && split_documents(std::vector<std::string>(), 2).empty(),
             "the documents of the master go to shares of close sizes, none empty");
+        {
+            // A document of the master that is no text refuses its data, its students refusing such a share (0.19.0).
+            master_engine binary(relay, new_identifier(), seed_model.layout(), initial, settings);
+            bool refused = false;
+            try { binary.set_data({{texts[1], std::string("a\0b", 3)}}); }
+            catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "a master refuses a document of its data that is no text");
+        }
+        {
+            /*
+                A share whose document is no text, which a changed master could seal (0.19.0): its digest checked,
+                each student refuses it; one that trains on the share alone leaves the session, and one that does
+                not fetches it no more when the master sends it again.
+            */
+            class counting_relay : public memory_relay
+            {
+            public:
+                bool get_chunk(const std::string& session_id, const std::string& object_id, size_t index,
+                    std::string& bytes) override
+                {
+                    ++fetched;
+                    return memory_relay::get_chunk(session_id, object_id, index, bytes);
+                }
+                long long fetched = 0;
+            };
+            student_privacy own;
+            own.local_data = false;
+            for (int alone = 0; alone < 2; ++alone)
+            {
+                counting_relay rogue_relay;
+                const std::string rogue_session = new_identifier();
+                const key_pair rogue_sign = key_pair::generate(), rogue_agree = key_pair::generate();
+                cygnus_student rogue_model(std::string(), 21);
+                student_engine victim(rogue_relay, rogue_session, rogue_sign.public_der(), rogue_agree.public_der(),
+                    rogue_model, seed_model.layout(), settings, own, 9);
+                victim.set_data_limit(1 << 20);
+                victim.set_expects_data(alone == 1);
+                const std::string packed = pack_documents({"a text", std::string("a\0b", 3)});
+                const std::string object_id = new_identifier(), key = random_bytes(32);
+                const sealed_object so = seal_object(packed, "corpus", object_id, key);
+                for (size_t i = 0; i < so.chunks.size(); ++i)
+                    rogue_relay.put_chunk(rogue_session, object_id, i, so.chunks[i]);
+                const std::string to = key_id_of(victim.sign_public());
+                long long seq = 0;
+                const auto send_share = [&](long long t) {
+                    json body = json::object();
+                    body["student"] = to;
+                    body["share"] = 0;
+                    body["digest"] = sha256_hex(packed);
+                    body["object"] = so.manifest.to_json();
+                    body["key"] = base64_encode(wrap_for(victim.agree_public(), key,
+                        "data\n" + rogue_session + "\n" + object_id));
+                    json e = json::object();
+                    e["v"] = ALBIREO_TRAINING_PROTOCOL;
+                    e["session"] = rogue_session;
+                    e["type"] = "data";
+                    e["epoch"] = 0;
+                    e["seq"] = ++seq;
+                    e["from"] = rogue_sign.key_id();
+                    e["to"] = to;
+                    e["time"] = t;
+                    e["body"] = body;
+                    rogue_relay.deposit(rogue_session, "s." + to, seal_for_key(raw_signed(rogue_sign, e),
+                        victim.agree_public(), rogue_session));
+                };
+                send_share(7000);
+                victim.step(7000);
+                const long long fetched = rogue_relay.fetched;
+                send_share(7060);
+                victim.step(7060);
+                size_t no_text = 0, not_again = 0;
+                for (const std::string& r : victim.refusals())
+                {
+                    no_text += r.find("a document that is no text") != std::string::npos ? 1 : 0;
+                    not_again += r.find("is not fetched again") != std::string::npos ? 1 : 0;
+                }
+                const bool ended = alone == 1 ? victim.stopped() && victim.end_reason() == "abandoned" &&
+                    not_again == 0 : !victim.stopped() && not_again == 1;
+                check(fetched > 0 && rogue_relay.fetched == fetched && no_text == 1 && ended,
+                    alone == 1 ? "a student that trains on the share of its master alone leaves a session whose share "
+                    "holds a document that is no text" : "a student refuses a share of its master that holds a "
+                    "document that is no text, and fetches it no more");
+            }
+        }
         master.set_data(shares);
         bool twice = false;
         try { master.set_data(shares); }
@@ -920,6 +1220,19 @@ namespace
         check(twice && desc.body["rules"]["master_data"].as_bool(false) && desc.body["data"]["shares"].as_int() == 2 &&
               desc.body["data"]["largest_mb"].as_int() == 1,
             "the description tells that the session brings its data, and the size of its largest share");
+        {
+            // Shares that hold a dialogue with the probabilities of its teacher say so, for a member to know (0.17.0).
+            const std::string scored_id = new_identifier();
+            master_engine scored(relay, scored_id, seed_model.layout(), initial, settings);
+            dialogue_turn question{"question", "Why?"}, answer{"answer", "Because."};
+            answer.scores = encode_teacher_scores({8}, {-0.5f});
+            scored.set_data(split_documents({encode_dialogue({question, answer}), texts[1]}, 2));
+            scored.set_identity(who.private_pem());
+            const envelope scored_desc = open_description(scored.description(d), scored_id,
+                follow_acts(fingerprint_of(who.public_der()), std::vector<std::string>()));
+            check(!desc.body["data"].contains("scores") && scored_desc.body["data"]["scores"].as_bool(false),
+                "the description of shares that hold the probabilities of the teachers says so, the others not");
+        }
         {
             // The number of the resets of the datasets its students keep, once its master asked one (D15).
             json body = desc.body;
@@ -1938,15 +2251,18 @@ namespace
         the state of the master, and nothing is refused but the inputs the dropped mask once they come back;
         with the noise of a policy, of a multiplier of one, every sum stays within what its survivors declare.
         With teachers, the session is one whose students write examples on their documents (D30): each member
-        receives its teachers sealed for it, and the rounds sum as they do without them.
+        receives its teachers sealed for it, and the rounds sum as they do without them. By fragments (0.16.0),
+        each round sums the coordinates of its fragment alone, as they do for the whole model.
     */
-    void secure_aggregation_session(double noise, bool teachers = false)
+    // Returns the bytes of the last masked inputs of the students.
+    size_t secure_aggregation_session(double noise, bool teachers = false, long long fragments = 1)
     {
         memory_relay relay;
         const std::string session = new_identifier();
         session_settings settings;
         settings.secure_aggregation = true;
         settings.teachers = teachers;
+        settings.fragments = fragments;
         settings.secure_stage_seconds = 600;
         settings.uplink.keep_fraction = 0.25;
         settings.downlink.bits = 8;
@@ -2022,10 +2338,22 @@ namespace
         for (const round_record& r : h)
             std::printf("     secure round %lld  %s  step %.2f  updates %zu  evaluations %zu\n", r.round,
                 r.accepted ? "accepted" : "rejected", r.step, r.updates, r.evaluations);
-        const std::string kind = noise > 0 ? " with noise" : teachers ? " of students that write examples" : "";
+        const std::string kind = noise > 0 ? " with noise" : teachers ? " of students that write examples" :
+            fragments > 1 ? " by fragments" : "";
         check(master.finished() && h.size() >= 4 && h[0].updates == count && h[1].updates == 7 && h[2].updates == 7,
             "secure rounds" + kind + " sum the updates of all ten students, then of the seven that stay when three "
             "are away and when three drop out after their boxes");
+        // Each masked input counts as the update of its round, with no summary of curvature (0.12.0).
+        bool inputs_kept = true;
+        size_t input_bytes = 0;
+        for (const auto& s : students)
+        {
+            inputs_kept = inputs_kept && s->upload_count() > 0 && s->upload_round() >= 0 && s->upload_bytes() > 0 &&
+                s->upload_curvature_bytes() == 0;
+            input_bytes += static_cast<size_t>(std::max<long long>(0, s->upload_bytes()));
+        }
+        check(inputs_kept, "every student of the secure session" + kind + " keeps the bytes of its last masked input, "
+            "with no summary of curvature");
         // The inputs that the three dropped members mask once they come back reach a master that decided their round.
         bool late_only = master.refusals().size() <= 3;
         for (const std::string& why : master.refusals())
@@ -2040,7 +2368,7 @@ namespace
             check(same && late_only && refused == 0 && accepted >= 3, "every student of the secure session" + kind +
                 " ends on the state of its master, which takes steps, and nothing is refused but the late inputs of "
                 "the dropped");
-        if (noise == 0 && !teachers)
+        if (noise == 0 && !teachers && fragments <= 1)
         {
             /*
                 The contributions of a secure round (D31): each member of the roster is asked, and counts as
@@ -2073,6 +2401,7 @@ namespace
             check(drawn, "each member of a secure session whose students write examples on their documents "
                 "receives its teachers sealed for it and draws its own");
         }
+        return input_bytes;
     }
 
     /*
@@ -2153,6 +2482,405 @@ namespace
         catch (const std::exception&) {}
         check(refused && described, "a master describes no secure session whose rules ask every student a noise "
             "beyond its limit");
+    }
+
+    // The settings of the small secure sessions below: rounds of four students at least, nothing that stops early.
+    session_settings small_secure_settings(long long rounds)
+    {
+        session_settings settings;
+        settings.secure_aggregation = true;
+        settings.secure_stage_seconds = 600;
+        settings.uplink.keep_fraction = 0.25;
+        settings.downlink.bits = 8;
+        settings.downlink.keep_fraction = 1;
+        settings.inner_steps = 4;
+        settings.rounds = rounds;
+        settings.min_students = 4;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        settings.stop.empty_days = 0;
+        settings.stop.quorum_days = 0;
+        settings.check();
+        return settings;
+    }
+
+    /*
+        What a member of a secure session spends of its privacy (0.12.0): the noise it adds itself, its multiplier
+        spread over the threshold of the round, since a master that holds the other members of the threshold
+        reads the update of one with that noise alone. The same five students, with a multiplier of one and votes
+        randomized within a large bound, take one round with and without secure aggregation: each spends more in
+        the secure round, where before 0.12.0 both rounds counted a release at the multiplier of the policy.
+    */
+    std::vector<double> spent_in_one_round(bool secure, size_t count, bool& whole)
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings = small_secure_settings(1);
+        settings.secure_aggregation = secure;
+        settings.check();
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (size_t k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(131 + k)));
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 130);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        student_privacy privacy;
+        privacy.noise_multiplier = 1;
+        privacy.max_epsilon = 1e6;
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < count; ++k)
+        {
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models[k], settings, privacy, static_cast<unsigned long>(140 + k)));
+            master.admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        long long now = 1000;
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& st : students)
+                moved = st->step(now) || moved;
+            if (!moved)
+                now += 60;
+        }
+        whole = whole && master.finished() && master.history().size() == 1 &&
+            master.history().back().updates == count;
+        std::vector<double> spent;
+        for (auto& st : students)
+            spent.push_back(st->epsilon_spent());
+        return spent;
+    }
+
+    void secure_budget_charges_own_noise()
+    {
+        const size_t count = 5;
+        bool whole = true;
+        const std::vector<double> secure = spent_in_one_round(true, count, whole);
+        const std::vector<double> plain = spent_in_one_round(false, count, whole);
+        bool more = secure.size() == count && plain.size() == count;
+        for (size_t k = 0; more && k < count; ++k)
+        {
+            if (std::getenv("TEST_ROUND_VERBOSE"))
+                std::printf("     spent secure %.4f plain %.4f\n", secure[k], plain[k]);
+            more = std::isfinite(secure[k]) && std::isfinite(plain[k]) && secure[k] > plain[k] * 1.05;
+        }
+        check(whole && more, "each member of a secure round spends its privacy at the noise it adds itself, its "
+            "multiplier spread over the threshold of the round, more than in the same round without secure "
+            "aggregation");
+    }
+
+    /*
+        A member whose agreement key is no point of P-256 (0.12.0), admitted from a request read before the
+        check of the subscriptions: it leaves at the boundary where it would join, the master refusing it once,
+        and the secure session goes on with the others to its last round.
+    */
+    void secure_member_with_invalid_key()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        const session_settings settings = small_secure_settings(2);
+        const size_t count = 5;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (size_t k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(151 + k)));
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 150);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < count; ++k)
+        {
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models[k], settings, student_privacy(), static_cast<unsigned long>(160 + k)));
+            std::string agree = students.back()->agree_public();
+            // The last member gives the master a point off the curve: the last byte of its coordinate y changed.
+            if (k + 1 == count)
+                agree.back() = static_cast<char>(agree.back() ^ 1);
+            master.admit(students.back()->sign_public(), agree);
+        }
+        long long now = 1000;
+        bool thrown = false;
+        try
+        {
+            for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+            {
+                bool moved = master.step(now);
+                for (auto& st : students)
+                    moved = st->step(now) || moved;
+                if (!moved)
+                    now += 60;
+            }
+        }
+        catch (const std::exception&)
+        {
+            thrown = true;
+        }
+        size_t refused = 0;
+        for (const std::string& why : master.refusals())
+            refused += why.find("no key of P-256") != std::string::npos;
+        bool same = true;
+        for (size_t k = 0; k + 1 < count; ++k)
+            same = same && students[k]->state() == master.state();
+        check(!thrown && master.finished() && master.history().size() == 2 && refused == 1 && same &&
+            students.back()->state() != master.state(), "a member whose agreement key is no point of P-256 leaves "
+            "where it would join, and the secure session goes on with the others");
+    }
+
+    // A trainable whose first step fails as a worker that the protection of the computer stopped.
+    class flaky_trainable : public trainable
+    {
+    public:
+        explicit flaky_trainable(trainable& inner) : inner_(inner) {}
+        dlib::parameter_layout layout() override { return inner_.layout(); }
+        void get_parameters(std::vector<float>& out) override { inner_.get_parameters(out); }
+        void set_parameters(const std::vector<float>& in) override { inner_.set_parameters(in); }
+        double train_step(std::vector<float>* squares) override
+        {
+            if (!failed)
+            {
+                failed = true;
+                throw unavailable("the worker stopped");
+            }
+            return inner_.train_step(squares);
+        }
+        double evaluation_loss() override { return inner_.evaluation_loss(); }
+        double tokens_per_step() override { return inner_.tokens_per_step(); }
+
+        bool failed = false;
+
+    private:
+        trainable& inner_;
+    };
+
+    /*
+        A member of a secure round whose worker stops during its training (0.12.0): the round is read again at its
+        next step and trained again under the same seed, which the member has not released yet, and the round sums
+        the updates of all its members.
+    */
+    void secure_member_trains_again()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        const session_settings settings = small_secure_settings(1);
+        const size_t count = 4;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (size_t k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(191 + k)));
+        flaky_trainable flaky(*models[0]);
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 190);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < count; ++k)
+        {
+            trainable& model = k == 0 ? static_cast<trainable&>(flaky) : *models[k];
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                model, settings, student_privacy(), static_cast<unsigned long>(200 + k)));
+            master.admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        long long now = 1000;
+        size_t stopped = 0;
+        for (int iteration = 0; iteration < 100000 && !master.finished(); ++iteration)
+        {
+            bool moved = master.step(now);
+            for (auto& st : students)
+            {
+                try
+                {
+                    moved = st->step(now) || moved;
+                }
+                catch (const unavailable&)
+                {
+                    ++stopped;
+                }
+            }
+            if (!moved)
+                now += 60;
+        }
+        size_t refused = 0;
+        for (const std::string& why : students[0]->refusals())
+            refused += why.find("released already") != std::string::npos;
+        check(flaky.failed && stopped == 1 && refused == 0 && master.finished() && master.history().size() == 1 &&
+            master.history().back().updates == count && students[0]->state() == master.state(),
+            "a member of a secure round whose worker stopped trains the round again under the same seed, and the "
+            "round sums the updates of all its members");
+    }
+
+    // A trainable whose parameters, read once after its first steps, hold a value that is not finite.
+    class poisoned_trainable : public trainable
+    {
+    public:
+        explicit poisoned_trainable(trainable& inner) : inner_(inner) {}
+        dlib::parameter_layout layout() override { return inner_.layout(); }
+        void get_parameters(std::vector<float>& out) override
+        {
+            inner_.get_parameters(out);
+            if (steps > 0 && !poisoned && !out.empty())
+            {
+                out[0] = std::numeric_limits<float>::quiet_NaN();
+                poisoned = true;
+            }
+        }
+        void set_parameters(const std::vector<float>& in) override { inner_.set_parameters(in); }
+        double train_step(std::vector<float>* squares) override
+        {
+            ++steps;
+            return inner_.train_step(squares);
+        }
+        double evaluation_loss() override { return inner_.evaluation_loss(); }
+        double tokens_per_step() override { return inner_.tokens_per_step(); }
+
+        long long steps = 0;
+        bool poisoned = false;
+
+    private:
+        trainable& inner_;
+    };
+
+    /*
+        A member of a secure round whose update holds a value that is not finite (0.12.0): it releases nothing in
+        that round, the others sum their updates, and it takes part in the next round again.
+    */
+    void secure_member_with_non_finite_update()
+    {
+        memory_relay relay;
+        const std::string session = new_identifier();
+        const session_settings settings = small_secure_settings(2);
+        const size_t count = 4;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (size_t k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(211 + k)));
+        poisoned_trainable poisoned(*models[0]);
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 210);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < count; ++k)
+        {
+            trainable& model = k == 0 ? static_cast<trainable&>(poisoned) : *models[k];
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                model, settings, student_privacy(), static_cast<unsigned long>(220 + k)));
+            master.admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        long long now = 1000;
+        bool thrown = false;
+        try
+        {
+            for (int iteration = 0; iteration < 200000 && !master.finished(); ++iteration)
+            {
+                bool moved = master.step(now);
+                for (auto& st : students)
+                    moved = st->step(now) || moved;
+                if (!moved)
+                    now += 60;
+            }
+        }
+        catch (const std::exception&)
+        {
+            thrown = true;
+        }
+        size_t refused = 0;
+        for (const std::string& why : students[0]->refusals())
+            refused += why.find("not finite") != std::string::npos;
+        const std::vector<round_record>& h = master.history();
+        check(!thrown && poisoned.poisoned && refused == 1 && master.finished() && h.size() == 2 &&
+            h[0].updates == count - 1 && h[1].updates == count && students[0]->state() == master.state(),
+            "a member of a secure round whose update holds a value that is not finite releases nothing in that round, "
+            "and takes part in the next one");
+    }
+
+    // A relay that hands every chunk back with one byte more than it stored.
+    class padding_relay : public memory_relay
+    {
+    public:
+        bool get_chunk(const std::string& session, const std::string& object_id, size_t index,
+            std::string& bytes) override
+        {
+            if (!memory_relay::get_chunk(session, object_id, index, bytes))
+                return false;
+            if (pad)
+                bytes.push_back('x');
+            return true;
+        }
+
+        bool pad = true;
+    };
+
+    /*
+        Chunks that differ from the manifest of their object (0.12.0): a reader checks each one as it arrives and
+        stops at the first, so that no object is opened from chunks larger than its manifest declares. The students
+        refuse the state while the relay pads its chunks, and take it once the relay hands them back as stored.
+    */
+    void chunks_beyond_their_manifest()
+    {
+        padding_relay relay;
+        const std::string session = new_identifier();
+        session_settings settings;
+        settings.inner_steps = 4;
+        settings.rounds = 1;
+        settings.min_students = 2;
+        settings.stop.plateau_rounds = 0;
+        settings.stop.rejected_rounds = 0;
+        settings.stop.divergence_rounds = 0;
+        settings.stop.empty_days = 0;
+        settings.stop.quorum_days = 0;
+        settings.check();
+        const size_t count = 3;
+        std::vector<std::unique_ptr<cygnus_student>> models;
+        for (size_t k = 0; k < count; ++k)
+            models.emplace_back(new cygnus_student(texts[k % 3], static_cast<unsigned long>(171 + k)));
+        std::vector<float> initial;
+        cygnus_student seed_model(texts[0], 170);
+        seed_model.get_parameters(initial);
+        master_engine master(relay, session, seed_model.layout(), initial, settings);
+        std::vector<std::unique_ptr<student_engine>> students;
+        for (size_t k = 0; k < count; ++k)
+        {
+            students.emplace_back(new student_engine(relay, session, master.sign_public(), master.agree_public(),
+                *models[k], settings, student_privacy(), static_cast<unsigned long>(180 + k)));
+            master.admit(students.back()->sign_public(), students.back()->agree_public());
+        }
+        long long now = 1000;
+        bool thrown = false;
+        auto run = [&](int iterations) {
+            try
+            {
+                for (int iteration = 0; iteration < iterations && !master.finished(); ++iteration)
+                {
+                    bool moved = master.step(now);
+                    for (auto& st : students)
+                        moved = st->step(now) || moved;
+                    if (!moved)
+                        now += 60;
+                }
+            }
+            catch (const std::exception&)
+            {
+                thrown = true;
+            }
+        };
+        run(400);
+        size_t told = 0;
+        bool none = true;
+        for (auto& st : students)
+        {
+            for (const std::string& why : st->refusals())
+                told += why.find("differs from its manifest") != std::string::npos;
+            none = none && st->state() != master.state();
+        }
+        check(!thrown && told >= count && none && !master.finished(), "students refuse the chunks that differ from "
+            "the manifest of their object, each checked as it arrives");
+        relay.pad = false;
+        run(100000);
+        bool same = true;
+        for (auto& st : students)
+            same = same && st->state() == master.state();
+        check(!thrown && master.finished() && same, "and take the state once the relay hands the chunks back as "
+            "they were stored");
     }
 
     /*
@@ -2647,6 +3375,66 @@ namespace
         check(again->reports_sent() == 0 && storage_of(first.key_id()) == "low",
             "a student restored with the storage it told sends no report of it");
 
+        /*
+            The configuration of the students (0.14.0): each member receives a revision sealed for it, a revision at
+            or below the one held changes nothing, and the state a computer tells reaches the pool of its master, a new
+            revision at once and any other change ten minutes after the last such report at the soonest.
+        */
+        {
+            const auto managed_of = [&](const std::string& key) {
+                for (const master_engine::member_state& m : master.pool())
+                    if (m.key_id == key)
+                        return m.managed;
+                return json();
+            };
+            json given = json::object();
+            given["revision"] = 40;
+            given["configuration"] = json::parse_or_null(R"({"policy":{"max_file_mb":30},"collection":true})");
+            master.set_managed(given);
+            run_for(120);
+            const bool received = first.managed_body()["revision"].as_int() == 40 &&
+                second.managed_body()["revision"].as_int() == 40;
+            json older = given;
+            older["revision"] = 39;
+            older["configuration"] = json::parse_or_null(R"({"collection":false})");
+            master.set_managed(older);
+            run_for(120);
+            const long long first_reports = first.reports_sent();
+            json state = json::parse_or_null(R"({"follow":true,"revision":40,"deviations":[],"unread":[],)"
+                R"("import_unread":false})");
+            first.set_managed_state(state);
+            run_for(120);
+            const bool told = managed_of(first.key_id()) == state && first.reports_sent() == first_reports + 1;
+            json drift = state;
+            drift["deviations"] = json::parse_or_null(R"(["policy.max_file_mb"])");
+            first.set_managed_state(drift);
+            run_for(120);
+            const bool waits = managed_of(first.key_id()) == state;
+            run_for(600);
+            check(received && master.managed()["revision"].as_int() == 40 &&
+                  first.managed_body()["configuration"] == given["configuration"] && told && waits &&
+                  managed_of(first.key_id()) == drift && managed_of(second.key_id()).is_null(),
+                "the configuration of the students reaches each member, an older revision changing nothing, and the "
+                "state of a computer reaches its master, a revision at once and a drift ten minutes later");
+            // A configuration near its bound in bytes fits the message of each member.
+            json folders = json::array();
+            for (int k = 0; k < 48; ++k)
+            {
+                const std::string name(200, static_cast<char>('a' + k % 26));
+                folders.push_back("%DOCUMENTS%/" + name + "/" + name + "/" + name + "/" + name);
+            }
+            json nearly_full = json::object();
+            nearly_full["revision"] = 41;
+            nearly_full["configuration"] = json::object();
+            nearly_full["configuration"]["folders"] = json::object();
+            nearly_full["configuration"]["folders"]["included_folders"] = folders;
+            master.set_managed(nearly_full);
+            run_for(120);
+            check(nearly_full["configuration"].dump().size() > managed_configuration::max_bytes - 2000 &&
+                  first.managed_body()["revision"].as_int() == 41 && second.managed_body()["revision"].as_int() == 41,
+                "a configuration near its bound in bytes reaches each member");
+        }
+
         // A request its master leaves unanswered, then one the relay forgets.
         forgetting_relay quiet;
         const std::string other = new_identifier();
@@ -2691,10 +3479,20 @@ int main()
             if (r.updates != 3)
                 check(false, "round " + std::to_string(r.round) + " missed an update");
 
-        secure_aggregation_session(0);
+        const size_t whole_inputs = secure_aggregation_session(0);
         secure_aggregation_session(1);
         secure_aggregation_session(0, true);
+        // By fragments, a masked input holds the coordinates of the fragment of its round alone.
+        const size_t fragment_inputs = secure_aggregation_session(0, false, 3);
+        check(fragment_inputs > 0 && fragment_inputs < whole_inputs, "the masked inputs of a secure session by "
+            "three fragments hold the coordinates of a fragment alone (" + std::to_string(fragment_inputs) +
+            " bytes against " + std::to_string(whole_inputs) + ")");
         secure_noise_limit();
+        secure_budget_charges_own_noise();
+        secure_member_with_invalid_key();
+        secure_member_trains_again();
+        secure_member_with_non_finite_update();
+        chunks_beyond_their_manifest();
         teachers_of_a_distillation();
         contribution_scores();
         quota_holds_rounds();
@@ -2763,6 +3561,7 @@ int main()
         budget_of_a_schema();
         protection_levels_hold_a_session();
         federated_against_alone();
+        fragments_session();
         session_tokenizer();
         flaky_network();
         flows_of_a_session();

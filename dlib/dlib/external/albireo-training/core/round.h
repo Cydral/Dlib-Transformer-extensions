@@ -537,6 +537,14 @@ namespace training
         */
         virtual void begin_computation() {}
         /*
+            Whether the trainable reads the token corpus of its worker as it builds its batches (0.15.0), so that
+            a text given after its construction grows it (corpus_grew()) instead of building it anew; false by
+            default.
+        */
+        virtual bool reads_corpus() const { return false; }
+        // The corpus it reads grew: it takes the windows of the tokens added, for the training alone.
+        virtual void corpus_grew() {}
+        /*
             The blocks of the layout that the next steps train, one entry per block, every other block left
             as it is by the optimizer, its decay included; an empty selection trains them all. A trainable
             that trains its parameters together refuses a selection that leaves a block out.
@@ -706,9 +714,29 @@ namespace training
         */
         double min_contribution = 0;
         long long contribution_rounds = 5;
+        /*
+            The synchronization by fragments (0.16.0, Streaming DiLoCo, dlib::parameter_fragments): fragments above
+            1 splits the blocks of the layout into that many fragments of layers spread over the depth of the
+            network, and each round synchronizes one of them, round r the fragment r modulo their number. A member
+            trains a state of its own from round to round, sends the outer gradient of the fragment of the round
+            (dlib::outer_delta()), and merges the fragment the decision synchronized into its own state, keeping the
+            share fragment_mixing of its own values (dlib::mix_parameters(), 0 by default: the member takes the
+            values of the session, nothing training during the exchange). The master consolidates the fragment with
+            its own momentum and publishes its direction alone, so that what a round sends and receives shrinks with
+            the number of fragments; the steps the members evaluate are taken on the state of the session, which
+            the master keeps and every member checks. From 1 to 64 fragments, never more than the blocks of the
+            layout (dlib::parameter_fragments clamps the count), and not with the exact aggregation of adapters.
+        */
+        long long fragments = 1;
+        double fragment_mixing = 0;
         long long group_count() const;
         // The blocks of group trains, one entry per block: all of them when block_groups is empty.
         std::vector<bool> trained_blocks(long long group, size_t blocks) const;
+        // The fragments of layout (0.16.0), and the fragment and the blocks round synchronizes: all the blocks, and
+        // fragment 0, without fragments.
+        dlib::parameter_fragments fragments_of(const dlib::parameter_layout& layout) const;
+        long long round_fragment(const dlib::parameter_layout& layout, long long round) const;
+        std::vector<bool> fragment_blocks(const dlib::parameter_layout& layout, long long round) const;
 
         // Throws std::invalid_argument when a value would put a message out of its schema.
         void check() const;
@@ -969,6 +997,8 @@ namespace training
             computer out of every session of its pool until its administrator readmits it.
         */
         const std::map<std::string, long long>& contribution_bars() const { return contribution_bars_; }
+        // The shapes of the parameters of the session, as its checkpoint holds them.
+        const dlib::parameter_layout& layout() const { return layout_; }
 
         /*!
             ensures
@@ -1014,6 +1044,21 @@ namespace training
         !*/
         void assign_teacher(const std::string& key_id, long long rank);
 
+        /*!
+            requires
+                - managed is {"revision": r, "configuration": c}, c as managed_configuration::to_json() writes it.
+            ensures
+                - Gives the members the configuration of the students of the master of this session (0.14.0), sealed
+                  for each in a "managed" message: at once to each member when r is above the revision this engine
+                  holds, and to each computer at its admission and whenever it receives the state again. A revision
+                  at or below the one held changes nothing, so that the same configuration given again at each start
+                  sends nothing.
+                - Throws schema_error when managed is out of its schema.
+        !*/
+        void set_managed(const json& managed);
+        // The configuration the members receive, null before set_managed().
+        const json& managed() const { return managed_; }
+
         // What a master knows of one of its members, for the window that lists its pool.
         struct member_state
         {
@@ -1035,6 +1080,12 @@ namespace training
             // How the storage of its computer stands as its last report tells it, ok, low or full (0.10.0); empty
             // before a report reached this master since its start.
             std::string storage;
+            /*
+                Where the configuration of the students stands on its computer as its last report tells it (0.14.0):
+                the "managed" member of that report (whether it follows the configuration, the revision it applied,
+                what it holds otherwise and the folders that read nothing there), null before one.
+            */
+            json managed;
             /*
                 Its contribution (D31): the rounds that asked it for an update (the cohort a round waited for, or
                 the roster of a secure round, which a round rejected for the fault of a member counts too), its
@@ -1121,6 +1172,10 @@ namespace training
         }
 
         bool finished() const { return phase_ == phase::done; }
+        // Whether the round under way waits for the evaluations of its step lengths (0.16.0).
+        bool evaluating() const { return phase_ == phase::evaluations; }
+        // The outer momentum of the consolidation, which the checkpoints keep, each fragment its own (0.16.0).
+        const std::vector<float>& momentum() const { return consolidator_.momentum(); }
         // Why the session ended: a reason of close, or the reason given to dissolve().
         const std::string& end_reason() const { return end_reason_; }
         // The sendings decided and not yet taken by the relay: the service keeps stepping, after the
@@ -1170,6 +1225,8 @@ namespace training
             // How the storage of its computer stands as its last report tells it (0.10.0), empty before one; kept
             // in memory alone, unknown again after a restart of the master until its next report.
             std::string storage;
+            json managed_report;               // the "managed" member of its last report (0.14.0), null before one
+            long long managed_sent_at = 0;     // when it was last sent the configuration, -1 once restored
             // Its contribution (D31), as member_state tells it.
             long long drawn = 0, taken = 0, refused = 0, aligned = 0;
             double reliability = 1, validity = 1, alignment = 0;
@@ -1214,12 +1271,18 @@ namespace training
         std::string stop_reason(long long now) const;
         void publish(const std::string& type, const json& body);
         void send_to(const std::string& id, const std::string& agree_der, const std::string& type, const json& body);
+        // An exclusion to a key, which goes whether or not its agreement key seals it (0.12.0).
+        void send_exclusion(const std::string& id, const std::string& agree_der, const json& body);
         void post_object(const std::string& kind, const std::string& data, json& manifest, std::string* id = nullptr);
         void assign_share(member& m);
         void send_data(const std::string& id, member& m);
         // The teachers of a member, in a new revision, in a distillation whose students write their dialogues.
         void send_teacher(const std::string& id, const member& m);
-        void read_report(member& m, const json& body);
+        // The configuration of the students to a member, when the session holds one (0.14.0).
+        void send_managed(const std::string& id, member& m);
+        // The configuration given to set_managed() in the form it keeps, checked; throws schema_error otherwise.
+        static json checked_managed(const json& managed);
+        void read_report(const std::string& id, member& m, const json& body);
         // The contributions of the members (D31): an update refused, the alignment of the updates of the round
         // with its direction, and the exclusion of the members whose score stays under min_contribution.
         void note_refusal(const std::string& id);
@@ -1257,6 +1320,19 @@ namespace training
         void reject_round(const std::string& why);
         // The group of blocks the round under way trains: the accepted rounds modulo the number of groups.
         long long round_group() const;
+        /*
+            The part of the parameters the round under way takes (0.16.0): its group of blocks in an exact
+            aggregation of adapters, its fragment in a session by fragments, 0 otherwise; the number of such parts,
+            each with a clipping norm of its own when the norm follows the updates; and the blocks of that part, all
+            of them in a session without parts.
+        */
+        long long round_part() const;
+        long long part_count() const;
+        std::vector<bool> round_blocks() const;
+        // The blocks the consolidation of the round reads with their momentum: those of its fragment in a session
+        // by fragments, every block otherwise (an exact aggregation takes no momentum and its updates hold the
+        // factor of the round alone).
+        std::vector<bool> fragment_selection() const;
         bool take_evaluations(long long now);
         void refuse(const std::string& why);
         void discard(const std::string& student, const envelope& e);
@@ -1362,7 +1438,8 @@ namespace training
         // The identity of the master, which signs the descriptions of its sessions.
         std::string identity_pem_, identity_der_;
         std::vector<double> under_;
-        std::vector<double> group_clip_norms_;  // the clipping norm of each group of an exact aggregation
+        // The clipping norm of each group of an exact aggregation, or of each fragment (0.16.0).
+        std::vector<double> group_clip_norms_;
         /*
             The round of secure aggregation under way, which no checkpoint keeps: whether it opened since this
             master started, its attempt, its members by rank, the coordinates they send, the bound of their
@@ -1421,6 +1498,8 @@ namespace training
         std::string teacher_rule_;
         std::vector<teacher_entry> teachers_;
         long long teacher_revision_ = 1;
+        // The configuration of the students of the master (0.14.0), null before set_managed().
+        json managed_;
     };
 
     class student_engine
@@ -1494,6 +1573,23 @@ namespace training
         */
         void set_teacher_state(const std::string& state, const std::string& reason, long long dialogues);
 
+        /*
+            The configuration of the students that the master of this member gives (0.14.0): the body of the last
+            "managed" message, null before one comes; a revision the member holds already, sent again with the state,
+            or an older one the relay gave late, changes nothing.
+        */
+        const json& managed_body() const { return managed_body_; }
+        /*
+            requires
+                - state is the "managed" member of a report as the wire checks it (check_body()).
+            ensures
+                - Where that configuration stands on this computer, which a report tells the master: a new revision
+                  applied or a change of whether the computer follows it leaves at the next step once the member is
+                  accepted, any other change at most once each ten minutes, and the daily report carries it too.
+                - Throws schema_error when state is out of its schema.
+        */
+        void set_managed_state(const json& state);
+
         long long round() const { return round_; }
         bool accepted() const { return !keys_.empty(); }
         // The first step of this member, 0 before it.
@@ -1508,6 +1604,8 @@ namespace training
         // The session of the pool its master moved this student to (end reason "moved"), empty otherwise.
         const std::string& moved_to() const { return moved_to_; }
         const std::vector<float>& state() const { return state_; }
+        // The state this member trains from round to round in a session by fragments (0.16.0), empty otherwise.
+        const std::vector<float>& own_state() const { return own_; }
         std::string digest() const;
         const std::vector<std::string>& refusals() const { return refusals_; }
         // The privacy spent so far, infinite once a release without noise left the computer.
@@ -1529,6 +1627,17 @@ namespace training
         // none): on the documents of the computer it never leaves the computer.
         double local_loss() const { return local_loss_; }
         long long local_round() const { return local_round_; }
+        /*
+            The bytes of the last update this student sealed for its master, serialized before the sealing of its
+            chunks, or of its masked input in a secure aggregation, with those of its summary of curvature (none on
+            the documents of the computer, nor in a secure aggregation), its round, -1 before the first, and the
+            count of the updates sealed, an update sealed again for its round included (0.12.0); kept in memory
+            alone, for the journal of the host.
+        */
+        unsigned long long upload_count() const { return upload_count_; }
+        long long upload_round() const { return upload_round_; }
+        long long upload_bytes() const { return upload_bytes_; }
+        long long upload_curvature_bytes() const { return upload_curvature_bytes_; }
         // Makes the privacy of the student at least as strict as floor: the larger noise, the smaller
         // budget and the smaller delta, as the local policy of the computer asks after a restore.
         void restrict_privacy(const privacy_rules& floor);
@@ -1593,10 +1702,14 @@ namespace training
         void ask_resync(const std::string& why);
         void on_data(const envelope& e);
         void on_teacher(const envelope& e);
+        void on_managed(const envelope& e);
         void on_round(const envelope& e);
         // The release of the update of a round of secure aggregation, and the two messages of its master that
         // follow: the boxes of the neighbours, and the survivors and the dropped.
         void release_secure(const envelope& e, std::vector<float>& delta, const std::vector<bool>& trained);
+        // The noise multiplier of what this member releases itself in the round: the one of its policy, spread over
+        // the threshold of the secure aggregation (0.12.0).
+        double released_multiplier() const;
         void on_secure_inbox(const envelope& e);
         void on_secure_unmask(const envelope& e);
         // Takes the roster of a round of secure aggregation before the training: false when this member is not
@@ -1635,6 +1748,8 @@ namespace training
         long long trained_tokens_ = 0;
         long long round_ = 0;
         std::vector<float> state_;
+        // The state a member of a session by fragments trains from round to round (0.16.0), empty otherwise.
+        std::vector<float> own_;
         bool have_state_ = false;
         dlib::parameter_layout layout_;
         dlib::delta_encoder uplink_;
@@ -1644,6 +1759,10 @@ namespace training
         secure_aggregation::member_round secure_member_;
         std::string secure_attempt_;              // the seed of the attempt of that round, in hexadecimal
         std::vector<uint32_t> secure_input_;
+        // The attempts of the round under way whose input this member released, by their seed (0.12.0), kept with
+        // the checkpoint: a seed released already is refused, so that no pair seed and no key of a box serves twice.
+        long long secure_answered_round_ = -1;
+        std::set<std::string> secure_answered_;
         std::vector<float> direction_;
         long long direction_round_ = -1;
         long long trained_round_ = -1, evaluated_round_ = -1;
@@ -1673,12 +1792,15 @@ namespace training
         unsigned long long saved_revision_ = 0;
         bool saved_ = false;
         std::string tag_;
-        unsigned long long state_rev_ = 1, uplink_rev_ = 1, direction_rev_ = 1;
+        unsigned long long state_rev_ = 1, uplink_rev_ = 1, direction_rev_ = 1, own_rev_ = 1;
         double local_loss_ = std::numeric_limits<double>::quiet_NaN();
         long long local_round_ = -1;
+        long long upload_round_ = -1, upload_bytes_ = 0, upload_curvature_bytes_ = 0;
+        unsigned long long upload_count_ = 0;
         bool subscribed_ = false;
         documents_ptr data_;                      // the share of the data of the master
         std::string data_digest_;                 // SHA-256 of its packed documents, in hexadecimal
+        std::string refused_data_digest_;         // that of a share whose documents were refused (0.19.0)
         unsigned long long data_revision_ = 0, data_rev_ = 1;
         long long data_limit_ = 0;
         bool expects_data_ = false;
@@ -1691,6 +1813,10 @@ namespace training
         json teacher_state_;                      // the "teacher" member of the next report, null for none
         json teacher_told_;                       // the one the last report carried
         long long teacher_told_at_ = 0;           // when a report last carried a change of it
+        json managed_body_;                       // the body of the last "managed" message (0.14.0), null for none
+        json managed_state_;                      // the "managed" member of the next report, null for none
+        json managed_told_;                       // the one the last report carried
+        long long managed_told_at_ = 0;           // when a report last carried a change of it
         // The state of the storage the last report carried, and when a report of its own last carried a change of
         // it (0.10.0); in memory alone, a restored member taking the state it restored for told, "ok" while it
         // waits for its acceptance.
@@ -1706,10 +1832,15 @@ namespace training
     // How bad a state of the storage is (0.10.0): 0 for "ok" and any other, 1 for "low", 2 for "full".
     int storage_rank(const std::string& state);
 
-    // The documents of a share of the data of a master, each behind its length on eight bytes; unpack_documents()
-    // throws schema_error on bytes out of that form or holding more than max_documents.
+    /*
+        The documents of a share of the data of a master, each behind its length on eight bytes; unpack_documents()
+        throws schema_error on bytes out of that form, holding more than max_documents or a document that is no text
+        (utf8_text(), 0.19.0), which as_text takes in its text form instead (text_form()), as a checkpoint of a former
+        version holds it, setting *rewritten when given.
+    */
     std::string pack_documents(const std::vector<std::string>& documents);
-    std::vector<std::string> unpack_documents(const std::string& bytes, size_t max_documents = 10000000);
+    std::vector<std::string> unpack_documents(const std::string& bytes, size_t max_documents = 10000000,
+        bool as_text = false, bool* rewritten = nullptr);
 
     // The data a session of a master carries at most, its shares together: each share then fits in one object
     // of the relay, which bounds an object at 2 GiB and counts them against the installation of the master.

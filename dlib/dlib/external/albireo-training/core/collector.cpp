@@ -31,7 +31,7 @@ namespace training
         const std::set<std::string>& read_reasons()
         {
             static const std::set<std::string> r = {"", "format", "protected", "unreadable", "empty", "link",
-                                                    "on_demand", "not_regular", "too_large"};
+                                                    "on_demand", "not_regular", "too_large", "changing"};
             return r;
         }
 
@@ -47,6 +47,7 @@ namespace training
             m["encrypted"] = f.encrypted;
             m["on_demand"] = f.on_demand;
             m["link"] = f.link;
+            m["root"] = static_cast<unsigned long long>(f.root);
             m["reason"] = reason;
             return m;
         }
@@ -75,7 +76,8 @@ namespace training
         }
     }
 
-    bool read_document_bytes(const std::string& path, uint64_t max_bytes, std::string& bytes, std::string& reason)
+    bool read_document_bytes(const std::string& path, uint64_t max_bytes, std::string& bytes, std::string& reason,
+        const file_facts* walked)
     {
         bytes.clear();
         reason.clear();
@@ -115,6 +117,29 @@ namespace training
         */
         if (reason.empty() && !opened_as_named(h, path))
             reason = "link";
+        /*
+            The size and the times of the file before and after its reading (0.14.0): a file another program writes
+            meanwhile gives a text cut or mixed, set aside as "changing" and read again at the next inventory. So is a
+            file that another program holds open for writing, which a handle that shares no writing cannot open beside
+            it (opened and closed at once, so that no program is kept from writing). The facts of the walk, which
+            Windows takes from an entry of the folder that may lag behind the file, are not compared here.
+        */
+        (void)walked;
+        FILE_BASIC_INFO before = {};
+        if (reason.empty() && !GetFileInformationByHandleEx(h, FileBasicInfo, &before, sizeof(before)))
+            reason = "unreadable";
+        if (reason.empty())
+        {
+            HANDLE alone = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (alone == INVALID_HANDLE_VALUE)
+            {
+                if (GetLastError() == ERROR_SHARING_VIOLATION)
+                    reason = "changing";
+            }
+            else
+                CloseHandle(alone);
+        }
         if (reason.empty())
         {
             bytes.resize(static_cast<size_t>(size.QuadPart));
@@ -127,7 +152,21 @@ namespace training
                     break;
                 done += got;
             }
-            if (done != bytes.size())
+            FILE_BASIC_INFO after = {};
+            LARGE_INTEGER size_after = {};
+            if (!GetFileInformationByHandleEx(h, FileBasicInfo, &after, sizeof(after)) ||
+                    !GetFileSizeEx(h, &size_after))
+            {
+                reason = "unreadable";
+                bytes.clear();
+            }
+            else if (size_after.QuadPart != size.QuadPart || after.LastWriteTime.QuadPart !=
+                    before.LastWriteTime.QuadPart || after.ChangeTime.QuadPart != before.ChangeTime.QuadPart)
+            {
+                reason = "changing";
+                bytes.clear();
+            }
+            else if (done != bytes.size())
             {
                 reason = "unreadable";
                 bytes.clear();
@@ -146,6 +185,10 @@ namespace training
         if (::fstat(fd, &st) != 0) reason = "unreadable";
         else if (!S_ISREG(st.st_mode)) reason = "not_regular";
         else if (static_cast<uint64_t>(st.st_size) > max_bytes) reason = "too_large";
+        // A file whose size or time of writing moved since the walk listed it is "changing" (0.14.0).
+        else if (walked && (static_cast<uint64_t>(st.st_size) != walked->size ||
+                static_cast<int64_t>(st.st_mtime) != walked->modified))
+            reason = "changing";
         if (reason.empty())
         {
             bytes.resize(static_cast<size_t>(st.st_size));
@@ -159,7 +202,21 @@ namespace training
                     break;
                 done += static_cast<size_t>(got);
             }
-            if (done != bytes.size())
+            // The size and the times of the file after its reading (0.14.0): a file written meanwhile is "changing".
+            struct stat after;
+            if (::fstat(fd, &after) != 0)
+            {
+                reason = "unreadable";
+                bytes.clear();
+            }
+            else if (after.st_size != st.st_size || after.st_mtim.tv_sec != st.st_mtim.tv_sec ||
+                    after.st_mtim.tv_nsec != st.st_mtim.tv_nsec || after.st_ctim.tv_sec != st.st_ctim.tv_sec ||
+                    after.st_ctim.tv_nsec != st.st_ctim.tv_nsec)
+            {
+                reason = "changing";
+                bytes.clear();
+            }
+            else if (done != bytes.size())
             {
                 reason = "unreadable";
                 bytes.clear();
@@ -199,6 +256,17 @@ namespace training
                     scope.excluded = texts_of(o.raw("excluded"), "excluded", 4096);
                     const effective_policy policy = effective_policy::from_json(o.raw("policy"));
                     const int64_t now = o.integer("now", 0, 1LL << 40);
+                    // The files the walk lists at most, and where a walk resumes (0.15.0): the rank of a root, and the
+                    // last file it listed there.
+                    if (o.has("max_files"))
+                        scope.max_files = static_cast<size_t>(o.integer("max_files", 0, 1LL << 40));
+                    if (o.has("resume"))
+                    {
+                        strict_object r = o.object("resume", 2);
+                        scope.resume_root = static_cast<size_t>(r.integer("root", 0, 256));
+                        scope.resume_path = r.text("path", 32768);
+                        r.done();
+                    }
                     o.done();
                     const inventory_counts c = walk_inventory(scope, policy, now,
                         [&](const file_facts& f, const std::string& why) {
@@ -211,6 +279,10 @@ namespace training
                     end["admitted"] = static_cast<unsigned long long>(c.admitted);
                     end["refused_folders"] = static_cast<unsigned long long>(c.refused_folders);
                     end["refused_roots"] = static_cast<unsigned long long>(c.refused_roots);
+                    json ranks = json::array();
+                    for (size_t r : c.refused_ranks)
+                        ranks.push_back(static_cast<unsigned long long>(r));
+                    end["refused_ranks"] = ranks;
                     if (!ch.send(end.dump()))
                         return 1;
                 }
@@ -221,10 +293,18 @@ namespace training
                     const std::string path = o.text("path", 32768);
                     const std::string family = o.choice("family", document_families());
                     const uint64_t max_bytes = static_cast<uint64_t>(o.integer("max_bytes", 1, 1LL << 34));
+                    // The size and the time of writing the walk listed (0.14.0), which the file must still hold.
+                    file_facts walked;
+                    const bool listed = o.has("size") || o.has("modified");
+                    if (listed)
+                    {
+                        walked.size = static_cast<uint64_t>(o.integer("size", 0, 1LL << 50));
+                        walked.modified = o.integer("modified", -(1LL << 40), 1LL << 40);
+                    }
                     o.done();
                     std::string bytes, reason;
                     extraction x;
-                    if (read_document_bytes(path, max_bytes, bytes, reason))
+                    if (read_document_bytes(path, max_bytes, bytes, reason, listed ? &walked : nullptr))
                         x = extract_text(bytes, family);
                     else
                         x.reason = reason;
@@ -311,33 +391,6 @@ namespace training
 
         // The bounds of what one inventory may bring, whatever the collector reports.
         const uint64_t max_inventory_path_bytes = 512ull << 20;
-
-        // Whether text is UTF-8: no overlong form, no surrogate, nothing beyond U+10FFFF.
-        bool valid_utf8(const std::string& text)
-        {
-            const unsigned char* p = reinterpret_cast<const unsigned char*>(text.data());
-            const unsigned char* end = p + text.size();
-            while (p < end)
-            {
-                const unsigned char c = *p;
-                size_t n = 0;
-                uint32_t cp = 0, least = 0;
-                if (c < 0x80) { ++p; continue; }
-                else if ((c & 0xE0) == 0xC0) { n = 1; cp = c & 0x1F; least = 0x80; }
-                else if ((c & 0xF0) == 0xE0) { n = 2; cp = c & 0x0F; least = 0x800; }
-                else if ((c & 0xF8) == 0xF0) { n = 3; cp = c & 0x07; least = 0x10000; }
-                else return false;
-                if (static_cast<size_t>(end - p) <= n) return false;
-                for (size_t i = 1; i <= n; ++i)
-                {
-                    if ((p[i] & 0xC0) != 0x80) return false;
-                    cp = (cp << 6) | (p[i] & 0x3F);
-                }
-                if (cp < least || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
-                p += n + 1;
-            }
-            return true;
-        }
     }
 
     inventory_counts collector_client::inventory(const inventory_scope& scope, const effective_policy& policy,
@@ -351,6 +404,15 @@ namespace training
         req["excluded"] = paths_json(scope.excluded);
         req["policy"] = policy.to_json();
         req["now"] = static_cast<long long>(now);
+        // The files the walk lists at most, and a walk that resumes after the last file it listed (0.15.0).
+        req["max_files"] = static_cast<unsigned long long>(scope.max_files);
+        if (scope.resume_root > 0 || !scope.resume_path.empty())
+        {
+            json resume = json::object();
+            resume["root"] = static_cast<unsigned long long>(scope.resume_root);
+            resume["path"] = scope.resume_path;
+            req["resume"] = resume;
+        }
         if (!ch_.send(req.dump()))
         {
             broken_ = true;
@@ -364,7 +426,7 @@ namespace training
         {
             while (ch_.receive(frame))
             {
-                const json m = parse_canonical(frame, 1 << 17, 4, 64);
+                const json m = parse_canonical(frame, 1 << 17, 4, 512);
                 strict_object o(m, "answer", 16);
                 const std::string type = o.choice("type", {"file", "end"});
                 if (type == "end")
@@ -375,6 +437,18 @@ namespace training
                     c.admitted = static_cast<size_t>(o.integer("admitted", 0, 1LL << 40));
                     c.refused_folders = static_cast<size_t>(o.integer("refused_folders", 0, 1LL << 40));
                     c.refused_roots = static_cast<size_t>(o.integer("refused_roots", 0, 1LL << 40));
+                    // The ranks of the roots that read nothing (0.14.0): ranks of the scope asked, each once.
+                    const json& ranks = o.array("refused_ranks", 256);
+                    std::set<size_t> seen;
+                    for (const json& r : ranks.elements())
+                    {
+                        if (!r.is_number() || r.as_double() < 0 ||
+                                r.as_double() != static_cast<double>(r.as_int()) ||
+                                static_cast<size_t>(r.as_int()) >= scope.roots.size() ||
+                                !seen.insert(static_cast<size_t>(r.as_int())).second)
+                            throw schema_error("a rank of a root out of the scope");
+                        c.refused_ranks.push_back(static_cast<size_t>(r.as_int()));
+                    }
                     o.done();
                     return c;
                 }
@@ -387,6 +461,7 @@ namespace training
                 f.encrypted = o.boolean("encrypted");
                 f.on_demand = o.boolean("on_demand");
                 f.link = o.boolean("link");
+                f.root = static_cast<size_t>(o.integer("root", 0, 255));
                 o.token("reason", 32, "_");
                 o.done();
                 // A collector that reports more than the scope allows breaks the protocol.
@@ -395,10 +470,10 @@ namespace training
                     throw schema_error("an inventory larger than its bounds");
                 if (!plain_path(f.path))
                     throw schema_error("a path that is not in its plain form");
-                // The decision is the service's own, on the facts reported, within the scope asked.
-                bool inside = false;
-                for (const auto& root : scope.roots)
-                    inside = inside || path_within(f.path, root);
+                // The decision is the service's own, on the facts reported, within the scope asked: within the root
+                // whose rank it gives (0.15.0), from the root where the walk resumes on.
+                bool inside = f.root < scope.roots.size() && f.root >= scope.resume_root &&
+                    path_within(f.path, scope.roots[f.root]);
                 for (const auto& e : scope.excluded)
                     inside = inside && !path_within(f.path, e);
                 if (!inside)
@@ -431,6 +506,12 @@ namespace training
         req["path"] = f.path;
         req["family"] = family_of(f.path);
         req["max_bytes"] = static_cast<unsigned long long>(max_bytes);
+        // The facts of the walk, which the collector checks again at the reading (0.14.0); facts of no walk name none.
+        if (f.modified > 0)
+        {
+            req["size"] = static_cast<unsigned long long>(f.size);
+            req["modified"] = static_cast<long long>(f.modified);
+        }
         if (family_of(f.path).empty() || !ch_.send(req.dump()))
             throw std::runtime_error("the collector does not answer");
         extraction x;
@@ -456,8 +537,8 @@ namespace training
                     throw schema_error("a text of another size than announced");
                 x.text += frame;
             }
-            // A text holds no NUL and is UTF-8: anything else is set aside, the protocol kept.
-            if (x.text.find('\0') != std::string::npos || !valid_utf8(x.text))
+            // A text holds no NUL and is UTF-8 (utf8_text()): anything else is set aside, the protocol kept.
+            if (!utf8_text(x.text))
             {
                 x.text.clear();
                 x.reason = "unreadable";

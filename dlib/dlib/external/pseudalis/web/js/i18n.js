@@ -159,6 +159,7 @@ window.PSEUDALIS_TEXTS = {
     err_database: 'The database of Pseudalis cannot be written: {e}',
     err_authentication: 'The administration token is missing or wrong: open Pseudalis again from its icon.',
     err_bad_request: 'The request is not valid.',
+    err_binary_content: 'The request holds bytes that are not text (a NUL character or bytes outside UTF-8).',
     err_not_found: 'This original is no longer kept.',
     err_server_error: 'The service could not process the request.',
     err_text_failed: 'The text cannot be processed: {e}',
@@ -397,6 +398,8 @@ window.PSEUDALIS_TEXTS = {
     err_database: 'La base de données de Pseudalis ne peut pas être écrite : {e}',
     err_authentication: "Le jeton d'administration manque ou est incorrect : rouvrez Pseudalis depuis son icône.",
     err_bad_request: "La requête n'est pas valide.",
+    err_binary_content: "La requête contient des octets qui ne sont pas du texte (un caractère NUL ou " +
+      "des octets hors de l'UTF-8).",
     err_not_found: "Cet original n'est plus conservé.",
     err_server_error: "Le service n'a pas pu traiter la requête.",
     err_text_failed: 'Le texte ne peut pas être traité : {e}',
@@ -639,6 +642,8 @@ window.PSEUDALIS_TEXTS = {
     err_authentication: 'Das Verwaltungstoken fehlt oder ist falsch: Öffnen Sie Pseudalis erneut über sein ' +
       'Symbol.',
     err_bad_request: 'Die Anfrage ist ungültig.',
+    err_binary_content: 'Die Anfrage enthält Bytes, die kein Text sind (ein NUL-Zeichen oder Bytes ' +
+      'außerhalb von UTF-8).',
     err_not_found: 'Dieses Original wird nicht mehr aufbewahrt.',
     err_server_error: 'Der Dienst konnte die Anfrage nicht verarbeiten.',
     err_text_failed: 'Der Text kann nicht verarbeitet werden: {e}',
@@ -882,6 +887,8 @@ window.PSEUDALIS_TEXTS = {
     err_database: 'Il database di Pseudalis non può essere scritto: {e}',
     err_authentication: 'Il token di amministrazione manca o è errato: riaprite Pseudalis dalla sua icona.',
     err_bad_request: 'La richiesta non è valida.',
+    err_binary_content: 'La richiesta contiene byte che non sono testo (un carattere NUL o byte al di ' +
+      'fuori di UTF-8).',
     err_not_found: 'Questo originale non è più conservato.',
     err_server_error: 'Il servizio non ha potuto elaborare la richiesta.',
     err_text_failed: 'Il testo non può essere elaborato: {e}',
@@ -1122,6 +1129,8 @@ window.PSEUDALIS_TEXTS = {
     err_authentication: 'El token de administración falta o es incorrecto: vuelva a abrir Pseudalis desde su ' +
       'icono.',
     err_bad_request: 'La solicitud no es válida.',
+    err_binary_content: 'La solicitud contiene bytes que no son texto (un carácter NUL o bytes fuera de ' +
+      'UTF-8).',
     err_not_found: 'Este original ya no se conserva.',
     err_server_error: 'El servicio no pudo procesar la solicitud.',
     err_text_failed: 'El texto no se puede procesar: {e}',

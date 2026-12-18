@@ -56,8 +56,15 @@ namespace
     class toy : public trainable
     {
     public:
-        explicit toy(unsigned long seed) : p_(64, 0.0f), r_(seed) {}
-        dlib::parameter_layout layout() override { dlib::parameter_layout l; l.add_block(8, 8); return l; }
+        // blocks: the 64 values in that many blocks of equal sizes, a divisor of 8.
+        explicit toy(unsigned long seed, long blocks = 1) : p_(64, 0.0f), r_(seed), blocks_(blocks) {}
+        dlib::parameter_layout layout() override
+        {
+            dlib::parameter_layout l;
+            for (long b = 0; b < blocks_; ++b)
+                l.add_block(8 / blocks_, 8);
+            return l;
+        }
         void get_parameters(std::vector<float>& out) override { out = p_; }
         void set_parameters(const std::vector<float>& in) override { p_ = in; }
         double train_step(std::vector<float>* squares) override
@@ -83,6 +90,7 @@ namespace
     private:
         std::vector<float> p_;
         dlib::rand r_;
+        long blocks_ = 1;
     };
 
     // A failure that a later attempt would meet again, as a worker without memory gives it.
@@ -191,22 +199,21 @@ namespace
         return s;
     }
 
-    dlib::parameter_layout layout_of()
+    dlib::parameter_layout layout_of(long blocks = 1)
     {
-        dlib::parameter_layout l;
-        l.add_block(8, 8);
-        return l;
+        return toy(0, blocks).layout();
     }
 
     struct cohort
     {
         std::vector<std::unique_ptr<toy>> models;
         std::vector<std::unique_ptr<student_engine>> students;
+        long blocks = 1;    // the blocks of the models of the members
 
         student_engine* add(relay& r, const std::string& session, master_engine& m, const session_settings& s,
             const student_privacy& p, unsigned long seed)
         {
-            models.emplace_back(new toy(seed));
+            models.emplace_back(new toy(seed, blocks));
             students.emplace_back(new student_engine(r, session, m.sign_public(), m.agree_public(), *models.back(), s,
                 p, seed));
             return students.back().get();
@@ -1317,21 +1324,28 @@ namespace
               all_with_master(c, master), "an update refused for lack of room goes once room comes back");
     }
 
-    void update_expires()
+    void update_expires(long long fragments = 1)
     {
-        // A round starts with room for its cohort, then another session fills the relay until after the
-        // deadline: the updates return to the residual, the round waits on without them, its deadline moved,
-        // and the members stay and train it again once there is room.
+        /*
+            A round starts with room for its cohort, then another session fills the relay until after the
+            deadline: the updates return to the residual, the round waits on without them, its deadline moved,
+            and the members stay and train it again once there is room. By fragments (0.16.0), the fragment of
+            the round goes back to the state of the session in the own state of each member, the residual alone
+            holding the work of the round.
+        */
         memory_relay relay;
         const std::string session = new_identifier();
         session_settings s = base_settings();
         s.rounds = 4;
         s.round_seconds = 1200;
+        s.fragments = fragments;
         relay.set_quota(400000, 60);
-        master_engine master(relay, session, layout_of(), initial_state(), s);
+        const long blocks = fragments > 1 ? 4 : 1;
+        master_engine master(relay, session, layout_of(blocks), initial_state(), s);
         student_privacy p;
         p.local_data = false;
         cohort c;
+        c.blocks = blocks;
         for (int k = 0; k < 2; ++k)
         {
             student_engine* st = c.add(relay, session, master, s, p, 550 + k);
@@ -1365,25 +1379,56 @@ namespace
                     n += why.find("return to the residual") != std::string::npos ? 1 : 0;
             return n;
         };
+        /*
+            By fragments, the fragment of round 1, still under way, holds the state of the session in the own state
+            of a member once the step that withdrew its update ends.
+        */
+        const dlib::parameter_layout layout = layout_of(blocks);
+        const std::vector<bool> first = s.fragment_blocks(layout, 1);
+        bool reset = true;
+        size_t resets = 0;
         for (int i = 0; i < 400 && returned() < 2; ++i)
         {
             for (auto& st : c.students)
             {
                 fill();
+                const size_t before = returned();
                 try { st->step(now); } catch (const unavailable&) {}
+                if (fragments > 1 && returned() > before)
+                {
+                    // The fragment of the round goes back, the other one keeps the training of the round.
+                    ++resets;
+                    bool other_kept = false;
+                    for (size_t b = 0; b < first.size(); ++b)
+                    {
+                        const dlib::parameter_block block = layout.blocks()[b];
+                        for (size_t k = block.offset; k < block.offset + block.size; ++k)
+                        {
+                            const bool same = st->own_state().size() == st->state().size() &&
+                                st->own_state()[k] == st->state()[k];
+                            if (first[b])
+                                reset = reset && same;
+                            else
+                                other_kept = other_kept || !same;
+                        }
+                    }
+                    reset = reset && other_kept;
+                }
             }
             fill();
             try { master.step(now); } catch (const unavailable&) {}
             now += 30;
         }
+        reset = reset && (fragments <= 1 || resets == 2);
         const bool stayed = !c.students[0]->stopped() && !c.students[1]->stopped();
         relay.drop_object(session, "filler");
         drive(master, c, now, 20000, [] {});
-        check(returned() == 2 && stayed && master.finished() && master.history().size() == 4 &&
+        check(returned() == 2 && stayed && reset && master.finished() && master.history().size() == 4 &&
               master.history()[1].extensions >= 1 && master.history()[1].updates == 2 &&
               master.history()[3].updates == 2 && all_with_master(c, master),
-            "an update not stored before the deadline returns to the residual, and its member trains the round "
-            "again");
+            std::string("an update not stored before the deadline returns to the residual, and its member trains the "
+            "round again") + (fragments > 1 ? ", the fragment of the round back to the state of the session in its "
+            "own state" : ""));
     }
 
     void reports_under_saturation()
@@ -2010,6 +2055,7 @@ int main()
         cohort_of_the_room();
         update_waits_for_room();
         update_expires();
+        update_expires(2);
         reports_under_saturation();
         boxes_acknowledged();
         missed_rounds();

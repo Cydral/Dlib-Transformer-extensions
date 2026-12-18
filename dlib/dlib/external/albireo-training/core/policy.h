@@ -343,6 +343,101 @@ namespace training
     !*/
     effective_policy intersect(const local_policy& local, const master_rules& rules);
 
+    /*
+        The configuration of the students of a master (0.14.0): what each computer of its pool applies in place of its
+        own settings while it follows its master, which it does unless its administrator turned that off. A computer
+        applies each new revision once, through the paths of a policy, of the folders of an account and of the activity
+        saved on the computer, a change of the documents giving it a new dataset read from nothing; its settings stay
+        open to its administrator and its accounts until the next revision, which covers them again, and the master
+        sees what differs. Each part is optional, and a part of members gives only those it names, the computer
+        keeping every other one; each revision holds the parts its master gives with it, a part it leaves out being
+        given no more, the computer keeping its own setting for it and its accounts reading their own folders. Its text
+        holds max_bytes at most, which a message and the file of the installation of a student carry:
+            policy       members of local_policy::to_json(): families, extensions and size of the documents, their
+                         fictive values and the protection, the data of a master, the teachers, the daily quota;
+            folders      the folders read, those left out and the import folder of the account of the console
+                         session, whole, each written as managed_folder_form() says;
+            resources    members of resource_settings::to_json() but "enabled": caps, idle, schedule, temperatures,
+                         rest, inventories;
+            collection   whether the documents are collected in the background;
+            available    whether the computer takes part on its own in the sessions of its master.
+        No part names the identity the computer pinned, its relay, its workspace, the switch of the component or the
+        folders and files the walk never enters: a master keeps no way to move the trust of a computer or to take it
+        out of its own reach.
+    */
+    struct managed_configuration
+    {
+        json policy;                    // an object of members of local_policy, null for none
+        bool folders_given = false;
+        document_folders folders;       // with folders_given
+        json resources;                 // an object of members of resource_settings, null for none
+        int collection = -1;            // -1 for none, 0 off, 1 on
+        int available = -1;
+
+        static const size_t max_bytes = 40000;
+
+        // Throws schema_error on any member outside the schema or value outside its bounds, or beyond max_bytes.
+        static managed_configuration from_json(const json& value, const std::string& path = "configuration");
+        json to_json() const;
+        bool empty() const;
+
+        // The policy with the members this configuration gives.
+        local_policy applied_to(const local_policy& p) const;
+        // The settings of the activity, as resource_settings::to_json() writes them, with the members it gives.
+        json applied_resources(const json& resources) const;
+
+        /*!
+            ensures
+                - Returns the names of what this configuration gives otherwise than the computer holds now, in a
+                  fixed order: "policy.<member>", "folders", "resources.<member>", "collection", "available";
+                  folders_followed tells whether the account of the console session reads the folders of this
+                  configuration rather than its own.
+        !*/
+        std::vector<std::string> deviations(const local_policy& p, bool folders_followed, const json& resources,
+            bool collection, bool available) const;
+    };
+
+    // The names a folder of a managed configuration opens with, each the known folder of the account of the console
+    // session that the computer writes it out with: "USERPROFILE", "DOCUMENTS" and "DESKTOP".
+    const std::vector<std::string>& managed_folder_names();
+
+    /*
+        A folder of a managed configuration: a full path of a drive as an account names one (document_folders), or one
+        that opens with %USERPROFILE%, %DOCUMENTS% or %DESKTOP%, alone or followed by the separator of the system and
+        plain names, which each computer writes out for the account of its console session (resolve_managed_folders()).
+    */
+    bool managed_folder_form(const std::string& folder);
+
+    // The known folders of an account, full paths of a drive, empty when unknown.
+    struct known_folders
+    {
+        std::string profile, documents, desktop;
+    };
+
+    /*!
+        requires
+            - known.profile is the full path of the profile of the account (account folder form).
+        ensures
+            - Returns folders with each name of managed_folder_names() written out with the known folder of the account.
+            - A folder whose known folder is empty, or whose path written out leaves the form of the folders of an
+              account, is left out, and the caller is told: an included folder by its rank in *unresolved_included,
+              the import folder by *unresolved_import. An excluded folder so left out is replaced by the profile, so
+              that no exclusion of the master is lost, and included folders all left out leave the profile both
+              included and excluded: the walk reads nothing rather than the whole profile.
+    !*/
+    document_folders resolve_managed_folders(const document_folders& folders, const known_folders& known,
+        std::vector<size_t>* unresolved_included = nullptr, bool* unresolved_import = nullptr);
+
+    /*!
+        ensures
+            - Returns the folders of an account written for the configuration of its students (managed_configuration),
+              the inverse of resolve_managed_folders(): a folder within the documents, the desktop or the profile of
+              the account, the deepest of them first, opens with %DOCUMENTS%, %DESKTOP% or %USERPROFILE%, so that each
+              computer writes it out for the account of its own console session; any other folder stays as it is. On
+              Windows the names compare without case.
+    !*/
+    document_folders generalize_managed_folders(const document_folders& folders, const known_folders& known);
+
 }
 }
 

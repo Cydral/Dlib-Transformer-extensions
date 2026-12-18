@@ -3328,6 +3328,14 @@ namespace albireo
                 return closing("<|channel_end|>", "<|channel_start|>final<|content|>");
             }
 
+            std::vector<prompt_piece> answer_open() const override
+            {
+                std::vector<prompt_piece> out;
+                piece_writer w{ out };
+                w.markup("<|channel_start|>final<|content|>");
+                return out;
+            }
+
             void render(const std::vector<chat_message>& messages, const render_options& opt,
                 std::vector<prompt_piece>& out) const override
             {

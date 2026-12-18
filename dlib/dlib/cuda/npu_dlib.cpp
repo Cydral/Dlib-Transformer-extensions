@@ -823,6 +823,8 @@ namespace dlib
             X(pooling,                         compute,  1 << 16,  false) \
             X(pooling_gradient,                compute,  1 << 16,  false) \
             X(cross_entropy,                   compute,  1 << 16,  false) \
+            X(log_softmax_rows,                exact,    1 << 16,  false) \
+            X(softmax_rows_gradient,           exact,    1 << 16,  false) \
             X(mean_squared,                    compute,  1 << 16,  false)
 
             enum op_id : int
@@ -3590,6 +3592,26 @@ namespace dlib
                 g.output(s);
             }
 
+            // The largest value of each row and the sum of its exponentials, as build_cross_entropy() gives them.
+            void build_log_softmax_rows (graph& g, const params& p)
+            {
+                const node x = g.input({p[0], p[1]});
+                const node m = g.reduce_max(x, {1}, true);
+                const node e = g.mul(g.exp(g.sub(x, m)), g.c(1.0 / std::sqrt(static_cast<double>(p[1]))));
+                g.output(m);
+                g.output(g.reduce_sum(e, {1}, true));
+            }
+
+            // The softmax of each row times the coefficient of the row.
+            void build_softmax_rows_gradient (graph& g, const params& p)
+            {
+                const node x = g.input({p[0], p[1]});
+                const node f = g.input({p[0], 1});
+                const node m = g.reduce_max(x, {1}, true);
+                const node e = g.mul(g.exp(g.sub(x, m)), g.c(1.0 / std::sqrt(static_cast<double>(p[1]))));
+                g.output(g.mul(g.div(e, g.reduce_sum(e, {1}, true)), f));
+            }
+
             void print_report (
                 std::ostream& out
             )
@@ -4127,8 +4149,11 @@ namespace dlib
             // from the half precision probabilities.
             float* g = grad.host();
             const float* x = logits.host();
-            const float smooth_target = (label_smoothing > 0) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
-            const float smooth_other = (label_smoothing > 0) ? static_cast<float>(label_smoothing / (V - 1)) : 0.0f;
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const float smooth_target =
+                (label_smoothing > 0 && V > 1) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
+            const float smooth_other =
+                (label_smoothing > 0 && V > 1) ? static_cast<float>(label_smoothing / (V - 1)) : 0.0f;
             const float zw = static_cast<float>(z_loss_weight);
             const float inv_valid = 1.0f / count;
             const float root = std::sqrt(static_cast<float>(V));
@@ -4174,6 +4199,103 @@ namespace dlib
             for (double v : partial)
                 total += v;
             loss = total * inv_valid;
+            return true;
+        }
+
+        namespace
+        {
+            bool rows_fit (
+                const tensor& logits,
+                const std::vector<long>& rows,
+                const std::vector<unsigned long>& targets
+            )
+            {
+                const long width = static_cast<long>(logits.nc());
+                if (rows.empty() || width <= 0 || targets.size() != rows.size())
+                    return false;
+                const long count = static_cast<long>(logits.size() / static_cast<size_t>(width));
+                for (size_t i = 0; i < rows.size(); ++i)
+                    DLIB_CASSERT(0 <= rows[i] && rows[i] < count && targets[i] < static_cast<unsigned long>(width),
+                        "row " << rows[i] << " of " << count << ", target " << targets[i] << " of " << width);
+                return true;
+            }
+        }
+
+        bool log_softmax_rows (std::vector<float>& lse, std::vector<float>& target_log_probs,
+            const tensor& logits, const std::vector<long>& rows, const std::vector<unsigned long>& targets)
+        {
+            if (!rows_fit(logits, rows, targets))
+                return false;
+            const long V = static_cast<long>(logits.nc());
+            const size_t count = rows.size();
+            if (!admit(OP_log_softmax_rows, static_cast<double>(count) * V))
+                return false;
+            const int64_t rp = bucket(static_cast<int64_t>(count));
+            params p;
+            p << rp << V;
+            std::vector<float> maxima, sums, shifts;
+            const bool ok = route(OP_log_softmax_rows, &build_log_softmax_rows, p, [&](call& c)
+            {
+                geometry gx = dense(1, 1, static_cast<int64_t>(count), V, 1, 1, rp, V);
+                gx.rows = rows.data();
+                gx.row_count = count;
+                input& x = c.add_input(in_kind::values, logits.host(), gx);
+                x.shift_rows = true;
+                x.row_shift = &shifts;
+                const geometry gs = flat(count, static_cast<size_t>(rp));
+                c.add_output(out_kind::staged, nullptr, gs).staged = &maxima;
+                c.add_output(out_kind::staged, nullptr, gs).staged = &sums;
+            });
+            if (!ok)
+                return false;
+
+            // The log-sum-exp of each row from its shift, its largest value and its sum, as for
+            // the cross entropy, and the log probability of the target from the single precision logits.
+            const float* x = logits.host();
+            const float root = std::sqrt(static_cast<float>(V));
+            lse.assign(count, 0.0f);
+            target_log_probs.assign(count, 0.0f);
+            for (size_t i = 0; i < count; ++i)
+            {
+                const float shift = shifts.empty() ? 0.0f : shifts[i];
+                const float l = shift + maxima[i] + std::log(sums[i] * root);
+                lse[i] = l;
+                target_log_probs[i] = x[static_cast<size_t>(rows[i]) * static_cast<size_t>(V) + targets[i]] - l;
+            }
+            return true;
+        }
+
+        bool add_softmax_rows_gradient (tensor& grad, const tensor& logits, const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets, const std::vector<float>& lse,
+            const std::vector<float>& coefficients)
+        {
+            if (grad.size() != logits.size() || lse.size() != rows.size() || coefficients.size() != rows.size() ||
+                    !rows_fit(logits, rows, targets))
+                return false;
+            const long V = static_cast<long>(logits.nc());
+            const size_t count = rows.size();
+            if (!admit(OP_softmax_rows_gradient, static_cast<double>(count) * V))
+                return false;
+            const int64_t rp = bucket(static_cast<int64_t>(count));
+            params p;
+            p << rp << V;
+            const bool ok = route(OP_softmax_rows_gradient, &build_softmax_rows_gradient, p, [&](call& c)
+            {
+                geometry gx = dense(1, 1, static_cast<int64_t>(count), V, 1, 1, rp, V);
+                gx.rows = rows.data();
+                gx.row_count = count;
+                c.add_input(in_kind::values, logits.host(), gx).shift_rows = true;
+                c.add_input(in_kind::values, coefficients.data(), dense(1, 1, static_cast<int64_t>(count), 1, 1, 1,
+                    rp, 1));
+                c.add_output(out_kind::add, grad.host(), gx);
+            });
+            if (!ok)
+                return false;
+            // The device normalizes each row from its logits again, lse aside; the host subtracts the
+            // coefficient of the row at its target.
+            float* g = grad.host();
+            for (size_t i = 0; i < count; ++i)
+                g[static_cast<size_t>(rows[i]) * static_cast<size_t>(V) + targets[i]] -= coefficients[i];
             return true;
         }
 

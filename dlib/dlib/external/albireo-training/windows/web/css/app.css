@@ -300,7 +300,7 @@ button { cursor: pointer; }
 .row.full .control { justify-content: flex-start; flex-wrap: wrap; }
 input[type="text"], input[type="number"], input[type="search"], select {
   width: 100%; min-width: 0; height: 34px; border-radius: 8px; border: 1px solid var(--border-strong);
-  background: var(--bg-input); padding: 0 10px; outline: none;
+  background: var(--bg-input); padding: 0 10px; outline: none; unicode-bidi: plaintext;
 }
 input[type="text"]:focus, input[type="number"]:focus, input[type="search"]:focus, select:focus {
   border-color: var(--blue-strong); box-shadow: 0 0 0 3px var(--bg-active);

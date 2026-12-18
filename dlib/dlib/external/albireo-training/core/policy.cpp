@@ -8,6 +8,7 @@
 #include <algorithm>
 
 #include "../../albireo/host/crypto.h"
+#include "protection.h"
 #include "schema.h"
 
 namespace albireo
@@ -527,6 +528,349 @@ namespace training
         if (!folders.import_folder.empty() && policy.import_families.empty())
             policy.import_families = policy.families;
         return policy;
+    }
+
+// ----------------------------------------------------------------------------------------
+
+    const std::vector<std::string>& managed_folder_names()
+    {
+        static const std::vector<std::string> v = { "USERPROFILE", "DOCUMENTS", "DESKTOP" };
+        return v;
+    }
+
+    namespace
+    {
+#if defined(_WIN32)
+        const char folder_separator = '\\';
+#else
+        const char folder_separator = '/';
+#endif
+
+        // The rank in managed_folder_names() of the name a folder opens with, written %NAME%, and the length of that
+        // opening; -1 when it opens with none.
+        int opening_name(const std::string& f, size_t& length)
+        {
+            const std::vector<std::string>& names = managed_folder_names();
+            for (size_t k = 0; k < names.size(); ++k)
+            {
+                const std::string opening = "%" + names[k] + "%";
+                if (f.compare(0, opening.size(), opening) == 0)
+                {
+                    length = opening.size();
+                    return static_cast<int>(k);
+                }
+            }
+            return -1;
+        }
+
+        std::vector<std::string> managed_folder_list(const json& a, const std::string& path)
+        {
+            std::vector<std::string> out;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                const json& e = a[i];
+                if (!e.is_string() || !managed_folder_form(e.as_string()))
+                    throw schema_error(path + "[" + std::to_string(i) + "]: the full path of a folder of a drive, or "
+                        "one that opens with %USERPROFILE%, %DOCUMENTS% or %DESKTOP%, expected");
+                out.push_back(e.as_string());
+            }
+            return out;
+        }
+
+        // The members of local_policy and of resource_settings a managed configuration may give: never a folder of a
+        // policy of an earlier delivery, nor the switch of the activity.
+        const std::set<std::string>& refused_policy_members()
+        {
+            static const std::set<std::string> v = { "included_folders", "excluded_folders", "import_folder" };
+            return v;
+        }
+    }
+
+    bool managed_folder_form(const std::string& folder)
+    {
+        size_t length = 0;
+        if (opening_name(folder, length) < 0)
+            return account_folder_form(folder);
+        if (folder.size() > 1024 || !clean_text(folder, false))
+            return false;
+        if (folder.size() == length)
+            return true;
+        if (folder[length] != folder_separator)
+            return false;
+        const std::string rest = folder.substr(length + 1);
+#if defined(_WIN32)
+        return !rest.empty() && rest.find_first_of("*?\"<>|/:%") == std::string::npos &&
+            rest.find("\\\\") == std::string::npos && plain_names(rest, '\\', true);
+#else
+        return !rest.empty() && rest.find('%') == std::string::npos && plain_names(rest, '/', false);
+#endif
+    }
+
+    document_folders resolve_managed_folders(const document_folders& folders, const known_folders& known,
+        std::vector<size_t>* unresolved_included, bool* unresolved_import)
+    {
+        if (unresolved_included)
+            unresolved_included->clear();
+        if (unresolved_import)
+            *unresolved_import = false;
+        if (!account_folder_form(known.profile))
+            throw std::invalid_argument("resolve_managed_folders: the profile of the account is no full path");
+        // The folder written out, empty when its known folder is unknown or the result leaves the form of an account.
+        const auto resolve = [&](const std::string& f) -> std::string {
+            size_t length = 0;
+            const int name = opening_name(f, length);
+            if (name < 0)
+                return account_folder_form(f) ? f : std::string();
+            const std::string& base = name == 0 ? known.profile : name == 1 ? known.documents : known.desktop;
+            if (!account_folder_form(base))
+                return std::string();
+            std::string out = base;
+            if (f.size() > length)
+            {
+                // A drive alone, "C:\", already ends with its separator.
+                if (out.back() != folder_separator)
+                    out += folder_separator;
+                out += f.substr(length + 1);
+            }
+            return account_folder_form(out) ? out : std::string();
+        };
+        document_folders out;
+        for (size_t k = 0; k < folders.included_folders.size(); ++k)
+        {
+            const std::string f = resolve(folders.included_folders[k]);
+            if (f.empty())
+            {
+                if (unresolved_included)
+                    unresolved_included->push_back(k);
+                continue;
+            }
+            out.included_folders.push_back(f);
+        }
+        for (const std::string& e : folders.excluded_folders)
+        {
+            const std::string f = resolve(e);
+            out.excluded_folders.push_back(f.empty() ? known.profile : f);
+        }
+        if (!folders.import_folder.empty())
+        {
+            out.import_folder = resolve(folders.import_folder);
+            if (out.import_folder.empty() && unresolved_import)
+                *unresolved_import = true;
+        }
+        // Included folders all left out read nothing, never the profile that an empty list names.
+        if (!folders.included_folders.empty() && out.included_folders.empty())
+        {
+            out.included_folders.push_back(known.profile);
+            out.excluded_folders.push_back(known.profile);
+        }
+        return out;
+    }
+
+    document_folders generalize_managed_folders(const document_folders& folders, const known_folders& known)
+    {
+        // The rest of path below base, with its separator, when path is base or lies within it; false otherwise.
+        const auto below = [](const std::string& path, const std::string& base, std::string& rest) {
+            if (base.empty() || path.size() < base.size())
+                return false;
+            std::string head = path.substr(0, base.size());
+            std::string b = base;
+#if defined(_WIN32)
+            head = lower_ascii(head);
+            b = lower_ascii(b);
+#endif
+            if (head != b)
+                return false;
+            rest = path.substr(base.size());
+            // "C:" ends with its separator already; any other base needs one after it.
+            if (!rest.empty() && b.back() != folder_separator && rest[0] != folder_separator)
+                return false;
+            if (!rest.empty() && rest[0] != folder_separator)
+                rest = std::string(1, folder_separator) + rest;
+            return true;
+        };
+        const auto general = [&](const std::string& f) {
+            // The deepest known folder first: the documents and the desktop lie within the profile.
+            const std::pair<const std::string*, const char*> order[] = { {&known.documents, "%DOCUMENTS%"},
+                {&known.desktop, "%DESKTOP%"}, {&known.profile, "%USERPROFILE%"} };
+            std::string rest;
+            for (const auto& k : order)
+                if (account_folder_form(*k.first) && below(f, *k.first, rest))
+                {
+                    const std::string out = k.second + rest;
+                    if (managed_folder_form(out))
+                        return out;
+                }
+            return f;
+        };
+        document_folders out;
+        for (const std::string& f : folders.included_folders)
+            out.included_folders.push_back(general(f));
+        for (const std::string& f : folders.excluded_folders)
+            out.excluded_folders.push_back(general(f));
+        if (!folders.import_folder.empty())
+            out.import_folder = general(folders.import_folder);
+        return out;
+    }
+
+    managed_configuration managed_configuration::from_json(const json& value, const std::string& path)
+    {
+        strict_object o(value, path, 5);
+        managed_configuration c;
+        if (o.has("policy"))
+        {
+            const json& p = o.raw("policy");
+            if (!p.is_object() || p.size() > 32)
+                throw schema_error(path + ".policy: an object of members of the policy expected");
+            for (const auto& kv : p.items())
+                if (refused_policy_members().count(kv.first))
+                    throw schema_error(path + ".policy." + kv.first + ": the folders are given apart (folders)");
+            // Each member read with its own bounds, over a policy of defaults: a member out of the schema is refused.
+            json whole = local_policy().to_json();
+            for (const auto& kv : p.items())
+                whole[kv.first] = kv.second;
+            local_policy::from_json(whole, path + ".policy");
+            c.policy = p;
+        }
+        if (o.has("folders"))
+        {
+            strict_object f = o.object("folders", 3);
+            if (f.has("included_folders"))
+                c.folders.included_folders = managed_folder_list(f.array("included_folders", 64),
+                    path + ".folders.included_folders");
+            if (f.has("excluded_folders"))
+                c.folders.excluded_folders = managed_folder_list(f.array("excluded_folders", 64),
+                    path + ".folders.excluded_folders");
+            const std::string import = f.text("import_folder", 1024, std::string());
+            if (!import.empty())
+            {
+                json one = json::array();
+                one.push_back(import);
+                c.folders.import_folder = managed_folder_list(one, path + ".folders.import_folder")[0];
+            }
+            f.done();
+            c.folders_given = true;
+        }
+        if (o.has("resources"))
+        {
+            const json& r = o.raw("resources");
+            if (!r.is_object() || r.size() > 48)
+                throw schema_error(path + ".resources: an object of members of the activity expected");
+            // The switch of the activity stays the computer's: a master cannot turn a computer away from its reach.
+            if (r.contains("enabled"))
+                throw schema_error(path + ".resources.enabled: the switch of the activity stays on the computer");
+            // Each member read with its own bounds, over the activity of defaults: a member out of the schema is
+            // refused.
+            json whole = resource_settings().to_json();
+            for (const auto& kv : r.items())
+                whole[kv.first] = kv.second;
+            resource_settings::from_json(whole);
+            c.resources = r;
+        }
+        if (o.has("collection"))
+            c.collection = o.boolean("collection") ? 1 : 0;
+        if (o.has("available"))
+            c.available = o.boolean("available") ? 1 : 0;
+        o.done();
+        // A configuration that a message to a member or the file of the installation of a student could not carry
+        // is refused here, before any engine takes it.
+        if (c.to_json().dump().size() > max_bytes)
+            throw schema_error(path + ": a configuration of " + std::to_string(max_bytes) + " bytes at most expected");
+        return c;
+    }
+
+    const size_t managed_configuration::max_bytes;
+
+    json managed_configuration::to_json() const
+    {
+        json o = json::object();
+        if (policy.is_object())
+            o["policy"] = policy;
+        if (folders_given)
+        {
+            json f = json::object();
+            f["included_folders"] = string_array(folders.included_folders);
+            f["excluded_folders"] = string_array(folders.excluded_folders);
+            f["import_folder"] = folders.import_folder;
+            o["folders"] = f;
+        }
+        if (resources.is_object())
+            o["resources"] = resources;
+        if (collection >= 0)
+            o["collection"] = collection == 1;
+        if (available >= 0)
+            o["available"] = available == 1;
+        return o;
+    }
+
+    bool managed_configuration::empty() const
+    {
+        return !policy.is_object() && !folders_given && !resources.is_object() && collection < 0 && available < 0;
+    }
+
+    local_policy managed_configuration::applied_to(const local_policy& p) const
+    {
+        if (!policy.is_object())
+            return p;
+        json whole = p.to_json();
+        for (const auto& kv : policy.items())
+            whole[kv.first] = kv.second;
+        return local_policy::from_json(whole);
+    }
+
+    json managed_configuration::applied_resources(const json& now) const
+    {
+        json whole = now;
+        if (resources.is_object())
+            for (const auto& kv : resources.items())
+                whole[kv.first] = kv.second;
+        return whole;
+    }
+
+    std::vector<std::string> managed_configuration::deviations(const local_policy& p, bool folders_followed,
+        const json& now, bool collection_now, bool available_now) const
+    {
+        std::vector<std::string> out;
+        if (policy.is_object())
+        {
+            // Each member compared as the policy writes it, so that "25" and "25.0" or the order of the families do
+            // not count as a difference the administrator never made.
+            const json mine = p.to_json(), given = applied_to(local_policy()).to_json();
+            for (const auto& kv : policy.items())
+            {
+                const json& a = mine[kv.first];
+                const json& b = given[kv.first];
+                const bool lists = a.is_array() && b.is_array();
+                bool same = a == b;
+                if (lists && !same)
+                {
+                    std::set<std::string> sa, sb;
+                    for (const json& v : a.elements())
+                        sa.insert(lower_ascii(v.as_string()));
+                    for (const json& v : b.elements())
+                        sb.insert(lower_ascii(v.as_string()));
+                    same = sa == sb;
+                }
+                if (!same)
+                    out.push_back("policy." + kv.first);
+            }
+        }
+        if (folders_given && !folders_followed)
+            out.push_back("folders");
+        if (resources.is_object())
+            for (const auto& kv : resources.items())
+            {
+                const json& a = now[kv.first];
+                const json& b = kv.second;
+                const bool same = (a.is_number() && b.is_number()) ? std::fabs(a.as_double() - b.as_double()) < 1e-9 :
+                    a == b;
+                if (!same)
+                    out.push_back("resources." + kv.first);
+            }
+        if (collection >= 0 && collection_now != (collection == 1))
+            out.push_back("collection");
+        if (available >= 0 && available_now != (available == 1))
+            out.push_back("available");
+        return out;
     }
 
 }

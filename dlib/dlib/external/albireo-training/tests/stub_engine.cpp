@@ -33,6 +33,12 @@ extern "C"
         return ALBIREO_TRAINING_ENGINE_DEVICE_READY;
     }
 
+    // No extended memory of a card in the engine of the tests (0.15.0).
+    ALBIREO_TRAINING_ENGINE_API long long ALBIREO_TRAINING_ENGINE_CALL albireo_training_engine_device_memory(void)
+    {
+        return 0;
+    }
+
     ALBIREO_TRAINING_ENGINE_API const char* ALBIREO_TRAINING_ENGINE_CALL albireo_training_engine_build(void)
     {
         return ALBIREO_TRAINING_VERSION "+" ALBIREO_TRAINING_BUILD_STAMP;

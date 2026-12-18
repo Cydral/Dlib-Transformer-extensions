@@ -146,7 +146,11 @@ ALBIREO_ENGINE_EXPORT int ALBIREO_ENGINE_CALL albireo_engine_load_model(albireo_
 ALBIREO_ENGINE_EXPORT int ALBIREO_ENGINE_CALL albireo_engine_unload_model(albireo_engine* engine, const char* model_id);
 
 /* Synchronous queries, request_json naming the operation in "op":
-     {"op":"stats"}                                   activity, throughput and memory
+     {"op":"stats"}                                   activity, throughput and memory; per model,
+                                                      "preempted_total" counts the prompts being read
+                                                      that gave their memory to the answers being
+                                                      written or to a prompt admitted before them,
+                                                      read again later
      {"op":"models"}                                  loaded models and their properties
      {"op":"tokenize","model":id,"text":s}            token identifiers of a text
      {"op":"count","model":id,"messages":[...],...}   tokens of a rendered conversation */
@@ -183,6 +187,22 @@ ALBIREO_ENGINE_EXPORT int ALBIREO_ENGINE_CALL albireo_engine_query(albireo_engin
    DONE, or ERROR with the code "out_of_memory" when the answers being written fill the memory
    of the keys and values or when the memory lacks for the encoding of one of its images (the
    other requests go on).
+
+   A language model scores a text instead of answering it with "score": true: the log
+   probability of each token of the answer that ends "messages", a message of the assistant after
+   the others, which are rendered as for a request that asks for that answer, without a
+   reasoning, the answer following what the model writes before an answer; or of each token of
+   "prompt", a text read as it is, behind the opening token of the model when it has one.  The
+   text is tokenized as plain text, as the model writes it, and its tokens must write it back.
+   The only event is DONE, whose JSON holds "bytes", the bytes each token of the text writes,
+   and "logprobs", the natural log of the probability of each token after the ones before it,
+   null for the first token of a text without an opening token and for a value that is not
+   finite; or ERROR.  A request cancelled before its end gives the finish reason "cancelled",
+   its "logprobs" null for the tokens not yet read.  A scored request holds 262,144 tokens at
+   most, its messages included.  The scores of a model in floats do not depend on the requests
+   read beside it; those of a model whose weights are quantized, or of Qwen4, may vary with the
+   passes that read the text, as its answers do: mostly in their last digits, more where a
+   choice of experts or of positions that nearly tie changes.
 
    An embedding model takes "model", "input" (a text, a list of texts, a list of token
    identifiers or a list of such lists, 2048 inputs at most) and "dimensions" (0 or absent

@@ -10,6 +10,7 @@
 #include "../../albireo/host/crypto.h"
 #include "../common/version.h"
 #include "policy.h"
+#include "protection.h"
 
 namespace albireo
 {
@@ -223,6 +224,8 @@ namespace training
                 strict_object d = b.object("data", 4);
                 d.integer("shares", 1, 100000);
                 d.integer("largest_mb", 0, 1 << 24);
+                // Shares that hold dialogues with the probabilities of their teachers, unknown before 0.17.0.
+                d.boolean("scores", false);
                 d.done();
             }
             /*
@@ -234,8 +237,9 @@ namespace training
                 the bound and the temperature of an answer, the tasks on passages, whether the students write
                 examples on segments of their own documents, which its rules say as well, the answers a teacher
                 writes for each question and a judge chooses among, whether the students keep the pairs of the
-                answer chosen and of one set aside, and for a foundation the share of the texts in what its students
-                learn, which its rules give as well. Such a session brings no data of its master; its students read
+                answer chosen and of one set aside, whether the teachers give the probabilities of their answers
+                (0.17.0), and for a foundation the share of the texts in what its students learn, which its rules
+                give as well. Such a session brings no data of its master; its students read
                 none of their documents unless they write examples or texts on them.
             */
             if (b.has("distillation"))
@@ -247,7 +251,7 @@ namespace training
                     throw schema_error("body.distillation: a distillation or a fine tuning whose rules have the "
                         "students write their dialogues, or a foundation whose rules have them write texts on their "
                         "documents");
-                strict_object d = b.object("distillation", 14);
+                strict_object d = b.object("distillation", 15);
                 d.choice("rule", {"draw", "assigned"});
                 d.integer("teachers", 1, 8);
                 d.integer("dialogues", 10, 100000);
@@ -272,6 +276,10 @@ namespace training
                 if (d.boolean("preferences", false) && (samples < 2 || texts))
                     throw schema_error("body.distillation.preferences: the pairs of preference come from two answers "
                         "at least to a question of a dialogue");
+                // The probabilities the teachers give the answers of dialogues, which adapters do not learn (0.17.0).
+                if (d.boolean("probabilities", false) && (texts || b.has("adapters")))
+                    throw schema_error("body.distillation.probabilities: the probabilities of the teachers go with "
+                        "the answers of dialogues, which a session of adapters learns without them");
                 if (d.boolean("texts", false) != texts)
                     throw schema_error("body.distillation.texts: the rules of the session say whether its students "
                         "learn texts beside their documents");
@@ -330,6 +338,15 @@ namespace training
                     sa.integer("stage_seconds", 120, 86400);
                     sa.number("noise_limit", 0, 100);
                     sa.done();
+                }
+                // The synchronization by fragments (0.16.0): their number and the share of its own values a member
+                // keeps as it merges a fragment.
+                if (t.has("fragments"))
+                {
+                    strict_object f = t.object("fragments", 3);
+                    f.integer("count", 2, 64);
+                    f.number("mixing", 0, 1);
+                    f.done();
                 }
                 t.done();
             }
@@ -426,6 +443,43 @@ namespace training
         return v;
     }
 
+    const std::vector<std::string>& managed_deviation_names()
+    {
+        static const std::vector<std::string> v = [] {
+            std::vector<std::string> out;
+            const json policy = local_policy().to_json(), resources = resource_settings().to_json();
+            for (const auto& kv : policy.items())
+                out.push_back("policy." + kv.first);
+            out.push_back("folders");
+            for (const auto& kv : resources.items())
+                if (kv.first != "enabled")
+                    out.push_back("resources." + kv.first);
+            out.push_back("collection");
+            out.push_back("available");
+            return out;
+        }();
+        return v;
+    }
+
+    bool managed_report_form(const json& state)
+    {
+        json report = json::object();
+        report["tokens"] = 0;
+        report["seconds"] = 0.0;
+        report["pauses"] = 0;
+        report["epsilon"] = 0.0;
+        report["managed"] = state;
+        try
+        {
+            check_body("report", report);
+            return true;
+        }
+        catch (const schema_error&)
+        {
+            return false;
+        }
+    }
+
     std::string drawn_teacher(const json& body, const std::string& key_id)
     {
         if (!body.is_object())
@@ -459,7 +513,7 @@ namespace training
     {
         static const std::vector<std::string> master = { "description", "acceptance", "exclusion", "epoch", "round",
             "decision", "state", "data", "lease", "close", "dissolve", "secure_inbox", "secure_unmask", "teacher",
-            "idle" };
+            "idle", "managed" };
         static const std::vector<std::string> student = { "subscribe", "update", "evaluation", "report",
             "unsubscribe", "resync", "secure_boxes", "secure_input", "secure_reveal" };
         for (const std::string& t : master)
@@ -493,6 +547,17 @@ namespace training
             // A move names the session of the pool its computer joins next, and only a move does.
             if (reason == "moved")
                 b.hex("to", 16);
+        }
+        else if (type == "managed")
+        {
+            /*
+                The configuration of the students of a master (0.14.0), sealed for the member it names: its revision,
+                which grows with each change, and the configuration, whose schema bounds every value
+                (managed_configuration::from_json()).
+            */
+            b.hex("student", 16);
+            b.integer("revision", 1, 1LL << 53);
+            managed_configuration::from_json(b.raw("configuration"), "body.configuration");
         }
         else if (type == "teacher")
         {
@@ -566,6 +631,9 @@ namespace training
             // The factor of the adapters a round trains, in a session that aggregates them exactly.
             if (b.has("group"))
                 b.integer("group", 0, 255);
+            // The fragment a round synchronizes, in a session by fragments (0.16.0).
+            if (b.has("fragment"))
+                b.integer("fragment", 0, 63);
             // A round of secure aggregation: its roster, the seed of its graph and of its coordinates, the
             // coordinates every member sends, one in stride from offset, and the bound of the values encoded.
             if (b.has("secure"))
@@ -701,6 +769,35 @@ namespace training
                 if (dialogues & (dialogues - 1))
                     throw schema_error("body.teacher.dialogues: a power of two or zero is expected");
                 t.done();
+            }
+            /*
+                Where the configuration its master gives the students stands on the computer of the member (0.14.0):
+                whether it follows it, the last revision it applied, the names of what it holds otherwise, the ranks
+                of the folders read of that configuration that read nothing there, and whether its import folder
+                does. Never a path, a value or a name of the computer.
+            */
+            if (b.has("managed"))
+            {
+                strict_object m = b.object("managed", 5);
+                m.boolean("follow");
+                m.integer("revision", 0, 1LL << 53);
+                const json& names = m.array("deviations", 64);
+                for (size_t i = 0; i < names.size(); ++i)
+                {
+                    const std::vector<std::string>& known = managed_deviation_names();
+                    if (!names[i].is_string() ||
+                            std::find(known.begin(), known.end(), names[i].as_string()) == known.end())
+                        throw schema_error("body.managed.deviations[" + std::to_string(i) + "]: a name of the "
+                            "configuration expected");
+                }
+                const json& ranks = m.array("unread", 64);
+                for (size_t i = 0; i < ranks.size(); ++i)
+                    if (!ranks[i].is_number() || ranks[i].as_double() < 0 || ranks[i].as_double() > 63 ||
+                            ranks[i].as_double() != static_cast<double>(ranks[i].as_int()))
+                        throw schema_error("body.managed.unread[" + std::to_string(i) + "]: a rank of a folder "
+                            "expected");
+                m.boolean("import_unread");
+                m.done();
             }
         }
         else if (type == "resync")

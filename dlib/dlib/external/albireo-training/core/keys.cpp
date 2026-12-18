@@ -380,6 +380,34 @@ namespace training
         return to_hex(sha256(public_der).substr(0, 16));
     }
 
+    bool is_public_key(const std::string& public_der)
+    {
+        psa_crypto_init();
+        mbedtls_pk_context pk;
+        mbedtls_pk_init(&pk);
+        mbedtls_ecp_group grp;
+        mbedtls_ecp_point q;
+        mbedtls_mpi d;
+        mbedtls_ecp_group_init(&grp);
+        mbedtls_ecp_point_init(&q);
+        mbedtls_mpi_init(&d);
+        bool ok = false;
+        try
+        {
+            parse_public(pk, public_der);
+            ok = mbedtls_ecp_export(mbedtls_pk_ec(pk), &grp, &d, &q) == 0 && mbedtls_ecp_check_pubkey(&grp, &q) == 0;
+        }
+        catch (const crypto_error&)
+        {
+            ok = false;
+        }
+        mbedtls_mpi_free(&d);
+        mbedtls_ecp_point_free(&q);
+        mbedtls_ecp_group_free(&grp);
+        mbedtls_pk_free(&pk);
+        return ok;
+    }
+
     std::string key_pair::key_id() const
     {
         return key_id_of(public_der());

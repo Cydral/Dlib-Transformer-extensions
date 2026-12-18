@@ -3,8 +3,9 @@
 #ifndef ALBIREO_TRAINING_TESTS_SMALL_STUDENT_H_
 #define ALBIREO_TRAINING_TESTS_SMALL_STUDENT_H_
 
-// The small form of Cygnus the tests of the rounds train: grouped queries and two experts, on a text
-// of its own per student.
+// The small trainable the tests of the rounds train, grouped queries and one of two experts chosen per window
+// (gqa_moe_transformer_config), on a text of its own per student: the rounds exchange its parameters as
+// they exchange those of any form, cygnus-test of the registry included.
 
 #include <string>
 #include <vector>

@@ -1,39 +1,38 @@
 /*!
     @file slm_cygnus_instruct_ex.cpp
-    @brief Instruction fine-tuning and interactive chat for the Cygnus model series.
+    @brief Instruction fine-tuning and interactive chat for the Cygnus models, second stage of the
+           chain foundation then instruct.
 
-    This program is the instruct stage that follows slm_cygnus_foundation_ex.cpp. It loads
-    a Cygnus foundation model (GQA + MoE), specializes it on conversational question/answer
-    pairs, and exposes an interactive chat mode for immediate testing after fine-tuning.
+    This program follows slm_cygnus_foundation_ex.cpp. It reads the foundation model of a size of
+    Cygnus (cygnus_<size>_foundation.dat, the network and its tokenizer), teaches it to answer
+    questions and writes cygnus_<size>_instruct.dat; a second run chats with that model:
 
       --fine-tune   Specialize the foundation model on Q/A pairs (Instruct).
       --chat        Interactive multi-turn conversation with the fine-tuned model.
+      --model s|m   The size of Cygnus, as for the foundation (default: m).
+
+    Both programs build their networks from the definitions of the core of the library
+    (cygnus_s and cygnus_m, dlib/dnn/decoder_models.h): the foundation written by one is the
+    network the other reads, with no constant to keep in step between them.
 
     Fine-tuning method:
-      The conversation is formatted with the chat template
+      Each conversation is formatted with the chat template
         <question><text> ... </text><answer><text> ... </text>
-      and used as a full-sequence training target. The per-token loss
-      (loss_cross_entropy_per_token) supervises every position via teacher forcing, so a
-      single sample per conversation supervises the whole response at once. Only <pad> is
-      ignored; in particular </text> closing the answer is NOT ignored, since it is the
-      stop token the model must learn to emit. Conversations are left-padded for batching,
-      which is the natural place for padding (variable-length instruct examples) and is
-      compatible with the attention layer's leading-padding mask.
-
-      Note on completion-only masking: masking the prompt by position is not expressible
-      with this loss, which masks by target token value. Fine-tuning here is therefore
-      full-sequence language modeling over the formatted conversation. The structural
-      markers are deterministic and learned trivially; the model still learns the
-      prompt -> response transition, the response content, and the stop token.
+      and split in two: the prompt, up to <answer><text>, and the response, the answer with the
+      </text> that closes it. build_supervised_finetuning_dataset() writes one window per
+      conversation, the response scored and the prompt labelled with an identifier past the
+      vocabulary, which the loss ignores: the model learns to answer and to stop, never to repeat
+      the questions. The windows are padded after their content, which a causal model never
+      reads back, so that no padding state is needed. The padding rows still pass through the
+      layers: the experts of Cygnus-M route them, and they enter the balance loss of its routers,
+      whose gradient reaches the positions before them through the causal mixers. The loss of
+      the answers never scores them.
 
     Stabilization:
       - Lower learning rate than pre-training and conservative AdamW hyperparameters.
       - Relaxed freeze: a global learning-rate multiplier of 0.3 with the final projection
         and final RMSNorm kept at 1.0, so the output distribution adapts to the Q/A format
         while general language structure is largely preserved.
-
-    The architecture constants below MUST match the foundation model exactly, otherwise
-    deserialization fails or silently produces wrong results.
 !*/
 
 #ifdef _WIN32
@@ -69,24 +68,6 @@
 using namespace std;
 using namespace dlib;
 
-/* The Cygnus-M target topology. MUST match slm_cygnus_foundation_ex.cpp exactly.
-
-   A mismatch is a deserialization error rather than a silent degradation, which is the
-   behaviour to want: the two programs share weights, and a foundation model loaded into a
-   differently shaped network would fail loudly rather than train on nonsense. See the
-   foundation example for why each number is what it is. */
-struct pipeline_constants
-{
-    static constexpr long num_tokens = 24576;
-    static constexpr long num_layers = 18;
-    static constexpr long num_heads = 10;
-    static constexpr long num_kv_heads = 2;
-    static constexpr long embedding_dim = 640;
-    static constexpr long num_experts = 4;
-    static constexpr long top_k = 2;
-    static constexpr long max_seq_len = 1024;
-};
-
 constexpr double Z_LOSS_WEIGHT = 1e-4;
 
 /* Special token ids of the chat template, resolved once from the tokenizer. */
@@ -115,26 +96,6 @@ bool special_ids_valid(const special_ids& sp)
     return sp.question >= 0 && sp.answer >= 0 && sp.text_open >= 0 && sp.text_close >= 0 && sp.pad >= 0;
 }
 
-/* Full token sequence for one (question, answer) pair under the chat template. The same
-   layout is reused at inference, so the model sees an identical structure in both phases. */
-std::vector<int> format_qa(bpe_tokenizer& tok, const special_ids& sp,
-    const std::string& q, const std::string& a)
-{
-    std::vector<int> t;
-    t.reserve(64);
-    t.push_back(sp.question);
-    t.push_back(sp.text_open);
-    auto qe = tok.encode(q);
-    t.insert(t.end(), qe.begin(), qe.end());
-    t.push_back(sp.text_close);
-    t.push_back(sp.answer);
-    t.push_back(sp.text_open);
-    auto ae = tok.encode(a);
-    t.insert(t.end(), ae.begin(), ae.end());
-    t.push_back(sp.text_close);
-    return t;
-}
-
 /* Inference prompt: everything up to and including <answer><text>. The model then
    generates the answer content and the closing </text> that terminates the turn. */
 std::vector<int> format_question_prompt(bpe_tokenizer& tok, const special_ids& sp, const std::string& q)
@@ -150,45 +111,30 @@ std::vector<int> format_question_prompt(bpe_tokenizer& tok, const special_ids& s
     return t;
 }
 
-/* Build instruct samples: one left-padded sample per conversation. The per-token loss
-   supervises every position via teacher forcing, so the whole response is supervised in a
-   single forward. The scalar label is <pad>: the last position holds the closing </text>
-   and has nothing meaningful to predict after it, while the stop token itself is supervised
-   one position earlier through the input shift. Conversations longer than the window are
-   skipped (Q/A pairs are short). */
-void build_sft_samples(
+/* The instruct windows: one per conversation, its prompt unscored. The window is the length of
+   the longest conversation less its last token, which is only a label, rounded up to a multiple
+   of 16 and at most the window of the model; a longer conversation keeps the end of its prompt. */
+dataset_report build_sft_samples(
     const std::vector<std::pair<std::string, std::string>>& qa_pairs,
-    bpe_tokenizer& tok, const special_ids& sp, long max_seq_len,
+    bpe_tokenizer& tok, const special_ids& sp, long max_seq_len, unsigned long ignored,
     std::vector<matrix<int, 0, 1>>& samples,
-    std::vector<matrix<unsigned long, 0, 1>>& labels,
-    size_t& skipped)
+    std::vector<matrix<unsigned long, 0, 1>>& labels)
 {
-    samples.clear();
-    labels.clear();
-    skipped = 0;
-
+    std::vector<supervised_example> examples;
+    examples.reserve(qa_pairs.size());
+    long longest = 2;
     for (const auto& qa : qa_pairs)
     {
-        std::vector<int> t = format_qa(tok, sp, qa.first, qa.second);
-        if (t.size() < 2) { ++skipped; continue; }
-        if (static_cast<long>(t.size()) > max_seq_len) { ++skipped; continue; }
-
-        const long pad_n = max_seq_len - static_cast<long>(t.size());
-        matrix<int, 0, 1> window(max_seq_len, 1);
-        for (long i = 0; i < pad_n; ++i) window(i) = sp.pad;
-        for (long i = 0; i < static_cast<long>(t.size()); ++i) window(pad_n + i) = t[i];
-
-        /* One target per position, which is what the loss reads: inside the window each
-           position is supervised against the token that follows it, and the last one
-           against the padding that closes the sequence. */
-        matrix<unsigned long, 0, 1> target(max_seq_len, 1);
-        for (long i = 0; i + 1 < max_seq_len; ++i)
-            target(i) = static_cast<unsigned long>(window(i + 1));
-        target(max_seq_len - 1) = static_cast<unsigned long>(sp.pad);
-
-        samples.push_back(std::move(window));
-        labels.push_back(std::move(target));
+        supervised_example e;
+        e.prompt = format_question_prompt(tok, sp, qa.first);
+        e.response = tok.encode(qa.second);
+        e.response.push_back(sp.text_close);
+        longest = std::max(longest, static_cast<long>(e.prompt.size() + e.response.size()) - 1);
+        examples.push_back(std::move(e));
     }
+    const long window = std::min(max_seq_len, (longest + 15) / 16 * 16);
+    return build_supervised_finetuning_dataset(examples, window, sp.pad, ignored,
+        sequence_overflow_policy::truncate_prompt_head, samples, labels);
 }
 
 void display_sample_questions(size_t num_samples = 3)
@@ -206,42 +152,46 @@ void display_sample_questions(size_t num_samples = 3)
     catch (...) {}
 }
 
-int run_fine_tune(const std::string& model_file, const std::string& tokenizer_file,
+template <typename MODEL>
+int run_fine_tune(const std::string& model_file, const std::string& finetuned_model,
     double learning_rate, long batch_size, long max_epochs, long patience,
     double weight_decay, double beta1, double beta2, std::vector<int>& gpus)
 {
-    using my_transformer = gqa_moe_transformer_config<
-        pipeline_constants::num_tokens, pipeline_constants::num_layers,
-        pipeline_constants::num_heads, pipeline_constants::num_kv_heads,
-        pipeline_constants::embedding_dim, pipeline_constants::num_experts,
-        pipeline_constants::top_k>;
-    using train_net = my_transformer::network_type<true>;
+    using train_net = typename MODEL::template network_type<true>;
 
-    cout << "=== Cygnus instruct fine-tuning ===\n";
-    cout << my_transformer::model_info::describe() << "\n";
-
-    const std::string finetuned_model = model_file.substr(0, model_file.find_last_of('.')) + "_instruct.dat";
+    cout << "=== " << MODEL::name() << " instruct fine-tuning ===\n";
+    cout << MODEL::model_info::describe() << "\n";
 
     train_net net;
     bpe_tokenizer tokenizer;
 
-    if (file_exists(finetuned_model) && !file_exists("chkpt-" + finetuned_model)) {
-        deserialize(finetuned_model) >> net >> tokenizer;
-        cout << "Resuming from fine-tuned model: " << finetuned_model << "\n";
-    }
-    else if (file_exists(model_file)) {
-        deserialize(model_file) >> net >> tokenizer;
-        cout << "Foundation model loaded: " << model_file << "\n";
-    }
-    else {
+    /* A checkpoint left by an earlier run, interrupted or finished, holds the network and the
+       state of the trainer, which takes them back when it starts from the newer of its two files:
+       the run goes on from there, the tokenizer coming from the model file. */
+    const std::string checkpoint = "chkpt-" + finetuned_model;
+    const bool resuming = file_exists(checkpoint) || file_exists(checkpoint + "_");
+    const std::string source = file_exists(finetuned_model) ? finetuned_model : model_file;
+    if (!file_exists(source)) {
         cerr << "Error: foundation model not found (" << model_file << ").\n"
-            << "       Run slm_cygnus_foundation_ex --train first.\n";
+            << "       Run slm_cygnus_foundation_ex --train with the same --model first.\n";
         return 1;
     }
+    try { deserialize(source) >> net >> tokenizer; }
+    catch (const serialization_error&) {
+        cerr << "Error: " << source << " does not hold a " << MODEL::name() << " network: check --model.\n";
+        return 1;
+    }
+    if (resuming)
+        cout << "Resuming the fine-tuning from its checkpoint: " << checkpoint << " (delete " << checkpoint
+            << ", " << checkpoint << "_ and " << finetuned_model << " to start again from " << model_file << ")\n";
+    else if (source == finetuned_model)
+        cout << "Resuming from fine-tuned model: " << finetuned_model << "\n";
+    else
+        cout << "Foundation model loaded: " << model_file << "\n";
 
-    if (tokenizer.get_vocab_size() != static_cast<size_t>(pipeline_constants::num_tokens)) {
+    if (tokenizer.get_vocab_size() != static_cast<size_t>(MODEL::VOCAB_SIZE)) {
         cerr << "Error: tokenizer vocab size (" << tokenizer.get_vocab_size()
-            << ") does not match num_tokens (" << pipeline_constants::num_tokens << ").\n";
+            << ") does not match the vocabulary of the model (" << MODEL::VOCAB_SIZE << ").\n";
         return 1;
     }
 
@@ -251,10 +201,10 @@ int run_fine_tune(const std::string& model_file, const std::string& tokenizer_fi
         return 1;
     }
 
-    /* Single-index masking on <pad> only. The pad query mask is enabled implicitly because
-       the pad index follows the ignore index in single-index mode, so left-padding rows are
-       skipped. </text> is deliberately left unmasked so the stop token is learned. */
-    layer<0>(net).loss_details().set_ignore_index(sp.pad);
+    /* The prompts and the padding carry a label past the vocabulary, the one the loss ignores.
+       </text> closing an answer is scored: it is the stop token the model must learn. */
+    const unsigned long ignored = static_cast<unsigned long>(MODEL::VOCAB_SIZE);
+    layer<0>(net).loss_details().set_ignore_index(static_cast<long>(ignored));
     layer<0>(net).loss_details().set_z_loss_weight(Z_LOSS_WEIGHT);
 
     /* Relaxed freeze: keep general structure, let the output head adapt to the Q/A format.
@@ -272,13 +222,10 @@ int run_fine_tune(const std::string& model_file, const std::string& tokenizer_fi
 
     std::vector<matrix<int, 0, 1>> samples;
     std::vector<matrix<unsigned long, 0, 1>> labels;
-    size_t skipped = 0;
-    build_sft_samples(qa_pairs, tokenizer, sp, pipeline_constants::max_seq_len, samples, labels, skipped);
-    cout << "Instruct samples: " << samples.size() << " (skipped " << skipped
-        << " too long or too short)\n";
+    const dataset_report report = build_sft_samples(qa_pairs, tokenizer, sp, MODEL::WINDOW, ignored,
+        samples, labels);
+    cout << report.describe() << "\n";
     if (samples.empty()) { cerr << "Error: no fine-tuning samples produced.\n"; return 1; }
-
-    network_context::set_optimizer_params(weight_decay, beta1, beta2);
 
     dnn_trainer<train_net, adamw> trainer(net, adamw(weight_decay, beta1, beta2), gpus);
     trainer.set_learning_rate(learning_rate);
@@ -293,7 +240,6 @@ int run_fine_tune(const std::string& model_file, const std::string& tokenizer_fi
         << ", max_epochs=" << max_epochs << ")...\n";
 
     size_t epoch = 0, batches_count = 0;
-    const int pad_token = sp.pad;
 
     while (trainer.get_learning_rate() >= trainer.get_min_learning_rate()
         && epoch < static_cast<size_t>(max_epochs) && !signal_handler::is_triggered())
@@ -311,17 +257,8 @@ int run_fine_tune(const std::string& model_file, const std::string& tokenizer_fi
             std::vector<matrix<unsigned long, 0, 1>> batch_Y(
                 labels.begin() + i, labels.begin() + batch_end);
 
-            /* Left-padded batch: the attention layer needs the per-sample leading padding
-               lengths, which forces the synchronization barrier each step; propagating the
-               learning rate on the same barrier is then free. */
-            std::vector<long> pad_lengths(batch_X.size());
-            for (size_t j = 0; j < batch_X.size(); ++j)
-                pad_lengths[j] = count_leading_padding(batch_X[j], pad_token);
-
-            trainer.get_net(force_flush_to_disk::no);
-            network_context::set_learning_rate(trainer.get_learning_rate());
-            network_context::set_padding_from_lengths(pad_lengths);
-
+            /* The windows are padded after their content and every layer takes its learning
+               rate from the trainer: the steps run without a barrier. */
             trainer.train_one_step(batch_X, batch_Y);
 
             total_loss += trainer.get_average_loss();
@@ -375,17 +312,12 @@ if (extended_memory_enabled())
     return 0;
 }
 
-int run_chat(const std::string& model_file, double temperature, size_t top_k, float top_p,
+template <typename MODEL>
+int run_chat(const std::string& finetuned_model, double temperature, size_t top_k, float top_p,
     float repeat_penalty, float min_p, bool deterministic)
 {
-    using my_transformer = gqa_moe_transformer_config<
-        pipeline_constants::num_tokens, pipeline_constants::num_layers,
-        pipeline_constants::num_heads, pipeline_constants::num_kv_heads,
-        pipeline_constants::embedding_dim, pipeline_constants::num_experts,
-        pipeline_constants::top_k>;
-    using infer_net = my_transformer::network_type<false>;
+    using infer_net = typename MODEL::template network_type<false>;
 
-    const std::string finetuned_model = model_file.substr(0, model_file.find_last_of('.')) + "_instruct.dat";
     if (!file_exists(finetuned_model)) {
         cerr << "Error: fine-tuned model not found: " << finetuned_model << "\nRun --fine-tune first.\n";
         return 1;
@@ -393,10 +325,15 @@ int run_chat(const std::string& model_file, double temperature, size_t top_k, fl
 
     infer_net net;
     bpe_tokenizer tokenizer;
-    deserialize(finetuned_model) >> net >> tokenizer;
+    try { deserialize(finetuned_model) >> net >> tokenizer; }
+    catch (const serialization_error&) {
+        cerr << "Error: " << finetuned_model << " does not hold a " << MODEL::name()
+            << " network: check --model.\n";
+        return 1;
+    }
     cout << "Model loaded: " << finetuned_model << "\n\n";
 
-    if (tokenizer.get_vocab_size() != static_cast<size_t>(pipeline_constants::num_tokens)) {
+    if (tokenizer.get_vocab_size() != static_cast<size_t>(MODEL::VOCAB_SIZE)) {
         cerr << "Error: tokenizer vocab size mismatch with model.\n";
         return 1;
     }
@@ -407,16 +344,18 @@ int run_chat(const std::string& model_file, double temperature, size_t top_k, fl
     const float effective_temp = deterministic ? 1.0f : static_cast<float>(temperature);
 
     /* Probability head: the inference subnet produces logits, scaled by 1/T then softmaxed
-       per position. The KV cache lives inside this subnet and is driven entirely through
-       this object, so cache state stays consistent across prefill and incremental calls. */
-    softmaxm<multiply<infer_net::subnet_type>> generator(multiply_(1.0 / effective_temp));
+       per position. The states of the layers (the keys and values of the attention, the
+       states of the gated delta networks and of their short convolutions, and the last tokens
+       of the memory of the n-grams) live inside this subnet and are driven entirely through
+       this object, so they stay consistent across prefill and incremental calls. */
+    softmaxm<multiply<typename infer_net::subnet_type>> generator(multiply_(1.0 / effective_temp));
     generator.subnet().subnet() = net.subnet();
 
     display_sample_questions(3);
     cout << "Type 'quit' or 'exit' to stop.\n\n";
 
     dlib::rand rng(std::time(0));
-    const long max_seq_len = pipeline_constants::max_seq_len;
+    const long max_seq_len = MODEL::WINDOW;
     const int max_response_tokens = 3 * max_seq_len;
 
     /* Sampler over the next-token probabilities at the last position: repetition penalty on
@@ -494,8 +433,8 @@ int run_chat(const std::string& model_file, double temperature, size_t top_k, fl
         cout.flush();
 
         /* Re-prefill the recent dialogue (last <= max_seq_len tokens), fed cold at positions
-           0..L-1 with no padding. This matches how training exposes contexts at low positions
-           and avoids the prefill/incremental position discrepancy of a left-padded prefill. */
+           0..L-1 with no padding: the prefill starts every state of the network from zero. This
+           matches how training exposes contexts at low positions. */
         const size_t start = dialogue.size() > static_cast<size_t>(max_seq_len)
             ? dialogue.size() - max_seq_len : 0;
         const long win_len = static_cast<long>(dialogue.size() - start);
@@ -604,14 +543,15 @@ int main(int argc, char** argv)
         command_line_parser parser;
         parser.add_option("fine-tune", "Specialize the foundation model on Q/A pairs (Instruct)");
         parser.add_option("chat", "Interactive multi-turn conversation");
+        parser.add_option("model", "The size of Cygnus: s (processors) or m (graphics card) (default: m)", 1);
 
         parser.add_option("learning-rate", "Fine-tuning learning rate (default: 5e-5)", 1);
-        parser.add_option("batch-size", "Mini-batch size (default: 64)", 1);
+        parser.add_option("batch-size", "Mini-batch size (default: 16)", 1);
         parser.add_option("max-epochs", "Maximum number of epochs (default: 15)", 1);
         parser.add_option("patience", "Steps without progress before LR reduction (default: 8000)", 1);
 
-        parser.add_option("model-file", "Foundation model path (default: cygnus_model.dat)", 1);
-        parser.add_option("tokenizer-file", "Tokenizer path (default: cygnus_tokenizer.vocab)", 1);
+        parser.add_option("model-file", "Foundation model path (default: cygnus_<size>_foundation.dat)", 1);
+        parser.add_option("instruct-file", "Fine-tuned model path (default: cygnus_<size>_instruct.dat)", 1);
 
         parser.add_option("temperature", "Sampling temperature (default: 0.8)", 1);
         parser.add_option("top-k", "Top-k filter (default: 50)", 1);
@@ -662,8 +602,8 @@ int main(int argc, char** argv)
             cout << "Cygnus instruct fine-tuning and chat\n\n";
             parser.print_options();
             cout << "\nExample usage:\n"
-                << "  Fine-tune : " << argv[0] << " --fine-tune\n"
-                << "  Chat      : " << argv[0] << " --chat\n"
+                << "  Fine-tune : " << argv[0] << " --fine-tune [--model s|m]\n"
+                << "  Chat      : " << argv[0] << " --chat [--model s|m]\n"
                 << "\n  Add --extended-memory to any of the above when the batch or the window\n"
                    "  no longer fits the card. --vram-budget sets what the extension may use,\n"
                    "  in MiB, and defaults to 8192. Raise it until the working set fits and the\n"
@@ -671,8 +611,13 @@ int main(int argc, char** argv)
         return 0;
         }
 
-        const std::string model_file = get_option(parser, "model-file", std::string("cygnus_model.dat"));
-        const std::string tokenizer_file = get_option(parser, "tokenizer-file", std::string("cygnus_tokenizer.vocab"));
+        const std::string size = get_option(parser, "model", std::string("m"));
+        if (size != "s" && size != "m") {
+            cerr << "Error: --model takes s or m.\n";
+            return 1;
+        }
+        const std::string model_file = get_option(parser, "model-file", "cygnus_" + size + "_foundation.dat");
+        const std::string instruct_file = get_option(parser, "instruct-file", "cygnus_" + size + "_instruct.dat");
 
         std::vector<int> gpus{ 0 };
 
@@ -684,7 +629,10 @@ int main(int argc, char** argv)
             const double weight_decay = 0.004;
             const double beta1 = 0.9;
             const double beta2 = 0.98;
-            return run_fine_tune(model_file, tokenizer_file, learning_rate, batch_size, max_epochs,
+            if (size == "s")
+                return run_fine_tune<cygnus_s>(model_file, instruct_file, learning_rate, batch_size, max_epochs,
+                    patience, weight_decay, beta1, beta2, gpus);
+            return run_fine_tune<cygnus_m>(model_file, instruct_file, learning_rate, batch_size, max_epochs,
                 patience, weight_decay, beta1, beta2, gpus);
         }
 
@@ -694,7 +642,9 @@ int main(int argc, char** argv)
         const float  repeat_penalty = get_option(parser, "repeat-penalty", 1.2f);
         const float  min_p = get_option(parser, "min-p", 0.05f);
         const bool   deterministic = parser.option("deterministic");
-        return run_chat(model_file, temperature, top_k, top_p, repeat_penalty, min_p, deterministic);
+        if (size == "s")
+            return run_chat<cygnus_s>(instruct_file, temperature, top_k, top_p, repeat_penalty, min_p, deterministic);
+        return run_chat<cygnus_m>(instruct_file, temperature, top_k, top_p, repeat_penalty, min_p, deterministic);
     }
     catch (exception& e)
     {

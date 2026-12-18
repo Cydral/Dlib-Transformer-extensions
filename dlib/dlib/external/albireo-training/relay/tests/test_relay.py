@@ -498,6 +498,14 @@ status, j = call(space_member, "POST", "sessions/%s/objects" % sp, {"drop": mine
 check(status == 200 and j["dropped"] == 3 and
       call(space_owner, "GET", "sessions/%s/objects/%s/chunks/0" % (sp, theirs))[0] == 200,
       "a member drops several of its objects at once, and those of others stay")
+# A chunk is served with the uploader of its object read in the same statement (0.12.0): a chunk whose object has
+# no row is no chunk.
+stray = secrets.token_hex(16)
+if sql("INSERT INTO tr_chunks (session, object, idx, bytes) VALUES ('%s', '%s', 0, 10)" % (sp, stray)) is not None:
+    check(call(space_member, "GET", "sessions/%s/objects/%s/chunks/0" % (sp, stray))[0] == 404 and
+          call(space_owner, "GET", "sessions/%s/objects/%s/chunks/0" % (sp, stray))[0] == 404,
+          "a chunk whose object has no row is served to no one")
+    sql("DELETE FROM tr_chunks WHERE session = '%s' AND object = '%s'" % (sp, stray))
 check(call(space_member, "POST", "sessions/%s/objects" % sp, {"drop": ["x"]})[0] == 400 and
       call(space_member, "POST", "sessions/%s/objects" % sp, {"drop": [secrets.token_hex(16)] * 257})[0] == 400,
       "a batch of removals names at most 256 objects by their identifiers")
@@ -651,6 +659,37 @@ if WORK:
               call(space_owner, "POST", "sessions/%s/boxes/all" % sp, b"x", True)[0] == 200 and
               call(space_member, "GET", "sessions/%s/space" % sp)[1]["messages"] == 0,
               "a member keeps a few MiB of messages in the rows of a session, its owner more")
+        # The members a master has not answered keep together a bounded share of the rows of a session, and an
+        # installation over the sessions it is a member of (0.12.0); the members answered and the owner write on.
+        unanswered = installation()
+        call(unanswered, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))
+        override({"max_session_unheard_db_bytes": 1})
+        status, j = call(unanswered, "POST", "sessions/%s/boxes/master" % sp, b"xy", True)
+        check(status == 507 and j.get("error") == "message_quota" and "not answered" in j.get("message", "") and
+              call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"xy", True)[0] == 200 and
+              call(space_owner, "POST", "sessions/%s/boxes/all" % sp, b"xy", True)[0] == 200,
+              "the members their master has not answered keep a bounded share of the rows of a session")
+        # Two members not answered share that bound, the members answered staying out of it.
+        call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"xyz", True)
+        first, second = installation(), installation()
+        for member in (first, second):
+            call(member, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))
+        if sql("SELECT 1") == "1":
+            held = sql("SELECT COALESCE(SUM(u.db_bytes), 0) FROM tr_usage u WHERE u.session = '%s' AND "
+                       "u.installation <> (SELECT owner FROM tr_sessions WHERE id = '%s') AND NOT EXISTS (SELECT 1 "
+                       "FROM tr_members m WHERE m.session = u.session AND m.installation = u.installation AND "
+                       "m.heard = 1)" % (sp, sp))
+            if held is not None:
+                override({"max_session_unheard_db_bytes": int(held) + 3})
+            shared = [call(member, "POST", "sessions/%s/boxes/master" % sp, b"zw", True)[0]
+                      for member in (first, second)]
+            check(held is not None and shared == [200, 507], "the members their master has not answered share their "
+                                                             "bound, the members answered staying out of it")
+        override({"max_installation_db_bytes": 1})
+        status, j = call(space_member, "POST", "sessions/%s/boxes/master" % sp, b"xy", True)
+        check(status == 507 and j.get("error") == "message_quota" and "in its sessions" in j.get("message", "") and
+              call(space_owner, "POST", "sessions/%s/boxes/all" % sp, b"xy", True)[0] == 200,
+              "an installation keeps a bounded share of the rows of the base over the sessions it is a member of")
         override({"members_per_session": 0})
         status, j = call(outsider, "POST", "sessions/%s/members" % sp, joining(secrets.token_hex(16)))
         check(status == 507 and j.get("error") == "members" and last_headers.get("Retry-After") == "120",
@@ -1137,6 +1176,101 @@ if WORK:
     finally:
         override({})
 call(space_owner, "DELETE", "sessions/%s" % sp)
+
+# Binary streams where the relay reads text (0.19.0): bytes outside UTF-8, NUL and control characters in the members of
+# its JSON bodies, bodies of random bytes, the escape of a NUL or of a byte above 0x7f in its paths and queries, arrays
+# where a query names a value, and bytes outside the printable ASCII in its token. Each request gets an answer of the
+# 4xx family in JSON, a path with an escape the answer of no route, and none reaches a failure of PHP (500) nor writes
+# to the log of PHP.
+def raw(method, route, body=b"", headers=None):
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse(BASE)
+    # The request as it is written, in HTTP/1.0 over a plain connection, as the relay of serve.sh takes it: an answer
+    # without chunks, which this reader does not join.
+    head = [b"%s %sindex.php/%s HTTP/1.0" % (method.encode(), u.path.encode(), route),
+            b"Host: " + u.netloc.encode(), b"User-Agent: test-relay", b"Connection: close",
+            b"Content-Length: %d" % len(body)]
+    for k, v in (headers or {}).items():
+        head.append(k + b": " + v)
+    with socket.create_connection((u.hostname, u.port or 80), timeout=30) as c:
+        c.sendall(b"\r\n".join(head) + b"\r\n\r\n" + body)
+        data = b""
+        while True:
+            part = c.recv(65536)
+            if not part:
+                break
+            data += part
+    status = int(data.split(b" ", 2)[1]) if data.startswith(b"HTTP/") else 0
+    payload = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
+    try:
+        answer = json.loads(payload or b"{}")
+    except ValueError:
+        answer = None
+    return status, answer
+
+
+php_log = os.path.join(WORK, "php.log") if WORK else None
+log_before = os.path.getsize(php_log) if php_log and os.path.exists(php_log) else 0
+JSON = {b"Content-Type": b"application/json"}
+binary_cases = []
+
+
+def binary_case(what, status, answer, error=None):
+    binary_cases.append((what, status, answer, error))
+
+
+tok = master.encode()
+# The grant, which this relay does not ask for, is left aside: a member that a relay does not read is not refused.
+fields = {"lookup": lookup, "join": join_hash, "description": "eA==", "id": "0" * 32}
+for name in fields:
+    for bad in ("\u0000", "\u001b[2J", "a\u0000b", "\u0007\u0008"):
+        b = dict(fields)
+        b[name] = fields[name][:4] + bad
+        st, ans = raw("POST", b"sessions", json.dumps(b).encode(), {**JSON, b"X-Training-Token": tok})
+        binary_case("POST sessions, %s holding %r" % (name, bad), st, ans)
+for raw_body in (b'{"lookup": "\xff\xfe\xfd", "join": "x"}', b'{"description": "\xc0\x80"}',
+                 b'{"lookup": "\xed\xa0\x80"}', os.urandom(512), b"\x00" * 64, b"\x1f\x8b\x08\x00" + os.urandom(64)):
+    for route in (b"sessions", b"sessions/%s/members" % s.encode(), b"sessions/%s/objects" % s.encode(),
+                  b"sessions/%s/bans" % s.encode()):
+        st, ans = raw("POST", route, raw_body, {**JSON, b"X-Training-Token": tok})
+        binary_case("POST %s with a body of %d bytes not JSON in UTF-8" % (route.decode(), len(raw_body)), st, ans)
+for name, value in (("key_id", "\u0000" * 32), ("join_key", JOIN[:8] + "\u001b"), ("keys", ["\u0000"]),
+                    ("drop", ["\u00ff" * 32]), ("keys", [{"a": 1}]), ("drop", "\u0000")):
+    route = {"key_id": b"members", "join_key": b"members", "keys": b"bans", "drop": b"objects"}[name]
+    b = joining(key) if route == b"members" else {}
+    b[name] = value
+    st, ans = raw("POST", b"sessions/%s/%s" % (s.encode(), route), json.dumps(b).encode(),
+                  {**JSON, b"X-Training-Token": student.encode()})
+    binary_case("POST sessions/*/%s, %s holding %r" % (route.decode(), name, value), st, ans)
+for path in (b"sessions/%00", b"sessions/" + b"%ff" * 32, b"sessions/%s%%00" % s.encode(),
+             b"sessions/%s/boxes/%%00all" % s.encode(),
+             b"sessions/%s/objects/%s/chunks/%%00" % (s.encode(), b"0" * 32),
+             b"sessions/%s/boxes/all?after=%%00" % s.encode(), b"sessions/%s/boxes/all?after[]=1" % s.encode(),
+             b"sessions/%s/poll?key[]=1&own=0" % s.encode(), b"sessions/%s/poll?key=%s&own=%%ff" % (s.encode(),
+             key.encode()), b"sessions/%s/poll?space[]=1" % s.encode(), b"sessions?lookup[]=1",
+             b"sessions?lookup=%00" + b"0" * 31):
+    st, ans = raw("GET", path, b"", {b"X-Training-Token": student.encode()})
+    binary_case("GET %s" % path.decode(), st, ans, "route" if b"%" in path.split(b"?")[0] else None)
+st, ans = raw("DELETE", b"sessions/%s/boxes/all?through[]=1" % s.encode(), b"", {b"X-Training-Token": tok})
+binary_case("DELETE a box through an array", st, ans)
+for token in (b"\x00" * 64, b"\xff" * 64, b"\x1b[2J" + b"0" * 60, master.encode()[:63] + b"\x00"):
+    st, ans = raw("GET", b"sessions/%s" % s.encode(), b"", {b"X-Training-Token": token})
+    binary_case("a token of bytes %r" % token[:6], st, ans)
+st, ans = raw("PUT", b"sessions/%s/objects/%s/chunks/0" % (s.encode(), b"f" * 32), os.urandom(256),
+              {b"X-Training-Token": student.encode(), b"Content-Type": b"application/json"})
+binary_case("a chunk sent as JSON", st, ans)
+failed = [(w, st) for w, st, ans, error in binary_cases
+          if not (400 <= st < 500 and isinstance(ans, dict) and ans.get("error")
+                  and (error is None or ans.get("error") == error))]
+check(not failed, "binary streams in bodies, paths, queries and tokens get an answer of the 4xx family in JSON (%d "
+      "requests%s)" % (len(binary_cases), "" if not failed else "; " + "; ".join("%s: %d" % f for f in failed[:4])))
+if php_log:
+    with open(php_log, "rb") as f:
+        f.seek(log_before)
+        written = [line for line in f.read().split(b"\n") if b"PHP " in line or b"training relay:" in line]
+    check(not written, "and none of them writes to the log of PHP (%s)" % (written[:2] if written else "nothing"))
+
 
 check(call(student, "DELETE", "sessions/%s" % s)[0] == 403, "a member cannot close the session")
 check(call(master, "DELETE", "sessions/%s" % s)[0] == 200, "the owner closes it")

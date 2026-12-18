@@ -3003,8 +3003,9 @@ namespace albireo
                 first = false;
                 first_token = std::chrono::steady_clock::now();
             }
-            const std::string out = kind == ALBIREO_EVENT_REASONING ? reasoning_restorer.feed(text)
-                                                                     : content_restorer.feed(text);
+            // A NUL character an engine writes goes out as U+FFFD, as from the engines of Albireo (1.1.9).
+            const std::string out = json::without_nul(kind == ALBIREO_EVENT_REASONING ? reasoning_restorer.feed(text)
+                                                                                       : content_restorer.feed(text));
             if (!out.empty()) j->sink(kind, out);
         };
         /*
@@ -3361,9 +3362,9 @@ namespace albireo
             web_searches = responses.web_searches;
         }
         // The substitutes that the end of the answer completes, then the end itself.
-        const std::string reasoning_rest = reasoning_restorer.finish();
+        const std::string reasoning_rest = json::without_nul(reasoning_restorer.finish());
         if (!reasoning_rest.empty()) j->sink(ALBIREO_EVENT_REASONING, reasoning_rest);
-        const std::string content_rest = content_restorer.finish();
+        const std::string content_rest = json::without_nul(content_restorer.finish());
         if (!content_rest.empty()) j->sink(ALBIREO_EVENT_CONTENT, content_rest);
         const auto now = std::chrono::steady_clock::now();
         const double prompt_ms = std::chrono::duration<double, std::milli>(first_token - started).count();

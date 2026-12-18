@@ -71,12 +71,14 @@
 
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/http_fetch.h"
+#include "../common/version.h"
 #include "../core/checkpoint_store.h"
 #include "../core/corpus.h"
 #include "../core/dialogue.h"
 #include "../core/distillation.h"
 #include "../core/inventory.h"
 #include "../core/journal.h"
+#include "../core/policy.h"
 #include "../core/keys.h"
 #include "../core/model.h"
 #include "../core/training_host.h"
@@ -212,6 +214,20 @@ namespace
         // account that staged the session.
         std::mutex taken_m;
         std::vector<std::string> taken_reads;
+        // The fingerprint this computer gives every architecture, as a release that builds them otherwise would, or
+        // "" for the one of its own release (0.13.0).
+        struct release_mark
+        {
+            std::mutex m;
+            std::string fingerprint;
+        };
+        std::shared_ptr<release_mark> release = std::make_shared<release_mark>();
+
+        void other_release(bool other)
+        {
+            std::lock_guard<std::mutex> lock(release->m);
+            release->fingerprint = other ? std::string(64, '0') : std::string();
+        }
 
         computer(const std::string& root, const std::string& name, const std::string& worker_program,
             const std::string& relay, const std::string& text_)
@@ -317,6 +333,11 @@ namespace
                 return read_file_link_free(path, root, bytes, bound);
             };
             s.generated_documents = [this] { return generated; };
+            const std::shared_ptr<release_mark> mark = release;
+            s.architecture_fingerprint = [mark](const std::string&) {
+                std::lock_guard<std::mutex> lock(mark->m);
+                return mark->fingerprint;
+            };
             s.common_documents = [this] { return common; };
             // The models of the Albireo of this computer: the container of the test, "test-model", when it holds it.
             s.base_model_path = [this](const std::string& id) {
@@ -407,7 +428,8 @@ namespace
         minutes of a pause in the middle of its dialogues and is prepared again, a new teacher clears what the
         former one was, a workspace without room refuses a teacher before it is prepared, a teacher that fails is
         tried again after ten minutes, then after twenty, one that fails after writing dialogues after ten minutes
-        each time, every preparation is released, and no event names a teacher.
+        each time, an error the generation cannot handle stops it until a new teacher comes, ten minutes at most,
+        every preparation is released, and no event names a teacher.
     */
     void check_student_generation(const std::string& root)
     {
@@ -431,6 +453,9 @@ namespace
         teacher_services t;
         t.prepare = [&](const std::string& model, const local_policy&, const std::function<bool()>&) {
             ++prepared;
+            // The preparation of the last teacher throws what the generation cannot handle.
+            if (model == "teacher-f")
+                throw 1;
             teacher_services::preparation p;
             if (model == "teacher-a" || model == "teacher-b" || model == "teacher-e")
             {
@@ -484,7 +509,8 @@ namespace
         pause_at = 3;
         g.set_teacher("teacher-a");
         rest();
-        const bool waited = prepared == 0 && asked == 0 && g.snapshot().state == "generating";
+        const bool waited = prepared == 0 && asked == 0 && g.snapshot().state == "generating" &&
+            g.snapshot().teacher == "teacher-a";
         // The protection lets the computer compute, then pauses it after three questions.
         allowed = true;
         const bool paused = eventually([&] { return asked >= 3 && !allowed; }, 30);
@@ -512,7 +538,7 @@ namespace
         g.set_teacher("teacher-b");
         const bool done_b = eventually([&] {
             const student_generation::state st = g.snapshot();
-            return st.state == "ready" && st.dialogues == 16 && st.name == "Teacher Beta";
+            return st.state == "ready" && st.dialogues == 16 && st.name == "Teacher Beta" && st.teacher == "teacher-b";
         }, 120);
         const int before = prepared;
         room = 0;
@@ -523,9 +549,9 @@ namespace
         }, 30);
         const student_generation::state c = g.snapshot();
         check(done_b && no_room && prepared == before && c.name.empty() && c.publisher.empty() &&
-              c.license.empty() && c.dialogues == 16,
-              "a new teacher clears what the former one was, and a workspace without room refuses it before it is "
-              "prepared");
+              c.license.empty() && c.dialogues == 16 && c.teacher == "teacher-c",
+              "a new teacher clears what the former one was, the state naming the teacher it tells of, and a "
+              "workspace without room refuses it before it is prepared");
 
         // A teacher that fails is tried again after ten minutes, then after twenty.
         room = 1LL << 30;
@@ -563,13 +589,41 @@ namespace
         rest();
         now += 610;
         const bool echo_third = eventually([&] { return prepared == before + 6; }, 10);
+        /*
+            An error the generation cannot handle ends it for ten minutes of the clock of the computer, which the
+            clock of the test does not shorten: a new teacher ends the wait, the second one ready at once with its
+            dialogues written.
+        */
+        g.set_teacher("teacher-f");
+        const bool unhandled = eventually([&] {
+            const student_generation::state st = g.snapshot();
+            return st.state == "unavailable" && st.reason == "failed" && st.teacher == "teacher-f" &&
+                prepared == before + 7 && released == prepared;
+        }, 30);
+        // The same teacher keeps the generation waiting, and the log tells the error.
+        rest();
+        rest();
+        const student_generation::state waiting = g.snapshot();
+        bool told = false;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            for (const std::string& e : events)
+                told = told || e.find("stopped on an error") != std::string::npos;
+        }
+        const bool kept_waiting = waiting.state == "unavailable" && waiting.teacher == "teacher-f" &&
+            prepared == before + 7 && told;
+        g.set_teacher("teacher-b");
+        const bool taken_at_once = eventually([&] {
+            const student_generation::state st = g.snapshot();
+            return st.state == "ready" && st.teacher == "teacher-b" && prepared == before + 7;
+        }, 30);
         g.stop();
         bool named = false;
         {
             std::lock_guard<std::mutex> lock(m);
             for (const std::string& e : events)
-                for (const char* word : {"teacher-a", "teacher-b", "teacher-d", "teacher-e", "Teacher Alpha",
-                                         "Teacher Beta", "Teacher Echo", "Northwind"})
+                for (const char* word : {"teacher-a", "teacher-b", "teacher-c", "teacher-d", "teacher-e",
+                                         "teacher-f", "Teacher Alpha", "Teacher Beta", "Teacher Echo", "Northwind"})
                     named = named || e.find(word) != std::string::npos;
         }
         check(failed && not_yet && second && not_yet_again && third && released == prepared && !named,
@@ -577,6 +631,185 @@ namespace
               "and no event names a teacher");
         check(echo_failed && held_once > held_before && echo_again && echo_third,
               "a teacher that fails after writing dialogues is tried again after ten minutes each time");
+        check(unhandled && kept_waiting && taken_at_once,
+              "an error the generation cannot handle stops it, the log telling it, as long as its teacher stays, ten "
+              "minutes at most, and a new teacher is taken at once");
+        /*
+            What the window of the student tells of its teacher (0.12.0): a teacher the generation has not taken yet
+            has no state, nor the name, the publisher or the license of the former one, which it shows once taken.
+        */
+        {
+            student_runner::status engine;
+            engine.teacher = "teacher-b";
+            engine.teacher_rule = "assigned";
+            engine.teacher_count = 2;
+            student_generation::state former;
+            former.teacher = "teacher-a";
+            former.state = "unavailable";
+            former.reason = "license";
+            former.name = "Teacher Alpha";
+            former.publisher = "Northwind Labs";
+            former.license = "CC BY-NC 4.0";
+            former.dialogues = 16;
+            former.target = 16;
+            const json waiting_view = student_teacher_view(engine, former);
+            engine.teacher = "teacher-a";
+            const json taken_view = student_teacher_view(engine, former);
+            check(waiting_view["state"].as_string().empty() && !waiting_view.contains("reason") &&
+                  waiting_view["model"].as_string() == "teacher-b" && waiting_view["name"].as_string().empty() &&
+                  waiting_view["publisher"].as_string().empty() && waiting_view["license"].as_string().empty() &&
+                  waiting_view["dialogues"].as_int(-1) == 16 && waiting_view["rule"].as_string() == "assigned" &&
+                  waiting_view["teachers"].as_int(-1) == 2 && taken_view["state"].as_string() == "unavailable" &&
+                  taken_view["reason"].as_string() == "license" && taken_view["name"].as_string() == "Teacher Alpha" &&
+                  taken_view["publisher"].as_string() == "Northwind Labs" &&
+                  taken_view["license"].as_string() == "CC BY-NC 4.0",
+                  "the window of a student names nothing of a teacher its generation has not taken yet, and all of it "
+                  "once taken");
+        }
+    }
+
+    /*
+        The probabilities of the teachers in the generation of a student (0.17.0): each answer the plan keeps is
+        scored, the event of the pass counting them; a scoring that a pause of the protection cuts short waits for the
+        end of the pause, the teacher given back after two minutes being prepared again first, and a teacher that
+        cannot be prepared again ends the generation, which asks it nothing more.
+    */
+    void check_student_scoring(const std::string& root)
+    {
+        const std::string folder = join_path(root, "scoring");
+        make_dirs(join_path(folder, "state"));
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(join_path(folder, "workspace"), install);
+        journal j(join_path(folder, "state/training.db"));
+        workspace ws(join_path(folder, "workspace"), install, j, 1LL << 30);
+        master_rules rules;
+        rules.generated = true;
+        const std::string session = to_hex(random_bytes(16));
+        const std::shared_ptr<student_corpus> corpus = std::make_shared<student_corpus>(j, ws, session,
+            random_bytes(32), local_policy(), rules);
+
+        std::atomic<bool> allowed{true}, refuse{false};
+        std::atomic<long long> now{1000000};
+        std::atomic<int> prepared{0}, released{0}, asked{0}, scorings{0}, pause_at{-1};
+        std::mutex m;
+        std::vector<std::string> events;
+        teacher_services t;
+        t.prepare = [&](const std::string&, const local_policy&, const std::function<bool()>&) {
+            ++prepared;
+            teacher_services::preparation p;
+            if (refuse)
+            {
+                p.reason = "failed";
+                p.detail = "the download of the model ended";
+            }
+            return p;
+        };
+        t.ask = [&](const std::string&, const std::string& instructions, const std::string& question, long long,
+                    double, unsigned long seed, const std::function<bool()>&) {
+            ++asked;
+            return test_answer(instructions, question, seed);
+        };
+        t.score = [&](const std::string&, const std::string&, const std::vector<dialogue_turn>&,
+                      const std::string& answer, const std::function<bool()>&) {
+            teacher_scores out;
+            // The protection pauses the computer in the middle of a scoring, which ends cut short, and the teacher
+            // cannot be prepared again afterwards.
+            if (++scorings == pause_at.load())
+            {
+                refuse = true;
+                allowed = false;
+                out.error = "stopped";
+                return out;
+            }
+            // Tokens of four bytes at most, each of a probability of one half.
+            for (size_t at = 0; at < answer.size(); at += 4)
+            {
+                out.bytes.push_back(static_cast<int>(std::min<size_t>(4, answer.size() - at)));
+                out.log_probs.push_back(-0.6931472f);
+            }
+            out.ok = true;
+            return out;
+        };
+        t.release = [&] { ++released; };
+        t.allowed = [&] { return allowed.load(); };
+        distillation_settings settings;
+        settings.dialogues = 6;
+        settings.languages = {"en"};
+        settings.max_answer_tokens = 128;
+        settings.probabilities = true;
+        student_generation g(t, corpus, session, settings, [] { return local_policy(); },
+            [&](const std::string& e) {
+                std::lock_guard<std::mutex> lock(m);
+                events.push_back(e);
+            },
+            [&] { return now.load(); }, [] { return 1LL << 30; });
+        const auto eventually = [](const std::function<bool()>& done, int seconds_at_most) {
+            for (int k = 0; k < 10 * seconds_at_most && !done(); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            return done();
+        };
+        const auto rest = [] { std::this_thread::sleep_for(std::chrono::milliseconds(1500)); };
+        const auto told = [&](const std::string& what) {
+            std::lock_guard<std::mutex> lock(m);
+            for (const std::string& e : events)
+                if (e.find(what) != std::string::npos)
+                    return true;
+            return false;
+        };
+        g.start();
+
+        // A teacher whose answers all have their probabilities.
+        g.set_teacher("teacher-p");
+        const bool written = eventually([&] {
+            const student_generation::state st = g.snapshot();
+            return st.state == "ready" && st.dialogues == 6;
+        }, 120);
+        long long carried = 0, plain = 0;
+        corpus->dialogues()->for_each([&](std::string& d) {
+            if (carries_scores(d))
+                ++carried;
+            else
+                ++plain;
+            return true;
+        });
+        const int scored_first = scorings;
+        check(written && carried > 0 && scored_first > 0 && told("answers of this pass have their probabilities") &&
+              !told("; 0 answers of this pass"),
+              "a student scores each answer it keeps with its teacher, and the event of the pass counts them (" +
+              std::to_string(carried) + " dialogues with probabilities, " + std::to_string(plain) + " without, " +
+              std::to_string(scored_first) + " scorings)");
+
+        // A second teacher, paused in its second scoring, given back after two minutes, cannot be prepared again.
+        const int prepared_before = prepared, released_before = released;
+        pause_at = scored_first + 2;
+        g.set_teacher("teacher-q");
+        const bool paused = eventually([&] { return !allowed.load(); }, 60);
+        rest();
+        // Two minutes of pause give the teacher back to Albireo.
+        for (int k = 0; k < 5 && released == released_before; ++k)
+        {
+            now += 130;
+            rest();
+        }
+        const bool given_back = released == released_before + 1 && prepared == prepared_before + 1;
+        const int asked_before = asked;
+        allowed = true;
+        const bool ended = eventually([&] {
+            const student_generation::state st = g.snapshot();
+            return st.state == "unavailable" && st.reason == "failed" && st.teacher == "teacher-q";
+        }, 30);
+        rest();
+        // The preparation refused is released as well.
+        const bool asked_no_more = asked == asked_before && prepared == prepared_before + 2 &&
+            released == released_before + 2;
+        g.stop();
+        check(paused && given_back && ended && asked_no_more &&
+              told("cannot write on this computer again (failed)"),
+              "a scoring cut short by a pause waits for its end, the teacher given back and prepared again first, and "
+              "a teacher that cannot be prepared again ends the generation without another question (" +
+              std::to_string(prepared.load() - prepared_before) + " preparations, " +
+              std::to_string(released.load() - released_before) + " releases, " +
+              std::to_string(asked.load() - asked_before) + " questions after the pause)");
     }
 
     /*
@@ -641,7 +874,9 @@ namespace
         t.release = [&] { ++released; };
         t.allowed = [] { return true; };
         distillation_settings settings;
-        settings.dialogues = 12;
+        // Forty dialogues: about half of them stand on a passage, so that none on a passage would come once in about
+        // 10^11 runs.
+        settings.dialogues = 40;
         settings.languages = english;
         settings.max_answer_tokens = 128;
         settings.passage_chars = 200;
@@ -697,15 +932,27 @@ namespace
         const bool done = eventually([&] {
             now += 61;
             const student_generation::state st = g.snapshot();
-            return st.state == "ready" && st.dialogues == 12;
+            return st.state == "ready" && st.dialogues == 40;
         }, 120);
+        /*
+            A dialogue on a passage of the documents of a language: each line of those documents holds one of its
+            words at least, so that a passage of any of their lines counts, whatever lines the plan gathered.
+        */
+        const auto holds_any = [](const std::string& text, const std::vector<std::string>& words) {
+            for (const std::string& word : words)
+                if (text.find(word) != std::string::npos)
+                    return true;
+            return false;
+        };
+        const std::vector<std::string> english_words = {"harbour", "auction hall", "quays", "lighthouse",
+            "town council", "estuary", "winners"};
+        const std::vector<std::string> french_words = {"vieille ville", "halle aux", "quais furent"};
         size_t on_passages = 0, total = 0, on_french = 0, on_harbour = 0;
         corpus->dialogues()->for_each([&](std::string& text) {
             ++total;
-            if (text.find("harbour") != std::string::npos || text.find("town council") != std::string::npos ||
-                    text.find("rowing boats") != std::string::npos || text.find("auction hall") != std::string::npos)
+            if (holds_any(text, english_words))
                 ++on_passages;
-            if (text.find("vieille ville") != std::string::npos)
+            if (holds_any(text, french_words))
                 ++on_french;
             return true;
         });
@@ -722,12 +969,11 @@ namespace
         const bool rewritten = eventually([&] {
             now += 61;
             const student_generation::state st = g.snapshot();
-            return st.state == "ready" && st.dialogues == 12 && prepared == 2;
+            return st.state == "ready" && st.dialogues == 40 && prepared == 2;
         }, 120);
         g.stop();
         corpus->dialogues()->for_each([&](std::string& text) {
-            if (text.find("harbour") != std::string::npos || text.find("town council") != std::string::npos ||
-                    text.find("rowing boats") != std::string::npos || text.find("auction hall") != std::string::npos)
+            if (holds_any(text, english_words))
                 ++on_harbour;
             return true;
         });
@@ -735,7 +981,7 @@ namespace
               "the corpus tells nothing of its documents before its first inventory, then gives those of the "
               "languages asked for within the bound of a reading (" + std::to_string(looked.load()) + " looks, " +
               std::to_string(bounded_bytes) + " bytes)");
-        check(done && on_passages > 0 && on_passages < total && on_french == 0,
+        check(done && on_passages > 0 && on_passages < static_cast<size_t>(settings.dialogues) && on_french == 0,
               "a student that writes examples on its documents prepares its teacher once they are known, then "
               "writes dialogues on their passages beside the questions of the component (" +
               std::to_string(on_passages) + " of " + std::to_string(total) + ")");
@@ -1360,6 +1606,27 @@ namespace
         request["min_contribution"] = 0.4;
         check(bounded && master_request::from_json(request).min_contribution == 0.4,
             "a master excludes the students under a contribution of 0.9 at most");
+        // The adapters of a model of Albireo learn without the probabilities of the teachers (0.17.0).
+        json tuning = json::object();
+        tuning["objective"] = "fine_tuning";
+        tuning["base_model"] = "model-x";
+        tuning["teachers"] = json::array();
+        json teacher = json::object();
+        teacher["model"] = "teacher-x";
+        tuning["teachers"].push_back(teacher);
+        distillation_settings g;
+        g.languages = {"fr"};
+        g.max_answer_tokens = 256;
+        tuning["generation"] = g.to_json();
+        bool plain_tuning = true;
+        try { master_request::from_json(tuning); }
+        catch (const schema_error&) { plain_tuning = false; }
+        g.probabilities = true;
+        tuning["generation"] = g.to_json();
+        bool adapters_refused = false;
+        try { master_request::from_json(tuning); }
+        catch (const schema_error&) { adapters_refused = true; }
+        check(plain_tuning && adapters_refused, "a master of adapters asks its teachers for no probabilities");
     }
 
     /*
@@ -2050,6 +2317,32 @@ namespace
         check(same && created(*master.host, session), "a host started again creates the session under the same name, "
             "a name the relay holds already counting as created");
 
+        /*
+            A session of a form of its architecture that the release of its master builds otherwise (0.13.0): started
+            again under such a release, which the record of a session created by an earlier one does not name, the
+            master dissolves it, its students told.
+        */
+        {
+            master.host.reset();
+            const std::string record_path = join_path(master.folder, "state/host.record");
+            std::string sealed;
+            read_file(record_path, sealed, 1 << 26);
+            json record = json::parse_or_null(sealed.size() > 7 ? sealed.substr(7) : std::string());
+            const bool checked_here = record["masters"][session]["release"].as_string() == ALBIREO_TRAINING_VERSION &&
+                record["masters"][session]["fingerprint"].as_string().size() == 64;
+            record["masters"][session].erase("release");
+            write_file_atomic(record_path, "sealed:" + record.dump());
+            master.other_release(true);
+            master.start(fake.base());
+            master.other_release(false);
+            bool told = false;
+            const json st = master.host->status();
+            for (const json& e : st["events"].elements())
+                told = told || e.as_string().find("trains a form of") != std::string::npos;
+            check(checked_here && told, "a session of a form of its architecture that the release of its master builds "
+                "otherwise is dissolved at its next start");
+        }
+
         // A session the relay refuses for its grant: its files go outside the lock while the status answers.
         master.purge_delay_ms = 2000;
         master_request refused_request = r;
@@ -2194,6 +2487,7 @@ int main(int argc, char** argv)
         {
             const std::string scratch = join_path(argv[2], "host-" + to_hex(random_bytes(4)));
             check_student_generation(scratch);
+            check_student_scoring(scratch);
             check_student_passages(scratch);
             check_corpus_during_inventory(scratch);
             check_student_restarts(scratch);
@@ -2716,7 +3010,7 @@ int main(int argc, char** argv)
             master.host->destroy_schema(other_next);
             master.host->destroy_schema(budget_session);
             // The next version of the default schema, from its state, under the rules of a fine tuning: the schema
-            // paused, its state stays the same before the version and after it.
+            // paused, its rounds come to rest before the version.
             master.host->pause_master(def);
             // The status is kept while its lists are read: a range over a part of a temporary would outlive it.
             const auto digest_of = [&](const std::string& s) {
@@ -2747,14 +3041,20 @@ int main(int argc, char** argv)
             {
                 folder_refused = std::string(e.what()).find("keeps the tokenizer of its schema") != std::string::npos;
             }
+            // The message is thrown before the version marks or pauses the former one, as new_version() orders it.
+            check(folder_refused, "a version that names a folder for its tokenizer is refused");
             /*
-                The message is thrown before the version marks or pauses the former one, which the order of
-                new_version() shows; the schema, which the test paused above, keeps its state.
+                The version starts from the state the schema accepted last when it opens: a round under way of the
+                former version that outlived the readings above, on a computer busy elsewhere, ends after it and is
+                not handed on (master_engine::pause()). The states read just before the version and just after it
+                bracket the state it starts from, the same state when no round ended in between.
             */
-            check(folder_refused && digest_of(def) == reached,
-                "a version that names a folder for its tokenizer is refused, its schema keeping its state");
+            const std::string before_version = digest_of(def);
             const std::string v2 = master.host->new_version(def, tuned)["session"].as_string();
             const std::string after_version = digest_of(def);
+            const auto from_state = [&](const std::string& d) {
+                return !d.empty() && (d == before_version || d == after_version);
+            };
             std::string v2_digest;
             const bool started = wait_until([&] {
                 v2_digest = digest_of(v2);
@@ -2770,13 +3070,14 @@ int main(int argc, char** argv)
                 return true;
             }, 300, all);
             const json after = master.host->status();
-            if (!(still && started && v2_digest == reached && reached == after_version && followed && former_gone))
-                std::printf("     still %d started %d digests %s %s %s followed %d gone %d; first %s; second %s\n",
-                    still, started, reached.c_str(), after_version.c_str(), v2_digest.c_str(), followed, former_gone,
-                    first.host->status()["student"].dump().c_str(), second.host->status()["student"].dump().c_str());
+            if (!(still && started && from_state(v2_digest) && followed && former_gone))
+                std::printf("     still %d started %d digests %s %s %s %s followed %d gone %d; first %s; second %s\n",
+                    still, started, reached.c_str(), before_version.c_str(), after_version.c_str(), v2_digest.c_str(),
+                    followed, former_gone, first.host->status()["student"].dump().c_str(),
+                    second.host->status()["student"].dump().c_str());
             if (!followed || !former_gone)
                 std::printf("     pool: %s\n", master.host->status()["schemas"].dump().substr(0, 3000).c_str());
-            check(still && started && v2_digest == reached && reached == after_version && followed && former_gone &&
+            check(still && started && from_state(v2_digest) && followed && former_gone &&
                   after["master"]["session"].as_string() == v2 && after["master"]["version"].as_int(0) == 2 &&
                   after["master"]["default"].as_bool(false) &&
                   after["master"]["objective"].as_string() == "fine_tuning",
@@ -2831,6 +3132,14 @@ int main(int argc, char** argv)
         student_request join;
         join.offer.memory_mb = 4096;
         join.offer.tokens_per_second = 100;
+        // A computer whose release builds the architecture otherwise does not take the session, and says why.
+        first.other_release(true);
+        std::string other_form;
+        try { first.host->join_session(join); }
+        catch (const std::runtime_error& e) { other_form = e.what(); }
+        first.other_release(false);
+        check(other_form.find("does not build") != std::string::npos && !first.host->status().contains("student"),
+            "a student whose release builds the architecture of the session otherwise does not take it, and says why");
         check(first.host->join_session(join)["session"].as_string() == session &&
               second.host->join_session(join)["session"].as_string() == session,
             "each student finds the session of the master it pinned and subscribes");
@@ -2857,6 +3166,125 @@ int main(int argc, char** argv)
         const auto master_rounds = [&]() { return master.host->status()["master"]["rounds"].as_int(0); };
         const bool started = wait_until([&] { return master_rounds() >= 2; }, 600, all);
         check(started, "the session takes its first rounds (" + std::to_string(master_rounds()) + ")");
+        /*
+            The journal of a student tells the bytes of the updates it sends, here on the documents of the computer,
+            with no summary of curvature (0.12.0): among the events of its status, each starting with its time, those
+            between the join of the session, or its resumption, and its end.
+        */
+        const auto told_upload = [](const json& st, const std::string& of, const std::string& curvature) {
+            bool in = false;
+            for (const json& e : st["events"].elements())
+            {
+                const std::string text = e.as_string();
+                if (text.find(" student: session " + of + " joined") != std::string::npos ||
+                        text.find(" student: session " + of + " resumed from its checkpoint") != std::string::npos)
+                    in = true;
+                else if (text.find(" student: session " + of + " ended") != std::string::npos)
+                    in = false;
+                else if (in && text.find(" student: the update of round ") != std::string::npos &&
+                        text.find(" bytes, " + curvature) != std::string::npos)
+                    return true;
+            }
+            return false;
+        };
+        check(started && wait_until([&] { return told_upload(second.host->status(), session, "with no summary"); },
+            120, all), "the journal of a student tells the bytes of the updates it sends on its documents");
+
+        /*
+            The configuration of the students (0.14.0): the master gives it, each member receives it sealed and its host
+            keeps it under the identity it follows; the state a computer tells comes back to the pool of the master, and
+            a computer that leads nothing gives no configuration.
+        */
+        {
+            const managed_configuration given = managed_configuration::from_json(json::parse_or_null(
+                R"({"policy":{"max_file_mb":30},"resources":{"idle_minutes":0},"collection":true})"));
+            const long long revision = master.host->set_managed(given);
+            bool student_gives_none = false;
+            try { first.host->set_managed(given); }
+            catch (const std::runtime_error&) { student_gives_none = true; }
+            const bool received = wait_until([&] {
+                return first.host->managed_received()["revision"].as_int() == revision &&
+                    second.host->managed_received()["revision"].as_int() == revision; }, 180, all);
+            const json in = first.host->managed_received();
+            check(revision > 0 && student_gives_none && received && in["identity"].as_string() == identity &&
+                managed_configuration::from_json(in["configuration"]).to_json() == given.to_json() &&
+                master.host->status()["managed"]["revision"].as_int() == revision,
+                "the configuration of the students reaches each member, kept under the identity it follows");
+            json state = json::parse_or_null(R"({"follow":true,"revision":0,"deviations":["policy.max_file_mb"],)"
+                R"("unread":[1],"import_unread":false})");
+            state["revision"] = revision;
+            first.host->set_managed_state(state);
+            bool out_of_form = false;
+            json wrong = state;
+            wrong["deviations"] = json::parse_or_null(R"(["policy.no_such_member"])");
+            try { first.host->set_managed_state(wrong); }
+            catch (const std::exception&) { out_of_form = true; }
+            /*
+                The member of the pool that tells this state, the first student alone telling one: a computer that
+                joins on request names neither its computer nor its identity in the pool.
+            */
+            // The status held while its pool is read: a loop over a member of a temporary would read freed memory.
+            const auto told = [&] {
+                const json st = master.host->status();
+                for (const json& schema : st["schemas"].elements())
+                    for (const json& m : schema["pool"].elements())
+                        if (m["managed"] == state)
+                            return true;
+                return false;
+            };
+            const bool reached = wait_until(told, 180, all);
+            const json first_status = first.host->status();
+            // What each side holds when the state does not come, for the diagnosis of a run with the relay.
+            std::string seen;
+            if (!reached)
+            {
+                const json st = master.host->status();
+                for (const json& schema : st["schemas"].elements())
+                    for (const json& m : schema["pool"].elements())
+                        seen += " [" + m["managed"].dump() + "]";
+                seen += " student " + first_status["student"]["session"].as_string() + " accepted " +
+                    (first_status["student"]["accepted"].as_bool(false) ? "yes" : "no") + " last error " +
+                    first_status["student"]["last_error"].as_string();
+            }
+            check(out_of_form && reached && first_status["managed_state"] == state,
+                "the state of the configuration on a computer reaches the pool of its master, and one out of its form "
+                "is refused" + (reached ? std::string() : " (pool:" + seen + ")"));
+            // A second revision covers the first one, and an equal one given again by a start sends nothing new.
+            const long long next = master.host->set_managed(managed_configuration::from_json(json::parse_or_null(
+                R"({"policy":{"max_file_mb":20}})")));
+            const bool covered = next > revision && wait_until([&] {
+                return second.host->managed_received()["revision"].as_int() == next; }, 180, all);
+            const json covering = second.host->managed_received()["configuration"];
+            check(covered && covering["policy"]["max_file_mb"].as_int() == 20 && !covering.contains("resources") &&
+                  !covering.contains("collection"),
+                "a new revision of the configuration covers the former one whole, the parts it leaves out given no "
+                "more");
+            /*
+                What the service of a student does with the revision it follows (apply_managed()): the policy of the
+                revision over its own. One that changes its documents, here their bound, starts the subscription again
+                on a dataset of that policy, the dataset of the former policy released; its next inventory gives the
+                worker its documents, and the subscription goes on in its session.
+            */
+            const auto area_of = [&](computer& c) {
+                std::string sealed;
+                read_file(join_path(c.folder, "state/host.record"), sealed, 1 << 26);
+                const json record = json::parse_or_null(sealed.size() > 7 ? sealed.substr(7) : std::string());
+                return record["student"]["area"].as_string();
+            };
+            const std::string area_before = area_of(second);
+            const managed_configuration followed = managed_configuration::from_json(
+                second.host->managed_received()["configuration"]);
+            const std::string left = second.host->apply_policy(followed.applied_to(second.services(relay).policy));
+            const bool restarted = wait_until([&] {
+                const std::string a = area_of(second);
+                return !a.empty() && a != area_before && second.host->status()["student"]["running"].as_bool(false);
+            }, 240, all);
+            const corpus_builder::counts read_anew = second.inventory();
+            check(left.empty() && !area_before.empty() && restarted && read_anew.used > 0 &&
+                  second.host->status()["student"]["subscribed"].as_bool(false),
+                "a revision followed that changes the documents starts the subscription again on a dataset of its "
+                "policy, whose documents the next inventory reads anew (" + std::to_string(read_anew.used) + ")");
+        }
 
         // The master and a student go down, and hosts started again on their folders go on.
         const json transfer_before = first.host->status()["transfer"];
@@ -3346,10 +3774,11 @@ int main(int argc, char** argv)
 
         /*
             A distillation whose students write their dialogues with the teachers their master lists (D25): the
-            master assigns them, each student starting on a draw; the second computer refuses the license of the
-            second teacher, which its master sees before it assigns it the first one, and a computer whose policy
-            writes no dialogue does not join. The models reach no record, description or event, each teacher is
-            given back once used, and the dialogues go with the purge of each subscription.
+            master assigns them, each student starting on a draw; the second computer writes its dialogues with the
+            first teacher, then refuses the license of the second, which its master sees, the former teacher ready
+            telling nothing of the new one (0.11.0), before it assigns it the first one again, and a computer whose
+            policy writes no dialogue does not join. The models reach no record, description or event, each teacher
+            is given back once used, and the dialogues go with the purge of each subscription.
         */
         {
             master_request taught = r;
@@ -3416,12 +3845,6 @@ int main(int argc, char** argv)
                 return !key_first.empty() && !key_second.empty();
             };
             const bool both_in = wait_until(members_known, 300, all);
-            // The second teacher for both: the second computer refuses its license, which its master sees.
-            if (both_in)
-            {
-                master.host->assign_teacher(key_first, 1);
-                master.host->assign_teacher(key_second, 1);
-            }
             const auto pool_line = [&](const std::string& key) {
                 const json st = master.host->status();
                 for (const json& schema : st["schemas"].elements())
@@ -3431,30 +3854,58 @@ int main(int argc, char** argv)
                                 return m;
                 return json();
             };
+            // The first teacher for the second computer, until both its window and its master read its dialogues
+            // written.
+            if (both_in)
+                master.host->assign_teacher(key_second, 0);
+            const bool first_written = both_in && wait_until([&] {
+                const json two = pool_line(key_second);
+                const json view = second.host->status()["student"]["teacher"];
+                return two["teacher"].as_int(-2) == 0 && two["teacher_state"].as_string() == "ready" &&
+                    view["model"].as_string() == "teacher-a" && view["state"].as_string() == "ready";
+            }, 600, all);
+            // The second teacher for both: the second computer refuses its license, which its master sees.
+            if (both_in)
+            {
+                master.host->assign_teacher(key_first, 1);
+                master.host->assign_teacher(key_second, 1);
+            }
+            // The pool of the master keeps the state a member reported last until its next report: the window of
+            // the first computer tells that the second teacher wrote its dialogues.
             const bool refusal_seen = both_in && wait_until([&] {
                 const json one = pool_line(key_first), two = pool_line(key_second);
+                const json own = first.host->status()["student"]["teacher"];
                 return one["teacher"].as_int(-2) == 1 && one["teacher_state"].as_string() == "ready" &&
+                    own["model"].as_string() == "teacher-b" && own["state"].as_string() == "ready" &&
                     two["teacher_state"].as_string() == "unavailable" &&
                     two["teacher_reason"].as_string() == "license";
             }, 600, all);
-            const json second_view = second.host->status()["student"]["teacher"];
+            const json second_status = second.host->status();
+            const json second_view = second_status["student"]["teacher"];
             // Each line of the pool tells the contribution of its member (D31).
             const json contribution = pool_line(key_first)["contribution"];
             check(contribution.is_object() && contribution["score"].as_double(-1) >= 0 &&
                   contribution["score"].as_double(-1) <= 1 && contribution["drawn"].as_int(-1) >= 0 &&
                   contribution["refused"].as_int(-1) == 0,
                 "the pool of the master tells the contribution of each member");
-            // What the master and the second computer saw, told when the check fails.
+            // What the master and both computers saw, told when the check fails.
             std::string seen;
             if (!refusal_seen)
             {
                 const json one = pool_line(key_first), two = pool_line(key_second);
-                seen = " (both in " + std::string(both_in ? "yes" : "no") + "; first: " +
-                    std::to_string(one["teacher"].as_int(-2)) + " " + one["teacher_state"].as_string() + "; second: " +
-                    two["teacher_state"].as_string() + " " + two["teacher_reason"].as_string() + "; its window: " +
-                    second_view["state"].as_string() + " " + second_view["reason"].as_string() + ")";
+                const auto window_of = [](const json& status) {
+                    const json& t = status["student"]["teacher"];
+                    return status.contains("student") ? t["model"].as_string() + " " + t["state"].as_string() + " " +
+                        t["reason"].as_string() : std::string("no subscription");
+                };
+                seen = " (both in " + std::string(both_in ? "yes" : "no") + "; the first teacher written " +
+                    std::string(first_written ? "yes" : "no") + "; first: " +
+                    std::to_string(one["teacher"].as_int(-2)) + " " + one["teacher_state"].as_string() +
+                    "; its window: " + window_of(first.host->status()) + "; second: " +
+                    std::to_string(two["teacher"].as_int(-2)) + " " + two["teacher_state"].as_string() + " " +
+                    two["teacher_reason"].as_string() + "; its window: " + window_of(second_status) + ")";
             }
-            check(refusal_seen && second_view["state"].as_string() == "unavailable" &&
+            check(first_written && refusal_seen && second_view["state"].as_string() == "unavailable" &&
                   second_view["license"].as_string() == "CC BY-NC 4.0" &&
                   second_view["publisher"].as_string() == "Northwind Labs",
                 "the teacher a master assigns writes the dialogues of its member, and a license the policy of a "
@@ -3487,6 +3938,11 @@ int main(int argc, char** argv)
                   first.prepared.load() == first.released.load() && second.prepared.load() == second.released.load(),
                 "both students write with the teacher their master assigns them, never with one their policy refuses, "
                 "give each teacher back, and reach the last round of the session");
+            // On dialogues that tell nothing of the computer, each update goes with its summary of curvature, and the
+            // journal of the student tells the bytes of both (0.12.0).
+            check(taught_ended && told_upload(first.host->status(), taught_session, "its summary of curvature "),
+                "the journal of a student tells the bytes of the updates it sends on its dialogues, and of their "
+                "summary of curvature");
             // No model of a teacher in the records, the descriptions or the events; no dialogue left after the purge.
             bool unnamed = true;
             for (computer* c : all)
@@ -3848,6 +4304,30 @@ int main(int argc, char** argv)
             60, all);
         check(waiting && resumed && third.host->status()["student"]["subscribed"].as_bool(false),
             "a checkpoint unreadable for a while is read again later, and the subscription goes on");
+        /*
+            Started again under a release that builds the architecture otherwise (0.13.0): the subscription leaves its
+            session with the reason abandoned, which its master hears, and purges; joined again under its own release,
+            the computer subscribes again.
+        */
+        third.host.reset();
+        third.other_release(true);
+        third.start(relay);
+        // Its runner sends the unsubscription, then the ticks purge the subscription.
+        const bool gave_up = wait_until([&] { return !third.host->status().contains("student"); }, 120, all);
+        const bool heard = wait_until([&] { return master.host->status()["master"]["members"].as_int(1) == 0; }, 120,
+            all);
+        third.other_release(false);
+        const std::string gave_up_for = third.host->status()["last_student"]["end_reason"].as_string();
+        check(gave_up && heard && gave_up_for == "abandoned",
+            "a subscription started again under a release that builds its architecture otherwise leaves its session, "
+            "which its master hears (" + gave_up_for + ")");
+        third.host->join_session(join2);
+        third.inventory();
+        const bool back = wait_until([&] {
+            return third.host->status()["student"]["subscribed"].as_bool(false) &&
+                master.host->status()["master"]["members"].as_int(0) == 1;
+        }, 300, all);
+        check(back, "joined again under its own release, the computer subscribes to the session again");
         // Altered while its host is down, it cannot be read at the next start: the subscription ends there and
         // purges.
         third.host.reset();

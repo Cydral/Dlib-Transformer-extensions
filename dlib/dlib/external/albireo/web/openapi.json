@@ -2,8 +2,8 @@
  "openapi": "3.0.3",
  "info": {
   "title": "Albireo Community Edition local interface",
-  "version": "1.1.7",
-  "description": "The interface of the Albireo service, served on https://localhost (port 8443 unless changed in the tray). The routes under /v1 follow the OpenAI interface, so that its client libraries work with base_url https://localhost:8443/v1 and any API key. The functions albireo-general, albireo-code and albireo-security name the models activated in the tray, albireo-background the model that comes with Albireo, or the default model of the catalog that stands for it, which the web application uses for its work in the background, and albireo-embedding the embedding model of the search in documents.\n\nThe administration routes require the token of the data folder of the service (admin.token) in the X-Albireo-Admin header.\n\nRequests carry JSON bodies of 64 MB and 524,288 values at most, with their length: a body without length is refused with 411, a longer one with 413, another type with 415. GET, HEAD, DELETE and OPTIONS take no body (400). While the JSON bodies being read at once hold the values of their budget, a route that reads one answers 503 with the code busy and a Retry-After of 2 seconds. An answer being written whose model has no memory left for its keys and values ends with the error code out_of_memory.\n\nBefore any route, the server refuses, as plain text: a request whose Host header names another server than this computer (421), a request whose Origin header names another origin than the local server (403), so that no web site drives the service through a browser, and a body of more than 8 MB while four such bodies are being read (503, with a Retry-After header).",
+  "version": "1.1.9",
+  "description": "The interface of the Albireo service, served on https://localhost (port 8443 unless changed in the tray). The routes under /v1 follow the OpenAI interface, so that its client libraries work with base_url https://localhost:8443/v1 and any API key. The functions albireo-general, albireo-code and albireo-security name the models activated in the tray, albireo-background the model that comes with Albireo, or the default model of the catalog that stands for it, which the web application uses for its work in the background, and albireo-embedding the embedding model of the search in documents.\n\nThe administration routes require the token of the data folder of the service (admin.token) in the X-Albireo-Admin header.\n\nRequests carry JSON bodies of 64 MB and 524,288 values at most, with their length: a body without length is refused with 411, a longer one with 413, another type with 415. GET, HEAD, DELETE and OPTIONS take no body (400). A string of a body, a member name included, that holds bytes outside UTF-8 or a NUL character is a binary stream where text is read: the request is refused with 400, the code binary_content and the place of the string in param, as messages[2].content, 200 bytes at most, (a member name) for a name and (the document) for a raw NUL character in the body. The escape of a lone surrogate reads as U+FFFD. A body is UTF-8: Windows PowerShell 5.1 sends a string body in ISO-8859-1 unless its type names charset=utf-8. While the JSON bodies being read at once hold the values of their budget, a route that reads one answers 503 with the code busy and a Retry-After of 2 seconds. An answer being written whose model has no memory left for its keys and values ends with the error code out_of_memory.\n\nBefore any route, the server refuses, as plain text: a request whose Host header names another server than this computer (421), a request whose Origin header names another origin than the local server (403), so that no web site drives the service through a browser, and a body of more than 8 MB while four such bodies are being read (503, with a Retry-After header).",
   "license": {
    "name": "Boost Software License 1.0",
    "url": "https://www.boost.org/LICENSE_1_0.txt"
@@ -1448,6 +1448,105 @@
     }
    }
   },
+  "/albireo/v1/score": {
+   "post": {
+    "tags": [
+     "Service"
+    ],
+    "summary": "Log probabilities of the tokens of a text for a model",
+    "description": "The natural log of the probability a language model of this computer gives each token of a text, after the tokens before it, for a distillation that compares texts rather than vocabularies. The body names the model as a completion does and gives either messages, whose last message, of the assistant, is the answer scored after the others rendered as a request that asks for it renders them, with its tools, or prompt, a text scored as it reads. The answer is scored as the model writes it without a reasoning, after what the model writes before an answer, such as the opening of the final channel of the channels format. albireo-relay is refused. The scores of a model whose weights are quantized, or of Qwen4, may vary with the passes that read the text: mostly in their last digits, more where a choice of experts or of positions that nearly tie changes.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "model"
+        ],
+        "properties": {
+         "model": {
+          "type": "string"
+         },
+         "messages": {
+          "type": "array",
+          "items": {
+           "$ref": "#/components/schemas/Message"
+          }
+         },
+         "prompt": {
+          "type": "string"
+         },
+         "tools": {
+          "type": "array",
+          "items": {
+           "type": "object"
+          },
+          "description": "The tools of the conversation, rendered in the prompt as for a completion"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The bytes each token of the text writes, which together write the text, and the log probability of each token, null for the first token of a text that a model without an opening token reads first, and for a value that is not finite",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "object": {
+           "type": "string"
+          },
+          "model": {
+           "type": "string"
+          },
+          "bytes": {
+           "type": "array",
+           "items": {
+            "type": "integer"
+           }
+          },
+          "logprobs": {
+           "type": "array",
+           "items": {
+            "type": "number",
+            "nullable": true
+           }
+          },
+          "usage": {
+           "type": "object",
+           "properties": {
+            "prompt_tokens": {
+             "type": "integer"
+            },
+            "total_tokens": {
+             "type": "integer"
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "A request the engine refuses: no answer to score, an image, the relay, a text whose tokens do not write it back, more than 262,144 tokens, or beyond the context of the model"
+     },
+     "404": {
+      "description": "The model is not active"
+     },
+     "500": {
+      "description": "The engine failed while it read the text"
+     },
+     "503": {
+      "description": "The engine was busy (engine_busy), the service is starting (starting) or the model is loading (model_loading), or the text was not scored to its end (not_scored)"
+     }
+    }
+   }
+  },
   "/albireo/v1/web/search": {
    "post": {
     "tags": [
@@ -2397,7 +2496,7 @@
       }
      },
      "400": {
-      "description": "Refused: no name or no length, a transfer that did not complete, or a file that is not a model",
+      "description": "Refused: no name or no length, a name that is not text (code binary_content, param name), a transfer that did not complete, or a file that is not a model",
       "content": {
        "application/json": {
         "schema": {

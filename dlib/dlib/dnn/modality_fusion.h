@@ -137,22 +137,19 @@ namespace dlib
             /* All payloads of a slot share their shape, an encoder having one input
                geometry, so they are encoded as a single batch: one forward through the
                encoder per forward through the network, which is also what lets the backward
-               pass reuse the state this one leaves behind. */
+               pass reuse the state this one leaves behind. The input layer of the encoder
+               builds that batch (to_tensor()), which also tells the encoder how many rows of
+               the batch a payload gives before its first forward pass. */
             const size_t per_payload = inputs[0].payload.size();
             DLIB_CASSERT(per_payload > 0, "a modality payload cannot be empty");
-            batched_input_.set_size(
-                static_cast<long>(inputs.size()) * inputs[0].payload.num_samples(),
-                inputs[0].payload.k(), inputs[0].payload.nr(), inputs[0].payload.nc());
+            std::vector<resizable_tensor> payloads(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i)
             {
-                float* dst = batched_input_.host();
-                for (size_t i = 0; i < inputs.size(); ++i)
-                {
-                    DLIB_CASSERT(inputs[i].payload.size() == per_payload,
-                        "the payloads of one slot must share their shape");
-                    std::memcpy(dst + i * per_payload, inputs[i].payload.host(),
-                        per_payload * sizeof(float));
-                }
+                DLIB_CASSERT(inputs[i].payload.size() == per_payload,
+                    "the payloads of one slot must share their shape");
+                payloads[i].swap(inputs[i].payload);
             }
+            encoder_.to_tensor(payloads.begin(), payloads.end(), batched_input_);
 
             const tensor& rows = encoder_.forward(batched_input_);
             DLIB_CASSERT(rows.k() == WIDTH && rows.nr() == 1 && rows.nc() == 1,

@@ -11,6 +11,7 @@
 #include "gpu_data.h"
 #include "../byte_orderer.h"
 #include <memory>
+#include <string>
 #include "../any.h"
 
 namespace dlib
@@ -483,6 +484,51 @@ namespace dlib
         }
     }
 
+    namespace impl
+    {
+        /*
+            The values of a tensor whose dimensions a stream declares: throws when one is negative,
+            or when the product of those that are not zero takes more bytes of floats than a size_t
+            holds, a dimension of zero bounding the others all the same, each of them within 2^30
+            beside it, so that a loop over a dimension of the empty tensor read ends.
+        */
+        inline unsigned long long tensor_values (
+            long long num_samples,
+            long long k,
+            long long nr,
+            long long nc,
+            const char* type
+        )
+        {
+            if (num_samples < 0 || k < 0 || nr < 0 || nc < 0)
+                throw serialization_error(std::string("Negative dimensions found while deserializing ") + type + ".");
+            const unsigned long long most = std::numeric_limits<size_t>::max() / sizeof(float);
+            unsigned long long product = 1;
+            bool empty = false;
+            for (const long long d : {num_samples, k, nr, nc})
+            {
+                if (d == 0)
+                {
+                    empty = true;
+                    continue;
+                }
+                if (product > most / static_cast<unsigned long long>(d))
+                    throw serialization_error(std::string("Dimensions too large found while deserializing ") +
+                        type + ".");
+                product *= static_cast<unsigned long long>(d);
+            }
+            if (empty)
+            {
+                for (const long long d : {num_samples, k, nr, nc})
+                    if (d > (1LL << 30))
+                        throw serialization_error(std::string("Dimensions too large found while deserializing ") +
+                            type + ".");
+                return 0;
+            }
+            return product;
+        }
+    }
+
     inline void deserialize(resizable_tensor& item, std::istream& in)
     {
         int version;
@@ -495,19 +541,28 @@ namespace dlib
         deserialize(k, in);
         deserialize(nr, in);
         deserialize(nc, in);
-        item.set_size(num_samples, k, nr, nc);
-        byte_orderer bo;
-        auto sbuf = in.rdbuf();
-        for (auto& d : item)
+        /*
+            Dimensions a stream declares are checked before their memory is taken: none negative, a
+            product of those that are not zero that a size_t holds in bytes, so that no product of
+            some of them overflows, and, when the stream can tell, the bytes of its values left; from
+            a stream that cannot tell, the memory of a large tensor is taken once half of its values
+            came (impl::read_into()).
+        */
+        const unsigned long long values = impl::tensor_values(num_samples, k, nr, nc, "dlib::resizable_tensor");
+        static_assert(sizeof(float)==4, "This serialization code assumes we are writing 4 byte floats");
+        const bool whole = impl::read_into(values * sizeof(float), in, [&]() -> char*
         {
-            static_assert(sizeof(d)==4, "This serialization code assumes we are writing 4 byte floats");
-            if (sbuf->sgetn((char*)&d,sizeof(d)) != sizeof(d))
-            {
-                in.setstate(std::ios::badbit);
-                throw serialization_error("Error reading data while deserializing dlib::resizable_tensor.");
-            }
-            bo.little_to_host(d);
+            item.set_size(num_samples, k, nr, nc);
+            return reinterpret_cast<char*>(item.host_write_only());
+        });
+        if (!whole)
+        {
+            in.setstate(std::ios::badbit);
+            throw serialization_error("Error reading data while deserializing dlib::resizable_tensor.");
         }
+        byte_orderer bo;
+        for (auto& d : item)
+            bo.little_to_host(d);
     }
 
 // ----------------------------------------------------------------------------------------
@@ -638,10 +693,11 @@ namespace dlib
             size_t offset = 0
         ) const
         {
-            DLIB_CASSERT(offset+size() <= t.size(), 
-                "offset: "<<offset <<"\n"<<
-                "size(): "<<size() <<"\n"<<
-                "t.size(): "<<t.size() <<"\n");
+            // A view beyond the tensor it views, which a layer read from damaged bytes may hold, is refused with a
+            // dlib::error, which a program may catch, in every build.
+            if (offset > t.size() || size() > t.size() - offset)
+                throw dlib::error("alias_tensor: a view beyond the tensor it views (offset: " + std::to_string(offset) +
+                    ", size(): " + std::to_string(size()) + ", t.size(): " + std::to_string(t.size()) + ")");
 
 #ifdef DLIB_USE_CUDA
             if (!inst.cudnn_descriptor)
@@ -693,6 +749,9 @@ namespace dlib
         deserialize(k, in);
         deserialize(nr, in);
         deserialize(nc, in);
+        // The dimensions of a view, checked as those of a resizable_tensor (impl::tensor_values()). A view beyond the
+        // tensor it is taken from, or a product whose sizes disagree, is refused where the layer uses it.
+        impl::tensor_values(num_samples, k, nr, nc, "dlib::alias_tensor");
         item = alias_tensor(num_samples, k, nr, nc);
     }
 

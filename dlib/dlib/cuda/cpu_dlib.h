@@ -8,6 +8,7 @@
 
 #include "tensor.h"
 #include "npu_dlib.h"
+#include "avx2_dlib.h"
 #include "../geometry/rectangle.h"
 #include "../dnn/utilities.h"
 
@@ -339,6 +340,25 @@ namespace dlib
             tensor& grad,
             const tensor& dest,
             const tensor& gradient_input
+        );
+
+    // ------------------------------------------------------------------------------------
+
+        void log_softmax_rows (
+            std::vector<float>& lse,
+            std::vector<float>& target_log_probs,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets
+        );
+
+        void add_softmax_rows_gradient (
+            tensor& grad,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            const std::vector<float>& lse,
+            const std::vector<float>& coefficients
         );
 
     // ------------------------------------------------------------------------------------
@@ -895,6 +915,15 @@ namespace dlib
             const tensor& history
         );
 
+        /* One token through the state of a head of a gated delta network, and the same token
+           backward, as avx2::kernels::delta_rule_token() and delta_rule_token_gradient() compute
+           them; the functions below run their own loops when given none. */
+        typedef void (*delta_rule_token_kernel)(size_t, size_t, float*, const float*, const float*,
+            const float*, float, float, float*, float*, float*);
+        typedef void (*delta_rule_gradient_kernel)(size_t, size_t, const float*, const float*,
+            const float*, const float*, const float*, float, float, float*, float*, float*, float*,
+            float*, float*, float*);
+
         void gated_delta_rule(
             resizable_tensor& out,
             tensor& state,
@@ -906,7 +935,8 @@ namespace dlib
             long value_heads,
             float query_scale,
             bool normalize_qk,
-            long chunk
+            long chunk,
+            delta_rule_token_kernel token = nullptr
         );
 
         void gated_delta_rule_gradient(
@@ -921,7 +951,9 @@ namespace dlib
             long value_heads,
             float query_scale,
             bool normalize_qk,
-            long chunk
+            long chunk,
+            delta_rule_token_kernel token = nullptr,
+            delta_rule_gradient_kernel gradient = nullptr
         );
 
         void delta_rule_gates(
@@ -1265,12 +1297,10 @@ namespace dlib
             const long seq_len = output_tensor.nr();
             const long vocab_size = output_tensor.nc();
 
-#ifdef DLIB_USE_NPU
-            if (npu::is_available())
-            {
-                // The scored positions, selected here from the labels, for the device.
-                std::vector<long> rows;
-                std::vector<unsigned long> targets;
+            // The scored positions, selected here from the labels, for the device or the kernels for AVX2.
+            std::vector<long> rows;
+            std::vector<unsigned long> targets;
+            const auto select = [&]() {
                 const float* in = input_tensor.host();
                 for (long i = 0; i < batch_size; ++i)
                     for (long t = 0; t < seq_len; ++t)
@@ -1286,18 +1316,36 @@ namespace dlib
                         rows.push_back(i * seq_len + t);
                         targets.push_back(target_class);
                     }
+            };
+            bool selected = false;
+#ifdef DLIB_USE_NPU
+            if (npu::is_available())
+            {
+                select();
+                selected = true;
                 if (npu::cross_entropy_rows(output_tensor, grad, rows, targets, label_smoothing, z_loss_weight, loss))
                     return;
             }
             npu::cpu_measure measure;
 #endif
+            if (avx2::is_available())
+            {
+                if (!selected)
+                    select();
+                if (avx2::cross_entropy_rows(output_tensor, grad, rows, targets, label_smoothing, z_loss_weight,
+                        loss))
+                    return;
+            }
 
             const float* out_data = output_tensor.host();
             const float* in_data = input_tensor.host();
             float* g = grad.host();
 
-            const float smooth_target = (label_smoothing > 0) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
-            const float smooth_other = (label_smoothing > 0) ? static_cast<float>(label_smoothing / (vocab_size - 1)) : 0.0f;
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const float smooth_target =
+                (label_smoothing > 0 && vocab_size > 1) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
+            const float smooth_other = (label_smoothing > 0 && vocab_size > 1) ?
+                static_cast<float>(label_smoothing / (vocab_size - 1)) : 0.0f;
             const float zw = static_cast<float>(z_loss_weight);
 
             long valid_tokens = 0;
@@ -1409,8 +1457,11 @@ namespace dlib
             const float* in_data = input_tensor.host();
             float* g = grad.host();
 
-            const float smooth_target = (label_smoothing > 0) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
-            const float smooth_other = (label_smoothing > 0) ? static_cast<float>(label_smoothing / (vocab_size - 1)) : 0.0f;
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const float smooth_target =
+                (label_smoothing > 0 && vocab_size > 1) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
+            const float smooth_other = (label_smoothing > 0 && vocab_size > 1) ?
+                static_cast<float>(label_smoothing / (vocab_size - 1)) : 0.0f;
             const float zw = static_cast<float>(z_loss_weight);
 
             std::vector<long> sorted_ignore(ignore_indices);
@@ -1418,11 +1469,10 @@ namespace dlib
             auto is_ignored = [&](long target) -> bool
                 { return std::binary_search(sorted_ignore.begin(), sorted_ignore.end(), target); };
 
-#ifdef DLIB_USE_NPU
-            if (npu::is_available())
-            {
-                std::vector<long> rows;
-                std::vector<unsigned long> targets;
+            // The scored positions, selected here from the labels, for the device or the kernels for AVX2.
+            std::vector<long> rows;
+            std::vector<unsigned long> targets;
+            const auto select = [&]() {
                 for (long i = 0; i < batch_size; ++i)
                     for (long t = 0; t < seq_len; ++t)
                     {
@@ -1437,11 +1487,26 @@ namespace dlib
                         rows.push_back(i * seq_len + t);
                         targets.push_back(target_class);
                     }
+            };
+            bool selected = false;
+#ifdef DLIB_USE_NPU
+            if (npu::is_available())
+            {
+                select();
+                selected = true;
                 if (npu::cross_entropy_rows(output_tensor, grad, rows, targets, label_smoothing, z_loss_weight, loss))
                     return;
             }
             npu::cpu_measure measure;
 #endif
+            if (avx2::is_available())
+            {
+                if (!selected)
+                    select();
+                if (avx2::cross_entropy_rows(output_tensor, grad, rows, targets, label_smoothing, z_loss_weight,
+                        loss))
+                    return;
+            }
 
             long valid_tokens = 0;
             loss = 0.0;
@@ -1538,7 +1603,8 @@ namespace dlib
             the target the caller supplies for it, truth[i](t).
 
             With target distribution q (one-hot, or smoothed: 1 - label_smoothing on the
-            target and label_smoothing / (vocab_size - 1) elsewhere) and S = sum_k s(x_k):
+            target and label_smoothing / (vocab_size - 1) elsewhere, one-hot over a vocabulary
+            of one class) and S = sum_k s(x_k):
                 loss(t) = log S - sum_c q_c log s(x_c)
                 dloss/dx_c = s'(x_c) * (1/S - q_c / s(x_c))
             computed in double precision, as the reference implementation does.
@@ -1579,8 +1645,10 @@ namespace dlib
             const float* in_data = input_tensor.host();
             float* g = grad.host();
 
-            const double smooth_target = label_smoothing > 0 ? 1.0 - label_smoothing : 1.0;
-            const double smooth_other = label_smoothing > 0 ? label_smoothing / (vocab_size - 1) : 0.0;
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const double smooth_target = label_smoothing > 0 && vocab_size > 1 ? 1.0 - label_smoothing : 1.0;
+            const double smooth_other =
+                label_smoothing > 0 && vocab_size > 1 ? label_smoothing / (vocab_size - 1) : 0.0;
 
             auto is_ignored = [&](long target) {
                 return std::find(ignore_indices.begin(), ignore_indices.end(), target) != ignore_indices.end();

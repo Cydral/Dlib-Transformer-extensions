@@ -79,6 +79,13 @@ namespace window_model
         long long drawn = 0;
         // How the storage of its computer stands, "low" or "full", as its last report told; empty otherwise (0.10.0).
         std::string storage;
+        /*
+            Where the configuration of the students stands on its computer as its last report told (0.14.0): whether it
+            follows it, the revision applied, the count of what differs and of the folders that read nothing; managed
+            false before such a report.
+        */
+        bool managed = false, managed_follow = true;
+        long long managed_revision = 0, managed_deviations = 0, managed_unread = 0;
     };
 
     /*!

@@ -903,6 +903,132 @@ namespace
         DLIB_TEST(hf_unicode::is_white_space(0x3000) && !hf_unicode::is_white_space(0x200B));
     }
 
+    // ----------------------------------------------------------------------------------------
+
+    std::string random_bytes(dlib::rand& rnd, size_t n)
+    {
+        std::string s(n, '\0');
+        for (auto& c : s)
+            c = static_cast<char>(rnd.get_random_32bit_number() & 0xff);
+        return s;
+    }
+
+    /*  Reads a T from random bytes, then from the bytes of a good one with a few of them
+        changed, then from those bytes cut: each read is refused with a serialization_error, or
+        gives a T that use() then runs. Returns how many were read.  */
+    template <typename T, typename USE>
+    int read_damaged(const std::string& good, dlib::rand& rnd, int count, USE use)
+    {
+        int read = 0;
+        for (int k = 0; k < count; ++k)
+        {
+            std::string b = k < count / 3 ? random_bytes(rnd, 1 + rnd.get_random_32bit_number() % 2048) : good;
+            if (k >= count / 3)
+            {
+                const int changes = 1 + static_cast<int>(rnd.get_random_32bit_number() % 8);
+                for (int m = 0; m < changes; ++m)
+                    b[rnd.get_random_32bit_number() % b.size()] = static_cast<char>(rnd.get_random_32bit_number());
+            }
+            if (k >= 2 * count / 3)
+                b.resize(rnd.get_random_32bit_number() % b.size());
+            std::istringstream in(b);
+            T t;
+            try
+            {
+                deserialize(t, in);
+            }
+            catch (const serialization_error&)
+            {
+                continue;
+            }
+            use(t);
+            ++read;
+        }
+        return read;
+    }
+
+    void tokenizer_binary_streams_test(
+    )
+    /*!
+        ensures
+            - Random bytes, NUL and invalid UTF-8 included, encode and decode as they are.
+            - A tokenizer read from random or damaged bytes is refused with a
+              serialization_error, or gives a tokenizer whose encoding and decoding stay within
+              its tables, and a refused read leaves the tokenizer read into as it was.  A
+              build with the address and undefined behavior sanitizers runs these tests as well.
+    !*/
+    {
+        dlib::rand rnd(34);
+        bpe_tokenizer tok;
+        std::string corpus;
+        for (int i = 0; i < 200; ++i)
+            corpus += "the quick brown fox jumps over the lazy dog " + std::to_string(i) + "\n";
+        tok.train(corpus, 300, 1000000, false);
+        for (int k = 0; k < 300; ++k)
+        {
+            const std::string b = random_bytes(rnd, 1 + rnd.get_random_32bit_number() % 2048);
+            DLIB_TEST(tok.decode(tok.encode(b), false) == b);
+        }
+        std::ostringstream bout;
+        serialize(tok, bout);
+        const std::string good_bpe = bout.str();
+        const std::string text = "the lazy fox, " + random_bytes(rnd, 64);
+        // Each merge a read tokenizer keeps spells the bytes of its two tokens: text comes back whole.
+        read_damaged<bpe_tokenizer>(good_bpe, rnd, 900, [&](const bpe_tokenizer& t) {
+            const std::vector<int> ids = t.encode(text);
+            for (const int id : ids)
+                DLIB_TEST(id >= 0 && id < static_cast<int>(t.get_vocab_size()));
+            DLIB_TEST(t.decode(ids, false) == text);
+        });
+        {
+            bpe_tokenizer kept;
+            std::istringstream in(good_bpe);
+            deserialize(kept, in);
+            const std::vector<int> before = kept.encode(text);
+            std::istringstream cut(good_bpe.substr(0, good_bpe.size() / 2));
+            bool refused = false;
+            try { deserialize(kept, cut); }
+            catch (const serialization_error&) { refused = true; }
+            DLIB_TEST(refused && kept.encode(text) == before && kept.get_vocab_size() == tok.get_vocab_size());
+        }
+
+        // The tokenizers of pretrained vocabularies, byte-level and SentencePiece.
+        hf_tokenizer byte_level, pieces;
+        byte_level.load(byte_level_vocab({ "aa", "ab", "abc", "\xc4\xa0x" }, { "a a", "a b", "ab c", "\xc4\xa0 x" },
+            { "<|end|>" }, "qwen2"));
+        {
+            hf_tokenizer::vocab_data v;
+            v.family = hf_tokenizer::kind::spm;
+            v.tokens = { "<unk>", "<s>", "</s>", "\xe2\x96\x81", "a", "b", "c", "\xe2\x96\x81" "a", "ab", "abc" };
+            v.scores = { 0, 0, 0, -1, -2, -2, -2, -0.5f, -0.5f, -0.2f };
+            v.types = { hf_tokenizer::TT_UNKNOWN, hf_tokenizer::TT_CONTROL, hf_tokenizer::TT_CONTROL };
+            v.unk_id = 0;
+            v.bos_id = 1;
+            v.eos_id = 2;
+            pieces.load(v);
+        }
+        for (const hf_tokenizer* source : { &byte_level, &pieces })
+        {
+            std::ostringstream hout;
+            serialize(*source, hout);
+            const std::string good = hout.str();
+            const std::vector<int> expected = source->encode(text, true, true, true);
+            read_damaged<hf_tokenizer>(good, rnd, 600, [&](const hf_tokenizer& t) {
+                const std::vector<int> ids = t.encode(text, true, true, true);
+                t.decode(ids, false);
+                t.decode(expected, false);
+            });
+            hf_tokenizer kept;
+            std::istringstream in(good);
+            deserialize(kept, in);
+            std::istringstream cut(good.substr(0, good.size() / 2));
+            bool refused = false;
+            try { deserialize(kept, cut); }
+            catch (const serialization_error&) { refused = true; }
+            DLIB_TEST(refused && kept.encode(text, true, true, true) == expected && kept.size() == source->size());
+        }
+    }
+
     class tokenizer_tester : public tester
     {
     public:
@@ -925,6 +1051,8 @@ namespace
             bpe_tokenizer_merge_test();
             dlog << LINFO << "testing hf_tokenizer";
             hf_tokenizer_test();
+            dlog << LINFO << "testing the tokenizers against binary streams";
+            tokenizer_binary_streams_test();
         }
     } a;
 

@@ -6,6 +6,7 @@
 #include "cudnn_dlibapi.h"
 #include <math_constants.h>
 #include <algorithm>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -6771,6 +6772,168 @@ namespace dlib
             }
         }
 
+        const int softmax_rows_threads = 256;
+
+        /* One block per row: the largest value of the row, then the sum of the exponentials
+           after it, each thread taking its share and the block adding the shares in an order
+           that never changes. A value that is not a number makes the log-sum-exp of its row
+           one that is not a number either. */
+        __global__ void _cuda_log_softmax_rows(
+            float* lse,
+            float* target_log_probs,
+            const float* logits,
+            const long long* rows,
+            const unsigned int* targets,
+            long width
+        )
+        {
+            __shared__ float share[softmax_rows_threads];
+            const float* x = logits + rows[blockIdx.x] * static_cast<long long>(width);
+            const int t = threadIdx.x;
+            float m = -CUDART_INF_F;
+            for (long c = t; c < width; c += softmax_rows_threads)
+                m = fmaxf(m, x[c]);
+            share[t] = m;
+            __syncthreads();
+            for (int half = softmax_rows_threads / 2; half > 0; half /= 2)
+            {
+                if (t < half)
+                    share[t] = fmaxf(share[t], share[t + half]);
+                __syncthreads();
+            }
+            const float top = share[0];
+            __syncthreads();
+            float sum = 0;
+            for (long c = t; c < width; c += softmax_rows_threads)
+                sum += expf(x[c] - top);
+            share[t] = sum;
+            __syncthreads();
+            for (int half = softmax_rows_threads / 2; half > 0; half /= 2)
+            {
+                if (t < half)
+                    share[t] += share[t + half];
+                __syncthreads();
+            }
+            if (t == 0)
+            {
+                const float l = top + logf(share[0]);
+                lse[blockIdx.x] = l;
+                target_log_probs[blockIdx.x] = x[targets[blockIdx.x]] - l;
+            }
+        }
+
+        // One block per row, each value of the row written by one thread.
+        __global__ void _cuda_add_softmax_rows_gradient(
+            float* grad,
+            const float* logits,
+            const long long* rows,
+            const unsigned int* targets,
+            const float* lse,
+            const float* coefficients,
+            long width
+        )
+        {
+            const float f = coefficients[blockIdx.x];
+            if (f == 0)
+                return;
+            const long long base = rows[blockIdx.x] * static_cast<long long>(width);
+            const float l = lse[blockIdx.x];
+            const long target = static_cast<long>(targets[blockIdx.x]);
+            for (long c = threadIdx.x; c < width; c += softmax_rows_threads)
+                grad[base + c] += f * (expf(logits[base + c] - l) - (c == target ? 1.0f : 0.0f));
+        }
+
+        namespace
+        {
+            /* The rows as 64-bit indices and the targets as 32-bit integers, written to the
+               start of the global buffer, the eight-byte values first so that each array
+               starts on its own alignment; returns the buffer, at least extra bytes longer. */
+            cuda_data_void_ptr upload_rows (
+                const tensor& logits,
+                const std::vector<long>& rows,
+                const std::vector<unsigned long>& targets,
+                size_t extra
+            )
+            {
+                const long width = logits.nc();
+                const long count = static_cast<long>(logits.size() / static_cast<size_t>(width));
+                const size_t n = rows.size();
+                DLIB_CASSERT(targets.size() == n);
+                std::vector<long long> host_rows(n);
+                std::vector<unsigned int> host_targets(n);
+                for (size_t i = 0; i < n; ++i)
+                {
+                    DLIB_CASSERT(0 <= rows[i] && rows[i] < count && targets[i] < static_cast<unsigned long>(width),
+                        "row " << rows[i] << " of " << count << ", target " << targets[i] << " of " << width);
+                    host_rows[i] = rows[i];
+                    host_targets[i] = static_cast<unsigned int>(targets[i]);
+                }
+                cuda_data_void_ptr buf = device_global_buffer(n * (sizeof(long long) + sizeof(unsigned int)) + extra);
+                memcpy(buf, host_rows.data(), n * sizeof(long long));
+                memcpy(buf + n * sizeof(long long), host_targets.data(), n * sizeof(unsigned int));
+                return buf;
+            }
+        }
+
+        void log_softmax_rows (
+            std::vector<float>& lse,
+            std::vector<float>& target_log_probs,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets
+        )
+        {
+            const size_t n = rows.size();
+            DLIB_CASSERT(logits.size() > 0 && targets.size() == n);
+            DLIB_CASSERT(n <= static_cast<size_t>(std::numeric_limits<int>::max()));
+            lse.assign(n, 0.0f);
+            target_log_probs.assign(n, 0.0f);
+            if (n == 0)
+                return;
+            cuda_data_void_ptr buf = upload_rows(logits, rows, targets, 2 * n * sizeof(float));
+            const size_t at = n * (sizeof(long long) + sizeof(unsigned int));
+            auto d_rows = static_pointer_cast<const long long>(buf, n);
+            auto d_targets = static_pointer_cast<const unsigned int>(buf + n * sizeof(long long), n);
+            auto d_out = static_pointer_cast<float>(buf + at, 2 * n);
+            _cuda_log_softmax_rows<<<static_cast<unsigned int>(n), softmax_rows_threads>>>(
+                d_out.data(), d_out.data() + n, logits.device(), d_rows.data(), d_targets.data(), logits.nc());
+            CHECK_CUDA(cudaGetLastError());
+            std::vector<float> out;
+            memcpy(out, d_out);
+            std::copy(out.begin(), out.begin() + n, lse.begin());
+            std::copy(out.begin() + n, out.end(), target_log_probs.begin());
+        }
+
+        void add_softmax_rows_gradient (
+            tensor& grad,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            const std::vector<float>& lse,
+            const std::vector<float>& coefficients
+        )
+        {
+            const size_t n = rows.size();
+            DLIB_CASSERT(have_same_dimensions(grad, logits) && !is_same_object(grad, logits) && logits.size() > 0);
+            DLIB_CASSERT(targets.size() == n && lse.size() == n && coefficients.size() == n);
+            DLIB_CASSERT(n <= static_cast<size_t>(std::numeric_limits<int>::max()));
+            if (n == 0)
+                return;
+            cuda_data_void_ptr buf = upload_rows(logits, rows, targets, 2 * n * sizeof(float));
+            const size_t at = n * (sizeof(long long) + sizeof(unsigned int));
+            memcpy(buf + at, lse.data(), n * sizeof(float));
+            memcpy(buf + at + n * sizeof(float), coefficients.data(), n * sizeof(float));
+            auto d_rows = static_pointer_cast<const long long>(buf, n);
+            auto d_targets = static_pointer_cast<const unsigned int>(buf + n * sizeof(long long), n);
+            auto d_values = static_pointer_cast<const float>(buf + at, 2 * n);
+            _cuda_add_softmax_rows_gradient<<<static_cast<unsigned int>(n), softmax_rows_threads>>>(
+                grad.device(), logits.device(), d_rows.data(), d_targets.data(), d_values.data(),
+                d_values.data() + n, logits.nc());
+            CHECK_CUDA(cudaGetLastError());
+        }
+
+    // ----------------------------------------------------------------------------------------
+
         void compute_loss_cross_entropy_per_token::do_work(
             cuda_data_ptr<float> loss_out,
             cuda_data_ptr<const unsigned long> truth,
@@ -6794,8 +6957,11 @@ namespace dlib
             const long input_seq_len = input_tensor.nr();
             const long num_positions = batch_size * seq_len;
 
-            const float smooth_target = (label_smoothing > 0) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
-            const float smooth_other = (label_smoothing > 0) ? static_cast<float>(label_smoothing) / (vocab_size - 1) : 0.0f;
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const float smooth_target =
+                (label_smoothing > 0 && vocab_size > 1) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
+            const float smooth_other = (label_smoothing > 0 && vocab_size > 1) ?
+                static_cast<float>(label_smoothing) / (vocab_size - 1) : 0.0f;
             const float zw = static_cast<float>(z_loss_weight);
 
             const size_t temp_size = num_positions * sizeof(float) +
@@ -6872,8 +7038,11 @@ namespace dlib
             const long num_positions = batch_size * seq_len;
             const long num_ignore = static_cast<long>(ignore_indices.size());
 
-            const float smooth_target = (label_smoothing > 0) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
-            const float smooth_other = (label_smoothing > 0) ? static_cast<float>(label_smoothing) / (vocab_size - 1) : 0.0f;
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const float smooth_target =
+                (label_smoothing > 0 && vocab_size > 1) ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
+            const float smooth_other = (label_smoothing > 0 && vocab_size > 1) ?
+                static_cast<float>(label_smoothing) / (vocab_size - 1) : 0.0f;
             const float zw = static_cast<float>(z_loss_weight);
 
             const size_t ignore_bytes = num_ignore * sizeof(long);
@@ -7074,8 +7243,10 @@ namespace dlib
                     std::find(ignore_indices.begin(), ignore_indices.end(), static_cast<long>(target)) != ignore_indices.end(),
                     "Target class " << target << " >= vocab_size " << vocab_size);
 
-            const double smooth_target = label_smoothing > 0 ? 1.0 - label_smoothing : 1.0;
-            const double smooth_other = label_smoothing > 0 ? label_smoothing / (vocab_size - 1) : 0.0;
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const double smooth_target = label_smoothing > 0 && vocab_size > 1 ? 1.0 - label_smoothing : 1.0;
+            const double smooth_other =
+                label_smoothing > 0 && vocab_size > 1 ? label_smoothing / (vocab_size - 1) : 0.0;
 
             // The eight-byte areas first, so that every one of them starts on an eight-byte
             // boundary, and the four-byte areas after them.

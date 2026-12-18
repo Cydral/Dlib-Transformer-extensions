@@ -126,6 +126,8 @@ const texts = {
     aiNotice: 'Albireo is an AI and can make mistakes.',
     errModelNotFound: 'No model serves this function: activate one in the Models window of Albireo.',
     errContextLength: 'The question does not fit in the context of the model, even shortened.',
+    errBinaryContent: 'The request holds bytes that are not text (a NUL character or bytes outside ' +
+      'UTF-8): the service refuses it.',
     errUnloaded: 'The model left the engine while it answered: ask again.',
     errService: 'The Albireo service does not answer.',
     errStarting: 'Albireo is starting: ask again in a moment.',
@@ -481,6 +483,8 @@ const texts = {
     aiNotice: 'Albireo est une IA et peut commettre des erreurs.',
     errModelNotFound: 'Aucun modèle ne sert cette fonction : activez-en un dans la fenêtre Modèles d\'Albireo.',
     errContextLength: 'La question ne tient pas dans le contexte du modèle, même raccourcie.',
+    errBinaryContent: 'La requête contient des octets qui ne sont pas du texte (un caractère NUL ou des ' +
+      'octets hors de l\'UTF-8) : le service la refuse.',
     errUnloaded: 'Le modèle a quitté le moteur pendant sa réponse : posez la question à nouveau.',
     errService: 'Le service Albireo ne répond pas.',
     errStarting: 'Albireo démarre : posez la question dans un instant.',
@@ -848,6 +852,8 @@ const texts = {
     aiNotice: 'Albireo ist eine KI und kann Fehler machen.',
     errModelNotFound: 'Kein Modell bedient diese Funktion: Aktivieren Sie eines im Fenster Modelle von Albireo.',
     errContextLength: 'Die Frage passt auch gekürzt nicht in den Kontext des Modells.',
+    errBinaryContent: 'Die Anfrage enthält Bytes, die kein Text sind (ein NUL-Zeichen oder Bytes ' +
+      'außerhalb von UTF-8): Der Dienst weist sie zurück.',
     errUnloaded: 'Das Modell hat die Engine während seiner Antwort verlassen: Stellen Sie die Frage erneut.',
     errService: 'Der Albireo-Dienst antwortet nicht.',
     errStarting: 'Albireo startet: Stellen Sie die Frage gleich noch einmal.',
@@ -1204,6 +1210,8 @@ const texts = {
     aiNotice: 'Albireo è un\'IA e può commettere errori.',
     errModelNotFound: 'Nessun modello serve questa funzione: attivane uno nella finestra Modelli di Albireo.',
     errContextLength: 'La domanda non rientra nel contesto del modello, nemmeno accorciata.',
+    errBinaryContent: 'La richiesta contiene byte che non sono testo (un carattere NUL o byte al di ' +
+      'fuori di UTF-8): il servizio la rifiuta.',
     errUnloaded: 'Il modello ha lasciato il motore durante la risposta: poni di nuovo la domanda.',
     errService: 'Il servizio Albireo non risponde.',
     errStarting: 'Albireo si sta avviando: poni la domanda tra un istante.',
@@ -1561,6 +1569,8 @@ const texts = {
     aiNotice: 'Albireo es una IA y puede cometer errores.',
     errModelNotFound: 'Ningún modelo atiende esta función: active uno en la ventana Modelos de Albireo.',
     errContextLength: 'La pregunta no cabe en el contexto del modelo, ni siquiera acortada.',
+    errBinaryContent: 'La solicitud contiene bytes que no son texto (un carácter NUL o bytes fuera de ' +
+      'UTF-8): el servicio la rechaza.',
     errUnloaded: 'El modelo salió del motor durante su respuesta: vuelva a hacer la pregunta.',
     errService: 'El servicio Albireo no responde.',
     errStarting: 'Albireo se está iniciando: vuelva a preguntar en un momento.',

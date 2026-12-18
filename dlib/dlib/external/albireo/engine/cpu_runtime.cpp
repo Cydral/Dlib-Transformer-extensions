@@ -2012,12 +2012,15 @@ namespace albireo
             logits.clear();
             return true;
         }
-        logits.resize(static_cast<size_t>(R * cfg_.vocab));
+        logits.resize(static_cast<size_t>(R) * static_cast<size_t>(cfg_.vocab));
         if (R > 0)
         {
             product(output_, hidden_out_.data(), R, d, logits.data(), cfg_.vocab);
+            // Row by row: R * vocab outgrows a long of 32 bits for a large pass of a large vocabulary.
             if (cfg_.logit_scale != 1.0)
-                qk_scale(logits.data(), static_cast<float>(1.0 / cfg_.logit_scale), R * cfg_.vocab);
+                for (long r = 0; r < R; ++r)
+                    qk_scale(logits.data() + static_cast<size_t>(r) * static_cast<size_t>(cfg_.vocab),
+                        static_cast<float>(1.0 / cfg_.logit_scale), cfg_.vocab);
         }
         return true;
     }
@@ -2776,7 +2779,7 @@ namespace albireo
                     hybrid_pass_->experts(li);
                 }
                 const bool wanted = !batch.hidden_only && R > 0;
-                if (wanted) logits.resize(static_cast<size_t>(R * cfg_.vocab));
+                if (wanted) logits.resize(static_cast<size_t>(R) * static_cast<size_t>(cfg_.vocab));
                 device_logits = hybrid_pass_->end(batch.logit_rows, x_.data(), wanted ? logits.data() : nullptr);
             }
             catch (const device_failure&)
@@ -2840,7 +2843,7 @@ namespace albireo
             return true;
         }
         if (device_logits) return true;
-        logits.resize(static_cast<size_t>(R * cfg_.vocab));
+        logits.resize(static_cast<size_t>(R) * static_cast<size_t>(cfg_.vocab));
         if (R > 0) product(output_, hidden_out_.data(), R, d, logits.data(), cfg_.vocab);
         return true;
     }

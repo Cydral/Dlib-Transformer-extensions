@@ -274,7 +274,7 @@ namespace
                 "disk_reserve", "schedule"}},
             {"aside_", {"language", "length", "letters", "repetition", "duplicate", "pseudonymization", "budget",
                 "unreadable", "protected", "format", "empty", "too_large", "too_old", "sensitive", "extension",
-                "encrypted", "family"}},
+                "encrypted", "family", "recent", "changing", "near_duplicate"}},
             {"reduced_", {"host_work", "other_programs", "cpu_warm", "gpu_warm", "memory_low"}},
             {"sensor_", {"input", "gpu_engines", "albireo", "processor_load", "memory", "gpu_temperature",
                 "cpu_temperature", "disk"}},
@@ -461,6 +461,7 @@ namespace
         for (const char* k : {"no_service", "yes_no", "daily_quota_form", "schema_pick", "schema_pick_new",
                 "bad_choice", "pick_base_model", "documents_need_students", "bad_tasks", "no_teacher", "no_pending",
                 "foundation_needs_documents", "bad_text_tasks", "preferences_need_samples",
+                "probabilities_need_dialogues", "probabilities_without_adapters",
                 "pick_student", "pick_teacher", "name_form", "fingerprint_form", "pick_folder", "assign_first",
                 "resource_bounds", "no_update", "teacher_schema", "collection_started", "collection_stopped",
                 "tokenizer_folder_unused"})
@@ -621,6 +622,32 @@ namespace
             a["adapters"]["alternate"].as_bool() && a["generation"]["documents"].as_bool() &&
             a["generation"]["passage_chars"].as_int() == 600 && a["generation"]["max_answer_tokens"].as_int() == 256,
             "a session of adapters whose students write on their documents goes with the lengths of an example");
+        // The fragments the iterations synchronize in turn (0.16.0): whole numbers, not with the exact aggregation.
+        f.fields["sync_fragments"] = "4";
+        check(requests_of("create", f, status).refusal == "fragments_with_exact",
+            "the exact aggregation of adapters keeps one fragment");
+        f.fields["adapter_exact"] = "no";
+        r = requests_of("create", f, status);
+        check(r.refusal.empty() && first(r)["master"]["fragments"].as_int() == 4,
+            "a session of adapters without the exact aggregation goes with its fragments");
+        f.fields["sync_fragments"] = "2.5";
+        check(requests_of("create", f, status).refusal == "whole_number", "the fragments are a whole number");
+        f.fields.erase("sync_fragments");
+        f.fields.erase("adapter_exact");
+        // The adapters of a model of Albireo learn without the probabilities of the teachers (0.17.0).
+        f.fields["teacher_probabilities"] = "yes";
+        check(requests_of("create", f, status).refusal == "probabilities_without_adapters",
+            "a session of adapters goes without the probabilities of the teachers");
+        f.fields.erase("teacher_probabilities");
+        check(first(requests_of("create", master_form(), status))["master"]["fragments"].as_int() == 1,
+            "a session synchronizes the whole model at each iteration by default");
+        {
+            form p = master_form();
+            p.fields["teacher_probabilities"] = "yes";
+            r = requests_of("create", p, status);
+            check(r.refusal.empty() && first(r)["master"]["generation"]["probabilities"].as_bool(),
+                "a distillation goes with the probabilities of its teachers");
+        }
         /*
             A foundation whose students write texts on their documents (D18): its tasks write texts, its share goes in
             percent, and it needs the documents; the pairs of preference need two answers and dialogues.
@@ -645,6 +672,12 @@ namespace
         f.fields["preferences"] = "yes";
         check(requests_of("create", f, status).refusal == "preferences_need_samples",
             "the texts of a foundation keep no pair of preference");
+        f.fields.erase("samples");
+        f.fields.erase("preferences");
+        f.fields["teacher_probabilities"] = "yes";
+        check(requests_of("create", f, status).refusal == "probabilities_need_dialogues",
+            "the texts of a foundation carry no probabilities of the teachers");
+        f.fields.erase("teacher_probabilities");
         f = master_form();
         f.fields["students_documents"] = "yes";
         f.fields["tasks"] = "instructions; conversation; paraphrase";
@@ -715,6 +748,9 @@ namespace
         contribution["drawn"] = 3;
         contribution["score"] = 1.7;
         member["contribution"] = contribution;
+        // Where the configuration of the students stands on its computer, as its last report told (0.14.0).
+        member["managed"] = json::parse_or_null(R"({"follow":true,"revision":12,"deviations":["policy.pseudonymize",)"
+            R"("folders"],"unread":[],"import_unread":true})");
         other["pool"].push_back(member);
         main["session"] = "s1";
         main["schema"] = "default";
@@ -781,7 +817,7 @@ namespace
         const json table = state_json(status, view_choices(), language::english)["pool"];
         const json& lines = table["lines"];
         const json& teaching = c(lines)[size_t(3)]["cells"];
-        check(table["columns"].size() == 6 && lines.size() == 5 && c(lines)[size_t(0)]["identity"].as_string() ==
+        check(table["columns"].size() == 7 && lines.size() == 5 && c(lines)[size_t(0)]["identity"].as_string() ==
             "id-wait" && c(c(lines)[size_t(0)]["cells"])[size_t(0)].as_string() == "PC-1  (" +
             text("same_name", language::english) + ")" && c(teaching)[size_t(2)].as_string() ==
             text("state_assigned", language::english) && c(teaching)[size_t(4)].as_string() == "2 " +
@@ -790,6 +826,12 @@ namespace
             {"{n}", "3"}}) && c(lines)[size_t(4)]["tone"].as_string() == "critical",
             "the table of the pool gives each computer its name, its state, its teacher by its rank from 1, its "
             "writing and its contribution");
+        check(c(teaching)[size_t(6)].as_string() == say("pool_managed_revision", language::english, {{"{r}", "12"}}) +
+            ", " + say("pool_managed_deviations", language::english, {{"{n}", "2"}}) + ", " +
+            say("pool_managed_unread_one", language::english, {{"{n}", "1"}}) &&
+            c(c(lines)[size_t(0)]["cells"])[size_t(6)].as_string() == "-" && pool[3].managed &&
+            pool[3].managed_revision == 12 && !pool[1].managed,
+            "the table of the pool tells where the configuration of the students stands on each computer (0.14.0)");
         const json& short_of_room = c(lines)[size_t(2)];
         check(pool[2].storage == "full" && pool[3].storage.empty() &&
             c(short_of_room["cells"])[size_t(2)].as_string() ==
@@ -823,9 +865,8 @@ namespace
             requests_of("assign", several, status).requests.size() == 1,
             "an action on several computers takes each one it fits once, and leaves the others");
         check(staged_fits("exclude", r) && confirmation_sentence("exclude", r.requests, status,
-            language::english) == say("short_confirm", language::english, {{"{w}", say("confirm_exclude_many",
-            language::english, {{"{n}", "2"}})}}), "the exclusion of several computers is one change, said with "
-            "their count");
+            language::english).empty(), "the exclusion of several computers is one change of the first tier, which "
+            "the page asks about first (0.14.0)");
         several.chosen_all = {pool[2]};
         check(requests_of("exclude", several, status).refusal == "pick_student",
             "a choice that the action fits nowhere is refused");
@@ -1149,10 +1190,36 @@ namespace
         }
         check(said && quiet, "the elevated program says every change of an administrator in plain words, and asks "
             "nothing more for a change of the first tier");
-        check(confirmation_sentence("dissolve", json::array(), status, en) ==
-                say("short_confirm", en, {{"{w}", text("confirm_dissolve", en)}}) &&
-              confirmation_sentence("accept", json::array(), status, en) == text("short_accept", en),
+        check(confirmation_sentence("forget_former", json::array(), status, en) ==
+                say("short_confirm", en, {{"{w}", text("confirm_forget_former", en)}}) &&
+              confirmation_sentence("apply_update", json::array(), status, en) == text("short_apply_update", en),
             "a statement of the page takes the question of the dialog, other actions their own question");
+        /*
+            The actions of the master on its pool (0.14.0): of the first tier, the page asking its question before
+            those that end or remove, and a session that takes up an export, which the service reads, said to the
+            elevated program when the service asks for that consent.
+        */
+        json taking_up = json::array();
+        json create = json::object();
+        create["type"] = "master_create";
+        create["master"]["start_from"] = "C:\\Exports\\parameters.bin";
+        taking_up.push_back(create);
+        bool master_local = true;
+        for (const char* name : {"create", "new_version", "dissolve", "purge", "destroy_schema", "accept", "assign",
+                "readmit", "exclude", "assign_teacher", "export", "give_configuration", "student_setup"})
+            for (const action_spec& a : actions())
+                if (std::string(a.label) == name)
+                    master_local = master_local && a.reach == action_reach::local;
+        bool asked_first = true;
+        for (const action_spec& a : actions())
+            if (std::string(a.label) == "dissolve" || std::string(a.label) == "purge" ||
+                    std::string(a.label) == "destroy_schema" || std::string(a.label) == "exclude" ||
+                    std::string(a.label) == "give_configuration")
+                asked_first = asked_first && *a.confirm;
+        check(master_local && asked_first && confirmation_sentence("create", taking_up, status, en) ==
+            text("short_create", en) && confirmation_sentence("dissolve", json::array(), status, en).empty(),
+            "the actions of the master on its pool need no prompt of Windows, those that end or remove asking first, "
+            "a session that takes up an export said to the elevated program");
         // A computer that takes part on its own again gives more; kept out, or already in, it asks nothing.
         json computer = json::array(), out = json::array();
         json c = json::object();
@@ -1300,8 +1367,9 @@ namespace
             rows_of["families"]["page"].as_string() == "documents",
             "the families of documents are chips of the page of the data, each named by a text of its own");
         const json& purge = layout["actions"]["purge"];
-        check(purge["style"].as_string() == "danger" && purge["reach"].as_string() == "administrator" &&
-            !purge.contains("confirm") &&
+        check(purge["style"].as_string() == "danger" && purge["reach"].as_string() == "local" &&
+            purge["confirm"].as_string() == text("confirm_purge", en) &&
+            layout["actions"]["follow"]["reach"].as_string() == "administrator" &&
             layout["actions"]["leave"]["confirm"].as_string() == text("confirm_leave", en) &&
             layout["actions"]["leave"]["reach"].as_string() == "local" &&
             layout["actions"]["check_updates"]["reach"].as_string() == "anyone" &&
@@ -1372,6 +1440,16 @@ namespace
             fact_of(current, text("fact_pending", en)) == "1" && fact_of(current, text("fact_last_loss", en)) ==
             "2.2500" && fact_of(current, text("fact_objective", en)) == text("choice_objective_distillation", en),
             "the card of the session shown gives where it stands, its schema, the requests waiting and its last loss");
+        // A session by fragments names them (0.16.0); one that synchronizes the whole model says nothing of them.
+        {
+            json by_fragments = s;
+            by_fragments["roles"]["master"]["fragments"] = 4;
+            const json fragmented = state_json(by_fragments, view_choices(), en);
+            check(fact_of(fragmented["cards"]["card_current_session"], text("fact_fragments", en)) ==
+                say("fragments_words", en, {{"{n}", "4"}}) &&
+                fact_of(current, text("fact_fragments", en)) == "?",
+                "the card of a session by fragments names them, and that of a session without them says nothing");
+        }
         check(fact_of(cards["card_subscription"], text("fact_documents", en)) == text("documents_not_counted", en) &&
             fact_of(cards["card_corpus"], text("fact_documents", en)) == text("documents_not_counted", en) &&
             fact_of(cards["card_workspace"], text("fact_budget", en)) == "10.0 " + text("unit_gib", en) &&
@@ -1382,6 +1460,18 @@ namespace
             fact_of(cards["card_updates"], text("fact_update", en)) == say("update_ready", en, {{"{v}", "0.2.1"}}),
             "the cards give a corpus not counted yet, the workspace, the grant a master needs with the installation "
             "it names, and the update ready");
+        // A student whose generation has not taken the teacher it is given yet starts with it, named by its model; a
+        // student given no teacher waits for its master (0.11.0).
+        json taking = sample_status();
+        taking["roles"]["student"]["teacher"] = json::parse_or_null(
+            R"({"model": "m-x", "state": "", "dialogues": 8, "name": "", "publisher": "", "license": ""})");
+        const json starting = state_json(taking, view_choices(), en)["cards"]["card_subscription"];
+        taking["roles"]["student"]["teacher"]["model"] = "";
+        const json unassigned = state_json(taking, view_choices(), en)["cards"]["card_subscription"];
+        check(fact_of(starting, text("fact_teacher", en)) == "m-x" &&
+            fact_of(starting, text("fact_writing", en)) == text("say_teacher_starting", en) &&
+            fact_of(unassigned, text("fact_writing", en)) == text("say_teacher_waiting", en),
+            "a student starts with a teacher its generation has not taken yet, and waits for its master without one");
         const json& gauges = st["gauges"];
         check(gauges.size() == 4 && c(gauges)[size_t(0)]["value"].as_string() == "85.5 \xC2\xB0" "C" &&
             c(gauges)[size_t(0)]["tone"].as_string() == "caution" &&
@@ -1453,6 +1543,15 @@ namespace
             unread["cards"]["card_folders"]["note"].as_string() == text("folders_unknown", en) &&
             st["cards"]["card_folders"]["note"].as_string() == text("folders_unknown", en),
             "the folders of the account fill their rows, which an account the service could not read cannot save");
+        // The parts the configuration of the students holds, ticked for the next revision (0.14.0).
+        json giving = sample_status();
+        giving["roles"]["managed"] = json::parse_or_null(R"({"revision": 3, "configuration": {"policy":
+            {"max_file_mb": 20}, "resources": {"idle_minutes": 0}, "available": true}})");
+        check(state_json(giving, view_choices(), en)["values"]["managed_parts"].as_string() ==
+                "policy;activity;available" &&
+            !state_json(sample_status(), view_choices(), en)["values"].contains("managed_parts"),
+            "the parts of the configuration the master gives are those ticked for its next revision, the row "
+            "keeping every part before the first one");
         // Folders of the former policy, which stay unseen, none, or folders out of their form, which read nothing.
         const auto note_of = [&](const char* source) {
             json status = sample_status();
@@ -2070,6 +2169,21 @@ namespace
         for (const json& f : st["cards"]["card_workspace_summary"]["facts"].elements())
             summary_hardware = summary_hardware || f["label"].as_string() == text("fact_hardware", en);
         check(!summary_hardware, "the summary of the workspace leaves the hardware out");
+        // The memory of the card its extended memory manages, beside the engine cuda (0.15.0).
+        s["accelerator"] = json::parse_or_null(R"({"setting": "auto", "engine": "cuda", "engines": [],
+            "extended_memory": 10737418240})");
+        st = state_json(s, view_choices(), fr);
+        bool extended_said = false;
+        for (const json& f : st["cards"]["card_workspace"]["facts"].elements())
+            extended_said = extended_said || (f["label"].as_string() == text("fact_extended_memory", fr) &&
+                f["value"].as_string() == say("extended_memory_words", fr, {{"{g}", "10,0 Gio"}}));
+        s["accelerator"].erase("extended_memory");
+        st = state_json(s, view_choices(), fr);
+        bool extended_absent = true;
+        for (const json& f : st["cards"]["card_workspace"]["facts"].elements())
+            extended_absent = extended_absent && f["label"].as_string() != text("fact_extended_memory", fr);
+        check(extended_said && extended_absent, "the workspace card tells the memory of the card that the extended "
+            "memory of the engine manages, and nothing without it");
 
         // The engine for every processor in place of the engine for AVX2 chosen, which cannot run here.
         s["accelerator"] = json::parse_or_null(R"({"setting": "cpu-avx2", "engine": "cpu", "engines": []})");
@@ -2166,6 +2280,9 @@ namespace
             end_words("", language::english) == "-", "an end the window does not name is said as the service says it");
         check(end_words("session_closed", language::english) == text("end_session_closed", language::english),
             "a session the relay closed is said so");
+        check(end_words("abandoned", language::french) == text("end_abandoned", language::french) &&
+              end_words("abandoned", language::french) != "abandoned",
+            "a subscription that its computer gave up, unable to train its model, is said so");
     }
 
     // The pairs of buttons (0.10.0): two actions of one card, which no state allows together.
@@ -2280,14 +2397,18 @@ namespace
         for (const action_spec& a : actions())
         {
             labels.insert(a.label);
-            if (a.reach == action_reach::administrator)
+            /*
+                An action of the first tier waits for that consent too, from an account that is no administrator or
+                for a value that gives more (0.14.0): the service stages it like the others.
+            */
+            if (a.reach == action_reach::administrator || a.reach == action_reach::local)
                 staged = staged && staged_actions().count(a.label) == 1;
         }
         bool listed = staged_actions().count("save_folders") == 1;
         for (const auto& kv : staged_actions())
             listed = listed && labels.count(kv.first) == 1;
-        check(staged && listed, "every action of an administrator is one the service stages, the folders of an "
-            "account among them, and the service stages no action the window lacks");
+        check(staged && listed, "every action of an administrator, of the first tier included, is one the service "
+            "stages, the folders of an account among them, and the service stages no action the window lacks");
         // Every request the window builds for such an action, from the forms and the states of these tests.
         json pool = json::object();
         pool["compute"] = false;
@@ -2339,9 +2460,12 @@ namespace
             staged_values_fit("remove_grant", removal, at, why) &&
             !staged_values_fit("remove_grant", moved, at, why) &&
             !staged_values_fit("remove_grant", kept, at, why) && staged_values_fit("save", saved, at, why) &&
-            !staged_values_fit("save", emptied, at, why) && staged_values_fit("save_policy", removal, at, why),
+            !staged_values_fit("save", emptied, at, why) && staged_values_fit("save_policy", removal, at, why) &&
+            staged_values_fit("give_configuration", json::parse_or_null(R"({"parts":["policy"]})"), at, why) &&
+            !staged_values_fit("give_configuration", json::parse_or_null(R"({"parts":["policy","folders"]})"), at,
+                why),
             "the values of a change fit its action: Enable turns on and Disable off, Remove the grant keeps the "
-            "address and removes the grant, and Save never removes it");
+            "address and removes the grant, Save never removes it, and a configuration staged gives no folders");
         /*
             The folders of the former policy, which an administrator forgets once some remain, from any account: one
             with folders of its own too, the service forgetting them for every account.

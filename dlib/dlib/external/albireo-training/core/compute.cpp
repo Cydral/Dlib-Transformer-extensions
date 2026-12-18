@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "compute.h"
+#include "token_corpus.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <utility>
 
 #include <dlib/cuda/cuda_errors.h>
+#include <dlib/data_io/distillation_traces.h>
 #include <dlib/general_hash/murmur_hash3.h>
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
@@ -88,7 +90,11 @@ namespace training
             return out;
         }
 
-        // The words of an exception, in printable ASCII, for an answer "failed".
+        /*
+            The words of an exception, in printable ASCII of 400 characters at most: those of the worker for an
+            answer "failed", and those of the worker, a process the service does not trust, as they reach the journal
+            and the window (0.12.0).
+        */
         std::string printable(const std::string& text)
         {
             std::string out;
@@ -285,7 +291,9 @@ namespace training
             // (a worker started anew), may succeed later; the others would fail again.
             const std::string why = answer["error"].as_string();
             const bool again = why == "cancelled" || answer["retry"].as_bool();
-            throw failure("the worker failed: " + why, again);
+            // A worker taken over can neither write what it likes into the journal nor fill the state the window
+            // reads (printable(), 0.12.0).
+            throw failure("the worker failed: " + printable(why), again);
         }
         if (answer_data)
             *answer_data = std::move(answer_data_);
@@ -293,7 +301,8 @@ namespace training
         return answer;
     }
 
-    void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized, bool examples)
+    void send_tokenizer(worker_client& client, const std::string& kind, const std::string& serialized, bool examples,
+        long long max_tokens)
     {
         json head = json::object();
         head["type"] = "tokenizer";
@@ -301,6 +310,9 @@ namespace training
         // The dialogues of the session as examples (D30), which a container takes always.
         if (examples)
             head["examples"] = true;
+        // The tokens the worker keeps at most (0.15.0).
+        if (max_tokens > 0)
+            head["max_tokens"] = max_tokens;
         // A tokenizer of the session, or the path of the container of a session of adapters.
         if (kind == "bpe" || kind == "model")
         {
@@ -313,18 +325,127 @@ namespace training
         }
     }
 
-    long long send_text(worker_client& client, const std::string& text)
+    namespace
+    {
+        /*
+            The chunks of an answer its teacher scored (0.17.0): scores as the dialogue carries them, ends the byte
+            at which each token of the session that writes the answer ends, and offset the place of the first of
+            those tokens in the text being added. None when the scores, or the tokens, do not write the answer back.
+            The chunks end where words end (dlib::align_token_chunks()), and their log probabilities are the sums of
+            those of the tokens of the teacher in each.
+        */
+        /*
+            Whether the scores of an answer are worth aligning, read before any array the alignment builds is: an
+            answer of 1 MiB at most, far beyond the bound of the tokens a teacher writes, whose scores decode and
+            write its bytes (0.17.0).
+        */
+        const size_t max_scored_answer = 1u << 20;
+
+        bool fitting_scores(const std::string& answer, const std::string& scores)
+        {
+            if (scores.empty() || answer.size() > max_scored_answer)
+                return false;
+            std::vector<int> bytes;
+            std::vector<float> log_probs;
+            if (!decode_teacher_scores(scores, bytes, log_probs))
+                return false;
+            size_t sum = 0;
+            for (int b : bytes)
+            {
+                sum += static_cast<size_t>(b);
+                if (sum > answer.size())
+                    return false;
+            }
+            return sum == answer.size();
+        }
+
+        std::vector<text_chunk> answer_chunks(const std::string& answer, const std::string& scores,
+            const std::vector<long>& ends, size_t offset)
+        {
+            std::vector<text_chunk> out;
+            std::vector<int> bytes;
+            std::vector<float> log_probs;
+            if (scores.empty() || !decode_teacher_scores(scores, bytes, log_probs))
+                return out;
+            std::vector<long> teacher_ends;
+            teacher_ends.reserve(bytes.size());
+            // Summed in 64 bits, a long holding 32 on Windows, and given up once beyond the answer.
+            const long long size = static_cast<long long>(answer.size());
+            long long at = 0;
+            for (int b : bytes)
+            {
+                at += b;
+                if (at > size)
+                    return out;
+                teacher_ends.push_back(static_cast<long>(at));
+            }
+            if (at != size || ends.empty() || ends.back() != size)
+                return out;
+            std::vector<dlib::token_chunk> chunks;
+            try
+            {
+                chunks = dlib::align_token_chunks(answer, teacher_ends, ends);
+            }
+            catch (const dlib::error&)
+            {
+                return out;
+            }
+            for (const dlib::token_chunk& c : chunks)
+            {
+                double sum = 0;
+                for (long k = c.teacher_begin; k < c.teacher_end; ++k)
+                    sum += log_probs[static_cast<size_t>(k)];
+                if (static_cast<size_t>(c.student_end - c.student_begin) > max_chunk_tokens || !(sum > -1e30))
+                    continue;
+                text_chunk t;
+                t.begin = offset + static_cast<size_t>(c.student_begin);
+                t.end = offset + static_cast<size_t>(c.student_end);
+                t.log_prob = static_cast<float>(sum);
+                out.push_back(t);
+            }
+            return out;
+        }
+
+        // The byte at which each token of the session ends in the text they write, the first one starting at 0.
+        std::vector<long> token_ends(const dlib::bpe_tokenizer& bpe, const std::vector<int>& tokens)
+        {
+            std::vector<long> ends;
+            ends.reserve(tokens.size());
+            long at = 0;
+            for (int t : tokens)
+            {
+                at += static_cast<long>(bpe.decode(t, true).size());
+                ends.push_back(at);
+            }
+            return ends;
+        }
+    }
+
+    long long send_text(worker_client& client, const std::string& text, bool* full, long long* chunks)
     {
         json head = json::object();
         head["type"] = "text";
         head["bytes"] = static_cast<long long>(text.size());
         const json answer = client.request(head, split_data(text.data(), text.size()));
-        strict_object a(answer, "answer");
-        a.choice("type", {"done"});
-        a.integer("id", 1, max_identifier);
-        const long long tokens = a.integer("tokens", 0, std::numeric_limits<long long>::max());
-        a.done();
-        return tokens;
+        try
+        {
+            strict_object a(answer, "answer");
+            a.choice("type", {"done"});
+            a.integer("id", 1, max_identifier);
+            const long long tokens = a.integer("tokens", 0, std::numeric_limits<long long>::max());
+            const bool kept_no_more = a.has("full") && a.boolean("full");
+            const long long held = a.has("chunks") ? a.integer("chunks", 0, std::numeric_limits<long long>::max()) : 0;
+            a.done();
+            if (full)
+                *full = kept_no_more;
+            if (chunks)
+                *chunks = held;
+            return tokens;
+        }
+        catch (const schema_error& e)
+        {
+            throw failure("the worker answered out of the protocol: " + printable(e.what()), false);
+        }
     }
 
 // ----------------------------------------------------------------------------------------
@@ -396,7 +517,7 @@ namespace training
         }
         catch (const schema_error& e)
         {
-            throw failure(std::string("the worker answered out of the protocol: ") + e.what(), false);
+            throw failure("the worker answered out of the protocol: " + printable(e.what()), false);
         }
     }
 
@@ -532,12 +653,16 @@ namespace training
         std::string base_path;
         // The special tokens of the turns of a dialogue: <question>, <answer>, <text> and </text>.
         int question = -1, answer = -1, text_open = -1, text_close = -1;
-        std::vector<std::vector<int>> documents;
+        /*
+            The documents and the examples, packed in the streams of a token_corpus (0.15.0), which the model of
+            the session reads as it builds its batches; at most max_tokens of them when the tokenizer gives a
+            bound, 0 for none.
+        */
+        std::shared_ptr<token_corpus> corpus;
+        long long max_tokens = 0;
         // The dialogues of one exchange as examples, their questions left out of the loss: always for a container,
         // and for an architecture when the tokenizer asks it (D30).
         bool as_examples = false;
-        std::vector<supervised_tokens> examples;
-        long long tokens = 0;
         std::unique_ptr<trainable> model;
         dlib::parameter_layout layout;
         std::vector<float> buffer;
@@ -648,10 +773,13 @@ namespace training
                 r.integer("frames", 1, max_container_path_bytes);
             }
             const bool as_examples = r.has("examples") && r.boolean("examples");
+            // The tokens the worker keeps at most (0.15.0), which the service draws from the memory of the computer.
+            const long long max_tokens = r.has("max_tokens") ? r.integer("max_tokens", 1, 1LL << 40) : 0;
             r.done();
             s_.reset(new state());
             s = s_.get();
             s->as_examples = as_examples || kind == "model";
+            s->max_tokens = max_tokens;
             if (kind == "bpe")
             {
                 const std::string bytes = joined(data);
@@ -694,6 +822,7 @@ namespace training
                     return failed("the tokenizer holds no marks of the dialogues");
                 }
                 answer["vocabulary"] = static_cast<long long>(s->bpe.get_vocab_size());
+                s->corpus = std::make_shared<token_corpus>(static_cast<long>(s->bpe.get_vocab_size()));
             }
             else if (kind == "model")
             {
@@ -719,11 +848,14 @@ namespace training
                 }
                 s->base_path = path;
                 answer["vocabulary"] = static_cast<long long>(s->base->vocabulary());
+                s->corpus = std::make_shared<token_corpus>(static_cast<long>(s->base->vocabulary()));
             }
             else
             {
                 answer["vocabulary"] = 256ll;
+                s->corpus = std::make_shared<token_corpus>(256);
             }
+            s->corpus->set_capacity_bound(max_tokens);
             s->kind = kind;
         }
         else if (type == "text")
@@ -734,14 +866,40 @@ namespace training
             r.done();
             if (s->kind.empty())
                 return unloaded("a text before the tokenizer");
-            if (s->model)
+            // After the load, a text grows the corpus of a model that reads it (0.15.0); any other one is built anew.
+            if (s->model && !s->model->reads_corpus())
                 return failed("a text after the load");
-            const std::string text = joined(data);
-            if (text.size() != static_cast<size_t>(n))
+            const std::string received = joined(data);
+            if (received.size() != static_cast<size_t>(n))
                 return failed("a text of another size than announced");
+            // A text of the corpus is text (utf8_text(), 0.19.0), as its host checked it.
+            if (!utf8_text(received))
+                return failed("a text that is no text: bytes outside UTF-8 or a NUL character");
             if (!may_compute())
                 return failed("cancelled");
+            /*
+                The scores of the answers of a dialogue (0.17.0) give its chunks alone: the text every tokenizer
+                reads is the dialogue without them, so that no score reaches what the model learns.
+            */
+            std::vector<dialogue_turn> scored;
+            const bool any_dialogue = decode_dialogue(received, scored);
+            bool has_scores = false;
+            for (const dialogue_turn& t : scored)
+                has_scores = has_scores || !t.scores.empty();
+            std::string unscored;
+            if (any_dialogue && has_scores)
+            {
+                // The scores are set aside while the dialogue is written without them, so that no text is copied.
+                std::vector<std::string> aside(scored.size());
+                for (size_t k = 0; k < scored.size(); ++k)
+                    aside[k].swap(scored[k].scores);
+                unscored = encode_dialogue(scored);
+                for (size_t k = 0; k < scored.size(); ++k)
+                    scored[k].scores.swap(aside[k]);
+            }
+            const std::string& text = unscored.empty() ? received : unscored;
             std::vector<int> tokens;
+            std::vector<text_chunk> chunks;
             /*
                 A dialogue of one question and its answer, in a session that learns examples (D30): the question
                 in the template of the session, the chat template of a container or the marks of the Cygnus
@@ -750,8 +908,8 @@ namespace training
                 other dialogue of such a session teaches nothing and is left out, never read as a plain text, its
                 question included.
             */
-            std::vector<dialogue_turn> turns;
-            const bool dialogue = s->as_examples && decode_dialogue(text, turns);
+            const std::vector<dialogue_turn>& turns = scored;
+            const bool dialogue = s->as_examples && any_dialogue;
             if (dialogue)
             {
                 supervised_tokens example;
@@ -781,6 +939,10 @@ namespace training
                             }
                             example.prompt.insert(example.prompt.end(), {s->answer, s->text_open});
                             example.response = s->bpe.encode(turns.back().text);
+                            // The chunks of its teacher on the answer learned (0.17.0).
+                            if (fitting_scores(turns.back().text, turns.back().scores))
+                                chunks = answer_chunks(turns.back().text, turns.back().scores,
+                                    token_ends(s->bpe, example.response), 0);
                             example.response.push_back(s->text_close);
                             made = true;
                         }
@@ -797,6 +959,13 @@ namespace training
                                 example.prompt.push_back(static_cast<int>(static_cast<unsigned char>(c)));
                             for (char c : turns.back().text)
                                 example.response.push_back(static_cast<int>(static_cast<unsigned char>(c)));
+                            if (fitting_scores(turns.back().text, turns.back().scores))
+                            {
+                                std::vector<long> ends(turns.back().text.size());
+                                for (size_t k = 0; k < ends.size(); ++k)
+                                    ends[k] = static_cast<long>(k + 1);
+                                chunks = answer_chunks(turns.back().text, turns.back().scores, ends, 0);
+                            }
                             example.response.push_back(static_cast<int>(static_cast<unsigned char>(dialogue_record)));
                             made = true;
                         }
@@ -808,8 +977,30 @@ namespace training
                 }
                 if (made)
                 {
-                    s->tokens += static_cast<long long>(example.prompt.size() + example.response.size());
-                    s->examples.push_back(std::move(example));
+                    /*
+                        The chunks count against the bound for the five bytes a token they take (0.17.0): a text that
+                        fits without them, in a stream that holds none yet, is kept without them.
+                    */
+                    const size_t more = example.prompt.size() + example.response.size();
+                    if (s->max_tokens > 0 && !chunks.empty() &&
+                            s->corpus->bound_tokens(true, more, true) > s->max_tokens &&
+                            s->corpus->bound_tokens(true, more, false) <= s->max_tokens)
+                        chunks.clear();
+                    if (s->max_tokens > 0 && s->corpus->bound_tokens(true, more, !chunks.empty()) > s->max_tokens)
+                        answer["full"] = true;
+                    else
+                    {
+                        try
+                        {
+                            s->corpus->add_example(example.prompt, example.response, chunks);
+                        }
+                        catch (const std::exception& e)
+                        {
+                            return failed(std::string("the document cannot be kept: ") + e.what());
+                        }
+                        if (s->model)
+                            s->model->corpus_grew();
+                    }
                 }
             }
             else if (s->kind == "model")
@@ -829,18 +1020,43 @@ namespace training
                 tokens.reserve(text.size());
                 for (char c : text)
                     tokens.push_back(static_cast<int>(static_cast<unsigned char>(c)));
+                // The chunks of the answers of a dialogue, whose bytes the document holds after their mark (0.17.0).
+                if (has_scores)
+                {
+                    size_t at = 0;
+                    for (const dialogue_turn& turn : scored)
+                    {
+                        at += 1 + turn.role.size() + 1;
+                        if (fitting_scores(turn.text, turn.scores))
+                        {
+                            std::vector<long> ends(turn.text.size());
+                            for (size_t k = 0; k < ends.size(); ++k)
+                                ends[k] = static_cast<long>(k + 1);
+                            const std::vector<text_chunk> more = answer_chunks(turn.text, turn.scores, ends, at);
+                            chunks.insert(chunks.end(), more.begin(), more.end());
+                        }
+                        at += turn.text.size();
+                    }
+                }
             }
             else
             {
                 // A dialogue in the template of the Cygnus models: each turn behind its role, its text between
-                // the marks of a text; any other document as it reads.
-                if (decode_dialogue(text, turns))
+                // the marks of a text; any other document as it reads. The chunks of the teachers on the answers
+                // (0.17.0).
+                if (any_dialogue)
                 {
-                    for (const dialogue_turn& turn : turns)
+                    for (const dialogue_turn& turn : scored)
                     {
                         tokens.push_back(turn.role == "question" ? s->question : s->answer);
                         tokens.push_back(s->text_open);
                         const std::vector<int> part = s->bpe.encode(turn.text);
+                        if (fitting_scores(turn.text, turn.scores))
+                        {
+                            const std::vector<text_chunk> more = answer_chunks(turn.text, turn.scores,
+                                token_ends(s->bpe, part), tokens.size());
+                            chunks.insert(chunks.end(), more.begin(), more.end());
+                        }
                         tokens.insert(tokens.end(), part.begin(), part.end());
                         tokens.push_back(s->text_close);
                     }
@@ -850,10 +1066,37 @@ namespace training
                     tokens = s->bpe.encode(text);
                 }
             }
-            s->tokens += static_cast<long long>(tokens.size());
+            /*
+                A text beyond the bound of the tokenizer is not kept, the answer saying "full": the service gives
+                the others at a later feed, so that the memory of the worker stays bounded whatever the corpus.
+            */
             if (!tokens.empty())
-                s->documents.push_back(std::move(tokens));
-            answer["tokens"] = s->tokens;
+            {
+                if (s->max_tokens > 0 && !chunks.empty() &&
+                        s->corpus->bound_tokens(false, tokens.size(), true) > s->max_tokens &&
+                        s->corpus->bound_tokens(false, tokens.size(), false) <= s->max_tokens)
+                    chunks.clear();
+                if (s->max_tokens > 0 && s->corpus->bound_tokens(false, tokens.size(), !chunks.empty()) >
+                        s->max_tokens)
+                    answer["full"] = true;
+                else
+                {
+                    try
+                    {
+                        s->corpus->add_document(tokens, chunks);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        return failed(std::string("the document cannot be kept: ") + e.what());
+                    }
+                    if (s->model)
+                        s->model->corpus_grew();
+                }
+            }
+            answer["tokens"] = s->corpus->tokens();
+            // The chunks of the teachers the corpus holds (0.17.0), told once there are some.
+            if (s->corpus->chunks() > 0)
+                answer["chunks"] = static_cast<long long>(s->corpus->chunks());
         }
         else if (type == "load")
         {
@@ -899,8 +1142,8 @@ namespace training
                 return failed("cancelled");
             try
             {
-                s->model = low_rank ? make_adapter_trainable(s->base_path, adapters, s->documents, o, s->examples)
-                                    : make_trainable(architecture_id, s->documents, o, s->examples);
+                s->model = low_rank ? make_adapter_trainable(s->base_path, adapters, *s->corpus, o)
+                                    : make_trainable(architecture_id, s->corpus, o);
             }
             catch (const dlib::cuda_error&)
             {
@@ -911,10 +1154,9 @@ namespace training
             {
                 return failed(e.what());
             }
-            s->documents.clear();
-            s->documents.shrink_to_fit();
-            s->examples.clear();
-            s->examples.shrink_to_fit();
+            // A model that copied its windows reads the corpus no more.
+            if (!s->model->reads_corpus())
+                s->corpus->clear();
             s->layout = s->model->layout();
             json blocks = json::array();
             for (size_t b = 0; b < s->layout.num_blocks(); ++b)

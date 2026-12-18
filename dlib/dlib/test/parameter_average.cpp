@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <vector>
 #include <dlib/dnn.h>
@@ -1251,6 +1252,250 @@ namespace
         DLIB_TEST(refused && enc.residual().empty());
     }
 
+    void test_fragments ()
+    {
+        // Ten blocks of unequal sizes: a large first block, as an embedding is, then smaller ones.
+        parameter_layout layout;
+        layout.add_block(64, 32);
+        for (long b = 0; b < 8; ++b)
+            layout.add_block(8 + 2 * b, 16);
+        layout.add_block(1, 40);
+        const parameter_fragments strided(layout, 3, fragment_pattern::strided, 2);
+        const parameter_fragments sequential(layout, 3, fragment_pattern::sequential, 2);
+        DLIB_TEST(strided.count() == 3 && strided.num_blocks() == layout.num_blocks());
+        // Each block in one fragment, the masks covering the layout once, every fragment holding values.
+        for (const parameter_fragments* f : { &strided, &sequential })
+        {
+            std::vector<int> covered(layout.num_blocks(), 0);
+            size_t values = 0;
+            for (size_t k = 0; k < f->count(); ++k)
+            {
+                const std::vector<bool> mask = f->blocks(k);
+                size_t held = 0;
+                for (size_t b = 0; b < mask.size(); ++b)
+                    if (mask[b])
+                    {
+                        ++covered[b];
+                        held += layout.block(b).size;
+                        DLIB_TEST(f->fragment_of(b) == k);
+                    }
+                DLIB_TEST(held == f->size(k) && held > 0);
+                values += held;
+            }
+            DLIB_TEST(values == layout.size());
+            for (int c : covered)
+                DLIB_TEST(c == 1);
+            DLIB_TEST(f->matches(layout));
+        }
+        /*
+            Six units of 2048 (the large block alone), 480, 480, 288, 320 and 392 values, each the nearest to an
+            equal share of the values left: the sequential pattern keeps them in runs, the strided one spreads
+            each fragment over the depth, fragment 0 holding the first block and the seventh but not the second.
+        */
+        DLIB_TEST(strided.size(0) == 2336 && strided.size(1) == 800 && strided.size(2) == 872);
+        DLIB_TEST(sequential.size(0) == 2528 && sequential.size(1) == 768 && sequential.size(2) == 712);
+        DLIB_TEST(strided.fragment_of(0) == 0 && strided.fragment_of(1) == 1 && strided.fragment_of(6) == 0);
+        for (size_t b = 1; b < layout.num_blocks(); ++b)
+            DLIB_TEST(sequential.fragment_of(b) >= sequential.fragment_of(b - 1));
+        DLIB_TEST(strided.scheduled(0) == 0 && strided.scheduled(4) == 1 && strided.scheduled(8) == 2);
+        // More fragments than blocks: one block each.
+        const parameter_fragments many(layout, 40);
+        std::set<size_t> fragments_of_blocks;
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+            fragments_of_blocks.insert(many.fragment_of(b));
+        DLIB_TEST(many.count() == layout.num_blocks() && fragments_of_blocks.size() == layout.num_blocks());
+        // Units without bound, whose product with the count wraps around: one block each, never more units than blocks.
+        const parameter_fragments unbounded(layout, 2, fragment_pattern::sequential,
+            std::numeric_limits<size_t>::max() / 2 + 1);
+        DLIB_TEST(unbounded.count() == 2 && unbounded.size(0) == 2752 && unbounded.size(1) == 1256);
+        /*
+            A large block at each end, as an output head and an embedding are, around twelve small ones: each large
+            block makes a unit of its own, and the six other units share the small blocks evenly, two each.
+        */
+        parameter_layout ends;
+        ends.add_block(64, 32);
+        for (int k = 0; k < 12; ++k)
+            ends.add_block(10, 10);
+        ends.add_block(64, 32);
+        const parameter_fragments around(ends, 4, fragment_pattern::strided, 2);
+        DLIB_TEST(around.size(0) == 2248 && around.size(1) == 400 && around.size(2) == 400 && around.size(3) == 2248);
+        // A copy through serialization, and a forged stream refused.
+        std::ostringstream sout;
+        serialize(strided, sout);
+        parameter_fragments read;
+        std::istringstream sin(sout.str());
+        deserialize(read, sin);
+        DLIB_TEST(read == strided && read.matches(layout));
+        parameter_layout other = layout;
+        other.add_block(1, 3);
+        DLIB_TEST(!read.matches(other));
+        // The default object reads back as such.
+        std::ostringstream empty_out;
+        serialize(parameter_fragments(), empty_out);
+        std::istringstream empty_in(empty_out.str());
+        deserialize(read, empty_in);
+        DLIB_TEST(read == parameter_fragments() && read.count() == 0 && read.num_blocks() == 0);
+        // Forged streams, each with one fault: refused.
+        const auto refused = [](uint64 count, const std::vector<uint32>& fragment_of,
+            const std::vector<uint64>& sizes) {
+            std::ostringstream forged;
+            serialize(std::string("parameter_fragments"), forged);
+            serialize(count, forged);
+            serialize(fragment_of, forged);
+            serialize(sizes, forged);
+            parameter_fragments into;
+            try
+            {
+                std::istringstream fin(forged.str());
+                deserialize(into, fin);
+            }
+            catch (const serialization_error&) { return true; }
+            return false;
+        };
+        DLIB_TEST(!refused(2, {0, 1, 1}, {4, 6}));
+        DLIB_TEST(refused(0, {0, 0}, {}));               // no fragment for blocks
+        DLIB_TEST(refused(2, {0, 2, 1}, {4, 6}));        // a block of no fragment
+        DLIB_TEST(refused(3, {0, 1}, {4, 6, 2}));        // more fragments than blocks
+        DLIB_TEST(refused(3, {0, 1, 1}, {4, 6, 2}));     // a fragment that holds no block
+        DLIB_TEST(refused(2, {0, 1, 1}, {4, 0}));        // a fragment of no value
+        DLIB_TEST(refused(2, {0, 1, 1}, {4, 6, 2}));     // sizes of other fragments
+
+        // The outer delta of a fragment, and the merge of the fragment synchronized.
+        dlib::rand rnd(11);
+        std::vector<float> shared(layout.size()), local(layout.size()), delta;
+        for (size_t i = 0; i < layout.size(); ++i)
+        {
+            shared[i] = static_cast<float>(rnd.get_random_gaussian());
+            local[i] = static_cast<float>(rnd.get_random_gaussian());
+        }
+        const std::vector<bool> first = strided.blocks(1);
+        outer_delta(layout, first, shared, local, delta);
+        bool delta_right = true;
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+            for (size_t i = layout.block(b).offset; i < layout.block(b).offset + layout.block(b).size; ++i)
+                delta_right = delta_right && delta[i] == (first[b] ? shared[i] - local[i] : 0.0f);
+        DLIB_TEST(delta_right);
+        std::vector<float> kept = local, taken = local, half = local;
+        mix_parameters(layout, first, 1.0, shared, kept);
+        mix_parameters(layout, first, 0.0, shared, taken);
+        mix_parameters(layout, first, 0.5, shared, half);
+        bool mixed = kept == local;
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+            for (size_t i = layout.block(b).offset; i < layout.block(b).offset + layout.block(b).size; ++i)
+                mixed = mixed && taken[i] == (first[b] ? shared[i] : local[i]) &&
+                    std::abs(half[i] - (first[b] ? 0.5f * (shared[i] + local[i]) : local[i])) < 1e-6f;
+        DLIB_TEST(mixed);
+
+        // The curvature of a fragment alone: its blocks as the whole summary gives them, the others read as ones.
+        std::vector<float> squares(layout.size());
+        for (float& x : squares)
+            x = static_cast<float>(std::abs(rnd.get_random_gaussian()));
+        curvature_summary all, part_of;
+        all.build(layout, squares);
+        part_of.build(layout, squares, first);
+        std::ostringstream cout_;
+        serialize(part_of, cout_);
+        curvature_summary part_read;
+        std::istringstream cin_(cout_.str());
+        deserialize(part_read, cin_);
+        bool curvature_right = part_of.matches(layout) && part_read.matches(layout) &&
+            cout_.str().size() < [&] { std::ostringstream o; serialize(all, o); return o.str().size(); }();
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+        {
+            std::vector<float> x(layout.block(b).size), y(layout.block(b).size), z(layout.block(b).size);
+            all.expand_normalized(b, x.data());
+            part_of.expand_normalized(b, y.data());
+            part_read.expand_normalized(b, z.data());
+            for (size_t i = 0; i < x.size(); ++i)
+                curvature_right = curvature_right && y[i] == (first[b] ? x[i] : 1.0f) && z[i] == y[i];
+        }
+        DLIB_TEST(curvature_right);
+
+        /*
+            A consolidation of one fragment after a round of another fragment left a momentum on the blocks of that
+            one: the updates carry values on every block, dense or compressed whole, and the proposal on the blocks
+            of the fragment is the one of the consolidation of the same updates cut to the fragment, zero on every
+            other block, the momentum of the other blocks untouched through commit() and reject(); with the trimmed
+            mean over compressed updates and with the plain one over dense updates. A late update, of the round
+            before, counts for nothing in the consolidation of a fragment.
+        */
+        const std::vector<bool> second = strided.blocks(2);
+        for (int trimmed = 0; trimmed < 2; ++trimmed)
+        {
+            consolidation_options options;
+            options.outer_momentum = 0.9;
+            options.trim_fraction = trimmed ? 0.25 : 0.0;
+            options.spectral_clip = 1.5;
+            delta_consolidator part(layout, options), cut(layout, options);
+            const auto draw = [&] {
+                std::vector<float> u(layout.size());
+                for (float& x : u)
+                    x = static_cast<float>(rnd.get_random_gaussian()) + 0.5f;
+                return u;
+            };
+            const auto give = [&](delta_consolidator& c, const std::vector<float>& u, double weight, long base) {
+                if (trimmed)
+                {
+                    delta_codec_options codec;
+                    codec.bits = 32;
+                    delta_encoder encoder(codec);
+                    compressed_delta packed;
+                    encoder.encode(layout, u, packed);
+                    c.add(packed, weight, curvature_summary(), base);
+                }
+                else
+                {
+                    c.add(u, weight, curvature_summary(), base);
+                }
+            };
+            // A round of the other fragment: a momentum on its blocks alone.
+            for (int replica = 0; replica < 4; ++replica)
+                give(part, draw(), 1.0 + replica, -1);
+            DLIB_TEST(part.consolidate(second));
+            part.commit();
+            cut.reject();
+            const std::vector<float> before = part.momentum();
+            bool other_held = false;
+            for (size_t b = 0; b < layout.num_blocks(); ++b)
+                for (size_t i = layout.block(b).offset; i < layout.block(b).offset + layout.block(b).size; ++i)
+                    other_held = other_held || (second[b] && before[i] != 0.0f);
+            DLIB_TEST(other_held && part.round() == 1 && cut.round() == 1);
+            // The round of the fragment, a late update of the round before among them.
+            for (int replica = 0; replica < 4; ++replica)
+            {
+                const std::vector<float> u = draw();
+                std::vector<float> on_first;
+                outer_delta(layout, first, u, std::vector<float>(layout.size(), 0.0f), on_first);
+                give(part, u, 1.0 + replica, -1);
+                give(cut, on_first, 1.0 + replica, -1);
+            }
+            give(part, draw(), 2.0, 0);
+            DLIB_TEST(part.consolidate(first) && cut.consolidate());
+            bool same = true;
+            for (size_t b = 0; b < layout.num_blocks(); ++b)
+                for (size_t i = layout.block(b).offset; i < layout.block(b).offset + layout.block(b).size; ++i)
+                    same = same && part.proposal()[i] == (first[b] ? cut.proposal()[i] : 0.0f);
+            DLIB_TEST_MSG(same, "trimmed " << trimmed);
+            part.commit();
+            bool momentum_kept = true, momentum_moved = false;
+            for (size_t b = 0; b < layout.num_blocks(); ++b)
+                for (size_t i = layout.block(b).offset; i < layout.block(b).offset + layout.block(b).size; ++i)
+                {
+                    momentum_kept = momentum_kept && (first[b] || part.momentum()[i] == before[i]);
+                    momentum_moved = momentum_moved || (first[b] && part.momentum()[i] != 0.0f);
+                }
+            DLIB_TEST(momentum_kept && momentum_moved && part.round() == 2);
+            // A rejected round of a fragment decays its momentum alone.
+            const std::vector<float> held = part.momentum();
+            part.reject(second);
+            bool decayed = true;
+            for (size_t b = 0; b < layout.num_blocks(); ++b)
+                for (size_t i = layout.block(b).offset; i < layout.block(b).offset + layout.block(b).size; ++i)
+                    decayed = decayed && part.momentum()[i] == (second[b] ? held[i] * 0.9f : held[i]);
+            DLIB_TEST(decayed && part.round() == 3);
+        }
+    }
+
 // ----------------------------------------------------------------------------------------
 
     class parameter_average_tester : public tester
@@ -1273,6 +1518,7 @@ namespace
             test_delta_codec();
             test_consolidator();
             test_trimmed_mean();
+            test_fragments();
             test_privacy_accountant();
             test_untrusted_inputs();
         }

@@ -16,12 +16,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include <dlib/rand.h>
 #include <dlib/data_io/language_model_data.h>
 
 #include "../../albireo/common/platform.h"
@@ -1600,6 +1602,17 @@ namespace
             check(bad_mark && prints.size() == 2 && prints.count(text_fingerprint(one)) &&
                   prints.count(text_fingerprint(two)) && dialogues.bytes() > 0,
                 "a mark keeps its form, and the store gives the fingerprints and the size of what it holds");
+            {
+                // A dialogue with the probabilities of its teacher is known by its turns alone (0.17.0).
+                dialogue_turn answer{"answer", "A1"};
+                answer.scores = encode_teacher_scores({1, 1}, {-0.25f, -0.5f});
+                const std::string scored = encode_dialogue({{"question", "Q1"}, answer});
+                dialogue_store store(ws, j, sealer(""), opener(""), session, "corpus/" + session + "/scored");
+                store.add({scored}, tag, {"key-1"});
+                const std::set<std::string> scored_prints = store.fingerprints({"key-1"});
+                check(scored != one && scored_prints.size() == 1 && scored_prints.count(text_fingerprint(one)),
+                    "a dialogue with the probabilities of its teacher has the fingerprint of its turns");
+            }
             // A batch written again on the documents still held keeps the marks of its dialogues.
             dialogues.drop_stale({"key-2"});
             seen.clear();
@@ -1735,6 +1748,273 @@ namespace
         }
     }
 
+namespace
+{
+    /*
+        The probabilities of the teachers (0.17.0): the scores of an answer travel in base64 with its dialogue, read
+        back as written and refused out of their form; a part of scores goes with an answer alone, and the text a
+        tokenizer learns from holds none. A generation that asks for them has the teacher score each answer it keeps,
+        after the turns before it and the instructions it answered under, the calls of tools left out; scores that
+        do not fit their answer leave it without them, and a teacher that gives none is asked no more, its dialogues
+        kept all the same.
+    */
+    void probabilities()
+    {
+        const std::vector<int> bytes = {3, 1, 7, 65535};
+        const std::vector<float> values = {-0.25f, 0.0f, -12.5f, -1e-6f};
+        const std::string scores = encode_teacher_scores(bytes, values);
+        std::vector<int> b;
+        std::vector<float> v;
+        check(!scores.empty() && decode_teacher_scores(scores, b, v) && b == bytes && v == values,
+            "the scores of an answer are read back as written");
+        check(encode_teacher_scores({1, 0}, {-1.0f, -1.0f}).empty() && encode_teacher_scores({1}, {0.5f}).empty() &&
+            encode_teacher_scores({1}, {std::numeric_limits<float>::quiet_NaN()}).empty() &&
+            encode_teacher_scores({1, 2}, {-1.0f}).empty() && encode_teacher_scores({}, {}).empty(),
+            "scores out of their form are not written: a token of no byte, a probability above one or none");
+        const std::string positive = encode_teacher_scores({4}, {-1.0f});
+        std::string forged = positive;
+        forged[1] = '*';
+        const std::string cut = scores.substr(0, scores.size() - 4);
+        const std::string unpadded = scores.substr(0, scores.size() - 1);
+        check(!decode_teacher_scores(forged, b, v) && b.empty() && !decode_teacher_scores(unpadded, b, v) &&
+            !decode_teacher_scores("", b, v) && !decode_teacher_scores("AAAAAAAA", b, v) &&
+            decode_teacher_scores(cut, b, v) == false,
+            "scores out of their form are refused: another alphabet, no padding, a token of no byte, a partial token");
+
+        dialogue_turn q{"question", "What is a wetland?"}, a{"answer", "A wet land."};
+        a.scores = encode_teacher_scores({2, 4, 5}, {-1.0f, -2.0f, -0.5f});
+        const std::string document = encode_dialogue({q, a});
+        std::vector<dialogue_turn> turns;
+        check(decode_dialogue(document, turns) && turns.size() == 2 && turns[1].scores == a.scores &&
+            turns[0].scores.empty() && turns[1].text == a.text, "the scores of an answer travel with its dialogue");
+        check(plain_text(document) == "What is a wetland?\nA wet land.\n",
+            "the text a tokenizer learns from holds no score");
+        check(without_scores(document) == encode_dialogue({q, {"answer", "A wet land."}}) &&
+            without_scores("plain text") == "plain text", "a dialogue is known without the scores of its answers");
+        /*
+            Binary streams where a dialogue is read (0.19.0): random bytes, and a dialogue with bytes changed, inserted
+            or cut, are no dialogue or one whose turns are text, never a crash; random scores are refused or read with
+            as many probabilities as tokens.
+        */
+        {
+            dlib::rand rnd(32);
+            bool consistent = true;
+            int read = 0;
+            for (int k = 0; k < 3000; ++k)
+            {
+                std::string d = document;
+                if (k < 1000)
+                {
+                    d.assign(1 + rnd.get_random_32bit_number() % 300, '\0');
+                    for (char& c : d)
+                        c = static_cast<char>(rnd.get_random_32bit_number() & 0xff);
+                    if (k % 2 == 0)
+                        d[0] = dialogue_record;
+                }
+                else
+                {
+                    const size_t at = rnd.get_random_32bit_number() % d.size();
+                    const char c = static_cast<char>(rnd.get_random_32bit_number() & 0xff);
+                    if (k % 3 == 0)
+                        d[at] = c;
+                    else if (k % 3 == 1)
+                        d.insert(at, 1, c);
+                    else
+                        d.resize(at);
+                }
+                std::vector<dialogue_turn> got;
+                if (decode_dialogue(d, got))
+                {
+                    ++read;
+                    for (const dialogue_turn& t : got)
+                        consistent = consistent && utf8_text(t.text);
+                }
+                // Scores of random bytes, then of random base64 of every length of whole groups.
+                static const char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string encoded(4 * (1 + rnd.get_random_32bit_number() % 24), 'A');
+                for (char& c : encoded)
+                    c = base64[rnd.get_random_32bit_number() % 64];
+                for (const std::string& scores : {d.substr(0, 64), encoded})
+                {
+                    std::vector<int> sb;
+                    std::vector<float> sv;
+                    if (decode_teacher_scores(scores, sb, sv))
+                        consistent = consistent && sb.size() == sv.size();
+                }
+            }
+            check(consistent, "random bytes and damaged dialogues are no dialogue or one of text turns (" +
+                std::to_string(read) + " read of 3000), and random scores hold a probability for each token");
+        }
+        dialogue_turn scored_question = q;
+        scored_question.scores = a.scores;
+        check(encode_dialogue({scored_question, a}).empty() && !decode_dialogue(std::string(1, dialogue_record) +
+            "question" + dialogue_unit + "Why?" + dialogue_record + "scores" + dialogue_unit + a.scores +
+            dialogue_record + "answer" + dialogue_unit + "Because.", turns) &&
+            !decode_dialogue(document + dialogue_record + "scores" + dialogue_unit + a.scores, turns),
+            "a question carries no scores, and an answer one part of scores at most");
+
+        teacher_scores fit;
+        fit.ok = true;
+        fit.bytes = {2, 4, 5};
+        fit.log_probs = {-1.0f, -2.0f, -0.5f};
+        teacher_scores longer = fit;
+        longer.bytes[2] = 6;
+        teacher_scores positive_score = fit;
+        positive_score.log_probs[0] = 0.25f;
+        check(check_scores(fit, a.text).empty() && check_scores(longer, a.text) == "bytes" &&
+            check_scores(positive_score, a.text) == "value" && check_scores(teacher_scores(), a.text) == "error",
+            "the scores of an answer write its bytes, with log probabilities of 0 at most");
+
+        distillation_settings s;
+        s.languages = {"fr", "en"};
+        s.passage_chars = 400;
+        s.probabilities = true;
+        check(distillation_settings::from_json(s.to_json()).probabilities, "the settings carry the probabilities");
+        json with_texts = s.to_json();
+        with_texts["texts"] = true;
+        with_texts["documents"] = true;
+        with_texts["tasks"] = json::array();
+        with_texts["tasks"].push_back("paraphrase");
+        bool refused = false;
+        try
+        {
+            distillation_settings::from_json(with_texts);
+        }
+        catch (const schema_error&)
+        {
+            refused = true;
+        }
+        check(refused, "the texts of a foundation carry no probabilities");
+
+        // A scorer that gives each byte of an answer a token, and notes what it was asked.
+        struct scorer
+        {
+            long long asked = 0, cygnus = 0;
+            std::map<size_t, long long> before_sizes;
+            bool questions_last = true;
+            teacher_scores operator()(const std::string& instructions, const std::vector<dialogue_turn>& before,
+                const std::string& answer)
+            {
+                ++asked;
+                cygnus += instructions.find("Cygnus") != std::string::npos;
+                ++before_sizes[before.size()];
+                questions_last = questions_last && !before.empty() && before.back().role == "question" &&
+                    before.front().role == "question";
+                teacher_scores out;
+                out.ok = true;
+                for (size_t k = 0; k < answer.size(); ++k)
+                {
+                    out.bytes.push_back(1);
+                    out.log_probs.push_back(-0.5f);
+                }
+                return out;
+            }
+        };
+        // The answers of the dialogues emitted, those that carry scores that write them, and those of tools.
+        struct tally
+        {
+            long long answers = 0, scored = 0, tools = 0, tool_scores = 0, conversations = 0;
+            void add(const std::string& d)
+            {
+                std::vector<dialogue_turn> turns;
+                if (!decode_dialogue(d, turns))
+                    return;
+                const bool tool = turns[0].text.compare(0, 7, "Tools:\n") == 0;
+                tools += tool;
+                conversations += turns.size() == 4;
+                for (size_t k = 1; k < turns.size(); k += 2)
+                {
+                    ++answers;
+                    std::vector<int> sb;
+                    std::vector<float> sv;
+                    scored += decode_teacher_scores(turns[k].scores, sb, sv) && sb.size() == turns[k].text.size();
+                    tool_scores += tool && !turns[k].scores.empty();
+                }
+            }
+        };
+        {
+            test_teacher teacher;
+            scorer sc;
+            tally t;
+            distillation_plan plan(s, wetland_documents(), forbidden_names({"zephyrine-2.0-mini-7a1b"}), 11);
+            distillation_counts counts;
+            plan.generate(40, std::ref(teacher), [] { return false; }, [&](const std::string& d) { t.add(d); },
+                counts, {}, std::ref(sc));
+            check(counts.kept == 40 && t.answers == 40 && t.scored == 40 && counts.scored == 40 && sc.asked == 40 &&
+                sc.cygnus == 40 && sc.before_sizes[1] == 40 && sc.questions_last, "the teacher scores each answer it "
+                "keeps, after its question, under the instructions of Cygnus (" + counts.to_json().dump() + ")");
+        }
+        {
+            s.tasks = {"tool_calls"};
+            task_teacher teacher;
+            scorer sc;
+            tally t;
+            distillation_plan plan(s, wetland_documents(), std::vector<std::string>(), 12);
+            distillation_counts counts;
+            plan.generate(30, std::ref(teacher), [] { return false; }, [&](const std::string& d) { t.add(d); },
+                counts, {}, std::ref(sc));
+            check(t.tools > 0 && t.tool_scores == 0 && t.scored == t.answers - t.tools && counts.scored == t.scored,
+                "the calls of tools, which the component writes again, carry no scores (" + std::to_string(t.tools) +
+                " calls)");
+        }
+        {
+            s.tasks = {"conversation"};
+            s.passage_chars = 600;
+            s.max_answer_tokens = 256;
+            synthetic_teacher teacher;
+            scorer sc;
+            tally t;
+            distillation_plan plan(s, basin_documents(), std::vector<std::string>(), 8);
+            distillation_counts counts;
+            plan.generate(24, std::ref(teacher), [] { return false; }, [&](const std::string& d) { t.add(d); },
+                counts, {}, std::ref(sc));
+            check(t.conversations > 0 && t.scored == t.answers && sc.before_sizes[3] == t.conversations &&
+                sc.questions_last, "each answer of a conversation is scored after the turns before it (" +
+                std::to_string(t.conversations) + " conversations)");
+        }
+        s.tasks = {"summary", "explanation", "questions"};
+        s.passage_chars = 400;
+        s.max_answer_tokens = 512;
+        const std::vector<std::string> documents = wetland_documents();
+        const std::vector<std::string> forbidden;
+        test_teacher teacher;
+
+        long long unavailable_calls = 0;
+        const teacher_scoring none = [&](const std::string&, const std::vector<dialogue_turn>&, const std::string&) {
+            ++unavailable_calls;
+            teacher_scores out;
+            out.error = "unavailable";
+            return out;
+        };
+        distillation_plan second(s, documents, forbidden, 12);
+        distillation_counts c2;
+        long long kept = 0, carried = 0;
+        second.generate(20, std::ref(teacher), [] { return false; }, [&](const std::string& d) {
+            ++kept;
+            carried += d.find(std::string(1, dialogue_record) + "scores") != std::string::npos;
+        }, c2, {}, none);
+        check(kept == 20 && carried == 0 && unavailable_calls == 1 && c2.unscored["unavailable"] == 1 &&
+            c2.scored == 0, "a teacher that gives no probabilities is asked once, its dialogues kept without them");
+
+        const teacher_scoring wrong = [&](const std::string&, const std::vector<dialogue_turn>&,
+                                          const std::string& answer) {
+            teacher_scores out;
+            out.ok = true;
+            out.bytes = {static_cast<int>(answer.size()) + 1};
+            out.log_probs = {-1.0f};
+            return out;
+        };
+        distillation_plan third(s, documents, forbidden, 13);
+        distillation_counts c3;
+        carried = 0;
+        third.generate(10, std::ref(teacher), [] { return false; }, [&](const std::string& d) {
+            carried += d.find(std::string(1, dialogue_record) + "scores") != std::string::npos;
+        }, c3, {}, wrong);
+        check(carried == 0 && c3.unscored["scores"] > 0 && c3.kept == 10,
+            "scores that do not write their answer leave it without them");
+    }
+}
+
 int main()
 {
     try
@@ -1751,6 +2031,7 @@ int main()
         foundation_texts();
         store_marks();
         passages_of_documents();
+        probabilities();
     }
     catch (const std::exception& e)
     {

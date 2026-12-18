@@ -1,7 +1,9 @@
 // Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 
-// Tests of the keys, the vault, the database and the settings of the service, in a temporary folder.
+// Tests of the keys, the vault, the database and the settings of the service, in a temporary folder, and of the
+// text the routes read: a document whose strings hold bytes outside UTF-8 or a NUL character names the place of
+// the first one, which the routes refuse, and the log writes each message as one line, its controls escaped.
 
 #include <iostream>
 #include <string>
@@ -12,6 +14,8 @@
 
 #include "../common/imposed_columns.h"
 #include "../common/imposed_terms.h"
+#include "../common/json.h"
+#include "../common/log.h"
 #include "../common/platform.h"
 #include "../host/keys.h"
 #include "../host/settings.h"
@@ -126,6 +130,30 @@ int main()
 {
     const std::string dir = join_path(join_path(executable_dir(), "test-host-data"), random_hex(8));
     make_dirs(dir);
+
+    // A binary stream where text is read: the place of the first string that is no text, and the log.
+    {
+        const auto place = [](const std::string& text) {
+            json doc;
+            return json::parse(text, doc) ? doc.first_binary_string() : std::string("(not parsed)");
+        };
+        CHECK(place("{\"a\": [1, {\"b\": \"ok\", \"c\": \"x\\u0000y\"}]}") == "a[1].c");
+        CHECK(place("{\"m\": \"\xff\xfe\"}") == "m");
+        CHECK(place("{\"x\\u0000\": 1}") == "(a member name)");
+        CHECK(place("{\"t\": \"tab\\tline\\nesc\\u001b \xc3\xa9\"}").empty());
+        CHECK(place("\"\\u0000\"") == "(the document)");
+        CHECK(place("{\"m\": \"\xf4\x90\x80\x80\"}") == "m" && place("{\"m\": \"a\xe2\x82\"}") == "m");
+        CHECK(place("{\"\": \"\\u0000\"}") == "\"\"" && place("{\"a\": 1, \"\": {\"b\": \"\\u0000\"}}") == "\"\".b");
+        CHECK(place("{\"s\": \"\\ud83d\\ude00 \\ud800 \\udc00\"}").empty());
+        CHECK(place("{\"s\": \"\\ud800\\u0000\"}") == "s");
+        json pair;
+        CHECK(json::parse("\"\\ud800\\u0041\\ud83d\\ude00\"", pair) &&
+              pair.str() == "\xef\xbf\xbd" "A\xf0\x9f\x98\x80");
+        const std::string far = place("{\"" + std::string(250, 'n') + "\": \"\xc0\x80\"}");
+        CHECK(far.size() <= 200 && far.compare(far.size() - 3, 3, "...") == 0);
+        CHECK(log_text(std::string("a\nb\x1b[0m\0\xff", 9) + "\xe2\x80\xae") ==
+            "a\\nb\\x1b[0m\\x00\\xff\\u202e");
+    }
 
     // The master key: made once, read again, and its export.
     std::string master, again, error;

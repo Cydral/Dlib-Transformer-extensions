@@ -27,6 +27,18 @@ namespace training
         wipe_secret(journal_key);
         // Each change of a document under the lock of the readings (0.11.0): the corpus stays open during an inventory.
         builder_->set_commit_lock(&m_);
+        // The slice a former start of the service left, and the tokens its rounds trained (0.15.0).
+        std::string slice;
+        if (j_.get(slice_key(), slice))
+        {
+            const size_t end = slice.find('\n');
+            const std::string count = end == std::string::npos ? std::string() : slice.substr(0, end);
+            if (!count.empty() && count.size() <= 18 && count.find_first_not_of("0123456789") == std::string::npos)
+            {
+                slice_trained_ = static_cast<double>(std::stoll(count));
+                slice_from_ = slice.substr(end + 1);
+            }
+        }
         if (builder_->policy().generated)
         {
             tag_key_ = hkdf_sha256(data_key_, session, "albireo-training teacher tags", 32);
@@ -284,6 +296,16 @@ namespace training
         const corpus_builder::readiness& ready, const document_folders* folders,
         const corpus_builder::progress& progress)
     {
+        return update([&walk](const corpus_builder::walk_mark&, const corpus_builder::visitor& visit) { walk(visit); },
+            std::string(), now, read, pseudo, writer, ready, folders, progress);
+    }
+
+    corpus_builder::counts student_corpus::update(const corpus_builder::resumable_walker& walk,
+        const std::string& digest, int64_t now, const corpus_builder::reader& read,
+        const corpus_builder::pseudonymizer& pseudo, const std::string& writer,
+        const corpus_builder::readiness& ready, const document_folders* folders,
+        const corpus_builder::progress& progress)
+    {
         std::lock_guard<std::mutex> pass(pass_m_);
         if (cancelled_)
             throw std::runtime_error("the subscription ended: no inventory");
@@ -297,8 +319,9 @@ namespace training
         // erases what the inventory decided.
         // The builder writes nothing before its walk returned: a failure of the walk leaves the corpus as it was.
         bool walked = false;
-        const corpus_builder::walker cancellable_walk = [&](const corpus_builder::visitor& visit) {
-            walk([&](const file_facts& f, const std::string& why) {
+        const corpus_builder::resumable_walker cancellable_walk = [&](const corpus_builder::walk_mark& from,
+            const corpus_builder::visitor& visit) {
+            walk(from, [&](const file_facts& f, const std::string& why) {
                 if (cancelled_)
                     throw inventory_stopped("the subscription ended");
                 return visit(f, why);
@@ -363,7 +386,13 @@ namespace training
         step_replaced_ = 0;
         left_ = false;
         left_told_ = false;
-        builder_->set_progress([this, &progress](const corpus_builder::counts& now_counts) {
+        builder_->set_progress([this, &progress, &walked](const corpus_builder::counts& now_counts) {
+            // A listing taken up whose walk had ended walks nothing: its decisions follow a walk all the same.
+            if (now_counts.resumed_walked)
+                walked = true;
+            // Its report before its removals says that alone: the corpus as the walk left it comes after them.
+            if (now_counts.before_removals)
+                return;
             // The corpus as the walk left it, the documents it no longer lists removed, which the first step measures
             // its quarter on.
             if (step_corpus_ < 0)
@@ -375,9 +404,13 @@ namespace training
         corpus_builder::counts c;
         try
         {
-            c = builder_->update(cancellable_walk, now, cancellable_read,
-                pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer(), writer, cancellable_ready,
-                [this] { return cancelled_.load(); });
+            const corpus_builder::pseudonymizer used = pseudo ? cancellable_pseudo : corpus_builder::pseudonymizer();
+            const std::function<bool()> cancelled = [this] { return cancelled_.load(); };
+            c = digest.empty() ? builder_->update([&](const corpus_builder::visitor& visit) {
+                    cancellable_walk(corpus_builder::walk_mark(), visit);
+                }, now, cancellable_read, used, writer, cancellable_ready, cancelled) :
+                builder_->update(cancellable_walk, digest, now, cancellable_read, used, writer, cancellable_ready,
+                cancelled);
         }
         catch (const inventory_stopped&)
         {
@@ -579,6 +612,18 @@ namespace training
     void student_corpus::feed(worker_client& client, const std::string& architecture, const std::string& container,
         bool examples)
     {
+        // The worker forgets what it held at this feed: from here on, nothing of a former feed stays told as held,
+        // whatever ends this one (0.15.0).
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            given_.clear();
+            passed_.clear();
+            slice_next_.clear();
+            appendable_ = false;
+        }
+        sliced_ = false;
+        fed_tokens_ = 0;
+        fed_chunks_ = 0;
         const struct architecture* a = container.empty() ? find_architecture(architecture) : nullptr;
         if (container.empty() && !a)
             throw worker_failure("the component does not hold the architecture " + architecture);
@@ -612,13 +657,20 @@ namespace training
             }
             if (!share || share->empty())
                 throw worker_failure("the share of the data of the master has not come yet");
-            send_tokenizer(client, kind, serialized, examples);
+            send_tokenizer(client, kind, serialized, examples, token_budget_);
+            // The texts of the share up to the bound of the worker, which a share never reaches in practice, and the
+            // chunks the worker holds after the last one (0.18.0), a share of scored dialogues bringing some.
+            bool full = false;
+            long long chunks = 0;
             for (const std::string& text : *share)
             {
                 if (cancelled_)
                     throw worker_failure("the subscription ended");
-                send_text(client, text);
+                send_text(client, text, &full, &chunks);
+                if (full)
+                    break;
             }
+            fed_chunks_ = chunks;
             return;
         }
         /*
@@ -650,13 +702,17 @@ namespace training
             }
             if (dialogues_->generated() == 0)
                 throw worker_failure("the dialogues of this computer are not written yet");
-            send_tokenizer(client, kind, serialized, examples);
+            send_tokenizer(client, kind, serialized, examples, token_budget_);
+            // The dialogues up to the bound of the worker (0.15.0), the reading stopped there, and the chunks it holds
+            // after the last one (0.18.0).
+            bool full = false;
+            long long chunks = 0;
             const std::function<bool(std::string&)> give = [&](std::string& text) {
                 if (cancelled_)
                     throw worker_failure("the subscription ended");
-                send_text(client, text);
+                send_text(client, text, &full, &chunks);
                 wipe_secret(text);
-                return true;
+                return !full;
             };
             try
             {
@@ -677,6 +733,7 @@ namespace training
                 }
                 throw;
             }
+            fed_chunks_ = chunks;
             return;
         }
         // The list of the documents under the lock, then each document read under it in turn: the requests to the
@@ -698,11 +755,34 @@ namespace training
         if (!inventoried_ && !early_)
             throw worker_failure("the worker waits for the first inventory of the documents of this computer, or for a "
                 "first share of them");
-        send_tokenizer(client, kind, serialized, examples);
-        long long given = 0;
-        for (const std::string& path : files)
+        send_tokenizer(client, kind, serialized, examples, token_budget_);
+        /*
+            The documents in the order of their names, in a cycle from the first one of the current slice (0.15.0):
+            a worker that keeps no more of them, its bound reached, ends the slice there, the next slice starting at
+            that document. A first document that the bound alone cannot hold is passed by, and left out of the appends
+            until its text changes. The documents of a session that mixes the texts of its teachers stop at the share
+            of the bound those texts leave them. given counts the bytes of the texts the worker kept alone.
+        */
+        long long given = 0, tokens = 0;
+        bool full = false;
+        const long long documents_bound = token_budget_ > 0 && mixes() ? static_cast<long long>(
+            static_cast<double>(token_budget_) * (1 - builder_->policy().generated_share)) : 0;
+        std::map<std::string, std::string> taken, passed;
+        std::sort(files.begin(), files.end());
+        size_t first = 0;
         {
+            std::lock_guard<std::mutex> lock(m_);
+            if (token_budget_ > 0)
+                first = static_cast<size_t>(std::lower_bound(files.begin(), files.end(), slice_from_) - files.begin()) %
+                    files.size();
+        }
+        std::string stopped;
+        for (size_t k = 0; k < files.size() && !full; ++k)
+        {
+            const size_t at = (first + k) % files.size();
+            const std::string& path = files[at];
             std::vector<std::string> texts;
+            std::string digest;
             {
                 std::lock_guard<std::mutex> lock(m_);
                 if (cancelled_)
@@ -712,18 +792,74 @@ namespace training
                 file_entry entry;
                 if (!j_.find_file(path, entry) || !entry.complete)
                     throw worker_failure("the corpus changed during the feed");
+                digest = entry.sha256;
                 const std::string id = path.substr(path.find_last_of('/') + 1);
                 texts = corpus_documents(data_key_, session_, id, ws_.read_file(path, 1LL << 30));
             }
             for (std::string& text : texts)
             {
-                given += static_cast<long long>(text.size());
-                send_text(client, text);
+                if (!full)
+                {
+                    const long long held = send_text(client, text, &full);
+                    if (!full)
+                    {
+                        given += static_cast<long long>(text.size());
+                        tokens = held;
+                    }
+                }
                 wipe_secret(text);
             }
+            if (full && taken.empty())
+            {
+                // The first document of the slice, which the bound alone cannot hold, is passed by.
+                passed[path] = digest;
+                full = false;
+                continue;
+            }
+            if (full)
+            {
+                stopped = path;
+            }
+            else
+            {
+                taken[path] = digest;
+                // The share of the documents of a session that mixes the texts of its teachers, reached.
+                if (documents_bound > 0 && tokens >= documents_bound && k + 1 < files.size())
+                {
+                    full = true;
+                    stopped = files[(at + 1) % files.size()];
+                }
+            }
         }
-        if (!mixes())
-            return;
+        // A corpus whose every document passes the bound of the worker trains nothing: the feed fails, transient,
+        // the runner trying again later.
+        if (taken.empty())
+            throw worker_failure("every document of the corpus passes the bound of the tokens of the worker");
+        long long fed = tokens;
+        if (mixes())
+            give_teacher_texts(client, given, fed);
+        /*
+            What the worker holds, told once the feed went whole; a corpus that fits the bound of the worker counts
+            the tokens of a slice anew, from the first round of the next one.
+        */
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            slice_next_ = full ? stopped : std::string();
+            given_ = taken;
+            passed_ = passed;
+            appendable_ = !full && !mixes();
+            if (!full && slice_trained_ != 0)
+            {
+                slice_trained_ = 0;
+                save_slice();
+            }
+        }
+        fed_tokens_ = fed;
+        sliced_ = full;
+    }
+
+    void student_corpus::give_teacher_texts(worker_client& client, long long given, long long& fed)
+    {
         /*
             The texts the teachers wrote on the documents the corpus holds (D18), drawn at random so that each feed
             takes another part of them when they pass the share of the policy: the texts take share / (1 - share) of
@@ -746,16 +882,25 @@ namespace training
         long long texts_given = 0;
         try
         {
+            /*
+                Up to the bound of the worker as well, the texts that fill it ending the drawing (0.15.0). The tokens
+                of the slice are all those the worker holds, the texts of the teachers among them.
+            */
+            bool texts_full = false;
             dialogues_->for_each_drawn(current, allowed, random, [&](std::string& text, const example_mark&) {
                 if (cancelled_)
                     throw worker_failure("the subscription ended");
-                if (texts_given + static_cast<long long>(text.size()) <= allowed)
+                if (texts_given + static_cast<long long>(text.size()) <= allowed && !texts_full)
                 {
-                    texts_given += static_cast<long long>(text.size());
-                    send_text(client, text);
+                    const long long held = send_text(client, text, &texts_full);
+                    if (!texts_full)
+                    {
+                        texts_given += static_cast<long long>(text.size());
+                        fed = held;
+                    }
                 }
                 wipe_secret(text);
-                return texts_given < allowed;
+                return texts_given < allowed && !texts_full;
             });
         }
         catch (const workspace_error&)
@@ -765,6 +910,149 @@ namespace training
             dialogues_->forget_keys();
             throw;
         }
+    }
+
+    std::vector<std::string> student_corpus::given_files()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        std::vector<std::string> out;
+        for (const auto& g : given_)
+            out.push_back(g.first);
+        return out;
+    }
+
+    std::vector<std::string> student_corpus::corpus_files()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return builder_->corpus_files();
+    }
+
+    void student_corpus::next_slice()
+    {
+        // The next slice begins where the last feed stopped, its tokens counted anew; the journal keeps both for a
+        // start of the service.
+        std::lock_guard<std::mutex> lock(m_);
+        if (cancelled_)
+            return;
+        if (!slice_next_.empty())
+            slice_from_ = slice_next_;
+        slice_trained_ = 0;
+        save_slice();
+    }
+
+    void student_corpus::count_trained(double tokens)
+    {
+        // The tokens a round trained count for the slice the worker holds alone, a corpus that fits the bound counting
+        // none.
+        if (!(tokens > 0) || !sliced_)
+            return;
+        std::lock_guard<std::mutex> lock(m_);
+        if (cancelled_)
+            return;
+        slice_trained_ += tokens;
+        save_slice();
+    }
+
+    bool student_corpus::slice_done()
+    {
+        if (!sliced_)
+            return false;
+        std::lock_guard<std::mutex> lock(m_);
+        return slice_trained_ >= static_cast<double>(fed_tokens_.load());
+    }
+
+    double student_corpus::slice_trained()
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return slice_trained_;
+    }
+
+    void student_corpus::save_slice()
+    {
+        // The count first, then the first document of the slice, in one value: one write keeps both together.
+        try
+        {
+            j_.put(slice_key(), std::to_string(static_cast<long long>(slice_trained_)) + "\n" + slice_from_);
+        }
+        catch (const std::exception&)
+        {
+            // A journal that refuses it leaves the slice and its count for this start of the service alone.
+        }
+    }
+
+    bool student_corpus::append(worker_client& client)
+    {
+        std::vector<std::string> files;
+        std::map<std::string, std::string> digests;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (cancelled_)
+                throw worker_failure("the subscription ended");
+            if (!appendable_ || mixes())
+                return false;
+            // The registry of the session in one reading: the digest of each sealed text against the one given.
+            std::map<std::string, std::string> registered;
+            for (const file_entry& f : j_.files(session_))
+                if (f.complete)
+                    registered[f.path] = f.sha256;
+            for (const std::string& path : builder_->corpus_files())
+            {
+                const auto held = given_.find(path);
+                const auto now = registered.find(path);
+                const auto by = passed_.find(path);
+                if (now == registered.end())
+                    continue;
+                /*
+                    A document read again since it was given, or since the feed passed it by, holds another text: the
+                    worker is fed anew. A document passed by keeps out of the appends otherwise.
+                */
+                if ((held != given_.end() && held->second != now->second) ||
+                        (by != passed_.end() && by->second != now->second))
+                    return false;
+                if (held == given_.end() && by == passed_.end())
+                {
+                    files.push_back(path);
+                    digests[path] = now->second;
+                }
+            }
+        }
+        bool full = false;
+        long long tokens = fed_tokens_;
+        for (const std::string& path : files)
+        {
+            std::vector<std::string> texts;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (cancelled_)
+                    throw worker_failure("the subscription ended");
+                file_entry entry;
+                // A document removed meanwhile changes the revision, which feeds the worker anew.
+                if (!j_.find_file(path, entry) || !entry.complete)
+                    continue;
+                const std::string id = path.substr(path.find_last_of('/') + 1);
+                texts = corpus_documents(data_key_, session_, id, ws_.read_file(path, 1LL << 30));
+            }
+            for (std::string& text : texts)
+            {
+                if (!full)
+                    tokens = send_text(client, text, &full);
+                wipe_secret(text);
+            }
+            std::lock_guard<std::mutex> lock(m_);
+            if (full)
+            {
+                // The worker reached its bound: the documents it holds make the current slice, the next one starting
+                // at this document.
+                appendable_ = false;
+                slice_next_ = path;
+                break;
+            }
+            given_[path] = digests[path];
+        }
+        if (full)
+            sliced_ = true;
+        fed_tokens_ = tokens;
+        return true;
     }
 }
 }

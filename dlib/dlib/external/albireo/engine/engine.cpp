@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <list>
 #include <memory>
 #include <new>
@@ -23,6 +24,7 @@
 #include "../common/system_info.h"
 #include "../common/version.h"
 #include "chat_format.h"
+#include "qkernels.h"
 #include "cpu_runtime.h"
 #include "image_input.h"
 #include "sampler.h"
@@ -361,6 +363,8 @@ namespace albireo
         // The tokens of the drafts the steps verified, and those the model kept.
         std::atomic<uint64_t> drafted{0};
         std::atomic<uint64_t> draft_kept{0};
+        // The prompts being read that gave their memory to the answers being written (preempt()).
+        std::atomic<uint64_t> preempted{0};
     };
 
     // A request of an embedding model: one vector per input, every input computed as a
@@ -418,6 +422,18 @@ namespace albireo
         // The embedding job this request computes one input of, and the index of the input.
         std::shared_ptr<embedding_job> job;
         long job_index = -1;
+        /*
+            A request that scores a text instead of answering it ("score"): the tokens of the text begin at
+            score_text in the prompt, and the log probabilities of those from score_from on come from the rows of
+            the passes that read the tokens before them, each at the place of its token (score_logprobs, NaN
+            until its row is read); score_bytes holds the bytes each token of the text writes. The request ends
+            once its prompt is read, with no answer.
+        */
+        bool score = false;
+        long score_text = 0;
+        long score_from = 0;
+        std::vector<float> score_logprobs;
+        std::vector<int> score_bytes;
         /*
             The messages and the options a chat request was rendered with, and the answer and the
             reasoning it delivered: engine::warm_history() renders them again as the next request
@@ -696,6 +712,15 @@ namespace albireo
         const size_t encoding_budget = size_t(256) << 20;
         // The tokens of prompts a pass reads at most while answers are being written, in any model.
         const long prefill_while_answering = 64;
+        /*
+            The rows of logits the texts being scored take in one pass, all of them together: each token scored needs
+            the logits of the token before it, a row of the vocabulary of the model, 39 MB for 64 rows of a
+            vocabulary of 152,000 tokens.  The tokens before the first one scored need none, and a pass reads them
+            as the tokens of any prompt.
+        */
+        const long score_rows_per_pass = 64;
+        // The tokens a scored request holds at most, its messages included.
+        const size_t max_scored_tokens = size_t(1) << 18;
 
         /*
             The drafts of the answers (speculative decoding): a step computes, after the next
@@ -1000,6 +1025,30 @@ namespace albireo
             }
             if (k != order.size()) throw std::invalid_argument("an image of the prompt lost its tokens");
             return out;
+        }
+
+        /*
+            The tokens of a text read as plain text, as an answer the model writes continues its prompt: no mark of the
+            format, no space before it; bytes receives the bytes each token writes. Throws when the tokens do not
+            write the text back, as a tokenizer that normalizes its text would, since the bytes would then name no
+            part of it.
+        */
+        std::vector<int> text_tokens(const loaded_model& m, const std::string& text, std::vector<int>& bytes)
+        {
+            const std::vector<int> ids = m.tok.encode(text, false, false, false, false);
+            std::string back;
+            back.reserve(text.size());
+            bytes.clear();
+            bytes.reserve(ids.size());
+            for (int id : ids)
+            {
+                const size_t before = back.size();
+                back += m.tok.token_bytes(id);
+                bytes.push_back(static_cast<int>(back.size() - before));
+            }
+            if (back != text)
+                throw std::invalid_argument("the tokens of the model do not write the text to score back");
+            return ids;
         }
 
         /*
@@ -1736,6 +1785,11 @@ namespace albireo
         r->model_id = model_id;
         r->sink = std::move(sink);
         r->submitted = clock_type::now();
+        // A request that scores the tokens of a text instead of answering it.
+        const bool scoring = req["score"].as_bool(false);
+        if (req.contains("score") && !req["score"].is_bool())
+            throw std::invalid_argument("score must be true or false");
+        r->score = scoring;
 
         render_options opt;
         current_dates(opt);
@@ -1767,6 +1821,12 @@ namespace albireo
         const bool unbounded = req.contains("reasoning_budget") && !budget_given;
         long budget = budget_given ? static_cast<long>(bounded(req["reasoning_budget"], -1, -1, 1 << 24)) : -1;
         bool brief = false;
+        /*
+            An answer is scored as the model writes it without a reasoning: the end of the reasoning a template opens
+            before every answer then comes before it, as the engine writes that end at once for an answer, and so
+            does what the model writes before an answer once the prompt asks for no reasoning (answer_open()).
+        */
+        if (scoring) opt.reasoning = false;
         if (m->format->always_reasons() && !opt.reasoning)
         {
             opt.reasoning = true;
@@ -1787,6 +1847,22 @@ namespace albireo
         {
             std::vector<image_part> parts;
             std::vector<chat_message> messages = parse_messages(req["messages"], m->vision ? &parts : nullptr);
+            /*
+                The answer a request scores: its last message, of the assistant, after another message; the messages
+                before it are rendered as for a request that asks for that answer, and the answer follows the prompt
+                as the tokens the model would write.
+            */
+            std::string scored;
+            if (scoring)
+            {
+                if (!parts.empty()) throw std::invalid_argument("a request that scores a text reads no image");
+                if (messages.size() < 2 || messages.back().role != "assistant" || messages.back().content.empty()
+                    || !messages.back().tool_calls.empty() || !messages.back().reasoning.empty())
+                    throw std::invalid_argument("a request that scores an answer ends with it, a message of the "
+                        "assistant with a text and nothing else, after another message");
+                scored.swap(messages.back().content);
+                messages.pop_back();
+            }
             if (!parts.empty() && m->vision->kind() == vision_encoder::family::llava_next) images_first(messages);
             if (!parts.empty() && m->vision->kind() == vision_encoder::family::pixtral) mistral_images(messages);
             std::vector<prompt_piece> pieces;
@@ -1794,12 +1870,46 @@ namespace albireo
             if (!parts.empty()) prepare_images(*m, parts, true, r->images);
             r->prompt = prompt_tokens(*m, pieces, r->images);
             r->parser = m->format->make_parser(opt);
+            if (scoring)
+            {
+                const bool reasoning_open = r->parser->in_reasoning();
+                const std::vector<int> before = chat_format::tokenize(m->tok,
+                    reasoning_open ? m->format->reasoning_close() : m->format->answer_open());
+                if (reasoning_open && before.empty())
+                    throw std::invalid_argument("this model reasons before every answer without a way to end "
+                        "it: its answers cannot be scored");
+                r->prompt.insert(r->prompt.end(), before.begin(), before.end());
+                r->score_text = static_cast<long>(r->prompt.size());
+                r->score_from = r->score_text;
+                const std::vector<int> answer = text_tokens(*m, scored, r->score_bytes);
+                if (answer.empty()) throw std::invalid_argument("the answer to score holds no token");
+                r->prompt.insert(r->prompt.end(), answer.begin(), answer.end());
+            }
             // The conversation of a client, whose history the end of its answer reads ahead.
-            if (warm_history_ && req["priority"].as_string() != "background")
+            else if (warm_history_ && req["priority"].as_string() != "background")
             {
                 r->messages.swap(messages);
                 r->options = opt;
             }
+        }
+        else if (req["prompt"].is_string() && scoring)
+        {
+            /*
+                A text scored as it reads, behind the opening token of the model when it has one: the first token
+                of a text without one has no context, and no score.
+            */
+            const std::vector<int> text = text_tokens(*m, req["prompt"].as_string(), r->score_bytes);
+            if (text.empty()) throw std::invalid_argument("the text to score holds no token");
+            if (m->tok.add_bos_default() && m->tok.bos_id() >= 0) r->prompt.push_back(m->tok.bos_id());
+            r->score_text = static_cast<long>(r->prompt.size());
+            r->score_from = std::max<long>(1, r->score_text);
+            r->prompt.insert(r->prompt.end(), text.begin(), text.end());
+            struct silent : output_parser
+            {
+                void feed(const std::string&, std::vector<output_event>&) override {}
+                void finish(std::vector<output_event>&) override {}
+            };
+            r->parser.reset(new silent());
         }
         else if (req["prompt"].is_string())
         {
@@ -1822,6 +1932,14 @@ namespace albireo
             throw std::invalid_argument("a request needs messages or a prompt");
         }
         if (r->prompt.empty()) throw std::invalid_argument("the prompt is empty");
+        // A scored text gives two values a token, which the host reads within its bound of 2^20 values.
+        if (scoring && r->prompt.size() > max_scored_tokens)
+            throw std::invalid_argument("a text to score holds " + std::to_string(max_scored_tokens) +
+                " tokens at most");
+        // The scores of a text being scored, one place a token from score_from on, NaN until its row is read.
+        if (scoring)
+            r->score_logprobs.assign(r->prompt.size() - static_cast<size_t>(r->score_from),
+                std::numeric_limits<float>::quiet_NaN());
         finish_prompt(*m, *r);
         if (static_cast<long>(r->prompt.size()) >= m->context)
             throw std::invalid_argument("the prompt holds " + std::to_string(r->prompt.size())
@@ -1952,7 +2070,7 @@ namespace albireo
         // taken as they are.
         std::vector<std::vector<int>> inputs;
         const json& in = req["input"];
-        auto text_tokens = [&](const std::string& text) {
+        auto input_tokens = [&](const std::string& text) {
             return m->tok.encode(text, m->tok.add_bos_default(), m->tok.add_eos_default(), false);
         };
         auto token_list = [&](const json& list) {
@@ -1965,13 +2083,13 @@ namespace albireo
             }
             return ids;
         };
-        if (in.is_string()) inputs.push_back(text_tokens(in.as_string()));
+        if (in.is_string()) inputs.push_back(input_tokens(in.as_string()));
         else if (in.is_array() && !in.empty() && in[0].is_integer()) inputs.push_back(token_list(in));
         else if (in.is_array())
         {
             for (const auto& e : in.elements())
             {
-                if (e.is_string()) inputs.push_back(text_tokens(e.as_string()));
+                if (e.is_string()) inputs.push_back(input_tokens(e.as_string()));
                 else if (e.is_array()) inputs.push_back(token_list(e));
                 else throw std::invalid_argument("input must hold texts or lists of token identifiers");
             }
@@ -2359,6 +2477,7 @@ namespace albireo
             r.kv_tokens.clear();
             r.cached = 0;
             r.ph = request_state::phase::waiting;
+            ++m.preempted;
             log(ALBIREO_LOG_DEBUG, "model '" + m.id + "': a prompt being read gave its memory to the answers being "
                 "written, and will be read again");
             return true;
@@ -2431,7 +2550,8 @@ namespace albireo
                 m.active.pop_back();
                 continue;
             }
-            if (r->cached > 0)
+            // A text being scored receives its scores alone.
+            if (r->cached > 0 && !r->score)
             {
                 json p = json::object();
                 p["prompt_done"] = r->cached;
@@ -2445,8 +2565,9 @@ namespace albireo
     bool engine::assign_sequence(loaded_model& m, request_state& r)
     {
         // The cached sequence sharing the longest prefix with the prompt, one prompt token
-        // at least being left to compute: its logits begin the answer.
-        const long limit = static_cast<long>(r.prompt.size()) - 1;
+        // at least being left to compute: its logits begin the answer.  A text being scored
+        // computes the row of the token before its first score.
+        const long limit = r.score ? std::max<long>(0, r.score_from - 1) : static_cast<long>(r.prompt.size()) - 1;
         long best_len = 0;
         size_t best = m.idle.size();
         for (size_t i = 0; i < m.idle.size(); ++i)
@@ -2620,7 +2741,7 @@ namespace albireo
             prompts.  A row of an answer holds its next token and its draft, with the logits of
             each of them.
         */
-        struct row { request_state* r; long count; bool logits; };
+        struct row { request_state* r; long count; bool logits; long logit_count; };
         std::vector<row> rows;
         forward_batch& b = m.batch;
         b.clear();
@@ -2687,7 +2808,7 @@ namespace albireo
                 const long p = r.next_position + len - static_cast<long>(r.prompt.size());
                 for (long i = 0; i < count; ++i) b.positions.insert(b.positions.end(), { p + i, p + i, p + i });
             }
-            rows.push_back({ &r, count, true });
+            rows.push_back({ &r, count, true, count });
             budget -= count;
         }
         requeue_preempted(m);
@@ -2740,14 +2861,26 @@ namespace albireo
             }
             return n;
         };
+        // The rows the texts being scored may still take in this pass.
+        long score_rows_left = score_rows_per_pass;
         // Adds n tokens of the prompt of r to the pass.
         auto read = [&](request_state& r, long n) {
             const long done = static_cast<long>(r.kv_tokens.size());
-            // A warm-up needs no logits: it ends with its prompt.
-            const bool last = done + n == static_cast<long>(r.prompt.size()) && !r.warm;
+            // A warm-up needs no logits: it ends with its prompt.  A text being scored needs those of each
+            // token before a token it scores, and never those of its last token.
+            const bool last = done + n == static_cast<long>(r.prompt.size()) && !r.warm && !r.score;
             const long row0 = static_cast<long>(b.tokens.size());
             b.segments.push_back({ r.seq, row0, n, true });
             if (last) b.logit_rows.push_back(row0 + n - 1);
+            long scored_rows = 0;
+            if (r.score)
+            {
+                const long first = std::max(done, r.score_from - 1);
+                const long end = std::min(done + n, static_cast<long>(r.prompt.size()) - 1);
+                for (long t = first; t < end; ++t) b.logit_rows.push_back(row0 + t - done);
+                scored_rows = std::max<long>(0, end - first);
+                score_rows_left -= scored_rows;
+            }
             b.tokens.insert(b.tokens.end(), r.prompt.begin() + done, r.prompt.begin() + done + n);
             if (multimodal)
                 b.positions.insert(b.positions.end(), r.positions.begin() + 3 * done,
@@ -2765,7 +2898,7 @@ namespace albireo
                     b.embeddings.insert(b.embeddings.end(), row, row + width);
                 }
             }
-            rows.push_back({ &r, n, last });
+            rows.push_back({ &r, n, last || scored_rows > 0, last ? 1 : scored_rows });
             budget -= n;
         };
 
@@ -2794,7 +2927,21 @@ namespace albireo
             const size_t at = k < requests ? (first + k) % requests : k;
             request_state& r = *reading[at];
             if (r.ph != request_state::phase::prefill) continue;
-            const long n = slice(r, budget);
+            /*
+                A text being scored reads its tokens before the first score with the budget of any prompt, then as
+                many as the rows left to the texts being scored in this pass, its last token, which needs no row,
+                with the others when they all fit.
+            */
+            long cap = budget;
+            if (r.score)
+            {
+                const long done = static_cast<long>(r.kv_tokens.size());
+                const long rest = static_cast<long>(r.prompt.size()) - done;
+                const long before = std::max<long>(0, r.score_from - 1 - done);
+                const long rows_to_end = std::max<long>(0, rest - before - 1);
+                cap = std::min(budget, rows_to_end <= score_rows_left ? rest : before + score_rows_left);
+            }
+            const long n = slice(r, cap);
             if (n <= 0) continue;
             if (!reserve(m, r.seq, static_cast<long>(r.kv_tokens.size()) + n))
             {
@@ -2859,7 +3006,7 @@ namespace albireo
                     if (r.kv_tokens.size() == r.prompt.size()) finish(m, r, "read");
                     continue;
                 }
-                if (!r.job)
+                if (!r.job && !r.score)
                 {
                     json p = json::object();
                     p["prompt_done"] = static_cast<long>(r.kv_tokens.size());
@@ -2867,11 +3014,43 @@ namespace albireo
                     p["cached"] = r.cached;
                     r.sink(ALBIREO_EVENT_PROGRESS, p.dump());
                 }
+                if (r.score)
+                {
+                    /*
+                        The rows of a text being scored: the log probability of the token each one precedes, through
+                        the vector kernels of the runtime, which overwrite the row with its exponentials once its
+                        target is read. Each score goes to the place of its token: a prompt that gave its memory to
+                        the answers being written (preempt()) is read again, and its rows then write the same places
+                        again.
+                    */
+                    const long from = std::max(static_cast<long>(r.kv_tokens.size()) - w.count, r.score_from - 1);
+                    float* rows0 = m.logits.data() + logit_row * static_cast<size_t>(V);
+                    pool_->parallel_for(w.logit_count, [&](long i, int) {
+                        float* lg = rows0 + static_cast<size_t>(i) * static_cast<size_t>(V);
+                        const int target = r.prompt[static_cast<size_t>(from + i + 1)];
+                        const float picked = lg[target];
+                        const float top = qk_max(lg, V);
+                        const float sum = qk_exp_shift_sum(lg, top, V);
+                        r.score_logprobs[static_cast<size_t>(from + i + 1 - r.score_from)] =
+                            static_cast<float>(static_cast<double>(picked - top) - std::log(static_cast<double>(sum)));
+                    });
+                    logit_row += static_cast<size_t>(w.logit_count);
+                    if (r.kv_tokens.size() == r.prompt.size())
+                    {
+                        r.prompt_end = clock_type::now();
+                        finish(m, r, r.cancelled ? "cancelled" : "stop");
+                    }
+                    else if (r.cancelled)
+                    {
+                        finish(m, r, "cancelled");
+                    }
+                    continue;
+                }
             }
             if (!w.logits) continue;
             const long this_row = static_cast<long>(logit_row);
             // The row of an answer holds the logits of its next token and of its draft.
-            logit_row += r.ph == request_state::phase::decode ? static_cast<size_t>(w.count) : 1;
+            logit_row += static_cast<size_t>(w.logit_count);
             if (r.job)
             {
                 // An input of an embedding request, read to its end.
@@ -3035,7 +3214,11 @@ namespace albireo
         const size_t n = complete_utf8(r.pending_bytes);
         if (n > 0)
         {
-            const std::string text = r.pending_bytes.substr(0, n);
+            /*
+                A NUL byte the model writes is no text: it goes out as U+FFFD (1.1.9), so that an answer
+                sent back with the history of its conversation passes the check of the bodies.
+            */
+            const std::string text = json::without_nul(r.pending_bytes.substr(0, n));
             r.pending_bytes.erase(0, n);
             emit_text(m, r, text);
             if (r.ph == request_state::phase::done) return;
@@ -3213,6 +3396,24 @@ namespace albireo
         json done = json::object();
         done["finish_reason"] = reason == "stop" && r.tool_calls > 0 ? std::string("tool_calls") : reason;
         if (r.repetition) done["repetition"] = true;
+        if (r.score)
+        {
+            // The bytes of each token of the text scored, and its log probability, null before the first score.
+            json bytes = json::array(), logprobs = json::array();
+            for (size_t k = 0; k < r.score_bytes.size(); ++k)
+            {
+                bytes.push_back(r.score_bytes[k]);
+                const long at = r.score_text + static_cast<long>(k) - r.score_from;
+                const float v = at >= 0 && at < static_cast<long>(r.score_logprobs.size())
+                    ? r.score_logprobs[static_cast<size_t>(at)] : std::numeric_limits<float>::quiet_NaN();
+                if (std::isfinite(v))
+                    logprobs.push_back(static_cast<double>(v));
+                else
+                    logprobs.push_back(json());
+            }
+            done["bytes"] = std::move(bytes);
+            done["logprobs"] = std::move(logprobs);
+        }
         json usage = json::object();
         usage["prompt_tokens"] = static_cast<long>(r.prompt.size());
         usage["completion_tokens"] = r.generated;
@@ -3236,7 +3437,8 @@ namespace albireo
                 const double old = rate.load(std::memory_order_relaxed);
                 rate.store(old > 0 ? 0.7 * old + 0.3 * sample : sample, std::memory_order_relaxed);
             };
-            if (computed >= 64 && pt > 0) average(m.prompt_rate, computed / pt);
+            // A text being scored reads its rows of logits besides its tokens: it measures no prompt.
+            if (computed >= 64 && pt > 0 && !r.score) average(m.prompt_rate, computed / pt);
             if (r.generated >= 8 && gt > 0) average(m.generation_rate, (r.generated - 1) / gt);
         }
         done["timings"] = timings;
@@ -3526,6 +3728,7 @@ namespace albireo
             j["warmed_total"] = static_cast<unsigned long long>(m.warmed.load());
             j["drafted_total"] = static_cast<unsigned long long>(m.drafted.load());
             j["draft_kept_total"] = static_cast<unsigned long long>(m.draft_kept.load());
+            j["preempted_total"] = static_cast<unsigned long long>(m.preempted.load());
             active += m.n_active.load();
             waiting += queued;
             models.push_back(j);

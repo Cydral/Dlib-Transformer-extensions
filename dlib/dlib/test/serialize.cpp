@@ -13,6 +13,13 @@
 #include <dlib/serialize.h>
 #include <dlib/image_transforms.h>
 #include <dlib/rand.h>
+#include <dlib/cuda/tensor.h>
+#include <dlib/array.h>
+#include <deque>
+#include <forward_list>
+#include <limits>
+#include <list>
+#include <vector>
 
 #include "tester.h"
 
@@ -1294,6 +1301,527 @@ namespace
 
 // ----------------------------------------------------------------------------------------
 
+    /*
+        The readers against binary streams: the bytes a forged or damaged file, or a payload
+        received from another host, brings where a serialized object is expected.
+
+        A container, a matrix, an image or a tensor reads the size a stream declares before its
+        elements: a size the stream does not hold is refused at the end of its bytes, or before any
+        element when the stream tells how many bytes it has left, without the memory of the size
+        declared taken and filled first, through a stream that tells its size, one that cannot and
+        one whose seek throws; negative dimensions, and dimensions whose product overflows, are
+        refused, and what serialize() wrote reads back through each of them. The signed integers keep
+        the bytes they were written with, the most negative ones included, and any bytes read back
+        as an integer give a value or a refusal. A build with the address and undefined behavior
+        sanitizers runs these tests as well.
+    */
+
+    std::string random_bytes (
+        dlib::rand& rnd,
+        size_t n
+    )
+    {
+        std::string s(n, '\0');
+        for (auto& c : s)
+            c = static_cast<char>(rnd.get_random_32bit_number() & 0xff);
+        return s;
+    }
+
+    // A stream buffer that reads another one and cannot tell its size, as a pipe or a socket.
+    struct unseekable : std::streambuf
+    {
+        explicit unseekable(std::streambuf* b) : b_(b) {}
+        int_type underflow() override { return b_->sgetc(); }
+        int_type uflow() override { return b_->sbumpc(); }
+        std::streamsize xsgetn(char* s, std::streamsize n) override { return b_->sgetn(s, n); }
+        std::streambuf* b_;
+    };
+
+    // A stream buffer that reads another one and tells its size, as a file.
+    struct seekable : unseekable
+    {
+        explicit seekable(std::streambuf* b) : unseekable(b) {}
+        pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode mode) override
+        {
+            return b_->pubseekoff(off, dir, mode);
+        }
+        pos_type seekpos(pos_type pos, std::ios_base::openmode mode) override
+        {
+            return b_->pubseekpos(pos, mode);
+        }
+    };
+
+    // A stream buffer whose seek throws, as those of some filtering streams of compression do.
+    struct throwing_seek : unseekable
+    {
+        explicit throwing_seek(std::streambuf* b) : unseekable(b) {}
+        pos_type seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode) override
+        {
+            throw std::ios_base::failure("no random access");
+        }
+    };
+
+    // A stream buffer that tells its size by seekoff() alone, its seekpos() failing, as some stream buffers do.
+    struct seekoff_only : unseekable
+    {
+        explicit seekoff_only(std::streambuf* b) : unseekable(b) {}
+        pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode mode) override
+        {
+            return b_->pubseekoff(off, dir, mode);
+        }
+    };
+
+    // Whether reading a T from bytes, through a stream buffer of type BUF, is refused with a serialization_error.
+    template <typename T, typename BUF = seekable>
+    bool refused (
+        const std::string& bytes
+    )
+    {
+        std::stringbuf buffer(bytes);
+        BUF wrapped(&buffer);
+        std::istream in(&wrapped);
+        T item;
+        try
+        {
+            dlib::deserialize(item, in);
+        }
+        catch (const serialization_error&)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // An element that cannot move, as the feature extractors that derive from noncopyable.
+    struct fixed_element : noncopyable
+    {
+        long long value = 0;
+    };
+
+    void serialize (
+        const fixed_element& item,
+        std::ostream& out
+    )
+    {
+        dlib::serialize(item.value, out);
+    }
+
+    void deserialize (
+        fixed_element& item,
+        std::istream& in
+    )
+    {
+        dlib::deserialize(item.value, in);
+    }
+
+    // A stream that tells the size of a container, a large one, and no element after it.
+    std::string declared (
+        unsigned long size
+    )
+    {
+        std::ostringstream out;
+        dlib::serialize(size, out);
+        return out.str();
+    }
+
+    // The objects of the round trips below, written and read back through a stream buffer of type BUF.
+    template <typename BUF>
+    bool round_trip (
+        dlib::rand& rnd,
+        size_t n
+    )
+    {
+        const std::string s = random_bytes(rnd, n);
+        std::vector<unsigned char> u(s.begin(), s.end());
+        std::vector<int> v(n % 70000);
+        for (auto& x : v)
+            x = static_cast<int>(rnd.get_random_32bit_number());
+        std::list<std::string> l(3, s.substr(0, 10));
+        std::forward_list<int> f(v.begin(), v.begin() + std::min<size_t>(v.size(), 5));
+        std::deque<int> d(v.begin(), v.end());
+        std::wstring w(n % 5000, L'x');
+        std::ostringstream out;
+        dlib::serialize(s, out);
+        dlib::serialize(u, out);
+        dlib::serialize(v, out);
+        dlib::serialize(l, out);
+        dlib::serialize(f, out);
+        dlib::serialize(d, out);
+        dlib::serialize(w, out);
+        std::stringbuf buffer(out.str());
+        out.str(std::string());
+        BUF wrapped(&buffer);
+        std::istream in(&wrapped);
+        std::string s2 = "kept";
+        std::vector<unsigned char> u2;
+        std::vector<int> v2;
+        std::list<std::string> l2;
+        std::forward_list<int> f2;
+        std::deque<int> d2;
+        std::wstring w2;
+        dlib::deserialize(s2, in);
+        dlib::deserialize(u2, in);
+        dlib::deserialize(v2, in);
+        dlib::deserialize(l2, in);
+        dlib::deserialize(f2, in);
+        dlib::deserialize(d2, in);
+        dlib::deserialize(w2, in);
+        return s2 == s && u2 == u && v2 == v && l2 == l && f2 == f && d2 == d && w2 == w &&
+            in.peek() == std::char_traits<char>::eof();
+    }
+
+    void test_forged_sizes (
+    )
+    {
+        print_spinner();
+        const unsigned long forged = std::numeric_limits<unsigned long>::max() / 2;
+        const unsigned long large = std::numeric_limits<unsigned long>::max() / 4;
+        for (unsigned long size : {forged, large, 1ul << 30, 1000ul})
+        {
+            const std::string bytes = declared(size);
+            DLIB_TEST(refused<std::string>(bytes));
+            DLIB_TEST(refused<std::wstring>(bytes));
+            DLIB_TEST(refused<std::vector<int>>(bytes));
+            DLIB_TEST(refused<std::vector<char>>(bytes));
+            DLIB_TEST(refused<std::vector<unsigned char>>(bytes));
+            DLIB_TEST(refused<std::vector<bool>>(bytes));
+            DLIB_TEST(refused<std::vector<std::string>>(bytes));
+            DLIB_TEST(refused<std::list<int>>(bytes));
+            DLIB_TEST(refused<std::forward_list<int>>(bytes));
+            DLIB_TEST(refused<std::deque<int>>(bytes));
+            // The same through a stream that cannot tell its size, one whose seek throws and one that seeks by
+            // seekoff() alone.
+            DLIB_TEST((refused<std::string, unseekable>(bytes)));
+            DLIB_TEST((refused<std::vector<int>, unseekable>(bytes)));
+            DLIB_TEST((refused<std::string, throwing_seek>(bytes)));
+            DLIB_TEST((refused<std::vector<unsigned char>, throwing_seek>(bytes)));
+            DLIB_TEST((refused<std::string, seekoff_only>(bytes)));
+            DLIB_TEST((refused<std::vector<int>, seekoff_only>(bytes)));
+            DLIB_TEST((refused<std::deque<int>, seekoff_only>(bytes)));
+        }
+        // A stream that cannot tell its size is read as it comes, refused at its end, the string kept as it was.
+        {
+            std::stringbuf buffer(declared(large) + "abc");
+            unseekable plain(&buffer);
+            std::istream in(&plain);
+            std::string s = "kept";
+            bool failed = false;
+            try
+            {
+                dlib::deserialize(s, in);
+            }
+            catch (const serialization_error&)
+            {
+                failed = true;
+            }
+            DLIB_TEST(failed && s == "kept");
+        }
+        /*
+            The containers still read what serialize() wrote, of every size, whatever the stream tells: 40 MiB
+            read from a stream that cannot tell its size fill blocks of 16 MiB before half of them came.
+        */
+        dlib::rand rnd(32);
+        for (size_t n : {size_t(0), size_t(1), size_t(4096), size_t(5) << 20, size_t(40) << 20})
+        {
+            DLIB_TEST(round_trip<seekable>(rnd, n));
+            DLIB_TEST(round_trip<unseekable>(rnd, n));
+            DLIB_TEST(round_trip<throwing_seek>(rnd, n));
+            DLIB_TEST(round_trip<seekoff_only>(rnd, n));
+        }
+    }
+
+    void test_signed_integers (
+    )
+    {
+        print_spinner();
+        // The bytes of the signed integers, the most negative ones included (a signed char is one
+        // byte as it is).
+        std::ostringstream out;
+        dlib::serialize(std::numeric_limits<long long>::min(), out);
+        dlib::serialize(std::numeric_limits<long long>::min() + 1, out);
+        dlib::serialize(std::numeric_limits<int>::min(), out);
+        dlib::serialize(static_cast<short>(-32768), out);
+        dlib::serialize(static_cast<signed char>(-128), out);
+        dlib::serialize(-1LL, out);
+        dlib::serialize(std::numeric_limits<long long>::max(), out);
+        const std::string bytes = out.str();
+        const std::string expected = std::string("\x88\x00\x00\x00\x00\x00\x00\x00\x80", 9) +
+            std::string("\x88\xff\xff\xff\xff\xff\xff\xff\x7f", 9) + std::string("\x84\x00\x00\x00\x80", 5) +
+            std::string("\x82\x00\x80", 3) + std::string("\x80", 1) + std::string("\x81\x01", 2) +
+            std::string("\x08\xff\xff\xff\xff\xff\xff\xff\x7f", 9);
+        DLIB_TEST(bytes == expected);
+        std::istringstream in(bytes);
+        long long a, b, f, g;
+        int c;
+        short d;
+        signed char e;
+        dlib::deserialize(a, in);
+        dlib::deserialize(b, in);
+        dlib::deserialize(c, in);
+        dlib::deserialize(d, in);
+        dlib::deserialize(e, in);
+        dlib::deserialize(f, in);
+        dlib::deserialize(g, in);
+        DLIB_TEST(a == std::numeric_limits<long long>::min() && b == std::numeric_limits<long long>::min() + 1);
+        DLIB_TEST(c == std::numeric_limits<int>::min() && d == -32768 && e == -128 && f == -1);
+        DLIB_TEST(g == std::numeric_limits<long long>::max());
+        // Any bytes read as a signed integer: a value or a refusal, nothing else.
+        dlib::rand rnd(33);
+        for (int k = 0; k < 2000; ++k)
+        {
+            std::istringstream any(random_bytes(rnd, 9));
+            long long x = 0;
+            try
+            {
+                dlib::deserialize(x, any);
+            }
+            catch (const serialization_error&)
+            {
+            }
+        }
+    }
+
+    void test_forged_dimensions (
+    )
+    {
+        print_spinner();
+        const auto matrix_of = [](long nr, long nc) {
+            std::ostringstream out;
+            dlib::serialize(nr, out);
+            dlib::serialize(nc, out);
+            dlib::serialize(1.0f, out);
+            return out.str();
+        };
+        const long huge = std::numeric_limits<long>::max() / 2;
+        DLIB_TEST(refused<matrix<float>>(matrix_of(-5, 3)));
+        DLIB_TEST(refused<matrix<float>>(matrix_of(3, -5)));
+        DLIB_TEST(refused<matrix<float>>(matrix_of(std::numeric_limits<long>::min(), -1)));
+        DLIB_TEST(refused<matrix<float>>(matrix_of(huge, 4)));
+        DLIB_TEST(refused<matrix<float>>(matrix_of(100000, 100000)));
+        DLIB_TEST((refused<matrix<float>, unseekable>(matrix_of(-100000, -10000))));
+        DLIB_TEST((refused<array2d<float>, unseekable>(matrix_of(-100000, -10000))));
+        DLIB_TEST((refused<array2d<rgb_pixel>, unseekable>(matrix_of(-100000, -10000))));
+        DLIB_TEST((refused<matrix<float>, throwing_seek>(matrix_of(-100000, -10000))));
+        DLIB_TEST((refused<array2d<rgb_pixel>, throwing_seek>(matrix_of(-100000, -10000))));
+        DLIB_TEST((refused<matrix<float>, seekoff_only>(matrix_of(-100000, -10000))));
+        DLIB_TEST((refused<array2d<float>, seekoff_only>(matrix_of(-100000, -10000))));
+        // A size beside a size of zero stays within 2^30; an array of rows without columns enumerates nothing.
+        DLIB_TEST(refused<matrix<float>>(matrix_of(0, -(1L << 30) - 1)));
+        DLIB_TEST(refused<array2d<float>>(matrix_of(-(1L << 30) - 1, 0)));
+        {
+            std::istringstream in(matrix_of(-5, 0));
+            array2d<float> rows;
+            dlib::deserialize(rows, in);
+            rows.reset();
+            DLIB_TEST(rows.nr() == 5 && rows.nc() == 0 && rows.size() == 0 && !rows.move_next());
+            rows.clear();
+            DLIB_TEST(rows.nr() == 0 && rows.nc() == 0);
+        }
+        DLIB_TEST(refused<array2d<unsigned char>>(matrix_of(huge, -4)));
+        DLIB_TEST(refused<array2d<rgb_pixel>>(matrix_of(-100000, -100000)));
+        // The same dimensions through ramdump(), which reads the values as one block.
+        for (const auto& dims : {std::make_pair(-5L, 3L), std::make_pair(huge, 4L), std::make_pair(100000L, 100000L),
+                std::make_pair((1L << 30) + 1, 0L)})
+        {
+            std::istringstream in(matrix_of(dims.first, dims.second));
+            matrix<float> m;
+            bool failed = false;
+            try
+            {
+                dlib::deserialize(ramdump(m), in);
+            }
+            catch (const serialization_error&)
+            {
+                failed = true;
+            }
+            DLIB_TEST(failed);
+        }
+        const auto tensor_of = [](long long n, long long k, long long nr, long long nc) {
+            std::ostringstream out;
+            dlib::serialize(2, out);
+            dlib::serialize(n, out);
+            dlib::serialize(k, out);
+            dlib::serialize(nr, out);
+            dlib::serialize(nc, out);
+            dlib::serialize(1.0f, out);
+            return out.str();
+        };
+        DLIB_TEST(refused<resizable_tensor>(tensor_of(-1, 1, 1, 1)));
+        DLIB_TEST(refused<resizable_tensor>(tensor_of(-592164, -4882125630616950370LL, 1, 1)));
+        DLIB_TEST(refused<resizable_tensor>(tensor_of(1LL << 40, 1LL << 40, 1, 1)));
+        DLIB_TEST(refused<resizable_tensor>(tensor_of(1000, 1000, 1000, 1000)));
+        DLIB_TEST((refused<resizable_tensor, unseekable>(tensor_of(1LL << 20, 1LL << 20, 1, 1))));
+        // A dimension of zero bounds the others all the same, each of them within 2^30 beside it.
+        DLIB_TEST(refused<resizable_tensor>(tensor_of(0, 1LL << 62, 1LL << 62, 1LL << 62)));
+        DLIB_TEST(refused<resizable_tensor>(tensor_of(0, (1LL << 30) + 1, 1, 1)));
+        // A dlib::array that declares more elements than its stream holds, which grows with those that come when
+        // the stream cannot tell its size.
+        {
+            const size_t declared_elements = std::numeric_limits<size_t>::max() / 16;
+            std::ostringstream out;
+            dlib::serialize(declared_elements, out);
+            dlib::serialize(declared_elements, out);
+            dlib::serialize(1LL, out);
+            dlib::serialize(2LL, out);
+            DLIB_TEST((refused<dlib::array<long long>, unseekable>(out.str())));
+            DLIB_TEST((refused<dlib::array<long long>, seekoff_only>(out.str())));
+            DLIB_TEST((refused<dlib::array<long long>>(out.str())));
+        }
+        /*
+            A dlib::array of elements that cannot move reads back through either stream. Beyond 64 MiB of
+            them, all of them in the stream, it reads back from a stream that tells its size and is refused
+            by its bound from one that cannot, which it would have to grow into.
+        */
+        {
+            static_assert(!impl::array_elements_move<fixed_element>::value, "fixed_element does not move");
+            static_assert(impl::array_elements_move<long long>::value, "a long long moves");
+            static_assert(impl::array_elements_move<matrix<float>>::value, "a matrix moves");
+            static_assert(impl::array_elements_move<array2d<float>>::value, "an array2d moves");
+            static_assert(impl::array_elements_move<std::string>::value, "a string moves");
+            dlib::array<fixed_element> fixed;
+            fixed.set_max_size(5);
+            fixed.set_size(3);
+            for (size_t i = 0; i < fixed.size(); ++i)
+                fixed[i].value = static_cast<long long>(i) * 7 - 3;
+            std::ostringstream written;
+            dlib::serialize(fixed, written);
+            const size_t beyond = (size_t(64) << 20) / sizeof(fixed_element) + 1;
+            dlib::array<fixed_element> many;
+            many.set_max_size(beyond);
+            many.set_size(beyond);
+            for (size_t i = 0; i < many.size(); ++i)
+                many[i].value = static_cast<long long>(i % 97);
+            std::ostringstream large_out;
+            dlib::serialize(many, large_out);
+            many.clear();
+            const std::string large_bytes = large_out.str();
+            large_out.str(std::string());
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                std::stringbuf buffer(written.str());
+                seekable told(&buffer);
+                unseekable plain(&buffer);
+                std::istream in(pass == 0 ? static_cast<std::streambuf*>(&told) : &plain);
+                dlib::array<fixed_element> fixed2;
+                dlib::deserialize(fixed2, in);
+                DLIB_TEST(fixed2.size() == 3 && fixed2.max_size() == 5);
+                DLIB_TEST(fixed2[0].value == -3 && fixed2[1].value == 4 && fixed2[2].value == 11);
+
+                std::stringbuf large_buffer(large_bytes);
+                seekable large_told(&large_buffer);
+                unseekable large_plain(&large_buffer);
+                std::istream large_in(pass == 0 ? static_cast<std::streambuf*>(&large_told) : &large_plain);
+                dlib::array<fixed_element> many2;
+                std::string refusal;
+                try
+                {
+                    dlib::deserialize(many2, large_in);
+                }
+                catch (const serialization_error& e)
+                {
+                    refusal = e.info;
+                }
+                if (pass == 0)
+                {
+                    DLIB_TEST(refusal.empty() && many2.size() == beyond && many2.max_size() == beyond);
+                    DLIB_TEST(many2[0].value == 0 && many2[96].value == 96 && many2[beyond - 1].value ==
+                        static_cast<long long>((beyond - 1) % 97));
+                }
+                else
+                {
+                    DLIB_TEST(refusal.find("cannot move to a larger room") != std::string::npos);
+                    DLIB_TEST(many2.size() == 0);
+                }
+            }
+        }
+        // What serialize() wrote, empty dimensions and the older format of a matrix included, reads back,
+        // through a stream that cannot tell its size as well.
+        matrix<float> m(3, 4);
+        m = 2;
+        /*
+            Beyond 64 MiB of elements, or 1 MiB of bytes read as one block, so that a stream that cannot tell its
+            size reads half of them into memory of their own first.
+        */
+        matrix<float> rows_only(0, 5), cols_only(4, 0), large(3000, 6000), block(1000, 1000);
+        large = 0.5f;
+        block = 0.75f;
+        array2d<rgb_pixel> image(600, 1000);
+        assign_all_pixels(image, rgb_pixel(1, 2, 3));
+        array2d<float> plane(400, 1000);
+        assign_all_pixels(plane, 0.25f);
+        array2d<long long> counts(2125, 4000);
+        dlib::array<long long> values;
+        values.resize(8500000);
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = static_cast<long long>(i % 97) - 48;
+        for (long r = 0; r < counts.nr(); ++r)
+            for (long c = 0; c < counts.nc(); ++c)
+                counts[r][c] = (r * 7 + c) % 101;
+        resizable_tensor t(2, 3, 4, 5), big(18, 1, 1, 100000);
+        t = 1.5f;
+        big = 2.5f;
+        std::ostringstream out;
+        dlib::serialize(m, out);
+        dlib::serialize(rows_only, out);
+        dlib::serialize(cols_only, out);
+        dlib::serialize(t, out);
+        dlib::serialize(ramdump(m), out);
+        dlib::serialize(large, out);
+        dlib::serialize(ramdump(block), out);
+        dlib::serialize(image, out);
+        dlib::serialize(plane, out);
+        dlib::serialize(big, out);
+        dlib::serialize(counts, out);
+        dlib::serialize(values, out);
+        dlib::serialize(3L, out);
+        dlib::serialize(2L, out);
+        for (int i = 0; i < 6; ++i)
+            dlib::serialize(static_cast<float>(i), out);
+        const std::string bytes = out.str();
+        out.str(std::string());
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            std::stringbuf buffer(bytes);
+            seekable told(&buffer);
+            unseekable plain(&buffer);
+            std::istream in(pass == 0 ? static_cast<std::streambuf*>(&told) : &plain);
+            matrix<float> m2, r2, c2, d2, l2, ld2, older;
+            array2d<rgb_pixel> image2;
+            array2d<float> plane2;
+            array2d<long long> counts2;
+            dlib::array<long long> values2;
+            resizable_tensor t2, big2;
+            dlib::deserialize(m2, in);
+            dlib::deserialize(r2, in);
+            dlib::deserialize(c2, in);
+            dlib::deserialize(t2, in);
+            dlib::deserialize(ramdump(d2), in);
+            dlib::deserialize(l2, in);
+            dlib::deserialize(ramdump(ld2), in);
+            dlib::deserialize(image2, in);
+            dlib::deserialize(plane2, in);
+            dlib::deserialize(big2, in);
+            dlib::deserialize(counts2, in);
+            dlib::deserialize(values2, in);
+            dlib::deserialize(older, in);
+            DLIB_TEST(m2 == m && r2.nr() == 0 && r2.nc() == 5 && c2.nr() == 4 && c2.nc() == 0 && d2 == m);
+            DLIB_TEST(t2.num_samples() == 2 && t2.k() == 3 && max(abs(mat(t2) - mat(t))) == 0);
+            DLIB_TEST(l2 == large && ld2 == block && big2.size() == big.size() && max(abs(mat(big2) - mat(big))) == 0);
+            DLIB_TEST(image2.nr() == 600 && image2.nc() == 1000 && image2[599][999].blue == 3);
+            bool same = counts2.nr() == counts.nr() && counts2.nc() == counts.nc() && values2.size() == values.size();
+            for (long r = 0; same && r < counts.nr(); ++r)
+                for (long c = 0; same && c < counts.nc(); ++c)
+                    same = counts2[r][c] == counts[r][c];
+            for (size_t i = 0; same && i < values.size(); ++i)
+                same = values2[i] == values[i];
+            DLIB_TEST(same);
+            DLIB_TEST(plane2.nr() == 400 && plane2.nc() == 1000 && plane2[399][999] == 0.25f);
+            DLIB_TEST(older.nr() == 3 && older.nc() == 2 && older(2, 1) == 5);
+        }
+    }
+
+// ----------------------------------------------------------------------------------------
+
     class serialize_tester : public tester
     {
         /*!
@@ -1321,6 +1849,9 @@ namespace
             test_strings();
             test_std_array();
             test_macros_and_serializers();
+            test_forged_sizes();
+            test_signed_integers();
+            test_forged_dimensions();
         }
     } a;
 

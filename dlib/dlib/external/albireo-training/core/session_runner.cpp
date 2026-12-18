@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <utility>
 #include "../../albireo/common/json.h"
+#include "../../albireo/common/log.h"
 #include "../../albireo/common/platform.h"
 #include "pacing.h"
 
@@ -20,10 +21,12 @@ namespace training
     worker_trainable::worker_trainable(worker_client& client, const std::atomic<unsigned long>& generation,
         std::function<void(worker_client&)> feed, const std::string& architecture_id, const training_options& options,
         std::function<unsigned long()> revision, std::shared_ptr<const adapter_settings> adapters,
-        std::function<unsigned long()> additions)
+        std::function<unsigned long()> additions, std::function<bool(worker_client&)> append,
+        std::function<bool()> slice_done, std::function<void()> next_slice, std::function<void(double)> trained)
         : client_(client), generation_(generation), feed_(std::move(feed)), architecture_(architecture_id),
           options_(options), revision_(std::move(revision)), adapters_(std::move(adapters)),
-          additions_(std::move(additions))
+          additions_(std::move(additions)), append_(std::move(append)), slice_done_(std::move(slice_done)),
+          next_slice_(std::move(next_slice)), trained_tokens_(std::move(trained))
     {
     }
 
@@ -58,9 +61,39 @@ namespace training
 
     void worker_trainable::begin_computation()
     {
-        // The worker receives the texts added since its last feed at the next call, before the round computes.
+        /*
+            The worker receives the texts added since its last feed before the round computes: appended to the
+            corpus its model reads, or with a feed and a model built anew at the next call (0.15.0). A worker that
+            failed meanwhile is fed anew at the next call whatever this gives.
+        */
         if (additions_ && additions_() != fed_additions_)
+        {
+            const unsigned long additions = additions_();
+            bool appended = false;
+            if (remote_ && append_ && !renew_ && loaded_ == generation_.load())
+            {
+                try
+                {
+                    appended = append_(client_);
+                }
+                catch (const std::exception&)
+                {
+                    appended = false;
+                }
+            }
+            if (appended)
+                fed_additions_ = additions;
+            else
+                renew_ = true;
+        }
+        // A corpus larger than the bound of the worker: the next slice once the rounds trained as many tokens as the
+        // slice holds, a count the corpus keeps across the feeds and the starts of the service.
+        if (slice_done_ && slice_done_())
+        {
+            if (next_slice_)
+                next_slice_();
             renew_ = true;
+        }
     }
 
     void worker_trainable::select_blocks(const std::vector<bool>& trained)
@@ -101,13 +134,19 @@ namespace training
     double worker_trainable::train_step(std::vector<float>* squares)
     {
         ensure_primed();
-        return remote_->train_step(squares);
+        const double loss = remote_->train_step(squares);
+        if (trained_tokens_)
+            trained_tokens_(remote_->tokens_per_step());
+        return loss;
     }
 
     double worker_trainable::train_steps(long long count, long long curvature_every, std::vector<float>* squares)
     {
         ensure_primed();
-        return remote_->train_steps(count, curvature_every, squares);
+        const double loss = remote_->train_steps(count, curvature_every, squares);
+        if (trained_tokens_)
+            trained_tokens_(remote_->tokens_per_step() * static_cast<double>(count));
+        return loss;
     }
 
     double worker_trainable::evaluation_loss()
@@ -128,7 +167,8 @@ namespace training
         std::function<void(worker_client&)> feed, const student_session& session, std::function<long long()> clock)
         : relay_(r), client_(client), session_(session), clock_(std::move(clock)),
           model_(client, generation, std::move(feed), session.architecture, session.training, session.corpus_revision,
-              session.adapters, session.corpus_additions)
+              session.adapters, session.corpus_additions, session.corpus_append, session.corpus_slice_done,
+              session.corpus_next_slice, session.corpus_trained)
     {
     }
 
@@ -233,6 +273,21 @@ namespace training
         cv_.notify_all();
     }
 
+    void student_runner::set_managed_state(const json& state)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (state == managed_state_)
+                return;
+            // Checked now, as the engine checks it, so that the caller learns at once of a state out of its form.
+            if (!managed_report_form(state))
+                throw schema_error("a state of the configuration of the students out of the schema of a report");
+            managed_state_ = state;
+            managed_changed_ = true;
+        }
+        wake();
+    }
+
     void student_runner::set_teacher_state(const std::string& state, const std::string& reason, long long dialogues)
     {
         {
@@ -261,7 +316,10 @@ namespace training
     student_runner::status student_runner::snapshot() const
     {
         std::lock_guard<std::mutex> lock(m_);
-        return status_;
+        status s = status_;
+        // The last error may carry the words of a relay or of another computer: it reads as one line (0.19.0).
+        s.last_error = log_text(s.last_error);
+        return s;
     }
 
     bool student_runner::wait_for(double seconds)
@@ -300,6 +358,11 @@ namespace training
         status_.teacher_revision = teachers["revision"].as_int(0);
         status_.teacher_rule = teachers["rule"].as_string();
         status_.teacher_count = static_cast<long long>(teachers["teachers"].size());
+        status_.managed = engine_->managed_body();
+        status_.upload_count = engine_->upload_count();
+        status_.upload_round = engine_->upload_round();
+        status_.upload_bytes = engine_->upload_bytes();
+        status_.upload_curvature_bytes = engine_->upload_curvature_bytes();
     }
 
     void student_runner::run()
@@ -424,9 +487,10 @@ namespace training
                         leave_reason_.clear();
                 }
                 {
-                    // A change of the generation steps the engine now, so that its report leaves.
+                    // A change of the generation, or of the configuration of the students, steps the engine now, so
+                    // that its report leaves.
                     std::lock_guard<std::mutex> lock(m_);
-                    if (teacher_changed_)
+                    if (teacher_changed_ || managed_changed_)
                         next_step_at = 0;
                 }
                 if (next_step_at == 0 || clock_() >= next_step_at)
@@ -447,6 +511,10 @@ namespace training
                             {
                             }
                         }
+                        // Checked when it was set: the engine takes it as it is.
+                        if (managed_changed_ && managed_state_.is_object())
+                            engine_->set_managed_state(managed_state_);
+                        managed_changed_ = false;
                     }
                     moved = engine_->step(clock_()) || moved;
                     pacing.succeeded();
@@ -556,7 +624,7 @@ namespace training
                 d.key = o["key"].as_string();
                 d.reason = o["reason"].as_string();
                 static const std::set<std::string> known = {"accept", "decline", "exclude", "move", "bar", "unbar",
-                    "pause", "resume", "dissolve", "teacher"};
+                    "pause", "resume", "dissolve", "teacher", "managed"};
                 if (known.count(d.type))
                     orders_.push_back(d);
             }
@@ -680,6 +748,13 @@ namespace training
             try { engine_->assign_teacher(o.key, std::atoll(o.reason.c_str())); }
             catch (const std::invalid_argument&) {}
         }
+        else if (o.type == "managed")
+        {
+            // A configuration out of its schema, which the host never gives, goes, rather than hold the decisions
+            // after it.
+            try { engine_->set_managed(json::parse_or_null(o.reason)); }
+            catch (const std::exception&) {}
+        }
     }
 
     void master_runner::accept(const std::string& key_id)
@@ -732,6 +807,11 @@ namespace training
         add(order{"teacher", key_id, std::to_string(rank)});
     }
 
+    void master_runner::set_managed(const json& managed)
+    {
+        add(order{"managed", std::string(), managed.dump()});
+    }
+
     void master_runner::read_engine()
     {
         const auto& history = engine_->history();
@@ -764,7 +844,10 @@ namespace training
     master_runner::status master_runner::snapshot() const
     {
         std::lock_guard<std::mutex> lock(m_);
-        return status_;
+        status s = status_;
+        // The last error may carry the words of a relay or of another computer: it reads as one line (0.19.0).
+        s.last_error = log_text(s.last_error);
+        return s;
     }
 
     std::vector<float> master_runner::state() const

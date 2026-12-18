@@ -189,6 +189,15 @@ namespace albireo
         virtual std::vector<prompt_piece> reasoning_close() const { return std::vector<prompt_piece>(); }
 
         /*
+            ensures
+                - Returns the text the model writes before its answer when the prompt asks for
+                  no reasoning, which that prompt does not hold: the opening of the final
+                  channel for the channels format, whose prompt ends with the analysis channel
+                  it closes at once.  Empty for the other formats.
+        !*/
+        virtual std::vector<prompt_piece> answer_open() const { return std::vector<prompt_piece>(); }
+
+        /*
             Texts that end the turn of the model besides its tokens, for the formats whose
             role markers are plain text of the vocabulary.
         !*/

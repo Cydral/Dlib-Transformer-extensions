@@ -109,6 +109,8 @@ namespace
             m["round_seconds"] = v * 60;
         else if (row == "min_contribution")
             m["min_contribution"] = static_cast<double>(v) / 100.0;
+        else if (row == "sync_fragments")
+            m["fragments"] = v;
         else if (row == "adapter_rank")
         {
             m["base_model"] = "model-a";
@@ -136,8 +138,8 @@ namespace
     // The bounds of the rows of the session, of the policy and of the teachers against the validators of the service.
     void bounds_of_numbers(const json& layout)
     {
-        for (const char* row : {"rounds", "round_minutes", "min_students", "min_contribution", "adapter_rank",
-                "dialogues", "teachers"})
+        for (const char* row : {"rounds", "round_minutes", "min_students", "min_contribution", "sync_fragments",
+                "adapter_rank", "dialogues", "teachers"})
         {
             const json& g = layout["rows"][row]["guide"];
             const long long low = g["min"].as_int(-1), high = g["max"].as_int(-1);

@@ -9,6 +9,7 @@
 #include "../serialize.h"
 #include "../sort.h"
 #include "../is_kind.h"
+#include <type_traits>
 
 namespace dlib
 {
@@ -256,12 +257,55 @@ namespace dlib
         }
     }
 
+    namespace impl
+    {
+        /*
+            Whether resize() can take the elements of a dlib::array into a larger room, which it
+            does through exchange(): elements that move. The feature extractors that derive from
+            noncopyable do not, and stay in the room where they were made. A function swap() is
+            not looked for: the generic std::swap() of some libraries accepts any type in C++14,
+            whether it moves or not.
+        */
+        template <typename T>
+        struct array_elements_move : std::integral_constant<bool,
+            std::is_move_constructible<T>::value && std::is_move_assignable<T>::value>
+        {};
+
+        template <typename T, typename mem_manager>
+        void grow_array (
+            array<T,mem_manager>& item,
+            size_t new_size,
+            size_t,
+            std::true_type
+        )
+        {
+            item.resize(new_size);
+        }
+
+        template <typename T, typename mem_manager>
+        void grow_array (
+            array<T,mem_manager>& item,
+            size_t new_size,
+            size_t size,
+            std::false_type
+        )
+        {
+            // Elements that cannot move cannot grow with those that come: past the 64 MiB of a first
+            // step, which only a stream that cannot tell its size brings here, the array is refused.
+            if (new_size != size)
+                throw serialization_error("Error while deserializing a dlib::array.  Its elements, which "
+                    "cannot move to a larger room, exceed 64 MiB and the stream cannot tell its size");
+            item.set_max_size(size);
+            item.set_size(size);
+        }
+    }
+
     template <
         typename T,
         typename mem_manager
         >
     void deserialize (
-        array<T,mem_manager>& item,  
+        array<T,mem_manager>& item,
         std::istream& in
     )
     {
@@ -270,6 +314,33 @@ namespace dlib
             size_t max_size, size;
             deserialize(max_size,in);
             deserialize(size,in);
+            /*
+                The sizes a stream declares are checked before their memory is taken: no more elements
+                than the room, a byte at least for each element when the stream can tell how many it
+                holds (impl::stage_elements()), and a room beyond the elements of 64 MiB at most. From a
+                stream that cannot tell, the array grows with the elements that come, from 64 MiB of
+                them to twice the elements read (resize()), and its room is that of its elements;
+                elements that cannot move are read there within 64 MiB of them (impl::grow_array()).
+            */
+            if (size > max_size)
+                throw serialization_error("Error while deserializing a dlib::array.  Invalid size");
+            if (impl::stage_elements(size, sizeof(T), 1, in, "a dlib::array"))
+            {
+                item.clear();
+                const size_t first = std::max<size_t>(1, (size_t(64) << 20) / sizeof(T));
+                size_t i = 0;
+                while (i < size)
+                {
+                    impl::grow_array(item, i == 0 ? std::min(size, first) : (size - i > i ? 2 * i : size), size,
+                        impl::array_elements_move<T>());
+                    for (; i < item.size(); ++i)
+                        deserialize(item[i],in);
+                }
+                return;
+            }
+            const size_t spare = (size_t(64) << 20) / sizeof(T);
+            if (max_size - size > spare)
+                max_size = size + spare;
             item.set_max_size(max_size);
             item.set_size(size);
             for (size_t i = 0; i < size; ++i)

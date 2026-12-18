@@ -194,7 +194,8 @@ namespace training
         out = json::parse_or_null(answer);
         if (r->status >= 400)
         {
-            const json& e = out["error"];
+            // Read through a constant view: the other operator[] would turn an answer without a body into an object.
+            const json& e = static_cast<const json&>(out)["error"];
             error = e.is_string() ? e.as_string() : e["message"].is_string() ? e["message"].as_string() :
                 "status " + std::to_string(r->status);
             return false;

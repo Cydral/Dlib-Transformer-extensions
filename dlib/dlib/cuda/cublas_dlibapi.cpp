@@ -116,47 +116,56 @@ namespace dlib
                 const auto transa = trans_lhs ? CUBLAS_OP_T : CUBLAS_OP_N;
                 const auto transb = trans_rhs ? CUBLAS_OP_T : CUBLAS_OP_N;
 
-                const int dest_nr = dest.num_samples();
-                const int dest_nc = dest.size() / dest_nr;
-                const int lhs_nr = lhs.num_samples();
-                const int lhs_nc = lhs.size() / lhs_nr;
-                const int rhs_nr = rhs.num_samples();
-                const int rhs_nc = rhs.size() / rhs_nr;
-                if (trans_lhs && trans_rhs)
+                /*
+                    The inner sizes of the product agree, and dest holds its result: a check of every
+                    build, so that a layer read from damaged bytes, whose view of its parameters has
+                    other dimensions than its input, is refused with a dlib::error before cuBLAS reads
+                    past them. The rows of a tensor are its samples and its columns the values of each,
+                    counted from its dimensions, an empty view included. A product with an empty operand
+                    writes nothing, as for an empty batch; over no inner value with a dest that holds
+                    values, which no layer computes, it is refused, as sizes beyond the int of cuBLAS.
+                */
+                const auto rows = [](const tensor& t) { return static_cast<long long>(t.num_samples()); };
+                // The values of a sample, the largest long long when their count exceeds it.
+                const auto cols = [](const tensor& t)
                 {
-                    DLIB_ASSERT(dest_nr == lhs_nc &&
-                        dest_nc == rhs_nr &&
-                        lhs_nr == rhs_nc)
-                }
-                else if (!trans_lhs && trans_rhs)
+                    const long long most = std::numeric_limits<long long>::max();
+                    long long n = 1;
+                    for (const long long d : {t.k(), t.nr(), t.nc()})
+                    {
+                        if (d == 0)
+                            return 0LL;
+                        n = n > most / d ? most : n * d;
+                    }
+                    return n;
+                };
+                const long long dest_nr = rows(dest), dest_nc = cols(dest);
+                const long long lhs_nr = rows(lhs), lhs_nc = cols(lhs);
+                const long long rhs_nr = rows(rhs), rhs_nc = cols(rhs);
+                if (!((trans_lhs ? lhs_nr : lhs_nc) == (trans_rhs ? rhs_nc : rhs_nr) &&
+                    dest_nr == (trans_lhs ? lhs_nc : lhs_nr) && dest_nc == (trans_rhs ? rhs_nr : rhs_nc)))
+                    throw dlib::error("cuda::gemm(): the sizes of a product do not agree");
+                if (lhs.size() == 0 || rhs.size() == 0)
                 {
-                    DLIB_ASSERT(dest_nr == lhs_nr &&
-                        dest_nc == rhs_nr &&
-                        lhs_nc == rhs_nc)
+                    if (dest.size() != 0)
+                        throw dlib::error("cuda::gemm(): a product over no inner value");
+                    return;
                 }
-                else if (trans_lhs && !trans_rhs)
-                {
-                    DLIB_ASSERT(dest_nr == lhs_nc &&
-                        dest_nc == rhs_nc &&
-                        lhs_nr == rhs_nr)
-                }
-                else
-                {
-                    DLIB_ASSERT(dest_nr == lhs_nr &&
-                        dest_nc == rhs_nc &&
-                        lhs_nc == rhs_nr)
-                }
+                const long long most = std::numeric_limits<int>::max();
+                if (dest_nr > most || dest_nc > most || lhs_nr > most || lhs_nc > most || rhs_nr > most ||
+                    rhs_nc > most)
+                    throw dlib::error("cuda::gemm(): the sizes of a product exceed those cuBLAS counts");
 
-                const int k = trans_rhs ? rhs_nc : rhs_nr;
+                const int k = static_cast<int>(trans_rhs ? rhs_nc : rhs_nr);
                 CHECK_CUBLAS(cublasSgemm(context(),
                     transb,
                     transa,
-                    dest_nc, dest_nr, k,
+                    static_cast<int>(dest_nc), static_cast<int>(dest_nr), k,
                     &alpha,
-                    rhs.device(), rhs_nc,
-                    lhs.device(), lhs_nc,
+                    rhs.device(), static_cast<int>(rhs_nc),
+                    lhs.device(), static_cast<int>(lhs_nc),
                     &beta,
-                    dest.device(), dest_nc));
+                    dest.device(), static_cast<int>(dest_nc)));
             }
             else if (mode == operation_mode::PLANE_WISE)
             {
@@ -206,6 +215,22 @@ namespace dlib
                     dest_rows = dest.num_samples();
                     dest_cols = dest.k();
                 }
+
+                /*
+                    No plane, or planes of no value in dest, write nothing. Otherwise the inner sizes of
+                    the products of the planes agree, and dest holds their results; a product of planes
+                    over no inner value, which no layer computes, is refused, as sizes beyond the int of
+                    cuBLAS.
+                */
+                if (num_samples <= 0 || num_channels <= 0 || dest_rows * dest_cols == 0)
+                    return;
+                const size_t most = static_cast<size_t>(std::numeric_limits<int>::max());
+                if (lhs_rows * lhs_cols == 0 || rhs_rows * rhs_cols == 0 ||
+                    lhs_rows > most || lhs_cols > most || rhs_rows > most || rhs_cols > most ||
+                    dest_rows > most || dest_cols > most ||
+                    !((trans_lhs ? lhs_rows : lhs_cols) == (trans_rhs ? rhs_cols : rhs_rows) &&
+                    dest_rows == (trans_lhs ? lhs_cols : lhs_rows) && dest_cols == (trans_rhs ? rhs_rows : rhs_cols)))
+                    throw dlib::error("cuda::gemm(): the sizes of a product of planes do not agree");
 
                 const long long lhs_plane_size = (long long)(lhs_rows * lhs_cols);
                 const long long rhs_plane_size = (long long)(rhs_rows * rhs_cols);

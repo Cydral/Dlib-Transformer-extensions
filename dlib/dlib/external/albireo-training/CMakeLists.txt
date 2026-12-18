@@ -20,11 +20,13 @@
 # engine it loads at its start, a library built for the processors of its variant (core/engine_api.h).
 
 cmake_minimum_required(VERSION 3.18)
-project(albireo_training VERSION 0.11.0 LANGUAGES C CXX)
+project(albireo_training VERSION 0.19.0 LANGUAGES C CXX)
 
 # The version of project() and those of common/version.h and of the manifests of the programs must agree: each
 # delivery moves it (0.8.0 for the twenty-first, 0.9.0 for the twenty-second, 0.10.0 for the twenty-third, 0.11.0 for
-# the twenty-fourth), so that the installer, the icon and the service name the one installed.
+# the twenty-fourth, 0.12.0 for the twenty-fifth, 0.13.0 for the twenty-sixth, 0.14.0 for the twenty-seventh, 0.15.0 for
+# the twenty-eighth, 0.16.0 for the twenty-ninth, 0.17.0 for the thirtieth, 0.18.0 for the thirty-first, 0.19.0 for the
+# thirty-second), so that the installer, the icon and the service name the one installed.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/common/version.h" version_lines REGEX "^#define ALBIREO_TRAINING_VERSION")
 string(REGEX MATCH "#define ALBIREO_TRAINING_VERSION +\"([0-9.]+)\"" found "${version_lines}")
 if (NOT CMAKE_MATCH_1 STREQUAL PROJECT_VERSION)
@@ -207,7 +209,7 @@ target_compile_options(training_core PRIVATE ${TRAINING_WARNINGS})
 
 # The sources of every engine of the worker (core/engine_api.h), dlib aside.
 set(TRAINING_ENGINE_CORE_SOURCES core/engine_api.cpp core/compute.cpp core/model.cpp core/model_cygnus_s.cpp
-   core/model_cygnus_test.cpp core/adapters.cpp core/round.cpp core/round_checkpoint.cpp)
+   core/model_cygnus_test.cpp core/adapters.cpp core/round.cpp core/round_checkpoint.cpp core/token_corpus.cpp)
 
 # A tree of a device engine builds that engine alone.
 if (TRAINING_DEVICE_TREE)
@@ -218,7 +220,7 @@ endif()
 # Cygnus-M takes several gigabytes of memory to compile; the option leaves it out on a small machine.
 option(ALBIREO_TRAINING_CYGNUS_M "Compile the architecture Cygnus-M into the component" ON)
 add_library(training_round STATIC core/round.cpp core/round_checkpoint.cpp core/model.cpp core/model_cygnus_s.cpp
-   core/model_cygnus_test.cpp core/adapters.cpp core/compute.cpp core/session_runner.cpp)
+   core/model_cygnus_test.cpp core/adapters.cpp core/compute.cpp core/session_runner.cpp core/token_corpus.cpp)
 if (ALBIREO_TRAINING_CYGNUS_M)
    target_sources(training_round PRIVATE core/model_cygnus_m.cpp)
 else()
@@ -586,7 +588,7 @@ if (ALBIREO_TRAINING_TESTS)
          LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/stub CXX_VISIBILITY_PRESET hidden)
       # Starts the worker as a child process: test_compute <worker program>.
       add_executable(test_compute tests/test_compute.cpp)
-      target_link_libraries(test_compute PRIVATE training_programs training_round)
+      target_link_libraries(test_compute PRIVATE training_programs training_round training_net)
       target_compile_definitions(test_compute PRIVATE
          "TRAINING_STUB_ENGINE=\"$<TARGET_FILE:training_stub_engine>\"")
       add_dependencies(test_compute albireo-training-worker training_stub_engine)

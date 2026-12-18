@@ -13,7 +13,9 @@
     when every check passes, and when the processor lacks the instructions of the engine.
 */
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -53,6 +55,7 @@ namespace
         int finals = 0;
         int after_final = 0;
         int kind = 0;
+        int events = 0;
         std::string final_json;
     };
 
@@ -60,6 +63,7 @@ namespace
     {
         tracker& t = *static_cast<tracker*>(user);
         std::lock_guard<std::mutex> lock(t.m);
+        ++t.events;
         if (t.finals > 0) ++t.after_final;
         if (kind == ALBIREO_EVENT_DONE || kind == ALBIREO_EVENT_ERROR)
         {
@@ -257,6 +261,302 @@ int main(int argc, char** argv)
                 "the forged-mark request ends once, without a fault");
         }
         std::printf("  forged image marks in the reasoning and the tool calls handled\n");
+    }
+
+    /*
+        Scoring (score): the log probability of each token of an answer after the messages before it, the tiny model
+        writing one byte per token, its identifier the value of the byte.  The answers of one printable byte give the
+        distribution of the first token of an answer: their probabilities sum to one at most, and the byte that a
+        greedy answer writes, the other tokens banned, has the largest of them.  Two answers that share their
+        beginning share the scores of that beginning, the second one reading it again from the cached sequences, and
+        a text scored as it reads has no score for its first token, the model having no opening token.
+    */
+    {
+        auto conversation = [](const std::string& answer) {
+            json messages = json::array();
+            json user = json::object();
+            user["role"] = "user";
+            user["content"] = "tell me";
+            messages.push_back(user);
+            if (!answer.empty())
+            {
+                json a = json::object();
+                a["role"] = "assistant";
+                a["content"] = answer;
+                messages.push_back(a);
+            }
+            return messages;
+        };
+        auto score = [&](const json& req, json& done) {
+            tracker t;
+            uint64_t rid = 0;
+            if (lib.submit(e, req.dump().c_str(), &on_event, &t, &rid, err, sizeof(err)) != ALBIREO_OK) return false;
+            if (!wait_final(t, 60)) return false;
+            std::lock_guard<std::mutex> lock(t.m);
+            done = json::parse_or_null(t.final_json);
+            return t.kind == ALBIREO_EVENT_DONE && t.finals == 1 && done["finish_reason"].as_string() == "stop";
+        };
+        auto scored_answer = [&](const std::string& answer, json& done) {
+            json req = json::object();
+            req["model"] = "m";
+            req["messages"] = conversation(answer);
+            req["score"] = true;
+            return score(req, done);
+        };
+        json done, again, other;
+        expect(scored_answer("abcd ab", done), "an answer is scored");
+        expect(done["bytes"].size() == 7 && done["logprobs"].size() == 7, "a score for each token of the answer");
+        bool numbers = true;
+        long long bytes = 0;
+        for (size_t k = 0; k < done["logprobs"].size(); ++k)
+        {
+            const double v = done["logprobs"][k].as_double(1);
+            numbers = numbers && done["logprobs"][k].is_number() && v <= 0 && v > -1e4;
+            bytes += done["bytes"][k].as_int(0);
+        }
+        expect(numbers && bytes == 7, "the scores are log probabilities, and the bytes of the tokens write the answer");
+        expect(done["usage"]["completion_tokens"].as_int(-1) == 0, "a scored answer writes no token");
+        expect(scored_answer("abcd ab", again) && scored_answer("abcx", other), "answers scored again");
+        bool shared = again["logprobs"].size() == 7 && other["logprobs"].size() == 4;
+        for (size_t k = 0; k < 7 && shared; ++k)
+            shared = std::abs(again["logprobs"][k].as_double() - done["logprobs"][k].as_double()) < 1e-4;
+        for (size_t k = 0; k < 3 && shared; ++k)
+            shared = std::abs(other["logprobs"][k].as_double() - done["logprobs"][k].as_double()) < 1e-4;
+        expect(shared, "the same tokens after the same text have the same scores, cached or not");
+        expect(again["usage"]["cached_tokens"].as_int(0) > 0, "the second scoring reads its messages from the cache");
+
+        double mass = 0, best = -1e30;
+        int best_byte = -1;
+        for (int c = 0x20; c < 0x7f; ++c)
+        {
+            json d;
+            if (!scored_answer(std::string(1, static_cast<char>(c)), d) || d["logprobs"].size() != 1)
+            {
+                expect(false, "an answer of one byte is scored: " + std::to_string(c));
+                break;
+            }
+            const json& scores = d["logprobs"];
+            const double v = scores[static_cast<size_t>(0)].as_double();
+            mass += std::exp(v);
+            if (v > best)
+            {
+                best = v;
+                best_byte = c;
+            }
+        }
+        expect(mass > 0 && mass <= 1.0001, "the first tokens of the answers of one byte take a probability of one at "
+            "most: " + std::to_string(mass));
+        int vocab = 0;
+        for (;; ++vocab)
+        {
+            json answer_json;
+            const std::string q = "{\"op\":\"detokenize\",\"model\":\"m\",\"tokens\":[" + std::to_string(vocab) +
+                "]}";
+            if (lib.run_query(e, json::parse_or_null(q), answer_json) != ALBIREO_OK) break;
+        }
+        json bias = json::object();
+        for (int t = 0; t < vocab; ++t)
+            if (t < 0x20 || t >= 0x7f) bias[std::to_string(t)] = -100;
+        json greedy = json::object();
+        greedy["model"] = "m";
+        greedy["messages"] = conversation("");
+        greedy["max_tokens"] = 1;
+        greedy["temperature"] = 0;
+        greedy["reasoning"] = false;
+        greedy["logit_bias"] = bias;
+        collector c;
+        uint64_t rid = 0;
+        expect(lib.submit(e, greedy.dump().c_str(), &collect_event, &c, &rid, err, sizeof(err)) == ALBIREO_OK &&
+            wait_collected(c, 60), "a greedy answer of one token");
+        {
+            std::lock_guard<std::mutex> lock(c.m);
+            expect(c.content.size() == 1 && static_cast<unsigned char>(c.content[0]) == best_byte,
+                "the greedy byte has the highest score: " + c.content + " for " + std::to_string(best_byte));
+        }
+
+        json prompt = json::object();
+        prompt["model"] = "m";
+        prompt["prompt"] = "abcd";
+        prompt["score"] = true;
+        const bool prompt_scored = score(prompt, done);
+        const json& prompt_scores = done["logprobs"];
+        expect(prompt_scored && prompt_scores.size() == 4 && prompt_scores[static_cast<size_t>(0)].is_null() &&
+            prompt_scores[1].is_number() && prompt_scores[3].is_number() && done["bytes"].size() == 4,
+            "a text scored as it reads, its first token without a score");
+
+        /*
+            Texts scored side by side with answers being written, with a second tiny model whose heads of 32 values
+            fill a memory of keys and values of one megabyte, 15 blocks of 256 positions, twice as fast.  Passes of
+            16 tokens without drafts leave 13 tokens to the prompts beside three answers: the four texts of 880
+            tokens, 16 blocks, read for some 270 passes, while each answer, its end banned, needs its second block
+            after some 230, which the prompts being read give (preempt()) before they are read again.  Each text
+            keeps the scores it has alone, and a scoring receives its DONE event alone.
+        */
+        {
+            const std::string wide_path = folder + "test_engine_api_wide.gguf";
+            const albireo_test::tiny_gguf wide = albireo_test::tiny_gguf_writer().head_dim(32).build();
+            expect(wide.save(wide_path, wide.bytes), "the model with heads of 32 values is written");
+            expect(lib.load_model(e, "w", wide_path.c_str(), "{\"context\": 2048, \"max_sequences\": 16, "
+                "\"kv_mb\": 1, \"batch_tokens\": 16, \"draft_tokens\": 0}", err, sizeof(err)) == ALBIREO_OK,
+                std::string("the model with heads of 32 values loads: ") + err);
+            auto scored_wide = [&](const std::string& answer, json& d, int& events) {
+                json req = json::object();
+                req["model"] = "w";
+                req["messages"] = conversation(answer);
+                req["score"] = true;
+                tracker t;
+                uint64_t rid = 0;
+                if (lib.submit(e, req.dump().c_str(), &on_event, &t, &rid, err, sizeof(err)) != ALBIREO_OK)
+                    return false;
+                if (!wait_final(t, 300)) return false;
+                std::lock_guard<std::mutex> lock(t.m);
+                d = json::parse_or_null(t.final_json);
+                events = t.events;
+                return t.kind == ALBIREO_EVENT_DONE && t.finals == 1 && d["finish_reason"].as_string() == "stop";
+            };
+            std::string long_answer;
+            for (int k = 0; k < 80; ++k)
+                long_answer += "abcd ab cd ";
+            json alone;
+            int alone_events = 0;
+            expect(scored_wide(long_answer, alone, alone_events) && alone["logprobs"].size() == long_answer.size(),
+                "a long answer is scored");
+            expect(alone_events == 1, "a scoring receives its DONE event alone (" + std::to_string(alone_events) +
+                " events)");
+            auto preempted = [&]() {
+                json st;
+                lib.run_query(e, json::parse_or_null("{\"op\":\"stats\"}"), st);
+                for (const auto& m : st["models"].elements())
+                    if (m["id"].as_string() == "w") return m["preempted_total"].as_int(-1);
+                return -1LL;
+            };
+            const long long preempted_before = preempted();
+            json banned = json::object();
+            for (int t = 256; t < vocab; ++t)
+                banned[std::to_string(t)] = -100;
+            std::vector<collector> writers(3);
+            for (int t = 0; t < 3; ++t)
+            {
+                json w = json::object();
+                w["model"] = "w";
+                w["messages"] = conversation("");
+                w["max_tokens"] = 400;
+                w["temperature"] = 0.8;
+                w["seed"] = t + 1;
+                w["logit_bias"] = banned;
+                uint64_t wid = 0;
+                lib.submit(e, w.dump().c_str(), &collect_event, &writers[static_cast<size_t>(t)], &wid, err,
+                    sizeof(err));
+            }
+            std::vector<json> results(4);
+            std::vector<int> scored_ok(4, 0);
+            std::vector<int> scored_events(4, 0);
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; ++t)
+                threads.emplace_back([&, t]() { scored_ok[static_cast<size_t>(t)] = scored_wide(long_answer,
+                    results[static_cast<size_t>(t)], scored_events[static_cast<size_t>(t)]) ? 1 : 0; });
+            for (std::thread& th : threads)
+                th.join();
+            for (collector& w : writers)
+                wait_collected(w, 300);
+            double worst = 0;
+            bool all = true;
+            for (size_t t = 0; t < results.size(); ++t)
+            {
+                const json& lp = results[t]["logprobs"];
+                const json& ref = alone["logprobs"];
+                all = all && scored_ok[t] == 1 && scored_events[t] == 1 && lp.size() == ref.size();
+                for (size_t k = 0; k < lp.size() && all; ++k)
+                {
+                    all = lp[k].is_number();
+                    worst = std::max(worst, std::abs(lp[k].as_double() - ref[k].as_double()));
+                }
+            }
+            const long long preempted_after = preempted();
+            expect(preempted_before >= 0 && preempted_after > preempted_before, "prompts being read gave their "
+                "memory to the answers being written (" + std::to_string(preempted_after - preempted_before) + ")");
+            expect(all && worst < 1e-3, "texts scored beside answers keep the scores they have alone (" +
+                std::to_string(worst) + ")");
+            expect(lib.unload_model(e, "w") == ALBIREO_OK, "the model with heads of 32 values unloads");
+            std::printf("  texts scored beside answers being written (prompts read again: %lld)\n",
+                preempted_after - preempted_before);
+        }
+
+        /*
+            The channels format writes the answer in its final channel, which the prompt for no reasoning does not
+            open: the answer scored follows that opening, as the model writes it.
+        */
+        {
+            const std::string hybrid_path = folder + "test_engine_api_hybrid.gguf";
+            const albireo_test::tiny_gguf hybrid = albireo_test::tiny_gguf_writer().channel_tokens(true).build_hybrid();
+            expect(hybrid.save(hybrid_path, hybrid.bytes), "the model of the channels format is written");
+            expect(lib.load_model(e, "h", hybrid_path.c_str(), "{\"context\": 1024, \"max_sequences\": 4}", err,
+                sizeof(err)) == ALBIREO_OK, std::string("the model of the channels format loads: ") + err);
+            json asked = json::object();
+            asked["model"] = "h";
+            asked["messages"] = conversation("");
+            asked["max_tokens"] = 1;
+            asked["reasoning"] = false;
+            collector c0;
+            uint64_t rid = 0;
+            expect(lib.submit(e, asked.dump().c_str(), &collect_event, &c0, &rid, err, sizeof(err)) == ALBIREO_OK &&
+                wait_collected(c0, 60), "a question to the model of the channels format");
+            long long prompt_tokens = 0;
+            {
+                std::lock_guard<std::mutex> lock(c0.m);
+                prompt_tokens = json::parse_or_null(c0.final_json)["usage"]["prompt_tokens"].as_int(0);
+            }
+            json q = json::object();
+            q["op"] = "tokenize";
+            q["model"] = "h";
+            q["text"] = "<|channel_start|>final<|content|>";
+            q["special"] = true;
+            json opening;
+            expect(lib.run_query(e, q, opening) == ALBIREO_OK && opening["tokens"].size() > 0, "tokenize query");
+            json req = json::object();
+            req["model"] = "h";
+            req["messages"] = conversation("ab");
+            req["score"] = true;
+            json d;
+            expect(score(req, d) && d["logprobs"].size() == 2 && prompt_tokens > 0 &&
+                d["usage"]["prompt_tokens"].as_int(0) == prompt_tokens +
+                    static_cast<long long>(opening["tokens"].size()) + 2,
+                "the answer of the channels format is scored after the opening of its final channel: " +
+                d["usage"].dump());
+            expect(lib.unload_model(e, "h") == ALBIREO_OK, "the model of the channels format unloads");
+        }
+
+        // A scoring cancelled at once ends once, its scores null for the tokens not yet read.
+        {
+            json req = json::object();
+            req["model"] = "m";
+            req["messages"] = conversation(std::string(600, 'a'));
+            req["score"] = true;
+            tracker t;
+            uint64_t rid = 0;
+            expect(lib.submit(e, req.dump().c_str(), &on_event, &t, &rid, err, sizeof(err)) == ALBIREO_OK,
+                "a long answer submitted for its scores");
+            lib.cancel(e, rid);
+            expect(wait_final(t, 60), "the scoring cancelled ends");
+            std::lock_guard<std::mutex> lock(t.m);
+            const json d = json::parse_or_null(t.final_json);
+            const std::string why = d["finish_reason"].as_string();
+            expect(t.kind == ALBIREO_EVENT_DONE && t.finals == 1 && t.after_final == 0 &&
+                (why == "cancelled" || why == "stop") && d["logprobs"].size() == 600,
+                "a scoring cancelled ends once with a score or null for each token: " + why);
+        }
+
+        json refused_score = json::object();
+        refused_score["model"] = "m";
+        refused_score["messages"] = conversation("");
+        refused_score["score"] = true;
+        expect(lib.submit(e, refused_score.dump().c_str(), &on_event, &unused, &id, err, sizeof(err)) ==
+            ALBIREO_E_INVALID_ARGUMENT, "a scoring without an answer to score is refused");
+        refused_score["messages"] = conversation("x");
+        refused_score["score"] = "yes";
+        expect(lib.submit(e, refused_score.dump().c_str(), &on_event, &unused, &id, err, sizeof(err)) ==
+            ALBIREO_E_INVALID_ARGUMENT, "a score that is no boolean is refused");
+        std::printf("  scores of answers and of texts\n");
     }
 
     /*
@@ -458,6 +758,21 @@ int main(int argc, char** argv)
         expect(plain.reasoning.empty() && trimmed(plain.content) == std::string(8, 'a')
             && g1["usage"]["completion_tokens"].as_int(0) == closing + 8,
             "a model that always reasons, asked for no reasoning, answers at once: " + g1.dump());
+
+        // Its answer is scored after the end of the reasoning the engine writes for an answer.
+        {
+            const std::string req = "{\"model\":\"t\",\"score\":true,\"messages\":[{\"role\":\"user\","
+                "\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"ab\"}]}";
+            tracker t;
+            uint64_t rid = 0;
+            expect(lib.submit(e, req.c_str(), &on_event, &t, &rid, err, sizeof(err)) == ALBIREO_OK &&
+                wait_final(t, 60), "an answer of the model that always reasons is scored");
+            std::lock_guard<std::mutex> lock(t.m);
+            const json d = json::parse_or_null(t.final_json);
+            expect(d["finish_reason"].as_string() == "stop" && d["logprobs"].size() == 2 &&
+                d["usage"]["prompt_tokens"].as_int(0) == g1["usage"]["prompt_tokens"].as_int(-1) + closing + 2,
+                "the answer of a model that always reasons follows the end of its reasoning: " + d["usage"].dump());
+        }
 
         // A budget given as null is no budget.
         collector unset;

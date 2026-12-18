@@ -208,19 +208,8 @@ namespace dlib
 
     namespace impl
     {
-        /* The bytes left in a stream, or the largest count when the stream cannot tell. */
-        inline uint64 bytes_left (std::istream& in)
-        {
-            const std::streampos here = in.tellg();
-            if (here < 0)
-                return std::numeric_limits<uint64>::max();
-            in.seekg(0, std::ios::end);
-            const std::streampos end = in.tellg();
-            in.seekg(here);
-            if (end < here)
-                return 0;
-            return static_cast<uint64>(end - here);
-        }
+        /* bytes_left(), the bytes left in a stream or the largest count when the stream cannot
+           tell, comes from serialize.h. */
 
         /* Reads the tag a serialize() of the classes below starts with, bounded likewise. */
         inline std::string read_version (std::istream& in, const std::string& name)
@@ -463,6 +452,174 @@ namespace dlib
 
     void serialize (const parameter_layout& item, std::ostream& out);
     void deserialize (parameter_layout& item, std::istream& in);
+
+// ----------------------------------------------------------------------------------------
+
+    enum class fragment_pattern
+    {
+        strided,
+        sequential
+    };
+
+    class parameter_fragments
+    {
+    public:
+        parameter_fragments () = default;
+
+        parameter_fragments (
+            const parameter_layout& layout,
+            size_t count,
+            fragment_pattern pattern = fragment_pattern::strided,
+            size_t units_per_fragment = 4
+        )
+        {
+            DLIB_CASSERT(layout.num_blocks() > 0 && count > 0 && units_per_fragment > 0,
+                "parameter_fragments: a layout with blocks and a positive count are needed");
+            const size_t nb = layout.num_blocks();
+            count_ = std::min(count, nb);
+            // count_*units_per_fragment units, nb at most, without overflow.
+            const size_t units = units_per_fragment >= (nb + count_ - 1) / count_ ? nb : count_ * units_per_fragment;
+            /* Consecutive blocks grouped into units: each unit takes its first block, then each
+               next block that leaves it no farther from an equal share of the values not yet in
+               a unit, one block left at least for each unit after it; the last unit takes the
+               blocks left. The share leaves out the blocks larger than the mean of a unit that
+               come later, each counted for a unit of its own. */
+            const double mean = static_cast<double>(layout.size()) / static_cast<double>(units);
+            std::vector<double> large_after(nb + 1, 0.0);
+            std::vector<size_t> large_count_after(nb + 1, 0);
+            for (size_t k = nb; k > 0; --k)
+            {
+                const double size = static_cast<double>(layout.block(k - 1).size);
+                large_after[k - 1] = large_after[k] + (size > mean ? size : 0.0);
+                large_count_after[k - 1] = large_count_after[k] + (size > mean ? 1 : 0);
+            }
+            std::vector<size_t> unit_of(nb, units - 1);
+            size_t at = 0;
+            double left = static_cast<double>(layout.size());
+            for (size_t u = 0; u + 1 < units; ++u)
+            {
+                const size_t units_after = units - u - 1;
+                const size_t small_units = units_after + 1 > large_count_after[at] ?
+                    units_after + 1 - large_count_after[at] : 0;
+                const double share = small_units > 0 && left > large_after[at] ?
+                    (left - large_after[at]) / static_cast<double>(small_units) :
+                    left / static_cast<double>(units_after + 1);
+                double held = static_cast<double>(layout.block(at).size);
+                unit_of[at++] = u;
+                while (at < nb && nb - at > units_after)
+                {
+                    const double with = held + static_cast<double>(layout.block(at).size);
+                    if (std::abs(with - share) > std::abs(held - share))
+                        break;
+                    held = with;
+                    unit_of[at++] = u;
+                }
+                left -= held;
+            }
+            fragment_of_.resize(nb);
+            sizes_.assign(count_, 0);
+            for (size_t b = 0; b < nb; ++b)
+            {
+                const size_t f = pattern == fragment_pattern::strided ? unit_of[b] % count_ :
+                    unit_of[b] * count_ / units;
+                fragment_of_[b] = static_cast<uint32>(f);
+                sizes_[f] += layout.block(b).size;
+            }
+        }
+
+        size_t count () const { return count_; }
+        size_t num_blocks () const { return fragment_of_.size(); }
+        size_t fragment_of (size_t block) const { return fragment_of_.at(block); }
+        size_t size (size_t fragment) const { return sizes_.at(fragment); }
+
+        std::vector<bool> blocks (
+            size_t fragment
+        ) const
+        {
+            DLIB_CASSERT(fragment < count_, "parameter_fragments: no fragment " << fragment);
+            std::vector<bool> out(fragment_of_.size());
+            for (size_t b = 0; b < fragment_of_.size(); ++b)
+                out[b] = fragment_of_[b] == fragment;
+            return out;
+        }
+
+        size_t scheduled (
+            uint64 step
+        ) const
+        {
+            DLIB_CASSERT(count_ > 0, "parameter_fragments: no fragment");
+            return static_cast<size_t>(step % count_);
+        }
+
+        bool matches (
+            const parameter_layout& layout
+        ) const
+        {
+            if (layout.num_blocks() != fragment_of_.size())
+                return false;
+            std::vector<size_t> sizes(count_, 0);
+            for (size_t b = 0; b < fragment_of_.size(); ++b)
+                sizes[fragment_of_[b]] += layout.block(b).size;
+            return sizes == sizes_;
+        }
+
+        bool operator== (const parameter_fragments& other) const
+        {
+            return count_ == other.count_ && fragment_of_ == other.fragment_of_ && sizes_ == other.sizes_;
+        }
+        bool operator!= (const parameter_fragments& other) const { return !(*this == other); }
+
+        friend void serialize (const parameter_fragments& item, std::ostream& out)
+        {
+            serialize("parameter_fragments", out);
+            serialize(static_cast<uint64>(item.count_), out);
+            serialize(item.fragment_of_, out);
+            std::vector<uint64> sizes(item.sizes_.begin(), item.sizes_.end());
+            serialize(sizes, out);
+        }
+
+        friend void deserialize (parameter_fragments& item, std::istream& in)
+        {
+            impl::check_version(in, "parameter_fragments");
+            uint64 count = 0;
+            std::vector<uint32> fragment_of;
+            std::vector<uint64> sizes;
+            deserialize(count, in);
+            deserialize_bounded(fragment_of, in);
+            deserialize_bounded(sizes, in);
+            /* Every fragment named exists and holds a block, and no fragment exceeds the
+               blocks: anything else comes from a damaged or forged stream. */
+            // The default object, without fragments, reads back as itself.
+            if (count == 0 && fragment_of.empty() && sizes.empty())
+            {
+                item = parameter_fragments();
+                return;
+            }
+            if (count == 0 || count > fragment_of.size() || sizes.size() != count)
+                throw serialization_error("parameter_fragments: inconsistent fragments in the stream");
+            std::vector<bool> held(static_cast<size_t>(count), false);
+            for (uint32 f : fragment_of)
+            {
+                if (f >= count)
+                    throw serialization_error("parameter_fragments: a block of no fragment in the stream");
+                held[f] = true;
+            }
+            for (size_t f = 0; f < held.size(); ++f)
+                if (!held[f] || sizes[f] == 0 || sizes[f] > (uint64(1) << 40))
+                    throw serialization_error("parameter_fragments: an empty fragment in the stream");
+            item.count_ = static_cast<size_t>(count);
+            item.fragment_of_ = std::move(fragment_of);
+            item.sizes_.assign(sizes.begin(), sizes.end());
+        }
+
+    private:
+        size_t count_ = 0;
+        std::vector<uint32> fragment_of_;
+        std::vector<size_t> sizes_;
+    };
+
+    void serialize (const parameter_fragments& item, std::ostream& out);
+    void deserialize (parameter_fragments& item, std::istream& in);
 
 // ----------------------------------------------------------------------------------------
 
@@ -874,6 +1031,18 @@ namespace dlib
                 position_ = end;
             }
 
+            // Passes the next count coordinates by, as read() would without writing them.
+            void skip (
+                size_t count
+            )
+            {
+                DLIB_CASSERT(count <= in_->dimension() - position_, "delta_reader: skip beyond the dimension");
+                const size_t end = position_ + count;
+                while (has_next_ && next_at_ < end)
+                    advance();
+                position_ = end;
+            }
+
         private:
             // Moves to the next kept value of the stream, block after block.
             void advance ()
@@ -1191,12 +1360,31 @@ namespace dlib
             const std::vector<float>& diagonal
         )
         {
+            build(layout, diagonal, std::vector<bool>());
+        }
+
+        void build (
+            const parameter_layout& layout,
+            const std::vector<float>& diagonal,
+            const std::vector<bool>& blocks
+        )
+        {
             DLIB_CASSERT(diagonal.size() == layout.size(), "curvature_summary: the diagonal does not match the layout");
+            DLIB_CASSERT(blocks.empty() || blocks.size() == layout.num_blocks(),
+                "curvature_summary: the selection does not match the blocks of the layout");
             clear();
-            for (const parameter_block& b : layout.blocks())
+            for (size_t k = 0; k < layout.num_blocks(); ++k)
             {
+                const parameter_block& b = layout.block(k);
                 rows_.push_back(b.rows);
                 cols_.push_back(b.cols);
+                // A block left out of the selection keeps no table, and its expansion reads as ones.
+                if (!blocks.empty() && !blocks[k])
+                {
+                    row_.push_back(std::vector<float>());
+                    col_.push_back(std::vector<float>());
+                    continue;
+                }
                 const float* d = diagonal.data() + b.offset;
                 if (b.is_matrix())
                 {
@@ -1244,6 +1432,8 @@ namespace dlib
                 const parameter_block& b = layout.block(i);
                 if (rows_[i] != b.rows || cols_[i] != b.cols)
                     return false;
+                if (row_[i].empty() && col_[i].empty())
+                    continue;
                 if (b.is_matrix())
                 {
                     if (row_[i].size() != static_cast<size_t>(b.rows) || col_[i].size() != static_cast<size_t>(b.cols))
@@ -1280,6 +1470,12 @@ namespace dlib
             const double bound = 1e6;
             const std::vector<float>& r = row_[index];
             const std::vector<float>& c = col_[index];
+            // A block the summary left out.
+            if (r.empty() && c.empty())
+            {
+                std::fill(dst, dst + (end - begin), 1.0f);
+                return;
+            }
             if (c.empty())
             {
                 const double mean = sum_row_[index] / std::max<size_t>(1, r.size());
@@ -1340,8 +1536,10 @@ namespace dlib
             {
                 const bool matrix = s.rows_[i] > 1 && s.cols_[i] > 1;
                 const size_t r = static_cast<size_t>(s.rows_[i]), c = static_cast<size_t>(s.cols_[i]);
-                if (matrix ? (s.row_[i].size() != r || s.col_[i].size() != c)
-                           : (s.row_[i].size() != r * c || !s.col_[i].empty()))
+                // A block left out of the summary holds no table.
+                const bool left_out = s.row_[i].empty() && s.col_[i].empty();
+                if (!left_out && (matrix ? (s.row_[i].size() != r || s.col_[i].size() != c)
+                                         : (s.row_[i].size() != r * c || !s.col_[i].empty())))
                     throw serialization_error("curvature_summary: a table does not match its block");
                 for (float x : s.row_[i])
                     if (!(x >= 0 && x < std::numeric_limits<float>::infinity()))
@@ -1520,6 +1718,55 @@ namespace dlib
         }
     }
 
+    inline void outer_delta (
+        const parameter_layout& layout,
+        const std::vector<bool>& blocks,
+        const std::vector<float>& reference,
+        const std::vector<float>& local,
+        std::vector<float>& delta
+    )
+    {
+        DLIB_CASSERT(reference.size() == layout.size() && local.size() == layout.size(),
+            "outer_delta: the vectors do not match the layout");
+        DLIB_CASSERT(blocks.empty() || blocks.size() == layout.num_blocks(),
+            "outer_delta: the selection does not match the blocks of the layout");
+        delta.assign(layout.size(), 0.0f);
+        for (size_t b = 0; b < layout.num_blocks(); ++b)
+        {
+            if (!blocks.empty() && !blocks[b])
+                continue;
+            const parameter_block& blk = layout.block(b);
+            for (size_t i = blk.offset; i < blk.offset + blk.size; ++i)
+                delta[i] = reference[i] - local[i];
+        }
+    }
+
+    inline void mix_parameters (
+        const parameter_layout& layout,
+        const std::vector<bool>& blocks,
+        double alpha,
+        const std::vector<float>& shared,
+        std::vector<float>& local
+    )
+    {
+        DLIB_CASSERT(shared.size() == layout.size() && local.size() == layout.size(),
+            "mix_parameters: the vectors do not match the layout");
+        DLIB_CASSERT(blocks.empty() || blocks.size() == layout.num_blocks(),
+            "mix_parameters: the selection does not match the blocks of the layout");
+        DLIB_CASSERT(alpha >= 0 && alpha <= 1, "mix_parameters: alpha lies in [0, 1]");
+        const float a = static_cast<float>(alpha), b = static_cast<float>(1 - alpha);
+        for (size_t k = 0; k < layout.num_blocks(); ++k)
+        {
+            if (!blocks.empty() && !blocks[k])
+                continue;
+            const parameter_block& blk = layout.block(k);
+            /* The ends are copied as they are, so that a replica that keeps or takes a fragment
+               whole holds exactly the values it keeps or takes. */
+            for (size_t i = blk.offset; i < blk.offset + blk.size; ++i)
+                local[i] = alpha == 0 ? shared[i] : alpha == 1 ? local[i] : a * local[i] + b * shared[i];
+        }
+    }
+
 // ----------------------------------------------------------------------------------------
 
     class delta_consolidator
@@ -1555,6 +1802,7 @@ namespace dlib
             pending_momentum_.clear();
             proposal_.clear();
             contributions_.clear();
+            selected_.clear();
             round_ = 0;
         }
 
@@ -1611,18 +1859,31 @@ namespace dlib
 
         bool consolidate ()
         {
+            return consolidate(std::vector<bool>());
+        }
+
+        bool consolidate (
+            const std::vector<bool>& blocks
+        )
+        {
+            DLIB_CASSERT(blocks.empty() || blocks.size() == layout_.num_blocks(),
+                "delta_consolidator: the selection does not match the blocks of the layout");
             proposal_.clear();
             pending_momentum_.clear();
+            selected_ = blocks;
             const size_t n = layout_.size();
 
-            // Contributions too stale are dropped; the others lose weight with their age.
+            /* Contributions too stale are dropped; the others lose weight with their age. A
+               selection takes those of the current round alone: in a streaming federation, a
+               late contribution trained another fragment, and would count as a zero update. */
+            const long max_age = blocks.empty() ? options_.max_staleness : 0;
             std::vector<size_t> used;
             std::vector<double> w;
             double heaviest = 0;
             for (size_t k = 0; k < contributions_.size(); ++k)
             {
                 const long age = round_ - contributions_[k].base_round;
-                if (age < 0 || age > options_.max_staleness)
+                if (age < 0 || age > max_age)
                     continue;
                 const double weight = contributions_[k].weight * std::pow(options_.staleness_decay, static_cast<double>(age));
                 if (!(weight > 0))
@@ -1654,6 +1915,8 @@ namespace dlib
                     const std::vector<float>& d = values(contributions_[used[u]], scratch);
                     for (size_t b = 0; b < nb; ++b)
                     {
+                        if (!selected(b))
+                            continue;
                         const parameter_block& blk = layout_.block(b);
                         double s = 0;
                         for (size_t i = 0; i < blk.size; ++i)
@@ -1668,6 +1931,8 @@ namespace dlib
                 const std::vector<double> votes(used.size(), 1.0);
                 for (size_t b = 0; b < nb; ++b)
                 {
+                    if (!selected(b))
+                        continue;
                     const double ref = weighted_median(norms[b], votes);
                     for (size_t u = 0; u < used.size(); ++u)
                         if (norms[b][u] > options_.norm_bound * ref)
@@ -1715,6 +1980,8 @@ namespace dlib
                 const bool curved = alpha > 0 && !c.curvature.empty();
                 for (size_t b = 0; b < nb; ++b)
                 {
+                    if (!selected(b))
+                        continue;
                     const parameter_block& blk = layout_.block(b);
                     const float scale = clip[u][b];
                     const float wk = static_cast<float>(w[u]);
@@ -1752,9 +2019,12 @@ namespace dlib
             }
 
             if (full && options_.spectral_clip > 0)
-                for (const parameter_block& blk : layout_.blocks())
-                    if (blk.is_matrix())
+                for (size_t b = 0; b < nb; ++b)
+                {
+                    const parameter_block& blk = layout_.block(b);
+                    if (selected(b) && blk.is_matrix())
                         clip_spectrum(direction.data() + blk.offset, blk.rows, blk.cols);
+                }
 
             // Values at the edge of the range of a float can still overflow the sums: no direction then.
             for (float v : direction)
@@ -1767,14 +2037,21 @@ namespace dlib
                 return true;
             }
 
-            // Nesterov look-ahead on the consolidated direction, kept pending until commit().
+            /* Nesterov look-ahead on the consolidated direction, kept pending until commit(). The
+               blocks left out of the selection keep their momentum and take no step. */
             const float mu = static_cast<float>(options_.outer_momentum);
-            pending_momentum_.resize(n);
-            proposal_.resize(n);
-            for (size_t i = 0; i < n; ++i)
+            pending_momentum_ = momentum_;
+            proposal_.assign(n, 0.0f);
+            for (size_t b = 0; b < nb; ++b)
             {
-                pending_momentum_[i] = mu * momentum_[i] + direction[i];
-                proposal_[i] = direction[i] + mu * pending_momentum_[i];
+                if (!selected(b))
+                    continue;
+                const parameter_block& blk = layout_.block(b);
+                for (size_t i = blk.offset; i < blk.offset + blk.size; ++i)
+                {
+                    pending_momentum_[i] = mu * momentum_[i] + direction[i];
+                    proposal_[i] = direction[i] + mu * pending_momentum_[i];
+                }
             }
             return true;
         }
@@ -1865,10 +2142,25 @@ namespace dlib
 
         void reject ()
         {
-            // The direction is discarded and the momentum loses part of what it carried.
+            reject(selected_);
+        }
+
+        void reject (
+            const std::vector<bool>& blocks
+        )
+        {
+            DLIB_CASSERT(blocks.empty() || blocks.size() == layout_.num_blocks(),
+                "delta_consolidator: the selection does not match the blocks of the layout");
+            // The direction is discarded and the momentum of the blocks loses part of what it carried.
             const float mu = static_cast<float>(options_.outer_momentum);
-            for (float& m : momentum_)
-                m *= mu;
+            for (size_t b = 0; b < layout_.num_blocks(); ++b)
+            {
+                if (!blocks.empty() && !blocks[b])
+                    continue;
+                const parameter_block& blk = layout_.block(b);
+                for (size_t i = blk.offset; i < blk.offset + blk.size; ++i)
+                    momentum_[i] *= mu;
+            }
             finish_round();
         }
 
@@ -1896,6 +2188,7 @@ namespace dlib
             item.pending_momentum_.clear();
             item.proposal_.clear();
             item.contributions_.clear();
+            item.selected_.clear();
         }
 
     private:
@@ -1976,6 +2269,13 @@ namespace dlib
             for (size_t b = 0; b < layout_.num_blocks(); ++b)
             {
                 const parameter_block& blk = layout_.block(b);
+                if (!selected(b))
+                {
+                    // The readers pass the block by, its sums left at zero.
+                    for (impl::delta_reader& r : readers)
+                        r.skip(blk.size);
+                    continue;
+                }
                 for (size_t lo = 0; lo < blk.size; lo += span)
                 {
                     const size_t len = std::min(span, blk.size - lo);
@@ -2016,7 +2316,16 @@ namespace dlib
             pending_momentum_.clear();
             proposal_.clear();
             contributions_.clear();
+            selected_.clear();
             ++round_;
+        }
+
+        // Whether the consolidation under way reads block b: every block without a selection.
+        bool selected (
+            size_t b
+        ) const
+        {
+            return selected_.empty() || selected_[b];
         }
 
         /* Brings the singular values of a block above spectral_clip times their root mean
@@ -2068,6 +2377,8 @@ namespace dlib
         consolidation_options options_;
         std::vector<float> momentum_, pending_momentum_, proposal_;
         std::vector<contribution> contributions_;
+        // The blocks the last consolidation of the round read, every block when empty.
+        std::vector<bool> selected_;
         long round_ = 0;
     };
 

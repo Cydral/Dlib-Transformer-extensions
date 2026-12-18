@@ -23,9 +23,10 @@
         run time any more than an imported model's can. The flow is therefore the same one
         slm_gguf_import_ex established: emit a header, rebuild, then work.
 
-        1. Emit the student's header. Its vocabulary is the teacher's, which is not a
-           choice: distillation compares distributions position by position, so the two
-           models must number their tokens identically.
+        1. Emit the student's header. Its vocabulary is the teacher's: distillation on
+           traces compares distributions position by position, so the two models must
+           number their tokens identically. A student with a tokenizer of its own learns
+           from chunks of text instead (below).
 
                slm_distill_ex --teacher t.gguf --emit-student --layers 12 --width 512
                               --heads 8 --kv-heads 2 --ffn 1536 --out-prefix student
@@ -55,6 +56,35 @@
         is therefore fixed before the recording pass and travels in the trace header, where
         step 3 checks it against the compiled student and refuses a mismatch rather than
         training on windows it will truncate.
+
+    A STUDENT WITH A TOKENIZER OF ITS OWN
+
+        The traces above keep the teacher's highest entries by token id, which mean nothing
+        to a student that numbers its tokens otherwise. A student may want a vocabulary of
+        its own all the same: smaller than the teacher's, the one of a model it will be
+        served beside, or one closer to its languages. What the two models still share is
+        the text. The teacher is asked, at every token of the corpus, the probability of the
+        token the text holds; the chunks of text both tokenizations write alike then carry
+        the probability the teacher gives them, and the student learns its own targets and
+        those chunks (loss_cross_tokenizer_distillation_, approximate likelihood matching).
+        The student's tokenizer is taken from another model, a .gguf file whose weights are
+        not read.
+
+            slm_distill_ex --teacher t.gguf --emit-student --student-tokenizer s.gguf
+                           --layers 12 --width 512 --out-prefix slm_student_model
+            slm_distill_ex --teacher t.gguf --corpus corpus.txt --record-chunks chunks.bin
+                           --tokenizer slm_student_model_tokenizer.dat --window 512
+            slm_distill_ex --traces chunks.bin --tokenizer slm_student_model_tokenizer.dat
+                           --train-chunks --out student.dat
+
+        The teacher reads the text of each window of the student on its own, from the
+        window's first token, as the student reads it: the two probabilities of a chunk are
+        then taken after the same text. Each document has windows of its own, the student's
+        end of document closing its last one, so that a corpus of short documents leaves
+        much of each window padded: join them into longer documents first. A recording of
+        chunks keeps the student's windows, its targets and the chunks with their
+        probabilities, and the training step reads every recording it is given into memory,
+        the windows of all of them shuffled together.
 */
 
 #include <chrono>
@@ -63,6 +93,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -92,15 +123,28 @@
 using namespace std;
 using namespace dlib;
 
-const unsigned long IGNORE_LABEL = 0xFFFFFFFF;
+/* The target of the positions that carry no term: beyond any vocabulary, and positive as a
+   long even where long holds 32 bits, as on Windows, so that the losses, whose ignore index is
+   a long, read it as the label to skip. Recordings written with 0xFFFFFFFF, its value before,
+   are read with it in its place. */
+const unsigned long IGNORE_LABEL = 0x7FFFFFFF;
+const unsigned long OLD_IGNORE_LABEL = 0xFFFFFFFF;
+
+inline matrix<unsigned long, 0, 1> current_targets(const matrix<unsigned long, 0, 1>& hard)
+{
+    matrix<unsigned long, 0, 1> out = hard;
+    for (long p = 0; p < out.size(); ++p)
+        if (out(p) == OLD_IGNORE_LABEL) out(p) = IGNORE_LABEL;
+    return out;
+}
 
 // ---------------------------------------------------------------------------------------
 
 /* The student's shape, as the command line describes it.
 
-   Everything here is free except the vocabulary, which the teacher fixes. That is the whole
-   point of a model factory: the objective and the data are given, the architecture is the
-   variable. */
+   Everything here is free except the vocabulary, which the teacher fixes, or the tokenizer
+   the student takes for a distillation on chunks. That is the whole point of a model
+   factory: the objective and the data are given, the architecture is the variable. */
 struct student_shape
 {
     long layers = 12;
@@ -133,8 +177,9 @@ static model_spec spec_for_student(const student_shape& s, const model_spec& tea
     out.rms_eps = s.rms_eps;
     out.rope_freq_base = s.rope_base;
 
-    /* The vocabulary is the teacher's, and so are the special tokens: the student will be
-       driven by the teacher's tokenizer for the rest of its life. */
+    /* The vocabulary given, the teacher's or that of the tokenizer the student takes, and so
+       are the special tokens: the student is driven by that tokenizer for the rest of its
+       life. */
     out.vocab_size = teacher.vocab_size;
     out.tied_embeddings = false;
     out.quantized = false;
@@ -198,9 +243,10 @@ static void check_shape(const student_shape& s)
 
 // ---------------------------------------------------------------------------------------
 
-/* Step 1: describe the student and write its header. */
+/* Step 1: describe the student and write its header. With student_tokenizer, the student
+   takes the tokenizer of that model instead of the teacher's, for a distillation on chunks. */
 static int run_emit_student(const std::string& teacher_path, const student_shape& shape,
-    const std::string& prefix, const std::string& ns)
+    const std::string& prefix, const std::string& ns, const std::string& student_tokenizer)
 {
     check_shape(shape);
 
@@ -214,8 +260,19 @@ static int run_emit_student(const std::string& teacher_path, const student_shape
 
     hf_tokenizer tok;
     tok.load_from_gguf(g);
+    model_spec vocabulary = teacher;
+    if (!student_tokenizer.empty())
+    {
+        gguf_reader sg(student_tokenizer);
+        hf_tokenizer own;
+        own.load_from_gguf(sg);
+        tok = own;
+        vocabulary.vocab_size = static_cast<long>(own.size());
+        cout << "Student tokenizer: " << student_tokenizer << ", vocabulary " << own.size()
+             << "\n  The student learns from chunks of text (--record-chunks, --train-chunks).\n";
+    }
 
-    model_spec student = spec_for_student(shape, teacher);
+    model_spec student = spec_for_student(shape, vocabulary);
     student.n_experts = shape.experts;
     student.n_experts_used = shape.experts_used;
     const std::string header = prefix + ".h";
@@ -228,7 +285,8 @@ static int run_emit_student(const std::string& teacher_path, const student_shape
          << "  heads      : " << student.n_heads
          << " (key-value " << student.n_kv_heads << ")\n"
          << "  ffn hidden : " << student.d_ffn << "\n"
-         << "  vocabulary : " << student.vocab_size << ", from the teacher\n"
+         << "  vocabulary : " << student.vocab_size
+         << (student_tokenizer.empty() ? ", from the teacher" : ", its own") << "\n"
          << "  feed-forward: "
          << (shape.experts > 1
                 ? "mixture of " + std::to_string(shape.experts) + " experts"
@@ -406,6 +464,226 @@ static int run_record(const std::string& teacher_path, const std::string& corpus
 
 // ---------------------------------------------------------------------------------------
 
+/* A window of a student with a tokenizer of its own: its tokens, its targets and the chunks
+   the teacher scored, as a recording of chunks keeps them one after the other. */
+struct chunk_window
+{
+    matrix<int, 0, 1> tokens;
+    cross_tokenizer_target target;
+};
+
+inline void serialize(const chunk_window& w, std::ostream& out)
+{
+    dlib::serialize(w.tokens, out);
+    dlib::serialize(w.target, out);
+}
+
+inline void deserialize(chunk_window& w, std::istream& in)
+{
+    dlib::deserialize(w.tokens, in);
+    dlib::deserialize(w.target, in);
+}
+
+static const char* const chunk_recording_version = "slm_distill_chunks_1";
+
+/* The byte at which each token ends in the text the tokens write, empty when they do not
+   write it back: a tokenizer that normalizes its text names no part of it. */
+static std::vector<long> token_ends(const hf_tokenizer& tok, const std::vector<int>& ids,
+    const std::string& text)
+{
+    std::vector<long> ends;
+    std::string back;
+    for (int id : ids)
+    {
+        back += tok.token_bytes(id);
+        ends.push_back(static_cast<long>(back.size()));
+    }
+    if (back != text) ends.clear();
+    return ends;
+}
+
+/* Step 2 for a student with a tokenizer of its own. Each document is cut into the student's
+   windows, window tokens apart, as build_causal_lm_dataset() cuts a stream, the student's end
+   of document closing its last one. The teacher then reads the text of each window from the
+   window's first token, behind its own opening token when it has one: the student reads a
+   window from its first token as well, so that both probabilities of a chunk are taken after
+   the same text. The chunks both tokenizations write alike in that text take the probability
+   the teacher gives them, and the window keeps the student's targets and those chunks. */
+static int run_record_chunks(const std::string& teacher_path, const std::string& corpus_path,
+    const std::string& tokenizer_path, const std::string& out_path, long window,
+    long teacher_window, long limit)
+{
+    if (window < 2) { cerr << "Error: --window must be 2 at least.\n"; return 1; }
+    cout << "Reading teacher: " << teacher_path << "\n";
+    gguf_reader g(teacher_path);
+    const model_spec spec = detect_model(g);
+    hf_tokenizer teacher_tok;
+    teacher_tok.load_from_gguf(g);
+    hf_tokenizer student_tok;
+    { std::ifstream fin(tokenizer_path, std::ios::binary);
+      if (!fin) { cerr << "Error: cannot open " << tokenizer_path << "\n"; return 1; }
+      deserialize(student_tok, fin); }
+    cout << "  " << spec.model_name << ", vocabulary " << spec.vocab_size
+         << "; the student's has " << student_tok.size() << "\n";
+
+    const bool teacher_bos = teacher_tok.add_bos_default() && teacher_tok.bos_id() >= 0;
+    if (teacher_window < (teacher_bos ? 3 : 2))
+    { cerr << "Error: --teacher-window must be " << (teacher_bos ? 3 : 2) << " at least.\n"; return 1; }
+
+    std::vector<std::string> documents;
+    load_document_corpus(corpus_path, documents);
+    if (limit > 0 && static_cast<long>(documents.size()) > limit)
+        documents.resize(static_cast<size_t>(limit));
+
+    cout << "\nLoading the teacher's weights...\n";
+    runtime_transformer teacher;
+    teacher.set_quantized_at_rest(false);
+    teacher.load(g, spec, gguf_load_options());
+
+    std::ofstream out(out_path, std::ios::binary);
+    if (!out) { cerr << "Error: cannot write " << out_path << "\n"; return 1; }
+    serialize(std::string(chunk_recording_version), out);
+    serialize(tokenizer_fingerprint(student_tok), out);
+    serialize(spec.model_name, out);
+    serialize(window, out);
+    out.flush();
+    if (!out) { cerr << "Error: cannot write " << out_path << "\n"; return 1; }
+
+    /* Each document starts the student's stream with its opening token, and ends it with its
+       end of document, when its tokenizer has them, as the student will read and write it once
+       served. */
+    const bool student_bos = student_tok.add_bos_default() && student_tok.bos_id() >= 0;
+    const int padding = student_tok.pad_id() >= 0 ? student_tok.pad_id() : 0;
+    dlib::signal_handler::setup();
+    const auto started = std::chrono::steady_clock::now();
+    long windows = 0, chunks = 0, positions = 0, skipped = 0, parted = 0;
+    bool interrupted = false, written_whole = true;
+    std::vector<int> t_in;
+    std::vector<float> lp;
+    for (size_t d = 0; d < documents.size(); ++d)
+    {
+        const std::string& text = documents[d];
+        const std::vector<int> s_ids = student_tok.encode(text, false, false, false, false);
+        const std::vector<long> s_ends = token_ends(student_tok, s_ids, text);
+        if (s_ids.empty()) continue;
+        if (s_ends.empty()) ++skipped;
+
+        std::vector<int> stream;
+        if (student_bos) stream.push_back(student_tok.bos_id());
+        stream.insert(stream.end(), s_ids.begin(), s_ids.end());
+        if (student_tok.eos_id() >= 0) stream.push_back(student_tok.eos_id());
+        // Text token k of the document is token k + o of the stream.
+        const long o = student_bos ? 1 : 0;
+        const long n = static_cast<long>(stream.size());
+        const long text_tokens = static_cast<long>(s_ids.size());
+        for (long start = 0; start + 1 < n; start += window)
+        {
+            chunk_window w;
+            w.tokens.set_size(window);
+            w.target.hard.set_size(window);
+            for (long t = 0; t < window; ++t)
+            {
+                const long at = start + t;
+                w.tokens(t) = at < n ? stream[static_cast<size_t>(at)] : padding;
+                w.target.hard(t) = at + 1 < n ? static_cast<unsigned long>(stream[static_cast<size_t>(at + 1)])
+                    : IGNORE_LABEL;
+            }
+
+            /* The text tokens [a, b] of the window, from its first token to its last target,
+               and the bytes they write. Position t predicts stream token start + t + 1, so that
+               text token k takes position k + o - start - 1; the first token of a window that
+               does not open with the opening token is read, never predicted. */
+            const long a = std::max(0L, start - o);
+            const long b = std::min(std::min(start + window, n - 1) - o, text_tokens - 1);
+            if (!s_ends.empty() && b >= a)
+            {
+                const long from = a == 0 ? 0 : s_ends[static_cast<size_t>(a - 1)];
+                const std::string part = text.substr(static_cast<size_t>(from),
+                    static_cast<size_t>(s_ends[static_cast<size_t>(b)] - from));
+                std::vector<long> part_ends;
+                for (long k = a; k <= b; ++k)
+                    part_ends.push_back(s_ends[static_cast<size_t>(k)] - from);
+                const std::vector<int> t_ids = teacher_tok.encode(part, false, false, false, false);
+                const std::vector<long> t_ends = token_ends(teacher_tok, t_ids, part);
+                if (t_ends.empty())
+                {
+                    ++skipped;
+                }
+                else
+                {
+                    t_in.clear();
+                    if (teacher_bos) t_in.push_back(teacher_tok.bos_id());
+                    t_in.insert(t_in.end(), t_ids.begin(), t_ids.end());
+                    if (static_cast<long>(t_in.size()) > teacher_window) ++parted;
+                    score_text_tokens(teacher, t_in, teacher_window, lp, teacher_bos);
+                    const size_t shift = teacher_bos ? 1 : 0;
+                    const bool first_read = a + o == start;
+                    /* The byte of the document after the text of the window: a window that ends in
+                       the middle of a word keeps no chunk of the piece of the word it ends with. The
+                       chunk that opens a window whose first token is a token of the text is skipped
+                       below, that token being read, never predicted, and with it the piece of a word
+                       the window may open with. */
+                    const int next = b + 1 < text_tokens ?
+                        static_cast<unsigned char>(text[static_cast<size_t>(s_ends[static_cast<size_t>(b)])]) : -1;
+                    for (const token_chunk& c : align_token_chunks(part, t_ends, part_ends, true, next))
+                    {
+                        if (first_read && c.student_begin == 0) continue;
+                        double sum = 0;
+                        for (long k = c.teacher_begin; k < c.teacher_end; ++k)
+                            sum += lp[static_cast<size_t>(k) + shift];
+                        if (!std::isfinite(sum)) continue;
+                        chunk_target ct;
+                        ct.begin = a + c.student_begin + o - start - 1;
+                        ct.end = a + c.student_end + o - start - 1;
+                        ct.teacher_log_prob = static_cast<float>(sum);
+                        w.target.chunks.push_back(ct);
+                        positions += ct.end - ct.begin;
+                    }
+                }
+            }
+            chunks += static_cast<long>(w.target.chunks.size());
+            /* Each window is written whole before the next one is read, so that a failure of the
+               disk or a stop leaves a recording that trains on the windows before it. */
+            std::ostringstream one(std::ios::binary);
+            serialize(w, one);
+            const std::string bytes = one.str();
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            out.flush();
+            if (!out) { written_whole = false; break; }
+            ++windows;
+            if (dlib::signal_handler::is_triggered()) { interrupted = true; break; }
+        }
+        cout << "\r  documents  : " << (d + 1) << "/" << documents.size() << "   " << std::flush;
+        if (interrupted || !written_whole) break;
+    }
+    out.flush();
+    if (!written_whole || !out)
+    {
+        cerr << "\nError: " << out_path << " could not be written whole (a full disk?); the " << windows
+             << " windows before the failure are kept.\n";
+        return 1;
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - started).count();
+    cout << "\n  recorded   : " << windows << " windows of " << window << " tokens in " << elapsed << " s\n"
+         << "  chunks     : " << chunks << ", "
+         << (windows > 0 ? 100.0 * positions / (static_cast<double>(windows) * window) : 0.0)
+         << " % of the positions\n";
+    if (skipped > 0)
+        cout << "  " << skipped << " documents or windows whose tokens of one model do not write their text "
+                "back carry no chunk\n";
+    if (parted > 0)
+        cout << "  " << parted << " windows whose text takes more than --teacher-window tokens of the teacher, "
+                "read in parts\n";
+    cout << "Written to " << out_path << "\n";
+    if (interrupted)
+        cout << "Interrupted after window " << windows << ": the recording holds the windows written before the "
+                "stop, and trains as it stands.\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------
+
 #ifdef WITH_STUDENT_MODEL
 
 /* The student's own network, with the distillation loss in place of the ordinary one.
@@ -566,7 +844,7 @@ static int run_train(const std::vector<std::string>& trace_paths, const std::str
             {
                 bx.push_back(held[k].tokens);
                 distillation_target t;
-                t.hard = held[k].hard; t.ids = held[k].ids; t.logits = held[k].logits;
+                t.hard = current_targets(held[k].hard); t.ids = held[k].ids; t.logits = held[k].logits;
                 by.push_back(std::move(t));
             }
             total += net.compute_loss(bx.begin(), bx.end(), by.begin())
@@ -624,7 +902,7 @@ static int run_train(const std::vector<std::string>& trace_paths, const std::str
             {
                 bx.push_back(w.tokens);
                 distillation_target t;
-                t.hard = w.hard;
+                t.hard = current_targets(w.hard);
                 t.ids = w.ids;
                 t.logits = w.logits;
                 by.push_back(std::move(t));
@@ -678,6 +956,189 @@ static int run_train(const std::vector<std::string>& trace_paths, const std::str
     return 0;
 }
 
+/* Step 3 for a student with a tokenizer of its own: its targets and the chunks of the
+   teacher, mixed by alpha, the chunk term sharpened or flattened by the temperature. */
+using chunk_net = loss_cross_tokenizer_distillation<student_head>;
+
+/* The windows of a recording of chunks, appended to windows. A recording cut short, by a full
+   disk or a stop in the middle of a window, keeps the windows before the cut. */
+static bool read_chunk_recording(const std::string& path, const hf_tokenizer& tok, long& window,
+    std::string& teacher_name, std::vector<chunk_window>& windows)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { cerr << "Error: cannot open " << path << "\n"; return false; }
+    std::string version, fingerprint;
+    long this_window = 0;
+    try
+    {
+        deserialize(version, in);
+        if (version != chunk_recording_version)
+        { cerr << "Error: '" << path << "' is no recording of chunks.\n"; return false; }
+        deserialize(fingerprint, in);
+        deserialize(teacher_name, in);
+        deserialize(this_window, in);
+    }
+    catch (const std::exception&)
+    { cerr << "Error: '" << path << "' is no recording of chunks.\n"; return false; }
+    if (fingerprint != tokenizer_fingerprint(tok))
+    { cerr << "Error: '" << path << "' was recorded for another tokenizer.\n"; return false; }
+    if (window != 0 && this_window != window)
+    {
+        cerr << "Error: '" << path << "' holds windows of " << this_window << " tokens and the recording "
+                "before it of " << window << ": the windows of one batch have one length.\n";
+        return false;
+    }
+    window = this_window;
+    const size_t before = windows.size();
+    long chunks = 0;
+    while (in.peek() != EOF)
+    {
+        chunk_window w;
+        try { deserialize(w, in); }
+        catch (const std::exception&)
+        {
+            cout << "  '" << path << "' ends in the middle of a window: the windows before it are kept\n";
+            break;
+        }
+        if (w.tokens.size() != window || w.target.hard.size() != window)
+        { cerr << "Error: '" << path << "' holds a window of another length.\n"; return false; }
+        w.target.hard = current_targets(w.target.hard);
+        chunks += static_cast<long>(w.target.chunks.size());
+        windows.push_back(std::move(w));
+    }
+    cout << "Chunks      : " << path << "\n"
+         << "  teacher   : " << teacher_name << "\n"
+         << "  windows   : " << (windows.size() - before) << " of " << window << " tokens, " << chunks
+         << " chunks\n";
+    return true;
+}
+
+static int run_train_chunks(const std::vector<std::string>& trace_paths, const std::string& tok_path,
+    const std::string& out_path, const std::string& load_path, long epochs, long batch, double lr,
+    double temperature, double alpha, long patience, long valid_windows, const std::string& sync_file)
+{
+    hf_tokenizer tok;
+    { std::ifstream fin(tok_path, std::ios::binary);
+      if (!fin) { cerr << "Error: cannot open " << tok_path << "\n"; return 1; }
+      deserialize(tok, fin); }
+    if (static_cast<long>(tok.size()) != student_model::VOCAB_SIZE)
+    { cerr << "Error: the tokenizer holds " << tok.size() << " tokens and the compiled student "
+           << student_model::VOCAB_SIZE << ".\n"; return 1; }
+
+    /* Every recording is read into memory, and the windows of all of them are shuffled
+       together at each epoch: the student sees the mixture throughout, as run_train() makes
+       it see its recordings side by side. The held-out windows come from the first one. */
+    std::vector<chunk_window> windows;
+    long window = 0;
+    size_t first_count = 0;
+    for (const std::string& path : trace_paths)
+    {
+        std::string teacher_name;
+        if (!read_chunk_recording(path, tok, window, teacher_name, windows)) return 1;
+        if (first_count == 0) first_count = windows.size();
+    }
+    if (windows.empty()) { cerr << "Error: the recordings hold no window.\n"; return 1; }
+
+    chunk_net net;
+    if (!load_path.empty())
+    {
+        model_archive_info prior;
+        hf_tokenizer prior_tok;
+        try { load_model_archive(load_path, net.subnet(), prior_tok, prior, false); }
+        catch (const std::exception& e) { cerr << "Error: " << e.what() << "\n"; return 1; }
+        if (tokenizer_fingerprint(prior_tok) != tokenizer_fingerprint(tok))
+        { cerr << "Error: '" << load_path << "' was raised on another tokenizer.\n"; return 1; }
+        cout << "Resuming    : " << prior.model_name << " from " << load_path << "\n";
+    }
+    net.loss_details().set_ignore_index(static_cast<long>(IGNORE_LABEL));
+    net.loss_details().set_temperature(temperature);
+    net.loss_details().set_alpha(alpha);
+    cout << "\nStudent     : " << student_model::config::model_info::describe() << "\n"
+         << "  chunks/targets : alpha " << alpha << ", temperature " << temperature << "\n";
+
+    const float weight_decay = 0.01f, beta1 = 0.9f, beta2 = 0.95f;
+    dnn_trainer<chunk_net, adamw> trainer(net, adamw(weight_decay, beta1, beta2));
+    trainer.set_learning_rate(lr);
+    trainer.set_min_learning_rate(lr * 1e-3);
+    trainer.set_mini_batch_size(static_cast<unsigned long>(batch));
+    trainer.set_learning_rate_shrink_factor(0.1);
+    trainer.set_iterations_without_progress_threshold(patience);
+    trainer.be_verbose();
+    if (!sync_file.empty())
+        trainer.set_synchronization_file(sync_file, std::chrono::minutes(10));
+    network_context::set_optimizer_params(weight_decay, beta1, beta2);
+
+    // The first windows of the first recording are held back and never trained on.
+    const size_t held = std::min(first_count / 2, static_cast<size_t>(std::max(0L, valid_windows)));
+    auto measure = [&](chunk_net& n) {
+        if (held == 0) return 0.0;
+        double total = 0;
+        std::vector<matrix<int, 0, 1>> bx;
+        std::vector<cross_tokenizer_target> by;
+        for (size_t i = 0; i < held; i += static_cast<size_t>(batch))
+        {
+            const size_t upto = std::min(held, i + static_cast<size_t>(batch));
+            bx.clear(); by.clear();
+            for (size_t k = i; k < upto; ++k) { bx.push_back(windows[k].tokens); by.push_back(windows[k].target); }
+            total += n.compute_loss(bx.begin(), bx.end(), by.begin()) * static_cast<double>(upto - i);
+        }
+        return total / static_cast<double>(held);
+    };
+    cout << "  held out  : " << held << " windows, loss before training " << measure(net) << "\n";
+
+    dlib::signal_handler::setup();
+    const auto started = std::chrono::steady_clock::now();
+    dlib::rand rnd;
+    std::vector<size_t> order;
+    for (size_t k = held; k < windows.size(); ++k) order.push_back(k);
+    std::vector<matrix<int, 0, 1>> bx;
+    std::vector<cross_tokenizer_target> by;
+    bool interrupted = false;
+    for (long e = 0; e < epochs; ++e)
+    {
+        for (size_t i = order.size(); i > 1; --i)
+            std::swap(order[i - 1], order[rnd.get_random_64bit_number() % i]);
+        for (size_t i = 0; i < order.size(); i += static_cast<size_t>(batch))
+        {
+            bx.clear(); by.clear();
+            for (size_t k = i; k < std::min(order.size(), i + static_cast<size_t>(batch)); ++k)
+            {
+                bx.push_back(windows[order[k]].tokens);
+                by.push_back(windows[order[k]].target);
+            }
+            network_context::set_learning_rate(trainer.get_learning_rate());
+            trainer.train_one_step(bx, by);
+            if (trainer.get_learning_rate() < trainer.get_min_learning_rate()) break;
+            if (dlib::signal_handler::is_triggered()) { interrupted = true; break; }
+        }
+        cout << "  epoch " << (e + 1) << "/" << epochs << "  learning rate " << trainer.get_learning_rate()
+             << "  average loss " << trainer.get_average_loss()
+             << "  held-out " << measure(trainer.get_net(force_flush_to_disk::no)) << "\n";
+        trainer.clear_average_loss();
+        if (interrupted)
+        {
+            cout << "  interrupted; the student is written as it stands\n";
+            break;
+        }
+        if (trainer.get_learning_rate() < trainer.get_min_learning_rate())
+        {
+            cout << "  stopped early: the learning rate reached its floor\n";
+            break;
+        }
+    }
+    trainer.get_net();
+    net.clean();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - started).count();
+    cout << "  trained in  : " << elapsed << " s\n";
+    model_archive_info info;
+    info.model_name = student_model::MODEL_NAME;
+    info.has_vision = false;
+    save_model_archive(out_path, info, net.subnet(), tok);
+    cout << "\nWritten to " << out_path << ", with the student's own tokenizer.\n";
+    return 0;
+}
+
 #endif // WITH_STUDENT_MODEL
 
 // ---------------------------------------------------------------------------------------
@@ -700,6 +1161,8 @@ int main(int argc, char** argv)
         parser.add_option("rope-base", "RoPE frequency base of the student (default: 10000)", 1);
         parser.add_option("experts", "Student experts per block; 0 keeps a dense stack (default: 0)", 1);
         parser.add_option("experts-used", "Experts routed to per token; 0 lets the configuration derive it", 1);
+        parser.add_option("student-tokenizer", "A .gguf model whose tokenizer the student takes instead of the "
+            "teacher's, for a distillation on chunks of text; its weights are not read", 1);
 
         parser.add_option("corpus", "Text the teacher will be questioned over", 1);
         parser.add_option("supervised", "Read the corpus as question-and-answer records");
@@ -709,20 +1172,25 @@ int main(int argc, char** argv)
         parser.add_option("window", "Tokens per window; must fit the student (default: 512)", 1);
         parser.add_option("top-k", "Teacher entries kept per position (default: 64)", 1);
         parser.add_option("limit", "Stop after this many documents or records; 0 reads them all", 1);
+        parser.add_option("record-chunks", "Where to write the chunks the teacher scores for a student with a "
+            "tokenizer of its own (needs --tokenizer)", 1);
+        parser.add_option("teacher-window", "Tokens the teacher reads at once; the text of a window of the "
+            "student that takes more is read in parts that overlap (default: 1024)", 1);
 
         parser.add_option("traces", "Recording to train on; repeat it to mix several, "
             "which is how a student learns prose and conversation at once instead of "
             "forgetting one while it learns the other", 1);
         parser.add_option("tokenizer", "Tokenizer written beside the student header", 1);
         parser.add_option("train", "Train the student on the traces");
+        parser.add_option("train-chunks", "Train a student with a tokenizer of its own on a recording of chunks");
         parser.add_option("load", "Student archive to carry on from, instead of starting "
             "from an untrained network", 1);
         parser.add_option("out", "Where to write the student (default: student.dat)", 1);
         parser.add_option("epochs", "Passes over the traces (default: 3)", 1);
         parser.add_option("batch-size", "Windows per step (default: 4)", 1);
         parser.add_option("learning-rate", "Initial learning rate (default: 3e-4)", 1);
-        parser.add_option("temperature", "Softens both distributions (default: 2)", 1);
-        parser.add_option("alpha", "Weight of the teacher against the corpus (default: 0.9)", 1);
+        parser.add_option("temperature", "Softens both distributions (default: 2; 100 for the chunks)", 1);
+        parser.add_option("alpha", "Weight of the teacher against the corpus (default: 0.9; 0.5 for the chunks)", 1);
         parser.add_option("patience", "Steps without progress before the rate is lowered (default: 2000)", 1);
         parser.add_option("valid-windows", "Windows held back from the first recording and "
             "never trained on; 0 disables the measure (default: 64)", 1);
@@ -741,7 +1209,14 @@ int main(int argc, char** argv)
                  << "  2. slm_distill_ex --teacher t.gguf --corpus corpus.txt "
                     "--record traces.bin --window 512 --top-k 64\n"
                  << "  3. slm_distill_ex --traces flat.bin --traces chat.bin --tokenizer "
-                    "slm_student_model_tokenizer.dat --train --out student.dat\n";
+                    "slm_student_model_tokenizer.dat --train --out student.dat\n"
+                 << "\nA student with a tokenizer of its own:\n"
+                 << "  1. slm_distill_ex --teacher t.gguf --emit-student --student-tokenizer s.gguf "
+                    "--layers 12 --width 512\n"
+                 << "  2. slm_distill_ex --teacher t.gguf --corpus corpus.txt --record-chunks chunks.bin "
+                    "--tokenizer slm_student_model_tokenizer.dat\n"
+                 << "  3. slm_distill_ex --traces chunks.bin --tokenizer slm_student_model_tokenizer.dat "
+                    "--train-chunks --out student.dat\n";
             return 0;
         }
 
@@ -762,7 +1237,8 @@ int main(int argc, char** argv)
             shape.experts = get_option(parser, "experts", 0L);
             shape.experts_used = get_option(parser, "experts-used", 0L);
             return run_emit_student(parser.option("teacher").argument(), shape, prefix,
-                get_option(parser, "header-namespace", std::string("student_model")));
+                get_option(parser, "header-namespace", std::string("student_model")),
+                get_option(parser, "student-tokenizer", std::string()));
         }
 
         if (parser.option("record"))
@@ -778,6 +1254,47 @@ int main(int argc, char** argv)
                 parser.option("supervised") != 0,
                 parser.option("mask-prompt") != 0,
                 get_option(parser, "system", std::string()));
+        }
+
+        if (parser.option("record-chunks"))
+        {
+            if (!parser.option("teacher") || !parser.option("corpus") || !parser.option("tokenizer"))
+            { cerr << "Error: --record-chunks needs --teacher, --corpus and --tokenizer.\n"; return 1; }
+            return run_record_chunks(parser.option("teacher").argument(),
+                parser.option("corpus").argument(),
+                parser.option("tokenizer").argument(),
+                parser.option("record-chunks").argument(),
+                get_option(parser, "window", 512L),
+                get_option(parser, "teacher-window", 1024L),
+                get_option(parser, "limit", 0L));
+        }
+
+        if (parser.option("train-chunks"))
+        {
+#ifdef WITH_STUDENT_MODEL
+            if (!parser.option("traces") || !parser.option("tokenizer"))
+            { cerr << "Error: --train-chunks needs --traces and --tokenizer.\n"; return 1; }
+            std::vector<std::string> chunk_paths;
+            for (unsigned long i = 0; i < parser.option("traces").count(); ++i)
+                chunk_paths.push_back(parser.option("traces").argument(0, i));
+            return run_train_chunks(chunk_paths,
+                parser.option("tokenizer").argument(),
+                get_option(parser, "out", std::string("student.dat")),
+                get_option(parser, "load", std::string()),
+                get_option(parser, "epochs", 3L),
+                get_option(parser, "batch-size", 4L),
+                get_option(parser, "learning-rate", 3e-4),
+                get_option(parser, "temperature", 100.0),
+                get_option(parser, "alpha", 0.5),
+                get_option(parser, "patience", 2000L),
+                get_option(parser, "valid-windows", 64L),
+                get_option(parser, "sync", std::string()));
+#else
+            cerr << "This build has no student header compiled in.\n"
+                    "Emit one with --emit-student --student-tokenizer, copy slm_student_model.h next\n"
+                    "to the examples, and rebuild this target.\n";
+            return 1;
+#endif
         }
 
         if (parser.option("train"))

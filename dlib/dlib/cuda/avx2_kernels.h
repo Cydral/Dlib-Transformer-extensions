@@ -67,6 +67,45 @@ namespace dlib
                       do: such a row is a row of an attention that every position masks.
             !*/
 
+            float log_sum_exp (const float* s, size_t n);
+            /*!
+                requires
+                    - s points to n > 0 values.
+                ensures
+                    - returns log(sum over i of exp(s[i])), the exponentials taken after the
+                      largest value, eight at a time, and their sum gathered in double precision
+                      every 1024 values, so that a wide row loses no more than a short one.
+                    - returns a value that is not a number when a value of s is not one or when
+                      the largest value is infinite, as cpu::log_softmax_rows() does.
+            !*/
+
+            void add_scaled_exp (float* d, const float* s, size_t n, float shift, float f);
+            /*!
+                requires
+                    - d and s point to n values that do not overlap.
+                ensures
+                    - d[i] += f*exp(s[i] - shift) for every i < n, eight values at a time, a value
+                      of s or a shift that is not a number giving one.
+            !*/
+
+            void set_scaled_exp (float* d, const float* s, size_t n, float shift, float f, float c);
+            /*!
+                requires
+                    - d and s point to n values that do not overlap.
+                ensures
+                    - d[i] = f*exp(s[i] - shift) + c for every i < n, eight values at a time, a
+                      value of s or a shift that is not a number giving one.
+            !*/
+
+            double floored_sum (const float* s, size_t n, float shift, float floor);
+            /*!
+                requires
+                    - s points to n values.
+                ensures
+                    - returns the sum over i of max(s[i] - shift, floor), gathered in double
+                      precision every 1024 values.
+            !*/
+
             void gguf_matvec_rows (
                 float* y,
                 const float* x,
@@ -166,6 +205,73 @@ namespace dlib
                       The sums run eight values of n at a time with fused multiply-adds, in
                       another order than the loop of cpu_dlib.cpp, whose results they follow
                       within the rounding of single precision.
+            !*/
+
+            void delta_rule_token (
+                size_t dk,
+                size_t dv,
+                float* S,
+                const float* k,
+                const float* v,
+                const float* q,
+                float a,
+                float beta,
+                float* u,
+                float* delta,
+                float* o
+            );
+            /*!
+                requires
+                    - S points to dk rows of dv values, the state of a head of a gated delta
+                      network; k points to dk values; v, u and delta point to dv values; o
+                      points to dv values or is null, and q to dk values when o is not null.
+                    - u, delta and o overlap none of the other arrays.
+                ensures
+                    - One token through the state, as the loop of cpu::gated_delta_rule()
+                      computes it:
+                        u = a*trans(S)*k,   delta = beta*(v - u),   S = a*S + k*trans(delta)
+                      and, when o is not null, o = trans(S)*q with the new S.  The sums run
+                      eight values of a row at a time with fused multiply-adds, in another
+                      order than the loop of cpu_dlib.cpp, whose results they follow within
+                      the rounding of single precision.
+            !*/
+
+            void delta_rule_token_gradient (
+                size_t dk,
+                size_t dv,
+                const float* prev,
+                const float* k,
+                const float* v,
+                const float* q,
+                const float* go,
+                float a,
+                float beta,
+                float* dS,
+                float* dq,
+                float* dkey,
+                float* dval,
+                float* dg,
+                float* dbeta,
+                float* work
+            );
+            /*!
+                requires
+                    - prev points to dk rows of dv values, the state before the token, and dS
+                      to dk rows of dv values, the gradient of the state after it; k, q, dq
+                      and dkey point to dk values; v, go and dval to dv values; work to 4*dv
+                      values.
+                    - dS, dq, dkey, dval, work, dg and dbeta overlap none of the other arrays.
+                ensures
+                    - The token of delta_rule_token() backward, as the loop of
+                      cpu::gated_delta_rule_gradient() computes it, go being the gradient of
+                      its output o: dq and dkey receive in addition the gradients of q and k,
+                      dval the gradient of v, *dg the gradient of the logarithm of a, *dbeta
+                      the gradient of beta, and dS becomes the gradient of the state before the
+                      token.  The products run eight values of a row at a time with fused
+                      multiply-adds in single precision, the eight lanes of a sum, its tail and
+                      the sums of *dg over the rows added in double, in another order than the
+                      loop of cpu_dlib.cpp, whose results they follow within the rounding of
+                      single precision.
             !*/
         }
     }

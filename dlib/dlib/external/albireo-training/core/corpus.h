@@ -3,6 +3,7 @@
 #ifndef ALBIREO_TRAINING_CORE_CORPUS_H_
 #define ALBIREO_TRAINING_CORE_CORPUS_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -106,9 +107,50 @@ namespace training
         long long characters = 0;
         size_t secrets = 0;
         std::string writer;         // what pseudonymized the text (the corpus of Pseudalis), "" for none
+        // The MinHash signature of the text the corpus holds (0.15.0), 256 hexadecimal digits, "" for none.
+        std::string signature;
+        // The document of the corpus a document set aside as a "near_duplicate" resembles (0.15.0), and the
+        // fingerprint of the text read of it then, before any pseudonymization: the near duplicate is read again
+        // once that document is read again with another text.
+        std::string original;
+        std::string original_text;
         json to_json() const;
         static document_entry from_json(const json& value);
     };
+
+    /*
+        The seconds the service leaves a file unread after its last change (0.14.0, corpus_builder::set_settle()): a
+        document that a program writes now is read once its writing settled, at an inventory after this delay, set
+        aside meanwhile as "recent", so that no text cut by a writing under way enters a corpus.
+    */
+    const int64_t settle_seconds = 120;
+
+    /*
+        The similarity of a near duplicate in the service (0.15.0, corpus_builder::set_near_duplicates()): a document
+        whose text, as the corpus would hold it, shares this share of its sequences of five words with a document of
+        the corpus (dlib::text_minhash()) stays out of it with the reason "near_duplicate", and is read again once
+        that document left the corpus or was read again with another text.
+    */
+    const double near_duplicate_similarity = 0.8;
+
+    /*
+        The listing of an inventory under way (0.15.0, corpus_builder::update() with a resumable walker): its files are
+        sealed into the journal of the session as its walk gives them, walk_part_files at a time, and the count of the
+        files it decided once a minute at most, so that an inventory stopped (the service stopped, the computer cut
+        off) resumes where it stopped: its walk after the last file it sealed, or its decisions after the last count
+        it wrote. A listing older than walk_resume_seconds, of another scope, or that three resumptions left
+        unfinished is walked anew.
+    */
+    const size_t walk_part_files = 4096;
+    const int64_t walk_resume_seconds = 86400;
+
+    /*!
+        ensures
+            - Returns the digest of what a listing depends on: the roots, the exclusions and the bounds of scope, and
+              policy as its JSON gives it (the families, the bounds, the import folder and its families), so that a
+              listing of another scope or policy is walked anew.
+    !*/
+    std::string walk_digest(const inventory_scope& scope, const effective_policy& policy);
 
     class corpus_builder
     {
@@ -121,9 +163,17 @@ namespace training
                 inventory reads only what changed. The corpus holds at most its share of the
                 workspace, so that the models and the exchanges keep their room: a document beyond
                 it, or beyond the budget of the workspace, is set aside with the reason "budget"
-                and read again at the next inventory, as one set aside while Pseudalis was away.
+                and read again at the next inventory, as one set aside while Pseudalis was away,
+                one changed within settle_seconds ("recent") and one that another program wrote
+                while it was read ("changing", 0.14.0).
                 A document that another writer pseudonymized is read again too: the fictive values
                 of a corpus of Pseudalis made again differ from those of the former one.
+                Once set_near_duplicates() gave a similarity (0.15.0), a document whose text
+                resembles the text of a document of the corpus at that similarity or more stays out
+                of it as a "near_duplicate", read again once that document left or was read again
+                with another text (document_entry::original_text); a document of the corpus without
+                signature (kept from an earlier release) takes it from its sealed text at its next
+                inventory, and leaves the corpus when it resembles another one.
         !*/
     public:
         // Reads the content of an admitted file: the collector in production.
@@ -157,13 +207,38 @@ namespace training
             long long document_bytes = 0;   // those of the documents alone, the stores of the session left out
             // The files of the walk set aside now, by reason, those it left unchanged included (0.11.0).
             std::map<std::string, size_t> aside;
+            // The files of the listing of a stopped inventory that this one took up, and whether its walk had ended
+            // (0.15.0).
+            size_t resumed = 0;
+            bool resumed_walked = false;
+            // Set on the report of a listing taken up whose walk had ended, told before its removals: it says that
+            // the walk ended, and nothing else (0.15.0).
+            bool before_removals = false;
         };
-        // Told the counts of the inventory under way after its walk and after each file it decided (0.11.0).
+        /*
+            Told the counts of the inventory under way after its walk and after each file it decided (0.11.0), and,
+            for a listing taken up whose walk had ended, before its removals (before_removals, 0.15.0).
+        */
         using progress = std::function<void(const counts&)>;
 
         // Visits the files of an inventory: walk_inventory() in process, a collector in production.
         using visitor = std::function<bool(const file_facts&, const std::string& reason)>;
         using walker = std::function<void(const visitor&)>;
+        /*
+            Where a resumable walk starts (0.15.0): after the file path of the root of rank root of its walk walk
+            (file_facts::walk and file_facts::root), listed files listed before it; from the start when path is "".
+        */
+        struct walk_mark
+        {
+            unsigned walk = 0;
+            size_t root = 0;
+            std::string path;
+            size_t listed = 0;
+            // The files of the walk walk listed before the mark, which its bound of files counts (max_files).
+            size_t walk_listed = 0;
+        };
+        // A walk that lists only the files after from, each with the walk and the rank of the root that reached it.
+        using resumable_walker = std::function<void(const walk_mark& from, const visitor& visit)>;
 
         corpus_builder(journal& j, workspace& ws, const std::string& session, const std::string& data_key,
             const std::string& journal_key, const effective_policy& policy);
@@ -197,6 +272,21 @@ namespace training
         counts update(const walker& walk, int64_t now, const reader& read, const pseudonymizer& pseudo,
             const std::string& writer = std::string(), const readiness& ready = readiness(),
             const std::function<bool()>& stopped = std::function<bool()>());
+        /*!
+            ensures
+                - Takes one inventory as update() with a walker does, its listing sealed in the journal as it goes
+                  (walk_part_files): an inventory stopped and taken again within walk_resume_seconds under the same
+                  digest (walk_digest()) asks walk only for the files after the last one it sealed, or decides
+                  from the last count of files decided, its walk done. The documents its listing no longer names
+                  leave the corpus once the whole listing is in hand, as for update() with a walker.
+                - The facts of the files sealed before a stop are those of their walk: a document changed between
+                  the stop and the resumption is read again at the next inventory that walks it.
+                - An inventory that ends removes its listing; update() with a walker or a scope removes any listing
+                  it finds and seals none.
+        !*/
+        counts update(const resumable_walker& walk, const std::string& digest, int64_t now, const reader& read,
+            const pseudonymizer& pseudo, const std::string& writer = std::string(),
+            const readiness& ready = readiness(), const std::function<bool()>& stopped = std::function<bool()>());
         counts update(const inventory_scope& scope, int64_t now, const reader& read, const pseudonymizer& pseudo,
             const std::string& writer = std::string(), const readiness& ready = readiness(),
             const std::function<bool()>& stopped = std::function<bool()>());
@@ -220,6 +310,17 @@ namespace training
         // The lock of the changes of the documents, none by default, and the progress of an update (0.11.0); set before
         // any update().
         void set_commit_lock(std::mutex* m) { commit_ = m; }
+        // The seconds a document stays unread after its last change, set aside as "recent" meanwhile (0.14.0); 0 by
+        // default, settle_seconds in the service. A date more than that many seconds ahead of now never counts.
+        void set_settle(int64_t seconds) { settle_ = seconds > 0 ? seconds : 0; }
+        /*
+            The similarity from which a document read is a near duplicate of a document of the corpus (0.15.0); 0 by
+            default, which sets no document aside for it and reads again those an earlier inventory set aside so;
+            near_duplicate_similarity in the service.
+        */
+        void set_near_duplicates(double similarity) { near_ = similarity > 0 ? std::min(similarity, 1.0) : 0; }
+        // The files of a part of the listing of a resumable update() (0.15.0), walk_part_files by default.
+        void set_walk_part(size_t files) { part_files_ = files > 0 ? files : 1; }
         void set_progress(progress p) { progress_ = std::move(p); }
 
         // The entries of the documents the session considered, unsealed.
@@ -234,6 +335,13 @@ namespace training
         std::string corpus_path(const std::string& id) const;
 
     private:
+        counts run(const resumable_walker& walk, const std::string& digest, int64_t now, const reader& read,
+            const pseudonymizer& pseudo, const std::string& writer, const readiness& ready,
+            const std::function<bool()>& stopped);
+        // The parts of a listing, sealed with the session, the number of the part and the random name of the listing
+        // (none for its state, part 0) as associated data, so that no part of another listing opens in its place.
+        std::string seal_walk(long long part, const std::string& listing, const std::string& text) const;
+        bool open_walk(long long part, const std::string& listing, const std::string& sealed, std::string& text) const;
         std::string seal_entry(const std::string& id, const document_entry& e) const;
         bool open_entry(const std::string& id, const std::string& sealed, document_entry& e) const;
         void record(const std::string& id, const document_entry& e, int64_t now);
@@ -245,6 +353,7 @@ namespace training
         std::string data_key_;
         std::string entry_key_;
         std::string id_key_;
+        std::string walk_key_;
         // The policy that update() follows: the one of the construction with the folders of the account, once set.
         effective_policy walked_policy() const { return folders_set_ ? with_folders(policy_, folders_) : policy_; }
 
@@ -254,6 +363,9 @@ namespace training
         std::atomic<long long> share_{0};
         std::mutex* commit_ = nullptr;
         progress progress_;
+        int64_t settle_ = 0;
+        double near_ = 0;
+        size_t part_files_ = walk_part_files;
     };
 
     // The documents of a sealed corpus file, as read_document_corpus() gives them.

@@ -26,7 +26,19 @@
 #if defined(DLIB_USE_CUDA)
 #include <cmath>
 #include <cuda_runtime.h>
+#include <dlib/cuda/extended_memory.h>
 #include <dlib/cuda/tensor_tools.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #if !defined(ALBIREO_TRAINING_CUDA_MIN_CC)
 #error "the engine cuda is built with ALBIREO_TRAINING_CUDA_MIN_CC, the oldest compute capability of its kernels"
 #endif
@@ -77,6 +89,20 @@ namespace
     void use_device()
     {
         cudaSetDevice(cuda_device);
+    }
+
+    // The memory of the computer, 0 when the system does not tell it.
+    unsigned long long physical_memory()
+    {
+#if defined(_WIN32)
+        MEMORYSTATUSEX m = {};
+        m.dwLength = sizeof(m);
+        return GlobalMemoryStatusEx(&m) ? m.ullTotalPhys : 0;
+#else
+        const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
+        return pages > 0 && size > 0 ? static_cast<unsigned long long>(pages) * static_cast<unsigned long long>(size) :
+            0;
+#endif
     }
 
     /*
@@ -133,6 +159,26 @@ namespace
             return ALBIREO_TRAINING_ENGINE_DEVICE_RUNTIME;
         // A thread that waits for the card sleeps instead of spinning on a core, which the cap of the job counts.
         cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+        /*
+            The extended memory of the card (V2RAM, 0.15.0), started before the first block of the card, which it
+            refuses after: the tensors of a session take the card up to 85 % of its free memory, the others waiting
+            in pinned memory of the computer, an eighth of the memory of the computer at most, so that a model
+            larger than the card trains on it and the job of the worker, half the memory of the computer, keeps room
+            for its corpus, a sixteenth at most, and for the rest. No store on disk, the worker writing no file. The
+            window of pointers held live covers the threads of the worker that compute on the card. A subsystem that
+            does not start leaves the card as dlib uses it.
+        */
+        try
+        {
+            dlib::extended_memory_options x;
+            x.vram_budget_fraction = 0.85;
+            x.hot_window = 128;
+            x.max_pinned_bytes = static_cast<std::size_t>(physical_memory() / 8);
+            dlib::enable_extended_memory(x);
+        }
+        catch (...)
+        {
+        }
         /*
             A softmax of cuDNN, a transform of dlib and a product of cuBLAS on the card: its compute capability may
             pass the oldest architecture of the build without any of its kernels covering it (6.0, 8.0 or 9.0), and a
@@ -218,6 +264,25 @@ extern "C"
     ALBIREO_TRAINING_ENGINE_API const char* ALBIREO_TRAINING_ENGINE_CALL albireo_training_engine_variant(void)
     {
         return ALBIREO_TRAINING_ENGINE_VARIANT;
+    }
+
+    ALBIREO_TRAINING_ENGINE_API long long ALBIREO_TRAINING_ENGINE_CALL albireo_training_engine_device_memory(void)
+    {
+#if defined(DLIB_USE_CUDA)
+        try
+        {
+            // The card the engine chose, whatever thread asks.
+            use_device();
+            const dlib::extended_memory_stats st = dlib::get_extended_memory_stats();
+            return st.enabled ? static_cast<long long>(st.vram_budget) : 0;
+        }
+        catch (...)
+        {
+            return 0;
+        }
+#else
+        return 0;
+#endif
     }
 
     ALBIREO_TRAINING_ENGINE_API const char* ALBIREO_TRAINING_ENGINE_CALL albireo_training_engine_build(void)

@@ -14,6 +14,16 @@ namespace pseudalis
 
     enum class log_level { debug = 0, info = 1, warning = 2, error = 3 };
 
+    /*!
+        ensures
+            - Returns message as one line of text, whatever bytes it carries: the line ends
+              written \n and \r, the other control characters and the bytes outside UTF-8
+              written \xHH, and the C1 controls, the separators of lines and of paragraphs and
+              the marks that turn the direction of a text written \uHHHH. The tab stays.
+              log_file writes each message so.
+    !*/
+    std::string log_text(const std::string& message);
+
     class log_file
     {
         /*!

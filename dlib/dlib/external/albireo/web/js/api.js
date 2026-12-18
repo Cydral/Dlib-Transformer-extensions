@@ -67,10 +67,28 @@ export function limitedSignal(signal, ms) {
   };
 }
 
+/*
+    The JSON of a body for the service, each NUL character of its strings and of the names of its members written as
+    U+FFFD: the service refuses a body that holds one (binary_content), which a document, the result of a tool or an
+    answer can bring.
+*/
+export function serviceBody(body) {
+  const clean = (s) => (s.indexOf('\u0000') >= 0 ? s.replace(/\u0000/g, '\ufffd') : s);
+  return JSON.stringify(body, (key, value) => {
+    if (typeof value === 'string') return clean(value);
+    if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).some((k) => k !== clean(k))) {
+      const named = {};
+      for (const k of Object.keys(value)) named[clean(k)] = value[k];
+      return named;
+    }
+    return value;
+  });
+}
+
 // A sound of the service (the speech synthesis), as a Blob.
 export async function postAudio(url, body, signal) {
   const r = await fetch(url, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: serviceBody(body), signal
   });
   if (!r.ok) throw await errorOf(r);
   return r.blob();
@@ -78,7 +96,7 @@ export async function postAudio(url, body, signal) {
 
 export async function postJSON(url, body, signal) {
   const r = await fetch(url, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: serviceBody(body), signal
   });
   if (!r.ok) throw await errorOf(r);
   return r.json();
@@ -93,7 +111,7 @@ export async function* streamChat(body, signal) {
   const r = await fetch('/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify(Object.assign({}, body, { stream: true, stream_options: { include_usage: true } })),
+    body: serviceBody(Object.assign({}, body, { stream: true, stream_options: { include_usage: true } })),
     signal
   });
   if (!r.ok) throw await errorOf(r);

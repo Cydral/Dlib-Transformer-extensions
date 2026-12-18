@@ -11,6 +11,7 @@
 
 #include "tensor.h"
 #include "operation_mode.h"
+#include <vector>
 
 namespace dlib
 {
@@ -96,6 +97,60 @@ namespace dlib
                   CHANNEL_WISE over tensors with several rows or columns.
                 - Otherwise computes what the function of the same name of cpu_dlib.h
                   computes and returns true.
+        !*/
+
+    // -----------------------------------------------------------------------------------
+
+        bool cross_entropy_rows (
+            const tensor& logits,
+            tensor& grad,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            double label_smoothing,
+            double z_loss_weight,
+            double& loss
+        );
+        /*!
+            requires
+                - The requirements of npu::cross_entropy_rows(): logits.k() == 1, logits holds
+                  num_samples()*nr() rows of nc() logits, rows.size() == targets.size(), every
+                  row < num_samples()*nr() and listed once, every target < nc(), and grad has
+                  the dimensions of logits and holds zeros at the rows not listed.
+            ensures
+                - returns false and leaves the outputs alone when is_available() is false.
+                - Otherwise computes what compute_loss_cross_entropy_per_token of cpu_dlib.h
+                  computes for the positions listed, the mean over them of the cross entropy
+                  with label smoothing and z-loss into loss and its gradient into grad, and
+                  returns true. The kernels read each row three times (its largest value, the
+                  sum of its exponentials, then its gradient), four with label smoothing, and
+                  one thread writes it.
+        !*/
+
+        bool log_softmax_rows (
+            std::vector<float>& lse,
+            std::vector<float>& target_log_probs,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets
+        );
+
+        bool add_softmax_rows_gradient (
+            tensor& grad,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            const std::vector<float>& lse,
+            const std::vector<float>& coefficients
+        );
+        /*!
+            requires
+                - The requirements of the functions of the same names of tensor_tools.h.
+            ensures
+                - returns false and leaves the outputs alone when is_available() is false.
+                - Otherwise computes what the function of the same name of cpu_dlib.h
+                  computes, the rows in parallel and eight values of a row at a time, and
+                  returns true.  The results differ from those of cpu_dlib.h by the rounding
+                  of the exponentials and of the sums, gathered in double precision.
         !*/
 
     // -----------------------------------------------------------------------------------

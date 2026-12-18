@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Cydral Technology (contact@cydral-technology.eu)
 // License: Boost Software License   See LICENSE.txt for the full license.
 #include "training_host.h"
+#include "grant.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +14,8 @@
 #include <dlib/serialize.h>
 #include <dlib/tokenizer/bpe_tokenizer.h>
 
+#include "../common/version.h"
+#include "../../albireo/common/log.h"
 #include "../../albireo/common/platform.h"
 #include "../../albireo/host/certificates.h"
 #include "../../albireo/host/crypto.h"
@@ -109,6 +112,8 @@ namespace training
             */
             g.samples = d["samples"].as_int(1);
             g.preferences = d["preferences"].as_bool(false);
+            // The probabilities the teachers give their answers (0.17.0).
+            g.probabilities = d["probabilities"].as_bool(false);
             g.texts = d["texts"].as_bool(false);
             if (g.texts)
             {
@@ -151,6 +156,8 @@ namespace training
                 o["samples"] = g.samples;
             if (g.preferences)
                 o["preferences"] = true;
+            if (g.probabilities)
+                o["probabilities"] = true;
             if (g.texts)
             {
                 o["texts"] = true;
@@ -575,7 +582,7 @@ namespace training
     master_request master_request::from_json(const json& value)
     {
         master_request r;
-        strict_object o(value, "master", 26);
+        strict_object o(value, "master", 28);
         r.title = o.text("title", 200, r.title);
         if (o.has("architecture"))
             r.architecture = o.token("architecture", 32, "-");
@@ -623,6 +630,8 @@ namespace training
         r.adaptive_clipping = o.boolean("adaptive_clipping", r.adaptive_clipping);
         r.secure_aggregation = o.boolean("secure_aggregation", r.secure_aggregation);
         r.secure_noise_limit = o.number("secure_noise_limit", 0, 100, r.secure_noise_limit);
+        r.fragments = o.integer("fragments", 1, 64, r.fragments);
+        r.fragment_mixing = o.number("fragment_mixing", 0, 1, r.fragment_mixing);
         r.min_contribution = o.number("min_contribution", 0, 0.9, r.min_contribution);
         r.schema = o.text("schema", 120, r.schema);
         // The teachers of a distillation whose students write their dialogues (D25), their rule and what each
@@ -666,6 +675,13 @@ namespace training
                 "a foundation whose students write texts on their documents");
         if (r.generation.texts && r.objective != "foundation")
             throw schema_error("master.generation.texts: the texts of the students serve a foundation");
+        /*
+            The adapters of a model of Albireo learn on its own tokenizer, out of the chunks the probabilities of the
+            teachers give (0.17.0): their students would ask for them in vain.
+        */
+        if (!r.base_model.empty() && r.generation.probabilities)
+            throw schema_error("master.generation.probabilities: the adapters of a model of Albireo learn without the "
+                "probabilities of the teachers");
         // An example of a session of adapters takes 1024 tokens at most (D30): a passage, its task and its answer
         // within these bounds fit in it.
         if (!r.base_model.empty() && !r.teachers.empty() &&
@@ -713,8 +729,9 @@ namespace training
         try
         {
             const std::vector<journal_event> last = services_.j->events(0, 50, std::string(), std::string());
+            // An event written before 0.19.0 gets its escapes here; log_text() leaves the others as they are.
             for (auto it = last.rbegin(); it != last.rend(); ++it)
-                events_.push_back(iso_time(it->at) + " " + it->text);
+                events_.push_back(iso_time(it->at) + " " + log_text(it->text));
         }
         catch (const std::exception&)
         {
@@ -726,8 +743,23 @@ namespace training
         stop();
     }
 
-    void training_host::event(const std::string& what)
+    void training_host::event(const std::string& told)
     {
+        /*
+            An event names what came from elsewhere at times (the answer of a relay, the name of a session): it is kept
+            as one line of text, its control characters, its bytes outside UTF-8 and its marks of direction written as
+            escapes, as the log writes them (0.19.0).
+        */
+        std::string what = log_text(told);
+        // 2 KiB at most, cut where a character starts, so that the events stay bounded in bytes as in number.
+        if (what.size() > 2048)
+        {
+            size_t cut = 2045;
+            while (cut > 0 && (static_cast<unsigned char>(what[cut]) & 0xC0) == 0x80)
+                --cut;
+            what.resize(cut);
+            what += "...";
+        }
         // The same event in a row of this host is told once: a relay that keeps failing does not fill the list. The
         // events of a former run, which the list shows again, are no event of this one (0.10.0).
         if (what == last_told_)
@@ -973,6 +1005,9 @@ namespace training
         for (const std::string& a : keep)
             list.push_back(a);
         held["acts"] = list;
+        // What this computer told of the configuration of its master belongs to that master (0.14.0).
+        if (record_["identity"]["fingerprint"].as_string() != fingerprint)
+            record_.erase("managed_state");
         record_["identity"] = held;
         save_record();
         ensure_computer();
@@ -1055,6 +1090,15 @@ namespace training
         event(std::string("this computer is named \"") + label + "\" and " +
             (available ? "takes part on its own in the sessions of its master" : "waits to be asked to join"));
         return true;
+    }
+
+    bool training_host::set_available(bool available, bool may_widen)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        ensure_computer();
+        const json& kept = record_;
+        return set_computer(kept["computer"]["name"].as_string(), available, may_widen);
     }
 
     void training_host::note_end(const std::string& session, const std::string& reason, bool left)
@@ -1376,6 +1420,18 @@ namespace training
                     busy = busy || entry.second->publishing || entry.second->closing;
                 if (!busy)
                 {
+                    // The last update the runner sealed before it stopped reaches the journal with the events of
+                    // the stop (0.12.0).
+                    if (student)
+                    {
+                        try
+                        {
+                            tell_upload(*student);
+                        }
+                        catch (const std::exception&)
+                        {
+                        }
+                    }
                     // The count of the day of the student, its runner stopped, reaches the record whole at the
                     // first stop, an uninstallation removing the record after it; a record that cannot be written
                     // keeps the count of its last writing, and the stop goes on.
@@ -1493,6 +1549,41 @@ namespace training
             engine.swap(s.pending);
         else
             engine = master_engine::restore(*r.relay, *s.store);
+        /*
+            A session of a form of its architecture that this release builds otherwise (a master of an earlier
+            release, 0.13.0): the shapes of the parameters of its checkpoint, or the fingerprint its record kept,
+            differ from those of this release. Its state fits no network of this program, nor of a student of this
+            release: the session is dissolved, its students told, and its administrator opens a new one.
+        */
+        const std::string architecture = m["architecture"].as_string();
+        bool other_form = false;
+        if (architecture != "adapters" && find_architecture(architecture) && !engine->finished() &&
+                m["release"].as_string() != ALBIREO_TRAINING_VERSION)
+        {
+            /*
+                Once per release: a session the record marks checked under this release builds no network for it.
+                A check that fails, its network not built for lack of memory for instance, leaves the session as it
+                is and comes back at the next start.
+            */
+            try
+            {
+                // A record without a fingerprint published a description that no student of this release takes.
+                const dlib::parameter_layout current = layout_of(architecture);
+                other_form = !(engine->layout() == current) || !m.contains("fingerprint") ||
+                    m["fingerprint"].as_string() != local_architecture_fingerprint(architecture);
+                if (!other_form)
+                {
+                    masters()[session]["release"] = std::string(ALBIREO_TRAINING_VERSION);
+                    try { save_record(); }
+                    catch (const std::exception&) {}
+                }
+            }
+            catch (const std::exception& e)
+            {
+                event("master: the form of session " + session + " cannot be checked now (" + e.what() +
+                    "); it is checked again at the next start");
+            }
+        }
         // The computers its administrator turned away, as the record of this master holds them, with those the
         // engine turned away for harmful updates (D31) before a stop kept them from the record.
         if (keep_contribution_bars(session, engine->contribution_bars()))
@@ -1519,15 +1610,49 @@ namespace training
         ms.poll_seconds = services_.master_poll_seconds;
         ms.retry_seconds = services_.retry_seconds;
         ms.orders_path = join_path(folder_, m["orders"].str("master-" + session + ".orders"));
+        // The configuration of the students the engine holds, below the one of the record when a change reached
+        // the record and not this session (0.14.0).
+        const long long managed_held = engine->managed()["revision"].as_int(0);
         s.runner.reset(new master_runner(std::move(engine), *s.store, ms, services_.clock));
+        {
+            const json& kept = record_;
+            if (!other_form && kept["managed"].is_object() && kept["managed"]["revision"].as_int() > managed_held)
+            {
+                try
+                {
+                    s.runner->set_managed(kept["managed"]);
+                }
+                catch (const std::exception& e)
+                {
+                    event("master: session " + session + " does not take the configuration of the students now (" +
+                        e.what() + "); it receives it at its next start");
+                }
+            }
+        }
+        if (other_form)
+        {
+            // An order the disk does not take leaves no runner, so that the restore is taken again later.
+            try
+            {
+                s.runner->dissolve("master_stopped");
+            }
+            catch (const std::exception&)
+            {
+                s.runner.reset();
+                throw;
+            }
+            s.dissolving = true;
+            event("master: session " + session + " trains a form of " + architecture + " that this release builds "
+                "otherwise; it is dissolved, its students told, and its administrator opens a new session");
+        }
         s.runner->start();
-        if (resume)
+        if (resume && !other_form)
             event("master: session " + session + " resumed from its checkpoint");
     }
 
     void training_host::publish_master(const std::string& session)
     {
-        std::string lookup, description, join_key, grant;
+        std::string lookup, description, join_key, grant, published_fingerprint;
         bool sent_before = false;
         installation* r = nullptr;
         {
@@ -1618,6 +1743,15 @@ namespace training
                 d.base_model = m["base_model"];
                 d.adapters = m["adapters"];
             }
+            else if (find_architecture(d.architecture))
+            {
+                // The fingerprint of the architecture on the layout of the engine, which a student compares with
+                // its own before it subscribes, and the record keeps for the restores of the session (0.13.0). An
+                // architecture this build lacks keeps the fingerprint of the layout alone, which no student of
+                // this release takes.
+                d.fingerprint = architecture_fingerprint(d.architecture, s.pending->layout());
+            }
+            published_fingerprint = d.fingerprint;
             json schema = json::object();
             schema["name"] = m["schema"].str(m["title"].as_string());
             schema["default"] = m["default"].as_bool(false);
@@ -1644,6 +1778,11 @@ namespace training
                 // The mark is held only once on the disk: a record that cannot be written sends nothing, and the
                 // creation waits a minute, told once a try.
                 masters()[session]["create_sent"] = true;
+                if (!d.fingerprint.empty())
+                {
+                    masters()[session]["fingerprint"] = d.fingerprint;
+                    masters()[session]["release"] = std::string(ALBIREO_TRAINING_VERSION);
+                }
                 try
                 {
                     save_record();
@@ -1651,6 +1790,8 @@ namespace training
                 catch (const std::exception& e)
                 {
                     masters()[session].erase("create_sent");
+                    masters()[session].erase("fingerprint");
+                    masters()[session].erase("release");
                     s.publish_retry_at = services_.clock() + 60;
                     event("master: session " + session + " waits for its record (" + e.what() + ")");
                     throw;
@@ -1658,6 +1799,8 @@ namespace training
             }
             s.publishing = true;
         }
+        // Whether the relay holds the session from an earlier request already, whose description it keeps.
+        bool held_already = false;
         try
         {
             r->relay->with_registration([&] {
@@ -1666,7 +1809,8 @@ namespace training
         }
         catch (const relay_failure& f)
         {
-            if (!(f.status() == 409 && f.code() == "id"))
+            held_already = f.status() == 409 && f.code() == "id";
+            if (!held_already)
             {
                 {
                     std::lock_guard<std::recursive_mutex> lock(m_);
@@ -1726,6 +1870,14 @@ namespace training
         masters()[session]["created"] = true;
         masters()[session].erase("grant");
         masters()[session].erase("create_sent");
+        /*
+            The description the relay took now, which a release changed since an earlier request may have changed:
+            the record keeps its fingerprint, a session the relay held already keeping the one of its first request.
+            The release of the record stays the one of that first request, so that a checkpoint written under an
+            earlier release is checked once by start_master_runner().
+        */
+        if (!held_already && !published_fingerprint.empty())
+            masters()[session]["fingerprint"] = published_fingerprint;
         // The version runs: the former one it paused stays paused, its members moving to the version.
         for (auto& entry : masters().items())
         {
@@ -1735,7 +1887,18 @@ namespace training
         }
         save_record();
         event("master: session " + session + " created on the relay");
-        start_master_runner(session, false);
+        try
+        {
+            start_master_runner(session, false);
+        }
+        catch (const std::exception& e)
+        {
+            // Taken again by tick_master() a while later, as a restore that failed at the start of the roles.
+            if (!slot(session).runner)
+                slot(session).restore_retry_at = services_.clock() + std::max<long long>(1, services_.restart_seconds);
+            event(std::string("master: ") + e.what());
+            return;
+        }
         // A schema destroyed while its session was being created ends at once.
         const json& record = record_;
         if (record["masters"][session]["destroyed"].as_bool(false) && slot(session).runner)
@@ -2645,6 +2808,8 @@ namespace training
                 if (!services_.initial_model)
                     throw std::runtime_error("the models of the masters are not available here");
                 services_.initial_model(req.architecture, req.seed, layout, initial);
+                // Kept for the publication of the session and its checks, which need no second model.
+                layouts_.emplace(req.architecture, layout);
             }
             // The parameters of the export read above, of this architecture and of this many values.
             if (!taken.empty())
@@ -2710,7 +2875,13 @@ namespace training
                 json groups_of = adapters_json(req.adapters);
                 groups_of["blocks"] = blocks_json(layout);
                 settings.block_groups = alternating_groups(groups_of);
+                if (req.fragments > 1)
+                    throw std::runtime_error("the exact aggregation of adapters trains its factors in turn, which "
+                        "the synchronization by fragments would cross: one fragment is expected");
             }
+            // Each round synchronizes one fragment of the parameters, the next round the next one (0.16.0).
+            settings.fragments = req.fragments;
+            settings.fragment_mixing = req.fragment_mixing;
             settings.check();
 
             session = new_identifier();
@@ -2793,6 +2964,8 @@ namespace training
             // Whether its rounds aggregate securely, and the contribution under which a student is excluded (D31).
             m["secure_aggregation"] = req.secure_aggregation;
             m["min_contribution"] = req.min_contribution;
+            // The fragments its rounds synchronize in turn (0.16.0), those the layout holds at most.
+            m["fragments"] = static_cast<long long>(std::max<size_t>(1, settings.fragments_of(layout).count()));
             m["created"] = false;
             m["grant"] = req.grant;
             m["rounds"] = req.rounds;
@@ -2996,6 +3169,227 @@ namespace training
         runner.assign_teacher(key_id, rank);
         event("master: the member " + key_id.substr(0, 8) + " receives " + (rank < 0 ? std::string("the draw of its "
             "teachers") : "the teacher " + std::to_string(rank + 1) + " of its session"));
+    }
+
+    long long training_host::set_managed(const managed_configuration& c)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!is_master())
+            throw std::runtime_error("this computer leads no infrastructure: it gives no configuration to students");
+        const json& kept = record_;
+        const long long revision = std::max(kept["managed"]["revision"].as_int(0) + 1, services_.clock());
+        // Each revision is the configuration whole, as the parts given now make it: a part left out is given no more.
+        json held = json::object();
+        held["revision"] = revision;
+        held["configuration"] = managed_configuration::from_json(c.to_json()).to_json();
+        const json before = record_;
+        record_["managed"] = held;
+        try
+        {
+            save_record();
+        }
+        catch (...)
+        {
+            record_ = before;
+            throw;
+        }
+        // Each session of the pool gives it to its members; one that cannot write the order now receives it at its
+        // next start, the record holding it.
+        for (auto& entry : slots_)
+        {
+            if (!entry.second->runner)
+                continue;
+            try
+            {
+                entry.second->runner->set_managed(held);
+            }
+            catch (const std::exception& e)
+            {
+                event("master: session " + entry.first + " does not take the configuration of the students now (" +
+                    e.what() + "); it receives it at its next start");
+            }
+        }
+        event("master: the configuration of the students takes revision " + std::to_string(revision));
+        return revision;
+    }
+
+    json training_host::managed()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const json& kept = record_;
+        return kept["managed"];
+    }
+
+    void training_host::follow_managed()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        if (stopped_ || !student_runner_)
+            return;
+        // A computer that leads its infrastructure, a student of its own session, follows no configuration.
+        if (is_master())
+            return;
+        const json body = student_runner_->snapshot().managed;
+        if (!body.is_object())
+            return;
+        const std::string identity = master_fingerprint();
+        const json& kept = record_;
+        /*
+            The configuration of the master the subscription joined under (its "pinned"): once the computer pinned
+            another master, what the session under way still sends is that other master's no more.
+        */
+        if (kept["student"]["pinned"].str(identity) != identity)
+            return;
+        const json& in = kept["managed_in"];
+        if (in.is_object() && in["identity"].as_string() == identity &&
+                body["revision"].as_int() <= in["revision"].as_int())
+            return;
+        json taken = json::object();
+        taken["identity"] = identity;
+        taken["revision"] = body["revision"];
+        taken["configuration"] = body["configuration"];
+        taken["received_at"] = services_.clock();
+        const json before = record_;
+        record_["managed_in"] = taken;
+        try
+        {
+            save_record();
+        }
+        catch (const std::exception& e)
+        {
+            // The next tick takes it again from the runner, which keeps it.
+            record_ = before;
+            event(std::string("student: the configuration of the students cannot be kept now (") + e.what() + ")");
+            return;
+        }
+        event("student: the master gives revision " + std::to_string(body["revision"].as_int()) + " of the "
+            "configuration of its students");
+    }
+
+    json training_host::managed_received()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const json& kept = record_;
+        const json& in = kept["managed_in"];
+        // A computer that leads its infrastructure gives the configuration and follows none, its own included.
+        if (is_master() || !in.is_object() || in["identity"].as_string() != master_fingerprint())
+            return json();
+        return in;
+    }
+
+    void training_host::set_managed_state(const json& state)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const json& kept = record_;
+        if (kept["managed_state"] == state)
+            return;
+        if (student_runner_)
+            student_runner_->set_managed_state(state);
+        else if (!managed_report_form(state))
+            throw schema_error("a state of the configuration of the students out of the schema of a report");
+        const json before = record_;
+        record_["managed_state"] = state;
+        try
+        {
+            save_record();
+        }
+        catch (...)
+        {
+            record_ = before;
+            throw;
+        }
+    }
+
+    std::string training_host::followed_master()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const json& kept = record_;
+        return is_master() ? std::string() : kept["identity"]["fingerprint"].as_string();
+    }
+
+    bool training_host::computer_available()
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        const json& kept = record_;
+        return kept["computer"]["available"].as_bool(true);
+    }
+
+    std::string training_host::student_setup_file(const std::string& relay)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        if (!is_master())
+            throw std::runtime_error("this computer leads no infrastructure: it prepares no installation of students");
+        const json& kept = record_;
+        student_setup s;
+        s.fingerprint = master_fingerprint();
+        s.relay = relay == relay_settings().url ? std::string() : relay;
+        s.managed = kept["managed"];
+        s.created = services_.clock();
+        const std::string text = write_student_setup(s, kept["identity"]["private"].as_string());
+        event("master: the installation of the students is prepared" + std::string(s.managed.is_object() ?
+            " with revision " + std::to_string(s.managed["revision"].as_int()) + " of their configuration" : ""));
+        return text;
+    }
+
+    void training_host::take_student_setup(const student_setup& setup)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        check_running();
+        // A refusal that no later start changes is an invalid_argument; a record not written, a runtime_error.
+        if (is_master())
+            throw std::invalid_argument("this computer leads an infrastructure: it follows no master");
+        const json& kept = record_;
+        const std::string pinned = kept["identity"]["fingerprint"].as_string();
+        // The master pinned, or its successor (D19), is the master of the file: nothing to pin again.
+        bool same = pinned == setup.fingerprint;
+        if (!same && !pinned.empty())
+        {
+            try
+            {
+                same = identity_in_force().fingerprint == setup.fingerprint;
+            }
+            catch (const std::exception&)
+            {
+                same = false;
+            }
+        }
+        if (!same)
+        {
+            if (kept.contains("student") && !kept["student"].contains("ended"))
+                throw std::invalid_argument("this computer holds a subscription of another master: it leaves it "
+                    "first");
+            pin_master(setup.fingerprint, std::vector<std::string>());
+        }
+        if (setup.managed.is_object())
+        {
+            const json& in = kept["managed_in"];
+            const bool newer = !in.is_object() || in["identity"].as_string() != master_fingerprint() ||
+                setup.managed["revision"].as_int() > in["revision"].as_int();
+            if (newer)
+            {
+                json taken = json::object();
+                taken["identity"] = master_fingerprint();
+                taken["revision"] = setup.managed["revision"];
+                taken["configuration"] = setup.managed["configuration"];
+                taken["received_at"] = services_.clock();
+                const json before = record_;
+                record_["managed_in"] = taken;
+                try
+                {
+                    save_record();
+                }
+                catch (...)
+                {
+                    record_ = before;
+                    throw;
+                }
+            }
+        }
+        set_available(true, true);
+        event("student: this computer takes the installation its master prepared" + std::string(
+            setup.managed.is_object() ? ", with revision " + std::to_string(setup.managed["revision"].as_int()) +
+            " of the configuration of the students" : ""));
     }
 
     void training_host::readmit(const std::string& identity)
@@ -3555,18 +3949,39 @@ namespace training
 
     dlib::parameter_layout training_host::layout_of(const std::string& architecture)
     {
-        // The layout of an architecture, built once by the model of a master: a student on the data of its master
-        // subscribes before any corpus feeds the worker.
+        // The layout of an architecture, from its network after a pass on a few tokens, kept for the life of the
+        // host: a student on the data of its master subscribes before any corpus feeds the worker.
         const auto known = layouts_.find(architecture);
         if (known != layouts_.end())
             return known->second;
-        if (!services_.initial_model)
-            throw std::runtime_error("the models of the architectures are not available here");
-        dlib::parameter_layout layout;
-        std::vector<float> unused;
-        services_.initial_model(architecture, 1, layout, unused);
+        const dlib::parameter_layout layout = architecture_layout(architecture);
         layouts_[architecture] = layout;
         return layout;
+    }
+
+    dlib::parameter_layout training_host::local_layout(const std::string& architecture)
+    {
+        {
+            std::lock_guard<std::recursive_mutex> lock(m_);
+            const auto known = layouts_.find(architecture);
+            if (known != layouts_.end())
+                return known->second;
+        }
+        const dlib::parameter_layout layout = architecture_layout(architecture);
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        layouts_.emplace(architecture, layout);
+        return layout;
+    }
+
+    std::string training_host::local_architecture_fingerprint(const std::string& architecture)
+    {
+        if (services_.architecture_fingerprint)
+        {
+            const std::string given = services_.architecture_fingerprint(architecture);
+            if (!given.empty())
+                return given;
+        }
+        return architecture_fingerprint(architecture, local_layout(architecture));
     }
 
     void training_host::start_student(bool resume)
@@ -3588,6 +4003,10 @@ namespace training
             wipe_secret(key);
             if (s["taken_back"].as_bool(false))
                 corpus->taken_back();
+            // A document a program writes now waits until its writing settled (0.14.0).
+            corpus->set_settle(services_.settle_seconds);
+            // Its near duplicates stay out of it (0.15.0).
+            corpus->set_near_duplicates(services_.near_duplicates);
         }
         installation& r = role("student");
         const infrastructure_keys keys =
@@ -3604,6 +4023,12 @@ namespace training
         const bool low_rank = ss.architecture == "adapters";
         if (low_rank)
             ss.adapters = std::make_shared<adapter_settings>(adapters_of(s["description"]["adapters"]));
+        /*
+            The worker holds the tokens the memory of the computer allows (0.15.0); the adapters of a container copy
+            their corpus into windows of about 32 bytes a token, which an eighth of that bound keeps within the job of
+            the worker.
+        */
+        corpus->set_token_budget(low_rank ? services_.worker_tokens / 8 : services_.worker_tokens);
         ss.training = training_options();
         ss.training.batch = static_cast<long>(s["batch"].as_int(ss.training.batch));
         ss.training.learning_rate = s["learning_rate"].as_double(ss.training.learning_rate);
@@ -3684,7 +4109,7 @@ namespace training
             size_t parameters = ss.layout.size();
             try
             {
-                parameters = low_rank ? adapter_layout_of(s).size() : parameter_count(ss.architecture);
+                parameters = low_rank ? adapter_layout_of(s).size() : layout_of(ss.architecture).size();
             }
             catch (const std::exception&)
             {
@@ -3716,10 +4141,27 @@ namespace training
         */
         const bool examples = effective.generated && !corpus->mixes() &&
             (s["description"]["objective"].as_string() == "fine_tuning" || effective.generated_documents);
-        if (feed && !effective.master_data && !effective.generated)
+        const bool hooked = feed && !effective.master_data && !effective.generated;
+        if (hooked)
             give = [feed, session](worker_client& client) { feed(client, session); };
         else
-            give = [corpus, architecture, container, named, checked, examples](worker_client& client) {
+        {
+            /*
+                The documents an inventory adds reach a model of the component without building it anew, and a
+                corpus beyond the bound of the worker a slice at a time (0.15.0); the adapters of a container copy
+                their windows and are built anew.
+            */
+            if (!low_rank)
+                ss.corpus_append = [corpus](worker_client& client) { return corpus->append(client); };
+            ss.corpus_trained = [corpus](double tokens) { corpus->count_trained(tokens); };
+            ss.corpus_slice_done = [corpus] { return corpus->slice_done(); };
+            ss.corpus_next_slice = [corpus] { corpus->next_slice(); };
+        }
+        // The chunks of the last feed the events told, so that each count is told once.
+        const std::shared_ptr<std::atomic<long long>> chunks_told = std::make_shared<std::atomic<long long>>(0);
+        if (!hooked)
+            give = [this, session, corpus, architecture, container, named, checked, examples, chunks_told](
+                    worker_client& client) {
                 if (!container.empty())
                 {
                     const long long written = base_model_written(container);
@@ -3738,6 +4180,18 @@ namespace training
                     }
                 }
                 corpus->feed(client, architecture, container, examples);
+                /*
+                    The chunks of the probabilities of the teachers the worker holds once fed (0.18.0), told from the
+                    thread of the runner as the generation tells its events, when their count changes: a session
+                    without them tells nothing, and one whose chunks the bound of the worker left out tells 0.
+                */
+                const long long chunks = corpus->fed_chunks();
+                if (chunks_told->exchange(chunks) != chunks)
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_);
+                    event("student: the worker of session " + session + " holds " + std::to_string(chunks) +
+                        (chunks == 1 ? " chunk" : " chunks") + " of the probabilities of its teachers");
+                }
             };
         // Through the meter of the student role: the bytes of a day stay within what the policy lets it exchange.
         std::unique_ptr<student_runner> runner(new student_runner(student_meter(), *services_.worker,
@@ -3781,11 +4235,30 @@ namespace training
         {
             store->erase();
         }
+        /*
+            A subscription to a form of its architecture that this release builds otherwise (the description its
+            master signed under an earlier release, 0.13.0) fits no network of this program: it leaves its session
+            now, rather than refuse the state of every round, and a subscription to a session of this release takes
+            its place.
+        */
+        if (!low_rank && !s.contains("leaving") && find_architecture(ss.architecture))
+        {
+            const std::string refused = architecture_refusal(ss.architecture,
+                s["description"]["architecture"]["fingerprint"].as_string(),
+                local_architecture_fingerprint(ss.architecture));
+            if (!refused.empty())
+            {
+                record_["student"]["leaving"] = "abandoned";
+                save_record();
+                event("student: " + refused + "; the subscription leaves session " + session);
+            }
+        }
         if (s.contains("leaving"))
             runner->leave(s["leaving"].as_string());
-        // The generation of the dialogues, which follows the teacher the engine gives (follow_generation()).
+        // The generation of the dialogues, which follows the teacher the engine gives (follow_generation()); a
+        // subscription that leaves writes none.
         std::unique_ptr<student_generation> generation;
-        if (effective.generated)
+        if (effective.generated && !s.contains("leaving"))
         {
             /*
                 The dialogues take the room of the workspace beyond what the checkpoints of the subscription need:
@@ -3834,6 +4307,23 @@ namespace training
         // Told before the threads start: nothing that can throw follows a thread started (0.10.0).
         event(std::string("student: session ") + session + (resumed ? " resumed from its checkpoint" : " joined"));
         student_runner_ = std::move(runner);
+        upload_told_count_ = 0;
+        // Where the configuration of the students stands on this computer, which its master reads from the reports
+        // of each subscription (0.14.0).
+        {
+            const json& kept = record_;
+            if (kept["managed_state"].is_object())
+            {
+                try
+                {
+                    student_runner_->set_managed_state(kept["managed_state"]);
+                }
+                catch (const std::exception&)
+                {
+                    record_.erase("managed_state");
+                }
+            }
+        }
         student_runner_->start();
         generation_ = std::move(generation);
         if (generation_)
@@ -4064,7 +4554,19 @@ namespace training
             if (corpus && services_.end_inventory)
                 services_.end_inventory();
             if (runner)
+            {
                 runner->stop();
+                // The last update it sealed before it stopped, told before the runner of the next start counts from
+                // 0 (0.12.0).
+                std::lock_guard<std::recursive_mutex> lock(m_);
+                try
+                {
+                    tell_upload(*runner);
+                }
+                catch (const std::exception&)
+                {
+                }
+            }
             runner.reset();
             if (corpus)
                 corpus->wait_idle();
@@ -4222,6 +4724,18 @@ namespace training
         const bool low_rank = architecture == "adapters";
         if (!low_rank && !find_architecture(architecture))
             throw std::runtime_error("this component does not hold the architecture " + architecture);
+        /*
+            A release that builds the architecture otherwise than the release of the master cannot train with it:
+            the fingerprint its description publishes, against the one this release computes (0.13.0). A session of
+            adapters names the model of Albireo by its digest instead.
+        */
+        if (!low_rank)
+        {
+            const std::string refused = architecture_refusal(architecture,
+                desc.body["architecture"]["fingerprint"].as_string(), local_architecture_fingerprint(architecture));
+            if (!refused.empty())
+                throw std::runtime_error(refused);
+        }
         // The settings of the session are read now, so that a description out of its schema is refused here.
         session_settings::from_description(desc.body);
         // An architecture of more than 256 tokens needs the tokenizer of the session, which its description names.
@@ -4258,7 +4772,7 @@ namespace training
                         parameters += block[0].as_int(0) * block[1].as_int(0);
                 }
                 else
-                    parameters = static_cast<long long>(parameter_count(architecture));
+                    parameters = static_cast<long long>(local_layout(architecture).size());
                 const long long need = dialogues + checkpoint_reserve(static_cast<size_t>(parameters));
                 const long long room = services_.ws ? services_.ws->budget() - services_.ws->used() : -1;
                 if (room >= 0 && need > room)
@@ -4813,8 +5327,11 @@ namespace training
             }
             reason = s["ended"].as_string();
             session = s["session"].as_string();
-            // A policy that no longer fits leaves the session without leaving its schema (0.10.0).
-            left = s.contains("leaving") && s["leaving"].as_string() != "policy_changed";
+            // A policy that no longer fits (0.10.0), or a form of the architecture that this release builds
+            // otherwise (0.13.0), leaves the session without leaving its schema, whose next version the computer
+            // may join.
+            left = s.contains("leaving") && s["leaving"].as_string() != "policy_changed" &&
+                s["leaving"].as_string() != "abandoned";
             moved_to = s["moved_to"].as_string();
             // The schema of the session, whose later sessions go on from what this one spent (D23, D24), and
             // whether the policy the subscription joined with bounded what it gave of the documents.
@@ -4885,6 +5402,17 @@ namespace training
             if (runner)
             {
                 runner->stop();
+                // The last update it sealed before it stopped, told before the end of the session (0.12.0).
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_);
+                    try
+                    {
+                        tell_upload(*runner);
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                }
                 const student_runner::status st = runner->snapshot();
                 last["round"] = st.round;
                 last["digest"] = st.digest;
@@ -5074,6 +5602,16 @@ namespace training
         corpus_builder::counts* counts, const document_folders* folders, unsigned long long serial,
         const corpus_builder::progress& progress)
     {
+        return update_corpus([&walk](const corpus_builder::walk_mark&, const corpus_builder::visitor& visit) {
+            walk(visit);
+        }, std::string(), read, pseudo, writer, ready, counts, folders, serial, progress);
+    }
+
+    bool training_host::update_corpus(const corpus_builder::resumable_walker& walk, const std::string& digest,
+        const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo, const std::string& writer,
+        const corpus_builder::readiness& ready, corpus_builder::counts* counts, const document_folders* folders,
+        unsigned long long serial, const corpus_builder::progress& progress)
+    {
         std::shared_ptr<student_corpus> corpus;
         std::string session;
         {
@@ -5108,7 +5646,7 @@ namespace training
         };
         try
         {
-            n = corpus->update(walk, services_.clock(), read, pseudo, writer, ready, folders, woken);
+            n = corpus->update(walk, digest, services_.clock(), read, pseudo, writer, ready, folders, woken);
         }
         catch (const std::exception&)
         {
@@ -5280,7 +5818,12 @@ namespace training
         const student_runner::status st = student_runner_->snapshot();
         generation_->set_teacher(st.teacher);
         const student_generation::state g = generation_->snapshot();
-        if (g.state.empty())
+        /*
+            A state that tells of another teacher than the one the engine gives, the former one until the generation
+            takes the new one, reaches neither the record nor the master: a generation ready with the former teacher
+            would tell the new one ready for good (0.11.0).
+        */
+        if (g.state.empty() || g.teacher != st.teacher)
             return;
         // A reason out of the list of the wire counts as a failure; the count goes rounded down to a power of two,
         // as the report carries it, so that the runner steps when the power changes, not at each batch.
@@ -5494,14 +6037,37 @@ namespace training
         tick_master();
     }
 
+    void training_host::tell_upload(const student_runner& runner)
+    {
+        /*
+            The bytes of the updates the student seals for its master, serialized before the sealing of their chunks,
+            with those of their summary of curvature (0.12.0), read in the journal: the last one sealed since the
+            former event, an update sealed again for its round told again, even in the same words as the event
+            before it, which event() would otherwise tell once.
+        */
+        const student_runner::status st = runner.snapshot();
+        if (st.upload_count == upload_told_count_)
+            return;
+        const std::string curvature = st.upload_curvature_bytes > 0 ? "its summary of curvature " +
+            std::to_string(st.upload_curvature_bytes) + " bytes" : std::string("with no summary of curvature");
+        const std::string what = "student: the update of round " + std::to_string(st.upload_round) +
+            " leaves for the master, " + std::to_string(st.upload_bytes) + " bytes, " + curvature;
+        upload_told_count_ = st.upload_count;
+        last_told_.clear();
+        event(what);
+    }
+
     void training_host::tick_student()
     {
         finish_student();
         purge_datasets_due();
         purge_leftovers();
         follow_generation();
+        follow_managed();
         {
             std::lock_guard<std::recursive_mutex> lock(m_);
+            if (student_runner_)
+                tell_upload(*student_runner_);
             meter_transfer();
         }
         look_for_session();
@@ -5731,6 +6297,24 @@ namespace training
         event("master: the relay closed session " + session + ", purged here alone before");
     }
 
+    json student_teacher_view(const student_runner::status& engine, const student_generation::state& generation)
+    {
+        const bool taken = generation.teacher == engine.teacher;
+        json t = json::object();
+        t["state"] = taken ? generation.state : std::string();
+        if (taken && !generation.reason.empty())
+            t["reason"] = generation.reason;
+        t["dialogues"] = generation.dialogues;
+        t["target"] = generation.target;
+        t["model"] = engine.teacher;
+        t["name"] = taken ? generation.name : std::string();
+        t["publisher"] = taken ? generation.publisher : std::string();
+        t["license"] = taken ? generation.license : std::string();
+        t["rule"] = engine.teacher_rule;
+        t["teachers"] = engine.teacher_count;
+        return t;
+    }
+
     json training_host::status()
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
@@ -5772,6 +6356,26 @@ namespace training
             role_held["computer"] = computer;
         }
         out["role"] = role_held;
+        /*
+            The configuration of the students (0.14.0): the one this master gives, the one this computer received from
+            the master it follows, and where that one stands here as the reports tell it.
+        */
+        // The configuration this computer gives while it leads its infrastructure, none once it follows a master.
+        if (held_record["managed"].is_object() && is_master())
+            out["managed"] = held_record["managed"];
+        {
+            const json& in = held_record["managed_in"];
+            if (in.is_object() && in["identity"].as_string() == master_fingerprint())
+            {
+                json received = json::object();
+                received["revision"] = in["revision"];
+                received["configuration"] = in["configuration"];
+                received["received_at"] = in["received_at"];
+                out["managed_received"] = received;
+            }
+            if (held_record["managed_state"].is_object())
+                out["managed_state"] = held_record["managed_state"];
+        }
         // The computers this master assigned or excluded, 500 at most, those excluded first.
         if (role_held["master"].as_bool(false))
         {
@@ -5870,6 +6474,7 @@ namespace training
             o["objective"] = m["objective"].str("foundation");
             o["secure_aggregation"] = m["secure_aggregation"].as_bool(false);
             o["min_contribution"] = m["min_contribution"].as_double(0);
+            o["fragments"] = m["fragments"].as_int(1);
             master_runner* runner = slot(session).runner.get();
             if (runner)
             {
@@ -5944,6 +6549,9 @@ namespace training
                     c["taken"] = m.taken;
                     c["refused"] = m.refused;
                     one["contribution"] = c;
+                    // Where the configuration of the students stands on its computer, as it reported (0.14.0).
+                    if (m.managed.is_object())
+                        one["managed"] = m.managed;
                     // Its teacher, -1 for the draw, and where its generation stands as it reported.
                     if (!s.teachers.empty())
                     {
@@ -6075,20 +6683,7 @@ namespace training
                 */
                 if (generation_)
                 {
-                    const student_generation::state g = generation_->snapshot();
-                    json t = json::object();
-                    t["state"] = g.state;
-                    if (!g.reason.empty())
-                        t["reason"] = g.reason;
-                    t["dialogues"] = g.dialogues;
-                    t["target"] = g.target;
-                    t["model"] = st.teacher;
-                    t["name"] = g.name;
-                    t["publisher"] = g.publisher;
-                    t["license"] = g.license;
-                    t["rule"] = st.teacher_rule;
-                    t["teachers"] = st.teacher_count;
-                    o["teacher"] = t;
+                    o["teacher"] = student_teacher_view(st, generation_->snapshot());
                     o["generation"] = s["description"]["distillation"];
                 }
             }

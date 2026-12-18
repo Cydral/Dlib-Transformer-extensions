@@ -1916,26 +1916,38 @@ namespace dlib
             deserialize(nr,in); 
             deserialize(nc,in); 
 
-            // this is the newer serialization format
-            if (nr < 0 || nc < 0)
-            {
-                nr *= -1;
-                nc *= -1;
-            }
+            // this is the newer serialization format, which writes both sizes negated, a zero staying zero; no
+            // format writes one size negated and the other not (impl::matrix_dimensions())
+            impl::matrix_dimensions(nr, nc, "a dlib::matrix");
 
             if (NR != 0 && nr != NR)
                 throw serialization_error("Error while deserializing a dlib::matrix.  Invalid rows");
             if (NC != 0 && nc != NC)
                 throw serialization_error("Error while deserializing a dlib::matrix.  Invalid columns");
 
-            item.set_size(nr,nc);
-            for (long r = 0; r < nr; ++r)
-            {
-                for (long c = 0; c < nc; ++c)
+            /*
+                A size the stream declares is checked before its memory is taken, each element taking a
+                byte at least (impl::stage_elements()); from a stream that cannot tell how many bytes it
+                holds, the memory of a large matrix is taken once half of its elements came
+                (impl::read_elements()). A matrix of fixed sizes takes no memory of the stream's choosing.
+            */
+            const uint64 count = static_cast<uint64>(nr) * static_cast<uint64>(nc);
+            const bool stage = (NR == 0 || NC == 0) &&
+                impl::stage_elements(count, sizeof(T), 1, in, "a dlib::matrix");
+            long r = 0, c = 0;
+            impl::read_elements<T>(count, stage,
+                [&]() { item.set_size(nr,nc); },
+                [&]() -> T&
                 {
-                    deserialize(item(r,c),in);
-                }
-            }
+                    T& element = item(r,c);
+                    if (++c == nc)
+                    {
+                        c = 0;
+                        ++r;
+                    }
+                    return element;
+                },
+                [&in](T& element) { deserialize(element,in); });
         }
         catch (serialization_error& e)
         {
@@ -1980,9 +1992,29 @@ namespace dlib
         long nr, nc;
         deserialize(nr, in);
         deserialize(nc, in);
-        item.set_size(nr,nc);
-        if (item.size() != 0)
-            in.read((char*)&item(0,0), sizeof(item(0,0))*item.size());
+        /*
+            A size the stream declares is checked before its memory is taken, as in deserialize() above:
+            elements a long counts, bytes a size_t counts and, when the stream can tell, holds; from a
+            stream that cannot tell, the memory of a large matrix is taken once half of its bytes came
+            (impl::read_into()).
+        */
+        if (nr < 0 || nc < 0 || (NR != 0 && nr != NR) || (NC != 0 && nc != NC))
+            throw serialization_error("Error while deserializing a ramdump of a dlib::matrix.  Invalid size");
+        if (nc != 0 && nr > std::numeric_limits<long>::max() / nc)
+            throw serialization_error("Error while deserializing a ramdump of a dlib::matrix.  Size too large");
+        // A size beside a size of zero stays within 2^30, as impl::matrix_dimensions() bounds it.
+        if ((nr == 0 || nc == 0) && (nr > (1L << 30) || nc > (1L << 30)))
+            throw serialization_error("Error while deserializing a ramdump of a dlib::matrix.  Size too large");
+        const uint64 count = static_cast<uint64>(nr) * static_cast<uint64>(nc);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw serialization_error("Error while deserializing a ramdump of a dlib::matrix.  Size too large");
+        const bool whole = impl::read_into(count * sizeof(T), in, [&]() -> char*
+        {
+            item.set_size(nr,nc);
+            return item.size() == 0 ? nullptr : reinterpret_cast<char*>(&item(0,0));
+        });
+        if (!whole)
+            throw serialization_error("Error while deserializing a ramdump of a dlib::matrix.  The stream ends first");
     }
 
 // ----------------------------------------------------------------------------------------

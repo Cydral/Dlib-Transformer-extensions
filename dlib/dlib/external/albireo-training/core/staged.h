@@ -60,6 +60,7 @@ namespace training
             {"follow", {{"master_pin"}, 1}},
             {"forget_former", {{"former_folders_clear"}, 1}},
             {"generate", {{"distillation_start"}, 1}},
+            {"give_configuration", {{"managed_save"}, 1}},
             {"join", {{"student_join"}, 1}},
             {"lead", {{"master_become"}, 1}},
             {"leave", {{"student_leave"}, 1}},
@@ -75,11 +76,13 @@ namespace training
             {"save", {{"relay"}, 1}},
             {"save_computer", {{"student_computer"}, 1}},
             {"save_folders", {{"account_folders"}, 1}},
+            {"save_managed_follow", {{"managed_follow"}, 1}},
             {"save_policy", {{"policy"}, 1}},
             {"save_resources", {{"resources"}, 1}},
             {"selftest", {{"selftest"}, 1}},
             {"show_key", {{"master_key"}, 1}},
             {"stop_generation", {{"distillation_stop"}, 1}},
+            {"student_setup", {{"master_student_setup"}, 1}},
         };
         return actions;
     }
@@ -89,8 +92,9 @@ namespace training
             - Returns whether the values of request fit its action, beyond its type, for the actions that share a type
               of request: "enable" turns the component on and "disable" turns it off, "collection_start" starts the
               collection of the documents and "collection_stop" stops it (0.11.0), "remove_grant" removes the grant
-              of the relay at the address the service holds (relay_url) and changes nothing else, and "save" never
-              removes the grant. why says what does not fit.
+              of the relay at the address the service holds (relay_url) and changes nothing else, "save" never
+              removes the grant, and "give_configuration" gives no folders (0.14.0), which would be those of the
+              administrator who confirms it. why says what does not fit.
     !*/
     inline bool staged_values_fit(const std::string& action, const json& request, const std::string& relay_url,
         std::string& why)
@@ -119,6 +123,17 @@ namespace training
             const json& r = request["settings"];
             if (r.is_object() && r.contains("grant") && r["grant"].is_string() && r["grant"].as_string().empty())
                 why = "request.settings.grant: a grant removed by remove_grant alone";
+        }
+        else if (action == "give_configuration")
+        {
+            /*
+                The folders a configuration gives are those of the account that sends it (0.14.0): sent by the
+                elevated program, they would be those of the administrator who confirms it.
+            */
+            for (const json& part : request["parts"].elements())
+                if (part.is_string() && part.as_string() == "folders")
+                    why = "request.parts: the folders are given from the window of an administrator, whose own "
+                        "they are";
         }
         return why.empty();
     }

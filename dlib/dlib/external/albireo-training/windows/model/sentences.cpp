@@ -26,8 +26,8 @@ namespace window_model
     std::string end_words(const std::string& reason, language l)
     {
         static const std::set<std::string> told = {"objective_reached", "excluded", "master_stopped", "student_left",
-            "policy_changed", "privacy_budget", "converged", "time_limit", "moved", "inactive", "harmful_updates",
-            "session_closed"};
+            "abandoned", "policy_changed", "privacy_budget", "converged", "time_limit", "moved", "inactive",
+            "harmful_updates", "session_closed"};
         return told.count(reason) ? text("end_" + reason, l) : or_dash(reason);
     }
 
@@ -71,6 +71,7 @@ namespace window_model
             {"holds no identity of a master", "refusal_not_master"},
             {"follows a master already: it cannot lead one", "refusal_follows"},
             {"leads this infrastructure: it follows no master", "refusal_leads"},
+            {"folders of a configuration are given from the window of an administrator", "refusal_managed_folders"},
             {"a generation of dialogues is under way", "refusal_generation_running"},
             {"an export is under way", "refusal_export_running"},
             {"the component is off, or its workspace is not ready", "refusal_component_off"},

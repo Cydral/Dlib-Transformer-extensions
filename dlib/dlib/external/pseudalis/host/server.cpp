@@ -110,19 +110,50 @@ namespace pseudalis
             return out;
         }
 
-        // A name of file sent by a client: its last component, without control characters.
+        /*
+            A name of file sent by a client: its last component, as text (1.1.3), without control characters
+            nor the characters Windows refuses in a name, each byte outside UTF-8 written as U+FFFD, 255 bytes
+            at most, cut where a character starts.
+        */
         std::string clean_name(const std::string& name, const char* fallback)
         {
             std::string n = name;
             const size_t slash = n.find_last_of("/\\");
             if (slash != std::string::npos) n = n.substr(slash + 1);
             std::string out;
-            for (char c : n)
-                if (static_cast<unsigned char>(c) >= 32 && c != ':' && c != '*' && c != '?' && c != '"' && c != '<' &&
-                    c != '>' && c != '|')
-                    out.push_back(c);
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(n.data());
+            for (size_t i = 0; i < n.size();)
+            {
+                const unsigned char c = p[i];
+                if (c < 0x80)
+                {
+                    if (c >= 32 && c != 0x7f && c != ':' && c != '*' && c != '?' && c != '"' && c != '<' &&
+                        c != '>' && c != '|')
+                        out.push_back(static_cast<char>(c));
+                    ++i;
+                    continue;
+                }
+                const size_t len = json::utf8_sequence_length(p + i, n.size() - i);
+                if (len == 0)
+                {
+                    out += "\xEF\xBF\xBD";
+                    ++i;
+                    continue;
+                }
+                // The controls of C1 (U+0080 to U+009F) are left out as those of ASCII.
+                if (!(c == 0xC2 && p[i + 1] < 0xA0))
+                    out.append(n, i, len);
+                i += len;
+            }
             if (out.empty() || out == "." || out == "..") out = fallback;
-            return out.size() > 255 ? out.substr(0, 255) : out;
+            if (out.size() > 255)
+            {
+                size_t cut = 255;
+                while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
+                    --cut;
+                out.resize(cut);
+            }
+            return out;
         }
 
         // The counts of a report, small enough for a header.
@@ -299,9 +330,29 @@ namespace pseudalis
 
         bool parse_body(const httplib::Request& req, httplib::Response& res, json& body)
         {
+            // A raw NUL character, which no JSON text holds, makes the body a binary stream.
+            if (req.body.find('\0') != std::string::npos)
+            {
+                send_error(res, 400, "the body holds bytes that are not text at (the document): a NUL character",
+                           "binary_content");
+                return false;
+            }
             if (!json::parse(req.body, body) || !body.is_object())
             {
                 send_error(res, 400, "the body must be a JSON object", "bad_request");
+                return false;
+            }
+            /*
+                A string that is no text, bytes outside UTF-8 or a NUL character, is a binary
+                stream where the routes read text: refused before it reaches the engine, a file
+                or a log.
+            */
+            const std::string place = body.first_binary_string();
+            if (!place.empty())
+            {
+                body = json();
+                send_error(res, 400, "the body holds bytes that are not text at " + place
+                    + ": its strings are UTF-8 without NUL characters", "binary_content");
                 return false;
             }
             return true;
@@ -783,11 +834,21 @@ namespace pseudalis
             auto take = [&](const std::string& text) {
                 ++line;
                 if (text.find_first_not_of(" \t\r") == std::string::npos) return true;
+                // A line that holds a NUL character or a string that is no text is a binary stream (1.1.3).
                 json t;
-                if (!json::parse(text, t) || !t.is_object())
+                const std::string place = text.find('\0') == std::string::npos ? std::string() : "(the document)";
+                if (place.empty() && (!json::parse(text, t) || !t.is_object()))
                 {
                     failure_code = "corpus_line";
                     failure = "line " + std::to_string(line) + " is not a JSON object";
+                    return false;
+                }
+                const std::string binary = place.empty() ? t.first_binary_string() : place;
+                if (!binary.empty())
+                {
+                    failure_code = "binary_content";
+                    failure = "line " + std::to_string(line) + " holds bytes that are not text at " + binary
+                        + ": its strings are UTF-8 without NUL characters";
                     return false;
                 }
                 batch_bytes += t["text"].str().size();
@@ -820,7 +881,8 @@ namespace pseudalis
                 remove_file(path);
                 if (failure_code == "corpus_deleted")
                     send_error(res, 410, "this corpus was deleted: its key is gone", "corpus_deleted");
-                else if (failure_code == "corpus_line" || failure_code == "corpus_texts")
+                else if (failure_code == "corpus_line" || failure_code == "corpus_texts" ||
+                         failure_code == "binary_content")
                     send_error(res, 400, failure.empty() ? "the stream cannot be read" : failure, failure_code);
                 else
                     send_error(res, read ? 422 : 400, failure.empty() ? "the stream cannot be read" : failure,

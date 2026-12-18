@@ -33,6 +33,7 @@ import hashlib
 import os
 import re
 import secrets
+import stat
 import string
 import sys
 
@@ -55,12 +56,61 @@ def inside_repository(path):
         folder = parent
 
 
+# The file systems of Linux that keep the mode and the owner of a file on the computer itself.
+LOCAL_FILE_SYSTEMS = ("ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "nilfs2", "bcachefs",
+                      "tmpfs", "overlay", "ecryptfs", "lxfs", "wslfs")
+
+
+def on_windows_drive(path):
+    """
+    Whether path, or the folder that would hold it, lies where the rights of a file do not keep it private
+    (0.12.0): a drive of Windows that WSL mounts (the folder of a drive letter under /mnt), or any file system that
+    is not one of LOCAL_FILE_SYSTEMS, as /proc/self/mountinfo gives it (9p, drvfs, virtiofs, the shares of SMB, NFS
+    or of a virtual machine). Under Linux a mountinfo that cannot be read counts as such a place; elsewhere there
+    is no drive of WSL.
+    """
+    real = os.path.realpath(path)
+    if re.match(r"^/mnt/[A-Za-z](/|$)", real):
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    probe = real
+    while not os.path.exists(probe) and os.path.dirname(probe) != probe:
+        probe = os.path.dirname(probe)
+    try:
+        best, kind = "", ""
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.split(" - ")
+                if len(fields) != 2:
+                    continue
+                point = fields[0].split()[4].replace("\\040", " ")
+                if (probe == point or probe.startswith(point.rstrip("/") + "/")) and len(point) >= len(best):
+                    best, kind = point, fields[1].split()[0]
+        return kind not in LOCAL_FILE_SYSTEMS
+    except (OSError, IndexError):
+        return True
+
+
 def read_secret(path, what):
     if not os.path.isfile(path):
         raise SystemExit("%s: %s is no file" % (what, path))
-    if os.stat(path).st_mode & 0o077:
-        raise SystemExit("%s: the file %s can be read by other accounts (chmod 600 it)" % (what, path))
-    with open(path, "r", encoding="utf-8-sig") as f:
+    if on_windows_drive(path):
+        raise SystemExit("%s: %s lies on a drive of Windows or a shared file system, whose rights do not keep it "
+                         "private" % (what, path))
+    # One descriptor, opened without following a link, is checked and read: no file takes its place meanwhile.
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        raise SystemExit("%s: %s cannot be opened (%s)" % (what, path, e))
+    with os.fdopen(fd, "r", encoding="utf-8-sig") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit("%s: %s is no file" % (what, path))
+        if st.st_mode & 0o077:
+            raise SystemExit("%s: the file %s can be read by other accounts (chmod 600 it)" % (what, path))
+        if st.st_uid != os.geteuid():
+            raise SystemExit("%s: the file %s belongs to another account" % (what, path))
         value = f.readline().rstrip("\r\n")
     if not value:
         raise SystemExit("%s: the file %s is empty" % (what, path))
@@ -80,6 +130,9 @@ def draw_secrets(folder):
         raise SystemExit("--draw-secrets: %s is no folder" % folder)
     if inside_repository(os.path.join(folder, "db.pass")):
         raise SystemExit("--draw-secrets: the secrets stay outside every repository of git")
+    if on_windows_drive(os.path.join(folder, "db.pass")):
+        raise SystemExit("--draw-secrets: the secrets stay off the drives of Windows and the shared file systems, "
+                         "whose rights do not keep a file private")
     names = [os.path.join(folder, n) for n in ("db.pass", "operator.token")]
     for name in names:
         if os.path.lexists(name):
@@ -143,6 +196,9 @@ def main(argv):
         raise SystemExit("--out: the folder of %s does not exist" % a.out)
     if inside_repository(a.out):
         raise SystemExit("--out: the settings stay outside every repository of git")
+    if on_windows_drive(a.out):
+        raise SystemExit("--out: the settings hold the password of the database and stay off the drives of Windows "
+                         "and the shared file systems, whose rights do not keep a file private")
     if os.path.lexists(a.out):
         raise SystemExit("--out: %s exists already; it is kept" % a.out)
 

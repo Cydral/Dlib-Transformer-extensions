@@ -21,6 +21,7 @@
 #if DLIB_AVX2_KERNELS_BUILT
 
 #include <immintrin.h>
+#include <cmath>
 
 /*
     The decoders of the GGUF formats are the inline functions of gguf_blocks.h.  They are read
@@ -80,6 +81,16 @@ namespace dlib
                 inline __m256 keep_nan (__m256 y, __m256 x)
                 {
                     return _mm256_blendv_ps(y, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+                }
+
+                /*
+                    The exponentials of v - by, a value that is not a number (a logit, or the shift of
+                    a row that holds one) kept as such, as std::exp keeps it.
+                */
+                inline __m256 shifted_exp (__m256 v, __m256 by)
+                {
+                    const __m256 a = _mm256_sub_ps(v, by);
+                    return keep_nan(exp256(a), a);
                 }
 
                 inline __m256 tanh256 (__m256 x)
@@ -290,6 +301,15 @@ namespace dlib
                     return _mm_cvtss_f32(s);
                 }
 
+                // The sum of the eight values of v, in double.
+                inline double sum8d (__m256 v)
+                {
+                    alignas(32) float f[8];
+                    _mm256_store_ps(f, v);
+                    return ((static_cast<double>(f[0]) + f[1]) + (static_cast<double>(f[2]) + f[3])) +
+                        ((static_cast<double>(f[4]) + f[5]) + (static_cast<double>(f[6]) + f[7]));
+                }
+
                 inline float max8 (__m256 v)
                 {
                     __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
@@ -400,6 +420,117 @@ namespace dlib
                         _mm256_storeu_ps(d + i, _mm256_mul_ps(_mm256_loadu_ps(d + i), scale));
                     for (; i < n; ++i) d[i] *= 1.0f / sum;
                 }
+            }
+
+            float log_sum_exp (const float* s, size_t n)
+            {
+                const float infinity = _mm_cvtss_f32(_mm_castsi128_ps(_mm_set1_epi32(0x7f800000)));
+                const float none = _mm_cvtss_f32(_mm_castsi128_ps(_mm_set1_epi32(0x7fc00000)));
+                __m256 largest = _mm256_set1_ps(-infinity);
+                __m256 unordered = _mm256_setzero_ps();
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8)
+                {
+                    const __m256 v = _mm256_loadu_ps(s + i);
+                    largest = _mm256_max_ps(v, largest);
+                    unordered = _mm256_or_ps(unordered, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+                }
+                float top = max8(largest);
+                bool lost = _mm256_movemask_ps(unordered) != 0;
+                for (; i < n; ++i)
+                {
+                    if (s[i] != s[i]) lost = true;
+                    else if (s[i] > top) top = s[i];
+                }
+                if (lost || top == infinity || top == -infinity)
+                    return none;
+                const __m256 shift = _mm256_set1_ps(top);
+                double sum = 0;
+                __m256 total = _mm256_setzero_ps();
+                size_t gathered = 0;
+                for (i = 0; i + 8 <= n; i += 8)
+                {
+                    total = _mm256_add_ps(total, exp256(_mm256_sub_ps(_mm256_loadu_ps(s + i), shift)));
+                    if (++gathered == 128)
+                    {
+                        sum += sum8d(total);
+                        total = _mm256_setzero_ps();
+                        gathered = 0;
+                    }
+                }
+                sum += sum8d(total);
+                if (i < n)
+                {
+                    // The last values, the vector filled with the shift itself: its extra values are not added.
+                    float tail[8];
+                    for (size_t j = 0; j < 8; ++j) tail[j] = i + j < n ? s[i + j] : top;
+                    _mm256_storeu_ps(tail, exp256(_mm256_sub_ps(_mm256_loadu_ps(tail), shift)));
+                    for (size_t j = i; j < n; ++j)
+                        sum += tail[j - i];
+                }
+                return static_cast<float>(static_cast<double>(top) + std::log(sum));
+            }
+
+            void add_scaled_exp (float* d, const float* s, size_t n, float shift, float f)
+            {
+                const __m256 by = _mm256_set1_ps(shift);
+                const __m256 factor = _mm256_set1_ps(f);
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8)
+                    _mm256_storeu_ps(d + i, _mm256_fmadd_ps(factor, shifted_exp(_mm256_loadu_ps(s + i), by),
+                        _mm256_loadu_ps(d + i)));
+                if (i < n)
+                {
+                    float tail[8];
+                    for (size_t j = 0; j < 8; ++j) tail[j] = i + j < n ? s[i + j] : shift;
+                    _mm256_storeu_ps(tail, shifted_exp(_mm256_loadu_ps(tail), by));
+                    for (size_t j = i; j < n; ++j)
+                        d[j] += f * tail[j - i];
+                }
+            }
+
+            void set_scaled_exp (float* d, const float* s, size_t n, float shift, float f, float c)
+            {
+                const __m256 by = _mm256_set1_ps(shift);
+                const __m256 factor = _mm256_set1_ps(f);
+                const __m256 offset = _mm256_set1_ps(c);
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8)
+                    _mm256_storeu_ps(d + i, _mm256_fmadd_ps(factor, shifted_exp(_mm256_loadu_ps(s + i), by), offset));
+                if (i < n)
+                {
+                    float tail[8];
+                    for (size_t j = 0; j < 8; ++j) tail[j] = i + j < n ? s[i + j] : shift;
+                    _mm256_storeu_ps(tail, shifted_exp(_mm256_loadu_ps(tail), by));
+                    for (size_t j = i; j < n; ++j)
+                        d[j] = f * tail[j - i] + c;
+                }
+            }
+
+            double floored_sum (const float* s, size_t n, float shift, float floor)
+            {
+                const __m256 by = _mm256_set1_ps(shift);
+                const __m256 least = _mm256_set1_ps(floor);
+                double sum = 0;
+                __m256 total = _mm256_setzero_ps();
+                size_t i = 0, gathered = 0;
+                for (; i + 8 <= n; i += 8)
+                {
+                    total = _mm256_add_ps(total, _mm256_max_ps(_mm256_sub_ps(_mm256_loadu_ps(s + i), by), least));
+                    if (++gathered == 128)
+                    {
+                        sum += sum8d(total);
+                        total = _mm256_setzero_ps();
+                        gathered = 0;
+                    }
+                }
+                sum += sum8d(total);
+                for (; i < n; ++i)
+                {
+                    const float v = s[i] - shift;
+                    sum += v > floor ? v : floor;
+                }
+                return sum;
             }
 
             void gguf_matvec_rows (
@@ -726,6 +857,185 @@ namespace dlib
                     }
                 }
             }
+
+            void delta_rule_token (
+                size_t dk,
+                size_t dv,
+                float* S,
+                const float* k,
+                const float* v,
+                const float* q,
+                float a,
+                float beta,
+                float* u,
+                float* delta,
+                float* o
+            )
+            {
+                const size_t full = dv & ~size_t(7);
+                // u = a*trans(S)*k, then delta = beta*(v - u).
+                for (size_t j = 0; j < full; j += 8)
+                {
+                    __m256 acc = _mm256_setzero_ps();
+                    for (size_t i = 0; i < dk; ++i)
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(S + i * dv + j), _mm256_set1_ps(k[i]), acc);
+                    acc = _mm256_mul_ps(acc, _mm256_set1_ps(a));
+                    _mm256_storeu_ps(u + j, acc);
+                    _mm256_storeu_ps(delta + j, _mm256_mul_ps(_mm256_set1_ps(beta),
+                        _mm256_sub_ps(_mm256_loadu_ps(v + j), acc)));
+                }
+                for (size_t j = full; j < dv; ++j)
+                {
+                    float acc = 0;
+                    for (size_t i = 0; i < dk; ++i)
+                        acc += S[i * dv + j] * k[i];
+                    u[j] = acc * a;
+                    delta[j] = beta * (v[j] - u[j]);
+                }
+                // S = a*S + k*trans(delta), and o = trans(S)*q with the new S.
+                for (size_t j = 0; j < dv; ++j)
+                    if (o) o[j] = 0;
+                const __m256 va = _mm256_set1_ps(a);
+                for (size_t i = 0; i < dk; ++i)
+                {
+                    float* Si = S + i * dv;
+                    const __m256 ki = _mm256_set1_ps(k[i]);
+                    const __m256 qi = _mm256_set1_ps(q ? q[i] : 0.0f);
+                    for (size_t j = 0; j < full; j += 8)
+                    {
+                        const __m256 s = _mm256_fmadd_ps(ki, _mm256_loadu_ps(delta + j), _mm256_mul_ps(va,
+                            _mm256_loadu_ps(Si + j)));
+                        _mm256_storeu_ps(Si + j, s);
+                        if (o)
+                            _mm256_storeu_ps(o + j, _mm256_fmadd_ps(s, qi, _mm256_loadu_ps(o + j)));
+                    }
+                    for (size_t j = full; j < dv; ++j)
+                    {
+                        Si[j] = a * Si[j] + k[i] * delta[j];
+                        if (o) o[j] += Si[j] * q[i];
+                    }
+                }
+            }
+
+            void delta_rule_token_gradient (
+                size_t dk,
+                size_t dv,
+                const float* prev,
+                const float* k,
+                const float* v,
+                const float* q,
+                const float* go,
+                float a,
+                float beta,
+                float* dS,
+                float* dq,
+                float* dkey,
+                float* dval,
+                float* dg,
+                float* dbeta,
+                float* work
+            )
+            {
+                float* u = work;
+                float* delta = work + dv;
+                float* ddelta = work + 2 * dv;
+                float* du = work + 3 * dv;
+                const size_t full = dv & ~size_t(7);
+                const __m256 va = _mm256_set1_ps(a);
+                // u = a*trans(prev)*k and delta = beta*(v - u).
+                for (size_t j = 0; j < full; j += 8)
+                {
+                    __m256 acc = _mm256_setzero_ps();
+                    for (size_t i = 0; i < dk; ++i)
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(prev + i * dv + j), _mm256_set1_ps(k[i]), acc);
+                    acc = _mm256_mul_ps(acc, va);
+                    _mm256_storeu_ps(u + j, acc);
+                    _mm256_storeu_ps(delta + j, _mm256_mul_ps(_mm256_set1_ps(beta),
+                        _mm256_sub_ps(_mm256_loadu_ps(v + j), acc)));
+                }
+                for (size_t j = full; j < dv; ++j)
+                {
+                    float acc = 0;
+                    for (size_t i = 0; i < dk; ++i)
+                        acc += prev[i * dv + j] * k[i];
+                    u[j] = acc * a;
+                    delta[j] = beta * (v[j] - u[j]);
+                }
+                for (size_t j = 0; j < dv; ++j)
+                    ddelta[j] = 0;
+                /*
+                    Row by row: the output trans(S)*q with S = a*prev + k*trans(delta) gives dq, dS takes
+                    q*trans(go), then delta = beta*(v - u) and S = S' + k*trans(delta) give ddelta and the part of
+                    dk through delta.
+                */
+                for (size_t i = 0; i < dk; ++i)
+                {
+                    const float* Pi = prev + i * dv;
+                    float* Di = dS + i * dv;
+                    const __m256 ki = _mm256_set1_ps(k[i]), qi = _mm256_set1_ps(q[i]);
+                    __m256 sq = _mm256_setzero_ps(), sk = _mm256_setzero_ps();
+                    for (size_t j = 0; j < full; j += 8)
+                    {
+                        const __m256 d = _mm256_loadu_ps(delta + j), g = _mm256_loadu_ps(go + j);
+                        const __m256 st = _mm256_fmadd_ps(ki, d, _mm256_mul_ps(va, _mm256_loadu_ps(Pi + j)));
+                        sq = _mm256_fmadd_ps(st, g, sq);
+                        const __m256 ds = _mm256_fmadd_ps(qi, g, _mm256_loadu_ps(Di + j));
+                        _mm256_storeu_ps(Di + j, ds);
+                        sk = _mm256_fmadd_ps(ds, d, sk);
+                        _mm256_storeu_ps(ddelta + j, _mm256_fmadd_ps(ds, ki, _mm256_loadu_ps(ddelta + j)));
+                    }
+                    double tq = sum8d(sq), tk = sum8d(sk);
+                    for (size_t j = full; j < dv; ++j)
+                    {
+                        const float st = a * Pi[j] + k[i] * delta[j];
+                        tq += static_cast<double>(st) * go[j];
+                        Di[j] += q[i] * go[j];
+                        tk += static_cast<double>(Di[j]) * delta[j];
+                        ddelta[j] += Di[j] * k[i];
+                    }
+                    dq[i] += static_cast<float>(tq);
+                    dkey[i] += static_cast<float>(tk);
+                }
+                // delta = beta*(v - u)
+                double b = 0;
+                for (size_t j = 0; j < dv; ++j)
+                {
+                    dval[j] = beta * ddelta[j];
+                    du[j] = -beta * ddelta[j];
+                    b += static_cast<double>(ddelta[j]) * (v[j] - u[j]);
+                }
+                // u = trans(S')*k with S' = a*prev, then S' = a*prev.
+                double gsum = 0;
+                for (size_t i = 0; i < dk; ++i)
+                {
+                    const float* Pi = prev + i * dv;
+                    float* Di = dS + i * dv;
+                    const __m256 ki = _mm256_set1_ps(k[i]);
+                    __m256 sk = _mm256_setzero_ps(), sg = _mm256_setzero_ps();
+                    for (size_t j = 0; j < full; j += 8)
+                    {
+                        const __m256 sp = _mm256_mul_ps(va, _mm256_loadu_ps(Pi + j));
+                        const __m256 w = _mm256_loadu_ps(du + j);
+                        const __m256 d = _mm256_fmadd_ps(ki, w, _mm256_loadu_ps(Di + j));
+                        sk = _mm256_fmadd_ps(sp, w, sk);
+                        sg = _mm256_fmadd_ps(d, sp, sg);
+                        _mm256_storeu_ps(Di + j, _mm256_mul_ps(va, d));
+                    }
+                    double tk = sum8d(sk), tg = sum8d(sg);
+                    for (size_t j = full; j < dv; ++j)
+                    {
+                        const float sp = a * Pi[j];
+                        const float d = Di[j] + k[i] * du[j];
+                        tk += static_cast<double>(sp) * du[j];
+                        tg += static_cast<double>(d) * sp;
+                        Di[j] = a * d;
+                    }
+                    dkey[i] += static_cast<float>(tk);
+                    gsum += tg;
+                }
+                *dg = static_cast<float>(gsum);
+                *dbeta = static_cast<float>(b);
+            }
         }
     }
 }
@@ -751,12 +1061,20 @@ namespace dlib
             void mish (float*, const float*, size_t) {}
             void elu (float*, const float*, size_t, float) {}
             void softmax_rows (float*, const float*, size_t, size_t, bool) {}
+            float log_sum_exp (const float*, size_t) { return 0; }
+            void add_scaled_exp (float*, const float*, size_t, float, float) {}
+            void set_scaled_exp (float*, const float*, size_t, float, float, float) {}
+            double floored_sum (const float*, size_t, float, float) { return 0; }
             void gguf_matvec_rows (float*, const float*, const uint8_t*, int, long, long, size_t, long, long, long) {}
             long gemm_work_floats () { return 0; }
             void gemm (long, long, long, float, const float*, long, long, const float*, long, long, float, float*, long,
                 float*) {}
             void mamba3_channels (size_t, size_t, size_t, float*, const float*, const float*, const float*, const float*,
                 const float*, float, float*) {}
+            void delta_rule_token (size_t, size_t, float*, const float*, const float*, const float*, float, float,
+                float*, float*, float*) {}
+            void delta_rule_token_gradient (size_t, size_t, const float*, const float*, const float*, const float*,
+                const float*, float, float, float*, float*, float*, float*, float*, float*, float*) {}
         }
     }
 }

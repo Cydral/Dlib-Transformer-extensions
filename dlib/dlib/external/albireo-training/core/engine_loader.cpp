@@ -235,6 +235,7 @@ namespace training
         const bool complete = resolve(m, "albireo_training_engine_api_version", api_version) &&
             resolve(m, "albireo_training_engine_variant", engine_variant) &&
             resolve(m, "albireo_training_engine_open_device", open_device) &&
+            resolve(m, "albireo_training_engine_device_memory", device_memory) &&
             resolve(m, "albireo_training_engine_build", build) &&
             resolve(m, "albireo_training_engine_create", create) &&
             resolve(m, "albireo_training_engine_destroy", destroy) &&
@@ -247,6 +248,7 @@ namespace training
             api_version = nullptr;
             engine_variant = nullptr;
             open_device = nullptr;
+            device_memory = nullptr;
             build = nullptr;
             create = nullptr;
             destroy = nullptr;

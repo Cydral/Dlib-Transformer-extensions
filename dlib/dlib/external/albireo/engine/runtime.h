@@ -27,10 +27,12 @@ namespace albireo
                 to it.  The tokens of a segment are consecutive positions that extend the
                 sequence: the first one sits at the current length of the sequence.
 
-                logit_rows lists the tokens whose next-token distribution is needed, the
-                last token of each segment that ends a prompt or continues a generation.
-                With hidden_only, the pass stops at their normalized hidden states, which
-                is what an embedding model returns.
+                logit_rows lists the tokens whose next-token distribution is needed: the
+                last token of each segment that ends a prompt or continues a generation,
+                and the tokens inside a segment of a text being scored, whose rows give
+                the probability of the token after each.  With hidden_only, the pass stops
+                at their normalized hidden states, which is what an embedding model
+                returns.
 
                 positions, when it is not empty, holds the rotary positions of the tokens,
                 position_components values per token: time, row and column.  When it is

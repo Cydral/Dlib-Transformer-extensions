@@ -1780,6 +1780,63 @@ namespace dlib { namespace tt
 
 // ----------------------------------------------------------------------------------------
 
+    void log_softmax_rows (
+        std::vector<float>& lse,
+        std::vector<float>& target_log_probs,
+        const tensor& logits,
+        const std::vector<long>& rows,
+        const std::vector<unsigned long>& targets
+    );
+    /*!
+        requires
+            - logits.size() > 0
+            - rows.size() == targets.size()
+            - for all valid i:
+                - 0 <= rows[i] < logits.size()/logits.nc()
+                - targets[i] < logits.nc()
+        ensures
+            - A row of logits is the logits.nc() values of one sample, channel and row of the
+              tensor: row r holds the values at the offsets [r*logits.nc(), (r+1)*logits.nc()),
+              which is row r of a tensor of k() == 1 laid out as (samples, 1, positions,
+              vocabulary) when r == sample*positions + position.
+            - #lse.size() == #target_log_probs.size() == rows.size()
+            - for all valid i, x being the row rows[i] of logits:
+                - #lse[i] == log(sum over c of exp(x[c]))
+                - #target_log_probs[i] == x[targets[i]] - #lse[i]
+            - The logits are read where they live: with CUDA only these two values a row come
+              back to the host, whatever the width of the rows.
+    !*/
+
+    void add_softmax_rows_gradient (
+        tensor& grad,
+        const tensor& logits,
+        const std::vector<long>& rows,
+        const std::vector<unsigned long>& targets,
+        const std::vector<float>& lse,
+        const std::vector<float>& coefficients
+    );
+    /*!
+        requires
+            - have_same_dimensions(grad, logits) == true
+            - grad and logits are distinct objects
+            - rows.size() == targets.size() == lse.size() == coefficients.size()
+            - rows holds each row once
+            - rows and targets meet the requirements of log_softmax_rows()
+        ensures
+            - for all valid i and every column c, x being the row rows[i] of logits, adds
+                  coefficients[i] * (exp(x[c] - lse[i]) - (c == targets[i] ? 1 : 0))
+              to the value c of the row rows[i] of grad: coefficients[i] times the gradient
+              of the cross-entropy of the row and its target with respect to its logits.
+              lse[i] must be the log-sum-exp that log_softmax_rows() gives the row: a backend
+              may compute it again from the logits (the OpenVINO module does).
+            - The other rows of grad keep their values, and so does a row whose coefficient
+              is 0.
+            - Each value is written by one thread, so that the result does not depend on the
+              scheduling of the device.
+    !*/
+
+// ----------------------------------------------------------------------------------------
+
     void sigmoid (
         tensor& dest,
         const tensor& src
@@ -3613,6 +3670,9 @@ namespace dlib { namespace tt
               #checkpoints.num_samples() == qkv.num_samples(), #checkpoints.k() == value_heads,
               #checkpoints.nr() == (T + chunk - 1)/chunk and #checkpoints.nc() == key_dim*V.
               gated_delta_rule_gradient() needs them.  With chunk == 0, checkpoints is unchanged.
+            - On a processor that runs the kernels of avx2_kernels.h, each token of a head goes
+              through avx2::kernels::delta_rule_token(), the heads of the sequences shared among
+              the threads of the processor as in the other path.
     !*/
 
     void gated_delta_rule_gradient (
@@ -3646,6 +3706,9 @@ namespace dlib { namespace tt
             - Each run of chunk tokens is computed again from its checkpoint, its states kept
               meanwhile: the memory this takes grows with chunk, the memory of the checkpoints
               with T/chunk.
+            - On a processor that runs the kernels of avx2_kernels.h, each token of a head goes
+              through avx2::kernels::delta_rule_token() forward and
+              avx2::kernels::delta_rule_token_gradient() backward.
     !*/
 
     void delta_rule_gates (

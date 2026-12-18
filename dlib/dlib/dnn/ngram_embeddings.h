@@ -120,7 +120,8 @@ namespace dlib
             learning_rate_multiplier(1),
             weight_decay_multiplier(0)
         {
-            DLIB_CASSERT(vocab_bound > eos_id && table_base > 1 && layer_index >= 0);
+            DLIB_CASSERT(vocab_bound > eos_id && table_base > 1 && table_base <= (1u << 24) && layer_index >= 0 &&
+                layer_index <= 4096);
             impl::ngram_hash_tables(static_cast<uint64_t>(vocab_bound), NGRAM_, HEADS_PER_NGRAM_, table_base,
                 layer_index, seed, multipliers, sizes, offsets);
         }
@@ -430,18 +431,57 @@ namespace dlib
             if (streams != STREAMS_ || ngram != NGRAM_ || per != HEADS_PER_NGRAM_ || dim != HEAD_DIM_
                 || kernel != KERNEL_)
                 throw serialization_error("The ngram_embeddings_ read has another geometry.");
-            deserialize(item.vocab_bound, in);
-            deserialize(item.eos_id, in);
-            deserialize(item.table_base, in);
-            deserialize(item.layer_index, in);
-            deserialize(item.seed, in);
-            deserialize(item.eps, in);
-            deserialize(item.S, in);
-            deserialize(item.params, in);
-            deserialize(item.learning_rate_multiplier, in);
-            deserialize(item.weight_decay_multiplier, in);
-            impl::ngram_hash_tables(static_cast<uint64_t>(item.vocab_bound), NGRAM_, HEADS_PER_NGRAM_, item.table_base,
-                item.layer_index, item.seed, item.multipliers, item.sizes, item.offsets);
+            long vocab_bound = 0, eos_id = 0, layer_index = 0, S = 0;
+            unsigned long long table_base = 0, seed = 0;
+            double eps = 0, learning_rate_multiplier = 0, weight_decay_multiplier = 0;
+            resizable_tensor params;
+            deserialize(vocab_bound, in);
+            deserialize(eos_id, in);
+            deserialize(table_base, in);
+            deserialize(layer_index, in);
+            deserialize(seed, in);
+            deserialize(eps, in);
+            deserialize(S, in);
+            deserialize(params, in);
+            deserialize(learning_rate_multiplier, in);
+            deserialize(weight_decay_multiplier, in);
+            /*
+                A geometry the constructor refuses, or whose table exceeds the rows forward() reads, is
+                refused before the tables are drawn from it: the heads of this layer take primes from
+                table_base on, after those of the layers before it, each two above the one before at
+                least, and their rows add up to 2^24 at most. So are a width of the streams and
+                parameters that setup() would not give. The layer keeps what it held when the one read
+                is refused.
+            */
+            const unsigned long long heads = HEADS, layer = static_cast<unsigned long long>(layer_index);
+            if (!(vocab_bound > eos_id && table_base > 1 && table_base <= (1u << 24) && layer_index >= 0 &&
+                  layer_index <= 4096 &&
+                  heads * (table_base - 1) + 2 * layer * heads * heads + heads * (heads - 1) <= (1u << 24)))
+                throw serialization_error("The ngram_embeddings_ read has a geometry out of its bounds.");
+            std::vector<uint64_t> multipliers, sizes, offsets;
+            impl::ngram_hash_tables(static_cast<uint64_t>(vocab_bound), NGRAM_, HEADS_PER_NGRAM_, table_base,
+                layer_index, seed, multipliers, sizes, offsets);
+            const unsigned long long rows = offsets.back() + sizes.back();
+            if (rows > (1u << 24) || S < 0 || S % STREAMS_ != 0 || static_cast<unsigned long long>(S) > params.size())
+                throw serialization_error("The ngram_embeddings_ read has a geometry out of its bounds.");
+            const unsigned long long s = static_cast<unsigned long long>(S), d = s / STREAMS_;
+            const unsigned long long expected = s == 0 ? 0 : rows * HEAD_DIM_ + WIDTH * s + WIDTH * d + 3 * s +
+                s * KERNEL_;
+            if (params.size() != expected)
+                throw serialization_error("The parameters of the ngram_embeddings_ read do not match its geometry.");
+            item.vocab_bound = vocab_bound;
+            item.eos_id = eos_id;
+            item.table_base = table_base;
+            item.layer_index = layer_index;
+            item.seed = seed;
+            item.eps = eps;
+            item.S = S;
+            item.params = std::move(params);
+            item.learning_rate_multiplier = learning_rate_multiplier;
+            item.weight_decay_multiplier = weight_decay_multiplier;
+            item.multipliers.swap(multipliers);
+            item.sizes.swap(sizes);
+            item.offsets.swap(offsets);
             item.D = item.S / STREAMS_;
             item.ones.set_size(1, 1, 1, item.D);
             item.ones = 1;

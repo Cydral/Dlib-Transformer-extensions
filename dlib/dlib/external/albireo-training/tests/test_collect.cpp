@@ -892,8 +892,70 @@ namespace
         check(reasons["link.txt"] == "link" && reasons["linkdir"] == "link" && !reasons.count("linkdir/inner.md"),
             "links are reported and never followed");
 #endif
-        check(counts.admitted == 4 && counts.refused_folders == 2, "the counts of the walk");
+        check(counts.admitted == 4 && counts.refused_folders == 2 && counts.refused_ranks.empty(),
+            "the counts of the walk");
+        {
+            /*
+                The roots that read nothing are told by their ranks (0.14.0): a missing one, a file in place of one,
+                and one that an exclusion covers.
+            */
+            inventory_scope four;
+            four.roots = {join_path(root, "missing-folder"), join_path(root, "sub"), join_path(root, "c.txt"),
+                join_path(root, "excluded")};
+            four.excluded = {join_path(root, "excluded")};
+            const inventory_counts c = walk_inventory(four, policy, now_unix(),
+                [](const file_facts&, const std::string&) { return true; });
+            check(c.refused_roots == 2 && c.refused_ranks == std::vector<size_t>{0, 2, 3} && c.admitted == 1,
+                "the roots that read nothing are told by their ranks, a root an exclusion covers included");
+        }
         check(std::is_sorted(order.begin(), order.end()), "the walk goes in the order of the names");
+        {
+            /*
+                A walk that resumes after a file it listed (0.15.0) lists the files that follow it in the order of the
+                walk, those of a later root included, and the roots before its own tell only that they read nothing.
+            */
+            const std::string second = join_path(work, "docs-two");
+            make_dirs(join_path(second, "deep/er"));
+            write_bytes(join_path(second, "deep/er/one.txt"), english);
+            write_bytes(join_path(second, "deep/two.txt"), english);
+            write_bytes(join_path(second, "three.txt"), english);
+            inventory_scope two = scope;
+            two.roots = {join_path(work, "missing-root"), root, second};
+            std::vector<std::pair<size_t, std::string>> whole;
+            walk_inventory(two, policy, now_unix(), [&](const file_facts& f, const std::string&) {
+                whole.emplace_back(f.root, f.path);
+                return true;
+            });
+            bool same = whole.size() > 8;
+            for (size_t k = 0; k < whole.size() && same; ++k)
+            {
+                inventory_scope resumed = two;
+                resumed.resume_root = whole[k].first;
+                resumed.resume_path = whole[k].second;
+                std::vector<std::pair<size_t, std::string>> rest;
+                const inventory_counts told = walk_inventory(resumed, policy, now_unix(),
+                    [&](const file_facts& f, const std::string&) {
+                        rest.emplace_back(f.root, f.path);
+                        return true;
+                    });
+                same = rest == std::vector<std::pair<size_t, std::string>>(whole.begin() + k + 1, whole.end()) &&
+                    told.refused_ranks == std::vector<size_t>{0};
+            }
+            // After a file deleted since, the walk goes on with the names that follow it; after a folder's last file,
+            // with the names after that folder.
+            inventory_scope gone = two;
+            gone.resume_root = 2;
+            gone.resume_path = join_path(second, "deep/er/zero.txt");
+            std::vector<std::string> after_gone;
+            walk_inventory(gone, policy, now_unix(), [&](const file_facts& f, const std::string&) {
+                after_gone.push_back(f.path);
+                return true;
+            });
+            // The paths as the walk writes them, with the separators of the system.
+            check(same && after_gone == std::vector<std::string>{join_path(join_path(second, "deep"), "two.txt"),
+                join_path(second, "three.txt")}, "a walk resumes after the file it names, in the order of the walk, "
+                "a file deleted since or a later root included (" + std::to_string(whole.size()) + " files)");
+        }
         check(path_within(join_path(root, "sub/x"), root) && !path_within(root + "x", root),
             "a folder holds its children, not its namesakes");
         // The folders that may keep a short name of Windows, and the roots such a folder may meet (D20).
@@ -961,6 +1023,9 @@ namespace
         n = c.update(scope, now_unix(), read, nullptr);
         check(n.unchanged > 0 && n.added == 0 && n.removed == 0 && reads == 0 && n.used == 3,
             "an inventory without change reads nothing");
+        // A file set aside for a reason of two words keeps its entry from one inventory to the next.
+        check(n.excluded == 0 && n.aside["too_old"] == 1,
+            "a file set aside as too old stays so without a new decision");
 
         // A change, a deletion and a new duplicate.
         write_bytes(join_path(root, "c.txt"), std::string(english) + " It was extended.");
@@ -969,6 +1034,84 @@ namespace
         n = c.update(scope, now_unix(), read, nullptr);
         check(n.added == 1 && n.removed == 1 && n.used == 3 && reads == 1,
             "a changed document is read again and a deleted one leaves the corpus");
+
+        /*
+            A document a program writes now waits until its writing settled, and one another program wrote while it
+            was read is read again at the next inventory, its facts unchanged (0.14.0).
+        */
+        {
+            const std::string settled_root = join_path(work, "settled");
+            make_dirs(settled_root);
+            write_bytes(join_path(settled_root, "fresh.txt"), english);
+            write_bytes(join_path(settled_root, "moving.txt"), french);
+            inventory_scope settled_scope;
+            settled_scope.roots = {settled_root};
+            const std::string settled_session = new_identifier();
+            corpus_builder settled(j, ws, settled_session, data_key, journal_key, policy);
+            settled.set_settle(settle_seconds);
+            size_t settled_reads = 0;
+            bool moving = true;
+            const corpus_builder::reader writing = [&](const file_facts& f) {
+                ++settled_reads;
+                std::string bytes;
+                read_file(f.path, bytes);
+                extraction x = extract_text(bytes, family_of(f.path));
+                if (moving && f.path.find("moving") != std::string::npos)
+                {
+                    x.reason = "changing";
+                    x.text.clear();
+                }
+                return x;
+            };
+            const int64_t t0 = now_unix();
+            corpus_builder::counts a = settled.update(settled_scope, t0, writing, nullptr);
+            check(a.used == 0 && a.reasons["recent"] == 2 && settled_reads == 0,
+                "documents changed a moment ago wait until their writing settled");
+            a = settled.update(settled_scope, t0 + settle_seconds + 1, writing, nullptr);
+            check(a.used == 1 && a.reasons["changing"] == 1 && settled_reads == 2,
+                "a document written during its reading is set aside as changing");
+            moving = false;
+            settled_reads = 0;
+            a = settled.update(settled_scope, t0 + settle_seconds + 2, writing, nullptr);
+            check(a.used == 2 && settled_reads == 1, "a document set aside as changing is read again at the next "
+                "inventory, its facts unchanged");
+            // A document dated far ahead of the clock, which its writing cannot explain, is read.
+            write_bytes(join_path(settled_root, "ahead.txt"), std::string(english) + " Dated ahead.");
+            a = settled.update(settled_scope, t0 - 10 * settle_seconds, writing, nullptr);
+            check(a.used == 3 && a.reasons["recent"] == 0, "a date ahead of the clock keeps no document out");
+            /*
+                The facts the walk listed are those the reading checks (0.14.0) outside Windows, whose entries of
+                folders may lag behind a file: a document written since the walk is changing, and read with its new
+                facts.
+            */
+#if !defined(_WIN32)
+            file_facts listed_facts;
+            inventory_scope one_root;
+            one_root.roots = {settled_root};
+            walk_inventory(one_root, policy, now_unix(), [&](const file_facts& f, const std::string&) {
+                if (f.path.find("fresh") != std::string::npos)
+                    listed_facts = f;
+                return true;
+            });
+            write_bytes(join_path(settled_root, "fresh.txt"), std::string(english) + " Written after the walk.");
+            std::string fresh_bytes, fresh_reason;
+            const bool stale_read = read_document_bytes(listed_facts.path, 1 << 20, fresh_bytes, fresh_reason,
+                &listed_facts);
+            const std::string stale_reason = fresh_reason;
+            file_facts now_facts;
+            walk_inventory(one_root, policy, now_unix(), [&](const file_facts& f, const std::string&) {
+                if (f.path.find("fresh") != std::string::npos)
+                    now_facts = f;
+                return true;
+            });
+            check(!listed_facts.path.empty() && !stale_read && stale_reason == "changing" &&
+                  read_document_bytes(now_facts.path, 1 << 20, fresh_bytes, fresh_reason, &now_facts) &&
+                  fresh_bytes.find("Written after the walk") != std::string::npos,
+                "a document written since the walk listed it is changing, and read with the facts of a new walk");
+#endif
+            ws.purge(settled_session);
+            j.erase_documents(settled_session);
+        }
 
         // An inventory stopped in its walk removes no document from the corpus, and one stopped at the reading of a
         // document none of those it lists.
@@ -1306,6 +1449,354 @@ namespace
             "the purge erases the corpus and its journal");
     }
 
+    void test_near_duplicates(const std::string& work)
+    {
+        /*
+            The near duplicates (0.15.0): a text with a few words changed stays out of the corpus while the text it
+            resembles is there, and takes its place once it left; the documents of a corpus kept from an earlier
+            release take their signatures from their sealed texts; without the setting, none stays out for it.
+        */
+        const std::string root = join_path(work, "near");
+        const std::string wsroot = join_path(work, "near-ws");
+        make_dirs(root);
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(wsroot, install);
+        journal j(join_path(work, "near-state/training.db"));
+        workspace ws(wsroot, install, j, 64 << 20);
+        const std::string session = new_identifier();
+        const std::string data_key = random_bytes(32), journal_key = random_bytes(32);
+        effective_policy policy = default_policy();
+        policy.max_age_days = 3650;
+        policy.pseudonymize = false;
+        policy.languages.clear();
+        // Words of letters alone, distinct: a number written in the letters from a to j.
+        const auto word = [](const char* head, int number) {
+            std::string w = head;
+            for (const char digit : std::to_string(number))
+                w += static_cast<char>('a' + (digit - '0'));
+            return w;
+        };
+        std::string base, edited, other;
+        for (int i = 0; i < 240; ++i)
+        {
+            const std::string w = word("w", i * 7919 % 100003);
+            const char* const end = i % 12 == 11 ? ".\n" : " ";
+            base += w + end;
+            // Two words changed: 10 sequences of five words of 236 differ, a similarity of 226 / 246.
+            edited += (i % 120 == 60 ? std::string("changed") : w) + end;
+            other += word("t", i * 104729 % 100019) + end;
+        }
+        write_bytes(join_path(root, "base.txt"), base);
+        write_bytes(join_path(root, "edit.txt"), edited);
+        write_bytes(join_path(root, "other.txt"), other);
+        inventory_scope scope;
+        scope.roots = {root};
+        size_t reads = 0;
+        const corpus_builder::reader read = [&](const file_facts& f) {
+            ++reads;
+            std::string bytes;
+            read_file(f.path, bytes);
+            return extract_text(bytes, family_of(f.path));
+        };
+        // A corpus without the setting, as an earlier release built it: every text in it, without signature.
+        corpus_builder kept(j, ws, session, data_key, journal_key, policy);
+        corpus_builder::counts n = kept.update(scope, now_unix(), read, nullptr);
+        bool unsigned_entries = true;
+        for (const document_entry& e : kept.entries())
+            unsigned_entries = unsigned_entries && e.signature.empty();
+        check(n.used == 3 && n.added == 3 && unsigned_entries,
+            "without the setting, a near duplicate enters the corpus");
+        // With it, the kept documents take their signatures from their sealed texts, nothing read again.
+        corpus_builder c(j, ws, session, data_key, journal_key, policy);
+        c.set_near_duplicates(near_duplicate_similarity);
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        std::string original, near_of;
+        bool signed_entries = true;
+        for (const document_entry& e : c.entries())
+        {
+            if (e.decision == "used")
+                signed_entries = signed_entries && e.signature.size() == 4 * dlib::minhash_size;
+            if (e.path == join_path(root, "base.txt"))
+                original = c.document_id(e.path);
+            if (e.reason == "near_duplicate")
+                near_of = e.original;
+        }
+        check(reads == 0 && n.used == 2 && n.removed == 1 && n.reasons["near_duplicate"] == 1 && signed_entries &&
+            !original.empty() && near_of == original, "the documents kept from an earlier release take their "
+            "signatures from their sealed texts, and a near duplicate among them leaves the corpus (" +
+            std::to_string(reads) + " read, " + std::to_string(n.used) + " used)");
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(reads == 0 && n.used == 2 && n.excluded == 0 && n.aside["near_duplicate"] == 1,
+            "a near duplicate stays out without a new reading");
+        // Its original leaves: the near duplicate is read again and takes its place.
+        std::remove(join_path(root, "base.txt").c_str());
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(reads == 1 && n.used == 2 && n.added == 1 && n.removed == 1,
+            "a near duplicate whose original left the corpus takes its place");
+        // A text read anew that resembles a document of the corpus stays out; another text enters.
+        write_bytes(join_path(root, "base.txt"), base);
+        write_bytes(join_path(root, "fresh.txt"), std::string("A short note on another subject, written apart.\n"));
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(reads == 2 && n.used == 3 && n.added == 1 && n.reasons["near_duplicate"] == 1,
+            "a text read anew that resembles a document of the corpus stays out of it");
+        // Without the setting, the near duplicates come back.
+        corpus_builder plain(j, ws, session, data_key, journal_key, policy);
+        reads = 0;
+        n = plain.update(scope, now_unix(), read, nullptr);
+        check(reads == 1 && n.used == 4 && n.added == 1, "without the setting, the near duplicates come back");
+        /*
+            With the setting again, the near duplicate leaves the corpus; its original rewritten with another text, the
+            near duplicate is read again, at the same inventory when the walk lists it after its original and at the
+            next one otherwise, and enters the corpus.
+        */
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        const bool out_again = reads == 0 && n.used == 3 && n.reasons["near_duplicate"] == 1;
+        std::string rewritten;
+        for (int i = 0; i < 240; ++i)
+            rewritten += word("r", i * 7907 % 100043) + (i % 12 == 11 ? ".\n" : " ");
+        write_bytes(join_path(root, "edit.txt"), rewritten);
+        reads = 0;
+        c.update(scope, now_unix(), read, nullptr);
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(out_again && reads == 2 && n.used == 4 && n.aside["near_duplicate"] == 0, "a near duplicate whose "
+            "original holds another text is read again, and enters the corpus (" + std::to_string(reads) + " read)");
+        // A near duplicate of a document edited slightly stays one: read again once, its entry rewritten, no more.
+        std::string near_text, base_edited;
+        for (int i = 0; i < 240; ++i)
+        {
+            const std::string w = word("w", i * 7919 % 100003);
+            const char* const end = i % 12 == 11 ? ".\n" : " ";
+            near_text += (i == 30 ? std::string("other") : w) + end;
+            base_edited += (i == 200 ? std::string("slightly") : w) + end;
+        }
+        write_bytes(join_path(root, "near.txt"), near_text);
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        const bool near_out = reads == 1 && n.reasons["near_duplicate"] == 1;
+        write_bytes(join_path(root, "base.txt"), base_edited);
+        reads = 0;
+        c.update(scope, now_unix(), read, nullptr);
+        const size_t edited_reads = reads;
+        reads = 0;
+        c.update(scope, now_unix(), read, nullptr);
+        const size_t settled_reads = reads;
+        reads = 0;
+        n = c.update(scope, now_unix(), read, nullptr);
+        check(near_out && edited_reads + settled_reads == 2 && reads == 0 && n.aside["near_duplicate"] == 1,
+            "a near duplicate of a document edited slightly is read again once, and then no more (" +
+            std::to_string(edited_reads) + ", " + std::to_string(settled_reads) + " and " + std::to_string(reads) +
+            " read)");
+    }
+
+    void test_resumed_inventory(const std::string& work)
+    {
+        /*
+            An inventory stopped resumes where it stopped (0.15.0): its walk after the last file it sealed, or its
+            decisions after the last count it sealed; a listing of another digest, too old, or after a plain update,
+            goes.
+        */
+        const std::string root = join_path(work, "resumed");
+        for (int folder = 0; folder < 3; ++folder)
+            for (int file = 0; file < 4; ++file)
+            {
+                make_dirs(join_path(root, "f" + std::to_string(folder)));
+                write_bytes(join_path(root, "f" + std::to_string(folder) + "/d" + std::to_string(file) + ".txt"),
+                    std::string(english) + " Folder " + std::to_string(folder) + ", file " + std::to_string(file) +
+                    ".");
+            }
+        const std::string wsroot = join_path(work, "resumed-ws");
+        const std::string install = to_hex(random_bytes(16));
+        workspace::create(wsroot, install);
+        journal j(join_path(work, "resumed-state/training.db"));
+        workspace ws(wsroot, install, j, 64 << 20);
+        const std::string session = new_identifier();
+        effective_policy policy = default_policy();
+        policy.max_age_days = 3650;
+        policy.pseudonymize = false;
+        inventory_scope scope;
+        scope.roots = {root};
+        size_t visited = 0, reads = 0, walks = 0;
+        size_t stop_after_visits = 0, stop_after_reads = 0;
+        corpus_builder::walk_mark asked;
+        const corpus_builder::resumable_walker walk = [&](const corpus_builder::walk_mark& from,
+            const corpus_builder::visitor& visit) {
+            ++walks;
+            asked = from;
+            inventory_scope s = scope;
+            s.resume_root = from.root;
+            s.resume_path = from.path;
+            walk_inventory(s, policy, now_unix(), [&](const file_facts& f, const std::string& why) {
+                if (stop_after_visits > 0 && visited >= stop_after_visits)
+                    throw inventory_stopped("the service stops");
+                ++visited;
+                return visit(f, why);
+            });
+        };
+        const corpus_builder::reader read = [&](const file_facts& f) {
+            if (stop_after_reads > 0 && reads >= stop_after_reads)
+                throw inventory_stopped("the service stops");
+            ++reads;
+            std::string bytes;
+            read_file(f.path, bytes);
+            return extract_text(bytes, family_of(f.path));
+        };
+        const std::string digest = walk_digest(scope, policy);
+        corpus_builder c(j, ws, session, random_bytes(32), random_bytes(32), policy);
+        c.set_walk_part(4);
+        // The walk stops at its seventh file: one part of four sealed.
+        stop_after_visits = 6;
+        bool stopped = false;
+        try { c.update(walk, digest, now_unix(), read, nullptr); }
+        catch (const inventory_stopped&) { stopped = true; }
+        const bool sealed_part = j.walk_parts(session).size() == 2;
+        stop_after_visits = 0;
+        visited = 0;
+        reads = 0;
+        corpus_builder::counts n = c.update(walk, digest, now_unix(), read, nullptr);
+        check(stopped && sealed_part && asked.path == join_path(join_path(root, "f0"), "d3.txt") && asked.listed == 4 &&
+              visited == 8 && n.listed == 12 && n.used == 12 && reads == 12 && j.walk_parts(session).empty() &&
+              n.resumed == 4 && !n.resumed_walked,
+            "an inventory stopped in its walk walks after the last file it sealed, and removes its listing at its end "
+            "(" + std::to_string(visited) + " files walked again)");
+        // Twelve new files; the reading stops at the seventh: the next inventory walks nothing and decides on.
+        for (int file = 0; file < 12; ++file)
+            write_bytes(join_path(root, "f1/n" + std::to_string(10 + file) + ".txt"),
+                std::string(french) + " Nouveau " + std::to_string(file) + ".");
+        walks = 0;
+        reads = 0;
+        stop_after_reads = 6;
+        stopped = false;
+        try { c.update(walk, digest, now_unix(), read, nullptr); }
+        catch (const inventory_stopped&) { stopped = true; }
+        const size_t read_before = reads;
+        stop_after_reads = 0;
+        walks = 0;
+        reads = 0;
+        n = c.update(walk, digest, now_unix(), read, nullptr);
+        check(stopped && read_before == 6 && walks == 0 && reads >= 6 && reads < 12 && n.used == 24 &&
+              n.examined == 24 && n.resumed == 24 && n.resumed_walked, "an inventory stopped at its readings decides "
+              "on without walking again, from the last count it sealed (" + std::to_string(reads) + " read again)");
+        // Another digest, or a listing too old, is walked anew; a plain update removes the listing it finds.
+        const auto stop_in_walk = [&] {
+            stop_after_visits = 3;
+            visited = 0;
+            try { c.update(walk, digest, now_unix(), read, nullptr); }
+            catch (const inventory_stopped&) {}
+            stop_after_visits = 0;
+            visited = 0;
+        };
+        stop_in_walk();
+        c.set_walk_part(2);
+        stop_in_walk();
+        const bool partial = !j.walk_parts(session).empty();
+        n = c.update(walk, "another scope", now_unix(), read, nullptr);
+        const bool other_digest = asked.path.empty() && visited == 24;
+        stop_in_walk();
+        visited = 0;
+        n = c.update(walk, digest, now_unix() + 2 * walk_resume_seconds, read, nullptr);
+        const bool too_old = asked.path.empty() && visited == 24;
+        stop_in_walk();
+        c.update([&](const corpus_builder::visitor& visit) { walk(corpus_builder::walk_mark(), visit); }, now_unix(),
+            read, nullptr);
+        check(partial && other_digest && too_old && j.walk_parts(session).empty() && n.used == 24,
+            "a listing of another digest or too old is walked anew, and a plain inventory removes it");
+        // A listing whose seal does not open is walked anew.
+        stop_in_walk();
+        std::vector<std::pair<long long, std::string>> parts = j.walk_parts(session);
+        parts[1].second[parts[1].second.size() / 2] ^= 1;
+        j.put_walk(session, {parts[1]});
+        visited = 0;
+        n = c.update(walk, digest, now_unix(), read, nullptr);
+        check(asked.path.empty() && visited == 24 && n.used == 24, "a listing whose seal does not open is walked anew");
+        // A part of another listing, under the same number, does not open: the listing is walked anew.
+        stop_in_walk();
+        const std::vector<std::pair<long long, std::string>> former = j.walk_parts(session);
+        c.update(walk, "a plain scope", now_unix(), read, nullptr);
+        stop_in_walk();
+        std::vector<std::pair<long long, std::string>> latter = j.walk_parts(session);
+        bool swapped = false;
+        for (const auto& p : former)
+            if (p.first == 1)
+            {
+                j.put_walk(session, {p});
+                swapped = true;
+            }
+        visited = 0;
+        n = c.update(walk, digest, now_unix(), read, nullptr);
+        check(swapped && latter.size() == former.size() && asked.path.empty() && visited == 24 && n.used == 24,
+            "a part of another listing does not open, and the listing is walked anew");
+        /*
+            A walk bounded in files counts those its listing holds, as the service bounds the collector: taken up
+            after four files, a bound of eight lists four more.
+        */
+        const size_t bound = 8;
+        const corpus_builder::resumable_walker bounded = [&](const corpus_builder::walk_mark& from,
+            const corpus_builder::visitor& visit) {
+            asked = from;
+            inventory_scope s = scope;
+            s.resume_root = from.root;
+            s.resume_path = from.path;
+            s.max_files = bound - std::min(bound, from.walk_listed);
+            walk_inventory(s, policy, now_unix(), [&](const file_facts& f, const std::string& why) {
+                if (stop_after_visits > 0 && visited >= stop_after_visits)
+                    throw inventory_stopped("the service stops");
+                ++visited;
+                return visit(f, why);
+            });
+        };
+        stop_after_visits = 5;
+        visited = 0;
+        stopped = false;
+        try { c.update(bounded, digest, now_unix(), read, nullptr); }
+        catch (const inventory_stopped&) { stopped = true; }
+        stop_after_visits = 0;
+        visited = 0;
+        n = c.update(bounded, digest, now_unix(), read, nullptr);
+        check(stopped && asked.walk_listed == 4 && visited == 4 && n.listed == 8 && n.resumed == 4,
+            "a walk bounded in files counts those its listing holds as it resumes (" + std::to_string(n.listed) +
+            " listed)");
+        // A listing taken up whose walk had ended with no file tells it before its removals, alone.
+        const std::string empty_root = join_path(work, "resumed-empty");
+        make_dirs(empty_root);
+        inventory_scope nothing;
+        nothing.roots = {empty_root};
+        const corpus_builder::resumable_walker walk_nothing = [&](const corpus_builder::walk_mark& from,
+            const corpus_builder::visitor& visit) {
+            inventory_scope s = nothing;
+            s.resume_root = from.root;
+            s.resume_path = from.path;
+            walk_inventory(s, policy, now_unix(), visit);
+        };
+        corpus_builder d(j, ws, new_identifier(), random_bytes(32), random_bytes(32), policy);
+        bool stop_first = true;
+        std::vector<corpus_builder::counts> told;
+        d.set_progress([&](const corpus_builder::counts& k) {
+            told.push_back(k);
+            if (stop_first)
+            {
+                stop_first = false;
+                throw inventory_stopped("the service stops");
+            }
+        });
+        bool stopped_nothing = false;
+        try { d.update(walk_nothing, walk_digest(nothing, policy), now_unix(), read, nullptr); }
+        catch (const inventory_stopped&) { stopped_nothing = true; }
+        told.clear();
+        d.update(walk_nothing, walk_digest(nothing, policy), now_unix(), read, nullptr);
+        check(stopped_nothing && told.size() >= 2 && told[0].before_removals && told[0].resumed_walked &&
+            told[0].resumed == 0 && !told[1].before_removals, "a listing taken up whose walk had ended with no file "
+            "tells it before its removals, in a report of its own");
+        // The purge of the session removes its listing with its documents.
+        stop_in_walk();
+        j.erase_documents(session);
+        check(j.walk_parts(session).empty(), "the purge of a session removes the listing of its inventory");
+    }
+
 #if !defined(_WIN32)
     // Starts a program with its standard input and output on pipes.
     pid_t spawn(const std::string& program, int& to_child, int& from_child)
@@ -1358,6 +1849,25 @@ namespace
                 return true;
             });
         check(remote == local && c.admitted == 4, "the collector walks the tree as the core does");
+        // A walk that resumes through the pipes (0.15.0): the files after the one named, each with its root.
+        {
+            inventory_scope resumed = scope;
+            resumed.resume_root = 0;
+            resumed.resume_path = join_path(root, "c.txt");
+            std::vector<std::string> expected, given;
+            for (const auto& kv : local)
+                if (kv.first > resumed.resume_path)
+                    expected.push_back(kv.first);
+            bool ranks = true;
+            client.inventory(resumed, policy, now, [&](const file_facts& f, const std::string&) {
+                given.push_back(f.path);
+                ranks = ranks && f.root == 0;
+                return true;
+            });
+            std::sort(given.begin(), given.end());
+            check(!given.empty() && given == expected && ranks,
+                "the collector resumes a walk after the file named, each file with the rank of its root");
+        }
         file_facts doc;
         doc.path = join_path(root, "a.docx");
         const extraction x = client.read(doc, 1 << 20);
@@ -1445,6 +1955,14 @@ namespace
             json end = json::object();
             end["type"] = "end";
             for (const char* k : {"folders", "files", "admitted", "refused_folders", "refused_roots"}) end[k] = 0;
+            end["refused_ranks"] = json::parse_or_null("[7]");
+            peer.send(end.dump());
+        }), "a root that reads nothing out of the scope breaks it");
+        check(lying([&](channel& peer) {
+            json end = json::object();
+            end["type"] = "end";
+            for (const char* k : {"folders", "files", "admitted", "refused_folders", "refused_roots"}) end[k] = 0;
+            end["refused_ranks"] = json::array();
             peer.send(end.dump());
             std::string request;
             peer.receive(request);
@@ -1542,6 +2060,8 @@ int main(int argc, char** argv)
             check(false, "the collector program is missing: " + program);
 #endif
         test_corpus(work);
+        test_near_duplicates(work);
+        test_resumed_inventory(work);
     }
     catch (const std::exception& e)
     {

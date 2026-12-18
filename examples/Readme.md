@@ -93,7 +93,7 @@ Across the full example suite, the repository now covers:
 4. [`slm_transformer_configs_ex.cpp`](#slm_transformer_configs_excpp)  
    Unified pipeline over pre-configured architectures (**MoE / HRM**).
 5. [`slm_cygnus_foundation_ex.cpp`](#slm_cygnus_foundation_excpp) and [`slm_cygnus_instruct_ex.cpp`](#slm_cygnus_instruct_excpp)  
-   A full **foundation then instruct** pipeline for a compact GQA + MoE model family.
+   A full **foundation then instruct** pipeline for Cygnus, the hybrid small language models defined in the core of the library.
 6. [`slm_enwiki_train_ex.cpp`](#slm_enwiki_train_excpp)  
    Longer-corpus training and context-window management.
 7. [`slm_hrm_arc_puzzle_ex.cpp`](#slm_hrm_arc_puzzle_excpp) and [`slm_hrm_sudoku_ex.cpp`](#slm_hrm_sudoku_excpp)  
@@ -114,7 +114,7 @@ Then the interoperability and specialization track, which can be read independen
 13. `slm_vit_classify_ex.cpp` and `slm_vit_ssl_ex.cpp`  
    Train a Vision Transformer **from scratch**, with labels and without.
 14. `slm_distill_ex.cpp`  
-   Raise a new model by **distillation**, in three steps.
+   Raise a new model by **distillation**, in three steps, on the teacher's tokenizer or on one of its own.
 15. `slm_extended_memory_ex.cpp`  
    Run a model **larger than the card**, by making device residency a scheduling problem.
 16. [`slm_document_anonymizer_ex.cpp`](#slm_document_anonymizer_excpp)  
@@ -663,6 +663,9 @@ The transfer is bounded by the corpus, and the example says so plainly: the teac
 2. **Record the teacher.** Its top-k logits at every position go into a trace file. This pass is the expensive one, and it is paid **once per corpus rather than once per student**: several students of different shapes can be raised on the same recording.
 3. **Train the student.** Neither the teacher nor the corpus is needed again.
 
+### A student with a tokenizer of its own
+The same three steps raise a student whose vocabulary is not the teacher's: `--emit-student --student-tokenizer s.gguf` takes the tokenizer of another model, whose weights are not read; `--record-chunks` has the teacher read the text of each window of the student from its first token, as the student reads it, and keeps for each chunk of text both tokenizations write alike the probability the teacher gives it after the same text; `--train-chunks` trains the student on its own targets and on those chunks, from one recording or several, $\mathcal{L} = \alpha \cdot \mathrm{chunks} + (1-\alpha) \cdot \mathrm{hard}$, the chunk term being the binary divergence of approximate likelihood matching at a temperature of 100 by default. What comes out keeps the student's own tokenizer in its archive.
+
 ### Main technical choices
 - The loss mixes both terms, $\mathcal{L} = \alpha T^2 \cdot \mathrm{soft} + (1-\alpha) \cdot \mathrm{hard}$. The temperature flattens both distributions so that what the teacher thinks of unlikely tokens becomes visible; the $T^2$ keeps the two terms comparable as $T$ varies.
 - **Raw logits** are stored rather than probabilities, so a temperature can still be chosen at training time.
@@ -722,6 +725,9 @@ With `--arch transformer --stage both`, the decoder (47,776 parameters) predicts
 With every method, `--trim` sets aside, at each coordinate, that fraction of the students with the lowest values and as many with the highest before the mean (the coordinate-wise trimmed mean): with the three students of the example any trimming keeps the median, so it serves larger federations, where it holds a coordinate within the values of the honest students as long as the hostile ones are no more numerous than those trimmed at each end.
 
 Every stage of the consolidation has a switch on the command line (`--curvature-mix`, `--consensus`, `--spectral`, `--norm-bound`, `--multipliers`, `--outer-lr`, `--outer-momentum`, `--trim`), and `--text` takes any text to learn.
+
+### Fragments
+`--fragments n` synchronizes the model by fragments (Streaming DiLoCo, Douillard et al., 2025): `parameter_fragments` splits the blocks of the parameters into n fragments that each spread over the depth of the network, and round r synchronizes fragment r modulo n. Each student keeps training a state of its own across the rounds and sends the outer gradient of the fragment of the round (`outer_delta()`), with the curvature of that fragment alone; the master consolidates the fragment with a momentum of its own (`delta_consolidator::consolidate()` with the blocks of the fragment) and publishes its direction on it, and each student merges the fragment into its own state, keeping the share `--mixing` of its own values (`mix_parameters()`, 0 by default). With `--arch transformer --methods curvature_consensus`, forty rounds of twenty-five steps end at a loss of 0.032 when every parameter is synchronized at each round (5,405 KiB sent by the students, 4,975 KiB received), at 0.056 with two fragments (2,718 and 2,775 KiB) and at 0.172 with four (1,375 and 1,675 KiB); the four fragments of this decoder hold 13,632, 6,208, 10,272 and 17,664 values, the blocks of its embeddings and of its output making two of them larger. Four fragments over 166 rounds of six steps, 996 steps in all, each fragment synchronized every 24 steps, end at 0.028 for 5,696 and 5,183 KiB, below the synchronous run, and two fragments over 83 rounds of twelve steps at 0.047 for 5,647 and 5,161 KiB, above it: for nearly the bytes of the synchronous run, rounds four times as frequent, which the fragments make light, consolidate better, as long as the latency of the network allows them. A mixing of 0.5 without training during the exchange slows the convergence (0.885 with four fragments).
 
 ### The master
 It keeps its last three accepted states in `--pool`, each as a `.dat` archive and, for the decoder, a `.gguf` container, written under a temporary name and renamed. `--pause-at` and `--stop-at` show the two controls of an operator: the students pause between two steps and resume where they were, and a stop keeps the last state every replica agreed on. A student out of step asks for the state and receives it alone; a student that fails leaves the quorum.
@@ -870,17 +876,39 @@ It exists to prove that the cached path is **byte-accurate** against the uncache
 ## `slm_cygnus_foundation_ex.cpp`
 
 ### Purpose
-The **foundation pre-training** stage of the Cygnus family: compact small language models built on this library's target architecture, **Grouped Query Attention with a Mixture-of-Experts feed-forward sublayer**.
+The **foundation** stage of Cygnus, the small language models of this library: the model learns the next token on a corpus and writes `cygnus_<size>_foundation.dat`, the network with its tokenizer, which the instruct stage reads.
 
 ### What the example teaches
-Sparse routing means only a fraction of the parameters activate per token, so a model can hold capacity it does not pay for at every step. Combined with GQA, which shares key and value heads across query heads, this is the shape most recent open-weight models converge towards.
+Cygnus is defined in the core of the library, in [`decoder_models.h`](../dlib/dlib/dnn/decoder_models.h), as two sizes of one composition built with `hybrid_decoder_config`:
+- **three gated delta networks for one gated attention**: the delta networks hold what the sequence wrote so far in a state of bounded size, written by the delta rule and forgotten through a gate, and the attention layers recall any token of the window, with normalized queries and keys, a rotary embedding on half of each head and a gate on their output;
+- a **memory of n-grams** above the first layer: the n-grams of 2 and 3 tokens ending at each token are hashed into a table, whose rows a token reads without any product;
+- **squared ReLU** feed-forward sublayers for **Cygnus-S**, dense and sized for processors (37 million parameters, windows of 256 tokens), and **experts chosen token by token** beside a shared expert for **Cygnus-M**, sized for a graphics card (271 million parameters, 136 million read by a token, windows of 1,024 tokens).
+
+This program, `slm_cygnus_instruct_ex` and the federated training of Albireo-Training build their networks from these two definitions, so that a model written by one is the network the others read.
 
 ### Main technical choices
-- **Top-k routing** over independent SwiGLU experts, with the gate trained jointly.
-- A **KV cache** in the fused attention layer, for generation that stays fast as the context grows.
+- `--model s` or `--model m` (the default) chooses the size; both read the same tokenizer of 24,576 tokens, which `--build-tokenizer` trains once.
+- `configure()` of the definition gives the network what its type does not carry before its first pass: the memory of the n-grams cuts its n-grams at `</text>`, the end of a document, and the experts of Cygnus-M are balanced by a loss that their routers learn in their parameters.
+- The cycles of layers above the one that holds the memory of the n-grams are held by one `repeat` layer, so that the compiler builds their type once, whatever the depth.
+- The corpus is cut into windows that do not overlap (`build_causal_lm_dataset()`): each token is scored once per epoch, every position of a window learning from the tokens before it.
+- The tokenizer must hold the 24,576 tokens of Cygnus, which the program checks before it tokenizes anything.
 - Chunked corpus handling, so that pre-training is not bounded by memory.
-- A **topology sized for its own vocabulary**, which is the one advantage a project that builds its own tokenizer has over a project that adopts someone else's. A published small model carries a vocabulary dimensioned for the largest member of its family, and spends a third of its parameters on entries it barely needs. Every number here follows from that freedom: a head dimension of 64 because attention kernels are tiled for it, a width-to-depth ratio near the narrow-and-deep end where recent small models sit, and a vocabulary held to a sixth of the parameter count.
-- Four experts routed two at a time **store three times what they activate**. Capacity is paid for once in memory and never again at inference, which is the whole argument for the arrangement.
+
+### What the composition rests on
+Small decoders of the same depth and width (8 layers, width 128, a byte-pair vocabulary of 2,048 tokens), trained on WikiText-2 for 2 million tokens with the same schedule, gave on held-out windows:
+
+| Decoder | Parameters | Held-out loss |
+|---|---:|---:|
+| Former Cygnus-S: chained attention, adaptive computation time on SwiGLU | 1.98 M | 2.973 |
+| Fused attention, SwiGLU | 1.98 M | 2.667 |
+| Three Mamba-3 layers for one gated attention, squared ReLU | 2.12 M | 2.620 |
+| The same with the memory of n-grams | 3.21 M | 2.550 |
+| **Three gated delta networks for one gated attention, squared ReLU, memory of n-grams** | 3.20 M | **2.488** |
+| The same behind hyper-connections of two streams | 3.37 M | 2.495 |
+| Former Cygnus-M: attention, four experts chosen per window | 5.14 M | 2.797 |
+| **The composition of Cygnus with experts chosen per token** | 6.09 M | **2.459** |
+
+The memory of n-grams brought the largest gain, the delta networks came ahead of Mamba-3 and of a cycle mixing both, the hyper-connections brought none, and the adaptive computation time slowed the training without helping it at this budget.
 
 ### What `--check-tokenizer` is for
 A vocabulary is a fixed budget shared between writing systems that share nothing with each other. Latin scripts pool their subwords, so four European languages cost little more than one; every other script starts from the raw bytes, and UTF-8 spells a Han character in three of them.
@@ -897,13 +925,15 @@ The option measures it before a single step is taken, on one sentence per langua
 ## `slm_cygnus_instruct_ex.cpp`
 
 ### Purpose
-The **instruct** stage that follows the foundation model: specialization on conversational pairs, then an interactive chat mode for immediate testing.
+The **instruct** stage that follows the foundation model: it reads `cygnus_<size>_foundation.dat`, specializes it on question and answer pairs and writes `cygnus_<size>_instruct.dat`; a second run, with `--chat`, opens an interactive chat with that model.
 
 ### What the example teaches
-The two stages of the usual recipe, made explicit. A foundation model completes text; an instruct model recognizes a turn, answers it, and stops. The difference is entirely in the data and the formatting, not in the architecture.
+The two stages of the usual recipe, made explicit. A foundation model completes text; an instruct model recognizes a turn, answers it, and stops. The difference is entirely in the data and the formatting, not in the architecture: both stages build the network from the same definition of the core, `cygnus_s` or `cygnus_m`, chosen by the same `--model` option.
+
+Each conversation is split into its prompt, up to `<answer><text>`, and its response, the answer with the `</text>` that closes it. `build_supervised_finetuning_dataset()` writes one window per conversation in which only the response is scored: the prompt carries a label past the vocabulary, which the loss ignores, so that the model learns to answer and to stop, never to repeat the questions. The windows are padded after their content, which a causal model never reads back. A checkpoint left by an earlier run, in its two files `chkpt-cygnus_<size>_instruct.dat` and `chkpt-cygnus_<size>_instruct.dat_`, takes the fine-tuning on from where it stopped, which the program says; deleting them with `cygnus_<size>_instruct.dat` starts again from the foundation.
 
 ### Useful reminders
-The architecture constants **must match the foundation model exactly**. They are compile-time constants on both sides, and a mismatch is a deserialization error rather than a silent degradation — which is the desired behaviour.
+The chat reads the whole recent dialogue again at each turn in the prefill mode, which starts every state of the network from zero: the keys and values of the attention, the states of the delta networks and of their short convolutions, and the last tokens of the memory of the n-grams. Each new token then goes alone in the incremental mode.
 
 The console is set to UTF-8 on entry and restored on exit. A model trained on seven writing systems will print Cyrillic or Japanese sooner or later, and a Windows console still starts in a legacy code page where every byte above 127 becomes a different character: the output is not merely ugly, it is a different text, and a reader would conclude the model is broken rather than the console.
 

@@ -16,6 +16,7 @@
 #include "../threads.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -162,6 +163,132 @@ namespace dlib
             const auto d = dest.host();
             const auto s = src.host();
             kernels::softmax_rows(d, s, static_cast<size_t>(src.num_samples()), src.size() / src.num_samples(), false);
+            return true;
+        }
+
+    // -----------------------------------------------------------------------------------
+
+        bool cross_entropy_rows (
+            const tensor& logits,
+            tensor& grad,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            double label_smoothing,
+            double z_loss_weight,
+            double& loss
+        )
+        {
+            if (!is_available()) return false;
+            DLIB_CASSERT(logits.size() > 0);
+            const long width = logits.nc();
+            const long count = static_cast<long>(logits.size() / static_cast<size_t>(width));
+            DLIB_CASSERT(logits.k() == 1 && have_same_dimensions(grad, logits));
+            DLIB_CASSERT(rows.size() == targets.size());
+            for (size_t i = 0; i < rows.size(); ++i)
+                DLIB_CASSERT(0 <= rows[i] && rows[i] < count && targets[i] < static_cast<unsigned long>(width),
+                    "row " << rows[i] << " of " << count << ", target " << targets[i] << " of " << width);
+            loss = 0;
+            if (rows.empty())
+                return true;
+            // The weights of compute_loss_cross_entropy_per_token, the mean over the positions folded into each row.
+            // A vocabulary of one class has no other class to smooth towards: its target keeps the whole mass.
+            const float smooth_target =
+                label_smoothing > 0 && width > 1 ? 1.0f - static_cast<float>(label_smoothing) : 1.0f;
+            const float smooth_other = label_smoothing > 0 && width > 1 ?
+                static_cast<float>(label_smoothing / (width - 1)) : 0.0f;
+            const float zw = static_cast<float>(z_loss_weight);
+            const float inv_valid = 1.0f / static_cast<float>(rows.size());
+            const float floor = std::log(1e-10f);
+            const float* z = logits.host();
+            float* g = grad.host();
+            std::vector<double> parts(rows.size());
+            parallel_for(0, static_cast<long>(rows.size()), [&](long i)
+            {
+                const size_t base = static_cast<size_t>(rows[i]) * static_cast<size_t>(width);
+                const float* x = z + base;
+                const unsigned long target = targets[i];
+                const float lse = kernels::log_sum_exp(x, static_cast<size_t>(width));
+                const float z_grad_scale = zw > 0 ? 2.0f * zw * lse : 0.0f;
+                kernels::set_scaled_exp(g + base, x, static_cast<size_t>(width), lse, inv_valid * (1 + z_grad_scale),
+                    -inv_valid * smooth_other);
+                g[base + target] += inv_valid * (smooth_other - smooth_target);
+                // The log of each probability, x - lse, floored at log(1e-10) as the host floors the probability.
+                const double at_target = std::max(x[target] - lse, floor);
+                double part = -smooth_target * at_target;
+                if (smooth_other > 0)
+                    part -= smooth_other *
+                        (kernels::floored_sum(x, static_cast<size_t>(width), lse, floor) - at_target);
+                if (zw > 0)
+                    part += static_cast<double>(zw) * lse * lse;
+                parts[i] = part;
+            });
+            for (double part : parts)
+                loss += part;
+            loss *= inv_valid;
+            return true;
+        }
+
+        bool log_softmax_rows (
+            std::vector<float>& lse,
+            std::vector<float>& target_log_probs,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets
+        )
+        {
+            if (!is_available()) return false;
+            DLIB_CASSERT(logits.size() > 0);
+            const long width = logits.nc();
+            const long count = static_cast<long>(logits.size() / static_cast<size_t>(width));
+            DLIB_CASSERT(rows.size() == targets.size());
+            for (size_t i = 0; i < rows.size(); ++i)
+                DLIB_CASSERT(0 <= rows[i] && rows[i] < count && targets[i] < static_cast<unsigned long>(width),
+                    "row " << rows[i] << " of " << count << ", target " << targets[i] << " of " << width);
+            lse.assign(rows.size(), 0.0f);
+            target_log_probs.assign(rows.size(), 0.0f);
+            const float* z = logits.host();
+            parallel_for(0, static_cast<long>(rows.size()), [&](long i)
+            {
+                const float* x = z + static_cast<size_t>(rows[i]) * static_cast<size_t>(width);
+                const float l = kernels::log_sum_exp(x, static_cast<size_t>(width));
+                lse[i] = l;
+                target_log_probs[i] = static_cast<float>(static_cast<double>(x[targets[i]]) - l);
+            });
+            return true;
+        }
+
+        bool add_softmax_rows_gradient (
+            tensor& grad,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            const std::vector<float>& lse,
+            const std::vector<float>& coefficients
+        )
+        {
+            if (!is_available()) return false;
+            DLIB_CASSERT(logits.size() > 0);
+            const long width = logits.nc();
+            const long count = static_cast<long>(logits.size() / static_cast<size_t>(width));
+            DLIB_CASSERT(have_same_dimensions(grad, logits));
+            DLIB_CASSERT(rows.size() == targets.size() && rows.size() == lse.size() &&
+                rows.size() == coefficients.size());
+            for (size_t i = 0; i < rows.size(); ++i)
+                DLIB_CASSERT(0 <= rows[i] && rows[i] < count && targets[i] < static_cast<unsigned long>(width),
+                    "row " << rows[i] << " of " << count << ", target " << targets[i] << " of " << width);
+            if (rows.empty())
+                return true;
+            const float* z = logits.host();
+            float* g = grad.host();
+            parallel_for(0, static_cast<long>(rows.size()), [&](long i)
+            {
+                const float f = coefficients[i];
+                if (f == 0)
+                    return;
+                const size_t base = static_cast<size_t>(rows[i]) * static_cast<size_t>(width);
+                kernels::add_scaled_exp(g + base, z + base, static_cast<size_t>(width), lse[i], f);
+                g[base + targets[i]] -= f;
+            });
             return true;
         }
 

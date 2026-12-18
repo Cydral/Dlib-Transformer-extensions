@@ -604,6 +604,30 @@ namespace window_model
                 c.add(text("fact_participation", l), text(computer["available"].as_bool(true) ?
                     "participation_auto" : "participation_asked", l));
             }
+            /*
+                The configuration of the students (0.14.0): the revision this master gives, or the one this computer
+                received from its master, whether it applies it, what it holds otherwise and the folders of that
+                configuration that read nothing here.
+            */
+            if (roles["managed"].is_object())
+                c.add(text("fact_students_configuration", l), say("managed_given", l,
+                    {{"{r}", count(roles["managed"]["revision"].as_int(0))}}));
+            else if (roles["managed_received"].is_object())
+            {
+                const json& st = roles["managed_state"];
+                const long long applied = st["revision"].as_int(0);
+                const bool follows = s["managed_follow"].as_bool(true);
+                c.add(text("fact_master_configuration", l), !follows ? text("managed_not_followed", l) :
+                    applied > 0 ? say("managed_applied", l, {{"{r}", count(applied)}}) :
+                    text("managed_waiting", l), follows ? "" : "dim");
+                const long long deviations = static_cast<long long>(st["deviations"].size());
+                if (follows && deviations > 0)
+                    c.add(text("fact_managed_deviations", l), count(deviations));
+                const long long unread = static_cast<long long>(st["unread"].size()) +
+                    (st["import_unread"].as_bool(false) ? 1 : 0);
+                if (follows && unread > 0)
+                    c.add(text("fact_managed_unread", l), count(unread), "caution");
+            }
             return c;
         }
 
@@ -673,6 +697,11 @@ namespace window_model
                     engine = say(v.accelerator == "auto" ? "engine_auto" : v.accelerator == v.engine ? "engine_chosen" :
                         "engine_fallback", l, {{"{e}", text(engine_text(v.engine), l)}});
                 c.add(text("fact_engine", l), engine, v.engine.empty() ? "caution" : "");
+                // The memory of the card that the extended memory of the engine manages (V2RAM, 0.15.0).
+                const double extended = s["accelerator"]["extended_memory"].as_double(0);
+                if (extended > 0)
+                    c.add(text("fact_extended_memory", l), say("extended_memory_words", l,
+                        {{"{g}", decimal(extended / 1073741824.0, 1, l) + " " + text("unit_gib", l)}}));
             }
             // What the defaults of the activity took from the computer.
             const json& h = s["computer"];
@@ -735,6 +764,9 @@ namespace window_model
             c.add(text("fact_pending", l), count(pending), pending > 0 ? "info" : "");
             if (m["secure_aggregation"].as_bool(false))
                 c.add(text("fact_aggregation", l), text("aggregation_secure", l));
+            // The fragments the iterations synchronize in turn (0.16.0).
+            if (m["fragments"].as_int(1) > 1)
+                c.add(text("fact_fragments", l), say("fragments_words", l, {{"{n}", count(m["fragments"].as_int(1))}}));
             const double loss = last_validated(m);
             if (loss >= 0)
                 c.add(text("fact_last_loss", l), decimal(loss, 4, l));
@@ -854,6 +886,9 @@ namespace window_model
                 else if (state == "unavailable")
                     c.add(text("fact_writing", l), say("say_teacher_unavailable", l,
                         {{"{r}", named("reason_", te["reason"].as_string(), l)}}), "caution");
+                // A teacher the generation has not taken yet (0.11.0).
+                else if (!te["model"].as_string().empty())
+                    c.add(text("fact_writing", l), text("say_teacher_starting", l), "dim");
                 else
                     c.add(text("fact_writing", l), text("say_teacher_waiting", l), "dim");
             }
@@ -966,8 +1001,9 @@ namespace window_model
         }
 
         /*
-            The folders of the account of the window (D20): its own, those of the policy of an earlier delivery when
-            it saved none, which stay unseen, or its profile; folders out of their form read nothing.
+            The folders of the account of the window (D20): its own, those its master gives its students (0.14.0),
+            those of the policy of an earlier delivery when it saved none, which stay unseen, or its profile; folders
+            out of their form read nothing.
         */
         facts_card folders_card(const json& s, language l)
         {
@@ -978,7 +1014,8 @@ namespace window_model
             const std::string source = a["source"].as_string();
             c.note = text(!a["known"].as_bool(false) || source == "unknown" ? "folders_unknown" :
                 source == "own" ? "folders_own" : source == "former" ? "folders_former" :
-                source == "invalid" ? "folders_invalid" : "folders_profile", l);
+                source == "managed" ? "folders_managed" : source == "invalid" ? "folders_invalid" :
+                "folders_profile", l);
             c.note_tone = source == "invalid" ? "caution" : "dim";
             return c;
         }
@@ -1254,7 +1291,7 @@ namespace window_model
             json p = json::object();
             json columns = json::array();
             for (const char* key : {"column_computer", "column_identity", "column_state", "column_schema",
-                    "column_teacher", "column_contribution"})
+                    "column_teacher", "column_contribution", "column_configuration"})
                 columns.push_back(text(key, l));
             p["columns"] = columns;
             json lines = json::array();
@@ -1288,6 +1325,21 @@ namespace window_model
                 cells.push_back(e.drawn > 0 ? say(e.drawn == 1 ? "pool_contribution_one" : "pool_contribution", l,
                     {{"{s}", count(std::lround(100 * e.score))},
                     {"{n}", count(e.drawn)}}) : std::string("-"));
+                // The configuration of the students on its computer, as its last report told (0.14.0).
+                std::string configuration = "-";
+                if (e.managed)
+                {
+                    configuration = !e.managed_follow ? text("pool_managed_off", l) : e.managed_revision > 0 ?
+                        say("pool_managed_revision", l, {{"{r}", count(e.managed_revision)}}) :
+                        text("pool_managed_waiting", l);
+                    if (e.managed_deviations > 0)
+                        configuration += ", " + say(e.managed_deviations == 1 ? "pool_managed_deviation_one" :
+                            "pool_managed_deviations", l, {{"{n}", count(e.managed_deviations)}});
+                    if (e.managed_unread > 0)
+                        configuration += ", " + say(e.managed_unread == 1 ? "pool_managed_unread_one" :
+                            "pool_managed_unread", l, {{"{n}", count(e.managed_unread)}});
+                }
+                cells.push_back(configuration);
                 line["cells"] = cells;
                 lines.push_back(line);
             }
@@ -1631,7 +1683,7 @@ namespace window_model
             What the service gives the rows: the policy, the folders of the account of the window (D20), this computer,
             the relay, the master it follows and the settings of the resources.
         */
-        json values_of(const json& s, language l)
+        json values_of(const json& s, language)
         {
             json v = json::object();
             if (!service_answers(s))
@@ -1645,6 +1697,23 @@ namespace window_model
             {
                 v["computer_name"] = computer["name"].as_string();
                 v["available"] = computer["available"].as_bool(true) ? "yes" : "no";
+            }
+            // Whether this computer applies the configuration its master gives the students (0.14.0).
+            v["managed_follow"] = s["managed_follow"].as_bool(true) ? "yes" : "no";
+            /*
+                The parts the configuration this master gives holds, ticked, so that a new revision gives them again
+                unless they are unticked; every part before the first revision.
+            */
+            const json& given = roles_of(s)["managed"]["configuration"];
+            if (given.is_object())
+            {
+                static const char* const parts[][2] = {{"policy", "policy"}, {"folders", "folders"},
+                    {"resources", "activity"}, {"collection", "collection"}, {"available", "available"}};
+                std::string ticked;
+                for (const auto& p : parts)
+                    if (given.contains(p[0]))
+                        ticked += (ticked.empty() ? "" : ";") + std::string(p[1]);
+                v["managed_parts"] = ticked;
             }
             v["relay_url"] = s["relay"]["url"].as_string();
             const json& role = roles_of(s)["role"];

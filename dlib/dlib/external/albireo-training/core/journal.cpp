@@ -60,7 +60,10 @@ namespace training
             // The events of the roles (0.10.0), numbered in their order, with their words folded for a search.
             "CREATE TABLE IF NOT EXISTS events ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, text TEXT NOT NULL,"
-            " folded TEXT NOT NULL DEFAULT '')"
+            " folded TEXT NOT NULL DEFAULT '')",
+            // The listings of the inventories under way (0.15.0), sealed by their corpora, part by part.
+            "CREATE TABLE IF NOT EXISTS walks ("
+            " session TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (session, part))"
         };
 
         /*
@@ -1001,8 +1004,76 @@ namespace training
     void journal::erase_documents(const std::string& session)
     {
         std::lock_guard<std::recursive_mutex> lock(m_);
-        dlib::statement st(*db_, "DELETE FROM documents WHERE session = ?");
+        transaction([&] {
+            dlib::statement st(*db_, "DELETE FROM documents WHERE session = ?");
+            st.bind(1, session);
+            st.exec();
+            erase_walk(session);
+            // The first document of the slice its corpus feeds and the tokens trained on it (student_corpus, 0.15.0).
+            erase("corpus slice\n" + session);
+        });
+    }
+
+    void journal::put_walk(const std::string& session, const std::vector<std::pair<long long, std::string>>& parts)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        transaction([&] {
+            for (const auto& p : parts)
+            {
+                dlib::statement st(*db_, "INSERT INTO walks (session, part, data) VALUES (?, ?, ?) "
+                    "ON CONFLICT(session, part) DO UPDATE SET data = excluded.data");
+                st.bind(1, session);
+                st.bind(2, static_cast<dlib::int64>(p.first));
+                st.bind_blob(3, blob_of(p.second));
+                st.exec();
+            }
+        });
+    }
+
+    std::vector<std::pair<long long, std::string>> journal::walk_parts(const std::string& session)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "SELECT part, data FROM walks WHERE session = ? ORDER BY part");
         st.bind(1, session);
+        st.exec();
+        std::vector<std::pair<long long, std::string>> out;
+        while (st.move_next())
+        {
+            const std::vector<char> data = st.get_column_as_blob(1);
+            out.emplace_back(static_cast<long long>(st.get_column_as_int64(0)), std::string(data.begin(), data.end()));
+        }
+        return out;
+    }
+
+    bool journal::walk_part(const std::string& session, long long part, std::string& data)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "SELECT data FROM walks WHERE session = ? AND part = ?");
+        st.bind(1, session);
+        st.bind(2, static_cast<dlib::int64>(part));
+        st.exec();
+        if (!st.move_next())
+            return false;
+        const std::vector<char> b = st.get_column_as_blob(0);
+        data.assign(b.begin(), b.end());
+        return true;
+    }
+
+    long long journal::walk_part_count(const std::string& session)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "SELECT COUNT(*) FROM walks WHERE session = ?");
+        st.bind(1, session);
+        st.exec();
+        return st.move_next() ? static_cast<long long>(st.get_column_as_int64(0)) : 0;
+    }
+
+    void journal::erase_walk(const std::string& session, long long from_part)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_);
+        dlib::statement st(*db_, "DELETE FROM walks WHERE session = ? AND part >= ?");
+        st.bind(1, session);
+        st.bind(2, static_cast<dlib::int64>(from_part));
         st.exec();
     }
 

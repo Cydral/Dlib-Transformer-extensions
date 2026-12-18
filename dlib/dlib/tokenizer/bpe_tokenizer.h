@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <climits>
+#include <limits>
 #include <stdexcept>
 
 #include "../base64.h"
@@ -319,10 +320,13 @@ namespace dlib
         // Deserialization
         friend void deserialize(bpe_tokenizer& item, std::istream& in)
         {
+            /* The fields are read and checked first, then given to item: a stream refused midway
+               leaves item as it was. */
             std::string version;
             deserialize(version, in);
+            bpe_segmentation segmentation = bpe_segmentation::whitespace_split;
             if (version == "bpe_tokenizer_") {
-                item.segmentation = bpe_segmentation::whitespace_split;
+                segmentation = bpe_segmentation::whitespace_split;
             }
             else if (version == "bpe_tokenizer_segmented_") {
                 int mode = 0;
@@ -331,28 +335,48 @@ namespace dlib
                     mode != static_cast<int>(bpe_segmentation::space_prefixed) &&
                     mode != static_cast<int>(bpe_segmentation::character_classes))
                     throw serialization_error("Unknown segmentation found while deserializing dlib::bpe_tokenizer.");
-                item.segmentation = static_cast<bpe_segmentation>(mode);
+                segmentation = static_cast<bpe_segmentation>(mode);
             }
             else {
                 throw serialization_error("Unexpected version found while deserializing dlib::bpe_tokenizer.");
             }
-            deserialize(item.vocab_size, in);
+            size_t vocab_size = 0;
+            deserialize(vocab_size, in);
 
-            // Initialize base vocabulary
-            item.reset_to_base_vocabulary();
-
-            // Deserialize merge entries
+            /* Deserialize merge entries, after the base vocabulary. Each one joins two tokens that
+               come before it and spells their bytes, as train() writes them, and the vocabulary
+               counts the merges and the special tokens at least, up to the largest int, a former
+               train() keeping the size it was asked for when it learned fewer merges: a stream that
+               breaks this is refused, so that no token this tokenizer gives lies beyond the
+               vocabulary it declares. */
+            std::vector<Merge> merges = base_vocabulary();
             size_t num_merges;
             deserialize(num_merges, in);
+            if (num_merges > static_cast<size_t>(std::numeric_limits<int>::max()) - 1024)
+                throw serialization_error("Too many merges found while deserializing a bpe_tokenizer.");
             for (size_t i = 0; i < num_merges; ++i) {
                 Merge m;
-                m.token_id = bpe_tokenizer::BPE_BASE_VOCAB_SIZE + i;
+                m.token_id = static_cast<int>(bpe_tokenizer::BPE_BASE_VOCAB_SIZE + i);
                 deserialize(m.left, in);
                 deserialize(m.right, in);
                 deserialize(m.pattern, in);
-                item.merges.push_back(m);
+                if (m.left < 0 || m.right < 0 || m.left >= m.token_id || m.right >= m.token_id)
+                    throw serialization_error("Unknown tokens merged found while deserializing a bpe_tokenizer.");
+                const auto& left = merges[m.left].pattern;
+                const auto& right = merges[m.right].pattern;
+                if (m.pattern.size() != left.size() + right.size() ||
+                    !std::equal(left.begin(), left.end(), m.pattern.begin()) ||
+                    !std::equal(right.begin(), right.end(), m.pattern.begin() + left.size()))
+                    throw serialization_error("Merge bytes that differ found while deserializing a bpe_tokenizer.");
+                merges.push_back(std::move(m));
             }
+            if (vocab_size < merges.size() + item.special_token_list.size() ||
+                vocab_size > static_cast<size_t>(std::numeric_limits<int>::max()))
+                throw serialization_error("Wrong vocabulary size found while deserializing a bpe_tokenizer.");
 
+            item.segmentation = segmentation;
+            item.vocab_size = vocab_size;
+            item.merges = std::move(merges);
             // Initialize special tokens
             item.initialize_special_tokens();
             item.rebuild_merge_index();
@@ -456,18 +480,25 @@ namespace dlib
             return (static_cast<uint64_t>(left) << 32) | right;
         }
 
-        void reset_to_base_vocabulary()
+        // The tokens of the single bytes, which every vocabulary starts with.
+        static std::vector<Merge> base_vocabulary()
         {
-            merges.clear();
-            merges.reserve(BPE_BASE_VOCAB_SIZE);
+            std::vector<Merge> base;
+            base.reserve(BPE_BASE_VOCAB_SIZE);
             for (int i = 0; i < BPE_BASE_VOCAB_SIZE; ++i) {
                 Merge m;
                 m.token_id = i;
                 m.left = i;
                 m.right = i;
                 m.pattern.push_back(static_cast<uint8_t>(i));
-                merges.push_back(m);
+                base.push_back(m);
             }
+            return base;
+        }
+
+        void reset_to_base_vocabulary()
+        {
+            merges = base_vocabulary();
         }
 
         void initialize_special_tokens()

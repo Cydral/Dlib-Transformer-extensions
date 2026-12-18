@@ -153,6 +153,25 @@ def main():
               "check_hosted.py registers an installation")
         command = [CHECK_TOOL, url, "--allow-http", "--token-file", tokens, "--operator-token-file",
                    os.path.join(scratch, "operator.token")]
+        # The private key of the operator signs only where its account alone reads it (0.12.0).
+        exposed = os.path.join(scratch, "exposed.pem")
+        with open(private, "rb") as f:
+            exposed_bytes = f.read()
+        with open(exposed, "wb") as f:
+            f.write(exposed_bytes)
+        os.chmod(exposed, 0o644)
+        open_key = subprocess.run([tool, "issue", exposed, installation, "127.0.0.1", "--sessions", "1", "--days", "1"],
+                                  capture_output=True, text=True)
+        os.remove(exposed)
+        check(open_key.returncode != 0 and open_key.stdout.strip() == "" and "other accounts" in open_key.stderr,
+              "the tool of the grants refuses a private key that other accounts read")
+        # A link to a folder of a repository counts as that folder (0.12.0).
+        os.symlink(os.path.join(repo, "deep"), os.path.join(scratch, "through"))
+        linked = subprocess.run([tool, "keygen", os.path.join(scratch, "through", "k.pem"),
+                                 os.path.join(scratch, "through", "k.pub")], capture_output=True, text=True)
+        check(linked.returncode != 0 and "repository" in linked.stderr and
+              not os.path.exists(os.path.join(repo, "deep", "k.pem")),
+              "the tool of the grants follows a link to the folder it leads to before it looks for a repository")
         issued = subprocess.run([tool, "issue", private, installation, "127.0.0.1", "--sessions", "1", "--days", "1",
                                  "--name", "check"], capture_output=True, text=True)
         check(issued.returncode == 0 and issued.stdout.strip() != "", "the tool of the grants issues the grant")

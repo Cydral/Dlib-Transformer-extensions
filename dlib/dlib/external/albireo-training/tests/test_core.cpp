@@ -33,6 +33,7 @@
 #include <functional>
 #include <string>
 
+#include <dlib/rand.h>
 #include <dlib/sqlite.h>
 
 #if !defined(_WIN32)
@@ -51,6 +52,7 @@
 #include "../core/journal.h"
 #include "../core/keys.h"
 #include "../core/policy.h"
+#include "../core/protection.h"
 #include "../core/schema.h"
 #include "../core/wire.h"
 #include "../core/workspace.h"
@@ -430,6 +432,257 @@ namespace
         }
     }
 
+    // The configuration a master gives its students (0.14.0): its schema, what it applies and what differs.
+    void test_managed()
+    {
+        const json good = parse(R"({"policy":{"pseudonymize":true,"families":["word","pdf"],"max_file_mb":40},)"
+            R"("folders":{"included_folders":["%DOCUMENTS%/Projets","/data/corpus"],"excluded_folders":)"
+            R"(["%USERPROFILE%/Archives"],"import_folder":"%DESKTOP%"},"resources":{"idle_minutes":0,)"
+            R"("wait_idle":false},"collection":true,"available":true})");
+        managed_configuration c;
+        check(!throws([&] { c = managed_configuration::from_json(good); }), "managed: a whole configuration is read");
+        check(c.folders_given && c.folders.included_folders.size() == 2 && c.collection == 1 && c.available == 1,
+            "managed: its parts are kept");
+        check(managed_configuration::from_json(c.to_json()).to_json() == c.to_json(),
+            "managed: it reads back as written");
+        check(managed_configuration::from_json(parse("{}")).empty(), "managed: an empty configuration gives nothing");
+        // A configuration that a message or the file of the students could not carry is refused.
+        {
+            json many = json::array();
+            for (int k = 0; k < 64; ++k)
+            {
+                const std::string name(200, static_cast<char>('a' + k % 26));
+                many.push_back("%DOCUMENTS%/" + name + "/" + name + "/" + name + "/" + name);
+            }
+            json large = json::object();
+            large["folders"] = json::object();
+            large["folders"]["included_folders"] = many;
+            json fewer = large;
+            json half = json::array();
+            for (size_t k = 0; k < 32; ++k)
+                half.push_back(many[k]);
+            fewer["folders"]["included_folders"] = half;
+            check(large.dump().size() > managed_configuration::max_bytes &&
+                throws([&] { managed_configuration::from_json(large); }) &&
+                !throws([&] { managed_configuration::from_json(fewer); }),
+                "managed: a configuration beyond its bound in bytes is refused");
+        }
+        const char* refused[] = {
+            R"({"relay":{}})",
+            R"({"policy":{"included_folders":["/data"]}})",
+            R"({"policy":{"import_folder":"/data"}})",
+            R"({"policy":{"max_file_mb":0}})",
+            R"({"policy":{"unknown":1}})",
+            R"({"resources":{"enabled":false}})",
+            R"({"resources":{"idle_minutes":9999}})",
+            R"({"resources":{"unknown":1}})",
+            R"({"folders":{"included_folders":["relative/path"]}})",
+            R"({"folders":{"included_folders":["%APPDATA%/x"]}})",
+            R"({"folders":{"included_folders":["%DOCUMENTS%/../x"]}})",
+            R"({"folders":{"included_folders":["%DOCUMENTS%x"]}})",
+            R"({"folders":{"excluded_folders":["%DOCUMENTS%/a%b"]}})",
+            R"({"folders":{"other":[]}})",
+            R"({"collection":"yes"})" };
+        for (const char* text : refused)
+            check(throws([&] { managed_configuration::from_json(parse(text)); }),
+                std::string("managed: refused, ") + text);
+
+        // Applied over the settings of a computer: the members given, the rest kept.
+        local_policy mine;
+        mine.keep_cities = false;
+        mine.date_shift_days = 30;
+        const local_policy applied = c.applied_to(mine);
+        check(applied.pseudonymize && applied.max_file_mb == 40 && applied.families.size() == 2 && !applied.keep_cities
+            && applied.date_shift_days == 30, "managed: the policy takes the members given and keeps the others");
+        const json resources = c.applied_resources(resource_settings().to_json());
+        resource_settings r;
+        check(!throws([&] { r = resource_settings::from_json(resources); }) && !r.wait_idle && r.idle_minutes == 0 &&
+            r.cpu_cap_percent == resource_settings().cpu_cap_percent, "managed: the activity takes the members given");
+
+        // What differs, by name.
+        check(c.deviations(applied, true, resources, true, true).empty(), "managed: nothing differs once applied");
+        local_policy changed = applied;
+        changed.pseudonymize = false;
+        changed.families = {"pdf", "word"};
+        json other = resources;
+        other["idle_minutes"] = 5;
+        const std::vector<std::string> d = c.deviations(changed, false, other, false, true);
+        const std::vector<std::string> expected = {"policy.pseudonymize", "folders", "resources.idle_minutes",
+            "collection"};
+        check(d == expected, "managed: the deviations name the policy, the folders, the activity and the collection, "
+            "and the order of the families counts for nothing");
+        for (const std::string& name : d)
+            check(std::find(managed_deviation_names().begin(), managed_deviation_names().end(), name) !=
+                managed_deviation_names().end(), "managed: " + name + " is a name of the wire");
+
+        // The folders written out for an account.
+        check(managed_folder_form("%USERPROFILE%") && managed_folder_form("%DOCUMENTS%/a/b") &&
+            !managed_folder_form("%DOCUMENTS%/") && !managed_folder_form("%documents%/a"),
+            "managed: the form of the folders");
+        known_folders k;
+        k.profile = "/home/u";
+        k.documents = "/home/u/Documents";
+        k.desktop = "/home/u/Desktop";
+        std::vector<size_t> unresolved;
+        bool import_unresolved = true;
+        document_folders f = resolve_managed_folders(c.folders, k, &unresolved, &import_unresolved);
+        check(f.included_folders == std::vector<std::string>{"/home/u/Documents/Projets", "/data/corpus"} &&
+            f.excluded_folders == std::vector<std::string>{"/home/u/Archives"} &&
+            f.import_folder == "/home/u/Desktop" &&
+            unresolved.empty() && !import_unresolved, "managed: the known folders of the account are written out");
+        k.documents.clear();
+        k.desktop.clear();
+        f = resolve_managed_folders(c.folders, k, &unresolved, &import_unresolved);
+        check(f.included_folders == std::vector<std::string>{"/data/corpus"} && unresolved == std::vector<size_t>{0} &&
+            f.import_folder.empty() && import_unresolved, "managed: an unknown known folder is left out and told");
+        document_folders only;
+        only.included_folders = {"%DOCUMENTS%/Projets"};
+        only.excluded_folders = {"%DESKTOP%/x"};
+        f = resolve_managed_folders(only, k, &unresolved, &import_unresolved);
+        check(f.included_folders == std::vector<std::string>{"/home/u"} &&
+            std::count(f.excluded_folders.begin(), f.excluded_folders.end(), std::string("/home/u")) == 2,
+            "managed: folders read all left out read nothing, and an exclusion left out excludes the profile");
+        check(throws([&] { known_folders none; resolve_managed_folders(only, none); }),
+            "managed: the profile of the account is required");
+        // The folders of an account written for the students, and back.
+        k.documents = "/home/u/Documents";
+        k.desktop = "/home/u/Desktop";
+        document_folders mine_folders;
+        mine_folders.included_folders = {"/home/u/Documents/Projets", "/home/u", "/data/corpus", "/home/u2/x"};
+        mine_folders.excluded_folders = {"/home/u/Desktop/Temp"};
+        mine_folders.import_folder = "/home/u/Documents";
+        const document_folders general = generalize_managed_folders(mine_folders, k);
+        check(general.included_folders == std::vector<std::string>{"%DOCUMENTS%/Projets", "%USERPROFILE%",
+            "/data/corpus", "/home/u2/x"} && general.excluded_folders == std::vector<std::string>{"%DESKTOP%/Temp"} &&
+            general.import_folder == "%DOCUMENTS%", "managed: the folders of an account are written for the students");
+        k.documents = "/home/v/Documents";
+        k.profile = "/home/v";
+        k.desktop = "/home/v/Desktop";
+        const document_folders theirs = resolve_managed_folders(general, k);
+        check(theirs.included_folders == std::vector<std::string>{"/home/v/Documents/Projets", "/home/v",
+            "/data/corpus", "/home/u2/x"} && theirs.import_folder == "/home/v/Documents",
+            "managed: each computer writes them out for its own account");
+
+        /*
+            What a revision followed does to the dataset of a subscription, as the host decides it (apply_policy()):
+            a change of what the documents become (their pseudonymization, the one of the import folder, their bound)
+            changes the fingerprint of the corpus, whose dataset is purged and built again; the folders, the activity,
+            the collection and the participation leave it, the documents out of the new folders leaving the corpus
+            before anything is read.
+        */
+        {
+            const master_rules rules;
+            local_policy base;
+            base.pseudonymize = false;
+            const std::string before = intersect(base, rules).corpus_fingerprint();
+            const auto after = [&](const char* text) {
+                return intersect(managed_configuration::from_json(parse(text)).applied_to(base), rules)
+                    .corpus_fingerprint();
+            };
+            check(after(R"({"policy":{"pseudonymize":true}})") != before &&
+                after(R"({"policy":{"import_pseudonymize":true}})") != before &&
+                after(R"({"policy":{"max_file_mb":40}})") != before,
+                "managed: a revision that changes what the documents become builds the dataset again");
+            // The folders written out for an account and given to the walk, as an inventory gives them.
+            known_folders home;
+            home.profile = "/home/u";
+            home.documents = "/home/u/Documents";
+            home.desktop = "/home/u/Desktop";
+            const managed_configuration given_folders = managed_configuration::from_json(parse(
+                R"({"folders":{"included_folders":["%DOCUMENTS%"],"excluded_folders":["%DESKTOP%"]}})"));
+            const effective_policy walked = with_folders(intersect(given_folders.applied_to(base), rules),
+                resolve_managed_folders(given_folders.folders, home));
+            check(walked.included_folders == std::vector<std::string>{"/home/u/Documents"} &&
+                walked.corpus_fingerprint() == before &&
+                after(R"({"resources":{"idle_minutes":0},"collection":false,"available":true})") == before &&
+                after(R"({"policy":{"pseudonymize":false}})") == before,
+                "managed: the folders, the activity, the collection and a policy already held keep the dataset");
+        }
+
+        // On the wire: the message of the master, and the member of a report.
+        json body = json::object();
+        body["student"] = std::string(32, 'a');
+        body["revision"] = 7;
+        body["configuration"] = c.to_json();
+        check(!throws([&] { check_body("managed", body); }), "managed: the message of the master is read");
+        body["configuration"] = parse(R"({"resources":{"enabled":false}})");
+        check(throws([&] { check_body("managed", body); }), "managed: a configuration out of its schema is refused");
+        sender_role role;
+        check(known_message_type("managed", role) && role == sender_role::master, "managed: a message of the master");
+        json report = parse(R"({"tokens":0,"seconds":0,"pauses":0,"epsilon":0,"managed":{"follow":true,)"
+            R"("revision":7,"deviations":["policy.pseudonymize","folders"],"unread":[0,3],"import_unread":false}})");
+        check(!throws([&] { check_body("report", report); }), "managed: the member of a report is read");
+        report["managed"]["deviations"] = parse(R"(["policy.secret"])");
+        check(throws([&] { check_body("report", report); }), "managed: a name out of the configuration is refused");
+        report["managed"]["deviations"] = json::array();
+        report["managed"]["unread"] = parse("[64]");
+        check(throws([&] { check_body("report", report); }), "managed: a rank out of the folders is refused");
+        report["managed"]["unread"] = parse("[1.5]");
+        check(throws([&] { check_body("report", report); }), "managed: a rank is a whole number");
+    }
+
+    // The file a master gives the installation of its students (0.14.0): written, read back, and refused once touched.
+    void test_student_setup()
+    {
+        const key_pair identity = key_pair::generate();
+        student_setup s;
+        s.fingerprint = fingerprint_of(identity.public_der());
+        s.relay = "https://relay.example.org/api/training/v1/";
+        s.managed = parse(R"({"revision":12,"configuration":{"policy":{"pseudonymize":true},"collection":true}})");
+        s.created = 1796083200;
+        std::string text;
+        check(!throws([&] { text = write_student_setup(s, identity.private_pem()); }),
+            "setup: written by the identity");
+        student_setup back;
+        check(!throws([&] { back = read_student_setup(text); }) && back.fingerprint == s.fingerprint &&
+            back.public_der == identity.public_der() && back.relay == s.relay && back.managed == s.managed &&
+            back.created == s.created, "setup: read back whole");
+        const key_pair other = key_pair::generate();
+        check(throws([&] { write_student_setup(s, other.private_pem()); }), "setup: another key does not write it");
+        // A payload changed after its signature, and a signature of another identity, are refused.
+        const auto url = [](std::string b) {
+            for (char& c : b) { if (c == '+') c = '-'; else if (c == '/') c = '_'; }
+            while (!b.empty() && b.back() == '=') b.pop_back();
+            return b;
+        };
+        json forged = parse(text);
+        student_setup changed = s;
+        changed.managed = parse(R"({"revision":13,"configuration":{"policy":{"pseudonymize":false}}})");
+        json changed_payload = json::object();
+        changed_payload["kind"] = "albireo-training student setup";
+        changed_payload["fingerprint"] = s.fingerprint;
+        changed_payload["public"] = url(base64_encode(identity.public_der()));
+        changed_payload["relay"] = s.relay;
+        changed_payload["managed"] = changed.managed;
+        changed_payload["created"] = s.created;
+        forged["payload"] = url(base64_encode(changed_payload.dump()));
+        check(throws([&] { read_student_setup(forged.dump()); }), "setup: a payload changed after its signature is "
+            "refused");
+        changed_payload["fingerprint"] = fingerprint_of(other.public_der());
+        changed_payload["public"] = url(base64_encode(other.public_der()));
+        json foreign = json::object();
+        foreign["payload"] = url(base64_encode(changed_payload.dump()));
+        foreign["signature"] = url(base64_encode(identity.sign(changed_payload.dump())));
+        check(throws([&] { read_student_setup(foreign.dump()); }), "setup: a signature of another identity is refused");
+        // Out of its bounds: a relay in clear on a public address, a configuration out of its schema, too long.
+        student_setup bad = s;
+        bad.relay = "http://relay.example.org/api/training/v1/";
+        check(throws([&] { write_student_setup(bad, identity.private_pem()); }), "setup: a relay in clear is refused");
+        bad = s;
+        bad.managed = parse(R"({"revision":1,"configuration":{"resources":{"enabled":false}}})");
+        check(throws([&] { write_student_setup(bad, identity.private_pem()); }), "setup: a configuration out of its "
+            "schema is refused");
+        // A valid file that spaces carry beyond 64 KiB is refused for its size alone.
+        check(!throws([&] { read_student_setup(text + std::string(1000, ' ')); }) &&
+            throws([&] { read_student_setup(text + std::string(70000, ' ')); }),
+            "setup: a file beyond 64 KiB is refused");
+        student_setup bare;
+        bare.fingerprint = s.fingerprint;
+        bare.created = 1;
+        check(!throws([&] { back = read_student_setup(write_student_setup(bare, identity.private_pem())); }) &&
+            back.relay.empty() && back.managed.is_null(), "setup: a file without relay nor configuration is read");
+    }
+
     void test_schema()
     {
         check(!throws([] { parse_canonical("{\"a\":1,\"b\":[true,null]}", 100); }), "a canonical document is read");
@@ -760,6 +1013,27 @@ namespace
                   throws([&] { sign_envelope(make(session, "description", 8, wide), master); }),
                 "the pairs need two answers and dialogues, four answers at most, and the texts of a foundation take "
                 "their tasks and the share its rules give, from 0.05 to 0.5, in a foundation alone");
+
+            // The probabilities of the teachers (0.17.0) go with the answers of dialogues, never with the texts of a
+            // foundation nor with a session of adapters.
+            json scored = judged;
+            scored["distillation"]["probabilities"] = true;
+            json scored_texts = texts;
+            scored_texts["distillation"]["probabilities"] = true;
+            json adapters = judged;
+            adapters["architecture"]["id"] = "adapters";
+            adapters["base_model"] = parse("{\"id\":\"model-a\",\"name\":\"Model A\",\"digest\":\"" +
+                std::string(64, 'a') + "\",\"bytes\":1000000,\"vocabulary\":32000}");
+            adapters["adapters"] = parse("{\"method\":\"lora\",\"rank\":4,\"alpha\":8,\"feed_forward\":true,"
+                "\"max_width\":0,\"blocks\":[[64,64],[64,256]]}");
+            json scored_adapters = adapters;
+            scored_adapters["distillation"]["probabilities"] = true;
+            check(!throws([&] { sign_envelope(make(session, "description", 9, scored), master); }) &&
+                  !throws([&] { sign_envelope(make(session, "description", 9, adapters), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 9, scored_texts), master); }) &&
+                  throws([&] { sign_envelope(make(session, "description", 9, scored_adapters), master); }),
+                "the probabilities of the teachers travel with dialogues, without the texts of a foundation nor "
+                "adapters");
         }
         // A session that opens no round tells its members the pace to keep until the next one (0.10.0).
         {
@@ -849,6 +1123,107 @@ namespace
                   throws([&] { sign_envelope(make(session, "report", 3, ready_reason), student); }),
                 "a report gives a power of two of dialogues, the reason of an unavailable teacher alone, and no model");
         }
+    }
+
+    /*
+        Binary streams where the component reads messages (0.19.0): random bytes, and signed messages with bytes
+        changed, inserted or cut, are refused by an exception, the one message as it was signed alone opening; a
+        document whose text holds a NUL, bytes outside UTF-8 or control characters is refused where it reads text,
+        and a text accepted; a sealed object whose chunks are random bytes opens nothing.
+    */
+    void test_binary_streams()
+    {
+        const key_pair master = key_pair::generate();
+        const std::string session = new_identifier();
+        json body = json::object();
+        body["round"] = 3;
+        body["digest"] = "0123456789abcdef";
+        body["inner_steps"] = 25;
+        body["deadline"] = 1764203600;
+        const std::string blob = sign_envelope(make(session, "round", 1, body), master);
+        dlib::rand rnd(32);
+        const auto any_bytes = [&rnd](size_t n) {
+            std::string out(n, '\0');
+            for (char& c : out)
+                c = static_cast<char>(rnd.get_random_32bit_number() & 0xff);
+            return out;
+        };
+        int opened = 0, refused = 0;
+        for (int k = 0; k < 1500; ++k)
+        {
+            std::string b = k < 500 ? any_bytes(1 + rnd.get_random_32bit_number() % 600) : blob;
+            if (k >= 500)
+            {
+                const size_t at = rnd.get_random_32bit_number() % b.size();
+                if (k % 3 == 0)
+                    b[at] = static_cast<char>(b[at] ^ (1 + rnd.get_random_32bit_number() % 255));
+                else if (k % 3 == 1)
+                    b.insert(at, 1, static_cast<char>(rnd.get_random_32bit_number() & 0xff));
+                else
+                    b.resize(at);
+            }
+            if (throws([&] { open_signed(b, master.public_der()); }))
+                ++refused;
+            else
+                ++opened;
+            throws([&] { signer_of(b); });
+        }
+        check(opened == 0 && refused == 1500 && !throws([&] { open_signed(blob, master.public_der()); }),
+            "random bytes and signed messages changed, lengthened or cut are refused (" + std::to_string(refused) +
+            " of 1500), the message as signed opening");
+        /*
+            The documents as they travel, their bytes as they are, the JSON text written by hand: dump() writes
+            U+FFFD in place of the bytes outside UTF-8.
+        */
+        const auto read_name = [](const std::string& name) {
+            const json doc = parse_canonical("{\"name\":\"" + name + "\"}", 1000);
+            strict_object o(doc, "doc", 8);
+            return o.text("name", 100);
+        };
+        bool texts = true;
+        for (const std::string& t : {std::string("a\0b", 3), std::string("a\\u0000b"), std::string("\xff\xfe"),
+                std::string("\xc0\x80"), std::string("\xed\xa0\x80"), std::string("\xe2\x82"),
+                std::string("\xf4\x90\x80\x80"), std::string("\\u001b[2J"), std::string("\xc2\x85")})
+            texts = texts && throws([&] { read_name(t); });
+        std::string read;
+        check(texts && !throws([&] { read = read_name("\xc3\xa9t\xc3\xa9 \xf0\x9f\x98\x80"); }) &&
+            read == "\xc3\xa9t\xc3\xa9 \xf0\x9f\x98\x80",
+            "a document whose text holds a NUL, bytes outside UTF-8 or control characters is refused, a text read");
+        // The text of a document (utf8_text()): UTF-8 without a NUL character, its other control characters kept.
+        bool rule = true;
+        for (const std::string& t : {std::string("a\0b", 3), std::string("\xe2\x82"), std::string("\x80"),
+                std::string("\xf8\x88\x80\x80\x80"), std::string("\xc0\x80"), std::string("\xed\xa0\x80"),
+                std::string("\xf4\x90\x80\x80")})
+            rule = rule && !utf8_text(t);
+        for (const std::string& t : {std::string(), std::string("\xf4\x8f\xbf\xbf"), std::string("\xc2\x85"),
+                std::string("\x1b[2J"), std::string("\x7f"), std::string("tab\tpage\f\x1e\x1f")})
+            rule = rule && utf8_text(t);
+        check(rule, "the text of a document is UTF-8 without a NUL character, its other control characters kept");
+        // The text form of bytes (text_form()): each NUL character and each byte outside UTF-8 written U+FFFD.
+        const std::string fffd = "\xef\xbf\xbd";
+        bool form = text_form(std::string("a\0b", 3)) == "a" + fffd + "b" &&
+            text_form("\xff\xc0\x80" "c") == fffd + fffd + fffd + "c" &&
+            text_form("\xed\xa0\x80") == fffd + fffd + fffd && text_form("\xe2\x82") == fffd + fffd &&
+            text_form("\xc3\xa9t\xc3\xa9 \x1b\t") == "\xc3\xa9t\xc3\xa9 \x1b\t";
+        for (int k = 0; k < 200; ++k)
+            form = form && utf8_text(text_form(any_bytes(1 + rnd.get_random_32bit_number() % 512)));
+        check(form, "the text form of bytes writes each NUL character and each byte outside UTF-8 as U+FFFD");
+        const std::string object_id = new_identifier();
+        const std::string content_key = random_bytes(32);
+        const std::string content = random_bytes(2500);
+        const sealed_object so = seal_object(content, "delta", object_id, object_key_for(content_key, object_id), 1000);
+        bool chunks = true;
+        for (int k = 0; k < 50; ++k)
+        {
+            std::vector<std::string> c = so.chunks;
+            c[rnd.get_random_32bit_number() % c.size()] = any_bytes(1 + rnd.get_random_32bit_number() % 1100);
+            chunks = chunks && throws([&] { open_object(so.manifest, c, object_key_for(content_key, object_id)); });
+        }
+        std::string opened_content;
+        check(chunks && !throws([&] {
+                opened_content = open_object(so.manifest, so.chunks, object_key_for(content_key, object_id));
+            }) && opened_content == content,
+            "a sealed object whose chunks are random bytes opens nothing, the object as sealed opening");
     }
 
     void test_journal(const std::string& work)
@@ -1757,6 +2132,53 @@ namespace
             sign_act(pretended, stranger.private_pem())});
         check(!standing.revoked && standing.fingerprint == fingerprint_of(third.public_der()),
             "an identity is revoked by itself alone");
+        // An identity the chain passes through, revoked by itself, passes nothing on, whether its revocation is
+        // read before or after the succession out of it (0.12.0).
+        identity_act second_revoked;
+        second_revoked.kind = "revocation";
+        second_revoked.by_public_der = second.public_der();
+        second_revoked.issued = to_second.issued + 60;
+        second_revoked.reason = "the second key is lost";
+        const std::string second_revocation = sign_act(second_revoked, second.private_pem());
+        bool held = true;
+        for (const std::vector<std::string>& order : std::vector<std::vector<std::string>>{
+                {first_act, second_act, second_revocation}, {second_act, second_revocation, first_act},
+                {second_revocation, first_act, second_act}})
+        {
+            const identity_state s = follow_acts(pinned, order);
+            held = held && s.revoked && s.reason == second_revoked.reason && s.successions == 1 &&
+                s.fingerprint == fingerprint_of(second.public_der()) &&
+                !signed_by_identity(s, third.public_der(), description, third.sign(description));
+        }
+        check(held, "a revoked identity passes nothing on, whatever order its acts are read in");
+        // Two revocations of one identity: the earlier one gives the reason and the date, in either order.
+        identity_act later_revoked = second_revoked;
+        later_revoked.issued = second_revoked.issued + 600;
+        later_revoked.reason = "a later reason";
+        const std::string later_revocation = sign_act(later_revoked, second.private_pem());
+        const identity_state one = follow_acts(pinned, {first_act, later_revocation, second_revocation});
+        const identity_state other = follow_acts(pinned, {second_revocation, first_act, later_revocation});
+        check(one.revoked && other.revoked && one.reason == second_revoked.reason &&
+            other.reason == second_revoked.reason && one.issued == second_revoked.issued &&
+            other.issued == second_revoked.issued, "of two revocations of one identity, the earlier gives the reason "
+            "and the date, whatever order they are read in");
+        // Two successions out of one identity toward two keys, which only a key in two hands signs, stop the chain
+        // there as revoked; the same act read twice moves it once.
+        identity_act fork = to_second;
+        fork.to_public_der = stranger.public_der();
+        const std::string forked = sign_act(fork, first.private_pem());
+        bool forks = true;
+        for (const std::vector<std::string>& order : std::vector<std::vector<std::string>>{
+                {first_act, forked, second_act}, {second_act, forked, first_act}})
+        {
+            const identity_state s = follow_acts(pinned, order);
+            forks = forks && s.revoked && s.fingerprint == pinned && s.successions == 0 &&
+                s.reason == "two successions out of one identity";
+        }
+        const identity_state twice = follow_acts(pinned, {first_act, second_act, first_act});
+        check(forks && !twice.revoked && twice.successions == 2 &&
+            twice.fingerprint == fingerprint_of(third.public_der()), "two successions out of one identity toward "
+            "two keys stop the chain there, the same act read twice moving it once");
 
         bool refused = false;
         try
@@ -1908,7 +2330,10 @@ int main(int argc, char** argv)
     try
     {
         test_policy();
+        test_managed();
+        test_student_setup();
         test_schema();
+        test_binary_streams();
         test_keys();
         test_wire();
         test_journal(work);

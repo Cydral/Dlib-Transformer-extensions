@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -39,24 +40,25 @@ namespace training
                 walker and the reader given (the collector in production), with the folders of the
                 account whose documents it reads when they are given (D20). feed() gives the worker the
                 tokenizer of the architecture and every document of the corpus, and throws a transient
-                worker_failure while the corpus holds no document, or before its first inventory ended,
-                while the corpus holds less than a first share of documents (share_step()), no first
-                inventory was cut short or failed with documents kept and no earlier start of the
-                service kept documents in it, a corpus taken back from an earlier session waiting for
-                its first inventory, so that the runner waits for them. The corpus stays open while an
-                inventory runs (0.11.0): one inventory at a time, whose changes of each document take
-                the lock a feed takes to list the documents and to read each one, never during its
-                requests to the worker. A document that leaves the corpus, or that the inventory keeps
-                again from another provenance, makes the revision grow, at once for the first of an
-                inventory, then once a minute at most while it runs, and at its end, and the worker
-                receives the corpus again at its next call; the documents added make the additions grow,
-                each time a share of them came while the inventory runs and at its end, and the worker
-                receives them before its next round (worker_trainable). cancel(), which takes no lock,
-                ends the inventory under way at its next document, nothing more read or pseudonymized,
-                and refuses every later inventory and feed, so that the purge of the session follows;
-                wait_idle() returns once no inventory runs. For a session that brings the data of its
-                master (policy().master_data), the computer gives no document: update() reads nothing,
-                and feed() gives the share set_master_data() received, transient until it comes. For a
+                worker_failure while the corpus holds no document, or none that the bound of the worker
+                holds (set_token_budget()), or before its first inventory ended, while the corpus holds
+                less than a first share of documents (share_step()), no first inventory was cut short
+                or failed with documents kept and no earlier start of the service kept documents in it,
+                a corpus taken back from an earlier session waiting for its first inventory, so that
+                the runner waits for them. The corpus stays open while an inventory runs (0.11.0): one
+                inventory at a time, whose changes of each document take the lock a feed takes to list
+                the documents and to read each one, never during its requests to the worker. A document
+                that leaves the corpus, or that the inventory keeps again from another provenance,
+                makes the revision grow, at once for the first of an inventory, then once a minute at
+                most while it runs, and at its end, and the worker receives the corpus again at its
+                next call; the documents added make the additions grow, each time a share of them came
+                while the inventory runs and at its end, and the worker receives them before its next
+                round (worker_trainable). cancel(), which takes no lock, ends the inventory under way
+                at its next document, nothing more read or pseudonymized, and refuses every later
+                inventory and feed, so that the purge of the session follows; wait_idle() returns once
+                no inventory runs. For a session that brings the data of its master
+                (policy().master_data), the computer gives no document: update() reads nothing, and
+                feed() gives the share set_master_data() received, transient until it comes. For a
                 session whose students write their dialogues (policy().generated), feed() gives the
                 dialogues of dialogues(), and update() reads the documents of the computer only when
                 they write on them (policy().generated_documents) or mix them with the dialogues
@@ -68,22 +70,75 @@ namespace training
         student_corpus(journal& j, workspace& ws, const std::string& session, const std::string& secret,
             const local_policy& local, const master_rules& rules);
 
-        // progress, when given, is told the counts of the inventory as corpus_builder tells them (0.11.0).
+        // progress, when given, is told the counts of the inventory as corpus_builder tells them (0.11.0), but the
+        // report before the removals of a listing taken up (corpus_builder::counts::before_removals), kept here.
         corpus_builder::counts update(const corpus_builder::walker& walk, int64_t now,
             const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo,
             const std::string& writer = std::string(), const corpus_builder::readiness& ready =
             corpus_builder::readiness(), const document_folders* folders = nullptr,
             const corpus_builder::progress& progress = corpus_builder::progress());
+        // With a resumable walk (corpus_builder::update(), 0.15.0): a digest "" takes no listing again and seals none.
+        corpus_builder::counts update(const corpus_builder::resumable_walker& walk, const std::string& digest,
+            int64_t now, const corpus_builder::reader& read, const corpus_builder::pseudonymizer& pseudo,
+            const std::string& writer = std::string(), const corpus_builder::readiness& ready =
+            corpus_builder::readiness(), const document_folders* folders = nullptr,
+            const corpus_builder::progress& progress = corpus_builder::progress());
 
         /*
-            Throws worker_failure, transient while the corpus is empty or the tokenizer of the session has not
-            come. container: the path of the container of a session of adapters, whose tokenizer the worker
-            reads (architecture "adapters"); empty for an architecture of the component. examples: the worker
-            learns the dialogues of one exchange as examples whose questions the loss leaves out (D30), as it
-            always does for a container (send_tokenizer()).
+            Throws worker_failure, transient while the corpus is empty, while every document of it passes the bound of
+            the worker, or the tokenizer of the session has not come. container: the path of the container of a session
+            of adapters, whose tokenizer the worker reads (architecture "adapters"); empty for an architecture of the
+            component. examples: the worker learns the dialogues of one exchange as examples whose questions the loss
+            leaves out (D30), as it always does for a container (send_tokenizer()).
         */
         void feed(worker_client& client, const std::string& architecture, const std::string& container = std::string(),
             bool examples = false);
+
+        /*
+            The bound of the tokens of the worker (0.15.0), 0 for none, which the service draws from the memory of the
+            computer: a feed gives the worker the documents of the corpus in the order of their names, in a cycle, from
+            the first document of the current slice until the worker keeps no more (send_text()), so that its memory
+            stays bounded whatever the corpus; a feed again, the worker started anew or the corpus changed, gives the
+            same slice. A first document that the bound alone cannot hold is passed by, and the appends leave it out
+            until it is read again with another text; a corpus whose every document passes the bound fails the feed
+            (worker_failure, transient). sliced() tells whether the last feed left documents out, and slice_tokens() the
+            tokens it gave then, 0 otherwise. The rounds count the tokens they train (count_trained()) for the slice the
+            worker holds alone, a corpus that fits the bound counting none and setting the count back to 0; once the
+            count reaches the tokens of the slice (slice_done()), the runner moves to the next slice (next_slice()),
+            counted anew. The first document of the current slice and its count stay in the journal of the dataset,
+            written at each round, so that a start of the service takes the slice it left with the tokens trained on
+            it, and a feed that fails keeps the count of the slice it gives again; a subscription that takes the
+            dataset back (D15) takes both, and a round trained again after a failure counts again, which moves the
+            slice a little early.
+        */
+        void set_token_budget(long long tokens) { token_budget_ = tokens > 0 ? tokens : 0; }
+        bool sliced() const { return sliced_; }
+        long long slice_tokens() const { return sliced_ ? fed_tokens_.load() : 0; }
+        /*
+            The chunks of the probabilities of the teachers the worker held at the end of the last feed of dialogues,
+            of the share of a master or of the dialogues this computer wrote (0.18.0), as it told them (send_text()),
+            0 for none, for a feed of documents or before a feed went whole: what the events of the student tell.
+        */
+        long long fed_chunks() const { return fed_chunks_; }
+        void next_slice();
+        void count_trained(double tokens);
+        bool slice_done();
+        double slice_trained();
+        // The files of the corpus the worker holds since the last feed and its appends, in the order of their names,
+        // and those of the corpus.
+        std::vector<std::string> given_files();
+        std::vector<std::string> corpus_files();
+
+        /*
+            Gives the worker, after its load, the documents an inventory added since the last feed or append, the
+            model it built reading its corpus as it grows (0.15.0): true when they went, the slice it holds then
+            growing; false when the corpus is not one of documents alone (the dialogues of a session, the data of
+            its master), when the last feed left documents out or failed, a feed forgetting the former one from its
+            start, or when a document given or passed by was read again with another text since, the runner then
+            feeding the worker anew.
+            Throws worker_failure as feed() does.
+        */
+        bool append(worker_client& client);
 
         // The share of the data of the master, which the engine received; the revision grows.
         void set_master_data(std::shared_ptr<const std::vector<std::string>> documents);
@@ -198,12 +253,21 @@ namespace training
         // The bytes of the workspace the corpus may hold (corpus_builder::set_share()), 0 for its budget alone
         // (0.10.0); from any thread.
         void set_share(long long bytes) { builder_->set_share(bytes); }
+        // The seconds a document stays unread after its last change (corpus_builder::set_settle(), 0.14.0); set
+        // before any update().
+        void set_settle(int64_t seconds) { builder_->set_settle(seconds); }
+        // The similarity of a near duplicate (corpus_builder::set_near_duplicates(), 0.15.0); set before any update().
+        void set_near_duplicates(double similarity) { builder_->set_near_duplicates(similarity); }
         // Fixed for the life of the object, the folders of the account an inventory reads staying apart from it
         // (corpus_builder::set_folders()).
         const effective_policy& policy() const { return builder_->policy(); }
         size_t documents();
 
     private:
+        // The texts of the teachers a feed of documents mixes with them, up to their share of the bytes given; fed
+        // becomes the tokens the worker holds.
+        void give_teacher_texts(worker_client& client, long long given, long long& fed);
+
         journal& j_;
         workspace& ws_;
         std::string session_;
@@ -227,6 +291,29 @@ namespace training
         */
         std::atomic<bool> passing_{false};
         std::atomic<bool> early_{false};
+        /*
+            The slices of a corpus beyond the bound of the worker (0.15.0). The bound, which set_token_budget() sets
+            before the runner starts and nothing changes after; whether the last feed left documents out and the
+            tokens the worker holds, atomics that the runner reads; where the slices start, the files the worker holds
+            and those the last feed passed by, under m_.
+        */
+        long long token_budget_ = 0;
+        // The first document of the current slice, "" for the first of the corpus, and the one where the last feed
+        // stopped, which begins the next slice; the tokens the rounds trained on the current slice. The first one and
+        // the count kept in the journal under slice_key(), in one value (save_slice()).
+        std::string slice_from_, slice_next_;
+        double slice_trained_ = 0;
+        std::string slice_key() const { return "corpus slice\n" + session_; }
+        void save_slice();
+        std::atomic<bool> sliced_{false};
+        std::atomic<long long> fed_tokens_{0}, fed_chunks_{0};
+        // The files the worker holds, each with the digest of its sealed text then: a document of the corpus read
+        // again since holds another text, which a feed gives again.
+        std::map<std::string, std::string> given_;
+        // The documents the last feed that succeeded passed by, larger than the bound alone, with the digests of their
+        // texts then; empty from the start of a feed until it succeeds.
+        std::map<std::string, std::string> passed_;
+        bool appendable_ = false;
         long long share_step_ = 16LL << 20;
         long long step_bytes_ = 0;      // added_bytes of the counts when the additions last grew in this inventory
         long long step_corpus_ = 0;     // corpus_bytes then

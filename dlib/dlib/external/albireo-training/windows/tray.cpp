@@ -780,13 +780,13 @@ namespace
     }
 
     /*
-        Starts, stops or restarts the service through its manager, which the installer lets the interactive users
-        do. Without that right, as with a registration made before the installer gave it, or when the service does
-        not stop within half a minute, the installer of the folder of the service does it with the consent of an
-        administrator, ending a service that does not stop. A start or a restart while an update cut before its end
-        holds the service goes to that installer at once, which settles the update first (0.9.0). On a thread of its
-        own, so that the icon answers meanwhile; the icon is told the outcome: 0 done or handed to the installer, 1
-        no installer to hand it to, 2 a service an administrator disabled.
+        Starts, stops or restarts the service through its manager, which an administrator whose token holds that
+        right can do. Without that right, which the installer gives no interactive user (0.12.0), or when the
+        service does not stop within half a minute, the installer of the folder of the service does it with the
+        consent of an administrator, ending a service that does not stop. A start or a restart while an update cut
+        before its end holds the service goes to that installer at once, which settles the update first (0.9.0). On
+        a thread of its own, so that the icon answers meanwhile; the icon is told the outcome: 0 done or handed to
+        the installer, 1 no installer to hand it to, 2 a service an administrator disabled.
     */
     void control_service(const std::string& action, HWND h, bool settle)
     {

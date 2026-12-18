@@ -296,6 +296,57 @@ def write_release(installer, dist, name, sha, feed, signer, key):
     return left
 
 
+# The file systems of Linux that keep the mode and the owner of a file on the computer itself.
+LOCAL_FILE_SYSTEMS = ("ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "nilfs2", "bcachefs",
+                      "tmpfs", "overlay", "ecryptfs", "lxfs", "wslfs")
+
+
+def on_windows_drive(path):
+    """
+    Whether path, or the folder that would hold it, lies where the rights of a file do not keep it private
+    (0.12.0): a drive of Windows that WSL mounts (the folder of a drive letter under /mnt), or any file system that
+    is not one of LOCAL_FILE_SYSTEMS, as /proc/self/mountinfo gives it (9p, drvfs, virtiofs, the shares of SMB, NFS
+    or of a virtual machine). Under Linux a mountinfo that cannot be read counts as such a place; elsewhere there
+    is no drive of WSL.
+    """
+    real = os.path.realpath(path)
+    if re.match(r"^/mnt/[A-Za-z](/|$)", real):
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    probe = real
+    while not os.path.exists(probe) and os.path.dirname(probe) != probe:
+        probe = os.path.dirname(probe)
+    try:
+        best, kind = "", ""
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.split(" - ")
+                if len(fields) != 2:
+                    continue
+                point = fields[0].split()[4].replace("\\040", " ")
+                if (probe == point or probe.startswith(point.rstrip("/") + "/")) and len(point) >= len(best):
+                    best, kind = point, fields[1].split()[0]
+        return kind not in LOCAL_FILE_SYSTEMS
+    except (OSError, IndexError):
+        return True
+
+
+def check_private(key):
+    """Raises RuntimeError unless the private key at key is kept where only its account reads it (0.12.0): off the
+    drives of Windows that WSL mounts, owned by the account that publishes, and with no right for the group or the
+    others. Under Windows the rights of the key are not checked."""
+    if os.name == "nt":
+        return
+    if on_windows_drive(key):
+        raise RuntimeError("%s lies on a drive of Windows or a shared file system, whose rights do not keep the key "
+                           "of the feed private" % key)
+    if os.stat(key).st_mode & 0o077:
+        raise RuntimeError("%s can be read by other accounts (chmod 600 it)" % key)
+    if os.stat(key).st_uid != os.geteuid():
+        raise RuntimeError("%s belongs to another account" % key)
+
+
 def check_key(signer, key):
     """Raises RuntimeError unless key signs what the public key of the sources verifies."""
     if not os.path.isfile(PUBLIC_KEY):
@@ -303,6 +354,7 @@ def check_key(signer, key):
                            "pair once with --create-key")
     if not os.path.isfile(key):
         raise RuntimeError("no private key at %s" % key)
+    check_private(key)
     folder = tempfile.mkdtemp(prefix="albireo-training-key-")
     try:
         probe = os.path.join(folder, "probe.json")
@@ -338,6 +390,9 @@ def create_key(signer, key):
     if inside_repository(key):
         raise RuntimeError("%s lies in a repository of git: the private key of the feed stays outside every "
                            "repository" % key)
+    if os.name != "nt" and on_windows_drive(key):
+        raise RuntimeError("%s lies on a drive of Windows or a shared file system, whose rights do not keep the key "
+                           "of the feed private" % key)
     folder = os.path.dirname(os.path.abspath(key))
     os.makedirs(folder, mode=0o700, exist_ok=True)
     temp = tempfile.mkdtemp(prefix="albireo-training-key-")

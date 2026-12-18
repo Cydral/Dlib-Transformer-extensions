@@ -538,6 +538,15 @@ namespace training
         return std::unique_ptr<trainable>(new adapter_trainable(path, settings, documents, examples, options));
     }
 
+    std::unique_ptr<trainable> make_adapter_trainable(const std::string& path, const adapter_settings& settings,
+        const token_corpus& corpus, const training_options& options)
+    {
+        std::vector<supervised_tokens> examples(corpus.examples());
+        for (size_t k = 0; k < examples.size(); ++k)
+            corpus.example_sequences(k, examples[k].prompt, examples[k].response);
+        return make_adapter_trainable(path, settings, corpus.document_sequences(), options, examples);
+    }
+
     void write_merged_model(const std::string& base_path, const adapter_settings& settings,
         const std::vector<float>& parameters, const std::string& path_out)
     {

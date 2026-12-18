@@ -311,6 +311,33 @@ namespace dlib { namespace tt
 #ifdef DLIB_USE_CUDA
         cuda::gemm(beta, dest, alpha, lhs, trans_lhs, rhs, trans_rhs, mode);
 #else
+        /*
+            The inner sizes of a product agree, and dest holds its result: the product of matrices checks
+            them in a debug build alone, and a layer read from damaged bytes, whose view of its parameters
+            has other dimensions than its input, is refused here with a dlib::error, which a program may
+            catch, rather than read past its parameters. The rows of a tensor are its samples and its
+            columns the values of each, counted from its dimensions, an empty view included. A product
+            with an empty operand writes nothing, as for an empty batch; over no inner value with a dest
+            that holds values, which no layer computes, it is refused.
+        */
+        if (mode == operation_mode::CHANNEL_WISE)
+        {
+            const auto rows = [](const tensor& t) { return static_cast<unsigned long long>(t.num_samples()); };
+            const auto cols = [](const tensor& t)
+            {
+                return static_cast<unsigned long long>(t.k()) * static_cast<unsigned long long>(t.nr()) *
+                    static_cast<unsigned long long>(t.nc());
+            };
+            if (!((trans_lhs ? rows(lhs) : cols(lhs)) == (trans_rhs ? cols(rhs) : rows(rhs)) &&
+                rows(dest) == (trans_lhs ? cols(lhs) : rows(lhs)) && cols(dest) == (trans_rhs ? rows(rhs) : cols(rhs))))
+                throw dlib::error("tt::gemm(): the sizes of a product do not agree");
+            if (lhs.size() == 0 || rhs.size() == 0)
+            {
+                if (dest.size() != 0)
+                    throw dlib::error("tt::gemm(): a product over no inner value");
+                return;
+            }
+        }
         DLIB_NPU_TRY(gemm(beta, dest, alpha, lhs, trans_lhs, rhs, trans_rhs, mode));
 #ifdef DLIB_AVX2_GEMM
         /*
@@ -412,6 +439,17 @@ namespace dlib { namespace tt
             const size_t lhs_plane_size = static_cast<size_t>(lhs_rows) * static_cast<size_t>(lhs_cols);
             const size_t rhs_plane_size = static_cast<size_t>(rhs_rows) * static_cast<size_t>(rhs_cols);
             const size_t dest_plane_size = static_cast<size_t>(dest_rows) * static_cast<size_t>(dest_cols);
+            /*
+                No plane, or planes of no value in dest, write nothing. Otherwise the inner sizes of the
+                products of the planes agree, and dest holds their results; a product of planes over no
+                inner value, which no layer computes, is refused as well.
+            */
+            if (num_samples <= 0 || num_channels <= 0 || dest_plane_size == 0)
+                return;
+            if (lhs_plane_size == 0 || rhs_plane_size == 0 ||
+                !((trans_lhs ? lhs_rows : lhs_cols) == (trans_rhs ? rhs_cols : rhs_rows) &&
+                dest_rows == (trans_lhs ? lhs_cols : lhs_rows) && dest_cols == (trans_rhs ? rhs_rows : rhs_cols)))
+                throw dlib::error("tt::gemm(): the sizes of a product of planes do not agree");
 
 #ifdef DLIB_AVX2_GEMM
             // The product of avx2_dlib.h, on a processor that runs it, over the same planes.
@@ -1176,6 +1214,60 @@ namespace dlib { namespace tt
 #else
         DLIB_NPU_TRY(softmax_all_gradient(grad, dest, gradient_input));
         cpu::softmax_all_gradient(grad, dest, gradient_input);
+#endif
+    }
+
+// ----------------------------------------------------------------------------------------
+
+    void log_softmax_rows (
+        std::vector<float>& lse,
+        std::vector<float>& target_log_probs,
+        const tensor& logits,
+        const std::vector<long>& rows,
+        const std::vector<unsigned long>& targets
+    )
+    {
+        DLIB_CASSERT(logits.size() > 0 && rows.size() == targets.size(),
+            "rows " << rows.size() << ", targets " << targets.size());
+#ifdef DLIB_USE_CUDA
+        cuda::log_softmax_rows(lse, target_log_probs, logits, rows, targets);
+#else
+        DLIB_NPU_TRY(log_softmax_rows(lse, target_log_probs, logits, rows, targets));
+        DLIB_AVX2_TRY(log_softmax_rows(lse, target_log_probs, logits, rows, targets));
+        cpu::log_softmax_rows(lse, target_log_probs, logits, rows, targets);
+#endif
+    }
+
+    void add_softmax_rows_gradient (
+        tensor& grad,
+        const tensor& logits,
+        const std::vector<long>& rows,
+        const std::vector<unsigned long>& targets,
+        const std::vector<float>& lse,
+        const std::vector<float>& coefficients
+    )
+    {
+        DLIB_CASSERT(logits.size() > 0 && have_same_dimensions(grad, logits) && !is_same_object(grad, logits));
+        DLIB_CASSERT(rows.size() == targets.size() && rows.size() == lse.size() && rows.size() == coefficients.size(),
+            "rows " << rows.size() << ", targets " << targets.size() << ", lse " << lse.size() << ", coefficients "
+            << coefficients.size());
+        // Each row once: two threads of a backend would write the same row otherwise.
+        {
+            const size_t count = logits.size() / static_cast<size_t>(logits.nc());
+            std::vector<bool> listed(count, false);
+            for (long r : rows)
+            {
+                DLIB_CASSERT(0 <= r && static_cast<size_t>(r) < count && !listed[static_cast<size_t>(r)],
+                    "row " << r << " of " << count << " listed twice or beyond the logits");
+                listed[static_cast<size_t>(r)] = true;
+            }
+        }
+#ifdef DLIB_USE_CUDA
+        cuda::add_softmax_rows_gradient(grad, logits, rows, targets, lse, coefficients);
+#else
+        DLIB_NPU_TRY(add_softmax_rows_gradient(grad, logits, rows, targets, lse, coefficients));
+        DLIB_AVX2_TRY(add_softmax_rows_gradient(grad, logits, rows, targets, lse, coefficients));
+        cpu::add_softmax_rows_gradient(grad, logits, rows, targets, lse, coefficients);
 #endif
     }
 
@@ -2346,7 +2438,7 @@ namespace dlib { namespace tt
             normalize_qk, chunk);
 #else
         cpu::gated_delta_rule(out, state, checkpoints, qkv, gates, key_heads, key_dim, value_heads, query_scale,
-            normalize_qk, chunk);
+            normalize_qk, chunk, avx2::is_available() ? &avx2::kernels::delta_rule_token : nullptr);
 #endif
     }
 
@@ -2368,8 +2460,10 @@ namespace dlib { namespace tt
         cuda::gated_delta_rule_gradient(qkv_grad, gates_grad, gradient_input, qkv, gates, checkpoints, key_heads,
             key_dim, value_heads, query_scale, normalize_qk, chunk);
 #else
+        const bool fast = avx2::is_available();
         cpu::gated_delta_rule_gradient(qkv_grad, gates_grad, gradient_input, qkv, gates, checkpoints, key_heads,
-            key_dim, value_heads, query_scale, normalize_qk, chunk);
+            key_dim, value_heads, query_scale, normalize_qk, chunk, fast ? &avx2::kernels::delta_rule_token : nullptr,
+            fast ? &avx2::kernels::delta_rule_token_gradient : nullptr);
 #endif
     }
 

@@ -130,6 +130,10 @@ namespace training
         const std::vector<std::vector<int>>& documents, const training_options& options,
         const std::vector<supervised_tokens>& examples = std::vector<supervised_tokens>());
 
+    // The same trainable on the documents and the examples of corpus, which it copies into its windows (0.15.0).
+    std::unique_ptr<trainable> make_adapter_trainable(const std::string& path, const adapter_settings& settings,
+        const token_corpus& corpus, const training_options& options);
+
     /*!
         ensures
             - Writes at path_out a copy of the container at base_path whose adapted weights carry the

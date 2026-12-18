@@ -141,6 +141,7 @@ int main()
     const std::string tmpl = "{%- if tools %}<tool_call>{%- endif %}<|im_start|>{%- if enable_thinking %}{%- endif %}";
     const std::unique_ptr<chat_format> f = chat_format::detect(tok, tmpl);
     expect(std::string(f->name()) == "chatml" && f->supports_tools() && f->supports_reasoning(), "ChatML detected");
+    expect(f->answer_open().empty(), "the answer of ChatML follows its prompt");
 
     render_options opt;
     opt.tools = json::parse_or_null("[{\"type\": \"function\", \"function\": {\"name\": \"calculator\", "
@@ -1326,6 +1327,11 @@ int main()
         const std::unique_ptr<chat_format> c = chat_format::detect(ctok, ctmpl);
         expect(std::string(c->name()) == "channels" && c->supports_tools() && c->supports_reasoning()
             && !c->always_reasons(), "Olala detected: " + std::string(c->name()));
+        // What the model writes before an answer once the prompt closes its reasoning: the opening of its final
+        // channel.
+        const std::vector<prompt_piece> opening = c->answer_open();
+        expect(opening.size() == 1 && opening[0].markup && opening[0].text == "<|channel_start|>final<|content|>",
+            "the answer of Olala opens its final channel");
 
         // An agent: a system message, a call the model made and its result, with a reasoning asked for.
         std::vector<chat_message> m(4);

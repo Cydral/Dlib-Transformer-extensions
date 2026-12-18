@@ -32,6 +32,7 @@
             the sessions of this infrastructure alone.
 */
 
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <ctime>
@@ -48,7 +49,11 @@
 #include <sddl.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 #endif
 
 using namespace albireo;
@@ -115,7 +120,9 @@ namespace
 
     /*
         Whether path lies in a repository of git: a folder .git, or the file .git of a worktree, in the folder of
-        path or above it (0.2.0). The private key of the operator stays outside every repository.
+        path or above it (0.2.0). The private key of the operator stays outside every repository. The folder of
+        path is read with its links followed (0.12.0), as the tools in Python read it: a link to a folder of a
+        repository counts as that folder. A folder that cannot be read counts as a repository.
     */
     bool inside_repository(const std::string& path)
     {
@@ -124,12 +131,39 @@ namespace
         const DWORD n = GetFullPathNameW(widen(path).c_str(), 32768, full, nullptr);
         if (n == 0 || n >= 32768)
             return true;
-        std::string folder = narrow(full);
+        const std::wstring whole(full, n);
+        const size_t cut = whole.find_last_of(L"\\/");
+        if (cut == std::wstring::npos)
+            return true;
+        const std::wstring parent = cut == 2 && whole[1] == L':' ? whole.substr(0, 3) : whole.substr(0, cut);
+        const HANDLE h = CreateFileW(parent.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return true;
+        wchar_t resolved[32768];
+        const DWORD m = GetFinalPathNameByHandleW(h, resolved, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        CloseHandle(h);
+        if (m == 0 || m >= 32768)
+            return true;
+        std::wstring real(resolved, m);
+        if (real.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+            real = L"\\\\" + real.substr(8);
+        else if (real.compare(0, 4, L"\\\\?\\") == 0)
+            real = real.substr(4);
+        std::string folder = narrow(real) + "\\" + narrow(whole.substr(cut + 1));
         const char separator = '\\';
 #else
-        char* real = ::realpath(".", nullptr);
-        std::string folder = path.empty() || path[0] != '/' ? std::string(real ? real : ".") + "/" + path : path;
+        char* here = ::realpath(".", nullptr);
+        const std::string absolute = path.empty() || path[0] != '/' ? std::string(here ? here : ".") + "/" + path :
+            path;
+        std::free(here);
+        const size_t cut = absolute.find_last_of('/');
+        char* real = ::realpath(cut == 0 ? "/" : absolute.substr(0, cut).c_str(), nullptr);
+        if (!real)
+            return true;
+        const std::string parent = real;
         std::free(real);
+        std::string folder = (parent == "/" ? std::string() : parent) + "/" + absolute.substr(cut + 1);
         const char separator = '/';
 #endif
         for (;;)
@@ -144,6 +178,89 @@ namespace
             if (folder.empty() || (folder.size() == 2 && folder[1] == ':'))
                 return false;
         }
+    }
+
+#if !defined(_WIN32)
+    /*
+        Whether path, or the folder that would hold it, lies where the rights of a file do not keep it private
+        (0.12.0): the folder of a drive letter under /mnt, which WSL mounts, or, under Linux, any file system that is
+        not one of the local ones below (9p and virtiofs of WSL 2, the shares of SMB, NFS or of a virtual machine),
+        or whose kind cannot be read.
+    */
+    bool on_windows_drive(const std::string& path)
+    {
+        std::string probe = path.empty() ? std::string(".") : path;
+        struct stat st;
+        while (::stat(probe.c_str(), &st) != 0)
+        {
+            const size_t cut = probe.find_last_of('/');
+            if (cut == std::string::npos)
+            {
+                probe = ".";
+                break;
+            }
+            probe = cut == 0 ? std::string("/") : probe.substr(0, cut);
+        }
+#if defined(__linux__)
+        // ext2 to ext4, XFS, Btrfs, ZFS, F2FS, JFS, ReiserFS, NILFS, bcachefs, tmpfs, overlay and eCryptfs.
+        static const unsigned long local[] = {0xEF53ul, 0x58465342ul, 0x9123683Eul, 0x2FC12FC1ul, 0xF2F52010ul,
+            0x3153464Aul, 0x52654973ul, 0x3434ul, 0xCA451A4Eul, 0x01021994ul, 0x794C7630ul, 0xF15Ful};
+        struct statfs fs;
+        if (::statfs(probe.c_str(), &fs) != 0)
+            return true;
+        bool known = false;
+        for (unsigned long kind : local)
+            known = known || static_cast<unsigned long>(fs.f_type) == kind;
+        if (!known)
+            return true;
+#endif
+        char* real = ::realpath(probe.c_str(), nullptr);
+        const std::string resolved = real ? real : probe;
+        std::free(real);
+        return resolved.size() >= 6 && resolved.compare(0, 5, "/mnt/") == 0 && std::isalpha(
+            static_cast<unsigned char>(resolved[5])) && (resolved.size() == 6 || resolved[6] == '/');
+    }
+#endif
+
+    /*
+        Whether a private key at path is kept where only its account reads it (0.12.0): off the drives of Windows
+        that WSL mounts, whose rights do not hold the mode of a file, owned by the account that signs, and with no
+        right for the group or the others. Under Windows the file of keygen grants its account alone, and the
+        rights of a key given otherwise are not checked.
+    */
+    bool kept_private(const std::string& path, std::string& why)
+    {
+#if defined(_WIN32)
+        (void)path;
+        (void)why;
+        return true;
+#else
+        char* real = ::realpath(path.c_str(), nullptr);
+        if (!real)
+        {
+            why = "cannot be read";
+            return false;
+        }
+        const std::string resolved = real;
+        std::free(real);
+        if (on_windows_drive(resolved))
+        {
+            why = "lies on a drive of Windows or a shared file system, whose rights do not keep it private";
+            return false;
+        }
+        struct stat st;
+        if (::stat(resolved.c_str(), &st) != 0 || (st.st_mode & 077) != 0)
+        {
+            why = "can be read by other accounts (chmod 600 it)";
+            return false;
+        }
+        if (st.st_uid != ::geteuid())
+        {
+            why = "belongs to another account";
+            return false;
+        }
+        return true;
+#endif
     }
 
     // Overwrites a private key held in memory once it has served.
@@ -176,6 +293,14 @@ int main(int argc, char** argv)
                              "repository\n";
                 return 1;
             }
+#if !defined(_WIN32)
+            if (on_windows_drive(argv[2]))
+            {
+                std::cerr << argv[2] << " lies on a drive of Windows or a shared file system, whose rights do not "
+                             "keep the private key private\n";
+                return 1;
+            }
+#endif
             const key_pair k = key_pair::generate();
             if (file_exists(argv[3]))
             {
@@ -224,6 +349,13 @@ int main(int argc, char** argv)
             g.issued = static_cast<long long>(std::time(nullptr));
             g.expires = g.issued + days * 86400;
             g.id = to_hex(random_bytes(16));
+            std::string why;
+            if (!kept_private(argv[2], why))
+            {
+                std::cerr << argv[2] << " " << why << ": the private key of the operator stays where only its "
+                             "account reads it\n";
+                return 1;
+            }
             std::string secret = read_text(argv[2]);
             std::string grant;
             try

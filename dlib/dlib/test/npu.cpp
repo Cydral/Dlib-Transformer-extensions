@@ -918,6 +918,40 @@ namespace
             multi_loss(next.begin(), input, token_logits, tgrad, l, ignored, 0.0, -1, 0.0);
             loss.host()[0] = static_cast<float>(l);
         }, 1, beyond_npu());
+
+        /*
+            The rows of the distillation between tokenizers: their log-sum-exp, then their gradient,
+            from zero and with coefficients near 1/rows, as the term of the chunks of a batch gives
+            them. Both run on a device that computes in single precision only.
+        */
+        const long width = 257;
+        resizable_tensor row_logits = random_tensor(rnd, 2, 1, 9, width, -6, 6), row_grad(2, 1, 9, width);
+        row_grad = 0;
+        std::vector<long> rows;
+        std::vector<unsigned long> row_targets;
+        std::vector<float> coefficients;
+        for (long r = 1; r < 18; r += 2)
+        {
+            rows.push_back(r);
+            row_targets.push_back(rnd.get_random_32bit_number() % width);
+            coefficients.push_back(static_cast<float>(1e-4 * rnd.get_random_gaussian()));
+        }
+        const long count = static_cast<long>(rows.size());
+        resizable_tensor row_values(2, count);
+        check("log_softmax_rows", {&row_values}, [&]{
+            std::vector<float> lse, log_probs;
+            tt::log_softmax_rows(lse, log_probs, row_logits, rows, row_targets);
+            for (long i = 0; i < count; ++i)
+            {
+                row_values.host()[i] = lse[i];
+                row_values.host()[count + i] = log_probs[i];
+            }
+        }, 1, exact_on_device() && beyond_npu());
+        std::vector<float> row_lse, row_log_probs;
+        cpu::log_softmax_rows(row_lse, row_log_probs, row_logits, rows, row_targets);
+        check("softmax_rows_gradient", {&row_grad}, [&]{
+            tt::add_softmax_rows_gradient(row_grad, row_logits, rows, row_targets, row_lse, coefficients);
+        }, 1, exact_on_device() && beyond_npu());
     }
 
 // ----------------------------------------------------------------------------------------

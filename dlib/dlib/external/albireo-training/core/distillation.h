@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../../albireo/common/json.h"
+#include "dialogue.h"
 #include "journal.h"
 #include "workspace.h"
 
@@ -159,10 +160,18 @@ namespace training
         */
         bool bounded_answers = false;
         /*
+            A distillation on the probabilities of the teachers (0.17.0): each teacher also gives the probabilities of
+            the answers of the dialogues it writes, which travel with them (encode_teacher_scores()), and the students
+            learn the chunks of text both tokenizers write alike from them as well. The texts of a foundation carry
+            none.
+        */
+        bool probabilities = false;
+        /*
             Throws schema_error on a value out of its bounds, a language out of distillation_languages(), a task
             out of distillation_tasks() or given twice, and tasks that a translation alone makes with a single
             language, which would write nothing on a passage; on texts without documents, or with a task out of
-            distillation_text_tasks(), and on preferences without two samples or with texts.
+            distillation_text_tasks(), on preferences without two samples or with texts, and on probabilities with
+            texts (0.17.0).
         */
         static distillation_settings from_json(const json& value);
         json to_json() const;
@@ -181,6 +190,30 @@ namespace training
     typedef std::function<teacher_answer(const std::string& instructions, const std::string& question,
         long long max_tokens, double temperature, unsigned long seed)> teacher_function;
 
+    /*
+        The probabilities a teacher gives a text (0.17.0): the bytes each of its tokens writes, which together write
+        the text, and the natural log of the probability of each token after those before it; or, when not ok, why
+        none came: "unavailable" for an Albireo that gives no probabilities, "stopped", or what failed.
+    */
+    struct teacher_scores
+    {
+        bool ok = false;
+        std::vector<int> bytes;
+        std::vector<float> log_probs;
+        std::string error;
+    };
+
+    // The probabilities a teacher gives an answer after its instructions (empty for none) and the turns before it.
+    typedef std::function<teacher_scores(const std::string& instructions, const std::vector<dialogue_turn>& turns,
+        const std::string& answer)> teacher_scoring;
+
+    /*!
+        ensures
+            - Returns "" when scores fit text: as many bytes as text holds, each token one byte at least, finite log
+              probabilities of 0 at most. Returns why not otherwise.
+    !*/
+    std::string check_scores(const teacher_scores& scores, const std::string& text);
+
     struct distillation_counts
     {
         long long questions = 0;                    // questions put to the teachers
@@ -189,6 +222,13 @@ namespace training
         // The dialogues or texts kept by task (D18): a task of distillation_tasks(), "identity" or "topic".
         std::map<std::string, long long> tasks;
         long long preferences = 0;                  // pairs of preference kept (D18)
+        /*
+            The answers the teachers gave their probabilities for (0.17.0), and those they did not, by reason:
+            "unavailable" (Albireo gives none, older than 1.1.8), "scores" (scores that do not fit the answer), or
+            "error"; a dialogue without its scores is kept all the same.
+        */
+        long long scored = 0;
+        std::map<std::string, long long> unscored;
         std::string error;                          // the failure of a teacher that stopped the generation
         json to_json() const;
     };
@@ -272,10 +312,19 @@ namespace training
                   read), reading the first two and those that the bytes of two answers at the bound of a text
                   leave room for; with settings.preferences, the pair of the answer chosen and of one set aside
                   goes to preference (encode_preference()) when it is given.
+                - With settings.probabilities and score given (0.17.0), the teacher scores each answer of a
+                  dialogue it keeps, after the turns before it, under the instructions of the Cygnus models (half
+                  of them for a conversation) whichever way the answer was written, and the answer carries its
+                  scores (dialogue_turn::scores); a call of a tool,
+                  which the component writes again, carries none. Scores that fail, or that do not fit the
+                  answer (check_scores()), leave the dialogue without them (counts.unscored); once score
+                  answers "unavailable", the plan asks it no more. The fingerprint of a dialogue reads its
+                  turns without their scores.
         !*/
         void generate(long long count, const teacher_function& ask, const std::function<bool()>& stop,
             const std::function<void(const std::string&)>& emit, distillation_counts& counts,
-            const std::function<void(const std::string&)>& preference = std::function<void(const std::string&)>());
+            const std::function<void(const std::string&)>& preference = std::function<void(const std::string&)>(),
+            const teacher_scoring& score = teacher_scoring());
 
     private:
         struct passage
@@ -293,6 +342,7 @@ namespace training
         std::map<std::string, long long> set_aside_;
         long last_origin_ = -1;
         example_mark last_mark_;
+        bool scoring_unavailable_ = false;      // the teacher gives no probabilities: asked no more (0.17.0)
     };
 
     // The area of the workspace of the generated dialogues: 32 hexadecimal digits, fixed for an installation.
@@ -374,7 +424,8 @@ namespace training
         void forget_keys() { keys_.clear(); }
         /*
             The fingerprints (text_fingerprint()) of the dialogues a generation wrote that for_each_current() gives
-            with current (D18), which a plan writes never again; throws workspace_error as for_each_current().
+            with current (D18), which a plan writes never again, each read without the scores of its answers
+            (without_scores(), 0.17.0); throws workspace_error as for_each_current().
         */
         std::set<std::string> fingerprints(const std::set<std::string>& current);
         // The bytes of the sealed batches a generation wrote, as their files take them, which tells the size of

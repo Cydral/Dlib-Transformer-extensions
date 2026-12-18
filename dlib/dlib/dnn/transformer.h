@@ -2764,11 +2764,12 @@ namespace dlib
             std::vector<float> routing_fraction(n_experts, 0.0f);
             std::vector<float> gate_prob_sum(n_experts, 0.0f);
 
+            // The inputs of the experts are kept in both modes: the backward pass hands each expert its own.
+            cached_batch_size_ = num_samples;
+            cached_expert_inputs_.resize(n_experts);
             if (is_training) {
-                cached_batch_size_ = num_samples;
                 cached_gate_probs_.resize(num_samples);
                 cached_logsumexp_.resize(num_samples);
-                cached_expert_inputs_.resize(n_experts);
                 cached_expert_outputs_.resize(n_experts);
             }
             cached_assignments_.resize(n_experts);
@@ -2866,17 +2867,14 @@ namespace dlib
                 if (assignments.empty()) continue;
                 const long batch_count = static_cast<long>(assignments.size());
 
-                // Gather samples assigned to this expert
-                resizable_tensor batched_input;
+                // Gather samples assigned to this expert, where the backward pass finds them
+                resizable_tensor& batched_input = cached_expert_inputs_[e];
                 batched_input.set_size(batch_count, k, nr, nc);
                 for (long b = 0; b < batch_count; ++b) {
                     const float* src = expert_input.host() + assignments[b].first * sample_size;
                     float* dst = batched_input.host() + b * sample_size;
                     std::copy(src, src + sample_size, dst);
                 }
-
-                if (is_training)
-                    cached_expert_inputs_[e] = batched_input;
 
                 experts[e].forward(batched_input);
                 const tensor& expert_out = experts[e].get_output();
@@ -2922,6 +2920,8 @@ namespace dlib
         template <typename SUBNET>
         void backward(const tensor& gradient_input, SUBNET& sub, tensor& /*params_grad*/)
         {
+            DLIB_CASSERT(cached_expert_inputs_.size() == static_cast<size_t>(n_experts),
+                "the backward pass of moe_ follows its forward pass, not a clean()");
             tensor& input_grad = sub.get_gradient_input();
             const long num_samples = cached_batch_size_;
             const long k = gradient_input.k();
@@ -3057,6 +3057,9 @@ namespace dlib
         {
             for (auto& expert : experts) clean_subnet(expert);
             clean_subnet(gate_net);
+            cached_input_.clear();
+            cached_expert_inputs_.clear();
+            cached_expert_outputs_.clear();
         }
 
         const tensor& get_layer_params() const { return params; }

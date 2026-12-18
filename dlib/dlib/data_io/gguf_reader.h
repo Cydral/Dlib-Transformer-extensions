@@ -255,11 +255,15 @@ namespace dlib
                 if (ndim == 0 || ndim > 8)
                     throw std::runtime_error("gguf_reader: invalid number of dimensions for '" + info.name + "'");
                 info.dims.resize(ndim);
+                // The product of the dimensions that are not zero stays within 2^60: a dimension of zero bounds the
+                // others all the same, so that no product of some of them overflows.
                 uint64_t elements = 1;
                 for (uint32_t d = 0; d < ndim; ++d)
                 {
                     info.dims[d] = read_raw<uint64_t>();
-                    if (info.dims[d] != 0 && elements > (uint64_t(1) << 60) / info.dims[d])
+                    if (info.dims[d] == 0)
+                        continue;
+                    if (elements > (uint64_t(1) << 60) / info.dims[d])
                         throw std::runtime_error("gguf_reader: dimensions of '" + info.name + "' overflow");
                     elements *= info.dims[d];
                 }

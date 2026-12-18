@@ -146,11 +146,49 @@ namespace training
             const std::function<bool(const file_facts&, const std::string&)>& visit;
             inventory_counts counts;
             bool stop = false;
+            size_t rank = 0;    // of the root walked
+            /*
+                The names from the root to the file after which the walk resumes (0.15.0), while the walk has not
+                passed that file: at each depth, a name before the one of the path is passed by, the one of the path
+                is entered (a folder) or passed by (the file itself), and any later name ends the resumption.
+            */
+            std::vector<std::string> after;
+            bool resuming = false;
 
-            bool file(const file_facts& f)
+            // Whether the entry name at depth is passed by, and *inside whether it is a folder of the path to enter.
+            bool passed_by(const std::string& name, size_t depth, bool folder, bool* inside)
+            {
+                *inside = false;
+                if (!resuming || depth >= after.size())
+                    return false;
+                const int order = name.compare(after[depth]);
+                if (order < 0)
+                    return true;
+                if (order > 0)
+                {
+                    resuming = false;
+                    return false;
+                }
+                if (depth + 1 == after.size())
+                {
+                    // The file listed last; a folder that took its name comes after it, walked as usual.
+                    resuming = false;
+                    return !folder;
+                }
+                if (!folder)
+                {
+                    resuming = false;
+                    return false;
+                }
+                *inside = true;
+                return false;
+            }
+
+            bool file(file_facts& f)
             {
                 if (counts.files >= scope.max_files) { stop = true; return false; }
                 ++counts.files;
+                f.root = rank;
                 const std::string why = admit_file(f, policy, now);
                 if (why.empty()) ++counts.admitted;
                 if (!visit(f, why)) stop = true;
@@ -183,6 +221,9 @@ namespace training
                 {
                     if (stop) return;
                     const DWORD a = e.second.dwFileAttributes;
+                    bool inside = false;
+                    if (passed_by(e.first, depth, (a & FILE_ATTRIBUTE_DIRECTORY) != 0, &inside))
+                        continue;
                     const std::string path = join(folder, e.first);
                     const bool reparse = (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
                     // A name beginning with a dot is hidden as on the other systems: the folders of the tools
@@ -194,9 +235,14 @@ namespace training
                             depth + 1 > scope.max_depth || excluded_folder(scope, path))
                         {
                             ++counts.refused_folders;
+                            if (inside)
+                                resuming = false;
                             continue;
                         }
                         walk(path, depth + 1);
+                        // Past the folder of the file listed last, the walk goes on as usual.
+                        if (inside)
+                            resuming = false;
                         continue;
                     }
                     file_facts f;
@@ -235,18 +281,26 @@ namespace training
                     if (stop) break;
                     struct stat st;
                     if (fstatat(dirfd(d), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+                    bool inside = false;
+                    if (passed_by(name, depth, S_ISDIR(st.st_mode), &inside))
+                        continue;
                     const std::string path = join(folder, name);
                     const bool hidden = name[0] == '.';
                     if (S_ISDIR(st.st_mode))
                     {
-                        if (hidden || depth + 1 > scope.max_depth || excluded_folder(scope, path))
+                        const int sub = hidden || depth + 1 > scope.max_depth || excluded_folder(scope, path) ? -1 :
+                            openat(dirfd(d), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        if (sub < 0)
                         {
                             ++counts.refused_folders;
+                            if (inside)
+                                resuming = false;
                             continue;
                         }
-                        const int sub = openat(dirfd(d), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-                        if (sub < 0) { ++counts.refused_folders; continue; }
                         walk_fd(sub, path, depth + 1);
+                        // Past the folder of the file listed last, the walk goes on as usual.
+                        if (inside)
+                            resuming = false;
                         continue;
                     }
                     if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) continue;
@@ -437,28 +491,83 @@ namespace training
     inventory_counts walk_inventory(const inventory_scope& scope, const effective_policy& policy, int64_t now,
         const std::function<bool(const file_facts&, const std::string&)>& visit)
     {
-        walker w{scope, policy, now, visit, inventory_counts(), false};
-        for (const auto& root : scope.roots)
+        walker w{scope, policy, now, visit, inventory_counts(), false, 0, std::vector<std::string>(), false};
+        const auto refused_root = [&](size_t rank) {
+            ++w.counts.refused_folders;
+            ++w.counts.refused_roots;
+            if (w.counts.refused_ranks.size() < 256)
+                w.counts.refused_ranks.push_back(rank);
+        };
+        for (size_t rank = 0; rank < scope.roots.size(); ++rank)
         {
+            const std::string& root = scope.roots[rank];
             if (w.stop) break;
-            if (excluded_folder(scope, root)) { ++w.counts.refused_folders; continue; }
+            /*
+                A root that an exclusion covers reads nothing either, which its rank tells as for a root missing
+                (0.14.0): a folder of a master written out inside a folder the walk never enters, the folder of
+                OneDrive where Windows moved the documents, is no folder this computer reads.
+            */
+            if (excluded_folder(scope, root))
+            {
+                ++w.counts.refused_folders;
+                if (w.counts.refused_ranks.size() < 256)
+                    w.counts.refused_ranks.push_back(rank);
+                continue;
+            }
 #if defined(_WIN32)
             // A folder of a fixed drive that no link leads to (fixed_root()).
             if (!fixed_root(root))
             {
-                ++w.counts.refused_folders;
-                ++w.counts.refused_roots;
+                refused_root(rank);
                 continue;
             }
-            w.walk(root, 0);
 #else
             const int dir = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (dir < 0)
             {
-                ++w.counts.refused_folders;
-                ++w.counts.refused_roots;
+                refused_root(rank);
                 continue;
             }
+#endif
+            // A walk that resumes (0.15.0) checks the roots before its own, and walks none of them.
+            if (rank < scope.resume_root)
+            {
+#if !defined(_WIN32)
+                close(dir);
+#endif
+                continue;
+            }
+            w.rank = rank;
+            w.after.clear();
+            w.resuming = false;
+            if (rank == scope.resume_root && !scope.resume_path.empty() && path_within(scope.resume_path, root) &&
+                    folded(scope.resume_path) != folded(root))
+            {
+                // The names below the root, the separators of either kind.
+                const std::string below = scope.resume_path.substr(root.size());
+                std::string name;
+                for (const char c : below)
+                {
+#if defined(_WIN32)
+                    const bool separator = c == '\\' || c == '/';
+#else
+                    const bool separator = c == '/';
+#endif
+                    if (!separator)
+                        name += c;
+                    else if (!name.empty())
+                    {
+                        w.after.push_back(name);
+                        name.clear();
+                    }
+                }
+                if (!name.empty())
+                    w.after.push_back(name);
+                w.resuming = !w.after.empty();
+            }
+#if defined(_WIN32)
+            w.walk(root, 0);
+#else
             w.walk_fd(dir, root, 0);
 #endif
         }

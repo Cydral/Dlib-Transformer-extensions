@@ -1954,6 +1954,85 @@ namespace dlib
 
     // ------------------------------------------------------------------------------------
 
+        namespace
+        {
+            // Checks the rows and the targets before the rows are read in parallel.
+            void check_rows (
+                const tensor& logits,
+                const std::vector<long>& rows,
+                const std::vector<unsigned long>& targets
+            )
+            {
+                DLIB_CASSERT(logits.size() > 0);
+                const long width = logits.nc();
+                const long count = static_cast<long>(logits.size() / static_cast<size_t>(width));
+                DLIB_CASSERT(rows.size() == targets.size());
+                for (size_t i = 0; i < rows.size(); ++i)
+                    DLIB_CASSERT(0 <= rows[i] && rows[i] < count && targets[i] < static_cast<unsigned long>(width),
+                        "row " << rows[i] << " of " << count << ", target " << targets[i] << " of " << width);
+            }
+        }
+
+        void log_softmax_rows (
+            std::vector<float>& lse,
+            std::vector<float>& target_log_probs,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets
+        )
+        {
+            check_rows(logits, rows, targets);
+            lse.assign(rows.size(), 0.0f);
+            target_log_probs.assign(rows.size(), 0.0f);
+            const long width = logits.nc();
+            const float* z = logits.host();
+            parallel_for(0, static_cast<long>(rows.size()), [&](long i)
+            {
+                const float* x = z + static_cast<size_t>(rows[i]) * static_cast<size_t>(width);
+                float m = x[0];
+                for (long c = 1; c < width; ++c)
+                    m = std::max(m, x[c]);
+                double sum = 0;
+                for (long c = 0; c < width; ++c)
+                    sum += std::exp(static_cast<double>(x[c]) - m);
+                const double l = static_cast<double>(m) + std::log(sum);
+                lse[i] = static_cast<float>(l);
+                target_log_probs[i] = static_cast<float>(static_cast<double>(x[targets[i]]) - l);
+            });
+        }
+
+        void add_softmax_rows_gradient (
+            tensor& grad,
+            const tensor& logits,
+            const std::vector<long>& rows,
+            const std::vector<unsigned long>& targets,
+            const std::vector<float>& lse,
+            const std::vector<float>& coefficients
+        )
+        {
+            DLIB_CASSERT(have_same_dimensions(grad, logits));
+            DLIB_CASSERT(rows.size() == lse.size() && rows.size() == coefficients.size());
+            check_rows(logits, rows, targets);
+            if (rows.empty())
+                return;
+            const long width = logits.nc();
+            const float* z = logits.host();
+            float* g = grad.host();
+            parallel_for(0, static_cast<long>(rows.size()), [&](long i)
+            {
+                const float f = coefficients[i];
+                if (f == 0)
+                    return;
+                const size_t base = static_cast<size_t>(rows[i]) * static_cast<size_t>(width);
+                const double l = lse[i];
+                for (long c = 0; c < width; ++c)
+                    g[base + c] += f * static_cast<float>(std::exp(static_cast<double>(z[base + c]) - l));
+                g[base + targets[i]] -= f;
+            });
+        }
+
+    // ------------------------------------------------------------------------------------
+
         void sigmoid (
             tensor& dest,
             const tensor& src
@@ -5446,29 +5525,115 @@ namespace dlib
                 }
             }
 
-            /* One token through the state S of a head: S = a*S, u = trans(S)*k, delta = beta*(v - u),
-               S = S + k*trans(delta).  u and delta receive their Dv values. */
-            inline void delta_step(const delta_sizes& s, float* S, const float* k, const float* v, float a,
-                float beta, float* u, float* delta)
+            /* One token through the state S of a head of Dk rows of Dv values: u = a*trans(S)*k,
+               delta = beta*(v - u), S = a*S + k*trans(delta), then o = trans(S)*q with the new S when
+               o is not null.  u and delta receive their Dv values.  The arithmetic of
+               avx2::kernels::delta_rule_token(), which follows it within the rounding of single
+               precision. */
+            void delta_token(size_t Dk, size_t Dv, float* S, const float* k, const float* v, const float* q,
+                float a, float beta, float* u, float* delta, float* o)
             {
-                for (long j = 0; j < s.Dv; ++j) u[j] = 0;
-                for (long i = 0; i < s.Dk; ++i)
+                for (size_t j = 0; j < Dv; ++j) u[j] = 0;
+                for (size_t i = 0; i < Dk; ++i)
                 {
-                    const float* Si = S + i * s.Dv;
+                    const float* Si = S + i * Dv;
                     const float ki = k[i];
-                    for (long j = 0; j < s.Dv; ++j) u[j] += Si[j] * ki;
+                    for (size_t j = 0; j < Dv; ++j) u[j] += Si[j] * ki;
                 }
-                for (long j = 0; j < s.Dv; ++j)
+                for (size_t j = 0; j < Dv; ++j)
                 {
                     u[j] *= a;
                     delta[j] = beta * (v[j] - u[j]);
                 }
-                for (long i = 0; i < s.Dk; ++i)
+                for (size_t i = 0; i < Dk; ++i)
                 {
-                    float* Si = S + i * s.Dv;
+                    float* Si = S + i * Dv;
                     const float ki = k[i];
-                    for (long j = 0; j < s.Dv; ++j) Si[j] = a * Si[j] + ki * delta[j];
+                    for (size_t j = 0; j < Dv; ++j) Si[j] = a * Si[j] + ki * delta[j];
                 }
+                if (!o) return;
+                for (size_t j = 0; j < Dv; ++j) o[j] = 0;
+                for (size_t i = 0; i < Dk; ++i)
+                {
+                    const float* Si = S + i * Dv;
+                    const float qi = q[i];
+                    for (size_t j = 0; j < Dv; ++j) o[j] += Si[j] * qi;
+                }
+            }
+
+            /* The token of delta_token() backward, from prev, the state before it, and go, the
+               gradient of its output: dq and dkt receive in addition the gradients of q and k, dvt
+               the gradient of v, *dg_out that of the logarithm of a and *dbeta_out that of beta,
+               and dS, the gradient of the state after the token, becomes the gradient of prev.
+               work holds 4*Dv values.  The arithmetic of
+               avx2::kernels::delta_rule_token_gradient(), which follows it within the rounding of
+               single precision. */
+            void delta_token_gradient(size_t Dk, size_t Dv, const float* prev, const float* k, const float* v,
+                const float* q, const float* go, float a, float beta, float* dS, float* dqt, float* dkt,
+                float* dvt, float* dg_out, float* dbeta_out, float* work)
+            {
+                float* u = work;
+                float* delta = work + Dv;
+                float* ddelta = work + 2 * Dv;
+                float* du = work + 3 * Dv;
+                // u = a*trans(prev)*k and delta = beta*(v - u)
+                for (size_t j = 0; j < Dv; ++j) u[j] = 0;
+                for (size_t i = 0; i < Dk; ++i)
+                    for (size_t j = 0; j < Dv; ++j) u[j] += prev[i * Dv + j] * k[i];
+                for (size_t j = 0; j < Dv; ++j)
+                {
+                    u[j] *= a;
+                    delta[j] = beta * (v[j] - u[j]);
+                }
+                // The outputs trans(S)*q with S = a*prev + k*trans(delta).
+                for (size_t i = 0; i < Dk; ++i)
+                {
+                    double sum = 0;
+                    for (size_t j = 0; j < Dv; ++j)
+                    {
+                        const float st = a * prev[i * Dv + j] + k[i] * delta[j];
+                        sum += static_cast<double>(st) * go[j];
+                        dS[i * Dv + j] += q[i] * go[j];
+                    }
+                    dqt[i] += static_cast<float>(sum);
+                }
+                // S = S' + k*trans(delta)
+                for (size_t j = 0; j < Dv; ++j) ddelta[j] = 0;
+                for (size_t i = 0; i < Dk; ++i)
+                {
+                    double sum = 0;
+                    for (size_t j = 0; j < Dv; ++j)
+                    {
+                        sum += static_cast<double>(dS[i * Dv + j]) * delta[j];
+                        ddelta[j] += dS[i * Dv + j] * k[i];
+                    }
+                    dkt[i] += static_cast<float>(sum);
+                }
+                // delta = beta*(v - u)
+                double dbeta = 0;
+                for (size_t j = 0; j < Dv; ++j)
+                {
+                    dvt[j] = beta * ddelta[j];
+                    du[j] = -beta * ddelta[j];
+                    dbeta += static_cast<double>(ddelta[j]) * (v[j] - u[j]);
+                }
+                // u = trans(S')*k with S' = a*prev, then S' = a*prev.
+                double dg = 0;
+                for (size_t i = 0; i < Dk; ++i)
+                {
+                    double sum = 0;
+                    for (size_t j = 0; j < Dv; ++j)
+                    {
+                        const float sp = a * prev[i * Dv + j];
+                        const float d = dS[i * Dv + j] + k[i] * du[j];
+                        sum += static_cast<double>(sp) * du[j];
+                        dg += static_cast<double>(d) * sp;
+                        dS[i * Dv + j] = a * d;
+                    }
+                    dkt[i] += static_cast<float>(sum);
+                }
+                *dg_out = static_cast<float>(dg);
+                *dbeta_out = static_cast<float>(dbeta);
             }
         }
 
@@ -5483,12 +5648,14 @@ namespace dlib
             long value_heads,
             float query_scale,
             bool normalize_qk,
-            long chunk
+            long chunk,
+            delta_rule_token_kernel token
         )
         {
             const delta_sizes s = check_delta(qkv, gates, key_heads, key_dim, value_heads);
             DLIB_CASSERT(state.size() == 0 || (state.num_samples() == s.B && state.k() == s.Hv
                 && state.nr() == s.Dk && state.nc() == s.Dv));
+            if (!token) token = &delta_token;
             DLIB_CASSERT(chunk >= 0);
             DLIB_CASSERT(!is_same_object(out, qkv) && !is_same_object(out, gates) && !is_same_object(out, state));
             out.set_size(s.B, 1, s.T, s.Hv * s.Dv);
@@ -5514,16 +5681,9 @@ namespace dlib
                     const float* row = in + (b * s.T + t) * s.W;
                     const float* g = gp + (b * s.T + t) * 2 * s.Hv;
                     delta_query_key(s, row, hk, query_scale, normalize_qk, q.data(), k.data());
-                    delta_step(s, S.data(), k.data(), row + 2 * s.Hk * s.Dk + h * s.Dv, std::exp(g[h]),
-                        g[s.Hv + h], u.data(), delta.data());
-                    float* o = op + (b * s.T + t) * s.Hv * s.Dv + h * s.Dv;
-                    for (long j = 0; j < s.Dv; ++j) o[j] = 0;
-                    for (long i = 0; i < s.Dk; ++i)
-                    {
-                        const float* Si = S.data() + i * s.Dv;
-                        const float qi = q[static_cast<size_t>(i)];
-                        for (long j = 0; j < s.Dv; ++j) o[j] += Si[j] * qi;
-                    }
+                    token(static_cast<size_t>(s.Dk), static_cast<size_t>(s.Dv), S.data(), k.data(),
+                        row + 2 * s.Hk * s.Dk + h * s.Dv, q.data(), std::exp(g[h]), g[s.Hv + h], u.data(),
+                        delta.data(), op + (b * s.T + t) * s.Hv * s.Dv + h * s.Dv);
                 }
                 if (sp) std::memcpy(sp + bh * cells, S.data(), sizeof(float) * static_cast<size_t>(cells));
             });
@@ -5541,11 +5701,15 @@ namespace dlib
             long value_heads,
             float query_scale,
             bool normalize_qk,
-            long chunk
+            long chunk,
+            delta_rule_token_kernel token,
+            delta_rule_gradient_kernel gradient
         )
         {
             const delta_sizes s = check_delta(qkv, gates, key_heads, key_dim, value_heads);
             DLIB_CASSERT(chunk > 0);
+            if (!token) token = &delta_token;
+            if (!gradient) gradient = &delta_token_gradient;
             const long chunks = (s.T + chunk - 1) / chunk;
             const long cells = s.Dk * s.Dv;
             DLIB_CASSERT(checkpoints.num_samples() == s.B && checkpoints.k() == s.Hv && checkpoints.nr() == chunks
@@ -5567,7 +5731,7 @@ namespace dlib
                 const size_t dk = static_cast<size_t>(s.Dk), dv = static_cast<size_t>(s.Dv);
                 std::vector<float> dqn(static_cast<size_t>(s.T) * dk, 0.0f), dkn(static_cast<size_t>(s.T) * dk, 0.0f);
                 std::vector<float> before(static_cast<size_t>(chunk * cells)), S(static_cast<size_t>(cells)),
-                    dS(static_cast<size_t>(cells)), q(dk), k(dk), u(dv), delta(dv), ddelta(dv), du(dv);
+                    dS(static_cast<size_t>(cells)), q(dk), k(dk), u(dv), delta(dv), work(4 * dv);
                 for (long h = hk * s.G; h < (hk + 1) * s.G; ++h)
                 {
                     std::fill(dS.begin(), dS.end(), 0.0f);
@@ -5584,8 +5748,8 @@ namespace dlib
                             const float* row = in + (b * s.T + t) * s.W;
                             const float* g = gp + (b * s.T + t) * 2 * s.Hv;
                             delta_query_key(s, row, hk, query_scale, normalize_qk, q.data(), k.data());
-                            delta_step(s, S.data(), k.data(), row + 2 * s.Hk * s.Dk + h * s.Dv, std::exp(g[h]),
-                                g[s.Hv + h], u.data(), delta.data());
+                            token(dk, dv, S.data(), k.data(), row + 2 * s.Hk * s.Dk + h * s.Dv, nullptr,
+                                std::exp(g[h]), g[s.Hv + h], u.data(), delta.data(), nullptr);
                         }
                         // Then the tokens of the run backward.
                         for (long t = t1 - 1; t >= t0; --t)
@@ -5596,69 +5760,12 @@ namespace dlib
                             const float a = std::exp(g[h]), beta = g[s.Hv + h];
                             delta_query_key(s, row, hk, query_scale, normalize_qk, q.data(), k.data());
                             const float* prev = before.data() + (t - t0) * cells;
-                            // u = a*trans(prev)*k and delta = beta*(v - u)
-                            std::fill(u.begin(), u.end(), 0.0f);
-                            for (long i = 0; i < s.Dk; ++i)
-                                for (long j = 0; j < s.Dv; ++j) u[j] += prev[i * s.Dv + j] * k[i];
-                            for (long j = 0; j < s.Dv; ++j)
-                            {
-                                u[j] *= a;
-                                delta[j] = beta * (v[j] - u[j]);
-                            }
                             const float* go = gi + (b * s.T + t) * s.Hv * s.Dv + h * s.Dv;
-                            float* dqt = dqn.data() + t * s.Dk;
-                            float* dkt = dkn.data() + t * s.Dk;
-                            // The outputs trans(S)*q with S = a*prev + k*trans(delta).
-                            for (long i = 0; i < s.Dk; ++i)
-                            {
-                                double sum = 0;
-                                for (long j = 0; j < s.Dv; ++j)
-                                {
-                                    const float st = a * prev[i * s.Dv + j] + k[i] * delta[j];
-                                    sum += static_cast<double>(st) * go[j];
-                                    dS[i * s.Dv + j] += q[i] * go[j];
-                                }
-                                dqt[i] += static_cast<float>(sum);
-                            }
-                            // S = S' + k*trans(delta)
-                            std::fill(ddelta.begin(), ddelta.end(), 0.0f);
-                            for (long i = 0; i < s.Dk; ++i)
-                            {
-                                double sum = 0;
-                                for (long j = 0; j < s.Dv; ++j)
-                                {
-                                    sum += static_cast<double>(dS[i * s.Dv + j]) * delta[j];
-                                    ddelta[j] += dS[i * s.Dv + j] * k[i];
-                                }
-                                dkt[i] += static_cast<float>(sum);
-                            }
-                            // delta = beta*(v - u)
                             float* dvt = dqkv + (b * s.T + t) * s.W + 2 * s.Hk * s.Dk + h * s.Dv;
-                            double dbeta = 0;
-                            for (long j = 0; j < s.Dv; ++j)
-                            {
-                                dvt[j] = beta * ddelta[j];
-                                du[j] = -beta * ddelta[j];
-                                dbeta += static_cast<double>(ddelta[j]) * (v[j] - u[j]);
-                            }
-                            // u = trans(S')*k with S' = a*prev, then S' = a*prev.
-                            double dg = 0;
-                            for (long i = 0; i < s.Dk; ++i)
-                            {
-                                double sum = 0;
-                                for (long j = 0; j < s.Dv; ++j)
-                                {
-                                    const float sp = a * prev[i * s.Dv + j];
-                                    const float d = dS[i * s.Dv + j] + k[i] * du[j];
-                                    sum += static_cast<double>(sp) * du[j];
-                                    dg += static_cast<double>(d) * sp;
-                                    dS[i * s.Dv + j] = a * d;
-                                }
-                                dkt[i] += static_cast<float>(sum);
-                            }
                             float* dgt = dgates + (b * s.T + t) * 2 * s.Hv;
-                            dgt[h] = static_cast<float>(dg);
-                            dgt[s.Hv + h] = static_cast<float>(dbeta);
+                            gradient(dk, dv, prev, k.data(), v, q.data(), go, a, beta, dS.data(),
+                                dqn.data() + t * s.Dk, dkn.data() + t * s.Dk, dvt, dgt + h, dgt + s.Hv + h,
+                                work.data());
                         }
                     }
                 }

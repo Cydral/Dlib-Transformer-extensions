@@ -1421,6 +1421,193 @@ namespace
 
 // ----------------------------------------------------------------------------------------
 
+    // The rows of the table of the n-grams a network holds, 0 without one, with the settings of its hash.
+    struct ngram_settings
+    {
+        long rows = 0;
+        long end_of_text = -2;
+        long vocab_bound = 0;
+        unsigned long long table_base = 0;
+    };
+    struct ngram_reader
+    {
+        ngram_settings* settings;
+        template <long S, long N, long HP, long HD, long K, template <typename> class T>
+        void operator()(ngram_embeddings_<S, N, HP, HD, K, T>& l) const
+        {
+            settings->rows = l.table_rows();
+            settings->end_of_text = l.get_eos_id();
+            settings->vocab_bound = l.get_vocab_bound();
+            settings->table_base = l.get_table_base();
+        }
+        template <typename LAYER> void operator()(LAYER&) const {}
+    };
+
+    // Puts network_context back in its training state, also when a check fails half way.
+    struct context_reset
+    {
+        context_reset() { network_context::reset(); }
+        ~context_reset() { network_context::reset(); }
+    };
+
+    // The selection rate of the first routed experts a network holds, -1 without them.
+    struct expert_rate
+    {
+        double* rate;
+        template <long ED, long NE, long TK, long EH, long LD, expert_gating G, expert_activation A>
+        void operator()(routed_experts_<ED, NE, TK, EH, LD, G, A>& l) const
+        {
+            if (*rate < 0) *rate = l.get_bias_update_rate();
+        }
+        template <typename LAYER> void operator()(LAYER&) const {}
+    };
+
+    // The logits of the output projection for the tokens of x, one row per position.
+    template <typename net_type>
+    matrix<float> logits_of(net_type& net, const matrix<int, 0, 1>& x)
+    {
+        std::vector<matrix<int, 0, 1>> one(1, x);
+        resizable_tensor in;
+        net.to_tensor(one.begin(), one.end(), in);
+        net.subnet().forward(in);
+        const tensor& out = net.subnet().get_output();
+        return reshape(mat(out.host(), out.size(), 1), out.nr(), out.nc());
+    }
+
+    /*
+        A decoder of hybrid_decoder_config: one type for training and inference, configure() that
+        sizes the memory of the n-grams before the first pass and leaves a memory set up already
+        as it is, a training that fits a small batch, the parameters a token reads, the same
+        logits for a sequence read whole and read as a prompt then token by token, and an archive
+        that restores them. expected_idle is the count of the parameters a token does not read, expected_base
+        the first row count of the heads of the memory.
+    */
+    template <typename config>
+    void check_hybrid_decoder_config(long expected_rows, double expected_rate, size_t expected_idle,
+        unsigned long long expected_base)
+    {
+        using net_type = typename config::template network_type<true>;
+        DLIB_TEST((std::is_same<net_type, typename config::template network_type<false>>::value));
+        DLIB_TEST(static_cast<long>(config::layer_pattern().size()) == config::NUM_LAYERS);
+        DLIB_TEST(!config::model_info::describe().empty());
+        // A constant has an address, which needs its definition outside the class before C++17.
+        const long* volatile vocabulary = &config::VOCAB_SIZE;
+        DLIB_TEST(*vocabulary == config::VOCAB_SIZE);
+        context_reset guard;
+
+        net_type net;
+        config::configure(net, 3, 0.002, 0);
+        const long V = config::VOCAB_SIZE, T = 14;
+        std::vector<matrix<int, 0, 1>> x(2, matrix<int, 0, 1>(T));
+        std::vector<matrix<unsigned long, 0, 1>> y(2, matrix<unsigned long, 0, 1>(T));
+        for (long t = 0; t < T; ++t)
+        {
+            x[0](t) = static_cast<int>((t * 7 + 1) % V);
+            x[1](t) = static_cast<int>((t * 5 + 2) % V);
+            y[0](t) = static_cast<unsigned long>((t * 7 + 8) % V);
+            y[1](t) = static_cast<unsigned long>((t * 5 + 7) % V);
+        }
+        resizable_tensor in;
+        net.to_tensor(x.begin(), x.end(), in);
+        std::vector<adam> solvers(net_type::num_computational_layers, adam(0, 0.9, 0.999));
+        double first = 0, last = 0;
+        for (int s = 0; s < 40; ++s)
+        {
+            const double loss = net.compute_parameter_gradients(in, y.begin());
+            net.update_parameters(make_sstack(solvers), 0.01);
+            if (s == 0) first = loss;
+            last = loss;
+        }
+        DLIB_TEST_MSG(last < 0.5 * first, first << " -> " << last);
+
+        ngram_settings memory;
+        visit_computational_layers(net, ngram_reader{ &memory });
+        DLIB_TEST_MSG(memory.rows == expected_rows, memory.rows);
+        if (expected_rows != 0)
+        {
+            DLIB_TEST(memory.end_of_text == 3 && memory.vocab_bound == config::VOCAB_SIZE);
+            DLIB_TEST(memory.table_base == expected_base);
+        }
+        double rate = -1;
+        visit_computational_layers(net, expert_rate{ &rate });
+        DLIB_TEST_MSG(rate == expected_rate, rate);
+        DLIB_TEST_MSG(config::active_parameters(net) + expected_idle == count_parameters(net),
+            config::active_parameters(net) << " of " << count_parameters(net));
+        // A second configuration keeps the table the training moved, and its end of text.
+        std::vector<float> before, after;
+        get_parameter_vector(net, before);
+        config::configure(net, -1);
+        get_parameter_vector(net, after);
+        DLIB_TEST(before == after);
+        visit_computational_layers(net, ngram_reader{ &memory });
+        DLIB_TEST(expected_rows == 0 || memory.end_of_text == 3);
+
+        // The logits of the sequence read whole, then read as a prompt of 5 tokens and one token at a time.
+        const matrix<float> whole = logits_of(net, x[0]);
+        DLIB_TEST(whole.nr() == T && whole.nc() == V);
+        network_context::set_kv_cache_capacity(T + 1);
+        network_context::request_kv_cache_clear();
+        network_context::set_inference_mode(network_context::inference_mode::prefill);
+        const long P = 5;
+        matrix<int, 0, 1> prompt = rowm(x[0], range(0, P - 1));
+        const matrix<float> head = logits_of(net, prompt);
+        network_context::clear_kv_cache_request();
+        network_context::set_inference_mode(network_context::inference_mode::incremental);
+        double worst = max(abs(head - rowm(whole, range(0, P - 1))));
+        for (long t = P; t < T; ++t)
+        {
+            matrix<int, 0, 1> one(1);
+            one(0) = x[0](t);
+            const matrix<float> step = logits_of(net, one);
+            worst = std::max(worst, static_cast<double>(max(abs(step - rowm(whole, t)))));
+        }
+        network_context::set_inference_mode(network_context::inference_mode::training);
+        DLIB_TEST_MSG(worst < 1e-3, worst);
+
+        std::ostringstream archive;
+        serialize(net, archive);
+        net_type back;
+        std::istringstream from(archive.str());
+        deserialize(back, from);
+        DLIB_TEST(max(abs(logits_of(back, x[1]) - logits_of(net, x[1]))) < 1e-6);
+    }
+
+    void test_hybrid_decoder_config()
+    {
+        using mamba = hybrid_transformer::mamba3_mixer<16, 2, 8, 4, 2, 1>;
+        using attention = hybrid_transformer::attention_mixer<16, 4, 2, 4, 2>;
+        using delta = hybrid_transformer::delta_mixer<16, 2, 4, 4, 4>;
+        using differential = hybrid_transformer::differential_mixer<16, 4, 2, 4, 2>;
+        // One stream: three Mamba-3 layers then a gated attention, squared ReLU, the n-grams above layer 1, in the
+        // one cycle, which no repeat layer holds. A token reads one row of each of the 2 heads of 4 values.
+        using one_stream = hybrid_decoder_config<40, 4, 16, hybrid_decoder::mixer_cycle<mamba, mamba, mamba, attention>,
+            hybrid_decoder::squared_relu_ffn<16, 32>, hybrid_decoder::ngram_memory<3, 1, 4, 2, 1, 61>>;
+        DLIB_TEST(one_stream::layer_pattern() == "MMMA" && one_stream::CYCLE_LENGTH == 4);
+        check_hybrid_decoder_config<one_stream>(61 + 67, -1, (61 + 67 - 2) * 4, 61);
+        // Experts per token as Cygnus-M holds them, two cycles of three kinds of mixers, the second one held by
+        // repeat above the cycle that holds the memory. Each of the 6 layers leaves 2 of its 4 SwiGLU experts of
+        // 3 * 16 * 8 parameters.
+        using mixed = hybrid_decoder_config<40, 6, 16, hybrid_decoder::mixer_cycle<delta, mamba, attention>,
+            hybrid_decoder::token_experts_ffn<16, 4, 2, 8, 16>, hybrid_decoder::ngram_memory<3, 1, 4, 2, 1, 61>>;
+        DLIB_TEST(mixed::layer_pattern() == "DMADMA");
+        check_hybrid_decoder_config<mixed>(61 + 67, 0.002, (61 + 67 - 2) * 4 + 6 * 2 * 3 * 16 * 8, 61);
+        // Two streams behind hyper-connections, SwiGLU, the memory above the second layer and a cycle that does not
+        // divide the layers.
+        using two_streams = hybrid_decoder_config<40, 5, 16, hybrid_decoder::mixer_cycle<delta, attention>,
+            hybrid_decoder::swiglu_ffn<16, 24>, hybrid_decoder::ngram_memory<2, 2, 4, 2, 2, 31>, 2, 4>;
+        DLIB_TEST(two_streams::layer_pattern() == "DADAD");
+        check_hybrid_decoder_config<two_streams>(31 + 37, -1, (31 + 37 - 2) * 4, 31);
+        // No memory, latent experts and a differential attention, two streams in a repeat layer of two cycles.
+        // Each of the 4 layers leaves 3 of its 4 squared ReLU experts of 2 * 8 * 8 parameters.
+        using plain = hybrid_decoder_config<40, 4, 16, hybrid_decoder::mixer_cycle<mamba, differential>,
+            hybrid_decoder::latent_experts_ffn<16, 4, 1, 8, 8, 16>, hybrid_decoder::no_ngram_memory, 2, 4>;
+        DLIB_TEST(plain::layer_pattern() == "MVMV");
+        check_hybrid_decoder_config<plain>(0, 0.002, 4 * 3 * 2 * 8 * 8, 0);
+        // The window of a size of Cygnus has an address as well.
+        const long* volatile window = &cygnus_s::WINDOW;
+        DLIB_TEST(*window == 256 && cygnus_m::WINDOW == 1024);
+    }
+
 // ----------------------------------------------------------------------------------------
 
     /*
@@ -1757,7 +1944,7 @@ namespace
             tester ("test_gguf",
                     "Runs tests on the GGUF reader (metadata, tensors, dequantization, damaged files), the "
                     "GGUF writer, the export of compiled decoders, the hybrid decoders of the runtime engine "
-                    "and the training of its adapters.")
+                    "and the training of its adapters, and the decoders composed by hybrid_decoder_config.")
         {}
 
         void perform_test (
@@ -1780,6 +1967,8 @@ namespace
             test_expert_operations();
             print_spinner();
             test_hybrid_decoder();
+            print_spinner();
+            test_hybrid_decoder_config();
             print_spinner();
             test_gguf_writer();
             print_spinner();

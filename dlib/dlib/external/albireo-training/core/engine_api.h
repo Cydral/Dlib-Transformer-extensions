@@ -36,7 +36,7 @@
 #define ALBIREO_TRAINING_ENGINE_CALL
 #endif
 
-#define ALBIREO_TRAINING_ENGINE_API_VERSION 2
+#define ALBIREO_TRAINING_ENGINE_API_VERSION 3
 
 // What albireo_training_engine_handle() and albireo_training_engine_busy() return.
 #define ALBIREO_TRAINING_ENGINE_DONE 0      // the answer went to the sink
@@ -89,6 +89,20 @@ ALBIREO_TRAINING_ENGINE_API int ALBIREO_TRAINING_ENGINE_CALL albireo_training_en
           engine "openvino" keeps no cache of its compiled graphs, the worker writing no file, unless DLIB_NPU_CACHE_DIR
           names one.
         - A later call returns the same code without opening the device again.
+!*/
+
+ALBIREO_TRAINING_ENGINE_API long long ALBIREO_TRAINING_ENGINE_CALL albireo_training_engine_device_memory(void);
+/*!
+    ensures
+        - returns the bytes of the card that the extended memory of dlib (dlib/cuda/extended_memory.h, V2RAM) manages
+          for the engine "cuda" once albireo_training_engine_open_device() opened its card, 0 for the other engines,
+          before the device opens and when the subsystem did not start (version 3 of the interface, 0.15.0). The
+          engine "cuda" starts it as its card opens, before any block of the card: the tensors of a session take
+          the card up to 85 % of its free memory, the others waiting in pinned memory of the computer, an eighth of
+          the memory of the computer at most, so that a model larger than the card trains on it. It keeps no store
+          on disk, the worker writing no file, and a worker that loaded the engine "cuda" ends at once once its
+          frames are written (host/worker.cpp), whatever its device answered, the thread of the subsystem never left
+          to the end of the process.
 !*/
 
 ALBIREO_TRAINING_ENGINE_API const char* ALBIREO_TRAINING_ENGINE_CALL albireo_training_engine_build(void);

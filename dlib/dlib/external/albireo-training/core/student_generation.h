@@ -52,6 +52,14 @@ namespace training
         std::function<teacher_answer(const std::string& model, const std::string& instructions,
             const std::string& question, long long max_tokens, double temperature, unsigned long seed,
             const std::function<bool()>& stop)> ask;
+        /*
+            Optional (0.17.0): the probabilities the model prepared gives an answer after its instructions and the
+            turns before it (teacher_scoring), stop() ending its attempts; error "unavailable" when Albireo gives
+            none. Empty: no probabilities.
+        */
+        std::function<teacher_scores(const std::string& model, const std::string& instructions,
+            const std::vector<dialogue_turn>& turns, const std::string& answer,
+            const std::function<bool()>& stop)> score;
         std::function<void()> release;
         /*
             Optional: allowed() tells whether the protection of the computer lets it compute now, a generation
@@ -69,21 +77,23 @@ namespace training
             WHAT THIS OBJECT REPRESENTS
                 The generation of the dialogues of one subscription, on a thread of its own. It follows the
                 teacher the engine gives (set_teacher()), and writes with each teacher it receives the
-                dialogues of settings, in its languages, into the store of the corpus (dialogues()), by
-                batches named by the tag of the teacher; the dialogues written beforehand of those languages
-                are written once. The revision of the corpus grows at the first batch, then each time the
-                dialogues held grow by a quarter, and when a teacher ends, so that the worker is fed again
-                that often only. A teacher that changes stops the generation under way at its next question,
-                and clears what the former one was. A teacher that cannot serve is tried again after ten
-                minutes when Albireo does not answer, another generation holds it or the generation failed,
-                twice longer each time up to six hours, an attempt that wrote dialogues bringing the wait
-                back to ten minutes; it is tried again once the teacher changes, or after an hour, when the
-                policy, the license, the catalog or the room refuses it. The events name the teacher of the
-                session, never its model. The generation asks nothing while the protection of the computer
-                does not let it compute, puts again the question a pause cut short, and gives the teacher
-                back to Albireo when the pause lasts two minutes, preparing it again afterwards. It writes
-                within the room of the workspace that room() gives, beyond what the checkpoints of the
-                engine need, and stops on "space" when a teacher would not fit.
+                dialogues of settings, in its languages, into the store of the corpus (dialogues()), by batches
+                named by the tag of the teacher; the dialogues written beforehand of those languages are
+                written once. The revision of the corpus grows at the first batch, then each time the dialogues
+                held grow by a quarter, and when a teacher ends, so that the worker is fed again that often
+                only. A teacher that changes stops the generation under way at its next question, and clears
+                what the former one was, the state of the generation naming the teacher it tells of
+                (snapshot()). A teacher that cannot serve is tried again after ten minutes when Albireo does
+                not answer, another generation holds it or the generation failed, twice longer each time up to
+                six hours, an attempt that wrote dialogues bringing the wait back to ten minutes; it is tried
+                again once the teacher changes, or after an hour, when the policy, the license, the catalog or
+                the room refuses it. An error the generation could not handle, which an event tells, ends it
+                for ten minutes, or until the teacher changes. The events name the teacher of the session,
+                never its model. The generation asks nothing while the protection of the computer does not let
+                it compute, puts again the question a pause cut short, and gives the teacher back to Albireo
+                when the pause lasts two minutes, preparing it again afterwards. It writes within the room of
+                the workspace that room() gives, beyond what the checkpoints of the engine need, and stops on
+                "space" when a teacher would not fit.
         !*/
     public:
         // The texts of the documents of the computer and the keys of their documents, or without texts whether they
@@ -121,8 +131,11 @@ namespace training
         void start();
         // Ends the thread once the question under way is answered, the teacher released.
         void stop();
-        // The model of the teacher the engine gives, empty before the master tells; a new one clears what the
-        // former one was in snapshot().
+        /*
+            The model of the teacher the engine gives, empty before the master tells. A new one clears the name, the
+            publisher and the license of the former one in snapshot(), whose state goes on telling of the teacher it
+            names (state::teacher) until the generation takes the new one.
+        */
         void set_teacher(const std::string& model);
         // The corpus dropped dialogues written on documents that left it or changed (D30): the teacher writes again.
         void documents_changed();
@@ -137,6 +150,7 @@ namespace training
 
         struct state
         {
+            std::string teacher;                    // the model the state tells of, empty before the first one
             std::string state;                      // "", "generating", "ready" or "unavailable"
             std::string reason;                     // of an unavailable teacher (teacher_unavailable_reasons())
             long long dialogues = 0;                // written by the teachers for the session, all teachers
@@ -149,7 +163,8 @@ namespace training
             What a dialogue takes in the workspace at most, by the bound of an answer: its question, with its passage
             when the students write on their documents (D30), and its answer; a text of a foundation, after its
             passage, takes the length of the passage when its bound is shorter, and a pair of preference kept beside a
-            dialogue (D18) takes as much again.
+            dialogue (D18) takes as much again. The probabilities of the teacher (0.17.0) take eight bytes of base64 a
+            token of its answers, those of the two answers of a conversation within the bound of one, and their marks.
         */
         static long long dialogue_bytes(const distillation_settings& settings)
         {
@@ -158,7 +173,8 @@ namespace training
             // The room a teacher writes an answer in (0.9.0): twice its bound, but in a session of adapters.
             const long long answer = settings.bounded_answers ? bound : std::min<long long>(8192, 2 * bound);
             const long long one = 4 * answer + 4096 + (settings.documents ? settings.passage_chars : 0);
-            return settings.preferences ? 2 * one + 4 * answer : one;
+            const long long scores = settings.probabilities ? 8 * answer + 32 : 0;
+            return (settings.preferences ? 2 * one + 4 * answer : one) + scores;
         }
 
     private:

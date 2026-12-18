@@ -62,6 +62,23 @@
     average and outer_momentum trust every student, as FedAvg and DiLoCo do, and serve as
     references.
 
+    With --fragments above 1 the federation streams (Streaming DiLoCo, Douillard et al.,
+    2025): the parameters form fragments of layers spread over the depth of the network
+    (parameter_fragments), each student trains its own state from round to round, and a round
+    consolidates and exchanges one fragment alone, the next round the next one: what a round
+    sends and receives shrinks with the number of fragments, while each fragment is still
+    synchronized once every --fragments rounds. A student sends the outer gradient of the
+    fragment of the round (outer_delta()), the master consolidates it with the momentum of
+    that fragment (delta_consolidator::consolidate() with its blocks), and the student merges
+    the fragment the round synchronized into its own state, keeping the share --mixing of its
+    own values (mix_parameters()). The students still measure the steps on the shared state,
+    which the master keeps. At equal compute, a streaming run gives each round a share of the
+    inner steps of a synchronous run: --fragments 4 --inner-steps 5 --rounds 200 trains as
+    many steps as the defaults of the transformer (25 steps, 40 rounds), synchronizes each
+    fragment every 20 steps and sends, over four rounds, the bytes of one round of the
+    defaults; the fragments hold as many values as their blocks allow, so that a round of
+    the decoder with four fragments sends from 13 to 37 percent of the model.
+
     The master keeps its last --pool-size consistent states in --pool, each one as a Dlib
     archive (.dat) and, for a decoder, as a GGUF container that Albireo imports. The master
     can pause the students and resume them, or stop at any time: the state it keeps is then
@@ -73,6 +90,7 @@
       slm_federated_ex --text poem.txt --rounds 20 --methods curvature_consensus
       slm_federated_ex --arch transformer --stage both
       slm_federated_ex --stage adapt --model model.gguf --stop-at 6
+      slm_federated_ex --arch transformer --fragments 4 --inner-steps 5 --rounds 200
 !*/
 
 #include <algorithm>
@@ -951,12 +969,18 @@ namespace
     // The settings of a run, sent to the students as numbers
     // ----------------------------------------------------------------------------------------
 
+    /* fragments above 1 streams the federation (Streaming DiLoCo): the students keep training
+       their own states from round to round, and each round consolidates and exchanges the
+       fragment of the parameters parameter_fragments::scheduled() names, which each student
+       then merges into its own state with the weight mixing. */
     struct run_settings
     {
         consolidation_options consolidation;
         delta_codec_options codec;
         long inner_steps = 25;
         long curvature_every = 2;
+        long fragments = 1;
+        double mixing = 0;
     };
 
     void serialize(const run_settings& s, std::ostream& out)
@@ -965,6 +989,8 @@ namespace
         dlib::serialize(s.codec, out);
         dlib::serialize(s.inner_steps, out);
         dlib::serialize(s.curvature_every, out);
+        dlib::serialize(s.fragments, out);
+        dlib::serialize(s.mixing, out);
     }
 
     void deserialize(run_settings& s, std::istream& in)
@@ -973,8 +999,19 @@ namespace
         dlib::deserialize(s.codec, in);
         dlib::deserialize(s.inner_steps, in);
         dlib::deserialize(s.curvature_every, in);
-        if (s.inner_steps <= 0 || s.inner_steps > 1000000 || s.curvature_every <= 0)
+        dlib::deserialize(s.fragments, in);
+        dlib::deserialize(s.mixing, in);
+        if (s.inner_steps <= 0 || s.inner_steps > 1000000 || s.curvature_every <= 0 || s.fragments < 1 ||
+            s.fragments > 4096 || !(s.mixing >= 0 && s.mixing <= 1))
             throw serialization_error("run_settings: invalid values");
+    }
+
+    // The blocks a round consolidates: those of its fragment in a streaming federation, all of them otherwise.
+    std::vector<bool> round_blocks(const parameter_fragments& fragments, long round)
+    {
+        if (fragments.count() <= 1)
+            return std::vector<bool>();
+        return fragments.blocks(fragments.scheduled(static_cast<uint64>(round)));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -998,7 +1035,9 @@ namespace
             long cursor = 0;
             message msg;
             run_settings settings;
-            std::vector<float> state, local, delta, squares, direction;
+            // own: the state a student of a streaming federation trains from round to round.
+            std::vector<float> state, local, delta, squares, direction, own;
+            parameter_fragments fragments;
             delta_encoder encoder;
             long state_round = -1;
             bool paused = false;
@@ -1007,9 +1046,14 @@ namespace
             message pending_command;
             bool has_pending_command = false;
 
+            // The parameters the student trains from: its own state when it streams, the shared one otherwise.
+            auto training_state = [&]() -> const std::vector<float>& {
+                return fragments.count() > 1 ? own : state;
+            };
             auto apply_state = [&](const std::vector<float>& s)
             {
                 state = s;
+                own = s;
                 model.set_parameters(state);
             };
 
@@ -1056,6 +1100,8 @@ namespace
                     {
                         unpack(msg.payload, settings, round, s);
                         encoder.set_options(settings.codec);
+                        fragments = settings.fragments > 1 ? parameter_fragments(layout,
+                            static_cast<size_t>(settings.fragments)) : parameter_fragments();
                     }
                     else
                     {
@@ -1099,12 +1145,15 @@ namespace
                     {
                         model.set_parameters(state);
                         const std::vector<double> losses = { model.evaluation_loss() };
+                        model.set_parameters(training_state());
                         r.post_from_student(task, id, kind::evaluation, round, pack(round, losses));
                         continue;
                     }
 
+                    // The loss of the shared state of the round, then the training from the state the student trains.
                     model.set_parameters(state);
                     const double before = model.evaluation_loss();
+                    model.set_parameters(training_state());
                     squares.assign(layout.size(), 0.0f);
                     double train_loss = 0;
                     long done = 0;
@@ -1124,13 +1173,26 @@ namespace
                         ++done;
                     }
                     model.get_parameters(local);
-                    delta.resize(local.size());
-                    for (size_t i = 0; i < local.size(); ++i)
-                        delta[i] = state[i] - local[i];
                     compressed_delta packed;
-                    encoder.encode(layout, delta, packed);
                     curvature_summary curvature;
-                    curvature.build(layout, squares);
+                    if (fragments.count() > 1)
+                    {
+                        // The outer gradient of the fragment of the round, and its curvature, the student keeping
+                        // what it trained.
+                        own = local;
+                        const std::vector<bool> blocks = round_blocks(fragments, round);
+                        outer_delta(layout, blocks, state, own, delta);
+                        encoder.encode(layout, delta, blocks, packed);
+                        curvature.build(layout, squares, blocks);
+                    }
+                    else
+                    {
+                        delta.resize(local.size());
+                        for (size_t i = 0; i < local.size(); ++i)
+                            delta[i] = state[i] - local[i];
+                        encoder.encode(layout, delta, packed);
+                        curvature.build(layout, squares);
+                    }
                     const double weight = model.tokens_per_step() * done;
                     r.post_from_student(task, id, kind::result, round,
                         pack(round, weight, before, train_loss / std::max<long>(1, done), packed, curvature));
@@ -1163,7 +1225,7 @@ namespace
                         model.set_parameters(local);
                         losses.push_back(model.evaluation_loss());
                     }
-                    model.set_parameters(state);
+                    model.set_parameters(training_state());
                     r.post_from_student(task, id, kind::evaluation, round, pack(round, losses));
                     continue;
                 }
@@ -1190,7 +1252,12 @@ namespace
                             throw error("student: a decision without its direction");
                         apply_consolidated_step(layout, state, direction, step, settings.consolidation.trust_ratio);
                     }
-                    model.set_parameters(state);
+                    // A streaming student merges the fragment of the round, synchronized or left as it was.
+                    if (fragments.count() > 1)
+                        mix_parameters(layout, round_blocks(fragments, round), settings.mixing, state, own);
+                    else
+                        own = state;
+                    model.set_parameters(training_state());
                     state_round = round + 1;
                     have_proposal = false;
                     continue;
@@ -1377,6 +1444,8 @@ namespace
         std::vector<float> state = initial;
         delta_consolidator consolidator(layout, settings.consolidation);
         delta_encoder downlink(settings.codec);
+        const parameter_fragments fragments = settings.fragments > 1 ? parameter_fragments(layout,
+            static_cast<size_t>(settings.fragments)) : parameter_fragments();
         const auto wait = std::chrono::minutes(30);
         r.post_from_master(task, kind::task, 0, pack(settings, 0L, state));
 
@@ -1458,8 +1527,10 @@ namespace
             // The students measured the state of the round, saved by the last round that changed it.
             if (total > 0 && saved_as > 0)
                 pool.set_loss(saved_as, log.loss);
+            // A streaming federation consolidates the fragment of the round, the others keeping their momentum.
+            const std::vector<bool> blocks = round_blocks(fragments, round);
             bool consolidated = false;
-            try { consolidated = consolidator.consolidate(); }
+            try { consolidated = consolidator.consolidate(blocks); }
             catch (std::exception& e)
             {
                 if (verbose)
@@ -1477,7 +1548,10 @@ namespace
                 bool encoded = true;
                 try
                 {
-                    downlink.encode(layout, consolidator.proposal(), packed);
+                    if (blocks.empty())
+                        downlink.encode(layout, consolidator.proposal(), packed);
+                    else
+                        downlink.encode(layout, consolidator.proposal(), blocks, packed);
                     decode_delta(packed, direction);
                 }
                 catch (std::exception& e)
@@ -1535,7 +1609,7 @@ namespace
             if (!log.accepted)
             {
                 // The state stays where it was, whether no direction was formed or none was chosen.
-                consolidator.reject();
+                consolidator.reject(blocks);
                 r.post_from_master(task, kind::decision, round,
                     pack(round, 0, 0.0, parameter_digest(state), compressed_delta()));
             }
@@ -1606,6 +1680,10 @@ namespace
         run_settings s;
         s.codec = codec;
         s.inner_steps = inner_steps;
+        s.fragments = get_option(parser, "fragments", 1L);
+        s.mixing = get_option(parser, "mixing", 0.0);
+        if (s.fragments < 1 || s.fragments > 4096 || !(s.mixing >= 0 && s.mixing <= 1))
+            throw error("--fragments takes a count from 1 to 4096 and --mixing a weight in [0, 1]");
         consolidation_options& c = s.consolidation;
         c.method = consolidation_method_from_name(method);
         if (c.method == consolidation_method::average)
@@ -1903,6 +1981,10 @@ int main(int argc, char** argv)
         parser.add_option("pool-size", "States kept in the pool (default: 3)", 1);
         parser.add_option("bits", "Bits of the compressed updates: 4, 8 or 32 (default: 8)", 1);
         parser.add_option("keep", "Fraction of each update block sent (default: 1)", 1);
+        parser.add_option("fragments", "Fragments of a streaming federation, each round synchronizing one (default: 1, "
+            "which synchronizes every parameter at every round)", 1);
+        parser.add_option("mixing", "Weight a streaming student keeps of its own fragment as it merges the fragment "
+            "synchronized, in [0, 1] (default: 0)", 1);
         parser.add_option("pause-at", "Round during which the master pauses the students", 1);
         parser.add_option("pause-for", "Seconds of that pause (default: 2)", 1);
         parser.add_option("stop-at", "Round at which the master stops", 1);
@@ -1934,6 +2016,7 @@ int main(int argc, char** argv)
         const long rounds = get_option(parser, "rounds", arch == "mlp" ? 12 : 40);
         const long adapt_rounds = get_option(parser, "adapt-rounds", 30);
         const long inner_steps = get_option(parser, "inner-steps", 25);
+        const long fragments = get_option(parser, "fragments", 1L);
         const std::vector<std::string> methods = split_list(get_option(parser, "methods",
             "average,outer_momentum,curvature_consensus"));
         const std::string pool_dir = get_option(parser, "pool", "slm_federated_pool");
@@ -1999,6 +2082,15 @@ int main(int argc, char** argv)
                       << tokens.size() - static_cast<size_t>(context) << " bytes by heart; " << students << " students, "
                       << rounds << " rounds of " << inner_steps << " steps\n";
             print_parts(tokens, cuts, ends_line, context);
+            if (fragments > 1 && fragments <= 4096)
+            {
+                // The values each round exchanges: those of its fragment.
+                const parameter_fragments f(layout, static_cast<size_t>(fragments));
+                std::cout << "  " << f.count() << " fragments of";
+                for (size_t k = 0; k < f.count(); ++k)
+                    std::cout << (k ? ", " : " ") << f.size(k);
+                std::cout << " values\n";
+            }
 
             auto save_dat = [&](const std::vector<float>& state, const std::string& path)
             {

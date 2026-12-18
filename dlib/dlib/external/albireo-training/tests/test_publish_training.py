@@ -268,6 +268,11 @@ def main():
         check(code == 1 and "exists" in out and read(public) == saved_public, "an existing key is never replaced")
         code, out = run(["--check-key", "--key", key, "--sign", signer])
         check(code == 0 and "signs what the public key of the sources verifies" in out, "the key is checked: %s" % out)
+        # A private key of the feed that other accounts read signs nothing (0.12.0).
+        os.chmod(key, 0o644)
+        code, out = run(["--check-key", "--key", key, "--sign", signer])
+        os.chmod(key, 0o600)
+        check(code == 1 and "other accounts" in out, "a private key that other accounts read is refused: %s" % out)
         other_key = os.path.join(work, "keys", "other.key")
         subprocess.run([signer, "keygen", other_key, os.path.join(work, "other.pem")], check=True,
                        stdout=subprocess.DEVNULL)

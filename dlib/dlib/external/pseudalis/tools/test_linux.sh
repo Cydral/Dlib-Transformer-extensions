@@ -11,14 +11,15 @@
 # engine, of its two libraries, of the host and of the publication run first; the service then runs
 # in a data folder of its own, on port 18444 (PSEUDALIS_TEST_PORT), anonymizes and restores through
 # its interface a text, a secret, a CSV file, a name and the archive of a folder as the web
-# application sends it, refuses a body sent in chunks, then anonymizes and restores files and a
-# folder through its drive, whose originals come back through the interface, an archive extracted
-# on the drive, an archive whose original was forgotten coming back and the copies of a file, saves the
-# settings as the web application does, imposes terms, makes room for newer originals, restores from
-# their tags an archive whose picture was forgotten and a text written elsewhere from anonymized
-# values, protects files, a text and the drive without tags, restores files protected twice,
-# imposes columns on a CSV file, an IP column of both forms among them, keeps the encoding of a
-# Windows-1252 file, writes a training corpus with fictive values, and stops.
+# application sends it, refuses a body sent in chunks and the binary streams sent where it reads
+# text, then anonymizes and restores files and a folder through its drive, whose originals come back
+# through the interface, an archive extracted on the drive, an archive whose original was forgotten
+# coming back and the copies of a file, saves the settings as the web application does, imposes
+# terms, makes room for newer originals, restores from their tags an archive whose picture was
+# forgotten and a text written elsewhere from anonymized values, protects files, a text and the
+# drive without tags, restores files protected twice, imposes columns on a CSV file, an IP column of
+# both forms among them, keeps the encoding of a Windows-1252 file, writes a training corpus with
+# fictive values, and stops.
 # The exit code is the number of failed steps.
 
 set -u
@@ -114,6 +115,15 @@ if [ $ready -eq 1 ]; then
   if [ "$CHUNKED" = 411 ]; then record "body in chunks" PASS "refused (411)"
   else record "body in chunks" FAIL "HTTP $CHUNKED"
   fi
+  # A binary stream where the routes read text (1.1.3): a NUL in a string, bytes outside UTF-8, a raw NUL.
+  step "binary text refused" '"code":"binary_content"' api -X POST -H "Content-Type: application/json" \
+    --data '{"text": "Jean\u0000Dupont"}' "$URL/v1/text/detect"
+  printf '{"text": "\377\376"}' > "$WORK/outside.json"
+  step "bytes outside UTF-8 refused" '"code":"binary_content"' api -X POST -H "Content-Type: application/json" \
+    --data-binary @"$WORK/outside.json" "$URL/v1/text/detect"
+  printf '{"text": "a\000b"}' > "$WORK/nul.json"
+  step "raw NUL refused" '"code":"binary_content"' api -X POST -H "Content-Type: application/json" \
+    --data-binary @"$WORK/nul.json" "$URL/v1/text/detect"
   printf 'nom;prenom;email;telephone\nDupont;Jean;jean.dupont@exemple.fr;06 12 34 56 78\n' > "$WORK/sample.csv"
   api -X POST --data-binary @"$WORK/sample.csv" -o "$WORK/sample.anon.csv" "$URL/v1/anonymize?name=sample.csv"
   step "file anonymized" '\[\[EMAIL:' cat "$WORK/sample.anon.csv"

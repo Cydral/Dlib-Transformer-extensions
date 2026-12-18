@@ -891,6 +891,47 @@
                                "sessione; 0 per nessuno, al massimo 90.",
                                "Un alumno que se mantiene por debajo de este valor tras tres iteraciones sale de la "
                                "sesi\xC3\xB3n; 0 para ninguna, 90 como m\xC3\xA1ximo."}},
+    {"sync_fragments", {"Synchronization by fragments",
+                        "Synchronisation par fragments",
+                        "Synchronisierung in Fragmenten",
+                        "Sincronizzazione per frammenti",
+                        "Sincronizaci\xC3\xB3n por fragmentos"}},
+    {"sync_fragments_hint", {"Each iteration exchanges one fragment of the model, the next iteration the next one, so "
+                             "that the exchanges of an iteration shrink as many times; 1 exchanges the whole model at "
+                             "each iteration, 64 at most.",
+                             "Chaque it\xC3\xA9ration \xC3\xA9" "change un fragment du mod\xC3\xA8le, "
+                             "l'it\xC3\xA9ration suivante le suivant, si bien que les \xC3\xA9" "changes d'une "
+                             "it\xC3\xA9ration diminuent d'autant ; 1 \xC3\xA9" "change le mod\xC3\xA8le entier "
+                             "\xC3\xA0 chaque it\xC3\xA9ration, 64 au maximum.",
+                             "Jede Iteration tauscht ein Fragment des Modells aus, die n\xC3\xA4" "chste Iteration "
+                             "das n\xC3\xA4" "chste, sodass der Austausch einer Iteration entsprechend schrumpft; 1 "
+                             "tauscht bei jeder Iteration das ganze Modell aus, h\xC3\xB6" "chstens 64.",
+                             "Ogni iterazione scambia un frammento del modello, l'iterazione successiva il "
+                             "successivo, cos\xC3\xAC che gli scambi di un'iterazione si riducono di altrettanto; 1 "
+                             "scambia l'intero modello a ogni iterazione, al massimo 64.",
+                             "Cada iteraci\xC3\xB3n intercambia un fragmento del modelo, la iteraci\xC3\xB3n "
+                             "siguiente el siguiente, de modo que los intercambios de una iteraci\xC3\xB3n se "
+                             "reducen otro tanto; 1 intercambia el modelo entero en cada iteraci\xC3\xB3n, 64 como "
+                             "m\xC3\xA1ximo."}},
+    {"fragments_with_exact", {"The exact aggregation of the adapters trains their factors in turn: keep 1 fragment.",
+                              "L'agr\xC3\xA9gation exacte des adaptateurs entra\xC3\xAEne leurs facteurs \xC3\xA0 "
+                              "tour de r\xC3\xB4le : gardez 1 fragment.",
+                              "Die exakte Aggregation der Adapter trainiert ihre Faktoren abwechselnd: behalten Sie 1 "
+                              "Fragment.",
+                              "L'aggregazione esatta degli adattatori addestra i loro fattori a turno: mantenere 1 "
+                              "frammento.",
+                              "La agregaci\xC3\xB3n exacta de los adaptadores entrena sus factores por turnos: "
+                              "mantenga 1 fragmento."}},
+    {"fact_fragments", {"Synchronization",
+                        "Synchronisation",
+                        "Synchronisierung",
+                        "Sincronizzazione",
+                        "Sincronizaci\xC3\xB3n"}},
+    {"fragments_words", {"By {n} fragments, one at each iteration",
+                         "Par {n} fragments, un \xC3\xA0 chaque it\xC3\xA9ration",
+                         "In {n} Fragmenten, eines je Iteration",
+                         "Per {n} frammenti, uno a ogni iterazione",
+                         "Por {n} fragmentos, uno en cada iteraci\xC3\xB3n"}},
     {"teacher_assigned", {"Teacher", "Enseignant", "Lehrer", "Insegnante", "Profesor"}},
     {"teacher_assigned_hint", {"For the computer selected in the list above, among the teachers of the class.",
                                "Pour le poste s\xC3\xA9lectionn\xC3\xA9 dans la liste ci-dessus, parmi les "
@@ -1031,6 +1072,31 @@
                           "Cada alumno conserva la respuesta elegida y una respuesta descartada, aparte de lo que "
                           "aprende, para un entrenamiento posterior con preferencias; requiere dos respuestas por "
                           "pregunta."}},
+    {"teacher_probabilities", {"Teacher probabilities",
+                               "Probabilit\xC3\xA9s des enseignants",
+                               "Wahrscheinlichkeiten der Lehrer",
+                               "Probabilit\xC3\xA0 degli insegnanti",
+                               "Probabilidades de los profesores"}},
+    {"teacher_probabilities_hint", {"Each teacher also gives the probabilities of the answers it writes, from which "
+                                    "the students learn the pieces of text both tokenizers write alike, whatever the "
+                                    "tokenizer of the teacher; needs Albireo 1.1.8 or later, and dialogues.",
+                                    "Chaque enseignant donne aussi les probabilit\xC3\xA9s des r\xC3\xA9ponses qu'il "
+                                    "\xC3\xA9" "crit, dont les \xC3\xA9l\xC3\xA8ves apprennent les morceaux de texte "
+                                    "que les deux tokeniseurs \xC3\xA9" "crivent de la m\xC3\xAAme fa\xC3\xA7on, quel "
+                                    "que soit le tokeniseur de l'enseignant ; demande Albireo 1.1.8 ou "
+                                    "ult\xC3\xA9rieur, et des dialogues.",
+                                    "Jeder Lehrer gibt auch die Wahrscheinlichkeiten der Antworten an, die er "
+                                    "schreibt; daraus lernen die Sch\xC3\xBCler die Textst\xC3\xBC" "cke, die beide "
+                                    "Tokenizer gleich schreiben, unabh\xC3\xA4ngig vom Tokenizer des Lehrers; "
+                                    "erfordert Albireo 1.1.8 oder neuer und Dialoge.",
+                                    "Ogni insegnante fornisce anche le probabilit\xC3\xA0 delle risposte che scrive, "
+                                    "da cui gli allievi apprendono i frammenti di testo che i due tokenizzatori "
+                                    "scrivono allo stesso modo, qualunque sia il tokenizzatore dell'insegnante; "
+                                    "richiede Albireo 1.1.8 o successivo, e dialoghi.",
+                                    "Cada profesor da tambi\xC3\xA9n las probabilidades de las respuestas que "
+                                    "escribe, de las que los alumnos aprenden los fragmentos de texto que ambos "
+                                    "tokenizadores escriben igual, sea cual sea el tokenizador del profesor; "
+                                    "requiere Albireo 1.1.8 o posterior, y di\xC3\xA1logos."}},
     {"synthetic_share", {"Share of written texts",
                          "Part des textes r\xC3\xA9" "dig\xC3\xA9s",
                          "Anteil der geschriebenen Texte",
@@ -2275,6 +2341,16 @@
                      "Rechen-Engine",
                      "Motore di calcolo",
                      "Motor de c\xC3\xA1lculo"}},
+    {"fact_extended_memory", {"Extended memory of the card",
+                              "M\xC3\xA9moire \xC3\xA9tendue de la carte",
+                              "Erweiterter Speicher der Karte",
+                              "Memoria estesa della scheda",
+                              "Memoria extendida de la tarjeta"}},
+    {"extended_memory_words", {"On, up to {g} of the card, the excess in the memory of the computer",
+                               "Active, jusqu'\xC3\xA0 {g} de la carte, le surplus dans la m\xC3\xA9moire du poste",
+                               "Ein, bis zu {g} der Karte, der \xC3\x9C" "berschuss im Speicher des Rechners",
+                               "Attiva, fino a {g} della scheda, l'eccedenza nella memoria del computer",
+                               "Activa, hasta {g} de la tarjeta, el excedente en la memoria del equipo"}},
     {"engine_auto", {"{e}, chosen automatically",
                      "{e}, choix automatique",
                      "{e}, automatisch gew\xC3\xA4hlt",
@@ -2993,6 +3069,21 @@
                        "Dieser Rechner leitet seine Infrastruktur: Er folgt keinem anderen Master.",
                        "Questo computer dirige la sua infrastruttura: non segue nessun altro maestro.",
                        "Este equipo dirige su infraestructura: no sigue a ning\xC3\xBAn otro maestro."}},
+    {"refusal_managed_folders", {"The folders are given to the students from the window of an administrator of this "
+                                 "computer, whose own folders they are: untick them here, or give them from such a "
+                                 "window.",
+                                 "Les dossiers se transmettent aux \xC3\xA9l\xC3\xA8ves depuis la fen\xC3\xAAtre d'un "
+                                 "administrateur de ce poste, dont ce sont les propres dossiers : "
+                                 "d\xC3\xA9" "cochez-les ici, ou transmettez-les depuis une telle fen\xC3\xAAtre.",
+                                 "Die Ordner werden den Sch\xC3\xBClern aus dem Fenster eines Administrators dieses "
+                                 "Rechners \xC3\xBC" "bermittelt, dessen eigene Ordner sie sind: entfernen Sie hier "
+                                 "das H\xC3\xA4kchen, oder \xC3\xBC" "bermitteln Sie sie aus einem solchen Fenster.",
+                                 "Le cartelle si trasmettono agli allievi dalla finestra di un amministratore di "
+                                 "questo computer, di cui sono le cartelle: togli qui la spunta, oppure trasmettile "
+                                 "da una tale finestra.",
+                                 "Las carpetas se transmiten a los alumnos desde la ventana de un administrador de "
+                                 "este equipo, cuyas carpetas son: desm\xC3\xA1rquelas aqu\xC3\xAD o "
+                                 "transm\xC3\xADtalas desde una ventana as\xC3\xAD."}},
     {"refusal_generation_running", {"A generation of dialogues is under way: wait for its end, or stop it.",
                                     "Une g\xC3\xA9n\xC3\xA9ration de dialogues est en cours : attendez sa fin, ou "
                                     "arr\xC3\xAAtez-la.",
@@ -3189,43 +3280,6 @@
                          "Este equipo vuelve a participar por s\xC3\xAD solo en las sesiones de su maestro y les "
                          "env\xC3\xAD" "a lo que aprende. \xC2\xBF" "Continuar?"}},
 
-    {"short_accept", {"The computers waiting join the infrastructure of this master and take part in its sessions. "
-                      "Continue?",
-                      "Les postes en attente rejoignent l'infrastructure de ce ma\xC3\xAEtre et prennent part "
-                      "\xC3\xA0 ses sessions. Continuer\xC2\xA0?",
-                      "Die wartenden Rechner treten der Infrastruktur dieses Masters bei und nehmen an seinen "
-                      "Sitzungen teil. Fortfahren?",
-                      "I computer in attesa entrano nell'infrastruttura di questo maestro e partecipano alle sue "
-                      "sessioni. Continuare?",
-                      "Los equipos en espera se unen a la infraestructura de este maestro y participan en sus "
-                      "sesiones. \xC2\xBF" "Continuar?"}},
-
-    {"short_assign", {"The selected computers move to the chosen class and join its session. Continue?",
-                      "Les postes choisis passent dans la classe choisie et rejoignent sa session. Continuer\xC2\xA0?",
-                      "Die gew\xC3\xA4hlten Rechner wechseln in die gew\xC3\xA4hlte Klasse und treten ihrer Sitzung "
-                      "bei. Fortfahren?",
-                      "I computer scelti passano alla classe scelta e partecipano alla sua sessione. Continuare?",
-                      "Los equipos elegidos pasan a la clase elegida y se unen a su sesi\xC3\xB3n. "
-                      "\xC2\xBF" "Continuar?"}},
-
-
-    {"short_readmit", {"The selected computers may take part in the sessions of this master again. Continue?",
-                       "Les postes choisis peuvent de nouveau prendre part aux sessions de ce ma\xC3\xAEtre. "
-                       "Continuer\xC2\xA0?",
-                       "Die gew\xC3\xA4hlten Rechner d\xC3\xBCrfen wieder an den Sitzungen dieses Masters teilnehmen. "
-                       "Fortfahren?",
-                       "I computer scelti possono di nuovo partecipare alle sessioni di questo maestro. Continuare?",
-                       "Los equipos elegidos pueden volver a participar en las sesiones de este maestro. "
-                       "\xC2\xBF" "Continuar?"}},
-
-    {"short_assign_teacher", {"The selected computer writes its dialogues with the chosen teacher. Continue?",
-                              "Le poste choisi r\xC3\xA9" "dige ses dialogues avec l'enseignant choisi. "
-                              "Continuer\xC2\xA0?",
-                              "Der gew\xC3\xA4hlte Rechner schreibt seine Dialoge mit dem gew\xC3\xA4hlten Lehrer. "
-                              "Fortfahren?",
-                              "Il computer scelto scrive i suoi dialoghi con l'insegnante scelto. Continuare?",
-                              "El equipo elegido escribe sus di\xC3\xA1logos con el profesor elegido. "
-                              "\xC2\xBF" "Continuar?"}},
 
     {"short_create", {"This master creates the session on the relay under its identity, for the computers of its "
                       "infrastructure. Continue?",
@@ -3572,6 +3626,18 @@
                        "demasiado pocas letras"}},
     {"aside_repetition", {"repetitions", "r\xC3\xA9p\xC3\xA9titions", "Wiederholungen", "ripetizioni", "repeticiones"}},
     {"aside_duplicate", {"duplicate", "doublon", "Duplikat", "duplicato", "duplicado"}},
+    {"aside_near_duplicate", {"near duplicate", "quasi-doublon", "Beinahe-Duplikat", "quasi duplicato",
+                              "casi duplicado"}},
+    {"aside_recent", {"written recently",
+                      "\xC3\xA9" "crit r\xC3\xA9" "cemment",
+                      "k\xC3\xBCrzlich geschrieben",
+                      "scritto di recente",
+                      "escrito recientemente"}},
+    {"aside_changing", {"being written",
+                        "en cours d'\xC3\xA9" "criture",
+                        "wird gerade geschrieben",
+                        "in corso di scrittura",
+                        "en curso de escritura"}},
     {"aside_pseudonymization", {"Pseudalis unavailable",
                                 "Pseudalis indisponible",
                                 "Pseudalis nicht verf\xC3\xBCgbar",
@@ -3806,6 +3872,11 @@
                           "von diesem Rechner verlassen",
                           "per uscita di questo computer",
                           "por salida de este equipo"}},
+    {"end_abandoned", {"this computer gave up, unable to train its model",
+                       "sur abandon de ce poste, qui ne peut en entra\xC3\xAEner le mod\xC3\xA8le",
+                       "von diesem Rechner aufgegeben, der ihr Modell nicht trainieren kann",
+                       "per abbandono di questo computer, che non ne pu\xC3\xB2 addestrare il modello",
+                       "por abandono de este equipo, que no puede entrenar su modelo"}},
     {"end_moved", {"moved by its master to another class",
                    "d\xC3\xA9plac\xC3\xA9 par son ma\xC3\xAEtre vers une autre classe",
                    "von seinem Master in eine andere Klasse verschoben",
@@ -3908,16 +3979,6 @@
                     "In der angezeigten Klasse wartet kein Rechner auf seinen Master.",
                     "Nessun computer attende il suo maestro nella classe mostrata.",
                     "Ning\xC3\xBAn equipo espera a su maestro en la clase mostrada."}},
-
-    {"confirm_exclude_many", {"The {n} selected computers leave the session and return only after being readmitted.",
-                              "Les {n} postes s\xC3\xA9lectionn\xC3\xA9s quittent la session et n'y reviennent "
-                              "qu'apr\xC3\xA8s avoir \xC3\xA9t\xC3\xA9 r\xC3\xA9" "admis.",
-                              "Die {n} ausgew\xC3\xA4hlten Rechner verlassen die Sitzung und kehren erst nach einer "
-                              "erneuten Zulassung zur\xC3\xBC" "ck.",
-                              "I {n} computer selezionati lasciano la sessione e vi rientrano solo dopo essere stati "
-                              "riammessi.",
-                              "Los {n} equipos seleccionados salen de la sesi\xC3\xB3n y solo vuelven tras ser "
-                              "readmitidos."}},
 
     {"pool_most", {"64 computers at most are chosen at once.",
                    "64 postes au plus se choisissent \xC3\xA0 la fois.",
@@ -4080,6 +4141,25 @@
                                   "Le coppie di preferenza richiedono almeno due risposte per domanda, in dialoghi.",
                                   "Los pares de preferencia requieren al menos dos respuestas por pregunta, en "
                                   "di\xC3\xA1logos."}},
+    {"probabilities_need_dialogues", {"The probabilities of the teachers go with the answers of dialogues alone.",
+                                      "Les probabilit\xC3\xA9s des enseignants accompagnent les seules "
+                                      "r\xC3\xA9ponses des dialogues.",
+                                      "Die Wahrscheinlichkeiten der Lehrer begleiten nur die Antworten von Dialogen.",
+                                      "Le probabilit\xC3\xA0 degli insegnanti accompagnano solo le risposte dei "
+                                      "dialoghi.",
+                                      "Las probabilidades de los profesores acompa\xC3\xB1" "an solo las respuestas "
+                                      "de los di\xC3\xA1logos."}},
+    {"probabilities_without_adapters", {"The adapters of an Albireo model learn without the probabilities of the "
+                                        "teachers: leave them off.",
+                                        "Les adaptateurs d'un mod\xC3\xA8le d'Albireo apprennent sans les "
+                                        "probabilit\xC3\xA9s des enseignants : laissez-les "
+                                        "d\xC3\xA9sactiv\xC3\xA9" "es.",
+                                        "Die Adapter eines Albireo-Modells lernen ohne die Wahrscheinlichkeiten der "
+                                        "Lehrer: lassen Sie sie ausgeschaltet.",
+                                        "Gli adattatori di un modello di Albireo apprendono senza le "
+                                        "probabilit\xC3\xA0 degli insegnanti: lasciatele disattivate.",
+                                        "Los adaptadores de un modelo de Albireo aprenden sin las probabilidades de "
+                                        "los profesores: d\xC3\xA9jelas desactivadas."}},
     {"teacher_draw", {"random draw", "tirage au sort", "Auslosung", "sorteggio", "sorteo"}},
     {"pick_teacher", {"Choose the teacher to assign.",
                       "Choisissez l'enseignant \xC3\xA0 affecter.",
@@ -4147,6 +4227,11 @@
                                  "Er schreibt vorerst nichts ({r}).",
                                  "Per ora non scrive nulla ({r}).",
                                  "Por ahora no escribe nada ({r})."}},
+    {"say_teacher_starting", {"It is starting with its teacher.",
+                              "Il commence avec son enseignant.",
+                              "Er beginnt mit seinem Lehrer.",
+                              "Sta iniziando con il suo insegnante.",
+                              "Est\xC3\xA1 empezando con su profesor."}},
     {"say_teacher_waiting", {"It is waiting for its master to assign it a teacher.",
                              "Il attend que son ma\xC3\xAEtre lui affecte un enseignant.",
                              "Er wartet darauf, dass ihm sein Master einen Lehrer zuweist.",
@@ -4708,3 +4793,241 @@
                          "Die Seite konnte nicht aus diesem Fenster ge\xC3\xB6" "ffnet werden; hier ist ihre Adresse:",
                          "Impossibile aprire la pagina da questa finestra; ecco il suo indirizzo:",
                          "No se pudo abrir la p\xC3\xA1gina desde esta ventana; esta es su direcci\xC3\xB3n:"}},
+    // The configuration of the students (0.14.0), and the questions the actions of the master ask without the prompt
+    // of Windows.
+    {"card_students_configuration", {"Configuration of the students",
+                                     "Configuration des \xC3\xA9l\xC3\xA8ves",
+                                     "Konfiguration der Sch\xC3\xBCler",
+                                     "Configurazione degli allievi",
+                                     "Configuraci\xC3\xB3n de los alumnos"}},
+    {"managed_parts", {"Parts given",
+                       "Parts transmises",
+                       "\xC3\x9C" "bermittelte Teile",
+                       "Parti trasmesse",
+                       "Partes transmitidas"}},
+    {"managed_parts_hint", {"The settings of this computer that its students apply in place of their own; a part left "
+                            "unticked is no longer given, each student keeping its own setting for it.",
+                            "Les r\xC3\xA9glages de ce poste que ses \xC3\xA9l\xC3\xA8ves appliquent \xC3\xA0 la "
+                            "place des leurs ; une partie d\xC3\xA9" "coch\xC3\xA9" "e n'est plus transmise, chaque "
+                            "\xC3\xA9l\xC3\xA8ve gardant pour elle son propre r\xC3\xA9glage.",
+                            "Die Einstellungen dieses Rechners, die seine Sch\xC3\xBCler anstelle ihrer eigenen "
+                            "anwenden; ein nicht angekreuzter Teil wird nicht mehr \xC3\xBC" "bermittelt, jeder "
+                            "Sch\xC3\xBCler beh\xC3\xA4lt daf\xC3\xBCr seine eigene Einstellung.",
+                            "Le impostazioni di questo computer che i suoi allievi applicano al posto delle proprie; "
+                            "una parte non spuntata non \xC3\xA8 pi\xC3\xB9 trasmessa, ogni allievo mantenendo per "
+                            "essa la propria impostazione.",
+                            "Los ajustes de este equipo que sus alumnos aplican en lugar de los suyos; una parte "
+                            "sin marcar deja de transmitirse, y cada alumno conserva para ella su propio ajuste."}},
+    {"choice_managed_parts_policy", {"Policy of the documents",
+                                     "Politique des documents",
+                                     "Richtlinie der Dokumente",
+                                     "Criteri dei documenti",
+                                     "Pol\xC3\xADtica de los documentos"}},
+    {"choice_managed_parts_folders", {"Folders of this account",
+                                      "Dossiers de ce compte",
+                                      "Ordner dieses Kontos",
+                                      "Cartelle di questo account",
+                                      "Carpetas de esta cuenta"}},
+    {"choice_managed_parts_activity", {"Rules of the activity",
+                                       "R\xC3\xA8gles de l'activit\xC3\xA9",
+                                       "Regeln der Aktivit\xC3\xA4t",
+                                       "Regole dell'attivit\xC3\xA0",
+                                       "Reglas de la actividad"}},
+    {"choice_managed_parts_collection", {"Collection of the documents",
+                                         "Collecte des documents",
+                                         "Erfassung der Dokumente",
+                                         "Raccolta dei documenti",
+                                         "Recopilaci\xC3\xB3n de los documentos"}},
+    {"choice_managed_parts_available", {"Automatic participation",
+                                        "Participation automatique",
+                                        "Automatische Teilnahme",
+                                        "Partecipazione automatica",
+                                        "Participaci\xC3\xB3n autom\xC3\xA1tica"}},
+    {"give_configuration", {"Give to the students",
+                            "Transmettre aux \xC3\xA9l\xC3\xA8ves",
+                            "An die Sch\xC3\xBCler \xC3\xBC" "bermitteln",
+                            "Trasmettere agli allievi",
+                            "Transmitir a los alumnos"}},
+    {"student_setup", {"Prepare the installation of the students",
+                       "Pr\xC3\xA9parer l'installation des \xC3\xA9l\xC3\xA8ves",
+                       "Installation der Sch\xC3\xBCler vorbereiten",
+                       "Preparare l'installazione degli allievi",
+                       "Preparar la instalaci\xC3\xB3n de los alumnos"}},
+    {"confirm_give_configuration", {"The students of this master apply these settings of this computer in place of "
+                                    "their own; a computer whose documents change reads them anew, and the parts left "
+                                    "unticked are no longer given, each student keeping its own settings and folders "
+                                    "for them.",
+                                    "Les \xC3\xA9l\xC3\xA8ves de ce ma\xC3\xAEtre appliquent ces r\xC3\xA9glages de "
+                                    "ce poste \xC3\xA0 la place des leurs ; un poste dont les documents changent les "
+                                    "relit enti\xC3\xA8rement, et les parties d\xC3\xA9" "coch\xC3\xA9" "es ne sont "
+                                    "plus transmises, chaque \xC3\xA9l\xC3\xA8ve gardant pour elles ses propres "
+                                    "r\xC3\xA9glages et dossiers.",
+                                    "Die Sch\xC3\xBCler dieses Masters wenden diese Einstellungen dieses Rechners "
+                                    "anstelle ihrer eigenen an; ein Rechner, dessen Dokumente sich \xC3\xA4ndern, "
+                                    "liest sie vollst\xC3\xA4ndig neu, und nicht angekreuzte Teile werden nicht mehr "
+                                    "\xC3\xBC" "bermittelt, jeder Sch\xC3\xBCler beh\xC3\xA4lt daf\xC3\xBCr seine "
+                                    "eigenen Einstellungen und Ordner.",
+                                    "Gli allievi di questo maestro applicano queste impostazioni di questo computer "
+                                    "al posto delle proprie; un computer i cui documenti cambiano li rilegge "
+                                    "interamente, e le parti non spuntate non sono pi\xC3\xB9 trasmesse, ogni allievo "
+                                    "mantenendo per esse le proprie impostazioni e cartelle.",
+                                    "Los alumnos de este maestro aplican estos ajustes de este equipo en lugar de "
+                                    "los suyos; un equipo cuyos documentos cambian los vuelve a leer por completo, "
+                                    "y las partes sin marcar dejan de transmitirse, y cada alumno conserva para "
+                                    "ellas sus propios ajustes y carpetas."}},
+    {"managed_follow", {"Follow the configuration of the master",
+                        "Suivre la configuration du ma\xC3\xAEtre",
+                        "Konfiguration des Masters folgen",
+                        "Seguire la configurazione del maestro",
+                        "Seguir la configuraci\xC3\xB3n del maestro"}},
+    {"managed_follow_hint", {"This computer applies each revision of the settings its master gives the students; its "
+                             "own settings stay open until the next revision.",
+                             "Ce poste applique chaque r\xC3\xA9vision des r\xC3\xA9glages que son ma\xC3\xAEtre "
+                             "donne aux \xC3\xA9l\xC3\xA8ves ; ses propres r\xC3\xA9glages restent modifiables "
+                             "jusqu'\xC3\xA0 la r\xC3\xA9vision suivante.",
+                             "Dieser Rechner wendet jede Revision der Einstellungen an, die sein Master den "
+                             "Sch\xC3\xBClern gibt; seine eigenen Einstellungen bleiben bis zur n\xC3\xA4" "chsten "
+                             "Revision \xC3\xA4nderbar.",
+                             "Questo computer applica ogni revisione delle impostazioni che il suo maestro d\xC3\xA0 "
+                             "agli allievi; le sue impostazioni restano modificabili fino alla revisione successiva.",
+                             "Este equipo aplica cada revisi\xC3\xB3n de los ajustes que su maestro da a los "
+                             "alumnos; sus propios ajustes siguen siendo modificables hasta la revisi\xC3\xB3n "
+                             "siguiente."}},
+    {"save_managed_follow", {"Save",
+                             "Enregistrer",
+                             "Speichern",
+                             "Salva",
+                             "Guardar"}},
+    {"short_managed_follow", {"Apply the configuration the master gives its students",
+                              "Appliquer la configuration que le ma\xC3\xAEtre donne \xC3\xA0 ses "
+                              "\xC3\xA9l\xC3\xA8ves",
+                              "Die Konfiguration anwenden, die der Master seinen Sch\xC3\xBClern gibt",
+                              "Applicare la configurazione che il maestro d\xC3\xA0 ai suoi allievi",
+                              "Aplicar la configuraci\xC3\xB3n que el maestro da a sus alumnos"}},
+    {"managed_parts_none", {"Tick at least one part of the settings.",
+                            "Cochez au moins une partie des r\xC3\xA9glages.",
+                            "Kreuzen Sie mindestens einen Teil der Einstellungen an.",
+                            "Selezionate almeno una parte delle impostazioni.",
+                            "Marque al menos una parte de los ajustes."}},
+    {"column_configuration", {"Configuration",
+                              "Configuration",
+                              "Konfiguration",
+                              "Configurazione",
+                              "Configuraci\xC3\xB3n"}},
+    {"pool_managed_off", {"not followed",
+                          "non suivie",
+                          "nicht befolgt",
+                          "non seguita",
+                          "no seguida"}},
+    {"pool_managed_revision", {"revision {r}",
+                               "r\xC3\xA9vision {r}",
+                               "Revision {r}",
+                               "revisione {r}",
+                               "revisi\xC3\xB3n {r}"}},
+    {"pool_managed_waiting", {"waiting",
+                              "en attente",
+                              "ausstehend",
+                              "in attesa",
+                              "pendiente"}},
+    {"pool_managed_deviation_one", {"{n} difference",
+                                    "{n} \xC3\xA9" "cart",
+                                    "{n} Abweichung",
+                                    "{n} differenza",
+                                    "{n} diferencia"}},
+    {"pool_managed_deviations", {"{n} differences",
+                                 "{n} \xC3\xA9" "carts",
+                                 "{n} Abweichungen",
+                                 "{n} differenze",
+                                 "{n} diferencias"}},
+    {"pool_managed_unread_one", {"{n} folder reads nothing",
+                                 "{n} dossier sans lecture",
+                                 "{n} Ordner ohne Lesung",
+                                 "{n} cartella senza lettura",
+                                 "{n} carpeta sin lectura"}},
+    {"pool_managed_unread", {"{n} folders read nothing",
+                             "{n} dossiers sans lecture",
+                             "{n} Ordner ohne Lesung",
+                             "{n} cartelle senza lettura",
+                             "{n} carpetas sin lectura"}},
+    {"fact_students_configuration", {"Configuration of the students",
+                                     "Configuration des \xC3\xA9l\xC3\xA8ves",
+                                     "Konfiguration der Sch\xC3\xBCler",
+                                     "Configurazione degli allievi",
+                                     "Configuraci\xC3\xB3n de los alumnos"}},
+    {"managed_given", {"revision {r}",
+                       "r\xC3\xA9vision {r}",
+                       "Revision {r}",
+                       "revisione {r}",
+                       "revisi\xC3\xB3n {r}"}},
+    {"fact_master_configuration", {"Configuration of the master",
+                                   "Configuration du ma\xC3\xAEtre",
+                                   "Konfiguration des Masters",
+                                   "Configurazione del maestro",
+                                   "Configuraci\xC3\xB3n del maestro"}},
+    {"managed_not_followed", {"not followed",
+                              "non suivie",
+                              "nicht befolgt",
+                              "non seguita",
+                              "no seguida"}},
+    {"managed_applied", {"revision {r} applied",
+                         "r\xC3\xA9vision {r} appliqu\xC3\xA9" "e",
+                         "Revision {r} angewendet",
+                         "revisione {r} applicata",
+                         "revisi\xC3\xB3n {r} aplicada"}},
+    {"managed_waiting", {"waiting",
+                         "en attente",
+                         "ausstehend",
+                         "in attesa",
+                         "pendiente"}},
+    {"fact_managed_deviations", {"Differences",
+                                 "\xC3\x89" "carts",
+                                 "Abweichungen",
+                                 "Differenze",
+                                 "Diferencias"}},
+    {"fact_managed_unread", {"Folders that read nothing",
+                             "Dossiers sans lecture",
+                             "Ordner ohne Lesung",
+                             "Cartelle senza lettura",
+                             "Carpetas sin lectura"}},
+    {"folders_managed", {"These folders are those the master of the infrastructure gives its students, written out "
+                         "for your Windows account; saving them makes them those of your account, which the master no "
+                         "longer replaces, and emptying them reads those of the master again.",
+                         "Ces dossiers sont ceux que le ma\xC3\xAEtre de l'infrastructure donne \xC3\xA0 ses "
+                         "\xC3\xA9l\xC3\xA8ves, \xC3\xA9" "crits pour votre compte Windows ; les enregistrer en fait "
+                         "ceux de votre compte, que le ma\xC3\xAEtre ne remplace plus, et les vider fait lire de "
+                         "nouveau ceux du ma\xC3\xAEtre.",
+                         "Diese Ordner sind die, die der Master der Infrastruktur seinen Sch\xC3\xBClern gibt, "
+                         "f\xC3\xBCr Ihr Windows-Konto ausgeschrieben; gespeichert werden sie zu denen Ihres Kontos, "
+                         "die der Master nicht mehr ersetzt, und geleert werden wieder die des Masters gelesen.",
+                         "Queste cartelle sono quelle che il maestro dell'infrastruttura d\xC3\xA0 ai suoi allievi, "
+                         "scritte per il vostro account Windows; salvarle le rende quelle del vostro account, che il "
+                         "maestro non sostituisce pi\xC3\xB9, e svuotarle fa leggere di nuovo quelle del maestro.",
+                         "Estas carpetas son las que el maestro de la infraestructura da a sus alumnos, escritas "
+                         "para su cuenta de Windows; guardarlas las convierte en las de su cuenta, que el maestro "
+                         "ya no reemplaza, y vaciarlas hace leer de nuevo las del maestro."}},
+    {"student_setup_written", {"The installation file of the students is written. Run the installer of "
+                               "Albireo-Training on each student with /student and this file.",
+                               "Le fichier d'installation des \xC3\xA9l\xC3\xA8ves est \xC3\xA9" "crit. Lancez sur "
+                               "chaque \xC3\xA9l\xC3\xA8ve l'installateur d'Albireo-Training avec /student et ce "
+                               "fichier.",
+                               "Die Installationsdatei der Sch\xC3\xBCler ist geschrieben. Starten Sie auf jedem "
+                               "Sch\xC3\xBCler das Installationsprogramm von Albireo-Training mit /student und dieser "
+                               "Datei.",
+                               "Il file di installazione degli allievi \xC3\xA8 scritto. Avviate su ogni allievo il "
+                               "programma di installazione di Albireo-Training con /student e questo file.",
+                               "El archivo de instalaci\xC3\xB3n de los alumnos est\xC3\xA1 escrito. Ejecute en "
+                               "cada alumno el instalador de Albireo-Training con /student y este archivo."}},
+    {"student_setup_unwritten", {"The installation file of the students could not be written in this folder.",
+                                 "Le fichier d'installation des \xC3\xA9l\xC3\xA8ves n'a pas pu \xC3\xAAtre "
+                                 "\xC3\xA9" "crit dans ce dossier.",
+                                 "Die Installationsdatei der Sch\xC3\xBCler konnte in diesem Ordner nicht geschrieben "
+                                 "werden.",
+                                 "Il file di installazione degli allievi non \xC3\xA8 stato scritto in questa "
+                                 "cartella.",
+                                 "No se pudo escribir el archivo de instalaci\xC3\xB3n de los alumnos en esta "
+                                 "carpeta."}},
+    {"pick_folder_setup", {"Choose the folder where the installation file of the students goes.",
+                           "Choisissez le dossier o\xC3\xB9 va le fichier d'installation des \xC3\xA9l\xC3\xA8ves.",
+                           "W\xC3\xA4hlen Sie den Ordner, in den die Installationsdatei der Sch\xC3\xBCler kommt.",
+                           "Scegliete la cartella in cui va il file di installazione degli allievi.",
+                           "Elija la carpeta donde va el archivo de instalaci\xC3\xB3n de los alumnos."}},

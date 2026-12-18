@@ -164,6 +164,8 @@ add_executable(${target_name} main.cpp tester.cpp
    unicode_text.cpp
    vectorstream.cpp
    dnn.cpp
+   dnn_kernels.cpp
+   dnn_layers.cpp
    cublas.cpp
    npu.cpp
    find_optimal_parameters.cpp

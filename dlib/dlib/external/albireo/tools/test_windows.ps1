@@ -411,6 +411,24 @@ if (-not $NoService) {
                 $result = "FAIL"
                 if ($text -match "Paris") { $result = "PASS" }
                 Add-Result "service chat" $result $text $watch.Elapsed.TotalSeconds
+                # The scores of a text and of an answer through their route (1.1.8).
+                foreach ($scored in @(
+                        @{ model = "albireo-general"; prompt = "The capital of France is Paris." },
+                        @{ model = "albireo-general"; messages = @(@{ role = "user"; content = $question },
+                            @{ role = "assistant"; content = "The capital of France is Paris." }) })) {
+                    $watch.Restart()
+                    $form = if ($scored.ContainsKey("prompt")) { "text" } else { "answer" }
+                    try {
+                        $scores = Invoke-RestMethod -Method Post -Uri "$base/albireo/v1/score" `
+                            -Body ($scored | ConvertTo-Json -Depth 5) -ContentType "application/json" -TimeoutSec 300
+                        $result = "FAIL"
+                        if ($scores.object -eq "albireo.score" -and $scores.logprobs.Count -gt 0 -and
+                                $scores.logprobs.Count -eq $scores.bytes.Count) { $result = "PASS" }
+                        Add-Result "service score $form" $result "$($scores.logprobs.Count) tokens" `
+                            $watch.Elapsed.TotalSeconds
+                    }
+                    catch { Add-Result "service score $form" "FAIL" "$($_.Exception.Message)" 0 }
+                }
             }
             else {
                 Add-Result "service chat" "SKIP" "no general model active" 0

@@ -322,6 +322,56 @@ namespace albireo
             return len;
         }
 
+        // Whether s is text: UTF-8 holding no NUL character, which a binary stream brings and no text holds.
+        static bool is_text(const std::string& s)
+        {
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+            const size_t n = s.size();
+            for (size_t i = 0; i < n;)
+            {
+                if (p[i] == 0) return false;
+                const size_t len = utf8_sequence_length(p + i, n - i);
+                if (len == 0) return false;
+                i += len;
+            }
+            return true;
+        }
+
+        // The text with each NUL character written as U+FFFD, which is_text() accepts.
+        static std::string without_nul(std::string s)
+        {
+            for (size_t at = s.find('\0'); at != std::string::npos; at = s.find('\0', at + 3))
+                s.replace(at, 1, "\xEF\xBF\xBD");
+            return s;
+        }
+
+        /*
+            The place of the first string of the document that is no text (is_text()), a member
+            name included, written as name.name[2].name from the document: "(a member name)" for
+            a name that is no text, two quotes for an empty name, "(the document)" for the
+            document itself, 200 bytes at most; empty when each one is text.  The parser lets in
+            the bytes of a string as they come and turns the escape of U+0000 into a NUL
+            character: a route that reads text refuses a document whose place is not empty.
+        */
+        std::string first_binary_string() const
+        {
+            std::string at;
+            if (!binary_place(at))
+                return std::string();
+            if (at.empty())
+                return "(the document)";
+            // An answer and a log tell the place: a place of more than 200 bytes keeps its first ones.
+            if (at.size() > 200)
+            {
+                size_t cut = 197;
+                while (cut > 0 && (static_cast<unsigned char>(at[cut]) & 0xC0) == 0x80)
+                    --cut;
+                at.resize(cut);
+                at += "...";
+            }
+            return at;
+        }
+
         // Parsing
 
         // Reads at most max_depth levels of nesting and max_values values, each element, member
@@ -372,6 +422,51 @@ namespace albireo
         friend bool operator!=(const json& a, const json& b) { return !(a == b); }
 
     private:
+        // Appends part to a place, which grows to 256 bytes at most (first_binary_string() keeps 200).
+        static void extend_place(std::string& at, const std::string& part)
+        {
+            if (at.size() < 256)
+                at.append(part, 0, 256 - at.size());
+        }
+
+        // Whether this value holds a string that is no text, whose place at then names.
+        bool binary_place(std::string& at) const
+        {
+            if (kind_ == kind::string_value) return !is_text(string_);
+            if (kind_ == kind::array_value)
+            {
+                for (size_t i = 0; i < array_.size(); ++i)
+                {
+                    const size_t size = at.size();
+                    extend_place(at, "[" + std::to_string(i) + "]");
+                    if (array_[i].binary_place(at)) return true;
+                    at.resize(size);
+                }
+                return false;
+            }
+            if (kind_ == kind::object_value)
+            {
+                for (const auto& kv : object_)
+                {
+                    const size_t size = at.size();
+                    if (!at.empty()) extend_place(at, ".");
+                    if (!is_text(kv.first))
+                    {
+                        extend_place(at, "(a member name)");
+                        return true;
+                    }
+                    // An empty name is written as two quotes, so that it reads as a name.
+                    if (kv.first.empty())
+                        extend_place(at, "\"\"");
+                    else
+                        extend_place(at, kv.first);
+                    if (kv.second.binary_place(at)) return true;
+                    at.resize(size);
+                }
+            }
+            return false;
+        }
+
 
         void dump_formatted_to(std::string& out, int indent, int level) const
         {
@@ -645,6 +740,8 @@ namespace albireo
                             {
                                 pos += 2;
                                 if (!hex4(lo)) return false;
+                                // An escape that is no low surrogate is read again on its own (1.1.9).
+                                if (lo < 0xDC00 || lo > 0xDFFF) pos -= 6;
                             }
                             if (lo >= 0xDC00 && lo <= 0xDFFF)
                                 cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);

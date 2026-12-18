@@ -11,7 +11,9 @@
     the session without restarts, the repetitions of the restored engines being read once. Two sessions
     that aggregate the updates of five students securely reach their last round across the restarts of
     their engines, a master started again in the middle of a round rejecting it and a student started
-    again leaving it to the others, every student on the state of its master. A store that
+    again leaving it to the others, every student on the state of its master. A master of a session by
+    fragments taken down in the evaluations of its rounds leaves the momentum of the other fragments as it
+    was, and a session by fragments reaches its last round across restarts. A store that
     fails keeps every sending of the engine back until it writes again, and a checkpoint writes again
     only the large values that changed, after a restore too. A record cut short or altered is refused.
     A student whose membership the relay failed asks for its subscription again once restored, and
@@ -169,14 +171,22 @@ namespace
         int cuts = 0;
         size_t master_refusals = 0;
         std::vector<std::string> end_reasons;
+        std::vector<float> state;
+        int evaluations_restored = 0;
+        // By fragments: each decided round left the momentum of the other fragments as it was before the round.
+        bool momentum_kept = true;
+        int rounds_compared = 0;
+        size_t nonzero_compared = 0;   // the values compared that a momentum held
     };
 
     /*
         A session of a master and three students, five when it aggregates their updates securely; with restarts,
         each engine goes down at the steps that the schedule picks, between two steps or in the middle of a
-        flush.
+        flush. By fragments (0.16.0), with an outer momentum, the master may also go down once in the
+        evaluations of each round, and nothing else.
     */
-    outcome session(long long rounds, bool restarts, unsigned long seed, bool secure = false)
+    outcome session(long long rounds, bool restarts, unsigned long seed, bool secure = false, long long fragments = 1,
+        bool in_evaluations = false)
     {
         memory_relay inner;
         cut_relay relay(inner);
@@ -184,6 +194,9 @@ namespace
         session_settings settings = test_settings(rounds);
         settings.secure_aggregation = secure;
         settings.min_students = secure ? 3 : settings.min_students;
+        settings.fragments = fragments;
+        if (fragments > 1)
+            settings.consolidation.outer_momentum = 0.5;
         student_privacy privacy;
         privacy.local_data = false;
         const int count = secure ? 5 : 3;
@@ -215,8 +228,51 @@ namespace
         outcome out;
         long long now = 1000;
         dlib::rand draw(seed);
+        size_t restored_at = 0;
+        /*
+            By fragments, the momentum once the round under way opened, compared outside its fragment once the next
+            one opens, its own decided: a round enters the history as it opens.
+        */
+        const dlib::parameter_layout layout = seed_model.layout();
+        const size_t none = static_cast<size_t>(-1);
+        size_t snapped = none;
+        std::vector<float> before;
         for (int iteration = 0; iteration < 200000 && !master->finished(); ++iteration)
         {
+            if (fragments > 1)
+            {
+                const std::vector<round_record>& h = master->history();
+                if (snapped != none && snapped >= 1 && h.size() == snapped + 1)
+                {
+                    const std::vector<bool> blocks = settings.fragment_blocks(layout, h[snapped - 1].round);
+                    const std::vector<float>& after = master->momentum();
+                    for (size_t b = 0; b < blocks.size(); ++b)
+                    {
+                        const dlib::parameter_block block = layout.blocks()[b];
+                        // A momentum not yet drawn is a zero one.
+                        for (size_t i = block.offset; !blocks[b] && i < block.offset + block.size; ++i)
+                        {
+                            const float held = before.empty() ? 0.0f : before[i];
+                            out.momentum_kept = out.momentum_kept && (after.empty() ? 0.0f : after[i]) == held;
+                            out.nonzero_compared += held != 0.0f ? 1 : 0;
+                        }
+                    }
+                    ++out.rounds_compared;
+                }
+                if (snapped == none || h.size() != snapped)
+                {
+                    snapped = h.size();
+                    before = master->momentum();
+                }
+            }
+            // The master goes down once in the evaluations of each round, from the checkpoint it wrote then.
+            if (in_evaluations && master->evaluating() && master->history().size() + 1 != restored_at)
+            {
+                restored_at = master->history().size() + 1;
+                master = master_engine::restore(relay, master_store);
+                master->set_checkpoint_store(&master_store);
+                ++out.evaluations_restored;
+            }
             // Which engine goes down at this step, and whether in the middle of its sendings.
             const int victim = restarts && draw.get_random_32bit_number() % (secure ? 9 : 3) == 0 ?
                 static_cast<int>(draw.get_random_32bit_number() % static_cast<unsigned>(count + 1)) : -1;
@@ -264,6 +320,7 @@ namespace
         out.finished = master->finished();
         out.history = master->history();
         out.master_refusals = master->refusals().size();
+        out.state = master->state();
         for (auto& s : students)
         {
             // The students read the last decision and the close before they stop.
@@ -346,6 +403,29 @@ namespace
             "secure aggregation reach their last round across " + std::to_string(secure_restarts) + " restarts of "
             "their engines, " + std::to_string(secure_accepted) + " rounds of sixteen accepted, every student on "
             "the state of its master");
+
+        /*
+            A session by fragments with an outer momentum (0.16.0): a master taken down in the evaluations of each
+            round consolidates the fragment of the round alone again, so that the decision leaves the momentum of
+            every other fragment as it was; with restarts of every engine, the session goes on to its last round,
+            every student on the state of its master.
+        */
+        const outcome taken_down = session(6, false, 31, false, 3, true);
+        if (std::getenv("TEST_CHECKPOINT_VERBOSE"))
+            std::printf("     by fragments: finished %d restored %d compared %d momentum kept %d same %d\n",
+                taken_down.finished ? 1 : 0, taken_down.evaluations_restored, taken_down.rounds_compared,
+                taken_down.momentum_kept ? 1 : 0, taken_down.same_state ? 1 : 0);
+        check(taken_down.finished && taken_down.evaluations_restored >= 4 && taken_down.rounds_compared >= 4 &&
+            taken_down.momentum_kept && taken_down.nonzero_compared > 0 && taken_down.same_state, "a master by "
+            "fragments taken down in the evaluations of " + std::to_string(taken_down.evaluations_restored) +
+            " rounds leaves the momentum of every other fragment as it was before each round (" +
+            std::to_string(taken_down.nonzero_compared) + " values of a momentum compared), every student on its "
+            "state");
+        const outcome fragments_rough = session(8, true, 33, false, 3);
+        check(fragments_rough.finished && fragments_rough.same_state && fragments_rough.restarts >= 5 &&
+            fragments_rough.momentum_kept,
+            "a session by fragments reaches its last round across " + std::to_string(fragments_rough.restarts) +
+            " restarts of its engines, every student on the state of its master");
     }
 
     void failing_store_holds_back()
@@ -757,8 +837,8 @@ namespace
     }
 
     /*
-        The records of earlier versions: a master and a student checkpointed in the layouts of versions 10, 11
-        and 12 are restored by this code, the master with the contributions of its members from version 11 on.
+        The records of earlier versions: a master and a student checkpointed in the layouts of versions 10 to 14
+        are restored by this code, the master with the contributions of its members from version 11 on.
     */
     void earlier_records()
     {
@@ -797,7 +877,7 @@ namespace
         } reset;
         const std::vector<master_engine::member_state> scored = master.pool();
         bool restored = true, contributions = true;
-        for (int version : {10, 11, 12})
+        for (int version : {10, 11, 12, 13, 14})
         {
             write_checkpoints_as(version);
             memory_checkpoint_store master_store, student_store;
@@ -820,8 +900,8 @@ namespace
         bool refused = false;
         try { write_checkpoints_as(9); }
         catch (const std::invalid_argument&) { refused = true; }
-        check(restored && contributions && drawn && refused, "records written in the layouts of versions 10, 11 "
-            "and 12 are restored, the contributions of the members read from version 11 on");
+        check(restored && contributions && drawn && refused, "records written in the layouts of versions 10 to 14 are "
+            "restored, the contributions of the members read from version 11 on");
     }
 }
 

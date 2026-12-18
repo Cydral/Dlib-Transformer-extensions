@@ -1,36 +1,49 @@
 /*!
     @file slm_cygnus_foundation_ex.cpp
-    @brief Foundation pre-training pipeline for the Cygnus small language model series.
+    @brief Foundation pre-training of the Cygnus small language models, first stage of the chain
+           foundation then instruct.
 
-    Cygnus is a family of compact small language models (SLM, not LLM) built on the
-    target architecture of this library: Grouped Query Attention (GQA) with a
-    Mixture-of-Experts (MoE) feed-forward sublayer. At inference only a fraction of
-    the parameters are activated per token thanks to top-k sparse routing, and the
-    fused gqa_attention_ layer carries a KV cache for fast autoregressive generation.
+    Cygnus is the family of small language models of this library, defined in its core
+    (dlib/dnn/decoder_models.h) so that this program, slm_cygnus_instruct_ex and the federated
+    training of Albireo-Training build the same networks. Both sizes share one composition
+    (hybrid_decoder_config):
+      - three gated delta networks for one gated attention: the delta networks hold what the
+        sequence wrote so far in a state of bounded size, written by the delta rule and forgotten
+        through a gate, the attention layers recall any token of the window;
+      - a memory of the n-grams of 2 and 3 tokens above the first layer, a hashed table whose rows
+        a token reads without any product;
+      - squared ReLU feed-forward sublayers for Cygnus-S, experts chosen token by token beside a
+        shared expert for Cygnus-M.
+    Cygnus-S (--model s) is dense and sized for processors, with windows of 256 tokens; Cygnus-M
+    (--model m, the default) is sized for a graphics card, with windows of 1024 tokens. Both read
+    the same tokenizer of 24,576 tokens.
 
-    This program covers the full foundation objective and nothing else:
-
-      --build-tokenizer   Train a BPE tokenizer on the corpus (run once).
-      --train             Pre-train the model (resumes from checkpoint if any).
+    The chain has two stages, each a program:
+      1. Foundation (this program): the model learns the next token on a corpus.
+           slm_cygnus_foundation_ex --build-tokenizer --external-data corpus.txt
+           slm_cygnus_foundation_ex --train --external-data corpus.txt [--model s|m]
+         It writes cygnus_<size>_foundation.dat, the network and its tokenizer.
+      2. Instruct (slm_cygnus_instruct_ex): the foundation learns to answer questions.
+           slm_cygnus_instruct_ex --fine-tune [--model s|m]
+           slm_cygnus_instruct_ex --chat [--model s|m]
+         It reads cygnus_<size>_foundation.dat and writes cygnus_<size>_instruct.dat.
 
     Foundation objective and design choices:
       - The corpus is concatenated into a single token stream with <text> ... </text>
-        document separators, then sliced into fixed-length contiguous windows
-        (no left padding). This is the standard causal pre-training objective.
+        document separators, then cut into contiguous windows that do not overlap (no
+        left padding): each token is scored once per epoch. The last window of the
+        stream, or of a chunk of it, is padded, and its padded positions are not scored.
+        This is the standard causal pre-training objective.
       - The loss is loss_cross_entropy_per_token (the per-position causal-LM loss),
         which supervises every position via teacher forcing: contexts of length
-        1..window are learned inside every window. No left-padded cold-start set is
-        needed and none is built.
+        1..window are learned inside every window.
+      - The memory of the n-grams cuts its n-grams at </text>, the end of a document.
       - No input-token augmentation: random-token noise perturbs the conditional the
         model must learn and creates a train/inference token mismatch.
       - Output z-regularization (z-loss) is enabled to bound logit drift and stabilize
         long runs; label smoothing is left at its default.
       - Large corpora are streamed from disk in chunks so the tokenized stream and the
         training samples never need to fit in RAM at once.
-
-    Typical usage:
-      Build tokenizer : slm_cygnus_foundation_ex --build-tokenizer --external-data corpus.txt
-      Pre-train       : slm_cygnus_foundation_ex --train --external-data corpus.txt
 !*/
 
 #ifdef _WIN32
@@ -72,47 +85,9 @@ using namespace dlib;
    (fine-tuning, serving) should be pointed to these same default names. */
 constexpr char SERIES_NAME[] = "Cygnus";
 
-/* The Cygnus-M target topology.
-
-   Chosen rather than inherited, which is the one advantage a project that builds its own
-   tokenizer has over a project that adopts someone else's. A published small model carries
-   a vocabulary sized for the largest member of its family: Qwen3-0.6B spends 32% of its
-   parameters on a table of 151,936 entries it barely needs. Sizing the vocabulary to the
-   model instead puts that share back into the blocks, where it does work.
-
-   Every number below follows from three constraints.
-
-   HEAD DIMENSION OF 64. Not a convention but an alignment: attention kernels are tiled for
-   it, and a head of 38, as the previous topology had, leaves performance on the table at
-   every product. The width is therefore a multiple of the head count times 64.
-
-   NARROW AND DEEP. The width-to-depth ratio here is 35, against 19 for SmolLM2-135M and 37
-   for Qwen3-0.6B; the previous topology sat at 57, wide and flat. At equal parameter count
-   depth buys composition that width does not, and the block-influence measurements this
-   project ran on Qwen3 show why: the first and last blocks do work of a different nature
-   from the middle ones, and four blocks leave no room for that division of labour.
-
-   A VOCABULARY THAT STAYS A MINORITY. At 24,576 entries the table is 17% of the dense
-   parameter count. Smaller would fragment text, and non-Latin scripts first, where a
-   shrinking vocabulary turns characters back into several tokens each.
-
-   THE MIXTURE. Four experts routed two at a time store 269M parameters and activate 151M.
-   That is the point of the arrangement: capacity is paid for once in memory and never again
-   at inference. Routing one expert at a time would activate exactly the 92M of the dense
-   variant, for three times its capacity, at the cost of a routing signal that is harder to
-   train. Two is the safer default and remains cheaper than a dense model of the same
-   capacity.
-
-   Dense equivalent, for reference: 92.4M parameters, of which 15.7M in the embedding table.
-*/
-constexpr long NUM_TOKENS    = 24576;
-constexpr long NUM_LAYERS    = 18;
-constexpr long NUM_HEADS     = 10;
-constexpr long NUM_KV_HEADS  = 2;
-constexpr long EMBEDDING_DIM = 640;
-constexpr long NUM_EXPERTS   = 4;
-constexpr long TOP_K         = 2;
-constexpr long MAX_SEQ_LEN   = 1024;
+/* The two sizes of the family read one tokenizer: its vocabulary is that of both models. */
+static_assert(cygnus_s::VOCAB_SIZE == cygnus_m::VOCAB_SIZE, "the sizes of Cygnus share their tokenizer");
+constexpr long NUM_TOKENS = cygnus_m::VOCAB_SIZE;
 
 /* z-loss weight added at every supervised position by loss_cross_entropy_per_token.
    0 disables it. A small value stabilizes foundation training without distorting the
@@ -372,24 +347,20 @@ private:
 
 /* Build the foundation training samples for one chunk (streaming) or the whole corpus
    (in-memory). Segments already carry their <text> ... </text> wrappers, so the flat
-   stream is their plain concatenation. Windows are fixed-length and contiguous (no left
-   padding): the standard foundation objective. The per-token loss supervises every
-   position, so contexts of length 1..window are learned inside each window without any
-   cold-start set, and no input-token augmentation is applied. */
+   stream is their plain concatenation, cut into windows of window tokens that do not
+   overlap (no left padding): the standard foundation objective, each token scored once
+   per epoch. The per-token loss supervises every position, so contexts of length
+   1..window are learned inside each window without any cold-start set, and no
+   input-token augmentation is applied. The positions past the end of the stream carry
+   the padding token as their label, which the loss ignores. */
 void build_flat_samples_from_segments(
     const std::vector<std::vector<int>>& segments,
-    long max_seq_len, int pad_token,
+    long window, int pad_token,
     std::vector<matrix<int, 0, 1>>& out_samples,
     std::vector<matrix<unsigned long, 0, 1>>& out_labels)
 {
-    std::vector<std::vector<int>> flat_corpus(1);
-    size_t flat_total = 0;
-    for (const auto& seg : segments) flat_total += seg.size();
-    flat_corpus[0].reserve(flat_total);
-    for (const auto& seg : segments)
-        flat_corpus[0].insert(flat_corpus[0].end(), seg.begin(), seg.end());
-
-    build_single_token_prediction_dataset(flat_corpus, max_seq_len, pad_token, false, out_samples, out_labels);
+    build_causal_lm_dataset(segments, window, /*stride*/window, pad_token, static_cast<unsigned long>(pad_token),
+        /*pack_documents*/true, out_samples, out_labels);
 }
 
 /* What a tokenizer costs, language by language.
@@ -557,14 +528,14 @@ int run_build_tokenizer(const std::string& external_path, const std::string& tok
 }
 
 /* Pre-training pipeline for the Cygnus target architecture. */
-template <typename TRANSFORMER_CONFIG>
+template <typename MODEL>
 int run_pipeline(bool do_train, const double learning_rate, const size_t batch_size,
     const long patience, const size_t max_epochs, const double weight_decay, const double beta1, const double beta2,
     const std::string& model_file, const std::string& tokenizer_file, const std::string& tokens_file,
     std::vector<std::string>& text_segments, bpe_tokenizer& tokenizer, std::vector<int>& gpus)
 {
-    using my_transformer = TRANSFORMER_CONFIG;
-    cout << my_transformer::model_info::describe() << "\n";
+    const long window = MODEL::WINDOW;
+    cout << MODEL::name() << "\n" << MODEL::model_info::describe() << "\n";
     cout << "Tokens cache file: " << tokens_file << "\n";
 
     if (do_train)
@@ -677,34 +648,48 @@ int run_pipeline(bool do_train, const double learning_rate, const size_t batch_s
         std::unique_ptr<chunked_tokens_reader> stream_reader;
 
         if (use_streaming) {
-            cout << "Preparing chunked streaming training (window=" << MAX_SEQ_LEN << ")...\n";
+            cout << "Preparing chunked streaming training (window=" << window << ")...\n";
             stream_reader.reset(new chunked_tokens_reader(tokens_file));
             cout << "Streaming dataset: " << stream_reader->num_chunks() << " chunks, "
                 << stream_reader->total_tokens() << " tokens total.\n";
         }
         else {
-            cout << "Preparing training sequences in memory (window=" << MAX_SEQ_LEN << ")...\n";
-            build_flat_samples_from_segments(full_tokens, MAX_SEQ_LEN, pad_token, samples, labels);
+            cout << "Preparing training sequences in memory (window=" << window << ")...\n";
+            build_flat_samples_from_segments(full_tokens, window, pad_token, samples, labels);
             full_tokens.clear();
-            cout << "Training samples (flat, no padding): " << samples.size() << "\n";
+            cout << "Training windows (each token scored once per epoch): " << samples.size() << "\n";
         }
 
-        using train_net_type = typename my_transformer::template network_type<true>;
+        using train_net_type = typename MODEL::template network_type<true>;
         train_net_type net;
+        /* What the type of the network does not carry: the memory of the n-grams cuts them at the
+           end of a document, and the experts of Cygnus-M balance their load. A model read from a
+           file holds these settings already. */
+        MODEL::configure(net, tokenizer.get_special_token_id("</text>"));
+
+        /* A checkpoint of an earlier run holds the network and the state of the trainer, which
+           takes them back when it starts from the newer of its two files. */
+        const std::string checkpoint = "chkpt-" + model_file;
+        if (file_exists(checkpoint) || file_exists(checkpoint + "_"))
+            cout << "Resuming the training from its checkpoint: " << checkpoint << "\n";
+        else if (file_exists(model_file)) {
+            cout << "Loading existing model from " << model_file << "\n";
+            try { deserialize(model_file) >> net >> tokenizer; }
+            catch (const serialization_error&) {
+                cerr << "Error: " << model_file << " does not hold a " << MODEL::name()
+                    << " network: check --model.\n";
+                return 1;
+            }
+        }
+
+        /* The loss settings of this stage, after a model read from a file, whose loss holds its own:
+           the padded tail of the last window carries the padding token as its label. */
         layer<0>(net).loss_details().set_ignore_index(pad_token);
         layer<0>(net).loss_details().set_z_loss_weight(Z_LOSS_WEIGHT);
 
-        if (file_exists(model_file) && !file_exists("chkpt-" + model_file)) {
-            cout << "Loading existing model from " << model_file << "\n";
-            deserialize(model_file) >> net >> tokenizer;
-        }
-
-        /* Propagate optimizer hyperparameters to the MoE internal sub-network solvers
-           (gate and experts), which read them from the shared context. */
-        network_context::set_optimizer_params(weight_decay, beta1, beta2);
-
-        parameter_counts param_count = count_network_parameters(net, MAX_SEQ_LEN);
-        cout << "Model parameters: " << param_count.total << " (active: " << param_count.active << ")\n";
+        const size_t total_params = count_network_parameters(net, window);
+        cout << "Model parameters: " << total_params << " (read by a token: "
+            << MODEL::active_parameters(net) << ")\n";
 
         dnn_trainer<train_net_type, adamw> trainer(net, adamw(weight_decay, beta1, beta2), gpus);
         trainer.set_learning_rate(learning_rate);
@@ -719,24 +704,13 @@ int run_pipeline(bool do_train, const double learning_rate, const size_t batch_s
         size_t epoch = 0, batches_count = 0;
 
         /* The foundation dataset has no leading padding, so no per-batch padding state is
-           pushed to the context. The only context value that must track the trainer is the
-           learning rate (read by the MoE sub-solvers); it changes rarely under reduce-on-
-           plateau, so it is propagated only on change. Touching the shared context requires
-           a synchronization barrier (get_net) to avoid racing the async trainer thread. */
-        double ctx_lr = -1.0;
-
+           pushed to the context, and every layer of the network takes its learning rate from
+           the trainer: the steps run without a barrier. */
         auto run_one_step = [&](std::vector<matrix<int, 0, 1>>& batch_X,
             std::vector<matrix<unsigned long, 0, 1>>& batch_Y,
             double& total_loss, size_t& batches_seen, size_t& samples_seen,
             std::chrono::high_resolution_clock::time_point epoch_start)
             {
-                const double cur_lr = trainer.get_learning_rate();
-                if (cur_lr != ctx_lr) {
-                    trainer.get_net(force_flush_to_disk::no);
-                    network_context::set_learning_rate(cur_lr);
-                    ctx_lr = cur_lr;
-                }
-
                 trainer.train_one_step(batch_X, batch_Y);
 
                 total_loss += trainer.get_average_loss();
@@ -821,7 +795,7 @@ int run_pipeline(bool do_train, const double learning_rate, const size_t batch_s
 
                     std::vector<matrix<int, 0, 1>> chunk_samples;
                     std::vector<matrix<unsigned long, 0, 1>> chunk_labels;
-                    build_flat_samples_from_segments(chunk_segments, MAX_SEQ_LEN, pad_token, chunk_samples, chunk_labels);
+                    build_flat_samples_from_segments(chunk_segments, window, pad_token, chunk_samples, chunk_labels);
 
                     run_one_dataset_pass(chunk_samples, chunk_labels,
                         total_loss, batches_seen, samples_seen, epoch_start);
@@ -914,12 +888,13 @@ int main(int argc, char** argv)
         parser.add_option("build-tokenizer", "Train the BPE tokenizer on the corpus and exit");
         parser.add_option("check-tokenizer", "Report what the tokenizer costs per language and exit");
         parser.add_option("train", "Pre-train the model (requires a previously built tokenizer)");
+        parser.add_option("model", "The size of Cygnus: s (processors) or m (graphics card) (default: m)", 1);
 
         parser.add_option("external-data", "Path to external corpus file", 1);
         parser.add_option("lines-per-segment", "Number of consecutive lines grouped as one segment (default: 10)", 1);
         parser.add_option("max-tokenizer-bytes", "Max corpus size in MB for BPE training (default: 200)", 1);
 
-        parser.add_option("learning-rate", "Base learning rate (default: 1e-4)", 1);
+        parser.add_option("learning-rate", "Base learning rate (default: 3e-4 for s, 1e-4 for m)", 1);
         parser.add_option("batch-size", "Mini-batch size (default: 16)", 1);
         parser.add_option("patience", "Steps without progress before LR reduction (default: 20000)", 1);
         parser.add_option("max-epochs", "Maximum number of training epochs (default: 50)", 1);
@@ -927,7 +902,7 @@ int main(int argc, char** argv)
         parser.add_option("beta1", "AdamW beta1 coefficient (default: 0.9)", 1);
         parser.add_option("beta2", "AdamW beta2 coefficient (default: 0.98)", 1);
 
-        parser.add_option("model-file", "Model file path (default: cygnus_model.dat)", 1);
+        parser.add_option("model-file", "Model file path (default: cygnus_<size>_foundation.dat)", 1);
         parser.add_option("tokenizer-file", "Tokenizer file path (default: cygnus_tokenizer.vocab)", 1);
 
         /* Extended device memory. Off unless asked for, so a run that does not mention it
@@ -984,7 +959,7 @@ int main(int argc, char** argv)
             cout << "\n" << SERIES_NAME << " foundation pre-training\n"
                 << "Example usage:\n"
                 << "  Build tokenizer : " << argv[0] << " --build-tokenizer --external-data corpus.txt\n"
-                << "  Pre-train       : " << argv[0] << " --train --external-data corpus.txt\n"
+                << "  Pre-train       : " << argv[0] << " --train --external-data corpus.txt [--model s|m]\n"
                 << "  Check tokenizer : " << argv[0] << " --check-tokenizer\n"
                 << "\n  Add --extended-memory to any of the above when the batch or the window\n"
                    "  no longer fits the card. --vram-budget sets what the extension may use,\n"
@@ -993,7 +968,12 @@ int main(int argc, char** argv)
         return 0;
         }
 
-        const double learning_rate = get_option(parser, "learning-rate", 1e-4);
+        const std::string size = get_option(parser, "model", std::string("m"));
+        if (size != "s" && size != "m") {
+            cerr << "Error: --model takes s or m.\n";
+            return 1;
+        }
+        const double learning_rate = get_option(parser, "learning-rate", size == "s" ? 3e-4 : 1e-4);
         const size_t batch_size = get_option(parser, "batch-size", 16);
         const long   patience = get_option(parser, "patience", 20000);
         const size_t max_epochs = get_option(parser, "max-epochs", 50);
@@ -1006,15 +986,15 @@ int main(int argc, char** argv)
 
         const std::string tokenizer_file = get_option(parser, "tokenizer-file", std::string("cygnus_tokenizer.vocab"));
 
-        const std::string model_file = get_option(parser, "model-file", std::string("cygnus_model.dat"));
+        const std::string model_file = get_option(parser, "model-file", "cygnus_" + size + "_foundation.dat");
         const std::string external_path = parser.option("external-data") ? parser.option("external-data").argument() : "";
 
         cout << "=== " << SERIES_NAME << " configuration ===\n"
+            << "  Model            : " << (size == "s" ? cygnus_s::name() : cygnus_m::name()) << "\n"
             << "  Model file       : " << model_file << "\n"
             << "  Tokenizer file   : " << tokenizer_file << "\n"
-            << "  Architecture     : " << NUM_TOKENS << "/" << NUM_LAYERS << "/" << NUM_HEADS << "/" << NUM_KV_HEADS
-            << "/" << EMBEDDING_DIM << "/" << NUM_EXPERTS << "/" << TOP_K << " (vocab/layers/heads/kv/dim/experts/top-k)\n"
-            << "  Max seq len      : " << MAX_SEQ_LEN << "\n"
+            << "  Vocabulary       : " << NUM_TOKENS << "\n"
+            << "  Window           : " << (size == "s" ? long(cygnus_s::WINDOW) : long(cygnus_m::WINDOW)) << "\n"
             << "  z-loss weight    : " << Z_LOSS_WEIGHT << "\n\n";
 
         if (do_build_tok) return run_build_tokenizer(external_path, tokenizer_file, max_tok_bytes);
@@ -1027,6 +1007,11 @@ int main(int argc, char** argv)
         cout << "Loading tokenizer from: " << tokenizer_file << "\n";
         deserialize(tokenizer_file) >> tokenizer;
         cout << "Tokenizer vocabulary size: " << tokenizer.get_vocab_size() << "\n";
+        if (tokenizer.get_vocab_size() != static_cast<size_t>(NUM_TOKENS)) {
+            cerr << "Error: the tokenizer holds " << tokenizer.get_vocab_size() << " tokens, Cygnus reads "
+                << NUM_TOKENS << ". Build it with --build-tokenizer.\n";
+            return 1;
+        }
 
         std::vector<std::string> text_segments;
         if (do_train) {
@@ -1046,11 +1031,12 @@ int main(int argc, char** argv)
         }
 
         std::vector<int> gpus{ 0 };
-        using selected = gqa_moe_transformer_config<NUM_TOKENS, NUM_LAYERS, NUM_HEADS, NUM_KV_HEADS,
-            EMBEDDING_DIM, NUM_EXPERTS, TOP_K>;
         const std::string tokens_file = derive_tokens_filename(external_path);
 
-        return run_pipeline<selected>(do_train, learning_rate, batch_size, patience, max_epochs,
+        if (size == "s")
+            return run_pipeline<cygnus_s>(do_train, learning_rate, batch_size, patience, max_epochs,
+                weight_decay, beta1, beta2, model_file, tokenizer_file, tokens_file, text_segments, tokenizer, gpus);
+        return run_pipeline<cygnus_m>(do_train, learning_rate, batch_size, patience, max_epochs,
             weight_decay, beta1, beta2, model_file, tokenizer_file, tokens_file, text_segments, tokenizer, gpus);
     }
     catch (exception& e) { cerr << "Exception thrown: " << e.what() << endl; return 1; }

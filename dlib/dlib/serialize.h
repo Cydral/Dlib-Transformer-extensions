@@ -219,6 +219,7 @@
 #include "assert.h"
 #include <iomanip>
 #include <cstddef>
+#include <cstring>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -359,21 +360,25 @@ namespace dlib
             unsigned char buf[9];
             unsigned char size = sizeof(T);
             unsigned char neg;
+            // The magnitude in the unsigned type, where the most negative value negates without overflow.
+            typedef typename std::make_unsigned<T>::type U;
+            U magnitude;
             if (item < 0)
             {
                 neg = 0x80;
-                item *= -1;
+                magnitude = static_cast<U>(U(0) - static_cast<U>(item));
             }
             else
             {
                 neg = 0;
+                magnitude = static_cast<U>(item);
             }
 
             for (unsigned char i = 1; i <= sizeof(T); ++i)
             {
-                buf[i] = static_cast<unsigned char>(item&0xFF);                
-                item >>= 8;
-                if (item == 0) { size = i; break; }
+                buf[i] = static_cast<unsigned char>(magnitude&0xFF);
+                magnitude = static_cast<U>(magnitude >> 8);
+                if (magnitude == 0) { size = i; break; }
             }
 
             std::streambuf* sbuf = out.rdbuf();
@@ -448,16 +453,17 @@ namespace dlib
             }
 
 
+            // The magnitude in the unsigned type: a stream that encodes any bytes overflows nothing.
+            typedef typename std::make_unsigned<T>::type U;
+            U magnitude = 0;
             for (unsigned char i = size-1; true; --i)
             {
-                item <<= 8;
-                item |= buf[i];
+                magnitude = static_cast<U>(static_cast<U>(magnitude << 8) | buf[i]);
                 if (i == 0)
                     break;
             }
 
-            if (is_negative)
-                item *= -1;
+            item = static_cast<T>(is_negative ? static_cast<U>(U(0) - magnitude) : magnitude);
         
 
             return false;
@@ -1607,6 +1613,318 @@ namespace dlib
         
 // ----------------------------------------------------------------------------------------
 
+    namespace impl
+    {
+        /*
+            Positions a stream buffer for the reader below, an exception it throws counting as a
+            failure (-1).
+        */
+        inline std::streampos seek_quietly (
+            std::streambuf* sb,
+            std::streamoff off,
+            std::ios::seekdir dir
+        )
+        {
+            try
+            {
+                return sb->pubseekoff(off, dir, std::ios::in);
+            }
+            catch (...)
+            {
+                return std::streampos(-1);
+            }
+        }
+
+        /*
+            Whether a stream buffer reads at the position at again after a seek: by seekpos(), or
+            by seekoff() from the beginning, which some stream buffers implement alone.
+        */
+        inline bool return_to (
+            std::streambuf* sb,
+            std::streampos at
+        )
+        {
+            std::streampos back(-1);
+            try
+            {
+                back = sb->pubseekpos(at, std::ios::in);
+            }
+            catch (...)
+            {
+                back = std::streampos(-1);
+            }
+            if (back != at)
+                back = seek_quietly(sb, static_cast<std::streamoff>(at), std::ios::beg);
+            return back == at;
+        }
+
+        /*
+            The bytes left between where the stream reads and its end, or the largest count when
+            the stream cannot tell, as a pipe, a socket or a stream whose seek throws. A reader
+            compares a size it was given with it before it takes the memory of that size. The
+            bytes the buffer of the stream holds answer when they reach needed, without a seek;
+            otherwise the stream buffer answers by seeking to its end and returns to where the
+            stream reads, so that the state of the stream stays as it was, and a stream buffer
+            that cannot return there is refused. A seek costs a call to the system on a file and
+            empties its buffer: the readers below ask only for sizes whose memory exceeds 1 MiB.
+        */
+        inline uint64 bytes_left (
+            std::istream& in,
+            uint64 needed = std::numeric_limits<uint64>::max()
+        )
+        {
+            const uint64 unknown = std::numeric_limits<uint64>::max();
+            std::streambuf* sb = in.rdbuf();
+            if (sb == nullptr)
+                return unknown;
+            std::streamsize held = -1;
+            try
+            {
+                held = sb->in_avail();
+            }
+            catch (...)
+            {
+                held = -1;
+            }
+            if (held > 0 && static_cast<uint64>(held) >= needed)
+                return static_cast<uint64>(held);
+            const std::streampos at = seek_quietly(sb, 0, std::ios::cur);
+            if (at == std::streampos(-1))
+                return unknown;
+            const std::streampos end = seek_quietly(sb, 0, std::ios::end);
+            // A stream buffer that cannot tell its end may read where it read.
+            const bool back = (end == std::streampos(-1) && seek_quietly(sb, 0, std::ios::cur) == at) ||
+                              return_to(sb, at);
+            if (!back)
+                throw serialization_error("The stream cannot return to where it reads after a seek.");
+            if (end == std::streampos(-1))
+                return unknown;
+            return end < at ? 0 : static_cast<uint64>(end - at);
+        }
+
+        /*
+            Whether a reader takes the elements a stream declares into memory of their own first,
+            rather than into the memory of the count declared: true when the stream cannot tell
+            how many bytes it holds and the count takes more than 64 MiB. Throws when the memory
+            of the count overflows, or when the stream holds fewer than bytes_each bytes for each
+            element. A count whose memory takes 1 MiB or less is taken as it comes, without a
+            seek.
+        */
+        inline bool stage_elements (
+            uint64 count,
+            uint64 memory_each,
+            uint64 bytes_each,
+            std::istream& in,
+            const char* type
+        )
+        {
+            const uint64 most = std::numeric_limits<uint64>::max();
+            if (memory_each != 0 && count > most / memory_each)
+                throw serialization_error(std::string("Too many elements found while deserializing ") + type + ".");
+            const uint64 memory = count * memory_each;
+            if (memory <= (uint64(1) << 20))
+                return false;
+            const uint64 needed = bytes_each != 0 && count > most / bytes_each ? most : count * bytes_each;
+            const uint64 left = bytes_left(in, needed);
+            if (left == most)
+                return memory > (uint64(64) << 20);
+            if (needed > left)
+                throw serialization_error(std::string("The stream ends before the elements of ") + type + ".");
+            return false;
+        }
+
+        /*
+            Reads count elements into a container, which place() sizes once and next() gives one
+            after the other in their order, each read by read_one(): all of them into the
+            container when stage is false; otherwise the first half of them come into memory of
+            their own, and the memory of the container is taken once the stream gave them: the
+            container takes at most twice the elements read, and the memory held at once three
+            times.
+        */
+        template <
+            typename T,
+            typename place_type,
+            typename next_type,
+            typename read_type
+            >
+        void read_elements (
+            uint64 count,
+            bool stage,
+            place_type place,
+            next_type next,
+            read_type read_one
+        )
+        {
+            uint64 done = 0;
+            if (stage)
+            {
+                std::deque<T> staged;
+                for (const uint64 half = count - count / 2; done < half; ++done)
+                {
+                    staged.emplace_back();
+                    read_one(staged.back());
+                }
+                place();
+                for (; !staged.empty(); staged.pop_front())
+                    next() = std::move(staged.front());
+            }
+            else
+            {
+                place();
+            }
+            for (; done < count; ++done)
+                read_one(next());
+        }
+
+        /*
+            The containers below read their elements as they come rather than resizing to the
+            size the stream declares: a stream that declares more than it holds, as a forged or
+            damaged one does, fails at the end of its bytes without the memory of the size it
+            declared taken and filled first. first_room() gives the room taken before the
+            elements come: the size declared, 64 MiB of elements at most, and, beyond 1 MiB, no
+            more elements than the bytes left in the stream when it tells them, every element
+            taking one byte at least.
+        */
+        inline unsigned long first_room (
+            unsigned long size,
+            std::size_t each,
+            std::istream& in
+        )
+        {
+            const uint64 memory_each = each == 0 ? 1 : each;
+            uint64 room = size;
+            if (room > (uint64(64) << 20) / memory_each)
+                room = (uint64(64) << 20) / memory_each;
+            if (room * memory_each > (uint64(1) << 20))
+            {
+                const uint64 left = bytes_left(in, room);
+                if (room > left)
+                    room = left;
+            }
+            return static_cast<unsigned long>(room);
+        }
+
+        /*
+            Reads size bytes into the memory that place() gives, which it calls once, before the
+            first byte goes there, and which holds size bytes: at once up to 1 MiB, or when the
+            stream tells that it holds them; when it cannot tell, the bytes come into blocks of
+            their own, of 64 KiB doubling up to 16 MiB, until half of them came, so that the
+            memory place() takes stays within twice the bytes read, the memory held at once
+            within three times. False when the stream ends first, or
+            tells that it holds fewer bytes than size, place() not called when the stream ended
+            or told it before half of the bytes. The caller makes sure that size bytes fit in a
+            size_t.
+        */
+        template <typename place_type>
+        bool read_into (
+            uint64 size,
+            std::istream& in,
+            place_type place
+        )
+        {
+            const uint64 left = size <= (uint64(1) << 20) ? size : bytes_left(in, size);
+            if (size > left)
+                return false;
+            if (left != std::numeric_limits<uint64>::max())
+            {
+                char* const to = place();
+                if (size != 0)
+                    in.read(to, static_cast<std::streamsize>(size));
+                return static_cast<bool>(in);
+            }
+            std::deque<std::string> blocks;
+            uint64 came = 0;
+            std::size_t block = std::size_t(64) << 10;
+            for (const uint64 half = size - size / 2; came < half; )
+            {
+                const uint64 rest = size - came;
+                const std::size_t n = rest < block ? static_cast<std::size_t>(rest) : block;
+                blocks.emplace_back(n, '\0');
+                in.read(&blocks.back()[0], static_cast<std::streamsize>(n));
+                if (!in)
+                    return false;
+                came += n;
+                if (block < (std::size_t(16) << 20))
+                    block *= 2;
+            }
+            char* const to = place();
+            std::size_t at = 0;
+            for (; !blocks.empty(); blocks.pop_front())
+            {
+                std::memcpy(to + at, blocks.front().data(), blocks.front().size());
+                at += blocks.front().size();
+            }
+            if (came < size)
+                in.read(to + at, static_cast<std::streamsize>(size - came));
+            return static_cast<bool>(in);
+        }
+
+        /*
+            Reads size bytes into a contiguous container of bytes (impl::read_into()), which keeps
+            its former content when the read fails and holds about the memory of its bytes when
+            it succeeds. False when the stream ends first, or tells that it holds fewer bytes than
+            size, before any is read, and for a size beyond what the container holds.
+        */
+        template <typename container>
+        bool read_bytes (
+            container& item,
+            uint64 size,
+            std::istream& in
+        )
+        {
+            container read(item.get_allocator());
+            if (size > static_cast<uint64>(read.max_size()))
+                return false;
+            const bool done = read_into(size, in, [&read, size]() -> char*
+            {
+                read.resize(static_cast<std::size_t>(size));
+                return size == 0 ? nullptr : reinterpret_cast<char*>(&read[0]);
+            });
+            if (!done)
+                return false;
+            item.swap(read);
+            return true;
+        }
+
+        /*
+            The rows and columns that a dlib::matrix or a dlib::array2d declares: the newer format
+            writes both negated, a zero staying zero, the older one both as they are. Returns true
+            for the newer format, whose sizes it gives back positive; throws when one size is
+            negated and the other not, which no format writes, when a size is the most negative
+            long, when the count of elements overflows a long, or when a size beside a size of
+            zero exceeds 2^30.
+        */
+        inline bool matrix_dimensions (
+            long& nr,
+            long& nc,
+            const char* type
+        )
+        {
+            bool newer = false;
+            if (nr <= 0 && nc <= 0)
+            {
+                if (nr == std::numeric_limits<long>::min() || nc == std::numeric_limits<long>::min())
+                    throw serialization_error(std::string("Error while deserializing ") + type + ".  Invalid size");
+                nr = -nr;
+                nc = -nc;
+                newer = true;
+            }
+            else if (nr < 0 || nc < 0)
+            {
+                throw serialization_error(std::string("Error while deserializing ") + type + ".  Invalid size");
+            }
+            if (nc != 0 && nr > std::numeric_limits<long>::max() / nc)
+                throw serialization_error(std::string("Error while deserializing ") + type + ".  Size too large");
+            // A size beside a size of zero holds no element and takes no byte: it stays within 2^30, so that a loop
+            // over the rows or the columns of the empty object read ends.
+            if ((nr == 0 || nc == 0) && (nr > (1L << 30) || nc > (1L << 30)))
+                throw serialization_error(std::string("Error while deserializing ") + type + ".  Size too large");
+            return newer;
+        }
+    }
+
+// ----------------------------------------------------------------------------------------
+
     template <typename alloc>
     void serialize (
         const std::vector<bool,alloc>& item,
@@ -1672,9 +1990,22 @@ namespace dlib
         { 
             unsigned long size;
             deserialize(size,in); 
-            item.resize(size);
+            // The elements as they come (impl::first_room()). An element of a type that holds nothing,
+            // which may read no byte, is taken at the size declared, as before, rather than one at a time.
+            item.clear();
+            if (std::is_empty<T>::value)
+            {
+                item.resize(size);
+                for (auto& element : item)
+                    deserialize(element,in);
+                return;
+            }
+            item.reserve(impl::first_room(size, sizeof(T), in));
             for (unsigned long i = 0; i < size; ++i)
-                deserialize(item[i],in);
+            {
+                item.emplace_back();
+                deserialize(item.back(),in);
+            }
         }
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::vector"); }
@@ -1709,9 +2040,9 @@ namespace dlib
         { 
             unsigned long size;
             deserialize(size,in); 
-            item.resize(size);
-            if (item.size() != 0)
-                in.read(&item[0], item.size());
+            // The bytes as they come (impl::read_bytes()).
+            if (!impl::read_bytes(item, size, in))
+                throw serialization_error("Error deserializing object of type std::vector");
         }
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::vector"); }
@@ -1746,9 +2077,9 @@ namespace dlib
         { 
             unsigned long size;
             deserialize(size,in); 
-            item.resize(size);
-            if (item.size() != 0)
-                in.read((char*)&item[0], item.size());
+            // The bytes as they come (impl::read_bytes()).
+            if (!impl::read_bytes(item, size, in))
+                throw serialization_error("Error deserializing object of type std::vector");
         }
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::vector"); }
@@ -1783,9 +2114,13 @@ namespace dlib
         { 
             unsigned long size;
             deserialize(size, in);
-            item.resize(size);
-            for (auto& x : item)
-                deserialize(x, in);
+            // The elements as they come (impl::first_room()).
+            item.clear();
+            for (unsigned long i = 0; i < size; ++i)
+            {
+                item.emplace_back();
+                deserialize(item.back(), in);
+            }
         }
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::list"); }
@@ -1820,9 +2155,14 @@ namespace dlib
         { 
             unsigned long size;
             deserialize(size,in); 
-            item.resize(size);
-            for (auto& x : item)
-                deserialize(x,in);
+            // The elements as they come, in their order (impl::first_room()).
+            item.clear();
+            auto last = item.before_begin();
+            for (unsigned long i = 0; i < size; ++i)
+            {
+                last = item.emplace_after(last);
+                deserialize(*last,in);
+            }
         }
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::forward_list"); }
@@ -1858,9 +2198,13 @@ namespace dlib
         { 
             unsigned long size;
             deserialize(size,in); 
-            item.resize(size);
+            // The elements as they come (impl::first_room()).
+            item.clear();
             for (unsigned long i = 0; i < size; ++i)
-                deserialize(item[i],in);
+            {
+                item.emplace_back();
+                deserialize(item.back(),in);
+            }
         }
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::deque"); }
@@ -1892,12 +2236,9 @@ namespace dlib
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::string"); }
 
-        item.resize(size);
-        if (size != 0)
-        {
-            in.read(&item[0],size);
-            if (!in) throw serialization_error("Error deserializing object of type std::string");
-        }
+        // The bytes as they come (impl::read_bytes()).
+        if (!impl::read_bytes(item, size, in))
+            throw serialization_error("Error deserializing object of type std::string");
     }
 
 // ----------------------------------------------------------------------------------------
@@ -1927,9 +2268,15 @@ namespace dlib
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type std::wstring"); }
 
-        item.resize(size);
-        for (unsigned long i = 0; i < item.size(); ++i)
-            deserialize(item[i],in);
+        // The characters as they come (impl::first_room()).
+        item.clear();
+        item.reserve(impl::first_room(size, sizeof(item[0]), in));
+        for (unsigned long i = 0; i < size; ++i)
+        {
+            wchar_t c;
+            deserialize(c,in);
+            item.push_back(c);
+        }
 
         if (!in) throw serialization_error("Error deserializing object of type std::wstring");
     }
@@ -1961,9 +2308,15 @@ namespace dlib
         catch (serialization_error& e)
         { throw serialization_error(e.info + "\n   while deserializing object of type ustring"); }
 
-        item.resize(size);
-        for (unsigned long i = 0; i < item.size(); ++i)
-            deserialize(item[i],in);
+        // The characters as they come (impl::first_room()).
+        item.clear();
+        item.reserve(impl::first_room(size, sizeof(item[0]), in));
+        for (unsigned long i = 0; i < size; ++i)
+        {
+            unichar c;
+            deserialize(c,in);
+            item.push_back(c);
+        }
 
         if (!in) throw serialization_error("Error deserializing object of type ustring");
     }
@@ -2581,13 +2934,12 @@ namespace dlib
         if (!in)
             throw dlib::serialization_error("Error while deserializing a Google Protocol Buffer object.");
 
-        // read the bytes into temp
+        // read the bytes into temp, as they come (impl::read_bytes())
         std::string temp;
-        temp.resize(size);
-        in.read(&temp[0], size);
+        const bool whole = impl::read_bytes(temp, size, in);
 
         // parse temp into item
-        if (!in || !item.ParseFromString(temp))
+        if (!whole || !item.ParseFromString(temp))
         {
             throw dlib::serialization_error("Error while deserializing a Google Protocol Buffer object.");
         }

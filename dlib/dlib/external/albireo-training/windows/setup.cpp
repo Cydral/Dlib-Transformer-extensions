@@ -24,6 +24,14 @@
                                                     before it answers
         albireo-training-setup /lang <code>         the language of the wizard: en, fr, de, it or es,
                                                     in place of the language of Windows
+        albireo-training-setup /student <file>      with /silent or the wizard: the installation of a
+                                                    student its master prepared (0.14.0), the file the
+                                                    window of the master writes, signed by the identity
+                                                    of the infrastructure; checked before anything
+                                                    changes, it goes in the data folder, where the
+                                                    service takes it at its start (the master pinned,
+                                                    its relay and the configuration of its students),
+                                                    and the computation is turned on
         albireo-training-setup /service start|stop|restart
                                                     controls the service, outside an installation
                                                     under way, for the icon that asks for it with
@@ -100,6 +108,7 @@
 #include "../common/payload.h"
 #include "../common/version.h"
 #include "../core/channel.h"
+#include "../core/identity.h"
 #include "../core/journal.h"
 #include "../core/keys.h"
 #include "admin_only.h"
@@ -125,6 +134,20 @@ namespace
 {
     const wchar_t* const service_name = L"AlbireoTraining";
     bool silent = false;
+    /*
+        The file of the installation of a student that /student names (0.14.0), checked by its signature before the
+        installation starts: written in the data folder, the service takes it at its start and removes it.
+    */
+    std::string student_setup_text;
+    /*
+        The file of this program, opened at the start of wWinMain() without sharing its writing (0.12.0): the
+        uninstaller is copied through this handle, so that a file another program puts under the name of the
+        installer while it runs never reaches the folder of the programs, where administrators run it later. The
+        renames an update makes of a running copy stay possible. A handle that opens another file than the image
+        this process runs, swapped before the handle was opened, or that Windows cannot compare with it, is closed,
+        and the installer then installs nothing.
+    */
+    HANDLE own_file = INVALID_HANDLE_VALUE;
     // Whether COM holds the security of wWinMain(), which the installer needs before it asks the desktop anything.
     bool com_hardened = false;
     // With the wizard, what the installation says waits for its last page; without it, every line goes to
@@ -641,13 +664,15 @@ namespace
     }
 
     /*
-        Lets the interactive users start and stop the service, as the icon does from its menu: SYSTEM and the
-        administrators keep their rights, and the logons of the services read its state as by default.
+        The rights on the service: SYSTEM and the administrators keep theirs, and the interactive users and the
+        logons of the services read its state. No interactive user starts or stops it (0.12.0): a start or a stop
+        from the icon goes through the installer, with the consent of an administrator, so that no user stops the
+        service to take the names of its pipes, nor starts it with arguments of its own.
     */
     bool allow_service_control(SC_HANDLE s, std::string& error)
     {
         const wchar_t* const sddl = L"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)"
-            L"(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+            L"(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr))
         {
@@ -713,7 +738,8 @@ namespace
         ChangeServiceConfig2W(s.h, SERVICE_CONFIG_PRESHUTDOWN_INFO, &preshutdown);
         std::string why;
         if (!allow_service_control(s.h, why))
-            say(why + ": the icon starts and stops the service with the consent of an administrator", true);
+            say(why + ": the service keeps the permissions it had, which may let the users start and stop it; run "
+                "the installation again", true);
         return true;
     }
 
@@ -984,6 +1010,24 @@ namespace
                                  "di questo installatore: non viene cambiato nulla.",
                                  "La versi\xC3\xB3n {o}, instalada en {d}, es m\xC3\xA1s reciente que la "
                                  "versi\xC3\xB3n {v} de este instalador: no se cambia nada."}},
+            {"newer_student", {"Version {o}, which is installed in {d}, is newer than the version {v} of this "
+                               "installer: Next gives its service the installation of the student this installer "
+                               "carries and turns the computation on, and changes nothing else.",
+                               "La version {o}, install\xC3\xA9" "e dans {d}, est plus r\xC3\xA9" "cente que la "
+                               "version {v} de cet installeur : Suivant transmet \xC3\xA0 son service l'installation "
+                               "de l'\xC3\xA9l\xC3\xA8ve que porte cet installeur et active le calcul, sans rien "
+                               "modifier d'autre.",
+                               "Die in {d} eingerichtete Version {o} ist neuer als die Version {v} dieses "
+                               "Installationsprogramms: Weiter \xC3\xBC" "bergibt ihrem Dienst die Installation des "
+                               "Sch\xC3\xBClers, die dieses Installationsprogramm mitbringt, schaltet das Rechnen ein "
+                               "und \xC3\xA4ndert sonst nichts.",
+                               "La versione {o}, installata in {d}, \xC3\xA8 pi\xC3\xB9 recente della versione {v} di "
+                               "questo installatore: Avanti consegna al suo servizio l'installazione dell'allievo che "
+                               "questo installatore porta e attiva il calcolo, senza cambiare altro.",
+                               "La versi\xC3\xB3n {o}, instalada en {d}, es m\xC3\xA1s reciente que la "
+                               "versi\xC3\xB3n {v} de este instalador: Siguiente entrega a su servicio la "
+                               "instalaci\xC3\xB3n del alumno que lleva este instalador y activa el c\xC3\xA1lculo, "
+                               "sin cambiar nada m\xC3\xA1s."}},
             {"lbl_language", {"Language", "Langue", "Sprache", "Lingua", "Idioma"}},
             {"license_title", {"License", "Licence", "Lizenz", "Licenza", "Licencia"}},
             {"license_accept", {"I accept the terms of this license", "J'accepte les termes de cette licence",
@@ -1219,6 +1263,26 @@ namespace
             {"update_done_title", {"Albireo-Training is up to date", "Albireo-Training est \xC3\xA0 jour",
                                    "Albireo-Training ist aktuell", "Albireo-Training \xC3\xA8 aggiornato",
                                    "Albireo-Training est\xC3\xA1 actualizado"}},
+            {"student_given_title", {"The installation of the student is given",
+                                     "L'installation de l'\xC3\xA9l\xC3\xA8ve est transmise",
+                                     "Die Installation des Sch\xC3\xBClers ist \xC3\xBC" "bergeben",
+                                     "L'installazione dell'allievo \xC3\xA8 consegnata",
+                                     "La instalaci\xC3\xB3n del alumno est\xC3\xA1 entregada"}},
+            {"student_given_text", {"The service of version {o} takes the installation of the student within a "
+                                    "minute, with the computation on; the rest of the installation in place stays as "
+                                    "it was.",
+                                    "Le service de la version {o} prend l'installation de l'\xC3\xA9l\xC3\xA8ve dans "
+                                    "la minute, le calcul activ\xC3\xA9 ; le reste de l'installation en place reste "
+                                    "tel qu'il \xC3\xA9tait.",
+                                    "Der Dienst der Version {o} \xC3\xBC" "bernimmt die Installation des "
+                                    "Sch\xC3\xBClers innerhalb einer Minute, mit eingeschaltetem Rechnen; der Rest "
+                                    "der vorhandenen Installation bleibt, wie er war.",
+                                    "Il servizio della versione {o} prende l'installazione dell'allievo entro un "
+                                    "minuto, con il calcolo attivo; il resto dell'installazione presente resta "
+                                    "com'era.",
+                                    "El servicio de la versi\xC3\xB3n {o} toma la instalaci\xC3\xB3n del alumno en "
+                                    "un minuto, con el c\xC3\xA1lculo activado; el resto de la instalaci\xC3\xB3n "
+                                    "presente queda como estaba."}},
             {"error_title", {"The installation did not end",
                              "L'installation n'est pas all\xC3\xA9" "e \xC3\xA0 son terme",
                              "Die Installation ist nicht zu Ende gekommen",
@@ -2222,6 +2286,76 @@ namespace
     }
 
     /*
+        Whether h opens the file of the image this process runs: NtAreMappedFilesTheSame() compares the image with a
+        view of h mapped as data. 1 for the same file, -1 for another one, 0 when Windows cannot tell.
+    */
+    int opens_running_image(HANDLE h)
+    {
+        typedef LONG(NTAPI * same_files_fn)(PVOID, PVOID);
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        const auto same_files = ntdll ? reinterpret_cast<same_files_fn>(reinterpret_cast<void*>(
+            GetProcAddress(ntdll, "NtAreMappedFilesTheSame"))) : nullptr;
+        if (!same_files)
+            return 0;
+        const HANDLE section = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!section)
+            return 0;
+        void* view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(section);
+        if (!view)
+            return 0;
+        const LONG status = same_files(GetModuleHandleW(nullptr), view);
+        UnmapViewOfFile(view);
+        if (status == 0)
+            return 1;
+        // STATUS_NOT_SAME_DEVICE: two different files.
+        return static_cast<unsigned long>(status) == 0xC00000D4ul ? -1 : 0;
+    }
+
+    // Copies the file of this program, read through own_file, to target, which it creates or replaces.
+    bool copy_own_file(const std::wstring& target, std::string& error)
+    {
+        if (own_file == INVALID_HANDLE_VALUE)
+        {
+            error = "the file of the installer is not the one that runs, or cannot be read: run the installer again "
+                "from the file you downloaded";
+            return false;
+        }
+        const HANDLE out = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (out == INVALID_HANDLE_VALUE)
+        {
+            error = "cannot create the copy of the installer (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        LARGE_INTEGER start = {};
+        bool done = SetFilePointerEx(own_file, start, nullptr, FILE_BEGIN) != FALSE;
+        std::vector<char> buffer(1 << 20);
+        while (done)
+        {
+            DWORD read = 0;
+            if (!ReadFile(own_file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr))
+            {
+                done = false;
+                break;
+            }
+            if (read == 0)
+                break;
+            DWORD written = 0;
+            done = WriteFile(out, buffer.data(), read, &written, nullptr) && written == read;
+        }
+        const DWORD why = done ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(out);
+        if (!done)
+        {
+            DeleteFileW(target.c_str());
+            error = "cannot copy the installer (error " + std::to_string(why) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    /*
         The copy of the installer that stays in the folder of the programs, without the payload it carries:
         the uninstaller. Written as the programs are, beside the file it replaces; the caller swaps the
         names. When the payload cannot be removed from the copy, the uninstaller is simply larger.
@@ -2229,11 +2363,8 @@ namespace
     bool write_uninstaller(const std::string& target, std::string& error)
     {
         const std::wstring beside = widen(target + ".new");
-        if (!CopyFileW(widen(executable_path()).c_str(), beside.c_str(), FALSE))
-        {
-            error = "cannot copy the uninstaller (error " + std::to_string(GetLastError()) + ")";
+        if (!copy_own_file(beside, error))
             return false;
-        }
         bool stripped = false;
         HANDLE update = BeginUpdateResourceW(beside.c_str(), FALSE);
         if (update != nullptr)
@@ -2810,11 +2941,38 @@ namespace
         return false;
     }
 
+    /*
+        The file of the installation of a student, in the data folder, which only SYSTEM and the administrators change,
+        and whose path takes no link: the installer, elevated, writes nowhere another account could lead it.
+    */
+    bool write_student_setup_file()
+    {
+        return dir_exists(data_dir()) && folder_admin_only(data_dir()) &&
+            link_on_path(full_folder(data_dir())).empty() &&
+            write_file_restricted(join_path(data_dir(), "albireo-training-student.json"), student_setup_text);
+    }
+
+    // The computation turned on, through the service, as the installation of a student asks; false when it is not.
+    bool turn_computation_on()
+    {
+        json request = json::object(), reply;
+        request["type"] = "enable";
+        request["on"] = true;
+        return ask_service(request, reply) && reply["ok"].as_bool(false);
+    }
+
     int install(const options& chosen)
     {
         if (!has_payload())
         {
             say("the installer holds no programs", true);
+            return 1;
+        }
+        // The uninstaller is copied from the file that runs (own_file): without it, nothing changes on the computer.
+        if (own_file == INVALID_HANDLE_VALUE)
+        {
+            say("the file of the installer is not the one that runs, or cannot be read: run the installer again from "
+                "the file you downloaded", true);
             return 1;
         }
         const std::string unfit = payload_problem();
@@ -2833,6 +2991,29 @@ namespace
         const std::string in_place = version_in_place();
         if (!in_place.empty() && compare_versions(in_place, ALBIREO_TRAINING_VERSION) > 0)
         {
+            /*
+                The installation its master prepared goes to the service of that version, which takes it in a minute
+                once the computation is on, as an installation of a student turns it on.
+            */
+            if (!student_setup_text.empty())
+            {
+                if (!write_student_setup_file())
+                {
+                    say("Albireo-Training " + in_place + " is newer than this installer, and the file of the "
+                        "installation of the student cannot be written in " + data_dir(), true);
+                    return 1;
+                }
+                if (!turn_computation_on())
+                {
+                    say("Albireo-Training " + in_place + " is newer than this installer: its service takes the "
+                        "installation of the student once the computation is on, which it could not turn on now: "
+                        "turn it on in the window of the component", true);
+                    return 1;
+                }
+                say("Albireo-Training " + in_place + " is newer than this installer: its service takes the "
+                    "installation of the student");
+                return 0;
+            }
             say("Albireo-Training " + in_place + " is newer than this installer: nothing is done");
             return 0;
         }
@@ -3416,15 +3597,25 @@ namespace
             RegCloseKey(key);
         }
         register_uninstall(dir, payload_size());
-        // The computation left to the choice of the installation; without it the component stays idle.
-        if (chosen.take_part)
+        /*
+            The installation its master prepared (0.14.0), written once the installation succeeded, so that no
+            failure or rollback leaves it behind: the service takes it within a minute. A file that cannot be written
+            is said, the steps that end the installation taken all the same, and the installer ends on a failure.
+        */
+        int code = 0;
+        if (!student_setup_text.empty() && !write_student_setup_file())
         {
-            json request = json::object(), reply;
-            request["type"] = "enable";
-            request["on"] = true;
-            if (!ask_service(request, reply) || !reply["ok"].as_bool(false))
-                say("the computation could not be turned on: turn it on in the window of the component",
-                    true);
+            say("installation: Albireo-Training is installed, but the file of the installation of the student cannot "
+                "be written in " + data_dir() + ": run the installer again with /student", true);
+            code = 1;
+        }
+        // The computation left to the choice of the installation; without it the component stays idle. A student its
+        // master prepared whose computation stays off ends the installer on a failure, as beside a newer version.
+        if (chosen.take_part && !turn_computation_on())
+        {
+            say("the computation could not be turned on: turn it on in the window of the component", true);
+            if (!student_setup_text.empty())
+                code = 1;
         }
         say(std::string("Albireo-Training ") + ALBIREO_TRAINING_VERSION + " is installed in " + dir);
         /*
@@ -3443,7 +3634,7 @@ namespace
         if (!open_window_for_user(window, chosen.open_window ? "--open" : ""))
             tell("the window of the component opens at your next logon, or now by starting " + window);
         step(1000, tr("finish_title"));
-        return 0;
+        return code;
     }
 
     /*
@@ -3667,8 +3858,15 @@ namespace
         // tells why the purge did not end: they stay while the data was not purged.
         if (purged)
         {
-            for (const char* name : {"settings.json", "service.log", "service.log.1"})
+            for (const char* name : {"settings.json", "service.log", "service.log.1", "albireo-training-student.json",
+                    "albireo-training-student.taking.json", "albireo-training-student.taken.json",
+                    "albireo-training-student.refused.json"})
                 remove_file(join_path(data_dir(), name));
+            // The merged model of an export that a stop of the service cut (0.12.0), and its folder.
+            const std::string exported = join_path(data_dir(), "export");
+            for (const char* name : {"export-model.gguf", "export-model.gguf.part"})
+                remove_file(join_path(exported, name));
+            RemoveDirectoryW(widen(exported).c_str());
             /*
                 The profiles of WebView2 of the windows of the administrators of the deliveries before D20, with what a
                 window set aside, removed through handles without following a link (remove_held()).
@@ -3912,8 +4110,8 @@ namespace
         {
         case P_WELCOME:
             title = wz.update ? tr("update_title") : tr("welcome_title");
-            text = fill(wz.newer ? tr("newer_installed") : wz.update ? tr("update_text") : tr("welcome_text"),
-                values);
+            text = fill(wz.newer ? tr(student_setup_text.empty() ? "newer_installed" : "newer_student") :
+                wz.update ? tr("update_text") : tr("welcome_text"), values);
             break;
         case P_LICENSE:
             title = tr("license_title");
@@ -3925,11 +4123,17 @@ namespace
             title = tr("options_title");
             break;
         case P_PROGRESS:
-            title = wz.removing ? tr("uninstall_progress") : wz.update ? tr("update_progress")
+            title = wz.removing ? tr("uninstall_progress") : wz.update && !wz.newer ? tr("update_progress")
                 : tr("progress_title");
             break;
         case P_FINISH:
-            if (wz.result == 0)
+            if (wz.result == 0 && wz.newer)
+            {
+                // The installation of a student given to the service of a newer version in place (0.14.0).
+                title = tr("student_given_title");
+                text = fill(tr("student_given_text"), values);
+            }
+            else if (wz.result == 0)
             {
                 title = wz.update ? tr("update_done_title") : tr("finish_title");
                 text = wz.update ? fill(tr("update_done_text"), values) : tr("finish_text");
@@ -4002,7 +4206,7 @@ namespace
         else if (last) next = tr("btn_finish");
         ui::set_text(ctl(IDC_NEXT), next);
         ui::enable(ctl(IDC_NEXT), which != P_PROGRESS && (which != P_LICENSE || ui::checked(ctl(IDC_ACCEPT)))
-            && !(which == P_WELCOME && wz.newer));
+            && !(which == P_WELCOME && wz.newer && student_setup_text.empty()));
         if (which == P_FOLDERS) update_space();
         InvalidateRect(wz.window, nullptr, TRUE);
     }
@@ -4102,7 +4306,10 @@ namespace
         add(IDC_FOLDER_NOTE, ui::label(wz.window, L"", IDC_FOLDER_NOTE), ui::font_kind::note);
         add(IDC_AUTOSTART, ui::checkbox(wz.window, L"", IDC_AUTOSTART, true));
         add(IDC_SHORTCUT, ui::checkbox(wz.window, L"", IDC_SHORTCUT, true));
-        add(IDC_TAKE_PART, ui::checkbox(wz.window, L"", IDC_TAKE_PART, false));
+        // A student its master prepared takes part from the start (0.14.0): its box stays ticked.
+        add(IDC_TAKE_PART, ui::checkbox(wz.window, L"", IDC_TAKE_PART, !student_setup_text.empty()));
+        if (!student_setup_text.empty())
+            ui::enable(ctl(IDC_TAKE_PART), false);
         add(IDC_OPT_NOTE, ui::label(wz.window, L"", IDC_OPT_NOTE), ui::font_kind::note);
         add(IDC_STEP, ui::label(wz.window, L"", IDC_STEP), ui::font_kind::bold);
         add(IDC_PROGRESS, ui::progress(wz.window, IDC_PROGRESS));
@@ -4139,6 +4346,9 @@ namespace
             chosen.shortcut = ui::checked(ctl(IDC_SHORTCUT));
             chosen.take_part = ui::checked(ctl(IDC_TAKE_PART));
         }
+        // A student its master prepared takes part, its update included (0.14.0).
+        if (!student_setup_text.empty())
+            chosen.take_part = true;
         // The window opens from the last page, once the user asked for it.
         chosen.open_window = false;
         if (wz.worker.joinable()) wz.worker.join();
@@ -4265,7 +4475,8 @@ namespace
                 if (!IsWindowEnabled(ctl(IDC_NEXT)) || !IsWindowVisible(ctl(IDC_NEXT))) return 0;
                 switch (wz.current)
                 {
-                case P_WELCOME: show_page(P_LICENSE); break;
+                // A newer version in place is given the installation of a student alone, its pages never shown.
+                case P_WELCOME: wz.newer ? start_work() : show_page(P_LICENSE); break;
                 // An update keeps the folders and the options of the installation in place.
                 case P_LICENSE: wz.update ? start_work() : show_page(P_FOLDERS); break;
                 case P_FOLDERS:
@@ -4504,6 +4715,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     // The installer runs elevated from any folder: what it loads comes from System32 alone.
     SetDllDirectoryW(L"");
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    // Its own file, which a scanner reading it as it starts may hold a moment with other sharing (own_file).
+    for (int attempt = 0; attempt < 10 && own_file == INVALID_HANDLE_VALUE; ++attempt)
+    {
+        if (attempt)
+            Sleep(100);
+        // The quality of service apart from the flags of the file, whose bit of the same value would open it without
+        // recalling its data: a pipe put under the name could not take the identity of the installer.
+        CREATEFILE2_EXTENDED_PARAMETERS extended = {};
+        extended.dwSize = sizeof(extended);
+        extended.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        extended.dwSecurityQosFlags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        own_file = CreateFile2(widen(executable_path()).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            OPEN_EXISTING, &extended);
+    }
+    // A file of a disk that Windows confirms as the image this process runs, and nothing else.
+    if (own_file != INVALID_HANDLE_VALUE && (GetFileType(own_file) != FILE_TYPE_DISK ||
+            opens_running_image(own_file) != 1))
+    {
+        CloseHandle(own_file);
+        own_file = INVALID_HANDLE_VALUE;
+    }
     int count = 0;
     std::vector<std::wstring> args;
     LPWSTR* given = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -4512,11 +4744,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool update = false, remove = false, from_temp = false;
     int language = -1;
     unsigned long parent = 0;
-    std::string program_dir, workspace, service_action;
+    std::string program_dir, workspace, service_action, student_file;
+    bool student_named = false;
     for (size_t i = 0; i < args.size(); ++i)
     {
         const std::wstring& a = args[i];
         if (_wcsicmp(a.c_str(), L"/silent") == 0) silent = true;
+        else if (_wcsicmp(a.c_str(), L"/student") == 0)
+        {
+            student_named = true;
+            if (i + 1 < args.size()) student_file = narrow(args[i + 1]);
+        }
         else if (_wcsicmp(a.c_str(), L"/update") == 0) update = true;
         else if (_wcsicmp(a.c_str(), L"/uninstall") == 0) remove = true;
         else if (_wcsicmp(a.c_str(), L"/from-temp") == 0) from_temp = true;
@@ -4552,6 +4790,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         out = std::freopen("CONOUT$", "w", stderr);
 #endif
         (void)out;
+    }
+    // /student names the file of the installation of the student its master prepared (0.14.0).
+    if (student_named && student_file.empty())
+    {
+        say("/student names the file of the installation of the student that its master prepared", true);
+        return 1;
+    }
+    // The installation of a student goes with an installation alone, refused before any copy takes over.
+    if (!student_file.empty() && remove)
+    {
+        say("/student goes with an installation, not with an uninstallation", true);
+        return 1;
     }
     choose_language(language >= 0 ? language : language_of_windows());
     if (!elevated())
@@ -4618,12 +4868,42 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         wait_for_parent(parent);
         forget_temp_copy();
     }
+    /*
+        The installation of a student its master prepared (0.14.0): the file is read whole, 64 KiB at most, and its
+        signature by the identity it names checked before anything changes; the service checks it again when it
+        takes it.
+    */
+    if (!student_file.empty())
+    {
+        std::string text;
+        if (!read_file(student_file, text, 64 << 10))
+        {
+            say("the file of the installation of the student cannot be read: " + student_file, true);
+            return 1;
+        }
+        try
+        {
+            const student_setup setup = read_student_setup(text);
+            say("installation of a student of the master " + setup.fingerprint.substr(0, 16) +
+                (setup.managed.is_object() ? ", with revision " + std::to_string(setup.managed["revision"].as_int()) +
+                " of the configuration of its students" : std::string()));
+        }
+        catch (const std::exception& e)
+        {
+            say(std::string("the file of the installation of the student is refused: ") + e.what(), true);
+            return 1;
+        }
+        student_setup_text = text;
+    }
     int code = 1;
     if (silent)
     {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         // An update keeps the options of the installation in place; a new one takes the defaults.
         options chosen = version_in_place().empty() ? options() : installed_options();
+        // A student its master prepared takes part from the start (0.14.0).
+        if (!student_setup_text.empty())
+            chosen.take_part = true;
         // The folders a silent installation names, which an installation in place keeps otherwise.
         if (!program_dir.empty()) chosen.program_dir = program_dir;
         if (!workspace.empty()) chosen.workspace = workspace;

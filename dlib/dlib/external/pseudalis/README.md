@@ -524,6 +524,18 @@ processed, `refused\`.
   addresses, whose key is never written and whose server key is encrypted with DPAPI. Requests whose
   `Host` is not local, and requests of another origin, are refused, so that no web page reads or changes
   anything through the browser.
+- A string of a JSON body, a member name included, that holds bytes outside UTF-8 or a NUL character is a
+  binary stream where the routes read text: the request is refused (400, code `binary_content`, the place
+  of the string in the message, 200 bytes at most, `(a member name)` for a name, `(the document)` for a
+  raw NUL character in the body) before it reaches the engine, the vault or the log (1.1.3), and so is a
+  line of the stream of a corpus that holds one; the other control characters of a text stay text, and
+  the escape of a lone surrogate reads as U+FFFD. The name of a file a client sends is kept as text,
+  without control characters, each byte outside UTF-8 written as U+FFFD, 255 bytes at most cut where a
+  character starts. A body is UTF-8: Windows PowerShell 5.1 sends a string body in ISO-8859-1 unless its
+  type names `charset=utf-8`, and its accented letters are then refused. The log writes each message as
+  one line, whatever bytes it carries: the line ends as `\n` and `\r`, the other control characters and
+  the bytes outside UTF-8 as `\xHH`, the tab staying, and the C1 controls, the separators of lines and of
+  paragraphs and the marks that turn the direction of a text as `\uHHHH`.
 - The service serves several sessions and users at once: each request is processed on a thread of its
   own, the files of the drive on up to four threads of their own, the engine runs its recognizers for
   several files at once, and the locks of the service are taken in one order, without wait on the
@@ -731,8 +743,8 @@ Set-Location $env:USERPROFILE\work\Dlib-Transformer-extensions; git pull --ff-on
 
 ```
 git pull --ff-only &&
-python3 dlib/dlib/external/pseudalis/tools/publish_release.py --version 1.1.2 --key ~/keys/pseudalis-feed-signing.key \
-  --notes pseudalis-notes-1.1.2.json
+python3 dlib/dlib/external/pseudalis/tools/publish_release.py --version 1.1.3 --key ~/keys/pseudalis-feed-signing.key \
+  --notes pseudalis-notes-1.1.3.json
 ```
 
 Without an installer named, `publish_release.py` takes the one of the copy of the production chain,
